@@ -159,13 +159,19 @@ TEST(ViewBoundaryTest, RepeatedEnvironmentRestoreIsSafeAndWorldChangeClearsOverr
     fake::setAllCapabilitiesAvailable(ctx, true);
     const auto            guard = fake::advanceWorldGuard(ctx, 0);
     WorldEnvironmentState state;
-    state.timeOfDay = 6000;
-    state.solidSky  = true;
+    state.stopDaylightCycle   = true;
+    state.partialTickOverride = 0.375f;
+    state.lockWeather         = true;
+    state.timeOfDay           = 6000;
+    state.solidSky            = true;
     ASSERT_TRUE(isOk(view::applyWorldEnvironment(ctx, guard, state)));
     const auto active = fake::activeWorldEnvironment(ctx);
     ASSERT_TRUE(active.has_value());
     EXPECT_EQ(active->timeOfDay, state.timeOfDay);
     EXPECT_TRUE(active->solidSky);
+    EXPECT_TRUE(active->stopDaylightCycle);
+    EXPECT_EQ(active->partialTickOverride, state.partialTickOverride);
+    EXPECT_TRUE(active->lockWeather);
     EXPECT_TRUE(isOk(view::restoreWorldEnvironment(ctx, guard)));
     EXPECT_FALSE(fake::activeWorldEnvironment(ctx).has_value());
     EXPECT_TRUE(isOk(view::restoreWorldEnvironment(ctx, guard)));
@@ -173,6 +179,109 @@ TEST(ViewBoundaryTest, RepeatedEnvironmentRestoreIsSafeAndWorldChangeClearsOverr
     ASSERT_TRUE(isOk(view::applyWorldEnvironment(ctx, guard, state)));
     fake::advanceWorldGuard(ctx, 1);
     EXPECT_FALSE(fake::activeWorldEnvironment(ctx).has_value());
+}
+
+TEST(ViewBoundaryTest, ClientCameraRequiresExplicitCaptureIndependentOfLivePose) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto guard = fake::advanceWorldGuard(ctx, 1);
+    CameraPose pose;
+    pose.valid = true;
+    pose.yaw   = 25.0f;
+    fake::setLiveCameraPose(ctx, pose);
+    const auto missing = view::captureClientCamera(ctx, guard);
+    ASSERT_FALSE(isOk(missing));
+    EXPECT_EQ(std::get<Error>(missing).code, ErrorCode::Unavailable);
+    pose.yaw = 90.0f;
+    pose.fov = 82.0f;
+    fake::setClientCameraCapture(ctx, pose);
+    const auto captured = std::get<CameraPose>(view::captureClientCamera(ctx, guard));
+    EXPECT_TRUE(captured.valid);
+    EXPECT_FLOAT_EQ(captured.yaw, pose.yaw);
+    EXPECT_FLOAT_EQ(captured.fov, pose.fov);
+    EXPECT_FLOAT_EQ(std::get<CameraPose>(view::liveCameraPose(ctx, guard)).yaw, 25.0f);
+    fake::advanceWorldGuard(ctx, 2);
+    EXPECT_EQ(std::get<Error>(view::captureClientCamera(ctx, guard)).code, ErrorCode::StaleSession);
+}
+
+TEST(ViewBoundaryTest, CameraRayAndFollowPresentationRespectWorldLifetime) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto              guard = fake::advanceWorldGuard(ctx, 1);
+    const core::model::Vec3 target{8, 4, -2};
+    auto                    clip = [&] { return view::clipCameraRay(ctx, guard, {}, target); };
+    EXPECT_FLOAT_EQ(std::get<0>(clip()).x, target.x);
+    fake::setCameraRayClip(ctx, core::model::Vec3{4, 2, -1});
+    CameraPose pose;
+    pose.valid    = true;
+    pose.position = std::get<0>(clip());
+    EXPECT_FLOAT_EQ(pose.position.x, 4.0f);
+    ASSERT_TRUE(isOk(view::setObserverPosition(ctx, guard, pose)));
+    ASSERT_TRUE(isOk(view::setThirdPerson(ctx, guard, true)));
+    ASSERT_TRUE(isOk(view::setFollowPresentation(ctx, guard, {42, true, false, true})));
+    const auto state = fake::replayState(ctx).view;
+    ASSERT_TRUE(state.observer.has_value());
+    EXPECT_FLOAT_EQ(state.observer->position.z, -1.0f);
+    EXPECT_TRUE(state.thirdPerson);
+    EXPECT_EQ(state.follow.subjectActorId, 42);
+    EXPECT_TRUE(state.follow.followActive);
+    EXPECT_FALSE(state.follow.followingRecorder);
+    EXPECT_TRUE(state.follow.thirdPerson);
+    fake::advanceWorldGuard(ctx, 2);
+    EXPECT_EQ(std::get<Error>(clip()).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(view::setObserverPosition(ctx, guard, pose)).code, ErrorCode::StaleSession);
+    EXPECT_FALSE(fake::replayState(ctx).view.observer.has_value());
+    EXPECT_FALSE(fake::replayState(ctx).view.follow.followActive);
+}
+
+TEST(ViewBoundaryTest, ParticleVisibilityAndAgingCanBeReleasedAfterCapabilityLoss) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto guard = fake::advanceWorldGuard(ctx, 1);
+    ASSERT_TRUE(isOk(view::setParticlesHidden(ctx, guard, true)));
+    EXPECT_FALSE(fake::replayState(ctx).view.particleAgingPaused);
+    ASSERT_TRUE(isOk(view::setParticleAgingPaused(ctx, guard, true)));
+    fake::failNextReplayCall(ctx, "clearParticles", ErrorCode::Busy);
+    EXPECT_EQ(std::get<Error>(view::clearParticles(ctx, guard)).code, ErrorCode::Busy);
+    ASSERT_TRUE(isOk(view::clearParticles(ctx, guard)));
+    EXPECT_TRUE(fake::replayState(ctx).view.particlesHidden);
+    EXPECT_TRUE(fake::replayState(ctx).view.particleAgingPaused);
+    fake::setAllCapabilitiesAvailable(ctx, false);
+    ASSERT_TRUE(isOk(view::setParticlesHidden(ctx, guard, false)));
+    ASSERT_TRUE(isOk(view::setParticleAgingPaused(ctx, guard, false)));
+    EXPECT_FALSE(fake::replayState(ctx).view.particlesHidden);
+    EXPECT_FALSE(fake::replayState(ctx).view.particleAgingPaused);
+    EXPECT_EQ(std::get<Error>(view::setParticleAgingPaused(ctx, guard, true)).code, ErrorCode::Unavailable);
+}
+
+TEST(ViewBoundaryTest, ScreenPreviewAndEntityVisibilityCanBeClearedIndependently) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto stale = fake::advanceWorldGuard(ctx, 0);
+    const auto guard = fake::advanceWorldGuard(ctx, 0);
+    fake::setScreenState(ctx, {true, false, "inventory"});
+    EXPECT_FALSE(view::queryScreenState(ctx).isReplayPreview);
+    ASSERT_TRUE(isOk(view::setScreenPreviewActive(ctx, true)));
+    const auto screen = view::queryScreenState(ctx);
+    EXPECT_TRUE(screen.open);
+    EXPECT_TRUE(screen.isReplayPreview);
+    EXPECT_EQ(screen.screenName, "inventory");
+    EXPECT_EQ(std::get<Error>(view::setEntityVisibility(ctx, stale, 7, true)).code, ErrorCode::StaleSession);
+    ASSERT_TRUE(isOk(view::setEntityVisibility(ctx, guard, 7, false)));
+    ASSERT_TRUE(isOk(view::setEntityVisibility(ctx, guard, 8, true)));
+    const auto visibility = fake::replayState(ctx).view.entityVisibility;
+    EXPECT_FALSE(visibility.at(7));
+    EXPECT_TRUE(visibility.at(8));
+    ASSERT_TRUE(isOk(view::clearEntityVisibility(ctx)));
+    EXPECT_TRUE(fake::replayState(ctx).view.entityVisibility.empty());
+    const std::vector<std::pair<std::uint64_t, bool>> expected{
+        {7, false},
+        {8, true }
+    };
+    EXPECT_EQ(fake::traceEntityVisibility(ctx), expected);
+    EXPECT_TRUE(fake::replayState(ctx).screenPreviewActive);
+    ASSERT_TRUE(isOk(view::setScreenPreviewActive(ctx, false)));
+    EXPECT_FALSE(view::queryScreenState(ctx).isReplayPreview);
 }
 
 } // namespace

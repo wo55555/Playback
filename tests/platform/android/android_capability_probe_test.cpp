@@ -19,44 +19,59 @@ struct CapabilityCase {
 };
 
 constexpr CapabilityCase kCases[] = {
-    {"clientTick",                 &Snapshot::clientTick,      &Input::hasClientTickAnchors,       &Input::clientTickBound     },
-    {"launchReplayWorld",          &Snapshot::worldLaunch,     &Input::hasWorldLaunchAnchors,      &Input::worldLaunchBound    },
-    {"changeDimension",            &Snapshot::dimensionChange, &Input::hasDimensionChangeAnchors,  &Input::dimensionChangeBound},
-    {"injectSubChunk",             &Snapshot::chunkInjection,  &Input::hasSubChunkDirectAnchors,   &Input::chunkInjectionBound },
+    {"clientTick",                  &Snapshot::clientTick,         &Input::hasClientTickAnchors,      &Input::clientTickBound        },
+    {"launchReplayWorld",           &Snapshot::worldLaunch,        &Input::hasWorldLaunchAnchors,     &Input::worldLaunchBound       },
+    {"changeDimension",             &Snapshot::dimensionChange,    &Input::hasDimensionChangeAnchors, &Input::dimensionChangeBound   },
+    {"injectSubChunk",              &Snapshot::chunkInjection,     &Input::hasSubChunkDirectAnchors,  &Input::chunkInjectionBound    },
     {"writePersistentChunk",
      &Snapshot::persistentChunks,
      &Input::hasPersistentChunkAnchors,
-     &Input::persistentChunksBound                                                                                             },
-    {"captureLiveWorldSnapshot",   &Snapshot::worldSnapshot,   &Input::hasWorldSnapshotAnchors,    &Input::worldSnapshotBound  },
-    {"setCameraOverride",          &Snapshot::observerPose,    &Input::hasCoreCameraAnchors,       &Input::observerPoseBound   },
-    {"cameraRoll",                 &Snapshot::cameraRoll,      &Input::hasCameraRollAnchors,       &Input::cameraRollBound     },
-    {"hideParticles",              &Snapshot::hideParticles,   &Input::hasHideParticlesAnchors,    &Input::hideParticlesBound  },
-    {"solidSky",                   &Snapshot::solidSky,        &Input::hasSolidSkyAnchors,         &Input::solidSkyBound       },
-    {"seekFreeze",                 &Snapshot::seekFreeze,      &Input::hasSeekFreezeAnchors,       &Input::seekFreezeBound     },
-    {"setSubjectHidden",           &Snapshot::subjectHidden,   &Input::hasEntityRenderAnchors,     &Input::subjectHiddenBound  },
+     &Input::persistentChunksBound                                                                                                   },
+    {"captureLiveWorldSnapshot",    &Snapshot::worldSnapshot,      &Input::hasWorldSnapshotAnchors,   &Input::worldSnapshotBound     },
+    {"setCameraOverride",           &Snapshot::observerPose,       &Input::hasCoreCameraAnchors,      &Input::observerPoseBound      },
+    {"cameraRoll",                  &Snapshot::cameraRoll,         &Input::hasCameraRollAnchors,      &Input::cameraRollBound        },
+    {"hideParticles",               &Snapshot::hideParticles,      &Input::hasHideParticlesAnchors,   &Input::hideParticlesBound     },
+    {"solidSky",                    &Snapshot::solidSky,           &Input::hasSolidSkyAnchors,        &Input::solidSkyBound          },
+    {"seekFreeze",                  &Snapshot::seekFreeze,         &Input::hasSeekFreezeAnchors,      &Input::seekFreezeBound        },
+    {"setSubjectHidden",            &Snapshot::subjectHidden,      &Input::hasEntityRenderAnchors,    &Input::subjectHiddenBound     },
     {"resetEntityInterpolation",
      &Snapshot::entityInterpolation,
      &Input::hasEntityInterpolationAnchors,
-     &Input::entityInterpolationBound                                                                                          },
+     &Input::entityInterpolationBound                                                                                                },
     {"setObserverSkinAndHud",
      &Snapshot::observerSkinHud,
      &Input::hasObserverSkinHudAnchors,
-     &Input::observerSkinHudBound                                                                                              },
+     &Input::observerSkinHudBound                                                                                                    },
     {"setFirstPersonHandsVisible",
      &Snapshot::firstPersonHands,
      &Input::hasFirstPersonHandsAnchors,
-     &Input::firstPersonHandsBound                                                                                             },
-    {"mountResourcePacks",         &Snapshot::resourcePacks,   &Input::hasResourcePackRepoAnchors, &Input::resourcePacksBound  },
-    {"startCapture",               &Snapshot::fmodCapture,     &Input::hasFmodCaptureAnchors,      &Input::fmodCaptureBound    },
-    {"setExportClockOverride",     &Snapshot::exportClock,     &Input::hasExportClockAnchors,      &Input::exportClockBound    },
-    {"requestFrameCapture",        &Snapshot::screenPreview,   &Input::hasScreenPreviewAnchors,    &Input::screenPreviewBound  },
-    {"requestBlockPick",           &Snapshot::blockRaycast,    &Input::hasBlockRaycastAnchors,     &Input::blockRaycastBound   },
-    {"packetCapture",              &Snapshot::packetCapture,   &Input::hasPacketCaptureAnchors,    &Input::packetCaptureBound  },
-    {"packetCodec",                &Snapshot::packetCodec,     &Input::hasPacketCodecAnchors,      &Input::packetCodecBound    },
-    {"packEmbedding",              &Snapshot::packEmbedding,   &Input::hasPackEmbeddingAnchors,    &Input::packEmbeddingBound  },
-    {"asyncExport",                &Snapshot::asyncExport,     nullptr,                            &Input::asyncExportBound    },
+     &Input::firstPersonHandsBound                                                                                                   },
+    {"mountReplayArchivePacks",
+     &Snapshot::resourcePacks,
+     &Input::hasResourcePackRepoAnchors,
+     &Input::resourcePacksBound                                                                                                      },
+    {"startCapture",                &Snapshot::fmodCapture,        &Input::hasFmodCaptureAnchors,     &Input::fmodCaptureBound       },
+    {"setExportClockOverride",      &Snapshot::exportClock,        &Input::hasExportClockAnchors,     &Input::exportClockBound       },
+    {"requestFrameCapture",         &Snapshot::screenPreview,      &Input::hasScreenPreviewAnchors,   &Input::screenPreviewBound     },
+    {"requestBlockPick",            &Snapshot::blockRaycast,       &Input::hasBlockRaycastAnchors,    &Input::blockRaycastBound      },
+    {"packetCapture",               &Snapshot::packetCapture,      &Input::hasPacketCaptureAnchors,   &Input::packetCaptureBound     },
+    {"packetCodec",                 &Snapshot::packetCodec,        &Input::hasPacketCodecAnchors,     &Input::packetCodecBound       },
+    {"packEmbedding",               &Snapshot::packEmbedding,      &Input::hasPackEmbeddingAnchors,   &Input::packEmbeddingBound     },
+    {"asyncExport",                 &Snapshot::asyncExport,        nullptr,                           &Input::asyncExportBound       },
+    {"sendPacketToClient",          &Snapshot::packetReplay,       &Input::hasPacketReplayAnchors,    &Input::packetReplayBound      },
+    {"applyPersistentBlockUpdates",
+     &Snapshot::persistentBlocks,
+     &Input::hasPersistentBlockAnchors,
+     &Input::persistentBlocksBound                                                                                                   },
+    {"applyPersistentItemUpdate",
+     &Snapshot::persistentItems,
+     &Input::hasPersistentItemAnchors,
+     &Input::persistentItemsBound                                                                                                    },
+    {"playMemorySound",             &Snapshot::memoryAudio,        nullptr,                           &Input::memoryAudioBound       },
+    {"setListener",                 &Snapshot::nativeSpatialAudio, nullptr,                           &Input::nativeSpatialAudioBound},
+    {"setParticleAgingPaused",      &Snapshot::particleAging,      &Input::hasParticleAgingAnchors,   &Input::particleAgingBound     },
 };
-static_assert(std::size(kCases) == 24);
+static_assert(std::size(kCases) == 30);
 
 struct GateCase {
     bool Input::*         flag;
@@ -65,25 +80,30 @@ struct GateCase {
 };
 
 constexpr GateCase kHooks[] = {
-    {&Input::updateHooked,               &Snapshot::clientTick,      "ciUpdate"                    },
-    {&Input::levelTickHooked,            &Snapshot::clientTick,      "levelTick"                   },
-    {&Input::serverSubTickHooked,        &Snapshot::dimensionChange, "serverSubTick"               },
-    {&Input::loopbackSendHooked,         &Snapshot::dimensionChange, "loopbackSend"                },
-    {&Input::worldLaunchHooksInstalled,  &Snapshot::worldLaunch,     "worldLaunch"                 },
-    {&Input::cameraPosHooked,            &Snapshot::observerPose,    "cameraPos"                   },
-    {&Input::fovHooked,                  &Snapshot::observerPose,    "fov"                         },
-    {&Input::solidSkyHooked,             &Snapshot::solidSky,        "sceneClearPass/sky/clouds"   },
-    {&Input::seekFreezeHooked,           &Snapshot::seekFreeze,      "seekFreeze"                  },
-    {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,      "mcUpdateGraphics"            },
-    {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,   "entityRender3/5/6"           },
-    {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud, "containerKeepOpen"           },
-    {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,     "fmod"                        },
-    {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,     "exportClock/mcUpdateGraphics"},
-    {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,     "exportClock/mcUpdateGraphics"},
-    {&Input::updateHooked,               &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
-    {&Input::containerKeepOpenAvailable, &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
-    {&Input::loopbackSendHooked,         &Snapshot::packetCapture,   "loopbackSend"                },
-    {&Input::updateHooked,               &Snapshot::packEmbedding,   "ciUpdate"                    },
+    {&Input::updateHooked,               &Snapshot::clientTick,       "ciUpdate"                    },
+    {&Input::levelTickHooked,            &Snapshot::clientTick,       "levelTick"                   },
+    {&Input::serverSubTickHooked,        &Snapshot::dimensionChange,  "serverSubTick"               },
+    {&Input::loopbackSendHooked,         &Snapshot::dimensionChange,  "loopbackSend"                },
+    {&Input::worldLaunchHooksInstalled,  &Snapshot::worldLaunch,      "worldLaunch"                 },
+    {&Input::cameraPosHooked,            &Snapshot::observerPose,     "cameraPos"                   },
+    {&Input::fovHooked,                  &Snapshot::observerPose,     "fov"                         },
+    {&Input::solidSkyHooked,             &Snapshot::solidSky,         "sceneClearPass/sky/clouds"   },
+    {&Input::seekFreezeHooked,           &Snapshot::seekFreeze,       "seekFreeze"                  },
+    {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,       "mcUpdateGraphics"            },
+    {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,    "entityRender3/5/6"           },
+    {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud,  "containerKeepOpen"           },
+    {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,      "fmod"                        },
+    {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
+    {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
+    {&Input::updateHooked,               &Snapshot::screenPreview,    "ciUpdate/containerKeepOpen"  },
+    {&Input::containerKeepOpenAvailable, &Snapshot::screenPreview,    "ciUpdate/containerKeepOpen"  },
+    {&Input::loopbackSendHooked,         &Snapshot::packetCapture,    "loopbackSend"                },
+    {&Input::updateHooked,               &Snapshot::packEmbedding,    "ciUpdate"                    },
+    {&Input::updateHooked,               &Snapshot::packetReplay,     "ciUpdate"                    },
+    {&Input::createPacketHooked,         &Snapshot::packetReplay,     "createPacket"                },
+    {&Input::updateHooked,               &Snapshot::persistentBlocks, "ciUpdate"                    },
+    {&Input::updateHooked,               &Snapshot::persistentItems,  "ciUpdate"                    },
+    {&Input::particleTickHooked,         &Snapshot::particleAging,    "particleTick"                },
 };
 
 Input readyInput() {
@@ -104,6 +124,12 @@ Input readyInput() {
     input.packetCodecReady          = true;
     input.packEmbeddingReady        = true;
     input.asyncExportReady          = true;
+    input.packetReplayReady         = true;
+    input.persistentBlocksReady     = true;
+    input.persistentItemsReady      = true;
+    input.memoryAudioReady          = true;
+    input.nativeSpatialAudioReady   = true;
+    input.particleAgingReady        = true;
     for (const auto& item : kCases) {
         if (item.anchor) input.*item.anchor = true;
         input.*item.binding = true;
@@ -181,7 +207,8 @@ TEST(AndroidCapabilityProbeTest, AnchorsAloneNeverProveInstallation) {
     EXPECT_EQ(report.availableCount(), 0U);
     for (const auto& entry : report.entries) {
         EXPECT_TRUE(entry.resolved);
-        if (entry.primitive == "packetCodec" || entry.primitive == "asyncExport") {
+        if (entry.primitive == "packetCodec" || entry.primitive == "asyncExport" || entry.primitive == "playMemorySound"
+            || entry.primitive == "setListener") {
             EXPECT_TRUE(entry.installed);
             EXPECT_FALSE(entry.runtimeReady);
             continue;
@@ -242,12 +269,18 @@ TEST(AndroidCapabilityProbeTest, PrerequisitesPrecedeBindingAndPreserveMountErro
     EXPECT_FALSE(next.snapshot.exportClock.available);
 }
 
-TEST(AndroidCapabilityProbeTest, RecordingPrerequisitesAreIndependentOfBinding) {
+TEST(AndroidCapabilityProbeTest, RecordingAndReplayPrerequisitesAreIndependentOfBinding) {
     constexpr GateCase prerequisites[] = {
-        {&Input::packetCaptureReady, &Snapshot::packetCapture, "Packet capture not ready"       },
-        {&Input::packetCodecReady,   &Snapshot::packetCodec,   "Packet codec not ready"         },
-        {&Input::packEmbeddingReady, &Snapshot::packEmbedding, "Pack embedding not ready"       },
-        {&Input::asyncExportReady,   &Snapshot::asyncExport,   "Async export pipeline not ready"},
+        {&Input::packetCaptureReady,      &Snapshot::packetCapture,      "Packet capture not ready"         },
+        {&Input::packetCodecReady,        &Snapshot::packetCodec,        "Packet codec not ready"           },
+        {&Input::packEmbeddingReady,      &Snapshot::packEmbedding,      "Pack embedding not ready"         },
+        {&Input::asyncExportReady,        &Snapshot::asyncExport,        "Async export pipeline not ready"  },
+        {&Input::packetReplayReady,       &Snapshot::packetReplay,       "Packet replay not ready"          },
+        {&Input::persistentBlocksReady,   &Snapshot::persistentBlocks,   "Persistent block writes not ready"},
+        {&Input::persistentItemsReady,    &Snapshot::persistentItems,    "Persistent item writes not ready" },
+        {&Input::memoryAudioReady,        &Snapshot::memoryAudio,        "Memory audio not ready"           },
+        {&Input::nativeSpatialAudioReady, &Snapshot::nativeSpatialAudio, "Spatial audio not ready"          },
+        {&Input::particleAgingReady,      &Snapshot::particleAging,      "Particle aging not ready"         },
     };
     const Input defaults;
     for (const auto& item : prerequisites) {
@@ -369,7 +402,7 @@ TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLine
     const auto report                = mc::evaluateAndroidCapabilities(input);
     const auto text                  = mc::formatAndroidStartupReport(report);
     EXPECT_TRUE(text.find("version=1.26.60 majorLine=26.60 buildId=aabbccdd") != std::string::npos);
-    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=23") != std::string::npos);
+    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=29") != std::string::npos);
     EXPECT_TRUE(text.find("requestBlockPick") == std::string::npos);
     for (const auto& entry : report.entries) {
         if (entry.state.available) continue;

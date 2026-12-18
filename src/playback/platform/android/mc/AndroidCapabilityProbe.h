@@ -32,6 +32,12 @@ struct AndroidStartupProbeInput {
     bool        packetCodecReady{false};
     bool        packEmbeddingReady{false};
     bool        asyncExportReady{false};
+    bool        packetReplayReady{false};
+    bool        persistentBlocksReady{false};
+    bool        persistentItemsReady{false};
+    bool        memoryAudioReady{false};
+    bool        nativeSpatialAudioReady{false};
+    bool        particleAgingReady{false};
     std::string lastResourcePackMountError;
 
     bool hasClientTickAnchors{false};
@@ -57,6 +63,10 @@ struct AndroidStartupProbeInput {
     bool hasPacketCaptureAnchors{false};
     bool hasPacketCodecAnchors{false};
     bool hasPackEmbeddingAnchors{false};
+    bool hasPacketReplayAnchors{false};
+    bool hasPersistentBlockAnchors{false};
+    bool hasPersistentItemAnchors{false};
+    bool hasParticleAgingAnchors{false};
 
     bool updateHooked{false};
     bool levelTickHooked{false};
@@ -72,6 +82,8 @@ struct AndroidStartupProbeInput {
     bool containerKeepOpenAvailable{false};
     bool fmodHooksInstalled{false};
     bool exportClockHooksInstalled{false};
+    bool createPacketHooked{false};
+    bool particleTickHooked{false};
 
     // Set only when the provider routes the primitive to a working implementation.
     bool clientTickBound{false};
@@ -98,6 +110,12 @@ struct AndroidStartupProbeInput {
     bool packetCodecBound{false};
     bool packEmbeddingBound{false};
     bool asyncExportBound{false};
+    bool packetReplayBound{false};
+    bool persistentBlocksBound{false};
+    bool persistentItemsBound{false};
+    bool memoryAudioBound{false};
+    bool nativeSpatialAudioBound{false};
+    bool particleAgingBound{false};
 };
 
 struct AndroidCapabilityDiagnostic {

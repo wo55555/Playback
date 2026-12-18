@@ -2,7 +2,9 @@
 
 #include "playback/game/Client.h"
 #include "playback/game/Render.h"
+#include "playback/ports/IGameRuntime.h"
 #include "playback/ports/NativeRecordingPorts.h"
+#include "playback/ports/NativeReplayPorts.h"
 
 namespace playback::platform::windows::mc {
 
@@ -22,6 +24,17 @@ struct WindowsRecordingBindings {
 
 void attachWindowsBindings(game::Context&, WindowsRecordingBindings);
 void detachWindowsBindings(game::Context&);
+
+// Borrowed from the replay host. Quiesce producers before detaching on the game thread.
+struct WindowsReplayBindings {
+    ports::IGameRuntime*                       runtime{nullptr};
+    ports::NativeReplayPorts                   replayPorts{};
+    std::function<void(std::function<void()>)> enqueueGameThread;
+    std::function<bool()>                      isOnGameThread;
+};
+
+void attachWindowsReplayBindings(game::Context&, WindowsReplayBindings);
+void detachWindowsReplayBindings(game::Context&);
 
 // Called by the existing event sources. The caller owns all views until dispatch returns.
 void dispatchClientTick(game::Context&, const game::TickSample&);

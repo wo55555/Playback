@@ -23,7 +23,32 @@ struct AudioReceipt {
     Error         error{};
 };
 
+struct AudioListenerData {
+    float x{0.0f};
+    float y{0.0f};
+    float z{0.0f};
+    bool  valid{false};
+    bool  followingRecorder{false};
+};
+
+struct MemorySoundPlayRequest {
+    std::string               soundName;
+    std::uint64_t             contentHash{0};
+    bool                      is3D{false};
+    float                     minDistance{0.0f};
+    float                     maxDistance{0.0f};
+    float                     volume{1.0f};
+    float                     pitch{1.0f};
+    bool                      useLegacyMaxDistance{false};
+    bool                      isTTS{false};
+    std::vector<std::uint8_t> bytes;
+};
+
 namespace audio {
+
+[[nodiscard]] Status setListener(Context&, const AudioListenerData& listener);
+[[nodiscard]] Status playMemorySound(Context&, const MemorySoundPlayRequest& request);
+[[nodiscard]] Status clearMemorySoundCache(Context&);
 
 // Audio control thread except thread-safe pending counts. The capture worker transfers owned
 // chunks in sequence with steady timestamps. Stop closes production idempotently. After the last

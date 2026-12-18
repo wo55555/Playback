@@ -118,6 +118,12 @@ struct CapabilitySnapshot {
     CapabilityState packetCodec;
     CapabilityState packEmbedding;
     CapabilityState asyncExport;
+    CapabilityState packetReplay;
+    CapabilityState persistentBlocks;
+    CapabilityState persistentItems;
+    CapabilityState memoryAudio;
+    CapabilityState nativeSpatialAudio;
+    CapabilityState particleAging;
 };
 
 struct StoragePaths {
@@ -125,6 +131,16 @@ struct StoragePaths {
     std::string replays;
     std::string cache;
     std::string config;
+    std::string worldsRoot{};
+};
+
+struct ReplayResourcePackStatusData {
+    bool          hasServerPacks{false};
+    bool          disabledByUser{false};
+    bool          loaded{false};
+    std::uint32_t mountedCount{0};
+    std::uint32_t failedCount{0};
+    std::string   error;
 };
 
 struct ResourcePackEntry {
@@ -158,6 +174,8 @@ void                               log(Context&, LogLevel level, std::string_vie
 [[nodiscard]] Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context&);
 [[nodiscard]] Result<ResourcePackMountReport> mountResourcePacks(Context&, const std::vector<ResourcePackEntry>& packs);
 [[nodiscard]] Status                          unmountResourcePacks(Context&);
+[[nodiscard]] Status                          mountReplayArchivePacks(Context&, std::string_view replayFilePath);
+[[nodiscard]] ReplayResourcePackStatusData    replayResourcePackStatus(Context&);
 
 // Paths are UTF-8. The detached export owns its worker and can outlive the context.
 struct PackExportOutput {

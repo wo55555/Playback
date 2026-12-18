@@ -30,6 +30,19 @@ struct SessionState {
     bool                     clientAvailable{false};
     bool                     readyToRender{false};
     bool                     hasDimensionHeightRange{false};
+    std::string              levelId{};
+    bool                     leaveDone{false};
+};
+
+struct ReplayIsolationState {
+    bool active{false};
+    bool joined{false};
+    bool suppressServerSubTick{false};
+};
+
+struct SubChunkRequestBatch {
+    std::uint64_t            totalCount{0};
+    std::vector<std::string> payloads;
 };
 
 struct TickSample {
@@ -89,13 +102,19 @@ namespace client {
 // even on failure. Refresh before notifying session changes and after mount changes.
 // A successful probe reopens a released, settled context with a fresh generation. Old
 // tickets, guards and callbacks must never be accepted by that generation.
-[[nodiscard]] Status             probeStartup(Context&);
-[[nodiscard]] CapabilitySnapshot capabilitySnapshot(Context&);
-[[nodiscard]] Status             refreshCapabilities(Context&, RefreshReason reason);
-[[nodiscard]] SessionState       sessionState(Context&);
-[[nodiscard]] Status             setPacketCaptureEnabled(Context&, bool enabled);
-[[nodiscard]] Status             setCapturePaused(Context&, bool paused);
-[[nodiscard]] Status             setReplayIsolation(Context&, bool enabled);
+[[nodiscard]] Status                       probeStartup(Context&);
+[[nodiscard]] CapabilitySnapshot           capabilitySnapshot(Context&);
+[[nodiscard]] Status                       refreshCapabilities(Context&, RefreshReason reason);
+[[nodiscard]] SessionState                 sessionState(Context&);
+[[nodiscard]] Status                       setPacketCaptureEnabled(Context&, bool enabled);
+[[nodiscard]] Status                       setCapturePaused(Context&, bool paused);
+[[nodiscard]] Status                       setReplayIsolation(Context&, bool enabled);
+[[nodiscard]] Status                       setReplayIsolationState(Context&, const ReplayIsolationState& state);
+[[nodiscard]] Status                       setSimulationPaused(Context&, bool paused);
+[[nodiscard]] Status                       setSimulationTimeScale(Context&, float scale);
+[[nodiscard]] Status                       setLevelSimPaused(Context&, bool paused);
+[[nodiscard]] Status                       setExportTimelineActive(Context&, bool active);
+[[nodiscard]] Result<SubChunkRequestBatch> takeSubChunkRequests(Context&);
 
 // Successful installation owns the callbacks. Detach closes admission; quiesce outside callbacks
 // and without their locks before destroying captured targets. Both shutdown steps are idempotent.

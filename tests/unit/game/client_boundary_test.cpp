@@ -280,5 +280,117 @@ TEST(ClientBoundaryTest, OnlyCurrentGuardCanDeliverPackets) {
     EXPECT_EQ(fake::sentPacketCount(ctx), 1u);
 }
 
+TEST(ClientBoundaryTest, ReplayIsolationAndSimulationControlsStayIndependent) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    ASSERT_TRUE(isOk(client::setReplayIsolationState(ctx, {true, false, true})));
+    const auto joining = fake::replayState(ctx).isolation;
+    EXPECT_TRUE(joining.active);
+    EXPECT_FALSE(joining.joined);
+    EXPECT_TRUE(joining.suppressServerSubTick);
+    EXPECT_TRUE(fake::recordingState(ctx).replayIsolation);
+    ASSERT_TRUE(isOk(client::setReplayIsolationState(ctx, {true, true, false})));
+    ASSERT_TRUE(isOk(client::setSimulationPaused(ctx, true)));
+    ASSERT_TRUE(isOk(client::setSimulationTimeScale(ctx, 0.25f)));
+    EXPECT_EQ(std::get<Error>(client::setSimulationTimeScale(ctx, -1.0f)).code, ErrorCode::InvalidArgument);
+    ASSERT_TRUE(isOk(client::setExportTimelineActive(ctx, true)));
+    const auto state = fake::replayState(ctx);
+    EXPECT_TRUE(state.isolation.active);
+    EXPECT_TRUE(state.isolation.joined);
+    EXPECT_FALSE(state.isolation.suppressServerSubTick);
+    EXPECT_TRUE(state.simulationPaused);
+    EXPECT_FLOAT_EQ(state.simulationTimeScale, 0.25f);
+    EXPECT_FALSE(state.levelSimPaused);
+    EXPECT_TRUE(state.exportTimelineActive);
+    ASSERT_TRUE(isOk(client::setLevelSimPaused(ctx, true)));
+    ASSERT_TRUE(isOk(client::setSimulationPaused(ctx, false)));
+    EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
+    EXPECT_FALSE(fake::replayState(ctx).simulationPaused);
+    fake::setAllCapabilitiesAvailable(ctx, false);
+    ASSERT_TRUE(isOk(client::setReplayIsolationState(ctx, {})));
+    ASSERT_TRUE(isOk(client::setLevelSimPaused(ctx, false)));
+    ASSERT_TRUE(isOk(client::setSimulationTimeScale(ctx, 1.0f)));
+    ASSERT_TRUE(isOk(client::setExportTimelineActive(ctx, false)));
+    EXPECT_FALSE(fake::recordingState(ctx).replayIsolation);
+    EXPECT_FALSE(fake::replayState(ctx).exportTimelineActive);
+}
+
+TEST(ClientBoundaryTest, TakingSubChunkRequestsTransfersOnlyThePendingBatch) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const std::string payload("a\0b", 3);
+    fake::pushSubChunkRequest(ctx, payload);
+    fake::pushSubChunkRequest(ctx, "second");
+    fake::failNextReplayCall(ctx, "takeSubChunkRequests", ErrorCode::Busy);
+    EXPECT_EQ(std::get<Error>(client::takeSubChunkRequests(ctx)).code, ErrorCode::Busy);
+    const auto batch = std::get<SubChunkRequestBatch>(client::takeSubChunkRequests(ctx));
+    const auto empty = std::get<SubChunkRequestBatch>(client::takeSubChunkRequests(ctx));
+    EXPECT_EQ(empty.totalCount, 0u);
+    EXPECT_TRUE(empty.payloads.empty());
+    fake::pushSubChunkRequest(ctx, "next");
+    const auto next = std::get<SubChunkRequestBatch>(client::takeSubChunkRequests(ctx));
+    EXPECT_EQ(next.totalCount, 1u);
+    EXPECT_EQ(next.payloads, std::vector<std::string>{"next"});
+    EXPECT_EQ(batch.totalCount, 2u);
+    EXPECT_EQ(batch.payloads, (std::vector<std::string>{payload, "second"}));
+}
+
+TEST(ClientBoundaryTest, PacketReplayTracesOnlyAcceptedOwnedBytes) {
+    fake::ScopedFakeContext ctx;
+    const auto              stale = fake::advanceWorldGuard(ctx, 1);
+    const auto              guard = fake::advanceWorldGuard(ctx, 1);
+    std::uint8_t            bytes[]{65, 0, 66};
+    auto send = [&](WorldGuard target) { return client::sendPacketToClient(ctx, target, 37, bytes, sizeof(bytes)); };
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    auto caps                   = client::capabilitySnapshot(ctx);
+    caps.packetReplay.available = false;
+    fake::setCapabilities(ctx, caps);
+    EXPECT_EQ(std::get<Error>(send(guard)).code, ErrorCode::Unavailable);
+    caps.packetReplay.available = true;
+    fake::setCapabilities(ctx, caps);
+    EXPECT_EQ(std::get<Error>(send(stale)).code, ErrorCode::StaleSession);
+    ASSERT_TRUE(isOk(send(guard)));
+    bytes[0]        = 0;
+    const auto sent = fake::traceSentPackets(ctx);
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(sent.front().guard, guard);
+    EXPECT_EQ(sent.front().packetId, 37u);
+    EXPECT_EQ(sent.front().payload, std::string("A\0B", 3));
+    EXPECT_EQ(fake::sentPacketCount(ctx), 1u);
+}
+
+TEST(ClientBoundaryTest, ReplayArchiveReportsMountFailuresAndWorldLocation) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    StoragePaths paths;
+    paths.worldsRoot = "storage/worlds";
+    fake::setStoragePaths(ctx, paths);
+    EXPECT_EQ(std::get<StoragePaths>(system::storagePaths(ctx)).worldsRoot, paths.worldsRoot);
+    auto session      = client::sessionState(ctx);
+    session.levelId   = "replay-level";
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+    EXPECT_EQ(client::sessionState(ctx).levelId, session.levelId);
+    EXPECT_TRUE(client::sessionState(ctx).leaveDone);
+    fake::setReplayResourcePackStatus(ctx, {true, false, false, 1, 1, "missing pack"});
+    const auto failure = std::get<Error>(system::mountReplayArchivePacks(ctx, "partial.zip"));
+    EXPECT_EQ(failure.code, ErrorCode::Failed);
+    EXPECT_EQ(failure.reason, "missing pack");
+    const auto partial = system::replayResourcePackStatus(ctx);
+    EXPECT_FALSE(partial.loaded);
+    EXPECT_EQ(partial.failedCount, 1u);
+    EXPECT_EQ(partial.error, failure.reason);
+    fake::setReplayResourcePackStatus(ctx, {true, false, true, 2, 0, {}});
+    ASSERT_TRUE(isOk(system::mountReplayArchivePacks(ctx, "complete.zip")));
+    EXPECT_EQ(fake::replayState(ctx).archivePath, "complete.zip");
+    const auto mounted = system::replayResourcePackStatus(ctx);
+    EXPECT_TRUE(mounted.hasServerPacks);
+    EXPECT_FALSE(mounted.disabledByUser);
+    EXPECT_TRUE(mounted.loaded);
+    EXPECT_EQ(mounted.mountedCount, 2u);
+    EXPECT_EQ(mounted.failedCount, 0u);
+    EXPECT_TRUE(mounted.error.empty());
+}
+
 } // namespace
 } // namespace playback::game

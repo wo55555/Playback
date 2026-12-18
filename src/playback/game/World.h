@@ -11,6 +11,15 @@ struct LaunchWorldRequest {
     std::string  levelId;
     std::int32_t initialDimensionId{0};
     bool         usePersistentChunks{false};
+    std::string  replayFilePath{};
+    std::int32_t spawnX{0};
+    std::int32_t spawnY{80};
+    std::int32_t spawnZ{0};
+    std::int32_t worldTime{1000};
+    std::int64_t seed{0};
+    bool         voidGenerator{true};
+    std::int32_t networkVersion{0};
+    bool         enableServerResourcePacks{false};
 };
 
 struct DimensionChangeRequest {
@@ -220,6 +229,32 @@ struct RecordingTickDeltaData {
 
 namespace world {
 
+enum class LaunchWorldOutcome : std::uint8_t { Idle, Pending, Ready, Failed };
+struct LaunchWorldStatus {
+    LaunchWorldOutcome outcome{LaunchWorldOutcome::Idle};
+    std::string        error;
+    std::string        levelId;
+};
+
+struct DimensionChangeStatus {
+    bool          pending{false};
+    bool          completed{false};
+    bool          failed{false};
+    bool          waitingForAck{false};
+    std::uint64_t generation{0};
+    std::int32_t  targetDimensionId{0};
+    std::string   error;
+};
+
+enum class ChunkDrainStatus : std::uint8_t {
+    Idle,
+    Completed,
+    CompletedYieldOneTick,
+    StreamingContinue,
+    HoldsReplay,
+    Failed
+};
+
 // Live reads validate the current guard. Cleanup and cache operations remain usable after world leave.
 [[nodiscard]] Status beginRecordingSession(Context&, const RecordingSessionInfo& session);
 [[nodiscard]] Status endRecordingSession(Context&, RecordingStopKind kind);
@@ -269,9 +304,42 @@ stepRotationWorldSnapshot(Context&, WorldGuard guard, const WorldSnapshotStepReq
 // Game thread only. Requests borrow arguments for the call; snapshots own all data.
 // Launch and dimension change acknowledge admission. Wait for the ready session and use its
 // new guard before accessing the world. Guarded operations fail before touching a stale world.
-[[nodiscard]] Status launchReplayWorld(Context&, const LaunchWorldRequest& request);
-[[nodiscard]] Status leaveReplayWorld(Context&, WorldGuard guard);
-[[nodiscard]] Status changeDimension(Context&, WorldGuard guard, const DimensionChangeRequest& request);
+[[nodiscard]] Status                launchReplayWorld(Context&, const LaunchWorldRequest& request);
+[[nodiscard]] LaunchWorldStatus     launchWorldStatus(Context&);
+[[nodiscard]] Status                cancelWorldLaunch(Context&);
+[[nodiscard]] Status                deleteReplayWorld(Context&, std::string_view levelId);
+[[nodiscard]] Status                leaveReplayWorld(Context&, WorldGuard guard);
+[[nodiscard]] Status                changeDimension(Context&, WorldGuard guard, const DimensionChangeRequest& request);
+[[nodiscard]] DimensionChangeStatus dimensionChangeStatus(Context&);
+[[nodiscard]] Status                retryDimensionChangeAck(Context&, WorldGuard guard);
+[[nodiscard]] Status                cancelDimensionChange(Context&);
+
+[[nodiscard]] Status applyPersistentBlockUpdates(
+    Context&,
+    WorldGuard                                    guard,
+    std::int32_t                                  dimensionId,
+    const std::vector<PersistentBlockUpdateData>& updates
+);
+[[nodiscard]] Status
+applyPersistentItemUpdate(Context&, WorldGuard guard, std::int32_t dimensionId, const PersistentItemUpdateData& update);
+[[nodiscard]] Status applyEntityMoveSample(Context&, WorldGuard guard, const EntityMoveSampleData& sample);
+[[nodiscard]] Status enqueueNativeSubChunkInjection(
+    Context&,
+    WorldGuard                        guard,
+    std::int32_t                      dimensionId,
+    std::vector<SerializedPacketData> packets,
+    bool                              isSnapshot
+);
+[[nodiscard]] ChunkDrainStatus
+                   drainNativeChunkInjection(Context&, std::optional<std::int64_t> deadlineSteadyNs, bool isExportSeek);
+[[nodiscard]] bool chunkInjectionHoldsReplay(Context&);
+[[nodiscard]] bool isChunkInjectionSettled(Context&);
+[[nodiscard]] Status flushNativeLandingChunks(Context&, WorldGuard guard);
+[[nodiscard]] Status cancelNativeChunkInjection(Context&);
+[[nodiscard]] Status resetReplayWorldState(Context&);
+[[nodiscard]] Status holdItemUseBetweenTicks(Context&, WorldGuard guard);
+[[nodiscard]] Status setSeekBulkCatchUp(Context&, bool active);
+
 [[nodiscard]] Status injectSubChunk(Context&, WorldGuard guard, const SubChunkPayload& payload);
 [[nodiscard]] Status notifySubChunkRequestManager(
     Context&,

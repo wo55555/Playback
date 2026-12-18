@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/game/Audio.h"
 #include "playback/game/Client.h"
 #include "playback/game/Render.h"
 
@@ -13,6 +14,11 @@ struct AndroidProviderCallbacks {
     // The argument is the frame index. Return false only if no receipt will be delivered.
     std::function<bool(std::uint64_t, std::function<void(game::FrameCaptureReceipt)>)> requestThumbnailCapture;
     std::function<bool()>                                                              hasPacketCodec;
+    // The default Android bindings share one memory sound cache for this attachment.
+    std::function<bool()>                                     hasMemoryAudio{};
+    std::function<bool(const game::MemorySoundPlayRequest&)>  playMemorySound{};
+    std::function<void()>                                     clearMemorySoundCache{};
+    std::function<std::optional<std::int64_t>(std::uint64_t)> resolveActorUniqueId{};
 };
 
 void attachAndroidBindings(game::Context&, AndroidProviderCallbacks);

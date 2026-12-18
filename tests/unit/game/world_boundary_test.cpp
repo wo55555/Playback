@@ -385,5 +385,201 @@ TEST(WorldBoundaryTest, StaleReadsDoNotConsumeInjectedRecordingFailure) {
     EXPECT_TRUE(isOk(world::endRecordingSession(ctx, RecordingStopKind::Aborted)));
 }
 
+TEST(WorldBoundaryTest, ReplayLaunchPreservesSettingsAndProtectsActiveLevelFromDeletion) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    fake::setPersistentCodecReady(ctx, true);
+    const LaunchWorldRequest
+        request{"ridge", "level", 1, true, "ridge.zip", -5, 64, 12, 9000, -12345678901LL, false, 777, true};
+    ASSERT_TRUE(isOk(world::launchReplayWorld(ctx, request)));
+    const auto saved = fake::replayState(ctx).launchRequest;
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_EQ(saved->worldName, request.worldName);
+    EXPECT_EQ(saved->levelId, request.levelId);
+    EXPECT_EQ(saved->initialDimensionId, request.initialDimensionId);
+    EXPECT_TRUE(saved->usePersistentChunks);
+    EXPECT_EQ(saved->replayFilePath, request.replayFilePath);
+    EXPECT_EQ(saved->spawnX, request.spawnX);
+    EXPECT_EQ(saved->spawnY, request.spawnY);
+    EXPECT_EQ(saved->spawnZ, request.spawnZ);
+    EXPECT_EQ(saved->worldTime, request.worldTime);
+    EXPECT_EQ(saved->seed, request.seed);
+    EXPECT_FALSE(saved->voidGenerator);
+    EXPECT_EQ(saved->networkVersion, request.networkVersion);
+    EXPECT_TRUE(saved->enableServerResourcePacks);
+    const auto pending = world::launchWorldStatus(ctx);
+    EXPECT_EQ(pending.outcome, world::LaunchWorldOutcome::Pending);
+    EXPECT_EQ(pending.levelId, request.levelId);
+    fake::setLaunchWorldStatus(ctx, {world::LaunchWorldOutcome::Failed, "load failed", request.levelId});
+    EXPECT_EQ(world::launchWorldStatus(ctx).outcome, world::LaunchWorldOutcome::Failed);
+    EXPECT_EQ(world::launchWorldStatus(ctx).error, "load failed");
+    ASSERT_TRUE(isOk(world::cancelWorldLaunch(ctx)));
+    EXPECT_EQ(world::launchWorldStatus(ctx).outcome, world::LaunchWorldOutcome::Idle);
+    ASSERT_TRUE(isOk(world::launchReplayWorld(ctx, request)));
+    fake::setLaunchWorldStatus(ctx, {world::LaunchWorldOutcome::Ready, {}, request.levelId});
+    EXPECT_EQ(world::launchWorldStatus(ctx).outcome, world::LaunchWorldOutcome::Ready);
+    const auto guard   = fake::advanceWorldGuard(ctx, 1);
+    auto       session = client::sessionState(ctx);
+    session.levelId    = request.levelId;
+    session.inWorld    = true;
+    fake::setSessionState(ctx, session);
+    EXPECT_EQ(std::get<Error>(world::deleteReplayWorld(ctx, request.levelId)).code, ErrorCode::Busy);
+    ASSERT_TRUE(isOk(world::leaveReplayWorld(ctx, guard)));
+    EXPECT_TRUE(client::sessionState(ctx).leaveDone);
+    ASSERT_TRUE(isOk(world::deleteReplayWorld(ctx, request.levelId)));
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{request.levelId});
+}
+
+TEST(WorldBoundaryTest, DimensionAckRetryRequiresCurrentGuardAndCancellationKeepsGeneration) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto                   stale = fake::advanceWorldGuard(ctx, 0);
+    const auto                   guard = fake::advanceWorldGuard(ctx, 0);
+    const DimensionChangeRequest request{
+        2,
+        {4, 72, -3}
+    };
+    ASSERT_TRUE(isOk(world::changeDimension(ctx, guard, request)));
+    const auto saved = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_FLOAT_EQ(saved->spawnPos.z, request.spawnPos.z);
+    auto pending = world::dimensionChangeStatus(ctx);
+    EXPECT_TRUE(pending.pending);
+    EXPECT_FALSE(pending.completed);
+    EXPECT_EQ(pending.targetDimensionId, request.targetDimensionId);
+    pending.waitingForAck = true;
+    fake::setDimensionChangeStatus(ctx, pending);
+    EXPECT_EQ(std::get<Error>(world::retryDimensionChangeAck(ctx, stale)).code, ErrorCode::StaleSession);
+    EXPECT_TRUE(world::dimensionChangeStatus(ctx).waitingForAck);
+    EXPECT_TRUE(client::sessionState(ctx).waitingForDimensionAck);
+    ASSERT_TRUE(isOk(world::retryDimensionChangeAck(ctx, guard)));
+    EXPECT_FALSE(world::dimensionChangeStatus(ctx).waitingForAck);
+    EXPECT_FALSE(client::sessionState(ctx).waitingForDimensionAck);
+    fake::setDimensionChangeStatus(ctx, pending);
+    ASSERT_TRUE(isOk(world::cancelDimensionChange(ctx)));
+    const auto cancelled = world::dimensionChangeStatus(ctx);
+    EXPECT_FALSE(cancelled.pending);
+    EXPECT_FALSE(cancelled.waitingForAck);
+    EXPECT_FALSE(client::sessionState(ctx).waitingForDimensionAck);
+    EXPECT_EQ(cancelled.generation, pending.generation);
+    ASSERT_TRUE(isOk(world::changeDimension(ctx, guard, request)));
+    EXPECT_GT(world::dimensionChangeStatus(ctx).generation, pending.generation);
+}
+
+TEST(WorldBoundaryTest, ReplayUpdatesTraceOnlyCurrentWorldWrites) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto                                   stale = fake::advanceWorldGuard(ctx, 1);
+    const auto                                   guard = fake::advanceWorldGuard(ctx, 1);
+    const std::vector<PersistentBlockUpdateData> blocks{
+        {1,  2, 3, 0, "first" },
+        {-4, 5, 6, 1, "second"}
+    };
+    const PersistentItemUpdateData item{17, 82, PersistentItemSlotKind::Offhand, true, "item"};
+    const EntityMoveSampleData     move{17, 1, 72, -4, 15, 30, 40, 35, true, false};
+    EXPECT_EQ(std::get<Error>(world::applyPersistentBlockUpdates(ctx, stale, 1, blocks)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(world::applyPersistentItemUpdate(ctx, stale, 1, item)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(world::applyEntityMoveSample(ctx, stale, move)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(
+        std::get<Error>(world::applyPersistentBlockUpdates(ctx, guard, 2, blocks)).code,
+        ErrorCode::InvalidArgument
+    );
+    EXPECT_EQ(std::get<Error>(world::applyPersistentItemUpdate(ctx, guard, 2, item)).code, ErrorCode::InvalidArgument);
+    ASSERT_TRUE(isOk(world::applyPersistentBlockUpdates(ctx, guard, 1, blocks)));
+    ASSERT_TRUE(isOk(world::applyPersistentItemUpdate(ctx, guard, 1, item)));
+    ASSERT_TRUE(isOk(world::applyEntityMoveSample(ctx, guard, move)));
+    const auto written = fake::tracePersistentBlocks(ctx);
+    ASSERT_EQ(written.size(), 2u);
+    EXPECT_EQ(written.front().blockNbt, "first");
+    EXPECT_EQ(written.back().blockNbt, "second");
+    EXPECT_EQ(written.back().layer, 1u);
+    const auto items = fake::tracePersistentItems(ctx);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items.front().actorRuntimeId, item.actorRuntimeId);
+    EXPECT_EQ(items.front().slot, item.slot);
+    EXPECT_EQ(items.front().itemNbt, item.itemNbt);
+    const auto moves = fake::traceEntityMoves(ctx);
+    ASSERT_EQ(moves.size(), 1u);
+    EXPECT_EQ(moves.front().actorUniqueId, move.actorUniqueId);
+    EXPECT_FLOAT_EQ(moves.front().headYaw, move.headYaw);
+    EXPECT_TRUE(moves.front().onGround);
+}
+
+TEST(WorldBoundaryTest, NativeChunkDrainHoldsStreamsAndCompletesOnce) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto                              guard = fake::advanceWorldGuard(ctx, 1);
+    const std::vector<SerializedPacketData> packets{
+        {9, "first", 3},
+        {10, "second"}
+    };
+    ASSERT_TRUE(isOk(world::enqueueNativeSubChunkInjection(ctx, guard, 1, packets, true)));
+    const auto batches = fake::traceNativeChunks(ctx);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches.front().guard, guard);
+    EXPECT_TRUE(batches.front().isSnapshot);
+    ASSERT_EQ(batches.front().packets.size(), 2u);
+    EXPECT_EQ(batches.front().packets.front().serializationMode, 3u);
+    EXPECT_EQ(batches.front().packets.back().payload, "second");
+    EXPECT_FALSE(world::isChunkInjectionSettled(ctx));
+    fake::setChunkDrainStatus(ctx, world::ChunkDrainStatus::HoldsReplay);
+    EXPECT_EQ(world::drainNativeChunkInjection(ctx, 123, true), world::ChunkDrainStatus::HoldsReplay);
+    EXPECT_TRUE(world::chunkInjectionHoldsReplay(ctx));
+    EXPECT_EQ(fake::replayState(ctx).deadlineSteadyNs, 123);
+    EXPECT_TRUE(fake::replayState(ctx).isExportSeek);
+    fake::setChunkDrainStatus(ctx, world::ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(world::drainNativeChunkInjection(ctx, std::nullopt, false), world::ChunkDrainStatus::StreamingContinue);
+    EXPECT_FALSE(world::chunkInjectionHoldsReplay(ctx));
+    EXPECT_FALSE(world::isChunkInjectionSettled(ctx));
+    EXPECT_EQ(fake::injectedSubChunkCount(ctx), 0u);
+    fake::setChunkDrainStatus(ctx, world::ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(
+        world::drainNativeChunkInjection(ctx, std::nullopt, false),
+        world::ChunkDrainStatus::CompletedYieldOneTick
+    );
+    EXPECT_TRUE(world::isChunkInjectionSettled(ctx));
+    EXPECT_EQ(world::drainNativeChunkInjection(ctx, std::nullopt, false), world::ChunkDrainStatus::Idle);
+    EXPECT_EQ(fake::injectedSubChunkCount(ctx), 2u);
+}
+
+TEST(WorldBoundaryTest, LandingFlushCommitsWhileCancelAndResetDiscardQueuedChunks) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto stale   = fake::advanceWorldGuard(ctx, 1);
+    const auto guard   = fake::advanceWorldGuard(ctx, 1);
+    auto       enqueue = [&] {
+        return world::enqueueNativeSubChunkInjection(
+            ctx,
+            guard,
+            1,
+            {
+                {9, "chunk"}
+        },
+            false
+        );
+    };
+    ASSERT_TRUE(isOk(enqueue()));
+    EXPECT_EQ(std::get<Error>(world::flushNativeLandingChunks(ctx, stale)).code, ErrorCode::StaleSession);
+    EXPECT_FALSE(world::isChunkInjectionSettled(ctx));
+    ASSERT_TRUE(isOk(world::flushNativeLandingChunks(ctx, guard)));
+    EXPECT_TRUE(world::isChunkInjectionSettled(ctx));
+    EXPECT_EQ(fake::injectedSubChunkCount(ctx), 1u);
+    ASSERT_TRUE(isOk(enqueue()));
+    fake::failNextReplayCall(ctx, "drainNativeChunkInjection");
+    EXPECT_EQ(world::drainNativeChunkInjection(ctx, std::nullopt, false), world::ChunkDrainStatus::Failed);
+    EXPECT_FALSE(world::isChunkInjectionSettled(ctx));
+    ASSERT_TRUE(isOk(world::cancelNativeChunkInjection(ctx)));
+    EXPECT_TRUE(world::isChunkInjectionSettled(ctx));
+    ASSERT_TRUE(isOk(enqueue()));
+    EXPECT_EQ(std::get<Error>(world::holdItemUseBetweenTicks(ctx, stale)).code, ErrorCode::StaleSession);
+    ASSERT_TRUE(isOk(world::holdItemUseBetweenTicks(ctx, guard)));
+    ASSERT_TRUE(isOk(world::setSeekBulkCatchUp(ctx, true)));
+    EXPECT_TRUE(fake::replayState(ctx).seekBulkCatchUp);
+    ASSERT_TRUE(isOk(world::resetReplayWorldState(ctx)));
+    EXPECT_FALSE(fake::replayState(ctx).seekBulkCatchUp);
+    EXPECT_TRUE(world::isChunkInjectionSettled(ctx));
+    EXPECT_EQ(fake::injectedSubChunkCount(ctx), 1u);
+}
+
 } // namespace
 } // namespace playback::game

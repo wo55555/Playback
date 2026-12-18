@@ -7,6 +7,7 @@
 #include "playback/game/View.h"
 #include "playback/game/World.h"
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -51,6 +52,65 @@ void       setLiveActors(Context&, std::vector<LiveActorSnapshot>);
 void setNextBlockPickResult(Context&, BlockPickResult);
 void setMountFailures(Context&, std::vector<Error>);
 void setPersistentCodecReady(Context&, bool);
+
+struct SentPacket {
+    std::uint32_t packetId{};
+    std::string   payload;
+    WorldGuard    guard{};
+};
+struct NativeChunkBatch {
+    WorldGuard                        guard{};
+    std::vector<SerializedPacketData> packets;
+    bool                              isSnapshot{};
+};
+struct ReplayViewState {
+    std::optional<CameraPose>     observer;
+    FollowPresentationState       follow;
+    bool                          thirdPerson{};
+    bool                          particlesHidden{};
+    bool                          particleAgingPaused{};
+    std::map<std::uint64_t, bool> entityVisibility;
+};
+struct ReplayState {
+    ReplayIsolationState                               isolation;
+    bool                                               simulationPaused{};
+    float                                              simulationTimeScale{1.0f};
+    bool                                               levelSimPaused{};
+    bool                                               exportTimelineActive{};
+    bool                                               seekBulkCatchUp{};
+    bool                                               screenPreviewActive{};
+    std::string                                        archivePath;
+    std::optional<LaunchWorldRequest>                  launchRequest;
+    std::optional<DimensionChangeRequest>              dimensionRequest;
+    std::vector<std::string>                           deletedLevels;
+    std::optional<std::int64_t>                        deadlineSteadyNs;
+    bool                                               isExportSeek{};
+    ReplayViewState                                    view;
+    AudioListenerData                                  listener;
+    std::map<std::uint64_t, std::vector<std::uint8_t>> memorySoundCache;
+};
+ReplayState replayState(Context&);
+void        pushSubChunkRequest(Context&, std::string payload);
+void        setReplayResourcePackStatus(Context&, ReplayResourcePackStatusData);
+void        setLaunchWorldStatus(Context&, world::LaunchWorldStatus);
+void        setDimensionChangeStatus(Context&, world::DimensionChangeStatus);
+void        setClientCameraCapture(Context&, CameraPose);
+void        setCameraRayClip(Context&, std::optional<core::model::Vec3>);
+void        setScreenState(Context&, ScreenState);
+void        setChunkDrainStatus(Context&, world::ChunkDrainStatus);
+void        failNextReplayCall(
+           Context&,
+           std::string primitive,
+           ErrorCode   code   = ErrorCode::Failed,
+           std::string reason = "injected failure"
+       );
+std::vector<SentPacket>                     traceSentPackets(Context&);
+std::vector<PersistentBlockUpdateData>      tracePersistentBlocks(Context&);
+std::vector<PersistentItemUpdateData>       tracePersistentItems(Context&);
+std::vector<EntityMoveSampleData>           traceEntityMoves(Context&);
+std::vector<NativeChunkBatch>               traceNativeChunks(Context&);
+std::vector<MemorySoundPlayRequest>         traceMemorySounds(Context&);
+std::vector<std::pair<std::uint64_t, bool>> traceEntityVisibility(Context&);
 
 struct RecordingInputs {
     std::int32_t                                                   protocolVersion{};

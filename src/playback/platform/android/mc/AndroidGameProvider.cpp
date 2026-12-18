@@ -1,3 +1,4 @@
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/game/Audio.h"
 #include "playback/game/Client.h"
 #include "playback/game/Render.h"
@@ -6,16 +7,20 @@
 #include "playback/game/World.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/AndroidProviderBindings.h"
+#include "playback/ports/IGameRuntime.h"
 #include "playback/ports/PlatformHost.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -65,18 +70,26 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.majorLine                 = anchors.majorLine;
     input.buildIdHex                = anchors.buildIdHex;
 
-    input.initialized           = rt.isInitialized();
-    input.stopping              = rt.isStopping();
-    input.anchorsResolved       = st.anchorsResolved;
-    input.hasClientInstance     = st.hasClient;
-    input.hasScreenModel        = st.hasScreenModel;
-    input.eglReady              = platform::android::AndroidEglOverlay::instance().isEglReady();
-    input.resourcePackRepoReady = st.resourcePackRepoReady;
-    input.fmodMixerAvailable    = playback::audio::exportcap::isAvailable();
-    input.packetCaptureReady    = rt.isPacketCaptureReady();
-    input.packetCodecReady      = rt.isPacketCodecReady();
-    input.packEmbeddingReady    = rt.isPackEmbeddingReady();
-    input.asyncExportReady      = false; // No detached export pipeline yet.
+    input.initialized               = rt.isInitialized();
+    input.stopping                  = rt.isStopping();
+    input.anchorsResolved           = st.anchorsResolved;
+    input.hasClientInstance         = st.hasClient;
+    input.hasScreenModel            = st.hasScreenModel;
+    input.eglReady                  = platform::android::AndroidEglOverlay::instance().isEglReady();
+    input.resourcePackRepoReady     = st.resourcePackRepoReady;
+    input.fmodMixerAvailable        = playback::audio::exportcap::isAvailable();
+    input.packetCaptureReady        = rt.isPacketCaptureReady();
+    input.packetCodecReady          = rt.isPacketCodecReady();
+    input.packEmbeddingReady        = rt.isPackEmbeddingReady();
+    input.asyncExportReady          = false; // No detached export pipeline yet.
+    input.packetReplayReady         = rt.isPacketReplayReady();
+    input.persistentBlocksReady     = rt.hasPersistentBlockHooks();
+    input.persistentItemsReady      = rt.hasPersistentItemHooks();
+    input.hasPacketReplayAnchors    = anchors.hasPacketReplayHooks();
+    input.hasPersistentBlockAnchors = anchors.hasPersistentBlockHooks();
+    input.hasPersistentItemAnchors  = anchors.hasPersistentItemHooks();
+    input.hasParticleAgingAnchors   = anchors.particleEngineTickVa != 0;
+    input.createPacketHooked        = st.createPacketHooked;
 
     input.hasClientTickAnchors       = anchors.ciUpdateVa != 0 && anchors.levelTickVa != 0;
     input.hasWorldLaunchAnchors      = anchors.hasWorldLaunchHooks();
@@ -106,7 +119,7 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.worldLaunchHooksInstalled  = st.updateHooked && input.hasWorldLaunchAnchors;
     input.cameraPosHooked            = rt.isCameraRenderInstalled();
     input.fovHooked                  = input.cameraPosHooked;
-    input.solidSkyHooked             = rt.isSolidSkyHooked();
+    input.solidSkyHooked             = rt.isSolidSkyHooked() && rt.isWorldEnvHooked();
     input.seekFreezeHooked           = rt.isSeekFreezeHooked();
     input.entityRenderHooksInstalled = rt.isEntityRenderHooksInstalled();
     input.containerKeepOpenAvailable = rt.isContainerKeepOpenAvailable();
@@ -115,6 +128,23 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.mcUpdateGraphicsHooked     = rt.isMcUpdateGraphicsHooked();
     input.clientTickBound            = true;
     input.packetCaptureBound         = true;
+    input.packetReplayBound          = true;
+    input.worldLaunchBound           = true;
+    input.dimensionChangeBound       = true;
+    input.observerPoseBound          = true;
+    input.persistentBlocksBound      = true;
+    input.persistentItemsBound       = true;
+    input.solidSkyBound              = true;
+    input.resourcePacksBound         = true;
+    input.subjectHiddenBound         = bindings && bindings->resolveActorUniqueId && rt.isSubjectHidingInstalled();
+    input.memoryAudioBound           = bindings && bindings->playMemorySound && bindings->clearMemorySoundCache;
+    if (bindings && bindings->hasMemoryAudio) {
+        try {
+            input.memoryAudioReady = bindings->hasMemoryAudio();
+        } catch (...) {
+            input.memoryAudioReady = false;
+        }
+    }
     if (bindings && bindings->hasPacketCodec) {
         try {
             input.packetCodecBound = bindings->hasPacketCodec();
@@ -149,7 +179,7 @@ CapabilitySnapshot snapshot(std::uint64_t revision) {
         .entityInterpolation = pending("resetEntityInterpolation"),
         .observerSkinHud     = pending("setObserverSkinAndHud"),
         .firstPersonHands    = pending("setFirstPersonHandsVisible"),
-        .resourcePacks       = pending("mountResourcePacks"),
+        .resourcePacks       = pending("mountReplayArchivePacks"),
         .fmodCapture         = pending("startCapture"),
         .exportClock         = pending("setExportClockOverride"),
         .screenPreview       = pending("requestFrameCapture"),
@@ -158,6 +188,12 @@ CapabilitySnapshot snapshot(std::uint64_t revision) {
         .packetCodec         = pending("packetCodec"),
         .packEmbedding       = pending("packEmbedding"),
         .asyncExport         = pending("asyncExport"),
+        .packetReplay        = pending("sendPacketToClient"),
+        .persistentBlocks    = pending("applyPersistentBlockUpdates"),
+        .persistentItems     = pending("applyPersistentItemUpdate"),
+        .memoryAudio         = pending("playMemorySound"),
+        .nativeSpatialAudio  = pending("setListener"),
+        .particleAging       = pending("setParticleAgingPaused"),
     };
 }
 
@@ -217,6 +253,20 @@ struct CallbackScope {
 
 } // namespace
 
+struct ReplayLaunch {
+    std::mutex               mutex;
+    world::LaunchWorldStatus status;
+};
+
+struct ReplayTransition {
+    std::uint64_t                      generation{};
+    std::uint64_t                      sessionId{};
+    std::int32_t                       target{};
+    std::shared_ptr<std::atomic<bool>> cancelled{std::make_shared<std::atomic<bool>>(false)};
+    std::atomic<bool>                  dispatched{false};
+    std::atomic<bool>                  failed{false};
+};
+
 struct Context {
     std::mutex                                    mutex;
     std::condition_variable                       idle;
@@ -225,6 +275,11 @@ struct Context {
     CapabilitySnapshot                            capabilities{snapshot(0)};
     std::size_t                                   availableCount{0};
     SessionState                                  session{};
+    std::shared_ptr<ReplayLaunch>                 launch;
+    std::shared_ptr<ReplayTransition>             transition;
+    ReplayResourcePackStatusData                  packs;
+    core::replay::EntityVisibilityState           visibility;
+    WorldGuard                                    visibilityGuard{};
     std::shared_ptr<mc::AndroidProviderCallbacks> bindings;
     std::optional<RecordingSessionInfo>           recordingSession;
     WorldGuard                                    recordingWorld{};
@@ -256,6 +311,26 @@ WorldGuard currentGuardLocked(const Context& ctx) {
     return {ctx.generation, rt.worldSessionId(), rt.readLocalDimensionId()};
 #else
     return ctx.session.guard;
+#endif
+}
+
+// Never hold the context lock across a call into the runtime: delivery can re-enter ingress.
+template <class T = std::monostate, class Fn>
+Result<T> onGameThread(Context& ctx, const char* primitive, std::optional<WorldGuard> guard, [[maybe_unused]] Fn&& fn) {
+    {
+        std::lock_guard lock(ctx.mutex);
+        if (ctx.released) return failure(ErrorCode::Rejected, primitive, "Context released");
+        if (guard && *guard != currentGuardLocked(ctx))
+            return failure(ErrorCode::StaleSession, primitive, "World guard expired");
+    }
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    auto& rt = platform::android::AndroidGameRuntime::instance();
+    if (rt.isStopping() || !rt.isInitialized()) return unavailable(primitive, "Runtime not active");
+    if (!rt.isOnGameThread()) return failure(ErrorCode::WrongThread, primitive, "Game thread required");
+    if (guard && (!guard->sessionId || !rt.isInWorld())) return unavailable(primitive, "No active world");
+    return fn(rt);
+#else
+    return unavailable(primitive);
 #endif
 }
 
@@ -423,7 +498,11 @@ Result<StoragePaths> storagePaths(Context&) {
     const auto root   = host->dataDir();
     const auto config = host->configDir();
     if (root.empty() || config.empty()) return unavailable("storagePaths", "Storage directories not initialized");
-    return StoragePaths{root.string(), (root / "replays").string(), (root / "cache").string(), config.string()};
+    StoragePaths paths{root.string(), (root / "replays").string(), (root / "cache").string(), config.string()};
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    paths.worldsRoot = platform::android::AndroidGameRuntime::instance().worldsRootPath().string();
+#endif
+    return paths;
 }
 
 std::int64_t steadyNowNs(Context&) {
@@ -484,7 +563,44 @@ Result<ResourcePackMountReport> mountResourcePacks(Context&, const std::vector<R
     return unavailable("mountResourcePacks");
 }
 
-Status unmountResourcePacks(Context&) { return unavailable("unmountResourcePacks"); }
+Status mountReplayArchivePacks(Context& ctx, std::string_view path) {
+    return onGameThread(ctx, "mountReplayArchivePacks", {}, [&](auto& rt) -> Status {
+        if (path.empty()) return failure(ErrorCode::InvalidArgument, "mountReplayArchivePacks", "Missing archive path");
+        if (!rt.areResourcePacksReady()) return unavailable("mountReplayArchivePacks");
+        const bool mounted = rt.mountReplayResourcePacks(std::filesystem::path(path));
+        {
+            std::lock_guard lock(ctx.mutex);
+            ctx.packs                = {};
+            ctx.packs.hasServerPacks = mounted;
+            ctx.packs.loaded         = mounted;
+            if (!mounted) ctx.packs.error = "Archive mount failed";
+        }
+        (void)client::refreshCapabilities(ctx, RefreshReason::ResourcePackMount);
+        if (!mounted) return failure(ErrorCode::Failed, "mountReplayArchivePacks", "Archive mount failed");
+        return okStatus();
+    });
+}
+
+ReplayResourcePackStatusData replayResourcePackStatus(Context& ctx) {
+    std::lock_guard lock(ctx.mutex);
+    return ctx.packs;
+}
+
+Status unmountResourcePacks(Context& ctx) {
+    return onGameThread(ctx, "unmountResourcePacks", {}, [&](auto& rt) -> Status {
+        const auto packs = replayResourcePackStatus(ctx);
+        if (!packs.loaded && packs.error.empty()) return okStatus();
+        const bool removed = rt.unmountReplayResourcePacks();
+        {
+            std::lock_guard lock(ctx.mutex);
+            if (removed) ctx.packs = {};
+            else ctx.packs.error = "Archive unmount failed";
+        }
+        (void)client::refreshCapabilities(ctx, RefreshReason::ResourcePackMount);
+        if (!removed) return failure(ErrorCode::Failed, "unmountResourcePacks", "Archive unmount failed");
+        return okStatus();
+    });
+}
 
 constexpr char NoPackCapture[] = "Recording pack embedding is not bound on Android";
 Status         beginRecordingPackCapture(Context&, std::string_view) {
@@ -591,9 +707,10 @@ Status refreshCapabilities(Context& ctx, RefreshReason reason) {
     std::string                   diagnostics;
     {
         std::lock_guard lock(ctx.mutex);
-        input.revision   = ctx.capabilities.revision + 1;
-        report           = mc::evaluateAndroidCapabilities(input);
-        const auto count = report.availableCount();
+        input.revision                   = ctx.capabilities.revision + 1;
+        input.lastResourcePackMountError = ctx.packs.error;
+        report                           = mc::evaluateAndroidCapabilities(input);
+        const auto count                 = report.availableCount();
         if (reason == RefreshReason::Startup || count != ctx.availableCount) {
             diagnostics = mc::formatAndroidStartupReport(report);
         }
@@ -616,6 +733,7 @@ SessionState sessionState(Context& ctx) {
     SessionState state;
     state.inWorld      = rt.isInWorld();
     state.inServer     = rt.isInServer();
+    state.leaveDone    = rt.isLeaveGameDone();
     state.networkReady = rt.isPacketReplayReady() && !rt.isStopping();
     {
         std::lock_guard lock(ctx.mutex);
@@ -635,6 +753,7 @@ SessionState sessionState(Context& ctx) {
     state.degradedDimensionRange = !state.hasDimensionHeightRange;
     if (!state.guard.sessionId || world.worldSessionId != state.guard.sessionId) return state;
     state.worldName  = world.worldName;
+    state.levelId    = world.levelId;
     state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
                     && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
                     && state.dimensionId >= 0;
@@ -719,8 +838,61 @@ Status quiesceCallbacks(Context& ctx) {
     return okStatus();
 }
 
-Status sendPacketToClient(Context&, WorldGuard, std::uint32_t, const std::uint8_t*, std::size_t) {
-    return unavailable("sendPacketToClient");
+Status setReplayIsolationState(Context& ctx, const ReplayIsolationState& state) {
+    return onGameThread(ctx, "setReplayIsolationState", {}, [&](auto& rt) {
+        rt.setReplayIsolation(state.active, state.joined, state.suppressServerSubTick);
+        return okStatus();
+    });
+}
+
+Status setSimulationPaused(Context& ctx, bool paused) {
+    return onGameThread(ctx, "setSimulationPaused", {}, [&](auto& rt) -> Status {
+        if (rt.anchors().ciMinecraftOff < 0 || !rt.anchors().mcSetSimTimePauseVa || !rt.status().updateHooked)
+            return unavailable("setSimulationPaused");
+        rt.setSimPaused(paused);
+        return okStatus();
+    });
+}
+
+Status setSimulationTimeScale(Context& ctx, float scale) {
+    if (!std::isfinite(scale) || scale <= 0)
+        return failure(ErrorCode::InvalidArgument, "setSimulationTimeScale", "Invalid scale");
+    return onGameThread(ctx, "setSimulationTimeScale", {}, [&](auto& rt) -> Status {
+        if (rt.anchors().ciMinecraftOff < 0 || !rt.anchors().mcSetSimTimeScaleVa || !rt.status().updateHooked)
+            return unavailable("setSimulationTimeScale");
+        rt.setSimTimeScale(scale);
+        return okStatus();
+    });
+}
+
+Status setLevelSimPaused(Context& ctx, bool paused) {
+    return onGameThread(ctx, "setLevelSimPaused", {}, [&](auto& rt) -> Status {
+        if (!rt.anchors().hasLevelSimPauseHooks() || !rt.status().updateHooked || !rt.isInWorld())
+            return unavailable("setLevelSimPaused");
+        rt.setLevelSimPaused(paused);
+        return okStatus();
+    });
+}
+
+Status setExportTimelineActive(Context&, bool) { return unavailable("setExportTimelineActive"); }
+
+Result<SubChunkRequestBatch> takeSubChunkRequests(Context& ctx) {
+    return onGameThread<SubChunkRequestBatch>(ctx, "takeSubChunkRequests", {}, [](auto& rt) {
+        return SubChunkRequestBatch{rt.subChunkRequestCount(), rt.takePendingSubChunkRequests()};
+    });
+}
+
+Status
+sendPacketToClient(Context& ctx, WorldGuard guard, std::uint32_t packetId, const std::uint8_t* data, std::size_t size) {
+    if (packetId > 0xFFFFu || (!data && size))
+        return failure(ErrorCode::InvalidArgument, "sendPacketToClient", "Invalid packet ID or payload");
+    return onGameThread(ctx, "sendPacketToClient", guard, [&](auto& rt) -> Status {
+        if (!rt.isPacketReplayReady()) return unavailable("sendPacketToClient", "Packet replay not ready");
+        const std::string_view payload(data ? reinterpret_cast<const char*>(data) : "", size);
+        if (!rt.injectPacketOnGameThread(static_cast<std::uint16_t>(packetId), payload))
+            return failure(ErrorCode::Failed, "sendPacketToClient", "Packet injection failed");
+        return okStatus();
+    });
 }
 
 Status releaseResources(Context& ctx) {
@@ -730,6 +902,14 @@ Status releaseResources(Context& ctx) {
         return failure(ErrorCode::Busy, "releaseResources", "Context still in use");
     }
     detached.swap(ctx.bindings);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (ctx.launch) platform::android::AndroidGameRuntime::instance().cancelPendingWorldLaunch();
+#endif
+    if (ctx.transition) ctx.transition->cancelled->store(true);
+    ctx.transition.reset();
+    ctx.launch.reset();
+    ctx.visibility = {};
+    ctx.packs      = {};
     ctx.recordingSession.reset();
     ctx.recordingWorld = {};
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -841,9 +1021,200 @@ collectLiveEntityDelta(Context&, WorldGuard, const ActorPoseSample*, const Local
     return unavailable("collectLiveEntityDelta", NoEntities);
 }
 
-Status launchReplayWorld(Context&, const LaunchWorldRequest&) { return unavailable("launchReplayWorld"); }
-Status leaveReplayWorld(Context&, WorldGuard) { return unavailable("leaveReplayWorld"); }
-Status changeDimension(Context&, WorldGuard, const DimensionChangeRequest&) { return unavailable("changeDimension"); }
+Status launchReplayWorld(Context& ctx, const LaunchWorldRequest& request) {
+    return onGameThread(ctx, "launchReplayWorld", {}, [&](auto& rt) -> Status {
+        if (!rt.canLaunchReplayWorld() || request.usePersistentChunks || request.initialDimensionId != 0)
+            return unavailable("launchReplayWorld");
+        if (rt.isInWorld() || rt.isInServer() || launchWorldStatus(ctx).outcome == LaunchWorldOutcome::Pending)
+            return failure(ErrorCode::Busy, "launchReplayWorld", "World or launch already active");
+        if (!core::replay::isReplayWorldId(request.levelId))
+            return failure(ErrorCode::InvalidArgument, "launchReplayWorld", "Invalid replay level ID");
+        core::replay::ReplayWorldSpec spec{
+            request.worldName,
+            request.spawnX,
+            request.spawnY,
+            request.spawnZ,
+            request.worldTime,
+            request.seed,
+            request.voidGenerator,
+            request.networkVersion,
+            {}
+        };
+        if (request.enableServerResourcePacks) spec.replayFile = request.replayFilePath;
+        auto launch    = std::make_shared<ReplayLaunch>();
+        launch->status = {LaunchWorldOutcome::Pending, {}, request.levelId};
+        ctx.launch     = launch;
+        rt.launchReplayWorldAsync(request.levelId, std::move(spec), [launch](bool ok, std::string error) {
+            std::lock_guard lock(launch->mutex);
+            launch->status.outcome = ok ? LaunchWorldOutcome::Ready : LaunchWorldOutcome::Failed;
+            launch->status.error   = std::move(error);
+        });
+        std::lock_guard lock(launch->mutex);
+        if (launch->status.outcome == LaunchWorldOutcome::Failed)
+            return failure(ErrorCode::Failed, "launchReplayWorld", launch->status.error.c_str());
+        return okStatus();
+    });
+}
+
+LaunchWorldStatus launchWorldStatus(Context& ctx) {
+    if (!ctx.launch) return {};
+    std::lock_guard lock(ctx.launch->mutex);
+    return ctx.launch->status;
+}
+
+Status cancelWorldLaunch(Context& ctx) {
+    return onGameThread(ctx, "cancelWorldLaunch", {}, [&](auto& rt) {
+        if (ctx.launch) rt.cancelPendingWorldLaunch();
+        ctx.launch.reset();
+        return okStatus();
+    });
+}
+
+Status deleteReplayWorld(Context& ctx, std::string_view levelId) {
+    return onGameThread(ctx, "deleteReplayWorld", {}, [&](auto& rt) -> Status {
+        if (!core::replay::isReplayWorldId(levelId))
+            return failure(ErrorCode::InvalidArgument, "deleteReplayWorld", "Invalid replay level ID");
+        if (rt.isInWorld() || rt.isInServer() || !rt.isLeaveGameDone())
+            return failure(ErrorCode::Busy, "deleteReplayWorld", "World still active");
+        auto root = rt.worldsRootPath();
+        if (root.empty() || !rt.status().updateHooked) return unavailable("deleteReplayWorld");
+        rt.deleteWorldAsync(std::string(levelId), std::move(root));
+        return okStatus();
+    });
+}
+
+Status leaveReplayWorld(Context& ctx, WorldGuard guard) {
+    return onGameThread(ctx, "leaveReplayWorld", guard, [&](auto& rt) -> Status {
+        if (!rt.anchors().ciRequestLeaveGameAsyncVa || !rt.status().updateHooked)
+            return unavailable("leaveReplayWorld");
+        if (ctx.transition) ctx.transition->cancelled->store(true);
+        ctx.transition.reset();
+        ctx.launch.reset();
+        rt.requestLeaveGameAsync();
+        return okStatus();
+    });
+}
+
+Status changeDimension(Context& ctx, WorldGuard guard, const DimensionChangeRequest& request) {
+    return onGameThread(ctx, "changeDimension", guard, [&](auto& rt) -> Status {
+        if (!rt.canChangeDimension()) return unavailable("changeDimension");
+        const auto& pos = request.spawnPos;
+        if (request.targetDimensionId < 0 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+            return failure(ErrorCode::InvalidArgument, "changeDimension", "Invalid dimension or position");
+        if (ctx.transition) ctx.transition->cancelled->store(true);
+        auto transition        = std::make_shared<ReplayTransition>();
+        transition->generation = nextGeneration();
+        transition->sessionId  = guard.sessionId;
+        transition->target     = request.targetDimensionId;
+        ctx.transition         = transition;
+        ports::DimensionTeleportRequest teleport;
+        teleport.generation              = transition->generation;
+        teleport.targetDimensionId       = transition->target;
+        teleport.relocateWithinDimension = guard.dimensionId == transition->target;
+        teleport.cancellation.state      = transition->cancelled;
+        teleport.targetPose = ports::LivePose{.x = pos.x, .y = pos.y, .z = pos.z, .valid = true, .hasPosition = true};
+        rt.requestDimensionTeleport(std::move(teleport), [transition](ports::DimensionTeleportResult result) {
+            if (result.generation != transition->generation || transition->cancelled->load()) return;
+            if (result.status == ports::DimensionTeleportStatus::Succeeded) transition->dispatched.store(true);
+            else transition->failed.store(true);
+        });
+        if (transition->failed.load()) return failure(ErrorCode::Failed, "changeDimension", "Teleport rejected");
+        return okStatus();
+    });
+}
+
+DimensionChangeStatus dimensionChangeStatus(Context& ctx) {
+    const auto& change = ctx.transition;
+    if (!change) return {};
+    const auto            session = client::sessionState(ctx);
+    DimensionChangeStatus result;
+    result.generation        = change->generation;
+    result.targetDimensionId = change->target;
+    result.failed            = change->failed.load() || session.guard.sessionId != change->sessionId;
+    if (result.failed) result.error = "Dimension change failed or session expired";
+    result.waitingForAck = !result.failed && session.waitingForDimensionAck;
+    result.completed =
+        !result.failed && change->dispatched.load() && session.worldReady && session.dimensionId == change->target;
+    result.pending = !result.completed && !result.failed;
+    return result;
+}
+
+Status retryDimensionChangeAck(Context& ctx, WorldGuard guard) {
+    return onGameThread(ctx, "retryDimensionChangeAck", guard, [](auto& rt) -> Status {
+        if (!rt.sendDimensionChangeAck())
+            return failure(ErrorCode::Failed, "retryDimensionChangeAck", "Acknowledgement failed");
+        return okStatus();
+    });
+}
+
+Status cancelDimensionChange(Context& ctx) {
+    return onGameThread(ctx, "cancelDimensionChange", {}, [&](auto&) {
+        if (ctx.transition) ctx.transition->cancelled->store(true);
+        ctx.transition.reset();
+        return okStatus();
+    });
+}
+
+Status applyPersistentBlockUpdates(
+    Context&                                      ctx,
+    WorldGuard                                    guard,
+    std::int32_t                                  dimensionId,
+    const std::vector<PersistentBlockUpdateData>& updates
+) {
+    return onGameThread(ctx, "applyPersistentBlockUpdates", guard, [&](auto& rt) -> Status {
+        if (dimensionId < 0 || dimensionId != guard.dimensionId)
+            return failure(ErrorCode::StaleSession, "applyPersistentBlockUpdates", "Dimension mismatch");
+        if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
+        core::format::PersistentBlockUpdates batch;
+        batch.dimensionId = dimensionId;
+        batch.entries.reserve(updates.size());
+        for (const auto& u : updates) batch.entries.push_back({u.x, u.y, u.z, u.layer, u.blockNbt});
+        const auto result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
+        if (result.applied != updates.size())
+            return failure(ErrorCode::Failed, "applyPersistentBlockUpdates", "Incomplete block write");
+        return okStatus();
+    });
+}
+
+Status applyPersistentItemUpdate(
+    Context&                        ctx,
+    WorldGuard                      guard,
+    std::int32_t                    dimensionId,
+    const PersistentItemUpdateData& update
+) {
+    return onGameThread(ctx, "applyPersistentItemUpdate", guard, [&](auto& rt) -> Status {
+        if (dimensionId < 0 || dimensionId != guard.dimensionId)
+            return failure(ErrorCode::StaleSession, "applyPersistentItemUpdate", "Dimension mismatch");
+        if (!rt.hasPersistentItemHooks()) return unavailable("applyPersistentItemUpdate");
+        const core::format::PersistentItemUpdateEntry entry{
+            update.actorUniqueId,
+            update.actorRuntimeId,
+            static_cast<core::format::PersistentItemSlotKind>(update.slot),
+            update.wasNonEmpty,
+            update.itemNbt
+        };
+        if (!rt.applyPersistentItemUpdateOnGameThread(entry))
+            return failure(ErrorCode::Failed, "applyPersistentItemUpdate", "Item write failed");
+        return okStatus();
+    });
+}
+
+Status applyEntityMoveSample(Context&, WorldGuard, const EntityMoveSampleData&) {
+    return unavailable("applyEntityMoveSample");
+}
+Status enqueueNativeSubChunkInjection(Context&, WorldGuard, std::int32_t, std::vector<SerializedPacketData>, bool) {
+    return unavailable("enqueueNativeSubChunkInjection");
+}
+ChunkDrainStatus drainNativeChunkInjection(Context&, std::optional<std::int64_t>, bool) {
+    return ChunkDrainStatus::Idle;
+}
+bool   chunkInjectionHoldsReplay(Context&) { return false; }
+bool   isChunkInjectionSettled(Context&) { return true; }
+Status flushNativeLandingChunks(Context&, WorldGuard) { return unavailable("flushNativeLandingChunks"); }
+Status cancelNativeChunkInjection(Context&) { return unavailable("cancelNativeChunkInjection"); }
+Status resetReplayWorldState(Context&) { return unavailable("resetReplayWorldState"); }
+Status holdItemUseBetweenTicks(Context&, WorldGuard) { return unavailable("holdItemUseBetweenTicks"); }
+Status setSeekBulkCatchUp(Context&, bool) { return unavailable("setSeekBulkCatchUp"); }
 Status injectSubChunk(Context&, WorldGuard, const SubChunkPayload&) { return unavailable("injectSubChunk"); }
 
 Status notifySubChunkRequestManager(Context&, WorldGuard, std::int32_t, std::int32_t, std::int8_t) {
@@ -855,8 +1226,24 @@ Result<LiveWorldSnapshot> captureLiveWorldSnapshot(Context&, WorldGuard) {
     return unavailable("captureLiveWorldSnapshot", NoSnapshot);
 }
 
-Result<std::vector<LiveActorSnapshot>> enumerateLiveActors(Context&, WorldGuard) {
-    return unavailable("enumerateLiveActors", NoEntities);
+Result<std::vector<LiveActorSnapshot>> enumerateLiveActors(Context& ctx, WorldGuard guard) {
+    return onGameThread<std::vector<LiveActorSnapshot>>(ctx, "enumerateLiveActors", guard, [&](auto& rt) {
+        std::vector<LiveActorSnapshot> actors;
+        for (const auto& entity : rt.queryWorldEntities()) {
+            auto& actor                   = actors.emplace_back();
+            actor.dimensionId             = guard.dimensionId;
+            actor.position                = {entity.x, entity.y, entity.z};
+            actor.displayName             = entity.label;
+            actor.isPlayer                = entity.player;
+            const std::string_view choice = entity.choice;
+            if (choice.starts_with("entity:")) {
+                const auto* end    = choice.data() + choice.size();
+                const auto  parsed = std::from_chars(choice.data() + 7, end, actor.uniqueId);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) actor.uniqueId = 0;
+            }
+        }
+        return actors;
+    });
 }
 
 Status resetEntityInterpolation(Context&, WorldGuard, std::uint64_t) { return unavailable("resetEntityInterpolation"); }
@@ -879,8 +1266,99 @@ Result<SubChunkPayload> readPersistentChunk(Context&, WorldGuard, std::int32_t, 
 
 namespace view {
 
-Status setCameraOverride(Context&, WorldGuard, const CameraPose&) { return unavailable("setCameraOverride"); }
-Status clearCameraOverride(Context&, WorldGuard) { return unavailable("clearCameraOverride"); }
+Status setCameraOverride(Context& ctx, WorldGuard guard, const CameraPose& pose) {
+    return onGameThread(ctx, "setCameraOverride", guard, [&](auto& rt) -> Status {
+        if (!rt.anchors().hasCoreCameraHooks() || !rt.isCameraRenderInstalled() || pose.roll != 0.0f)
+            return unavailable("setCameraOverride");
+        const auto& p = pose.position;
+        if (!pose.valid || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(pose.yaw)
+            || !std::isfinite(pose.pitch) || !std::isfinite(pose.fov))
+            return failure(ErrorCode::InvalidArgument, "setCameraOverride", "Invalid pose");
+        rt.setCameraOverride(true, p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov);
+        return okStatus();
+    });
+}
+Status clearCameraOverride(Context& ctx, WorldGuard guard) {
+    return onGameThread(ctx, "clearCameraOverride", guard, [](auto& rt) {
+        rt.clearCameraOverride();
+        return okStatus();
+    });
+}
+Result<CameraPose> captureClientCamera(Context&, WorldGuard) {
+    return unavailable("captureClientCamera", "Free camera pose unavailable");
+}
+Result<core::model::Vec3>
+clipCameraRay(Context& ctx, WorldGuard guard, core::model::Vec3 anchor, core::model::Vec3 target) {
+    return onGameThread<core::model::Vec3>(ctx, "clipCameraRay", guard, [&](auto& rt) -> Result<core::model::Vec3> {
+        const auto clipped = rt.clipCameraRay({anchor.x, anchor.y, anchor.z}, {target.x, target.y, target.z});
+        if (!clipped) return unavailable("clipCameraRay");
+        return core::model::Vec3{clipped->x, clipped->y, clipped->z};
+    });
+}
+Status setObserverPosition(Context& ctx, WorldGuard guard, const CameraPose& pose) {
+    // The runtime applies the override to both the observer's state vector and the renderer.
+    auto result = setCameraOverride(ctx, guard, pose);
+    if (auto* error = std::get_if<Error>(&result)) error->primitive = "setObserverPosition";
+    return result;
+}
+Status setThirdPerson(Context& ctx, WorldGuard guard, bool enabled) {
+    return onGameThread(ctx, "setThirdPerson", guard, [&](auto& rt) -> Status {
+        const auto& a = rt.anchors();
+        if (a.ciOptionsOff < 0 || (a.optionsSetPlayerViewPerspectiveSlot < 0 && !a.optionsSetPlayerViewPerspectiveVa)
+            || !rt.status().updateHooked)
+            return unavailable("setThirdPerson");
+        rt.setThirdPerson(enabled);
+        return okStatus();
+    });
+}
+Status setFollowPresentation(Context&, WorldGuard, const FollowPresentationState&) {
+    return unavailable("setFollowPresentation");
+}
+Status setParticlesHidden(Context&, WorldGuard, bool) {
+    return unavailable("setParticlesHidden", "Particle hiding hook unavailable");
+}
+Status clearParticles(Context& ctx, WorldGuard guard) {
+    return onGameThread(ctx, "clearParticles", guard, [](auto& rt) -> Status {
+        if (!rt.anchors().hasParticleClearHooks()) return unavailable("clearParticles");
+        rt.clearReplayParticlesOnGameThread();
+        return okStatus();
+    });
+}
+Status      setParticleAgingPaused(Context&, WorldGuard, bool) { return unavailable("setParticleAgingPaused"); }
+ScreenState queryScreenState(Context&) {
+    ScreenState state;
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    state.screenName = platform::android::AndroidGameRuntime::instance().currentTopScreen();
+    state.open       = !state.screenName.empty() && state.screenName != "hud_screen";
+#endif
+    return state;
+}
+Status setScreenPreviewActive(Context&, bool) { return unavailable("setScreenPreviewActive"); }
+Status setEntityVisibility(Context& ctx, WorldGuard guard, std::uint64_t runtimeId, bool visible) {
+    return onGameThread(ctx, "setEntityVisibility", guard, [&](auto& rt) -> Status {
+        if (!rt.isEntityRenderHooksInstalled()) return unavailable("setEntityVisibility");
+        std::optional<std::int64_t> id;
+        const auto                  identity = rt.readLocalIdentity();
+        if (runtimeId == core::protocol::kRecordedPlayerRuntimeId) id = core::protocol::kRecordedPlayerUniqueId;
+        else if (identity.worldSessionId == guard.sessionId && identity.runtimeId == runtimeId) id = identity.uniqueId;
+        else if (auto bindings = bindingsOf(ctx); bindings && bindings->resolveActorUniqueId)
+            id = bindings->resolveActorUniqueId(runtimeId);
+        if (!id || !*id || *id == -1) return unavailable("setEntityVisibility", "Actor identity unavailable");
+        if (ctx.visibilityGuard != guard) ctx.visibility = {};
+        ctx.visibilityGuard = guard;
+        if (visible) ctx.visibility.hiddenUniqueIds.erase(*id);
+        else ctx.visibility.hiddenUniqueIds.insert(*id);
+        rt.setEntityVisibility(ctx.visibility);
+        return okStatus();
+    });
+}
+Status clearEntityVisibility(Context& ctx) {
+    return onGameThread(ctx, "clearEntityVisibility", {}, [&](auto& rt) {
+        ctx.visibility = {};
+        rt.clearEntityVisibility();
+        return okStatus();
+    });
+}
 namespace {
 Result<CameraPose> readPose(Context& ctx, WorldGuard guard, const char* primitive) {
     std::lock_guard lock(ctx.mutex);
@@ -924,13 +1402,23 @@ Status resetRecordingCameraSampleCache(Context&) { return unavailable("resetReco
 Status resetMovementCorrection(Context&, WorldGuard) { return unavailable("resetMovementCorrection"); }
 Status setInputAuthority(Context&, const InputAuthorityState&) { return unavailable("setInputAuthority"); }
 Status releaseInputForFocusLoss(Context&) { return okStatus(); }
-Status setForceHideHud(Context&, bool) { return unavailable("setForceHideHud"); }
+Status setForceHideHud(Context& ctx, bool hidden) {
+    return onGameThread(ctx, "setForceHideHud", {}, [&](auto& rt) -> Status {
+        if (hidden && !rt.status().optionsGetHideHudHooked) return unavailable("setForceHideHud");
+        rt.setForceHideHud(hidden);
+        return okStatus();
+    });
+}
 
 Status setSceneVisibility(Context&, WorldGuard, const core::model::SceneVisibility&) {
     return unavailable("setSceneVisibility");
 }
 
-Status setSubjectHidden(Context&, WorldGuard, std::uint64_t, bool) { return unavailable("setSubjectHidden"); }
+Status setSubjectHidden(Context& ctx, WorldGuard guard, std::uint64_t runtimeId, bool hidden) {
+    auto result = setEntityVisibility(ctx, guard, runtimeId, !hidden);
+    if (auto* error = std::get_if<Error>(&result)) error->primitive = "setSubjectHidden";
+    return result;
+}
 
 Status setObserverSkinAndHud(Context&, WorldGuard, const SubjectSkinHudState&) {
     return unavailable("setObserverSkinAndHud");
@@ -938,11 +1426,64 @@ Status setObserverSkinAndHud(Context&, WorldGuard, const SubjectSkinHudState&) {
 
 Status setFirstPersonHandsVisible(Context&, WorldGuard, bool) { return unavailable("setFirstPersonHandsVisible"); }
 
-Status applyWorldEnvironment(Context&, WorldGuard, const WorldEnvironmentState&) {
-    return unavailable("applyWorldEnvironment");
+Status applyWorldEnvironment(Context& ctx, WorldGuard guard, const WorldEnvironmentState& state) {
+    return onGameThread(ctx, "applyWorldEnvironment", guard, [&](auto& rt) -> Status {
+        if (state.disableFog || state.hideParticles || (state.solidSky && !rt.isSolidSkyHooked())
+            || !rt.isWorldEnvHooked())
+            return unavailable("applyWorldEnvironment");
+        const auto& anchors = rt.anchors();
+        const bool  weather = state.rainLevel || state.lightningLevel || state.lockWeather;
+        if (weather
+            && (anchors.dimensionWeatherOff < 0 || anchors.weatherRainTargetOff < 0
+                || anchors.weatherLightningTargetOff < 0 || anchors.clientLevelGetDimensionSlot < 0))
+            return unavailable("applyWorldEnvironment", "Weather targets unavailable");
+        const auto color = state.solidSkyColor.value_or(core::model::Vec3{0, 1, 0});
+        if (!std::isfinite(color.x) || !std::isfinite(color.y) || !std::isfinite(color.z)
+            || !std::isfinite(state.rainLevel.value_or(0)) || !std::isfinite(state.lightningLevel.value_or(0))
+            || !std::isfinite(state.partialTickOverride.value_or(0)))
+            return failure(ErrorCode::InvalidArgument, "applyWorldEnvironment", "Invalid environment value");
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        const auto channel = [](float c) {
+            return static_cast<std::uint32_t>(std::clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f);
+        };
+        visuals::setReplayWorldEnvActive(true);
+        visuals::setReplaySolidSky(
+            state.solidSky,
+            (channel(color.x) << 16) | (channel(color.y) << 8) | channel(color.z)
+        );
+        visuals::setReplayWorldTimeOverride(state.timeOfDay);
+        if (state.timeOfDay)
+            visuals::setReplayWorldTimeState(
+                *state.timeOfDay,
+                !state.stopDaylightCycle,
+                state.partialTickOverride.value_or(0)
+            );
+        const auto                   identity = rt.activeWorldIdentity();
+        const ports::WorldWriteGuard write{guard.generation, guard.sessionId, identity.levelId, identity.worldName};
+        if (weather)
+            rt.pinWeatherAsync(state.rainLevel.value_or(0), state.lightningLevel.value_or(0), 0, false, {}, write);
+        if (state.timeOfDay && anchors.hasWorldTimeHooks()) rt.applyWorldTimeAsync(*state.timeOfDay, {}, write);
+        if (anchors.worldClockSetStoppedVa) rt.setDaylightCycleStoppedAsync(state.stopDaylightCycle, {}, write);
+#endif
+        return okStatus();
+    });
 }
 
-Status restoreWorldEnvironment(Context&, WorldGuard) { return unavailable("restoreWorldEnvironment"); }
+Status restoreWorldEnvironment(Context& ctx, WorldGuard guard) {
+    return onGameThread(ctx, "restoreWorldEnvironment", guard, [&](auto& rt) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        visuals::setReplayWorldEnvActive(false);
+#endif
+        const auto identity = rt.activeWorldIdentity();
+        if (rt.anchors().worldClockSetStoppedVa)
+            rt.setDaylightCycleStoppedAsync(
+                false,
+                {},
+                {guard.generation, guard.sessionId, identity.levelId, identity.worldName}
+            );
+        return okStatus();
+    });
+}
 
 } // namespace view
 
@@ -1042,6 +1583,33 @@ Status releaseRenderResources(Context& ctx) {
 
 namespace audio {
 
+Status setListener(Context&, const AudioListenerData&) { return unavailable("setListener"); }
+
+Status playMemorySound(Context& ctx, const MemorySoundPlayRequest& request) {
+    if (request.bytes.empty() || !std::isfinite(request.volume) || !std::isfinite(request.pitch))
+        return failure(ErrorCode::InvalidArgument, "playMemorySound", "Invalid sound payload or gain");
+    auto bindings = bindingsOf(ctx);
+    try {
+        if (!bindings || !bindings->playMemorySound || !bindings->hasMemoryAudio || !bindings->hasMemoryAudio())
+            return unavailable("playMemorySound");
+        if (bindings->playMemorySound(request)) return okStatus();
+    } catch (...) {
+        return failure(ErrorCode::Failed, "playMemorySound", "Sound callback threw");
+    }
+    return failure(ErrorCode::Failed, "playMemorySound", "Memory playback failed");
+}
+
+Status clearMemorySoundCache(Context& ctx) {
+    auto bindings = bindingsOf(ctx);
+    if (!bindings || !bindings->clearMemorySoundCache) return unavailable("clearMemorySoundCache");
+    try {
+        bindings->clearMemorySoundCache();
+        return okStatus();
+    } catch (...) {
+        return failure(ErrorCode::Failed, "clearMemorySoundCache", "Cache release failed");
+    }
+}
+
 Result<Ticket>
 startCapture(Context& ctx, std::function<void(AudioChunk)> onChunk, std::function<void(AudioReceipt)> completion) {
     Recording       work{std::make_shared<std::atomic<Context*>>(&ctx), std::move(onChunk), std::move(completion)};
@@ -1097,6 +1665,28 @@ Status releaseAudioResources(Context& ctx) {
 namespace playback::platform::android::mc {
 
 void attachAndroidBindings(game::Context& ctx, AndroidProviderCallbacks callbacks) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (!callbacks.hasMemoryAudio && !callbacks.playMemorySound && !callbacks.clearMemorySoundCache) {
+        auto port                 = std::make_shared<AndroidGameRuntimePort>();
+        callbacks.hasMemoryAudio  = [port] { return port->capabilities().memoryAudio; };
+        callbacks.playMemorySound = [port](const game::MemorySoundPlayRequest& sound) {
+            return port->playMemorySound(
+                {sound.soundName,
+                 sound.contentHash,
+                 sound.bytes.data(),
+                 sound.bytes.size(),
+                 sound.is3D,
+                 sound.minDistance,
+                 sound.maxDistance,
+                 sound.volume,
+                 sound.pitch,
+                 sound.useLegacyMaxDistance,
+                 sound.isTTS}
+            );
+        };
+        callbacks.clearMemorySoundCache = [port] { port->clearMemorySoundCache(); };
+    }
+#endif
     auto            bindings = std::make_shared<AndroidProviderCallbacks>(std::move(callbacks));
     std::lock_guard lock(ctx.mutex);
     bindings.swap(ctx.bindings);

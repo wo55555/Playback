@@ -124,5 +124,76 @@ TEST(AudioBoundaryTest, GainRejectsInvalidValuesAndFlushRestoresOriginalState) {
     EXPECT_TRUE(isOk(audio::releaseAudioResources(ctx)));
 }
 
+TEST(AudioBoundaryTest, SpatialListenerRequiresCapabilityOnlyWhileActive) {
+    fake::ScopedFakeContext ctx;
+    const AudioListenerData listener{1.5f, 72.0f, -4.0f, true, true};
+    fake::setAllCapabilitiesAvailable(ctx, false);
+    EXPECT_EQ(std::get<Error>(audio::setListener(ctx, listener)).code, ErrorCode::Unavailable);
+    EXPECT_FALSE(fake::replayState(ctx).listener.valid);
+    CapabilitySnapshot caps;
+    caps.nativeSpatialAudio.available = true;
+    fake::setCapabilities(ctx, caps);
+    ASSERT_TRUE(isOk(audio::setListener(ctx, listener)));
+    const auto saved = fake::replayState(ctx).listener;
+    EXPECT_TRUE(saved.valid);
+    EXPECT_TRUE(saved.followingRecorder);
+    EXPECT_FLOAT_EQ(saved.x, listener.x);
+    EXPECT_FLOAT_EQ(saved.y, listener.y);
+    EXPECT_FLOAT_EQ(saved.z, listener.z);
+    fake::setAllCapabilitiesAvailable(ctx, false);
+    ASSERT_TRUE(isOk(audio::setListener(ctx, {})));
+    EXPECT_FALSE(fake::replayState(ctx).listener.valid);
+}
+
+TEST(AudioBoundaryTest, MemorySoundFailuresLeaveCacheAndTraceUntouchedUntilRetry) {
+    fake::ScopedFakeContext ctx;
+    MemorySoundPlayRequest  request{
+        "bell",
+        73,
+        true,
+        2.0f,
+        20.0f,
+        0.5f,
+        1.25f,
+        true,
+        false,
+         {4, 0, 6}
+    };
+    fake::setAllCapabilitiesAvailable(ctx, false);
+    EXPECT_EQ(std::get<Error>(audio::playMemorySound(ctx, request)).code, ErrorCode::Unavailable);
+    CapabilitySnapshot caps;
+    caps.memoryAudio.available = true;
+    fake::setCapabilities(ctx, caps);
+    fake::failNextReplayCall(ctx, "playMemorySound", ErrorCode::Failed, "decode failed");
+    const auto failure = std::get<Error>(audio::playMemorySound(ctx, request));
+    EXPECT_EQ(failure.code, ErrorCode::Failed);
+    EXPECT_EQ(failure.primitive, "playMemorySound");
+    EXPECT_EQ(failure.reason, "decode failed");
+    EXPECT_EQ(failure.version, system::gameVersion(ctx));
+    EXPECT_TRUE(fake::traceMemorySounds(ctx).empty());
+    EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.empty());
+    ASSERT_TRUE(isOk(audio::playMemorySound(ctx, request)));
+    const auto bytes = request.bytes;
+    request.bytes.clear();
+    EXPECT_EQ(fake::replayState(ctx).memorySoundCache.at(request.contentHash), bytes);
+    ASSERT_TRUE(isOk(audio::playMemorySound(ctx, request)));
+    ASSERT_TRUE(isOk(audio::clearMemorySoundCache(ctx)));
+    EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.empty());
+    EXPECT_EQ(std::get<Error>(audio::playMemorySound(ctx, request)).code, ErrorCode::Unavailable);
+    const auto sounds = fake::traceMemorySounds(ctx);
+    ASSERT_EQ(sounds.size(), 2u);
+    EXPECT_EQ(sounds.front().soundName, request.soundName);
+    EXPECT_EQ(sounds.front().contentHash, request.contentHash);
+    EXPECT_TRUE(sounds.front().is3D);
+    EXPECT_FLOAT_EQ(sounds.front().minDistance, request.minDistance);
+    EXPECT_FLOAT_EQ(sounds.front().maxDistance, request.maxDistance);
+    EXPECT_FLOAT_EQ(sounds.front().volume, request.volume);
+    EXPECT_FLOAT_EQ(sounds.front().pitch, request.pitch);
+    EXPECT_TRUE(sounds.front().useLegacyMaxDistance);
+    EXPECT_FALSE(sounds.front().isTTS);
+    EXPECT_EQ(sounds.front().bytes, bytes);
+    EXPECT_TRUE(sounds.back().bytes.empty());
+}
+
 } // namespace
 } // namespace playback::game

@@ -57,7 +57,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     report.majorLine                   = input.majorLine;
     report.buildIdHex                  = input.buildIdHex;
     report.reason                      = input.reason;
-    report.entries.reserve(24);
+    report.entries.reserve(30);
 
     const auto error = globalError(input);
     const auto add   = [&](game::CapabilityState& field,
@@ -149,7 +149,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         entities,
         p.firstPersonHandsBound);
     add(snapshot.resourcePacks,
-        "mountResourcePacks",
+        "mountReplayArchivePacks",
         p.hasResourcePackRepoAnchors,
         update,
         p.resourcePacksBound,
@@ -186,6 +186,42 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         noHookRequired,
         p.asyncExportBound,
         p.asyncExportReady ? "" : "Async export pipeline not ready");
+    add(snapshot.packetReplay,
+        "sendPacketToClient",
+        p.hasPacketReplayAnchors,
+        {p.updateHooked && p.createPacketHooked, "ciUpdate/createPacket"},
+        p.packetReplayBound,
+        p.packetReplayReady ? "" : "Packet replay not ready");
+    add(snapshot.persistentBlocks,
+        "applyPersistentBlockUpdates",
+        p.hasPersistentBlockAnchors,
+        update,
+        p.persistentBlocksBound,
+        p.persistentBlocksReady ? "" : "Persistent block writes not ready");
+    add(snapshot.persistentItems,
+        "applyPersistentItemUpdate",
+        p.hasPersistentItemAnchors,
+        update,
+        p.persistentItemsBound,
+        p.persistentItemsReady ? "" : "Persistent item writes not ready");
+    add(snapshot.memoryAudio,
+        "playMemorySound",
+        true,
+        noHookRequired,
+        p.memoryAudioBound,
+        p.memoryAudioReady ? "" : "Memory audio not ready");
+    add(snapshot.nativeSpatialAudio,
+        "setListener",
+        true,
+        noHookRequired,
+        p.nativeSpatialAudioBound,
+        p.nativeSpatialAudioReady ? "" : "Spatial audio not ready");
+    add(snapshot.particleAging,
+        "setParticleAgingPaused",
+        p.hasParticleAgingAnchors,
+        {p.particleTickHooked, "particleTick"},
+        p.particleAgingBound,
+        p.particleAgingReady ? "" : "Particle aging not ready");
     return report;
 }
 

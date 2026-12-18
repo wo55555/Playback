@@ -62,6 +62,22 @@ struct WorldEnvironmentState {
     bool                             solidSky{false};
     std::optional<core::model::Vec3> solidSkyColor;
     bool                             disableFog{false};
+    bool                             stopDaylightCycle{false};
+    std::optional<float>             partialTickOverride{};
+    bool                             lockWeather{false};
+};
+
+struct ScreenState {
+    bool        open{false};
+    bool        isReplayPreview{false};
+    std::string screenName;
+};
+
+struct FollowPresentationState {
+    std::optional<std::int64_t> subjectActorId;
+    bool                        followActive{false};
+    bool                        followingRecorder{false};
+    bool                        thirdPerson{false};
 };
 
 struct SubjectSkinHudState {
@@ -74,9 +90,23 @@ namespace view {
 
 // Game thread only. Copy state before returning; validate the guard and prerequisites before
 // changing overrides. World overrides expire with the guard. Focus loss cancels all owned pointers.
-[[nodiscard]] Status               setCameraOverride(Context&, WorldGuard guard, const CameraPose& pose);
-[[nodiscard]] Status               clearCameraOverride(Context&, WorldGuard guard);
-[[nodiscard]] Result<CameraPose>   liveCameraPose(Context&, WorldGuard guard);
+[[nodiscard]] Status             setCameraOverride(Context&, WorldGuard guard, const CameraPose& pose);
+[[nodiscard]] Status             clearCameraOverride(Context&, WorldGuard guard);
+[[nodiscard]] Result<CameraPose> liveCameraPose(Context&, WorldGuard guard);
+[[nodiscard]] Result<CameraPose> captureClientCamera(Context&, WorldGuard guard);
+[[nodiscard]] Result<core::model::Vec3>
+                          clipCameraRay(Context&, WorldGuard guard, core::model::Vec3 anchor, core::model::Vec3 target);
+[[nodiscard]] Status      setObserverPosition(Context&, WorldGuard guard, const CameraPose& pose);
+[[nodiscard]] Status      setThirdPerson(Context&, WorldGuard guard, bool enabled);
+[[nodiscard]] Status      setFollowPresentation(Context&, WorldGuard guard, const FollowPresentationState& state);
+[[nodiscard]] Status      setParticlesHidden(Context&, WorldGuard guard, bool hidden);
+[[nodiscard]] Status      clearParticles(Context&, WorldGuard guard);
+[[nodiscard]] Status      setParticleAgingPaused(Context&, WorldGuard guard, bool paused);
+[[nodiscard]] ScreenState queryScreenState(Context&);
+[[nodiscard]] Status      setScreenPreviewActive(Context&, bool active);
+[[nodiscard]] Status      setEntityVisibility(Context&, WorldGuard guard, std::uint64_t runtimeId, bool visible);
+[[nodiscard]] Status      clearEntityVisibility(Context&);
+
 [[nodiscard]] Result<ViewRotation> readLocalViewRotation(Context&, WorldGuard guard);
 [[nodiscard]] int                  localViewSampleRate(Context&);
 [[nodiscard]] Result<std::optional<RecordingCameraSample>>
