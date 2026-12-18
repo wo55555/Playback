@@ -1,33 +1,28 @@
+#include "fakes/FakeGame.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
-#include "playback/exporting/ExportActivity.h"
-#include "playback/exporting/ExportCoordinator.h"
 #include "playback/exporting/ExportEstimate.h"
+#include "playback/exporting/ExportPresets.h"
+#include "playback/exporting/ExportSession.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/PngSequenceWriter.h"
-#include "playback/exporting/ReplayExportDriver.h"
-#include "playback/platform/io/StbImageCodec.h"
-#include "playback/ports/ImageCodec.h"
-#include "playback/ports/ScopedPortRegistration.h"
 #include "playback/state/editing/models/EditorStateExt.h"
-#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/FrameCaptureTypes.h"
+#include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
 
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include "testing/fakes/fake_replay_session.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -35,11 +30,6 @@ namespace playback::exporting {
 namespace {
 
 using testing::ScopedTempDir;
-
-struct ScopedStbImageCodec {
-    platform::io::StbImageCodec                       codec;
-    ports::ScopedPortRegistration<ports::IImageCodec> guard{&codec, &ports::tryImageCodec, &ports::setImageCodec};
-};
 
 CompiledExportPlan makePngPlan(std::filesystem::path const& outputDirectory) {
     CompiledExportPlan plan;
@@ -94,10 +84,9 @@ bool hasPngSignature(std::filesystem::path const& path) {
 }
 
 TEST(PngSequenceWriterTest, WritesSequentialZeroPaddedPngFiles) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_sequence_write");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_sequence_write");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     for (uint64_t index = 0; index < 3; ++index) {
@@ -123,10 +112,9 @@ TEST(PngSequenceWriterTest, WritesSequentialZeroPaddedPngFiles) {
 }
 
 TEST(PngSequenceWriterTest, CancelStopsAndReportsStatus) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_sequence_cancel");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_sequence_cancel");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto frame = makeTinyFrame(0, 9);
@@ -161,80 +149,38 @@ void expectOnlyEntry(std::filesystem::path const& expected) {
     EXPECT_EQ(it, std::filesystem::directory_iterator{});
 }
 
-TEST(PngSequenceWriterTest, FailedWriteRemovesPartialFrameButPreservesForeignStageFile) {
-    struct FailingCodec final : ports::IImageCodec {
-        std::filesystem::path partial;
-        mutable bool          sawClaimedFrame{};
-        mutable bool          usedFileEncoder{};
-
-        bool encodeRgbaPngToFile(
-            std::filesystem::path const&,
-            uint32_t,
-            uint32_t,
-            uint8_t const*,
-            uint32_t,
-            bool
-        ) const override {
-            usedFileEncoder = true;
-            return false;
-        }
-
-        bool encodeRgbaPngToBytes(
-            uint32_t,
-            uint32_t,
-            uint8_t const*,
-            uint32_t,
-            std::vector<uint8_t>& outPng,
-            bool
-        ) const override {
-            sawClaimedFrame = std::filesystem::is_regular_file(partial);
-            outPng          = {0x89, 'P', 'N', 'G'};
-            return false;
-        }
-
-        bool decodePngToRgba(
-            std::span<uint8_t const>,
-            ports::DecodedRgbaImage&,
-            uint32_t,
-            uint32_t,
-            uint32_t
-        ) const override {
-            return false;
-        }
-    } codec;
-    ports::ScopedPortRegistration<ports::IImageCodec> guard{&codec, &ports::tryImageCodec, &ports::setImageCodec};
-    ScopedTempDir const                               temp("png_partial_write");
-    auto const                                        output = temp.child("frames");
-    PngSequenceWriter                                 writer(1);
+TEST(PngSequenceWriterTest, FailedWriteRemovesOwnedFrameButPreservesForeignStageFile) {
+    ScopedTempDir const temp("png_partial_write");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(1);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     auto const entry = std::filesystem::directory_iterator(output.parent_path());
     ASSERT_NE(entry, std::filesystem::directory_iterator{});
-    codec.partial = entry->path() / "frame_000000.png";
-    ASSERT_FALSE(std::filesystem::exists(codec.partial));
+    auto const partial = entry->path() / "frame_000000.png";
+    ASSERT_FALSE(std::filesystem::exists(partial));
     auto const foreign = entry->path() / "frame_000001.png";
     std::ofstream(foreign, std::ios::binary) << 'x';
     ASSERT_TRUE(readAllBytes(foreign) == std::vector<uint8_t>{'x'});
 
-    auto frame = makeTinyFrame(0, 9);
+    ASSERT_TRUE(writeFirstFrame(writer, output));
+    ASSERT_TRUE(hasPngSignature(partial));
+    auto frame = makeTinyFrame(1, 10);
     ASSERT_EQ(writer.trySubmit(frame), FrameWriterSubmitResult::Accepted);
     (void)writer.requestFinish(); // The worker may already have reported the failure.
     writer.wait();
-    EXPECT_TRUE(codec.sawClaimedFrame);
-    EXPECT_FALSE(codec.usedFileEncoder);
     EXPECT_EQ(writer.status().state, FrameWriterState::Faulted);
     EXPECT_EQ(writer.status().error, ExportError::WriteFailed);
-    EXPECT_EQ(writer.status().writtenFrames, 0u);
+    EXPECT_EQ(writer.status().writtenFrames, 1u);
     EXPECT_FALSE(std::filesystem::exists(output));
-    EXPECT_FALSE(std::filesystem::exists(codec.partial));
+    EXPECT_FALSE(std::filesystem::exists(partial));
     expectOnlyEntry(foreign);
     EXPECT_TRUE(readAllBytes(foreign) == std::vector<uint8_t>{'x'});
 }
 
 TEST(PngSequenceWriterTest, RefusesToClaimAnExistingStageFrame) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_stage_collision");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(1);
+    ScopedTempDir const temp("png_stage_collision");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(1);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     auto const entry = std::filesystem::directory_iterator(temp.path());
     ASSERT_NE(entry, std::filesystem::directory_iterator{});
@@ -254,10 +200,9 @@ TEST(PngSequenceWriterTest, RefusesToClaimAnExistingStageFrame) {
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_cancel_new");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_cancel_new");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_TRUE(writeFirstFrame(writer, output));
     ASSERT_FALSE(std::filesystem::exists(output));
@@ -274,9 +219,8 @@ TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesUnsubmittedFramesInExistingDirectory) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_cancel_existing");
-    auto const                occupied = temp.child("occupied");
+    ScopedTempDir const temp("png_cancel_existing");
+    auto const          occupied = temp.child("occupied");
     ASSERT_TRUE(std::filesystem::create_directory(occupied));
     auto const existing = occupied / "frame_000001.png";
     std::ofstream(existing, std::ios::binary) << 'y';
@@ -303,10 +247,9 @@ TEST(PngSequenceWriterTest, CancelPreservesUnsubmittedFramesInExistingDirectory)
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesExternallyReplacedFrameAndRemovesOwnedFrames) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_cancel_replaced");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_cancel_replaced");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     for (uint64_t index = 0; index < 3; ++index) {
         auto frame = makeTinyFrame(index, 9);
@@ -335,10 +278,9 @@ TEST(PngSequenceWriterTest, CancelPreservesExternallyReplacedFrameAndRemovesOwne
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesFileReplacingOutputDirectory) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_cancel_output_file");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_cancel_output_file");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(std::filesystem::create_directory(output));
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_TRUE(writeFirstFrame(writer, output));
@@ -353,10 +295,9 @@ TEST(PngSequenceWriterTest, CancelPreservesFileReplacingOutputDirectory) {
 }
 
 TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_cancel_empty");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_cancel_empty");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_FALSE(std::filesystem::exists(output));
     writer.requestCancel();
@@ -366,10 +307,9 @@ TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
 }
 
 TEST(PngSequenceWriterTest, FinishPreservesLateOutputFileAndCleansStaging) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_finish_output_file");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_finish_output_file");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_TRUE(writeFirstFrame(writer, output));
     ASSERT_FALSE(std::filesystem::exists(output));
@@ -385,10 +325,9 @@ TEST(PngSequenceWriterTest, FinishPreservesLateOutputFileAndCleansStaging) {
 }
 
 TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_sequence_finish");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(1);
+    ScopedTempDir const temp("png_sequence_finish");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(1);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto first = makeTinyFrame(0, 4);
@@ -407,10 +346,9 @@ TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
 }
 
 TEST(PngSequenceWriterTest, RejectsOutOfOrderFrameIndex) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_sequence_order");
-    auto const                output = temp.child("frames");
-    PngSequenceWriter         writer(4);
+    ScopedTempDir const temp("png_sequence_order");
+    auto const          output = temp.child("frames");
+    PngSequenceWriter   writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto skipped = makeTinyFrame(2, 7);
@@ -424,187 +362,78 @@ TEST(PngSequenceWriterTest, RejectsOutOfOrderFrameIndex) {
     EXPECT_FALSE(std::filesystem::exists(output));
 }
 
-class StubFrameExecutor final : public IOfflineRenderFrameExecutor {
-public:
-    [[nodiscard]] bool
-    open(ExportSettings const&, state::editing::model::EditorStateExt const&, std::optional<std::string>) override {
-        return true;
-    }
-    void close() override {}
-    [[nodiscard]] OfflineRenderFrameExecutionResult
-    executeSample(ExportFramePlan const&, OfflineRenderClockToken) override {
-        return OfflineRenderFrameExecutionResult::Executed;
-    }
-    [[nodiscard]] OfflineRenderFrameExecutionResult executeWarmup(OfflineRenderClockToken) override {
-        return OfflineRenderFrameExecutionResult::Executed;
-    }
-    void                                           completeWarmup() override {}
-    void                                           completeSample(visuals::FrameTicket const&) override {}
-    void                                           pollCapture() override {}
-    [[nodiscard]] uint32_t                         extraRenders() const override { return 0; }
-    [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override {
-        OfflineRenderFrameExecutorStatus current{};
-        current.uiStable = true;
-        return current;
-    }
-    [[nodiscard]] bool isUiStable() const override { return true; }
-    bool               forceFinishDimensionLoading() const override { return false; }
-};
+struct ExportFixture : testing::ReplayTestContext {
+    ExportPresetStore      saved;
+    core::replay::Replayer replay{ctx};
+    ExportSession          session{ctx, replay};
 
-class StubFrameCapture final : public visuals::IExportFrameCapture {
-public:
-    [[nodiscard]] bool openExportCapture(uint32_t, uint32_t, std::optional<uint32_t>) override {
-        captureStatus.state = visuals::FrameTapState::Active;
-        return true;
+    explicit ExportFixture(std::filesystem::path const& root)
+    : saved(withUserExportPresets([&](ExportPresetStore& store) {
+          return std::exchange(store, ExportPresetStore(root / "stats.json"));
+      })) {}
+    ~ExportFixture() {
+        (void)session.shutdown();
+        withUserExportPresets([&](ExportPresetStore& store) { store = std::move(saved); });
     }
-    void               closeExportCapture() override { captureStatus = {}; }
-    [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override {
-        armedTicket         = ticket;
-        captureStatus.armed = true;
-        return true;
-    }
-    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(std::chrono::milliseconds) override {
-        if (readyFrames.empty()) return std::nullopt;
-        auto frame = std::move(readyFrames.front());
-        readyFrames.pop_front();
-        captureStatus.bufferedFrames = static_cast<uint32_t>(readyFrames.size());
-        return frame;
-    }
-    [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override { return captureStatus; }
-    [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
-    void                                  pollFrameCapture() override {}
-
-    std::optional<visuals::FrameTicket> armedTicket;
-    std::deque<visuals::CapturedFrame>  readyFrames;
-    visuals::FrameTapStatus             captureStatus{};
-};
-
-class FileCreatingWriter final : public IFrameWriter {
-public:
-    explicit FileCreatingWriter(size_t payloadBytes) : mPayloadBytes(payloadBytes) {}
-
-    [[nodiscard]] bool open(CompiledExportPlan const& plan) override {
-        mOutputPath   = plan.outputPath;
-        mStatus.state = FrameWriterState::Running;
-        return true;
-    }
-    [[nodiscard]] FrameWriterSubmitResult trySubmit(visuals::CapturedFrame&) override {
-        ++mStatus.submittedFrames;
-        ++mStatus.writtenFrames;
-        return FrameWriterSubmitResult::Accepted;
-    }
-    [[nodiscard]] bool requestFinish() override {
-        std::error_code ec;
-        if (mOutputPath.has_parent_path()) std::filesystem::create_directories(mOutputPath.parent_path(), ec);
-        std::ofstream out(mOutputPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            mStatus.state = FrameWriterState::Faulted;
-            mStatus.error = ExportError::WriteFailed;
-            return false;
+    void start(ExportSettings const& settings, state::editing::model::EditorStateExt const& project) {
+        game::fake::setSurfaceMetrics(ctx, {settings.resolutionX, settings.resolutionY});
+        core::format::PlaybackArchiveWriter writer;
+        writer.begin({"Size", "1.26.60", 944}, {.dimensionId = 0, .dimensionName = "overworld"});
+        for (int i = 0; i < project.totalTicks; ++i) writer.recordTick();
+        auto const  path = settings.outputDirectory / "size.playback";
+        std::string error;
+        ASSERT_TRUE(writer.finishAndSave(path, &error)) << error;
+        ASSERT_TRUE(replay.start(path));
+        testing::makeReadyReplayWorld(replay);
+        while (game::fake::runNextTask(ctx)) {}
+        for (int i = 0; i < 16 && !replay.isReadyForExport(); ++i) {
+            testing::driveTick(replay);
+            testing::driveUpdate(replay);
+            while (game::fake::runNextTask(ctx)) {}
         }
-        std::string const payload(mPayloadBytes, 'G');
-        out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        out.close();
-        mStatus.state = FrameWriterState::Completed;
-        return true;
+        ASSERT_TRUE(replay.isReadyForExport());
+        ASSERT_TRUE(session.startExport(settings, project)) << session.exportStatus().message;
     }
-    void requestCancel() override {
-        if (mStatus.state != FrameWriterState::Completed) mStatus.state = FrameWriterState::Cancelled;
+    void finish() {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (session.isExportActive() && std::chrono::steady_clock::now() < deadline) {
+            while (game::fake::runNextTask(ctx)) {}
+            testing::driveUpdate(replay);
+            auto const       now   = game::system::steadyNowNs(ctx);
+            auto const       guard = game::client::sessionState(ctx).guard;
+            game::TickSample tick{
+                static_cast<uint64_t>(now / 16'000'000),
+                0.016,
+                now,
+                guard,
+                game::fake::replayState(ctx).simulation.grantTick
+            };
+            if (replay.exportPhase() != core::replay::ReplayExportTimelinePhase::Inactive
+                && session.beforeTick(tick, replay.appliedTick())) {
+                replay.onTick(tick);
+                session.afterTick(tick, replay.appliedTick());
+            }
+            session.onClientUpdate({now, guard});
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(session.isExportActive());
+        ASSERT_EQ(session.exportStatus().state, ExportState::Completed) << session.exportStatus().message;
     }
-    void                            wait() override {}
-    [[nodiscard]] FrameWriterStatus status() const override { return mStatus; }
-
-private:
-    size_t                mPayloadBytes{};
-    std::filesystem::path mOutputPath;
-    FrameWriterStatus     mStatus{};
-};
-
-struct SizeRecord {
-    std::string key;
-    uint64_t    actualBytes{};
-    uint64_t    estimatedBytes{};
-};
-
-struct ExportDriverHarness {
-    testing::fakes::FakeReplaySession     session;
-    StubFrameCapture                      capture;
-    std::chrono::steady_clock::time_point clock{};
-    uint64_t                              nextClockId{1};
-    uint64_t                              nextTickId{1};
-    bool                                  clockInstalled{false};
-    std::vector<SizeRecord>               sizeRecords;
-    ExportCoordinator                     coordinator;
-    std::unique_ptr<ReplayExportDriver>   driver;
-
-    explicit ExportDriverHarness(ExportCoordinatorPorts::WriterFactory writerFactory)
-    : coordinator(makeCoordinatorPorts(std::move(writerFactory))) {
-        session.active         = true;
-        session.readyForExport = true;
-        ExportKeyframePorts keyframes;
-        keyframes.session = &session;
-        driver = std::make_unique<ReplayExportDriver>(coordinator, session, makePlatform(), std::move(keyframes));
-        driver->setRendererAvailable(true);
-    }
-
-    ~ExportDriverHarness() { (void)setExportActivityActive(false); }
-
-    [[nodiscard]] static ExportCoordinatorPorts makeCoordinatorPorts(ExportCoordinatorPorts::WriterFactory factory) {
-        ExportCoordinatorPorts ports;
-        ports.makeWriter        = std::move(factory);
-        ports.isFormatAvailable = [](ExportFormat) { return true; };
-        return ports;
-    }
-
-    [[nodiscard]] ExportDriverPlatformPort makePlatform() {
-        ExportDriverPlatformPort port;
-        port.isIdleDetectionGuardInstalled = [] { return true; };
-        port.isOfflineRenderClockInstalled = [this] { return clockInstalled; };
-        port.hookOfflineRenderClock        = [this](bool enable) {
-            clockInstalled = enable;
-            return true;
-        };
-        port.applyExportEcoMode = [](bool) {};
-        port.exportEnd          = [] {};
-        port.finalizeSidecar    = [] {};
-        port.recordExportSize   = [this](std::string const& key, uint64_t actualBytes, uint64_t estimatedBytes) {
-            sizeRecords.push_back(SizeRecord{key, actualBytes, estimatedBytes});
-        };
-        port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
-        port.makeRenderBoundary          = [this](ports::IReplaySession& replay) { return makeBoundary(replay); };
-        return port;
-    }
-
-    [[nodiscard]] std::unique_ptr<OfflineRenderBoundary> makeBoundary(ports::IReplaySession& replay) {
-        OfflineRenderPlatformPort port;
-        port.isClockInstalled   = [] { return true; };
-        port.now                = [this] { return clock; };
-        port.publishClockSample = [this](OfflineRenderClockSample, OfflineRenderClockToken& token) {
-            token.id = nextClockId++;
-            return OfflineRenderClockPublishResult::Published;
-        };
-        port.clearClockSample = [](OfflineRenderClockToken) {};
-        port.wasSampleApplied = [](OfflineRenderClockToken) { return true; };
-        port.beginTickGate    = [] { return true; };
-        port.endTickGate      = [] {};
-        port.requestTick      = [this](runtime::OfflineReplayTickToken& token) {
-            token.id = nextTickId++;
-            return runtime::OfflineReplayTickRequestResult::Requested;
-        };
-        port.wasTickCompleted = [](runtime::OfflineReplayTickToken) { return true; };
-        port.tickCompletion   = [this](runtime::OfflineReplayTickToken token) {
-            runtime::OfflineReplayTickCompletion completion;
-            completion.token              = token.id;
-            completion.replayTickBefore   = session.appliedTick;
-            completion.replayTickAfter    = session.appliedTick;
-            completion.clientTickExecuted = true;
-            return std::optional<runtime::OfflineReplayTickCompletion>{completion};
-        };
-        port.capture = &capture;
-        return std::make_unique<OfflineRenderBoundary>(replay, std::move(port), std::make_unique<StubFrameExecutor>());
+    void checkSize(ExportSettings const& settings, std::string const& key, uint64_t bytes) {
+        auto const status = session.exportStatus();
+        EXPECT_EQ(status.outputBytes, bytes);
+        EXPECT_EQ(status.writtenFrames, status.totalFrames);
+        auto const stats = userExportStats();
+        ASSERT_EQ(stats.sizeCorrection.size(), 1u);
+        ASSERT_TRUE(stats.sizeCorrection.contains(key));
+        auto const estimated = estimateVideoMidpointBytes(settings, status.totalFrames, key);
+        ASSERT_GT(estimated, 0u);
+        EXPECT_DOUBLE_EQ(
+            stats.sizeCorrection.at(key),
+            blendSizeCorrection(std::nullopt, static_cast<double>(bytes) / estimated)
+        );
     }
 };
-
 state::editing::model::EditorStateExt makeSingleClipProject(int outTick = 20) {
     state::editing::model::EditorStateExt project;
     project.totalTicks = outTick;
@@ -628,81 +457,8 @@ void writeTextFile(std::filesystem::path const& path, std::string const& content
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
-visuals::CapturedFrame makeSolidFrame(uint64_t frameIndex, uint32_t width, uint32_t height, uint8_t red) {
-    visuals::CapturedFrame frame;
-    frame.ticket.frameIndex     = frameIndex;
-    frame.ticket.ptsNumerator   = static_cast<int64_t>(frameIndex);
-    frame.ticket.ptsDenominator = 1;
-    frame.width                 = width;
-    frame.height                = height;
-    frame.rowPitch              = width * 4;
-    frame.pixelFormat           = visuals::FramePixelFormat::Rgba8;
-    frame.colorSpace            = visuals::FrameColorSpace::SdrSrgb;
-    frame.pixels.assign(static_cast<size_t>(frame.rowPitch) * height, std::byte{0});
-    auto const pixelCount = static_cast<size_t>(width) * height;
-    for (size_t i = 0; i < pixelCount; ++i) {
-        auto* pixel = reinterpret_cast<uint8_t*>(frame.pixels.data()) + i * 4;
-        pixel[0]    = red;
-        pixel[3]    = 255;
-    }
-    return frame;
-}
-
-void pumpDriverToCompletion(ExportDriverHarness& harness, uint32_t width, uint32_t height) {
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (harness.driver->isActive() && std::chrono::steady_clock::now() < deadline) {
-        bool const supplied = harness.capture.captureStatus.armed && harness.capture.readyFrames.empty();
-        if (supplied) {
-            auto const ticket = *harness.capture.armedTicket;
-            auto       frame =
-                makeSolidFrame(ticket.frameIndex, width, height, static_cast<uint8_t>((ticket.frameIndex + 1) * 30));
-            frame.ticket = ticket;
-            harness.capture.readyFrames.push_back(std::move(frame));
-            harness.capture.captureStatus.bufferedFrames = 1;
-            harness.capture.captureStatus.armed          = false;
-        }
-        harness.driver->tick();
-        if (!supplied && harness.driver->isActive()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    }
-}
-
-class PngWriterWithSidecars final : public IFrameWriter {
-public:
-    bool open(CompiledExportPlan const& plan) override {
-        mOutput = plan.outputPath;
-        return mWriter.open(plan);
-    }
-    FrameWriterSubmitResult trySubmit(visuals::CapturedFrame& frame) override { return mWriter.trySubmit(frame); }
-    bool                    requestFinish() override { return mWriter.requestFinish(); }
-    void                    requestCancel() override { mWriter.requestCancel(); }
-    void                    wait() override { mWriter.wait(); }
-
-    FrameWriterStatus status() const override {
-        auto const result = mWriter.status();
-        // Install the extra files after publication but before the driver measures the sequence.
-        if (result.state == FrameWriterState::Completed && !mAddedSidecars) {
-            writeTextFile(mOutput / "sidecar.wav", std::string(123, 'W'));
-            writeTextFile(mOutput / "frame_000000.png.part", std::string(45, 'P'));
-            writeTextFile(mOutput / "nested" / "ignored.png", std::string(77, 'N'));
-            mAddedSidecars = true;
-        }
-        return result;
-    }
-
-private:
-    PngSequenceWriter     mWriter{4};
-    std::filesystem::path mOutput;
-    mutable bool          mAddedSidecars{};
-};
-
 TEST(PngSequenceWriterTest, DriverRecordsSummedPngSequenceBytesOnly) {
-    ScopedStbImageCodec const codec;
-    ScopedTempDir const       temp("png_sequence_driver_size");
-    ExportDriverHarness       harness([](ExportFormat) -> std::unique_ptr<IFrameWriter> {
-        return std::make_unique<PngWriterWithSidecars>();
-    });
+    ScopedTempDir const temp("png_sequence_driver_size");
 
     ExportSettings settings;
     settings.outputDirectory = temp.path();
@@ -720,43 +476,41 @@ TEST(PngSequenceWriterTest, DriverRecordsSummedPngSequenceBytesOnly) {
     settings.audio           = false;
     settings.externalAudio   = false;
 
-    ASSERT_TRUE(harness.driver->start(settings, makeSingleClipProject(20)));
-    auto const plan = harness.coordinator.plan();
-    ASSERT_TRUE(plan.has_value());
-    ASSERT_FALSE(std::filesystem::exists(plan->outputPath));
-
-    pumpDriverToCompletion(harness, settings.resolutionX, settings.resolutionY);
-
-    EXPECT_FALSE(harness.driver->isActive());
-    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
-    ASSERT_GT(plan->frameCount, 1u);
-    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "sidecar.wav"), 123u);
-    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "frame_000000.png.part"), 45u);
-    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "nested" / "ignored.png"), 77u);
+    ExportFixture harness(temp.path());
+    harness.start(settings, makeSingleClipProject());
+    auto const output = harness.session.exportStatus().outputPath;
+    ASSERT_FALSE(std::filesystem::exists(output));
+    // The writer publishes the entire stage directory atomically.
+    for (auto const& entry : std::filesystem::directory_iterator(temp.path())) {
+        if (!entry.path().filename().string().starts_with(".playback_png_stage_")) continue;
+        writeTextFile(entry.path() / "sidecar.wav", std::string(123, 'W'));
+        writeTextFile(entry.path() / "frame_000000.png.part", std::string(45, 'P'));
+        writeTextFile(entry.path() / "nested" / "ignored.png", std::string(77, 'N'));
+    }
+    harness.finish();
+    auto const frames = harness.session.exportStatus().totalFrames;
+    ASSERT_GT(frames, 1u);
+    EXPECT_EQ(std::filesystem::file_size(output / "sidecar.wav"), 123u);
+    EXPECT_EQ(std::filesystem::file_size(output / "frame_000000.png.part"), 45u);
+    EXPECT_EQ(std::filesystem::file_size(output / "nested" / "ignored.png"), 77u);
 
     uint64_t expectedPngBytes = 0;
-    for (uint64_t index = 0; index < plan->frameCount; ++index) {
+    for (uint64_t index = 0; index < frames; ++index) {
         auto const name = std::string("frame_") + (index < 10 ? "00000" : "0000") + std::to_string(index) + ".png";
-        auto const file = plan->outputPath / name;
+        auto const file = output / name;
         ASSERT_TRUE(std::filesystem::is_regular_file(file));
         ASSERT_TRUE(hasPngSignature(file));
         expectedPngBytes += std::filesystem::file_size(file);
     }
 
-    ASSERT_EQ(harness.sizeRecords.size(), 1u);
-    EXPECT_EQ(harness.sizeRecords[0].key, "png");
-    EXPECT_EQ(harness.sizeRecords[0].actualBytes, expectedPngBytes);
-    EXPECT_EQ(
-        harness.sizeRecords[0].estimatedBytes,
-        estimateVideoMidpointBytes(plan->settings, plan->frameCount, "png")
-    );
+    harness.checkSize(settings, "png", expectedPngBytes);
 }
 
 TEST(PngSequenceWriterTest, DriverRecordsRegularFileBytesForNonPngExport) {
     ScopedTempDir const temp("gif_driver_size");
     bool const          needsProbeOverride = [] {
         auto const existing = detectedEncoderCapabilities();
-        return !existing || !existing->has("gif");
+        return !existing || !existing->has("gif") || !existing->has("libx264");
     }();
     struct ProbeReset {
         bool active{};
@@ -765,23 +519,16 @@ TEST(PngSequenceWriterTest, DriverRecordsRegularFileBytesForNonPngExport) {
         }
     } const probeReset{needsProbeOverride};
     if (needsProbeOverride) {
-        auto const detected = []() -> std::optional<EncoderCapabilities> {
-            EncoderCapabilities caps;
-            caps.encoders.insert("gif");
-            return caps;
-        };
+        // The shared video-writer availability check probes H.264 before resolving the GIF encoder.
         auto const fallback = []() -> EncoderCapabilities {
             EncoderCapabilities caps;
             caps.encoders.insert("gif");
+            caps.encoders.insert("libx264");
             return caps;
         };
-        setEncoderDetectionProbes(detected, fallback);
+        setEncoderDetectionProbes(nullptr, fallback);
     }
 
-    static constexpr size_t FakeGifBytes = 4096;
-    ExportDriverHarness     harness([](ExportFormat) -> std::unique_ptr<IFrameWriter> {
-        return std::make_unique<FileCreatingWriter>(FakeGifBytes);
-    });
 
     ExportSettings settings;
     settings.outputDirectory = temp.path();
@@ -798,24 +545,14 @@ TEST(PngSequenceWriterTest, DriverRecordsRegularFileBytesForNonPngExport) {
     settings.audio           = false;
     settings.externalAudio   = false;
 
-    ASSERT_TRUE(harness.driver->start(settings, makeSingleClipProject(20)));
-    auto const plan = harness.coordinator.plan();
-    ASSERT_TRUE(plan.has_value());
-
-    pumpDriverToCompletion(harness, settings.resolutionX, settings.resolutionY);
-
-    EXPECT_FALSE(harness.driver->isActive());
-    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
-    ASSERT_TRUE(std::filesystem::is_regular_file(plan->outputPath));
-    EXPECT_EQ(std::filesystem::file_size(plan->outputPath), FakeGifBytes);
-
-    ASSERT_EQ(harness.sizeRecords.size(), 1u);
-    EXPECT_EQ(harness.sizeRecords[0].key, "gif");
-    EXPECT_EQ(harness.sizeRecords[0].actualBytes, FakeGifBytes);
-    EXPECT_EQ(
-        harness.sizeRecords[0].estimatedBytes,
-        estimateVideoMidpointBytes(plan->settings, plan->frameCount, "gif")
-    );
+    ExportFixture harness(temp.path());
+    harness.start(settings, makeSingleClipProject());
+    harness.finish();
+    auto const output = harness.session.exportStatus().outputPath;
+    ASSERT_TRUE(std::filesystem::is_regular_file(output));
+    auto const bytes = std::filesystem::file_size(output);
+    ASSERT_GT(bytes, 0u);
+    harness.checkSize(settings, "gif", bytes);
 }
 
 } // namespace

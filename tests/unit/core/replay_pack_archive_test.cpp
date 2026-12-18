@@ -1,5 +1,5 @@
 #include "playback/io/ReplayPackArchive.h"
-#include "playback/ports/IArchiveEntryWriter.h"
+#include "playback/io/ArchiveEntryWriter.h"
 
 #include "testing/test_framework.h"
 
@@ -12,14 +12,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -78,59 +75,6 @@ void writeBytes(std::filesystem::path const& filePath, std::string_view content)
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
 }
-
-class ZipArchiveEntryWriter final : public playback::ports::IArchiveEntryWriter {
-public:
-    explicit ZipArchiveEntryWriter(zip_t* archive) : mArchive(archive) {}
-
-    [[nodiscard]] bool writeBuffer(
-        std::string_view                    entryName,
-        std::span<uint8_t const>            data,
-        playback::ports::ArchiveCompression compression = playback::ports::ArchiveCompression::DeflateFast
-    ) override {
-        auto* copy = static_cast<char*>(std::malloc(data.empty() ? 1u : data.size()));
-        if (copy == nullptr) return false;
-        if (!data.empty()) std::memcpy(copy, data.data(), data.size());
-        auto* source = zip_source_buffer(mArchive, copy, data.size(), 1);
-        if (source == nullptr) {
-            std::free(copy);
-            return false;
-        }
-        auto const index =
-            zip_file_add(mArchive, std::string(entryName).c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
-        if (index < 0) {
-            zip_source_free(source);
-            return false;
-        }
-        bool const store = compression == playback::ports::ArchiveCompression::Store;
-        return zip_set_file_compression(
-                   mArchive,
-                   static_cast<zip_uint64_t>(index),
-                   store ? ZIP_CM_STORE : ZIP_CM_DEFLATE,
-                   store ? 0 : 1
-               )
-            == 0;
-    }
-
-    [[nodiscard]] bool writeFile(
-        std::string_view                    entryName,
-        std::filesystem::path const&        file,
-        playback::ports::ArchiveCompression compression = playback::ports::ArchiveCompression::DeflateFast
-    ) override {
-        std::ifstream in(file, std::ios::binary);
-        if (!in.is_open()) return false;
-        std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        if (!in.good() && !in.eof()) return false;
-        return writeBuffer(
-            entryName,
-            std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(bytes.data()), bytes.size()),
-            compression
-        );
-    }
-
-private:
-    zip_t* mArchive;
-};
 
 void addZipEntry(zip_t* archive, std::string const& name, std::string const& content) {
     auto* source = zip_source_buffer(archive, content.data(), content.size(), 0);
@@ -290,7 +234,7 @@ TEST(ReplayPackArchiveTest, ExportThrowsForMissingOrUnreadableIndexedZip) {
     writeBytes(root / "index.json", kSinglePackIndex);
     auto* archive = zip_open(packs::toUtf8(temp.path() / "out.zip").c_str(), ZIP_CREATE, nullptr);
     ASSERT_NE(archive, nullptr);
-    ZipArchiveEntryWriter writer(archive);
+    playback::io::ArchiveEntryWriter writer(archive);
     EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
     writeBytes(root / "abcdef012345.zip", "not a zip");
     EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
@@ -309,7 +253,7 @@ TEST(ReplayPackArchiveTest, ExportRejectsIndexedZipWithoutManifest) {
 
     auto* archive = zip_open(packs::toUtf8(temp.path() / "out.zip").c_str(), ZIP_CREATE, nullptr);
     ASSERT_NE(archive, nullptr);
-    ZipArchiveEntryWriter writer(archive);
+    playback::io::ArchiveEntryWriter writer(archive);
     EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
     zip_discard(archive);
 }
@@ -362,7 +306,7 @@ TEST(ReplayPackArchiveTest, EmbedCompleteWriteMountAndCacheRoundTrip) {
     int   zipError = 0;
     auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     ASSERT_NE(archive, nullptr);
-    ZipArchiveEntryWriter writer(archive);
+    playback::io::ArchiveEntryWriter writer(archive);
     auto const            exportStats = packs::writeReplayResourcePacks(writer, recordDir);
     EXPECT_EQ(exportStats.packs, 2u);
     EXPECT_EQ(exportStats.entries, 4u);

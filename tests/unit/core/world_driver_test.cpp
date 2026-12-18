@@ -1,9 +1,10 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/WorldDriver.h"
 
 #include <algorithm>
-#include <chrono>
+#include <string>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -16,8 +17,21 @@ namespace {
 
 namespace fake = game::fake;
 namespace ids  = protocol::PacketIds;
-using Drain    = game::world::ChunkDrainStatus;
+using Drain    = ChunkDrainStatus;
 using Mode     = format::ReplayCompatibilityMode;
+
+std::string levelChunk() {
+    format::ByteBuffer wire;
+    wire.writeVarInt(0); // x
+    wire.writeVarInt(0); // z
+    wire.writeVarInt(0); // dimension
+    wire.writeUnsignedVarInt(0);
+    wire.writeBool(false); // No optional subchunk limit.
+    wire.writeBool(false); // No cache.
+    wire.writeUnsignedVarInt(0); // Empty blob hash vector.
+    wire.writeString("terrain");
+    return wire.mBuffer;
+}
 
 struct WorldDriverTest : ::testing::Test {
     fake::ScopedFakeContext ctx;
@@ -45,7 +59,11 @@ struct WorldDriverTest : ::testing::Test {
         EXPECT_FALSE(driver.beginClientTick());
         auto const request = fake::replayState(ctx).launchRequest;
         ASSERT_TRUE(request);
-        EXPECT_EQ(request->replayFilePath, "replay.zip");
+        // WorldSync owns the archive; a pack-free native launch gets no archive path.
+        EXPECT_TRUE(request->replayFilePath.empty());
+        EXPECT_FALSE(request->enableServerResourcePacks);
+        EXPECT_EQ(driver.sync().serverResourcePackStatus(), ServerResourcePackStatus::None);
+        EXPECT_EQ(request->usePersistentChunks, archive.usingPersistentChunks);
         auto session = game::client::sessionState(ctx);
         ++session.guard.sessionId;
         session.inWorld         = true;
@@ -56,11 +74,17 @@ struct WorldDriverTest : ::testing::Test {
         session.levelId         = request->levelId;
         session.worldName       = request->worldName;
         fake::setSessionState(ctx, session);
-        fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, session.levelId});
+        fake::setLaunchWorldStatus(ctx, {game::NativeProgress::Ready, session.levelId, {}});
         driver.tickWorldLifecycle(0.25f);
         EXPECT_FALSE(driver.hasJoinedReplayWorld());
         driver.tickWorldLifecycle(0.25f);
         ASSERT_TRUE(driver.hasJoinedReplayWorld());
+    }
+
+    void makeColumnReady() {
+        auto inputs = fake::recordingInputs(ctx);
+        inputs.columns.try_emplace(game::ColumnKey{0, 0});
+        fake::setRecordingInputs(ctx, inputs);
     }
 
     void queueUpdates() {
@@ -132,13 +156,14 @@ TEST_F(WorldDriverTest, DerivesProviderCapabilitiesFromTheCurrentSnapshot) {
 
 TEST_F(WorldDriverTest, PersistentReplayRequiresWireCodecAndBothUpdateProviders) {
     game::CapabilitySnapshot caps{};
+    caps.persistentChunks.available = true;
     caps.packetReplay.available     = true;
     caps.packetCodec.available      = true;
     caps.persistentBlocks.available = true;
     caps.persistentItems.available  = true;
     fake::setCapabilities(ctx, caps);
     EXPECT_TRUE(driver.capabilities().supportsPersistentChunks);
-    for (auto* field : {&caps.packetReplay, &caps.packetCodec, &caps.persistentBlocks, &caps.persistentItems}) {
+    for (auto* field : {&caps.persistentChunks, &caps.packetReplay, &caps.packetCodec, &caps.persistentBlocks, &caps.persistentItems}) {
         field->available = false;
         fake::setCapabilities(ctx, caps);
         EXPECT_FALSE(driver.capabilities().supportsPersistentChunks);
@@ -158,9 +183,9 @@ TEST_F(WorldDriverTest, ArchiveLaunchSettlesBeforeJoiningAndStopReleasesSimulati
     driver.endClientTick(true);
     driver.requestStop();
     auto const state = fake::replayState(ctx);
-    EXPECT_FALSE(state.simulationPaused);
-    EXPECT_FALSE(state.levelSimPaused);
-    EXPECT_FLOAT_EQ(state.simulationTimeScale, 1.0f);
+    EXPECT_FALSE(state.simulation.paused);
+    EXPECT_FALSE(state.simulation.levelPaused);
+    EXPECT_FLOAT_EQ(state.simulation.timeScale, 1.0f);
     EXPECT_FALSE(driver.streamer().hasActiveStream());
     EXPECT_FALSE(driver.worldState().ready);
     EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Leaving);
@@ -178,10 +203,13 @@ TEST_F(WorldDriverTest, DeliversConfigurationSnapshotAndTimelineInOrderAndContro
         {ids::SetTime, "snapshot"}
     };
     driver.injectConfigurationPackets(config);
-    driver.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Completed);
     driver.injectSnapshotPackets(snapshot, packets);
     driver.injectGamePacket(ids::SetTime, "timeline");
-    driver.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::HoldsReplay);
+    EXPECT_TRUE(driver.chunkInjectionHoldsReplay());
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Completed);
+    EXPECT_TRUE(driver.isReplaySettled());
     auto const sent = fake::traceSentPackets(ctx);
     ASSERT_EQ(sent.size(), 3u);
     EXPECT_EQ(sent[0].packetId, ids::DimensionDataPacket);
@@ -189,84 +217,83 @@ TEST_F(WorldDriverTest, DeliversConfigurationSnapshotAndTimelineInOrderAndContro
     EXPECT_EQ(sent[1].payload, "snapshot");
     EXPECT_EQ(sent[2].payload, "timeline");
     driver.endClientTick(true);
-    EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
+    EXPECT_TRUE(fake::replayState(ctx).simulation.levelPaused);
     ASSERT_TRUE(driver.beginClientTick());
     driver.endClientTick(false);
-    EXPECT_FALSE(fake::replayState(ctx).levelSimPaused);
+    EXPECT_FALSE(fake::replayState(ctx).simulation.levelPaused);
 }
 
 TEST_F(WorldDriverTest, NativeInjectionHoldsTheReaderUntilDrainedAndFlushesAtLanding) {
     join();
-    driver.injectGamePacket(ids::FullChunkData, "terrain");
-    auto const batches = fake::traceNativeChunks(ctx);
-    ASSERT_EQ(batches.size(), 1u);
-    ASSERT_EQ(batches.front().packets.size(), 1u);
-    EXPECT_EQ(batches.front().packets.front().payload, "terrain");
-    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
+    makeColumnReady();
+    format::SerializedPacket const packets[] = {{ids::FullChunkData, levelChunk()}};
+    driver.injectSnapshotPackets({}, packets);
     EXPECT_TRUE(driver.chunkInjectionHoldsReplay());
     EXPECT_TRUE(driver.worldState().readerBoundaryPending);
-    auto const deadline = WorldSync::TimePoint{} + std::chrono::milliseconds(7);
-    EXPECT_EQ(driver.drainPendingInjection(deadline, true), InjectionDrainStatus::HoldsReplay);
-    auto const state = fake::replayState(ctx);
-    EXPECT_EQ(state.deadlineSteadyNs, 7000000);
-    EXPECT_TRUE(state.isExportSeek);
-    fake::setChunkDrainStatus(ctx, Drain::Completed);
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Completed);
+    EXPECT_EQ(driver.drainPendingInjection(WorldSync::Clock::now(), true), Drain::HoldsReplay);
+    EXPECT_TRUE(fake::actions(ctx).levelChunks.empty());
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, true), Drain::Completed);
+    EXPECT_EQ(fake::actions(ctx).levelChunks, std::vector<std::string>{levelChunk()});
     EXPECT_FALSE(driver.chunkInjectionHoldsReplay());
-    driver.injectGamePacket(ids::FullChunkData, "landing");
+    fake::clearTrace(ctx);
+    driver.setBulkSeekMode(true);
+    driver.injectGamePacket(ids::FullChunkData, levelChunk());
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Completed);
+    EXPECT_TRUE(fake::actions(ctx).dirty.empty());
+    EXPECT_EQ(fake::replayState(ctx).leases.size(), 1u);
     EXPECT_TRUE(driver.flushSeekLandingChunks());
-    EXPECT_EQ(fake::injectedSubChunkCount(ctx), 2u);
+    EXPECT_EQ(fake::actions(ctx).dirty.size(), 1u);
+    EXPECT_TRUE(fake::replayState(ctx).leases.empty());
     EXPECT_TRUE(fake::traceSentPackets(ctx).empty());
 }
 
-TEST_F(WorldDriverTest, OnlyFirstNativeChunkStartsANewSnapshotQueue) {
+TEST_F(WorldDriverTest, SnapshotAppliesColumnBeforeDependentSection) {
     join();
+    makeColumnReady();
+    auto const section = buildSubChunkWirePacket({});
     format::SerializedPacket const packets[] = {
-        {ids::FullChunkData,  "column" },
-        {ids::SubChunkPacket, "section"}
+        {ids::SubChunkPacket, section},
+        {ids::FullChunkData, levelChunk()}
     };
     driver.injectSnapshotPackets({}, packets);
-    auto const batches = fake::traceNativeChunks(ctx);
-    ASSERT_EQ(batches.size(), 2u);
-    EXPECT_TRUE(batches.front().isSnapshot);
-    EXPECT_FALSE(batches.back().isSnapshot);
-    EXPECT_EQ(batches.front().guard, game::client::sessionState(ctx).guard);
-    EXPECT_EQ(batches.back().guard, batches.front().guard);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::CompletedYieldOneTick);
+    auto const actions = fake::actions(ctx);
+    EXPECT_EQ(actions.levelChunks, std::vector<std::string>{levelChunk()});
+    EXPECT_EQ(actions.subChunks, std::vector<std::string>{section});
+    auto const calls = fake::traceSnapshot(ctx);
+    EXPECT_TRUE(std::ranges::find(calls, "applyLevelChunk") < std::ranges::find(calls, "applySubChunk"));
     EXPECT_TRUE(fake::traceSentPackets(ctx).empty());
 }
 
 TEST_F(WorldDriverTest, MissingNativeInjectionUsesOnlyWireDelivery) {
-    auto caps                     = game::client::capabilitySnapshot(ctx);
+    auto caps                     = game::client::capabilities(ctx);
     caps.chunkInjection.available = false;
     fake::setCapabilities(ctx, caps);
     join();
-    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
     fake::clearTrace(ctx);
-    driver.injectGamePacket(ids::FullChunkData, "terrain");
+    driver.injectGamePacket(ids::FullChunkData, levelChunk());
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Completed);
     EXPECT_FALSE(driver.chunkInjectionHoldsReplay());
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Completed);
     EXPECT_TRUE(driver.flushSeekLandingChunks());
     auto const sent = fake::traceSentPackets(ctx);
     ASSERT_EQ(sent.size(), 1u);
     EXPECT_EQ(sent.front().packetId, ids::FullChunkData);
-    EXPECT_EQ(sent.front().payload, "terrain");
-    EXPECT_TRUE(fake::traceNativeChunks(ctx).empty());
-    auto const calls = fake::traceSnapshot(ctx);
-    EXPECT_EQ(std::ranges::count(calls, "drainNativeChunkInjection"), 0);
-    EXPECT_EQ(std::ranges::count(calls, "flushNativeLandingChunks"), 0);
-    EXPECT_EQ(std::ranges::count(calls, "chunkInjectionHoldsReplay"), 0);
+    EXPECT_EQ(sent.front().payload, levelChunk());
+    EXPECT_TRUE(fake::actions(ctx).levelChunks.empty());
+    EXPECT_TRUE(fake::actions(ctx).subChunks.empty());
 }
 
 TEST_F(WorldDriverTest, PersistentUpdatesWaitForTerrainAndFlushOnce) {
     join(Mode::Upgrade);
-    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
+    format::SerializedPacket const packets[] = {{ids::FullChunkData, levelChunk()}};
+    driver.injectSnapshotPackets({}, packets);
     queueUpdates();
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::HoldsReplay);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::HoldsReplay);
     EXPECT_TRUE(fake::tracePersistentBlocks(ctx).empty());
     EXPECT_TRUE(fake::tracePersistentItems(ctx).empty());
-    fake::setChunkDrainStatus(ctx, Drain::Completed);
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Completed);
-    driver.tickWorldLifecycle(0.05f);
+    makeColumnReady();
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::CompletedYieldOneTick);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
     auto const blocks = fake::tracePersistentBlocks(ctx);
     auto const items  = fake::tracePersistentItems(ctx);
     ASSERT_EQ(blocks.size(), 2u);
@@ -275,7 +302,7 @@ TEST_F(WorldDriverTest, PersistentUpdatesWaitForTerrainAndFlushOnce) {
     EXPECT_EQ(blocks[1].layer, 1u);
     ASSERT_EQ(items.size(), 1u);
     EXPECT_EQ(items.front().actorRuntimeId, 73u);
-    EXPECT_EQ(items.front().slot, game::PersistentItemSlotKind::Offhand);
+    EXPECT_EQ(items.front().slot, format::PersistentItemSlotKind::Offhand);
     EXPECT_EQ(items.front().itemNbt, "tool");
     EXPECT_TRUE(driver.isReplaySettled());
 }
@@ -285,8 +312,8 @@ TEST_F(WorldDriverTest, StaleSessionDropsQueuedUpdatesWithoutRetryingInReplaceme
     queueUpdates();
     ASSERT_FALSE(driver.isReplaySettled());
     fake::advanceWorldGuard(ctx, 0);
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Completed);
-    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Idle);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Completed);
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
     EXPECT_TRUE(fake::tracePersistentBlocks(ctx).empty());
     EXPECT_TRUE(fake::tracePersistentItems(ctx).empty());
     format::ReplayCompatibilityReport report;
@@ -297,17 +324,9 @@ TEST_F(WorldDriverTest, StaleSessionDropsQueuedUpdatesWithoutRetryingInReplaceme
 
 TEST_F(WorldDriverTest, ClientCameraCaptureNeverFallsBackToTheLivePose) {
     join();
-    fake::setLiveCameraPose(
-        ctx,
-        {
-            {1, 72, 3},
-            45,
-            -15,
-            0,
-            80,
-            true
-    }
-    );
+    auto inputs = fake::recordingInputs(ctx);
+    inputs.playerPose = game::PlayerPose{1, 72, 3, 45, -15, 80, true, true, true, true};
+    fake::setRecordingInputs(ctx, inputs);
     auto const live = driver.readLivePose();
     ASSERT_TRUE(live.valid);
     EXPECT_TRUE(live.isComplete());
@@ -339,7 +358,7 @@ TEST_F(WorldDriverTest, ClientCameraCaptureNeverFallsBackToTheLivePose) {
 TEST_F(WorldDriverTest, ObserverFollowAndRayClippingUseTheActiveWorld) {
     join();
     driver.setObserverPose({2, 3, 4, 30, 20, 10, 60});
-    auto const observer = fake::replayState(ctx).view.observer;
+    auto const observer = fake::replayState(ctx).view.camera.pose;
     ASSERT_TRUE(observer);
     EXPECT_FLOAT_EQ(observer->position.x, 2.0f);
     EXPECT_FLOAT_EQ(observer->yaw, 30.0f);
@@ -348,21 +367,21 @@ TEST_F(WorldDriverTest, ObserverFollowAndRayClippingUseTheActiveWorld) {
     driver.setHudHidden(true);
     driver.syncNativeFollowPresentation(42, true, false, true);
     auto const view = fake::replayState(ctx).view;
-    ASSERT_TRUE(view.observer);
-    EXPECT_FLOAT_EQ(view.observer->position.x, 8.0f);
-    EXPECT_TRUE(view.thirdPerson);
+    ASSERT_TRUE(view.camera.pose);
+    EXPECT_FLOAT_EQ(view.camera.pose->position.x, 8.0f);
+    EXPECT_TRUE(view.camera.thirdPerson);
     EXPECT_TRUE(fake::forceHideHud(ctx));
-    EXPECT_TRUE(view.follow.followActive);
-    EXPECT_EQ(view.follow.subjectActorId, 42);
-    EXPECT_FALSE(view.follow.followingRecorder);
-    EXPECT_TRUE(view.follow.thirdPerson);
-    fake::setCameraRayClip(ctx, model::Vec3{3, 0, 0});
-    EXPECT_FLOAT_EQ(driver.clipCameraRay({}, {10, 0, 0}).x, 3.0f);
-    fake::setCameraRayClip(ctx, std::nullopt);
+    EXPECT_TRUE(view.observer.followActive);
+    EXPECT_EQ(view.observer.subjectActorId, 42);
+    EXPECT_FALSE(view.observer.followingRecorder);
+    EXPECT_EQ(view.camera.mode, game::CameraMode::FollowThirdPerson);
+    fake::setNextBlockPickResult(ctx, {.hit = true, .hitPos = {3, 0, 0}});
+    auto const clipped = driver.clipCameraRay({}, {10, 0, 0});
+    EXPECT_TRUE(clipped.x > 0.0f && clipped.x < 4.0f);
     EXPECT_FLOAT_EQ(driver.clipCameraRay({}, {10, 0, 0}).x, 10.0f);
     driver.requestStop();
     EXPECT_FALSE(fake::forceHideHud(ctx));
-    EXPECT_FALSE(fake::replayState(ctx).view.follow.followActive);
+    EXPECT_FALSE(fake::replayState(ctx).view.observer.followActive);
 }
 
 TEST_F(WorldDriverTest, WorldExitRestoresTimeWeatherAndSky) {
@@ -379,14 +398,14 @@ TEST_F(WorldDriverTest, WorldExitRestoresTimeWeatherAndSky) {
     EXPECT_TRUE(env->lockWeather);
     EXPECT_EQ(env->rainLevel, 1.0f);
     EXPECT_EQ(env->lightningLevel, 1.0f);
-    EXPECT_TRUE(env->solidSky);
     ASSERT_TRUE(env->solidSkyColor);
     EXPECT_FLOAT_EQ(env->solidSkyColor->x, 1.0f);
     EXPECT_FLOAT_EQ(env->solidSkyColor->y, 0.0f);
     EXPECT_FLOAT_EQ(env->solidSkyColor->z, 128.0f / 255.0f);
+    fake::clearTrace(ctx);
     driver.leaveReplayWorld();
     EXPECT_FALSE(fake::activeWorldEnvironment(ctx));
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "restoreWorldEnvironment"), 1);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "applyPresentation"), 1);
 }
 
 TEST_F(WorldDriverTest, VisibilityDiffSkipsDuplicatesAndReappliesAfterInvalidation) {
@@ -397,38 +416,37 @@ TEST_F(WorldDriverTest, VisibilityDiffSkipsDuplicatesAndReappliesAfterInvalidati
     fake::clearTrace(ctx);
     driver.applyEntityVisibility(visibility, 1);
     driver.applyEntityVisibility(visibility, 1);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "setParticlesHidden"), 1);
-    EXPECT_TRUE(fake::replayState(ctx).view.particlesHidden);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "applyPresentation"), 1);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.scene.hideParticles);
     driver.invalidateEntityVisibility();
     driver.applyEntityVisibility(visibility, 1);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "setParticlesHidden"), 2);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "applyPresentation"), 2);
     driver.clearEntityVisibility();
-    EXPECT_FALSE(fake::replayState(ctx).view.particlesHidden);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.scene.hideParticles);
 }
 
 TEST_F(WorldDriverTest, MissingParticleSupportStillAppliesPlayerVisibilityByRuntimeId) {
     join();
-    auto caps                    = game::client::capabilitySnapshot(ctx);
+    auto caps                    = game::client::capabilities(ctx);
     caps.hideParticles.available = false;
     fake::setCapabilities(ctx, caps);
-    game::LiveActorSnapshot actor;
+    game::ActorState actor;
     actor.uniqueId  = 42;
     actor.runtimeId = 73;
     actor.isPlayer  = true;
     fake::setLiveActors(ctx, {actor});
     model::SceneVisibility visibility;
-    visibility.hidePlayers   = true;
+    visibility.setHidden(makeEntityChoice(actor.uniqueId), true);
     visibility.hideParticles = true;
     driver.applyEntityVisibility(visibility, 1);
     driver.applyEntityVisibility(visibility, 1);
-    auto const changes = fake::traceEntityVisibility(ctx);
-    ASSERT_EQ(changes.size(), 1u);
-    EXPECT_EQ(changes.front().first, 73u);
-    EXPECT_FALSE(changes.front().second);
+    auto const applied = fake::replayState(ctx).view.visibility;
+    EXPECT_EQ(applied.hiddenRuntimeIds, std::vector<std::uint64_t>{73});
+    EXPECT_FALSE(applied.scene.hideParticles);
     driver.clearEntityVisibility();
     auto const view = fake::replayState(ctx).view;
-    EXPECT_TRUE(view.entityVisibility.empty());
-    EXPECT_FALSE(view.particlesHidden);
+    EXPECT_TRUE(view.visibility.hiddenRuntimeIds.empty());
+    EXPECT_FALSE(view.visibility.scene.hideParticles);
 }
 
 TEST_F(WorldDriverTest, SnapshotWaitsForAnOpenRecorderPreviewToClose) {
@@ -443,14 +461,20 @@ TEST_F(WorldDriverTest, SnapshotWaitsForAnOpenRecorderPreviewToClose) {
     open.writeVarInt(3);
     open.writeVarInt64(-1);
     driver.injectGamePacket(ids::ContainerOpen, open.view());
-    ASSERT_TRUE(fake::replayState(ctx).screenPreviewActive);
-    fake::setScreenState(ctx, {true, true, "small_chest_screen"});
+    ASSERT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    auto session = game::client::sessionState(ctx);
+    session.screenOpen = true;
+    session.screenName = "small_chest_screen";
+    fake::setSessionState(ctx, session);
     EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
     EXPECT_TRUE(driver.isWaitingForScreenClose());
-    fake::setScreenState(ctx, {});
+    session = game::client::sessionState(ctx);
+    session.screenOpen = false;
+    session.screenName.clear();
+    fake::setSessionState(ctx, session);
     EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Ready);
     EXPECT_FALSE(driver.isWaitingForScreenClose());
-    EXPECT_FALSE(fake::replayState(ctx).screenPreviewActive);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
 }
 
 TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
@@ -481,7 +505,6 @@ TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
     EXPECT_FLOAT_EQ(sounds.front().volume, 0.5f);
     EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.contains(17));
     driver.requestStop();
-    EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.empty());
     EXPECT_FALSE(fake::replayState(ctx).listener.valid);
 }
 

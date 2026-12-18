@@ -1,10 +1,12 @@
 #pragma once
 
 #include "fakes/FakeGame.h"
-#include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/Replayer.h"
 
+#include <chrono>
 #include <cstdint>
 #include <stdexcept>
+#include <thread>
 
 namespace playback::testing {
 
@@ -21,7 +23,6 @@ struct ReplayTestContext {
         game::StoragePaths paths;
         paths.worldsRoot = "memory/worlds";
         game::fake::setStoragePaths(ctx, paths);
-        if (!game::isOk(game::client::probeStartup(ctx))) throw std::runtime_error("Replay startup probe failed");
         auto session            = game::client::sessionState(ctx);
         session.clientAvailable = true;
         session.leaveDone       = true;
@@ -34,18 +35,19 @@ inline void makeReadyReplayWorld(game::Context& ctx) {
     auto       session = game::client::sessionState(ctx);
     ++session.guard.sessionId;
     session.inWorld         = true;
+    session.inServer        = false;
     session.leaveDone       = false;
     session.worldReady      = true;
     session.networkReady    = true;
     session.readyToRender   = true;
     session.playerAvailable = true;
     if (launch) {
-        session.levelId     = launch->levelId;
-        session.worldName   = launch->worldName;
-        session.dimensionId = session.guard.dimensionId = launch->initialDimensionId;
+        session.levelId           = launch->levelId;
+        session.worldName         = launch->worldName;
+        session.guard.dimensionId = launch->initialDimensionId;
     }
     game::fake::setSessionState(ctx, session);
-    game::fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, session.levelId});
+    game::fake::setLaunchWorldStatus(ctx, {game::NativeProgress::Ready, session.levelId, {}});
 }
 
 inline void makeReadyReplayWorld(core::replay::WorldDriver& driver) {
@@ -55,31 +57,37 @@ inline void makeReadyReplayWorld(core::replay::WorldDriver& driver) {
     driver.tickWorldLifecycle(0.25f);
 }
 
-inline void driveUpdate(core::replay::ReplayEngine& engine) {
-    auto&      ctx = engine.context();
+inline void driveUpdate(core::replay::Replayer& replayer) {
+    auto&      ctx = replayer.context();
     auto const now = game::system::steadyNowNs(ctx) + 16'000'000;
     game::fake::setSteadyNowNs(ctx, now);
-    engine.onClientUpdate({now, game::client::sessionState(ctx).guard});
+    replayer.onClientUpdate({now, game::client::sessionState(ctx).guard});
 }
 
-inline void driveTick(core::replay::ReplayEngine& engine) {
-    auto&      ctx = engine.context();
+inline void driveTick(core::replay::Replayer& replayer) {
+    auto&      ctx = replayer.context();
     auto const now = game::system::steadyNowNs(ctx) + 50'000'000;
     game::fake::setSteadyNowNs(ctx, now);
-    engine.onClientTick(
-        {static_cast<std::uint64_t>(now / 50'000'000), 0.05, now, game::client::sessionState(ctx).guard}
-    );
+    replayer.onTick({static_cast<std::uint64_t>(now / 50'000'000), 0.05, now, game::client::sessionState(ctx).guard, {}});
 }
 
-inline void driveTicks(core::replay::ReplayEngine& engine, int count) {
-    for (int i = 0; i < count; ++i) driveTick(engine);
+inline void driveTicks(core::replay::Replayer& replayer, int count) {
+    for (int i = 0; i < count; ++i) driveTick(replayer);
 }
 
-inline void makeReadyReplayWorld(core::replay::ReplayEngine& engine) {
-    makeReadyReplayWorld(engine.driver());
-    driveUpdate(engine);
-    driveTick(engine);
-    driveUpdate(engine);
+inline void makeReadyReplayWorld(core::replay::Replayer& replayer) {
+    auto& ctx = replayer.context();
+    makeReadyReplayWorld(ctx);
+    replayer.onSessionChanged(game::client::sessionState(ctx));
+    // Lifecycle updates measure real elapsed time and cap each step at 250 ms.
+    driveUpdate(replayer);
+    for (int i = 0; i < 4 && replayer.isActive() && !replayer.hasJoinedReplayWorld(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        driveUpdate(replayer);
+    }
+    if (!replayer.hasJoinedReplayWorld()) throw std::runtime_error("Replay world did not settle");
+    driveTick(replayer);
+    driveUpdate(replayer);
 }
 
 } // namespace playback::testing

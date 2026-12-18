@@ -1,98 +1,41 @@
 #pragma once
 
-#include "playback/ports/IWorldEnvironment.h"
+#include "fakes/FakeGame.h"
+#include "playback/core/protocol/PacketModels.h"
+#include "playback/core/replay/ReplayTypes.h"
+#include "playback/game/World.h"
 
 #include <optional>
-#include <tuple>
 #include <utility>
-#include <vector>
 
 namespace playback::testing::fakes {
 
-struct RecordedWeatherWrite {
-    float rain{0.0f};
-    float lightning{0.0f};
-    bool  writeFog{false};
-    float fog{0.0f};
-};
+struct FakeWorldEnvironment {
+    game::Context& ctx;
 
-struct RecordedTimeState {
-    int   recordedTicks{0};
-    bool  daylightRunning{false};
-    float partialTick{0.0f};
-};
-
-// An available live clock selects PC weather and daylight behavior.
-class FakeWorldEnvironment final : public ports::IWorldEnvironment {
-public:
-    std::optional<int> scriptedLevelTime;
-    bool               asyncResult{true};
-    bool               deferTime{false};
-    bool               deferDaylight{false};
-    bool               deferWeather{false};
-    ApplyCallback      pendingTime;
-    ApplyCallback      pendingDaylight;
-    ApplyCallback      pendingWeather;
-
-    std::vector<int>                             appliedLevelTimes;
-    std::vector<RecordedWeatherWrite>            weatherWrites;
-    std::vector<bool>                            daylightStopped;
-    std::vector<RecordedTimeState>               timeStates;
-    std::vector<std::optional<double>>           timeOverrides;
-    std::vector<core::replay::ReplayWeatherMode> weatherOverrides;
-    int                                          primeNotes{0};
-    std::optional<ports::WorldWriteGuard>        lastTimeWriteGuard;
-    std::optional<ports::WorldWriteGuard>        lastDaylightWriteGuard;
-    std::optional<ports::WorldWriteGuard>        lastWeatherWriteGuard;
-    std::optional<ports::WorldWriteGuard>        lastWriteGuard;
-
-    [[nodiscard]] std::optional<int> readLevelTime() const override { return scriptedLevelTime; }
-    [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return scriptedLevelTime.has_value(); }
-
-    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override {
-        lastTimeWriteGuard = guard;
-        lastWriteGuard     = guard;
-        appliedLevelTimes.push_back(ticks);
-        if (deferTime) pendingTime = std::move(onComplete);
-        else onComplete(asyncResult);
+    void setWorld(game::WorldSample sample) const {
+        auto inputs  = game::fake::recordingInputs(ctx);
+        inputs.world = std::move(sample);
+        game::fake::setRecordingInputs(ctx, std::move(inputs));
     }
 
-    void setDaylightCycleStoppedAsync(
-        bool                          stopped,
-        ApplyCallback                 onComplete,
-        ports::WorldWriteGuard const& guard = {}
-    ) override {
-        lastDaylightWriteGuard = guard;
-        lastWriteGuard         = guard;
-        daylightStopped.push_back(stopped);
-        if (deferDaylight) pendingDaylight = std::move(onComplete);
-        else onComplete(asyncResult);
+    void setStartGame(
+        core::protocol::StartGameEnvironmentValues const& values,
+        core::protocol::SetTimePacketView                time
+    ) const {
+        auto  inputs         = game::fake::recordingInputs(ctx);
+        auto& world          = inputs.world;
+        world.timeOfDay      = time.time;
+        world.rainLevel      = values.rainLevel;
+        world.lightningLevel = values.lightningLevel;
+        world.daylightCycle  = values.gameRuleDoDaylightCycle && !values.daylightLocked;
+        world.weatherCycle   = values.gameRuleDoWeatherCycle;
+        game::fake::setRecordingInputs(ctx, std::move(inputs));
     }
 
-    void writeWeatherAsync(
-        float                         rain,
-        float                         lightning,
-        bool                          writeFog,
-        float                         fog,
-        ApplyCallback                 onComplete,
-        ports::WorldWriteGuard const& guard = {}
-    ) override {
-        lastWeatherWriteGuard = guard;
-        lastWriteGuard        = guard;
-        weatherWrites.push_back(RecordedWeatherWrite{rain, lightning, writeFog, fog});
-        if (deferWeather) pendingWeather = std::move(onComplete);
-        else onComplete(asyncResult);
+    [[nodiscard]] std::optional<game::EnvironmentState> applied() const {
+        return game::fake::activeWorldEnvironment(ctx);
     }
-
-    void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override {
-        timeStates.push_back(RecordedTimeState{recordedTicks, daylightRunning, partialTick});
-    }
-
-    void publishTimeOverride(std::optional<double> ticks) override { timeOverrides.push_back(ticks); }
-
-    void publishWeatherOverride(core::replay::ReplayWeatherMode mode) override { weatherOverrides.push_back(mode); }
-
-    void notePrimeWeatherRenderer() override { ++primeNotes; }
 };
 
 } // namespace playback::testing::fakes

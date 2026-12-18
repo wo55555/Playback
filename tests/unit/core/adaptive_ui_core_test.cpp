@@ -3,6 +3,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/FloatingPillModel.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/ui/SettingsSchema.h"
 #include "playback/core/ui/ThemeSpec.h"
@@ -24,7 +25,7 @@ namespace {
     float                      width,
     float                      height,
     float                      dpiScale   = 1.0f,
-    playback::ports::InputMode inputMode  = playback::ports::InputMode::MouseKeyboard,
+    InputMode inputMode = InputMode::MouseKeyboard,
     LayoutPreference           preference = LayoutPreference::Auto,
     SafeAreaInsets             safeArea   = {}
 ) {
@@ -72,13 +73,13 @@ TEST(AdaptiveUiCoreTest, ResolvesLayoutClassesProfilesAndFontScale) {
     EXPECT_EQ(layoutClassName(LayoutClass::ExtraLarge), "extra_large");
 
     // Landscape phones (height < 480dp) -> Compact / CompactTouch.
-    auto const phoneHiDpi = makeMetrics(2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch);
+    auto const phoneHiDpi = makeMetrics(2780.0f, 1264.0f, 3.5f, InputMode::Touch);
     EXPECT_EQ(phoneHiDpi.resolveLayoutClass(), LayoutClass::Compact);
     EXPECT_EQ(phoneHiDpi.resolveProfile(), LayoutProfile::CompactTouch);
     EXPECT_EQ(phoneHiDpi.widthSizeClass(), WidthSizeClass::Medium);
     EXPECT_EQ(phoneHiDpi.heightSizeClass(), HeightSizeClass::Compact);
 
-    auto const phone720p = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+    auto const phone720p = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch);
     EXPECT_EQ(phone720p.resolveLayoutClass(), LayoutClass::Compact);
     EXPECT_EQ(phone720p.resolveProfile(), LayoutProfile::CompactTouch);
 
@@ -125,14 +126,14 @@ TEST(AdaptiveUiCoreTest, ResolvesLayoutClassesProfilesAndFontScale) {
         1920.0f,
         1080.0f,
         1.0f,
-        playback::ports::InputMode::MouseKeyboard,
+        InputMode::MouseKeyboard,
         LayoutPreference::ForceCompactTouch
     );
     EXPECT_EQ(forcedCompact.resolveLayoutClass(), LayoutClass::Compact);
     EXPECT_EQ(forcedCompact.resolveProfile(), LayoutProfile::CompactTouch);
 
     auto const forcedDesktopSmall =
-        makeMetrics(600.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch, LayoutPreference::ForceDesktop);
+        makeMetrics(600.0f, 400.0f, 1.0f, InputMode::Touch, LayoutPreference::ForceDesktop);
     EXPECT_EQ(forcedDesktopSmall.resolveLayoutClass(), LayoutClass::Expanded);
     EXPECT_EQ(forcedDesktopSmall.resolveProfile(), LayoutProfile::Desktop);
 }
@@ -142,7 +143,7 @@ TEST(AdaptiveUiCoreTest, AppliesHysteresisDeadbandsAcrossLayoutTierBoundaries) {
         1920.0f,
         1080.0f,
         1.0f,
-        playback::ports::InputMode::MouseKeyboard,
+        InputMode::MouseKeyboard,
         LayoutPreference::ForceCompactTouch
     );
 
@@ -180,7 +181,7 @@ TEST(AdaptiveUiCoreTest, ComputesSafeRectAndCenteredAspectRect) {
         1920.0f,
         1080.0f,
         1.0f,
-        playback::ports::InputMode::MouseKeyboard,
+        InputMode::MouseKeyboard,
         LayoutPreference::Auto,
         {48.0f, 24.0f, 32.0f, 16.0f}
     ));
@@ -193,7 +194,7 @@ TEST(AdaptiveUiCoreTest, ComputesSafeRectAndCenteredAspectRect) {
         800.0f,
         600.0f,
         1.0f,
-        playback::ports::InputMode::MouseKeyboard,
+        InputMode::MouseKeyboard,
         LayoutPreference::Auto,
         {500.0f, 400.0f, 500.0f, 400.0f}
     ));
@@ -241,7 +242,7 @@ TEST(AdaptiveUiCoreTest, SolvesListLayoutForExtraLargeAndCompactPortrait) {
     {
         SafeAreaInsets const insets{44.0f, 28.0f, 16.0f, 24.0f};
         auto const           dm =
-            makeMetrics(720.0f, 1280.0f, 2.0f, playback::ports::InputMode::Touch, LayoutPreference::Auto, insets);
+            makeMetrics(720.0f, 1280.0f, 2.0f, InputMode::Touch, LayoutPreference::Auto, insets);
         ListLayoutInput in{};
         in.displayMetrics = dm;
         in.uiMetrics      = buildUiMetrics(dm);
@@ -255,7 +256,7 @@ TEST(AdaptiveUiCoreTest, SolvesListLayoutForExtraLargeAndCompactPortrait) {
         EXPECT_LE(sol.detailRect.bottom(), sol.safeRect.bottom() + 0.1f);
     }
     {
-        auto const      dm = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+        auto const      dm = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch);
         ListLayoutInput in{};
         in.displayMetrics = dm;
         in.uiMetrics      = buildUiMetrics(dm);
@@ -319,7 +320,7 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
     {
         SafeAreaInsets const insets{44.0f, 28.0f, 16.0f, 24.0f};
         auto const           dm =
-            makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch, LayoutPreference::Auto, insets);
+            makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch, LayoutPreference::Auto, insets);
         EditorLayoutInput in{};
         in.displayMetrics = dm;
         in.uiMetrics      = buildUiMetrics(dm);
@@ -380,7 +381,7 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         EXPECT_FALSE(cleanSol.showVirtualCameraRig);
     }
     {
-        auto const        dm = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+        auto const        dm = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch);
         EditorLayoutInput in{};
         in.displayMetrics = dm;
         in.uiMetrics      = buildUiMetrics(dm);
@@ -510,7 +511,7 @@ TEST(AdaptiveUiCoreTest, BlendsColorsAndResolvesThemeSpecDimensionsAndShapes) {
 
     // Touch vs Desktop ThemeSpec dimensions.
     {
-        DisplayMetrics dm = makeMetrics(2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch);
+        DisplayMetrics dm = makeMetrics(2780.0f, 1264.0f, 3.5f, InputMode::Touch);
         dm.fontScale      = 1.25f;
         auto const spec   = buildThemeSpec(buildUiMetrics(dm, 1.0f));
         EXPECT_TRUE(spec.touch);
@@ -520,7 +521,7 @@ TEST(AdaptiveUiCoreTest, BlendsColorsAndResolvesThemeSpecDimensionsAndShapes) {
         EXPECT_NEAR(spec.dimens.buttonHeight(ButtonSize::Lg), 48.0f * spec.dp, 1e-2f);
     }
     {
-        DisplayMetrics const dm   = makeMetrics(1600.0f, 900.0f, 1.0f, playback::ports::InputMode::MouseKeyboard);
+        DisplayMetrics const dm   = makeMetrics(1600.0f, 900.0f, 1.0f, InputMode::MouseKeyboard);
         auto const           spec = buildThemeSpec(buildUiMetrics(dm, 1.25f));
         EXPECT_FALSE(spec.touch);
         EXPECT_NEAR(spec.dimens.buttonHeight(ButtonSize::Xs), 24.0f * spec.scale, 1e-2f);

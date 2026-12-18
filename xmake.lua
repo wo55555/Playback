@@ -45,6 +45,9 @@ local function load_sources(os, path, json)
     for _, name in ipairs({"support", "unit_shared_sources", "unit", "integration", "windows_integration", "android_unit"}) do
         check_list("tests." .. name, sources.tests[name])
     end
+    for i, file in ipairs(sources.tests.support) do
+        sources.tests.support[i] = path.join(os.projectdir(), file)
+    end
     return sources
 end
 
@@ -699,8 +702,12 @@ target("playback_unit_tests")
     set_kind("binary")
     apply_common_target_flags()
     add_deps("playback_core")
+    add_deps("playback_ui")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
+    if is_plat("windows") then
+        add_syslinks("shell32")
+    end
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
@@ -708,9 +715,13 @@ target("playback_unit_tests")
         local sources = load_sources(os, path, json)
         add_source_list(target, sources.tests.support)
         add_source_list(target, sources.tests.unit_shared_sources)
+        add_source_list(target, sources.editor_ui)
+        add_source_list(target, sources.mod.shared)
         add_source_list(target, sources.tests.unit)
         if active_target.os == "android" then
             add_source_list(target, sources.tests.android_unit)
+        elseif active_target.os == "windows" then
+            target:add("files", "src/playback/platform/windows/WindowsProcessIdentity.cpp")
         end
         apply_matrix_defines(target, active_target)
     end)
@@ -724,10 +735,11 @@ target("playback_integration_tests")
     set_kind("binary")
     apply_common_target_flags()
     add_deps("playback_core")
+    add_deps("playback_ui")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
     if is_plat("windows") then
-        add_syslinks("d3d11", "d3dcompiler", "winmm")
+        add_syslinks("d3d11", "d3dcompiler", "winmm", "shell32")
     end
     on_load(function (target)
         import("core.base.json")
@@ -736,8 +748,11 @@ target("playback_integration_tests")
         local sources = load_sources(os, path, json)
         add_source_list(target, sources.tests.support)
         add_source_list(target, sources.tests.integration)
+        add_source_list(target, sources.editor_ui)
+        add_source_list(target, sources.mod.shared)
         if active_target.os == "windows" then
             add_source_list(target, sources.tests.windows_integration)
+            target:add("files", "src/playback/platform/windows/WindowsProcessIdentity.cpp")
             target:add("files", "src/playback/platform/windows/WindowsWaveOutAudioOutput.cpp")
         end
         apply_matrix_defines(target, active_target)
@@ -757,16 +772,12 @@ target("ui-preview")
     add_deps("playback_ui")
     add_packages("imgui", "stb")
     add_includedirs("include", "src")
-    add_syslinks("d3d11", "dxgi", "user32", "gdi32")
+    add_syslinks("d3d11", "dxgi", "user32", "gdi32", "shell32")
     add_files(
         "src/playback/screen/RecordDialogs.cpp",
         "src/playback/screen/SelectReplayScreen.cpp",
-        "src/playback/editor/graphics/ReplayUILayout.cpp",
         "src/playback/state/EditorLayoutStore.cpp",
-        "src/playback/exporting/ExportPlanCompiler.cpp",
-        "src/playback/exporting/TransparentBackground.cpp",
         "src/playback/utils/ShellUtils.cpp",
-        "tests/fakes/FakeGame.cpp",
         "tools/ui_preview/UiPreviewStubs.cpp",
         "tools/ui_preview/main.cpp"
     )
@@ -777,6 +788,12 @@ target("ui-preview")
         local sources = load_sources(os, path, json)
         add_source_list(target, sources.editor_ui)
         add_source_list(target, sources.ui_gallery)
+        -- Preview needs the fake game without the test runner.
+        for _, file in ipairs(sources.tests.support) do
+            if path.filename(file) == "FakeGame.cpp" then
+                target:add("files", file)
+            end
+        end
         apply_matrix_defines(target, active_target)
         local repo_root = os.projectdir():gsub("\\", "/")
         target:add("defines", 'PLAYBACK_UI_PREVIEW_REPO_ROOT="' .. repo_root .. '"')

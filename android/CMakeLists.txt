@@ -477,20 +477,40 @@ set(PLAYBACK_STAGE_ROOT "${CMAKE_BINARY_DIR}/mod_stage")
 set(PLAYBACK_STAGE_DIR "${PLAYBACK_STAGE_ROOT}/Playback")
 set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-${PLAYBACK_MOD_VERSION}-arm64-v8a.levipack")
 
+# find_program honors -DPLAYBACK_PYTHON_EXECUTABLE before searching the host.
+find_program(PLAYBACK_PYTHON_EXECUTABLE NAMES python3 python NO_CMAKE_FIND_ROOT_PATH)
+set(_pb_python_cmd "${PLAYBACK_PYTHON_EXECUTABLE}")
+if(NOT PLAYBACK_PYTHON_EXECUTABLE AND CMAKE_HOST_WIN32)
+    find_program(PLAYBACK_PY_LAUNCHER NAMES py NO_CMAKE_FIND_ROOT_PATH)
+    if(PLAYBACK_PY_LAUNCHER)
+        set(_pb_python_cmd "${PLAYBACK_PY_LAUNCHER}" -3)
+    endif()
+endif()
+if(NOT _pb_python_cmd)
+    message(FATAL_ERROR "Levipack verification requires Python 3 on the host. Install it on PATH or set -DPLAYBACK_PYTHON_EXECUTABLE=/path/to/python3.")
+endif()
+
+set(PLAYBACK_VERIFY_LEVIPACK "${PLAYBACK_ROOT}/scripts/verify_levipack.py")
 file(GLOB PLAYBACK_LANG_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/src/lang/*.json")
 file(GLOB_RECURSE PLAYBACK_LICENSE_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/licenses/*")
 file(GLOB_RECURSE PLAYBACK_RESOURCE_PACK_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/resources/*")
 
 set(_pb_strip_cmd)
-if(PLAYBACK_STRIP_LEVIPACK AND CMAKE_STRIP)
+set(_pb_verify_strip)
+if(PLAYBACK_STRIP_LEVIPACK)
+    if(NOT CMAKE_STRIP)
+        message(FATAL_ERROR "PLAYBACK_STRIP_LEVIPACK requires CMAKE_STRIP")
+    endif()
     set(_pb_strip_cmd COMMAND "${CMAKE_STRIP}" --strip-unneeded "${PLAYBACK_STAGE_DIR}/libplayback_android.so")
+    set(_pb_verify_strip --require-stripped)
 endif()
 
 add_custom_command(
-    OUTPUT "${PLAYBACK_LEVIPACK_OUTPUT}"
+    OUTPUT "${PLAYBACK_LEVIPACK_OUTPUT}" "${PLAYBACK_LEVIPACK_OUTPUT}.sha256"
     DEPENDS
         playback_android
         "${CMAKE_CURRENT_LIST_DIR}/manifest.json"
+        "${PLAYBACK_VERIFY_LEVIPACK}"
         "${PLAYBACK_ROOT}/LICENSE"
         "${PLAYBACK_ROOT}/THIRD_PARTY_NOTICES.md"
         ${PLAYBACK_LICENSE_FILES}
@@ -498,6 +518,7 @@ add_custom_command(
         ${PLAYBACK_LANG_FILES}
         ${PLAYBACK_RESOURCE_PACK_FILES}
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PLAYBACK_STAGE_ROOT}"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${PLAYBACK_LEVIPACK_OUTPUT}.sha256"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/fonts"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/lang"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/resources/minecraft_resource_packs/playback-ui"
@@ -526,11 +547,14 @@ add_custom_command(
         "${PLAYBACK_STAGE_DIR}/resources/minecraft_resource_packs/playback-ui"
     COMMAND "${CMAKE_COMMAND}" -E chdir "${PLAYBACK_STAGE_ROOT}"
         "${CMAKE_COMMAND}" -E tar cf "${PLAYBACK_LEVIPACK_OUTPUT}" --format=zip Playback
+    COMMAND ${_pb_python_cmd} "${PLAYBACK_VERIFY_LEVIPACK}" "${PLAYBACK_LEVIPACK_OUTPUT}"
+        --expected-version "${PLAYBACK_MOD_VERSION}" --write-sha256 ${_pb_verify_strip}
     COMMENT "Packaging ${PLAYBACK_LEVIPACK_OUTPUT}"
     VERBATIM
 )
 
-add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
+add_custom_target(playback_android_levipack ALL DEPENDS
+    "${PLAYBACK_LEVIPACK_OUTPUT}" "${PLAYBACK_LEVIPACK_OUTPUT}.sha256")
 
 if(PLAYBACK_BUILD_TESTS)
     _pb_read_manifest_sources(PLAYBACK_TEST_SUPPORT_SOURCES "${playback_sources}" tests support)
@@ -538,6 +562,19 @@ if(PLAYBACK_BUILD_TESTS)
     _pb_read_manifest_sources(PLAYBACK_UNIT_TEST_SOURCES "${playback_sources}" tests unit)
     _pb_read_manifest_sources(PLAYBACK_ANDROID_UNIT_TEST_SOURCES "${playback_sources}" tests android_unit)
     _pb_read_manifest_sources(PLAYBACK_INTEGRATION_TEST_SOURCES "${playback_sources}" tests integration)
+    set(_pb_process_identity "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidProcessIdentity.cpp")
+    if(EXISTS "${_pb_process_identity}")
+        list(APPEND PLAYBACK_TEST_SUPPORT_SOURCES "${_pb_process_identity}")
+    else()
+        message(WARNING "Android integration tests require missing ${_pb_process_identity}")
+    endif()
+
+    # FakeGame.cpp supplies overlayRenderer() in place of the Android renderer.
+    add_library(playback_android_test_ui OBJECT
+        ${PLAYBACK_EDITOR_UI_SOURCES}
+        ${PLAYBACK_MOD_SHARED_SOURCES}
+    )
+    target_link_libraries(playback_android_test_ui PUBLIC playback_ui)
 
     add_executable(playback_android_unit_tests
         ${PLAYBACK_TEST_SUPPORT_SOURCES}
@@ -551,13 +588,14 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests"
     )
     target_compile_definitions(playback_android_unit_tests PRIVATE ${PLAYBACK_ANDROID_COMMON_DEFINES})
-    target_link_libraries(playback_android_unit_tests PRIVATE playback_core z dl log)
+    target_link_libraries(playback_android_unit_tests PRIVATE playback_android_test_ui z dl log)
     target_compile_options(playback_android_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_options(playback_android_unit_tests PRIVATE -static-libstdc++)
 
     add_executable(playback_android_integration_tests
         ${PLAYBACK_TEST_SUPPORT_SOURCES}
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
+        "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAAudioOutput.cpp"
     )
     target_include_directories(playback_android_integration_tests PRIVATE
         "${PLAYBACK_ROOT}/include"
@@ -565,7 +603,7 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests"
     )
     target_compile_definitions(playback_android_integration_tests PRIVATE ${PLAYBACK_ANDROID_COMMON_DEFINES})
-    target_link_libraries(playback_android_integration_tests PRIVATE playback_core z dl log)
+    target_link_libraries(playback_android_integration_tests PRIVATE playback_android_test_ui z dl log aaudio)
     target_compile_options(playback_android_integration_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_options(playback_android_integration_tests PRIVATE -static-libstdc++)
 endif()

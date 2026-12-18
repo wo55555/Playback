@@ -1,348 +1,373 @@
-#include "playback/app/Playback.h"
+#include "playback/Playback.h"
 
+#include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <cstddef>
-#include <cstdint>
 #include <future>
 #include <string>
-#include <string_view>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include "fakes/FakeGame.h"
+#include "playback/core/recording/Recorder.h"
+#include "playback/core/replay/Replayer.h"
+#include "playback/utils/PathUtf8.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace {
-
 namespace game = playback::game;
 namespace fake = game::fake;
 using game::ErrorCode;
+using game::PacketCaptureMode;
 using game::TaskOutcome;
-using playback::app::LifecycleCallbacks;
-using playback::app::LifecycleState;
-using playback::app::Playback;
-using Steps = std::vector<int>;
+using playback::LifecycleState;
+using playback::Playback;
 using Trace = std::vector<std::string>;
 
-const Steps allSteps{1, 2, 3, 4, 5, 6, 7};
-const Trace quiescing{"detachIngress", "releaseInputForFocusLoss", "quiesceCallbacks"};
-const Trace shutdownTrace{
-    "detachIngress",
-    "releaseInputForFocusLoss",
-    "quiesceCallbacks",
-    "stopCapture",
-    "clearExportClockOverride",
-    "drainTasks",
-    "drainCaptures",
-    "drainReceipts",
-    "flushGainRelease",
-    "releaseAudioResources",
-    "releaseRenderResources",
-    "releaseResources"
-};
-
 template <class T>
-ErrorCode codeOf(const game::Result<T>& result) {
-    const auto* error = game::errorOf(result);
+ErrorCode codeOf(game::Result<T> const& result) {
+    auto const* error = game::errorOf(result);
     return error ? error->code : ErrorCode::None;
 }
 
 struct Host {
-    fake::ScopedFakeContext context;
-    game::Context&          ctx = *context;
-    Playback                app{ctx};
+    playback::testing::ScopedTempDir files;
+    fake::ScopedFakeContext          context;
+    game::Context&                   ctx = *context;
+    Playback                         app{ctx};
 
-    Host() { fake::setAllCapabilitiesAvailable(ctx, true); }
+    Host() {
+        using playback::core::util::pathToUtf8;
+        fake::setStoragePaths(ctx, {pathToUtf8(files.path()), pathToUtf8(files.child("replays")),
+                                    pathToUtf8(files.child("cache")), pathToUtf8(files.child("config")),
+                                    pathToUtf8(files.child("worlds")), pathToUtf8(files.child("exports"))});
+        fake::setAllCapabilitiesAvailable(ctx, true);
+    }
 
-    void expectSettled() const {
+    game::WorldGuard guard() const { return game::client::sessionState(ctx).guard; }
+    PacketCaptureMode mode() const { return fake::recordingState(ctx).mode; }
+
+    void expectSettled() {
         EXPECT_EQ(app.state(), LifecycleState::Stopped);
-        EXPECT_EQ(game::system::pendingTaskCount(ctx), 0u);
-        EXPECT_EQ(game::render::pendingCaptureCount(ctx), 0u);
-        EXPECT_EQ(game::audio::pendingReceiptCount(ctx), 0u);
         EXPECT_TRUE(app.isSettled());
+        EXPECT_FALSE(app.editorBinding().has_value());
+        EXPECT_FALSE(app.renderReleaseRequested());
+        EXPECT_EQ(mode(), PacketCaptureMode::Off);
+        EXPECT_EQ(fake::inFlightCallbackCount(ctx), 0u);
+        EXPECT_FALSE(fake::runNextTask(ctx));
+        EXPECT_FALSE(fake::completeNextFrameCapture(ctx));
+        EXPECT_FALSE(fake::completeNextAudioReceipt(ctx));
+        EXPECT_FALSE(fake::activeMasterGain(ctx).has_value());
+        EXPECT_FALSE(fake::lastInputAuthority(ctx).consumeAllInput);
+    }
+
+    void finishStop() {
+        if (!app.renderReleaseRequested()) EXPECT_EQ(codeOf(app.stop()), ErrorCode::Busy);
+        ASSERT_TRUE(app.renderReleaseRequested());
+        EXPECT_EQ(app.state(), LifecycleState::StoppingDeferred);
+        EXPECT_FALSE(app.editorBinding().has_value());
+        EXPECT_FALSE(app.isSettled());
+        app.renderReleased(game::render::releaseRenderResources(ctx));
+        EXPECT_FALSE(app.renderReleaseRequested());
+        ASSERT_TRUE(game::isOk(app.stop()));
+        expectSettled();
     }
 };
 
 TEST(PlaybackLifecycleTest, RepeatedStartStopAndIdempotentStop) {
-    int                ticks   = 0;
-    int                packets = 0;
-    LifecycleCallbacks callbacks;
-    callbacks.ingress.onClientTick = [&](const auto&) { ++ticks; };
-    callbacks.ingress.onPacket     = [&](const auto&) { ++packets; };
     Host host;
-    for (int cycle = 1; cycle <= 2; ++cycle) {
-        ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
+    host.expectSettled();
+    EXPECT_FALSE(host.app.requestStop());
+    for (std::uint64_t cycle = 1; cycle <= 2; ++cycle) {
+        ASSERT_TRUE(game::isOk(host.app.start()));
         EXPECT_TRUE(host.app.isRunning());
-        EXPECT_EQ(host.app.generation(), static_cast<std::uint64_t>(cycle));
+        EXPECT_EQ(host.app.generation(), cycle);
         EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Busy);
-        EXPECT_EQ(host.app.generation(), static_cast<std::uint64_t>(cycle));
+        EXPECT_EQ(host.app.generation(), cycle);
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Passive);
+        {
+            auto binding = host.app.editorBinding();
+            ASSERT_TRUE(binding.has_value());
+            EXPECT_EQ(&binding->replayer.context(), &host.ctx);
+            EXPECT_FALSE(binding->replayer.isActive());
+            EXPECT_FALSE(binding->recorder.isRecording());
+        }
+        fake::clearTrace(host.ctx);
         fake::emitClientTick(host.ctx, {});
         fake::emitPacket(host.ctx, {});
-        EXPECT_EQ(ticks, cycle);
-        EXPECT_EQ(packets, cycle);
-
-        ASSERT_TRUE(game::isOk(host.app.stop()));
-        host.expectSettled();
+        auto const trace = fake::traceSnapshot(host.ctx);
+        EXPECT_EQ(std::ranges::count(trace, "tick"), 1);
+        EXPECT_EQ(std::ranges::count(trace, "packet"), 1);
+        host.finishStop();
         fake::clearTrace(host.ctx);
         EXPECT_TRUE(game::isOk(host.app.stop()));
-        EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
         fake::emitClientTick(host.ctx, {});
         fake::emitPacket(host.ctx, {});
-        EXPECT_EQ(ticks, cycle);
-        EXPECT_EQ(packets, cycle);
+        EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
     }
 }
 
+TEST(PlaybackLifecycleTest, BindingRoutesRecordingAndLiveReplayTransitions) {
+    // AsyncArchiveWriter resolves its staging directory through the process-wide context.
+    struct RestoreStorage {
+        game::StoragePaths paths = std::get<game::StoragePaths>(game::system::storagePaths(game::activeContext()));
+        ~RestoreStorage() { fake::setStoragePaths(game::activeContext(), std::move(paths)); }
+    } restoreStorage;
+    Host host;
+    fake::setStoragePaths(game::activeContext(), std::get<game::StoragePaths>(game::system::storagePaths(host.ctx)));
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    game::SessionState session;
+    session.guard = fake::advanceWorldGuard(host.ctx, 0);
+    session.inWorld = session.clientAvailable = session.playerAvailable = true;
+    session.connectionId = 7;
+    fake::emitSessionChanged(host.ctx, session);
+    {
+        auto binding = host.app.editorBinding();
+        ASSERT_TRUE(binding.has_value());
+        auto& recorder = binding->recorder;
+        auto& replay = binding->replayer;
+        auto update = [&] { fake::emitClientUpdate(host.ctx, {}); };
+        std::string error;
+        ASSERT_TRUE(recorder.startRecording(&error)) << error;
+        EXPECT_FALSE(recorder.startRecording());
+        update();
+        EXPECT_TRUE(recorder.isRecording());
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Recording);
+        ASSERT_TRUE(recorder.pause());
+        update();
+        EXPECT_TRUE(recorder.isPaused());
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Paused);
+        ASSERT_TRUE(recorder.resume());
+        update();
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Recording);
+        recorder.discard();
+        update();
+        EXPECT_FALSE(recorder.isRecording());
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Passive);
+
+        session.worldReady = session.readyToRender = session.networkReady = true;
+        fake::emitSessionChanged(host.ctx, session);
+        replay.enterLiveSession();
+        ASSERT_TRUE(replay.isActive());
+        update();
+        EXPECT_EQ(host.mode(), PacketCaptureMode::ReplayRequests);
+        replay.exitLiveSession();
+        update();
+        EXPECT_FALSE(replay.isActive());
+        EXPECT_EQ(host.mode(), PacketCaptureMode::Passive);
+    }
+    host.finishStop();
+}
+
+TEST(PlaybackLifecycleTest, CapabilitiesGateCaptureAndLiveReplayUntilRestored) {
+    Host host;
+    auto const available = game::client::capabilities(host.ctx);
+    auto disabled = available;
+    disabled.packetCapture.available = false;
+    disabled.packetCapture.reason = "capture disabled";
+    fake::setCapabilities(host.ctx, disabled);
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    EXPECT_EQ(host.mode(), PacketCaptureMode::Off);
+    {
+        auto binding = host.app.editorBinding();
+        ASSERT_TRUE(binding.has_value());
+        std::string error;
+        EXPECT_FALSE(binding->recorder.startRecording(&error));
+        EXPECT_NE(error.find("capture disabled"), std::string::npos);
+        disabled.clientTick.available = false;
+        fake::emitCapabilitiesChanged(host.ctx, disabled);
+        binding->replayer.enterLiveSession();
+        EXPECT_FALSE(binding->replayer.isActive());
+    }
+    fake::emitCapabilitiesChanged(host.ctx, available);
+    fake::emitClientUpdate(host.ctx, {});
+    EXPECT_EQ(host.mode(), PacketCaptureMode::Passive);
+    fake::emitCapabilitiesChanged(host.ctx, disabled);
+    fake::emitClientUpdate(host.ctx, {});
+    EXPECT_EQ(host.mode(), PacketCaptureMode::Off);
+    fake::emitCapabilitiesChanged(host.ctx, available);
+    host.finishStop();
+}
+
 TEST(PlaybackLifecycleTest, RecordingIngressClosesBeforeProducerShutdownAndStaysClosed) {
-    Trace events;
-    Host  host;
-    auto  emit = [&] {
+    Host host;
+    auto emit = [&] {
+        static constexpr std::array<std::uint8_t, 3> bytes{'a', 'b', 'c'};
         fake::emitClientUpdate(host.ctx, {91});
         fake::emitDimensionTransitionPending(host.ctx, 2);
         fake::emitLocalViewFrame(host.ctx, 0.75f);
-        fake::emitMemorySound(host.ctx, {"chime", "abc", 3});
+        fake::emitMemorySound(host.ctx, {{}, "chime", bytes});
     };
-    LifecycleCallbacks callbacks;
-    callbacks.ingress.onClientUpdate = [&](const game::ClientUpdateSample& sample) {
-        EXPECT_EQ(sample.steadyTimeNs, 91);
-        EXPECT_EQ(sample.guard, host.app.sessionState().guard);
-        events.emplace_back("update");
-    };
-    callbacks.ingress.onDimensionTransitionPending = [&](std::int32_t id) {
-        EXPECT_EQ(id, 2);
-        events.emplace_back("dimension");
-    };
-    callbacks.ingress.onLocalViewFrame = [&](float alpha) {
-        EXPECT_FLOAT_EQ(alpha, 0.75f);
-        events.emplace_back("frame");
-    };
-    callbacks.ingress.onMemorySound = [&](const game::MemorySoundEvent& sound) {
-        EXPECT_EQ(sound.soundName, "chime");
-        EXPECT_EQ(std::string_view(sound.data, sound.size), "abc");
-        events.emplace_back("sound");
-    };
-    callbacks.onStopRecording = [&, emit] {
-        events.emplace_back("stop");
-        emit();
-    };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    fake::clearTrace(host.ctx);
     emit();
-    EXPECT_EQ(events, (Trace{"update", "dimension", "frame", "sound"}));
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    host.expectSettled();
+    auto const updates = fake::actions(host.ctx).updates;
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates.front().guard, host.guard());
+    EXPECT_EQ(updates.front().steadyTimeNs, 91);
+    Trace const ingress{"update", "dimensionPending", "localViewSample", "memorySound"};
+    auto const trace = fake::traceSnapshot(host.ctx);
+    for (auto const& event : ingress) EXPECT_EQ(std::ranges::count(trace, event), 1);
+    EXPECT_TRUE(host.app.requestStop());
+    EXPECT_EQ(host.app.state(), LifecycleState::Stopping);
+    EXPECT_FALSE(host.app.editorBinding().has_value());
+    EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Rejected);
+    fake::clearTrace(host.ctx);
     emit();
-    EXPECT_EQ(events, (Trace{"update", "dimension", "frame", "sound", "stop"}));
+    // Events are still installed, but the closed gate prevents any engine calls.
+    EXPECT_EQ(fake::traceSnapshot(host.ctx), ingress);
+    host.finishStop();
+    fake::clearTrace(host.ctx);
+    emit();
+    EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
 }
 
-TEST(PlaybackLifecycleTest, RestartReplacesUpdateHandlerAndRejectsFirstGenerationGuard) {
-    Trace              events;
-    Host               host;
-    LifecycleCallbacks callbacks;
-    callbacks.ingress.onClientUpdate = [&](const auto&) { events.emplace_back("first"); };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    const auto first = host.app.sessionState().guard;
+TEST(PlaybackLifecycleTest, RestartRejectsExpiredWorldGuard) {
+    Host host;
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    auto const first = host.guard();
     fake::emitClientUpdate(host.ctx, {1, first});
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    host.expectSettled();
-    callbacks.ingress.onClientUpdate = [&](const auto&) { events.emplace_back("second"); };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    const auto second = host.app.sessionState().guard;
+    host.finishStop();
+    fake::reset(host.ctx);
+    fake::setAllCapabilitiesAvailable(host.ctx, true);
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    auto const second = host.guard();
     EXPECT_GT(second.generation, first.generation);
     EXPECT_EQ(host.app.generation(), 2u);
-    EXPECT_EQ(codeOf(host.app.leaveWorld(first)), ErrorCode::StaleSession);
-    EXPECT_EQ(host.app.sessionState().guard, second);
-    fake::emitClientUpdate(host.ctx, {2, first});
-    EXPECT_EQ(events, Trace{"first"});
-    fake::emitClientUpdate(host.ctx, {3, second});
-    EXPECT_EQ(events, (Trace{"first", "second"}));
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    host.expectSettled();
-}
-
-TEST(PlaybackLifecycleTest, SevenShutdownStepsExactContractOrder) {
-    Steps                    steps;
-    Trace                    events;
-    std::vector<TaskOutcome> tasks;
-    std::vector<ErrorCode>   frames;
-    std::vector<TaskOutcome> audio;
-    Host                     host;
-    LifecycleCallbacks       callbacks;
-    callbacks.onShutdownStep = [&](std::uint8_t step, std::string_view) {
-        steps.push_back(step);
-        if (step == 7) {
-            EXPECT_TRUE(host.app.isSettled());
-            EXPECT_EQ(fake::traceSnapshot(host.ctx), Trace(shutdownTrace.begin(), shutdownTrace.end() - 3));
-        }
-    };
-    auto producer = [&](const char* name) {
-        EXPECT_EQ(steps, (Steps{1, 2, 3, 4}));
-        EXPECT_EQ(fake::traceSnapshot(host.ctx), quiescing);
-        events.emplace_back(name);
-    };
-    callbacks.onStopRecording = [producer] { producer("recording"); };
-    callbacks.onStopReplay    = [producer] { producer("replay"); };
-    callbacks.onStopExport    = [producer] { producer("export"); };
-    callbacks.onJoinWorkers   = [&] {
-        EXPECT_EQ(steps, (Steps{1, 2, 3, 4, 5, 6}));
-        EXPECT_EQ(fake::traceSnapshot(host.ctx), Trace(shutdownTrace.begin(), shutdownTrace.end() - 3));
-        events.emplace_back("join");
-    };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    const auto task = host.app.postWork(
-        host.app.sessionState().guard,
-        [] {},
-        [&](TaskOutcome outcome) {
-            events.emplace_back("task");
-            tasks.push_back(outcome);
-        }
-    );
-    const auto frame     = host.app.requestFrameCapture({1, 1}, [&](game::FrameCaptureReceipt receipt) {
-        events.emplace_back("frame");
-        frames.push_back(receipt.error.code);
-    });
-    const auto recording = host.app.startAudioCapture(
-        [](game::AudioChunk) {},
-        [&](game::AudioReceipt receipt) {
-            events.emplace_back("audio");
-            audio.push_back(receipt.outcome);
-        }
-    );
-    ASSERT_TRUE(game::isOk(task));
-    ASSERT_TRUE(game::isOk(frame));
-    ASSERT_TRUE(game::isOk(recording));
-    EXPECT_EQ(game::system::pendingTaskCount(host.ctx), 1u);
-    EXPECT_EQ(game::render::pendingCaptureCount(host.ctx), 1u);
-    EXPECT_EQ(game::audio::pendingReceiptCount(host.ctx), 1u);
+    EXPECT_EQ(codeOf(game::world::isWorldReady(host.ctx, first)), ErrorCode::StaleSession);
+    EXPECT_EQ(host.guard(), second);
     fake::clearTrace(host.ctx);
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    EXPECT_TRUE(game::isOk(host.app.stop()));
-    EXPECT_EQ(steps, allSteps);
-    EXPECT_EQ(events, (Trace{"recording", "replay", "export", "task", "frame", "audio", "join"}));
-    EXPECT_EQ(tasks, std::vector<TaskOutcome>{TaskOutcome::Shutdown});
-    EXPECT_EQ(frames, std::vector<ErrorCode>{ErrorCode::Cancelled});
-    EXPECT_EQ(audio, std::vector<TaskOutcome>{TaskOutcome::Shutdown});
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), shutdownTrace);
-    host.expectSettled();
+    fake::emitClientUpdate(host.ctx, {2, first});
+    EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
+    fake::emitClientUpdate(host.ctx, {3, second});
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(host.ctx), "update"), 1);
+    host.finishStop();
 }
 
-void checkCallbackStop(bool fromPacket) {
-    Steps              steps;
-    int                calls = 0;
-    Host               host;
-    LifecycleCallbacks callbacks;
-    callbacks.onShutdownStep = [&](std::uint8_t step, std::string_view) { steps.push_back(step); };
-    auto stopInside          = [&] {
-        if (++calls != 1) return;
-        if (fromPacket) {
-            EXPECT_TRUE(host.app.requestStop());
-            EXPECT_EQ(host.app.state(), LifecycleState::Stopping);
-            EXPECT_EQ(steps, (Steps{1, 2}));
-            EXPECT_EQ(fake::traceSnapshot(host.ctx), (Trace{"detachIngress", "releaseInputForFocusLoss"}));
-            EXPECT_EQ(codeOf(host.app.refreshCapabilities(game::RefreshReason::Manual)), ErrorCode::Rejected);
-        }
+TEST(PlaybackLifecycleTest, AdmissionGatingRejectsWhenNotRunning) {
+    Host host;
+    auto check = [&] {
+        auto const guard = host.guard();
+        auto const revision = game::client::capabilities(host.ctx).revision;
+        fake::clearTrace(host.ctx);
+        EXPECT_FALSE(host.app.editorBinding().has_value());
+        EXPECT_FALSE(host.app.requestStop());
+        host.app.draw({1280, 720}, 0.016f);
+        fake::emitClientUpdate(host.ctx, {});
+        fake::emitClientTick(host.ctx, {});
+        fake::emitPacket(host.ctx, {});
+        EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
+        EXPECT_EQ(host.guard(), guard);
+        EXPECT_EQ(game::client::capabilities(host.ctx).revision, revision);
+        host.expectSettled();
+    };
+    check();
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    host.finishStop();
+    check();
+}
+
+TEST(PlaybackLifecycleTest, ShutdownDrainsTasksAndAudioBeforeRenderOwnerReleasesFrames) {
+    Trace events;
+    Host host;
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    game::InputAuthorityState input;
+    input.consumeAllInput = true;
+    ASSERT_TRUE(game::isOk(game::view::setInputAuthority(host.ctx, input)));
+    ASSERT_TRUE(game::isOk(game::audio::setMasterGain(host.ctx, 0.5f)));
+    ASSERT_TRUE(game::isOk(game::client::postToGameThread(host.ctx, host.guard(), [] {}, [&](TaskOutcome result) {
+        EXPECT_EQ(result, TaskOutcome::Shutdown);
+        events.emplace_back("task");
+    })));
+    ASSERT_TRUE(game::isOk(game::render::requestFrameCapture(host.ctx, host.guard(), {}, [&](game::FrameCaptureReceipt receipt) {
+        EXPECT_EQ(receipt.error.code, ErrorCode::Cancelled);
+        events.emplace_back("frame");
+    })));
+    ASSERT_TRUE(game::isOk(game::audio::startCapture(host.ctx, [](game::AudioChunk) {}, [&](game::AudioReceipt receipt) {
+        EXPECT_EQ(receipt.outcome, TaskOutcome::Executed);
+        events.emplace_back("audio");
+    })));
+    fake::clearTrace(host.ctx);
+    EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Busy);
+    EXPECT_EQ(events, (Trace{"task", "audio"}));
+    host.finishStop();
+    EXPECT_EQ(events, (Trace{"task", "audio", "frame"}));
+    Trace const ordered{"setPacketCaptureMode", "uninstallEvents", "stopCapture", "drainReceipts",
+                        "setInputAuthority", "releaseRenderResources", "releaseAudioResources"};
+    auto const trace = fake::traceSnapshot(host.ctx);
+    auto cursor = trace.begin();
+    for (auto const& step : ordered) {
+        cursor = std::find(cursor, trace.end(), step);
+        ASSERT_TRUE(cursor != trace.end());
+        ++cursor;
+    }
+}
+
+TEST(PlaybackLifecycleTest, CallbackInitiatedStopDefersUntilTaskReturns) {
+    Host host;
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    int calls = 0;
+    auto stopInside = [&] {
+        ++calls;
+        EXPECT_TRUE(host.app.requestStop());
+        EXPECT_EQ(host.app.state(), LifecycleState::Stopping);
         EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Busy);
         EXPECT_EQ(host.app.state(), LifecycleState::StoppingDeferred);
-        EXPECT_EQ(steps, (Steps{1, 2, 3}));
-        EXPECT_EQ(fake::traceSnapshot(host.ctx), quiescing);
-        auto result = host.app.postWork(host.app.sessionState().guard, [] {}, [](TaskOutcome) {});
-        EXPECT_EQ(codeOf(result), ErrorCode::Rejected);
+        EXPECT_FALSE(host.app.renderReleaseRequested());
+        EXPECT_FALSE(host.app.editorBinding().has_value());
     };
-    callbacks.ingress.onClientTick = [&](const auto&) { stopInside(); };
-    callbacks.ingress.onPacket     = [&](const auto&) { stopInside(); };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    fake::clearTrace(host.ctx);
-    if (fromPacket) fake::emitPacket(host.ctx, {});
-    else fake::emitClientTick(host.ctx, {});
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(host.app.state(), LifecycleState::StoppingDeferred);
-    fake::emitClientTick(host.ctx, {});
-    fake::emitPacket(host.ctx, {});
+    ASSERT_TRUE(game::isOk(game::client::postToGameThread(host.ctx, host.guard(), stopInside, {})));
+    ASSERT_TRUE(fake::runNextTask(host.ctx));
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Rejected);
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    EXPECT_EQ(steps, allSteps);
-    auto expected = shutdownTrace;
-    expected.insert(expected.begin() + 3, "quiesceCallbacks");
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), expected);
-    host.expectSettled();
+    host.finishStop();
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(host.ctx), "uninstallEvents"), 2);
     ASSERT_TRUE(game::isOk(host.app.start()));
     EXPECT_EQ(host.app.generation(), 2u);
-    EXPECT_TRUE(game::isOk(host.app.stop()));
+    host.finishStop();
 }
 
-TEST(PlaybackLifecycleTest, CallbackInitiatedStopNeverDeadlocks) { checkCallbackStop(false); }
-
-TEST(PlaybackLifecycleTest, PacketCallbackInitiatedStopNeverDeadlocks) { checkCallbackStop(true); }
-
-TEST(PlaybackLifecycleTest, CrossThreadStopQuiescesInFlightCallback) {
-    std::promise<void> entered;
-    std::promise<void> release;
-    auto               gate = release.get_future();
-    std::atomic<int>   lastStep{0};
-    Steps              steps;
-    LifecycleCallbacks callbacks;
-    callbacks.ingress.onClientTick = [&](const auto&) {
-        entered.set_value();
-        gate.wait();
-    };
-    callbacks.onShutdownStep = [&](std::uint8_t step, std::string_view) {
-        steps.push_back(step);
-        lastStep.store(step);
-    };
+TEST(PlaybackLifecycleTest, CrossThreadStopDefersWhileCallbackIsInFlight) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
     Host host;
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    fake::clearTrace(host.ctx);
-    auto       tick  = std::async(std::launch::async, [&] { fake::emitClientTick(host.ctx, {}); });
-    const auto ready = entered.get_future().wait_for(std::chrono::seconds(5));
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    auto block = [&] { entered.set_value(); gate.wait(); };
+    ASSERT_TRUE(game::isOk(game::client::postToGameThread(host.ctx, host.guard(), block, {})));
+    auto task = std::async(std::launch::async, [&] { return fake::runNextTask(host.ctx); });
+    auto const ready = entered.get_future().wait_for(std::chrono::seconds(5));
     if (ready != std::future_status::ready) release.set_value();
     ASSERT_EQ(ready, std::future_status::ready);
     auto stop = std::async(std::launch::async, [&] { return host.app.stop(); });
-
-    // The step notification precedes the call. Wait for the fake to enter quiescence itself.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    Trace      trace;
-    do {
-        trace = fake::traceSnapshot(host.ctx);
-        if (trace.size() >= quiescing.size()) break;
-        std::this_thread::yield();
-    } while (std::chrono::steady_clock::now() < deadline);
-    const auto waiting  = stop.wait_for(std::chrono::milliseconds(10));
-    const auto progress = lastStep.load();
-    const auto inFlight = fake::inFlightCallbackCount(host.ctx);
+    auto const waiting = stop.wait_for(std::chrono::seconds(5));
+    auto const inFlight = fake::inFlightCallbackCount(host.ctx);
     release.set_value();
-    tick.get();
-    const auto status = stop.get();
-    EXPECT_EQ(trace, quiescing);
-    EXPECT_EQ(waiting, std::future_status::timeout);
-    EXPECT_EQ(progress, 3);
+    EXPECT_TRUE(task.get());
+    EXPECT_EQ(waiting, std::future_status::ready);
     EXPECT_EQ(inFlight, 1u);
-    EXPECT_TRUE(game::isOk(status));
-    EXPECT_EQ(steps, allSteps);
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), shutdownTrace);
-    host.expectSettled();
+    EXPECT_EQ(codeOf(stop.get()), ErrorCode::Busy);
+    EXPECT_EQ(host.app.state(), LifecycleState::StoppingDeferred);
+    EXPECT_FALSE(host.app.renderReleaseRequested());
+    host.finishStop();
 }
 
 TEST(PlaybackLifecycleTest, QueueEvictionAndShutdownDrainSettleExactlyOnce) {
     std::array<std::vector<TaskOutcome>, 4> tasks;
-    std::array<std::vector<ErrorCode>, 4>   frames;
-    int                                     runs = 0;
-    Host                                    host;
+    std::array<std::vector<ErrorCode>, 4> frames;
+    int runs = 0;
+    Host host;
     fake::setMaxPendingTasks(host.ctx, 2);
     fake::setMaxPendingCaptures(host.ctx, 2);
     ASSERT_TRUE(game::isOk(host.app.start()));
-    const auto guard = host.app.sessionState().guard;
     for (std::size_t i = 0; i < tasks.size(); ++i) {
-        auto task =
-            host.app.postWork(guard, [&] { ++runs; }, [&, i](TaskOutcome result) { tasks[i].push_back(result); });
-        auto frame = host.app.requestFrameCapture({1, 1}, [&, i](game::FrameCaptureReceipt receipt) {
+        auto task = game::client::postToGameThread(host.ctx, host.guard(), [&] { ++runs; },
+                                                  [&, i](TaskOutcome result) { tasks[i].push_back(result); });
+        auto frame = game::render::requestFrameCapture(host.ctx, host.guard(), {}, [&, i](game::FrameCaptureReceipt receipt) {
             frames[i].push_back(receipt.error.code);
         });
         ASSERT_TRUE(game::isOk(task));
         ASSERT_TRUE(game::isOk(frame));
-        EXPECT_EQ(game::system::pendingTaskCount(host.ctx), i == 0 ? 1u : 2u);
-        EXPECT_EQ(game::render::pendingCaptureCount(host.ctx), i == 0 ? 1u : 2u);
     }
     for (std::size_t i = 0; i < 2; ++i) {
         EXPECT_EQ(tasks[i], std::vector<TaskOutcome>{TaskOutcome::Evicted});
@@ -350,124 +375,77 @@ TEST(PlaybackLifecycleTest, QueueEvictionAndShutdownDrainSettleExactlyOnce) {
         EXPECT_TRUE(tasks[i + 2].empty());
         EXPECT_TRUE(frames[i + 2].empty());
     }
-    ASSERT_TRUE(game::isOk(host.app.stop()));
+    host.finishStop();
     EXPECT_TRUE(game::isOk(host.app.stop()));
     for (std::size_t i = 0; i < tasks.size(); ++i) {
         EXPECT_EQ(tasks[i], std::vector<TaskOutcome>{i < 2 ? TaskOutcome::Evicted : TaskOutcome::Shutdown});
         EXPECT_EQ(frames[i], std::vector<ErrorCode>{i < 2 ? ErrorCode::Evicted : ErrorCode::Cancelled});
     }
     EXPECT_EQ(runs, 0);
-    host.expectSettled();
 }
 
-TEST(PlaybackLifecycleTest, UnsettledStepSixRetriesWithoutRepeatingHooks) {
-    Steps                    steps;
-    Trace                    hooks;
-    std::vector<TaskOutcome> results;
-    Host                     host;
-    LifecycleCallbacks       callbacks;
-    callbacks.onShutdownStep  = [&](std::uint8_t step, std::string_view) { steps.push_back(step); };
-    callbacks.onStopRecording = [&] { hooks.emplace_back("recording"); };
-    callbacks.onStopReplay    = [&] { hooks.emplace_back("replay"); };
-    callbacks.onStopExport    = [&] { hooks.emplace_back("export"); };
-    callbacks.onJoinWorkers   = [&] {
-        hooks.emplace_back("join");
-        // Simulate a worker handing off its last task after the first drain.
-        auto result = game::system::postToGameThread(
-            host.ctx,
-            host.app.sessionState().guard,
-            [] {},
-            [&](TaskOutcome outcome) { results.push_back(outcome); }
-        );
-        EXPECT_TRUE(game::isOk(result));
-    };
-    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
-    fake::clearTrace(host.ctx);
-    EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Busy);
-    EXPECT_EQ(host.app.state(), LifecycleState::Stopping);
-    EXPECT_FALSE(host.app.isSettled());
-    EXPECT_EQ(game::system::pendingTaskCount(host.ctx), 1u);
-    EXPECT_TRUE(results.empty());
-    EXPECT_EQ(steps, (Steps{1, 2, 3, 4, 5, 6}));
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), Trace(shutdownTrace.begin(), shutdownTrace.end() - 3));
-    fake::clearTrace(host.ctx);
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), Trace(shutdownTrace.begin() + 5, shutdownTrace.end()));
-    EXPECT_EQ(results, std::vector<TaskOutcome>{TaskOutcome::Shutdown});
-    EXPECT_EQ(steps, allSteps);
-    EXPECT_EQ(hooks, (Trace{"recording", "replay", "export", "join"}));
-    host.expectSettled();
-}
-
-TEST(PlaybackLifecycleTest, AdmissionGatingRejectsWhenNotRunning) {
-    int  calls = 0;
+TEST(PlaybackLifecycleTest, FailedRenderReleaseRetriesWithoutRepeatingShutdown) {
     Host host;
-    auto check = [&] {
-        fake::clearTrace(host.ctx);
-        const auto                guard    = host.app.sessionState().guard;
-        const auto                revision = host.app.capabilities().revision;
-        game::InputAuthorityState input;
-        input.consumeAllInput = true;
-        auto count            = [&](auto...) { ++calls; };
-        EXPECT_EQ(codeOf(host.app.postWork(guard, count, count)), ErrorCode::Rejected);
-        EXPECT_EQ(codeOf(host.app.leaveWorld(guard)), ErrorCode::Rejected);
-        EXPECT_EQ(codeOf(host.app.setInputAuthority(input)), ErrorCode::Rejected);
-        EXPECT_EQ(codeOf(host.app.requestFrameCapture({1, 1}, count)), ErrorCode::Rejected);
-        EXPECT_EQ(codeOf(host.app.startAudioCapture(count, count)), ErrorCode::Rejected);
-        EXPECT_EQ(codeOf(host.app.refreshCapabilities(game::RefreshReason::Manual)), ErrorCode::Rejected);
-        EXPECT_TRUE(fake::traceSnapshot(host.ctx).empty());
-        EXPECT_FALSE(fake::lastInputAuthority(host.ctx).consumeAllInput);
-        EXPECT_EQ(host.app.sessionState().guard, guard);
-        EXPECT_EQ(host.app.capabilities().revision, revision);
-        EXPECT_EQ(calls, 0);
-        host.expectSettled();
-    };
-    check();
     ASSERT_TRUE(game::isOk(host.app.start()));
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    check();
+    fake::clearTrace(host.ctx);
+    host.app.renderReleased(game::okStatus());
+    EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Busy);
+    ASSERT_TRUE(host.app.renderReleaseRequested());
+    fake::failNextCall(host.ctx, "releaseRenderResources");
+    host.app.renderReleased(game::render::releaseRenderResources(host.ctx));
+    EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Failed);
+    EXPECT_TRUE(host.app.renderReleaseRequested());
+    EXPECT_EQ(host.app.state(), LifecycleState::StoppingDeferred);
+    host.finishStop();
+    auto const trace = fake::traceSnapshot(host.ctx);
+    EXPECT_EQ(std::ranges::count(trace, "uninstallEvents"), 1);
+    EXPECT_EQ(std::ranges::count(trace, "drainReceipts"), 1);
+    EXPECT_EQ(std::ranges::count(trace, "releaseRenderResources"), 2);
+    EXPECT_EQ(std::ranges::count(trace, "releaseAudioResources"), 1);
 }
 
-TEST(PlaybackLifecycleTest, AbruptExitDoesNotRunBlockingShutdown) {
-    int                     ticks = 0;
-    fake::ScopedFakeContext context;
-    fake::setAllCapabilitiesAvailable(*context, true);
-    {
-        Playback           app(*context);
-        LifecycleCallbacks callbacks;
-        callbacks.ingress.onClientTick = [&](const auto&) { ++ticks; };
-        ASSERT_TRUE(game::isOk(app.start(callbacks)));
-        fake::clearTrace(*context);
-        app.releaseForAbruptExit();
-        EXPECT_TRUE(app.isStopping());
-        fake::emitClientTick(*context, {});
-    }
-    fake::emitClientTick(*context, {});
-    EXPECT_EQ(ticks, 0);
-    EXPECT_TRUE(fake::traceSnapshot(*context).empty());
-}
-
-TEST(PlaybackLifecycleTest, StartFailureRollsBackCleanly) {
+TEST(PlaybackLifecycleTest, AbruptExitClosesAdmissionWithoutBlockingShutdown) {
     Host host;
-    fake::setAllCapabilitiesAvailable(host.ctx, false, "probe failed");
-    fake::setProbeResult(host.ctx, game::makeError(ErrorCode::Failed, "test", "probeStartup", "probe failed"));
-    const auto revision = host.app.capabilities().revision;
-    EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Failed);
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    fake::clearTrace(host.ctx);
+    host.app.releaseForAbruptExit();
+    EXPECT_TRUE(host.app.isStopping());
+    EXPECT_FALSE(host.app.editorBinding().has_value());
+    EXPECT_FALSE(host.app.renderReleaseRequested());
+    EXPECT_EQ(codeOf(host.app.stop()), ErrorCode::Rejected);
+    EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Rejected);
+    fake::emitClientTick(host.ctx, {});
+    fake::emitClientUpdate(host.ctx, {});
+    EXPECT_EQ(fake::traceSnapshot(host.ctx), (Trace{"tick", "update"}));
+}
+
+TEST(PlaybackLifecycleTest, FailedInstallLeavesExistingOwnerAndGenerationIntact) {
+    Host host;
+    int ticks = 0;
+    game::Events events;
+    events.tick = [&](auto const&) { ++ticks; };
+    ASSERT_TRUE(game::isOk(game::client::installEvents(host.ctx, std::move(events))));
+    EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Busy);
     host.expectSettled();
     EXPECT_EQ(host.app.generation(), 0u);
-    EXPECT_EQ(fake::traceSnapshot(host.ctx), Trace{"probeStartup"});
-    const auto snapshot = host.app.capabilities();
-    EXPECT_GT(snapshot.revision, revision);
-    EXPECT_FALSE(snapshot.clientTick.available);
-    EXPECT_EQ(snapshot.clientTick.reason, "probe failed");
-    fake::setProbeResult(host.ctx, game::okStatus());
-    fake::setAllCapabilitiesAvailable(host.ctx, true);
+    fake::emitClientTick(host.ctx, {});
+    EXPECT_EQ(ticks, 1);
+    ASSERT_TRUE(game::isOk(game::client::uninstallEvents(host.ctx)));
     ASSERT_TRUE(game::isOk(host.app.start()));
-    EXPECT_TRUE(host.app.isRunning());
-    EXPECT_TRUE(host.app.capabilities().clientTick.available);
     EXPECT_EQ(host.app.generation(), 1u);
-    ASSERT_TRUE(game::isOk(host.app.stop()));
-    host.expectSettled();
+    host.finishStop();
 }
 
+TEST(PlaybackLifecycleTest, CaptureStartupFailureRollsBackBeforeRestart) {
+    Host host;
+    fake::failNextCall(host.ctx, "setPacketCaptureMode");
+    EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Failed);
+    EXPECT_EQ(host.app.generation(), 0u);
+    EXPECT_FALSE(host.app.editorBinding().has_value());
+    EXPECT_TRUE(host.app.isStopping());
+    host.finishStop();
+    ASSERT_TRUE(game::isOk(host.app.start()));
+    EXPECT_EQ(host.app.generation(), 1u);
+    host.finishStop();
+}
 } // namespace

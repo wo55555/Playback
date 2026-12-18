@@ -2,7 +2,7 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/core/protocol/PacketModels.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,8 +53,7 @@ public:
     void recordTick();
     void setThumbnailPng(std::vector<uint8_t> pngBytes);
 
-    [[nodiscard]] bool
-    finishAndSave(ports::IZipArchive& zip, std::filesystem::path const& outputPath, std::string* error = nullptr);
+    [[nodiscard]] bool finishAndSave(std::filesystem::path const& outputPath, std::string* error = nullptr);
 
     [[nodiscard]] bool        isActive() const noexcept { return mActive; }
     [[nodiscard]] int         totalTicks() const noexcept { return mTotalTicks; }

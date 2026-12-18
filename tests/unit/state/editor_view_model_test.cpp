@@ -1,5 +1,6 @@
 #include "playback/state/editor/EditorViewModel.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -8,11 +9,11 @@
 #include <utility>
 #include <vector>
 
+#include "fakes/FakeGame.h"
+#include "playback/configuration/PreferencesStore.h"
 #include "playback/core/ui/CompositionGuides.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_preferences_store.h"
-#include "testing/fakes/fake_world_picker.h"
 #include "testing/test_framework.h"
 
 namespace playback::state::editor {
@@ -22,10 +23,8 @@ using playback::core::ui::LayoutPreference;
 using playback::core::ui::UiScaleTier;
 using playback::core::ui::guides::GuideSet;
 using playback::exporting::ExportState;
-using playback::ports::BlockPickResult;
-using playback::ports::BlockPickState;
-using playback::ports::InputMode;
-using playback::ports::TimelineViewPreferences;
+using playback::core::ui::InputMode;
+using playback::configuration::TimelineViewPreferences;
 using playback::state::EditorAction;
 using playback::state::EditorActionType;
 using playback::state::EditorHistoryEvent;
@@ -36,8 +35,6 @@ using playback::state::editing::model::Clip;
 using playback::state::editing::model::EditorStateExt;
 using playback::state::editing::model::SelectedCamera;
 using playback::testing::builders::makeSampleEditorState;
-using playback::testing::fakes::FakePreferencesStore;
-using playback::testing::fakes::FakeWorldPicker;
 using playback::visuals::HudElement;
 
 class EditorViewModelTest : public ::testing::Test {
@@ -79,30 +76,39 @@ protected:
         return domain;
     }
 
-    FakePreferencesStore      prefs_;
-    FakeWorldPicker           picker_;
+    void seedLayout(configuration::EditorLayoutPreferences const& layout) {
+        prefs_.saveEditorLayout(layout);
+        game::fake::clearTrace(*context_);
+    }
+
+    auto saves() const { return std::ranges::count(game::fake::traceSnapshot(*context_), "writePreference"); }
+
+    game::fake::ScopedFakeContext context_;
+    configuration::PreferencesStore prefs_{*context_};
     std::vector<EditorAction> emitted_domain_;
-    EditorViewModel vm_{&prefs_, &picker_, [this](EditorAction act) { emitted_domain_.push_back(std::move(act)); }};
+    EditorViewModel vm_{&prefs_, &*context_, [this](EditorAction act) { emitted_domain_.push_back(std::move(act)); }};
 };
 
 TEST_F(EditorViewModelTest, InitializeLoadsPreferencesAndQueriesRuntimeState) {
-    prefs_.editorLayout.detailsWidthRatio              = 0.30f;
-    prefs_.editorLayout.timelineHeightRatio            = 0.35f;
-    prefs_.editorLayout.videoAspectRatio               = 21.0f / 9.0f;
-    prefs_.editorLayout.cameraPathVisible              = false;
-    prefs_.editorLayout.infoOverlayVisible             = false;
-    prefs_.editorLayout.autoPreviewEnabled             = false;
-    prefs_.editorLayout.compositionGuidesThirds        = true;
-    prefs_.editorLayout.compositionGuidesCentre        = true;
-    prefs_.editorLayout.compositionGuidesSafe          = false;
-    prefs_.editorLayout.snapEnabled                    = false;
-    prefs_.editorLayout.uiScaleTierName                = "large";
-    prefs_.editorLayout.layoutPreference               = LayoutPreference::ForceCompactTouch;
-    prefs_.editorLayout.simulatedInputMode             = InputMode::Touch;
-    prefs_.editorLayout.compactTimelineExpanded        = true;
-    prefs_.editorLayout.shortcutKeyframeLensFreeCamera = false;
-    prefs_.editorLayout.trackListWidthRatio            = 0.24f;
-    prefs_.editorLayout.timelineViews.emplace("replays/one.playback", TimelineViewPreferences{3.5f, 120.0f});
+    configuration::EditorLayoutPreferences layout;
+    layout.detailsWidthRatio              = 0.30f;
+    layout.timelineHeightRatio            = 0.35f;
+    layout.videoAspectRatio               = 21.0f / 9.0f;
+    layout.cameraPathVisible              = false;
+    layout.infoOverlayVisible             = false;
+    layout.autoPreviewEnabled             = false;
+    layout.compositionGuidesThirds        = true;
+    layout.compositionGuidesCentre        = true;
+    layout.compositionGuidesSafe          = false;
+    layout.snapEnabled                    = false;
+    layout.uiScaleTierName                = "large";
+    layout.layoutPreference               = LayoutPreference::ForceCompactTouch;
+    layout.simulatedInputMode             = InputMode::Touch;
+    layout.compactTimelineExpanded        = true;
+    layout.shortcutKeyframeLensFreeCamera = false;
+    layout.trackListWidthRatio            = 0.24f;
+    layout.timelineViews.emplace("replays/one.playback", TimelineViewPreferences{3.5f, 120.0f});
+    seedLayout(layout);
 
     std::vector<UiScaleTier>              scaleCalls;
     std::vector<LayoutPreference>         layoutCalls;
@@ -118,7 +124,7 @@ TEST_F(EditorViewModelTest, InitializeLoadsPreferencesAndQueriesRuntimeState) {
 
     vm_.initialize();
 
-    EXPECT_EQ(prefs_.loadEditorLayoutCalls, 1);
+    EXPECT_EQ(std::ranges::count(game::fake::traceSnapshot(*context_), "readPreference"), 1);
     EXPECT_NEAR(vm_.uiState().detailsWidthRatio, 0.30f, 1e-4f);
     EXPECT_NEAR(vm_.uiState().timelineHeightRatio, 0.35f, 1e-4f);
     EXPECT_NEAR(vm_.uiState().videoAspectRatio, 21.0f / 9.0f, 1e-4f);
@@ -158,54 +164,58 @@ TEST_F(EditorViewModelTest, PreferenceBackedUiActionsPersistOnlyWhenCommitted) {
     callbacks.onLayoutPreferenceChanged   = [&](LayoutPreference pref) { layoutCalls.push_back(pref); };
     callbacks.onSimulatedInputModeChanged = [&](std::optional<InputMode> mode) { inputCalls.push_back(mode); };
     vm_.setRuntimeCallbacks(std::move(callbacks));
-    prefs_.editorLayout.simulatedInputMode = InputMode::Touch;
+    configuration::EditorLayoutPreferences layout;
+    layout.simulatedInputMode = InputMode::Touch;
+    seedLayout(layout);
     vm_.initialize();
 
     vm_.dispatch(actions::SetDetailsWidthRatio{0.28f, false});
     EXPECT_NEAR(vm_.uiState().detailsWidthRatio, 0.28f, 1e-4f);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 0);
+    EXPECT_EQ(saves(), 0);
 
     vm_.dispatch(actions::SetDetailsWidthRatio{0.32f, true});
     EXPECT_NEAR(vm_.uiState().detailsWidthRatio, 0.32f, 1e-4f);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 1);
-    EXPECT_NEAR(prefs_.editorLayout.detailsWidthRatio, 0.32f, 1e-4f);
+    EXPECT_EQ(saves(), 1);
+    EXPECT_NEAR(prefs_.loadEditorLayout().detailsWidthRatio, 0.32f, 1e-4f);
 
     vm_.dispatch(actions::ToggleCameraPath{});
     EXPECT_FALSE(vm_.uiState().cameraPathVisible);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 2);
-    EXPECT_FALSE(prefs_.editorLayout.cameraPathVisible);
+    EXPECT_EQ(saves(), 2);
+    EXPECT_FALSE(prefs_.loadEditorLayout().cameraPathVisible);
 
     vm_.dispatch(actions::SetUiScaleTier{UiScaleTier::Huge});
     EXPECT_EQ(vm_.uiState().uiScaleTier, UiScaleTier::Huge);
     EXPECT_EQ(scaleCalls.back(), UiScaleTier::Huge);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 3);
-    EXPECT_EQ(prefs_.editorLayout.uiScaleTierName, "huge");
+    EXPECT_EQ(saves(), 3);
+    EXPECT_EQ(prefs_.loadEditorLayout().uiScaleTierName, "huge");
 
     vm_.dispatch(actions::SetLayoutPreference{LayoutPreference::ForceDesktop});
     EXPECT_EQ(layoutCalls.back(), LayoutPreference::ForceDesktop);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 4);
+    EXPECT_EQ(saves(), 4);
 
     vm_.dispatch(actions::SetSimulatedInputMode{std::nullopt});
     EXPECT_FALSE(vm_.uiState().simulatedInputMode.has_value());
     EXPECT_FALSE(inputCalls.back().has_value());
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 5);
+    EXPECT_EQ(saves(), 5);
 
     vm_.dispatch(actions::SetShortcutKeyframeLensMode{ShortcutKeyframeLensMode::FreeCamera});
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 6);
-    EXPECT_TRUE(prefs_.editorLayout.shortcutKeyframeLensFreeCamera);
+    EXPECT_EQ(saves(), 6);
+    EXPECT_TRUE(prefs_.loadEditorLayout().shortcutKeyframeLensFreeCamera);
 
     vm_.dispatch(
         actions::SetCompositionGuides{
             GuideSet{false, false, true}
     }
     );
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, 7);
-    EXPECT_TRUE(prefs_.editorLayout.compositionGuidesSafe);
-    EXPECT_FALSE(prefs_.editorLayout.compositionGuidesThirds);
+    EXPECT_EQ(saves(), 7);
+    EXPECT_TRUE(prefs_.loadEditorLayout().compositionGuidesSafe);
+    EXPECT_FALSE(prefs_.loadEditorLayout().compositionGuidesThirds);
 }
 
 TEST_F(EditorViewModelTest, SyncDomainStateUpdatesWorkspaceModeOrbitAndPerReplayViewMetrics) {
-    prefs_.editorLayout.timelineViews.emplace("replays/one.playback", TimelineViewPreferences{4.0f, 85.0f});
+    configuration::EditorLayoutPreferences layout;
+    layout.timelineViews.emplace("replays/one.playback", TimelineViewPreferences{4.0f, 85.0f});
+    seedLayout(layout);
     vm_.initialize();
 
     EditorState domain             = makeDomainState("replays/one.playback", 0);
@@ -294,10 +304,10 @@ TEST_F(EditorViewModelTest, ResetSessionSavesPreferencesAndClearsTransientState)
     vm_.dispatch(actions::SetInspectorDrawerOpen{true});
     vm_.selection().select(SelectedCamera{"cam_0"});
 
-    int const savesBeforeReset = prefs_.saveEditorLayoutCalls;
+    auto const savesBeforeReset = saves();
     vm_.resetSession();
 
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, savesBeforeReset + 1);
+    EXPECT_EQ(saves(), savesBeforeReset + 1);
     EXPECT_TRUE(vm_.uiState().activeReplayPath.empty());
     EXPECT_FALSE(vm_.selection().hasSelection());
     EXPECT_FALSE(vm_.uiState().viewportMaximized);
@@ -494,25 +504,25 @@ TEST_F(EditorViewModelTest, DispatchesHudAndPreviewAudioActionsWithCommitSemanti
     vm_.setRuntimeCallbacks(std::move(callbacks));
     vm_.initialize();
 
-    int const savesBefore = prefs_.saveEditorLayoutCalls;
+    auto const savesBefore = saves();
     vm_.dispatch(actions::SetHudElementShown{HudElement::Hotbar, false});
     EXPECT_FALSE(vm_.uiState().isHudElementShown(HudElement::Hotbar));
     ASSERT_EQ(hudEvents.size(), 1u);
     EXPECT_EQ(hudEvents.back().first, HudElement::Hotbar);
     EXPECT_FALSE(hudEvents.back().second);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, savesBefore + 1);
+    EXPECT_EQ(saves(), savesBefore + 1);
 
     vm_.dispatch(actions::SetPreviewAudioVolume{0.35f, false});
     EXPECT_NEAR(vm_.uiState().previewAudio.volume, 0.35f, 1e-4f);
     ASSERT_EQ(volumeEvents.size(), 1u);
     EXPECT_NEAR(volumeEvents.back(), 0.35f, 1e-4f);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, savesBefore + 1);
+    EXPECT_EQ(saves(), savesBefore + 1);
 
     vm_.dispatch(actions::SetPreviewAudioVolume{0.80f, true});
     EXPECT_NEAR(vm_.uiState().previewAudio.volume, 0.80f, 1e-4f);
     ASSERT_EQ(volumeEvents.size(), 2u);
     EXPECT_NEAR(volumeEvents.back(), 0.80f, 1e-4f);
-    EXPECT_EQ(prefs_.saveEditorLayoutCalls, savesBefore + 2);
+    EXPECT_EQ(saves(), savesBefore + 2);
 
     vm_.dispatch(actions::SetPreviewAudioMuted{true});
     EXPECT_TRUE(vm_.uiState().previewAudio.muted);
@@ -589,34 +599,33 @@ TEST_F(EditorViewModelTest, DispatchesToastAndErrorFeedbackActions) {
 }
 
 TEST_F(EditorViewModelTest, DelegatesSyncAndAsyncWorldPickingAndHandlesNullPicker) {
-    picker_.syncResult       = std::array<int, 3>{12, 64, -8};
-    picker_.nextToken        = 42;
-    picker_.asyncResults[42] = BlockPickResult{
-        BlockPickState::Hit,
-        {3, 70, 5}
-    };
-    picker_.defaultAsyncResult.state = BlockPickState::Pending;
+    game::fake::setAllCapabilitiesAvailable(*context_, true);
+    game::fake::setNextBlockPickResult(*context_, {true, 12, 64, -8});
     vm_.initialize();
 
     auto const hit = vm_.pickBlock({1.0f, 2.0f, 3.0f}, {0.0f, -1.0f, 0.0f}, 64.0f);
     ASSERT_TRUE(hit.has_value());
     EXPECT_EQ(*hit, (std::array<int, 3>{12, 64, -8}));
-    EXPECT_NEAR(picker_.lastMaxDistance, 64.0f, 1e-4f);
-    EXPECT_EQ(picker_.pickRequests, 1);
+    auto const picks = game::fake::actions(*context_).picks;
+    ASSERT_EQ(picks.size(), 1u);
+    EXPECT_NEAR(picks.front().first.y - picks.front().second.y, 64.0f, 1e-4f);
 
+    game::fake::setNextBlockPickResult(*context_, {true, 3, 70, 5});
     auto const token = vm_.requestBlockPick({4.0f, 5.0f, 6.0f}, {1.0f, 0.0f, 0.0f}, 32.0f);
-    EXPECT_EQ(token, 42ULL);
-    EXPECT_EQ(picker_.pickRequests, 2);
+    ASSERT_NE(token, 0ULL);
+    EXPECT_EQ(vm_.pollBlockPick(token).state, BlockPickState::Pending);
+    ASSERT_TRUE(game::fake::runNextTask(*context_));
+    EXPECT_EQ(game::fake::actions(*context_).picks.size(), 2u);
 
     auto const polled = vm_.pollBlockPick(token);
     EXPECT_EQ(polled.state, BlockPickState::Hit);
     EXPECT_EQ(polled.blockPos, (std::array<int, 3>{3, 70, 5}));
-    EXPECT_EQ(vm_.pollBlockPick(999).state, BlockPickState::Pending);
+    EXPECT_EQ(vm_.pollBlockPick(token + 1).state, BlockPickState::Miss);
 
-    vm_.setWorldPicker(nullptr);
+    vm_.setGameContext(nullptr);
     EXPECT_FALSE(vm_.pickBlock({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 10.0f).has_value());
     EXPECT_EQ(vm_.requestBlockPick({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 10.0f), 0ULL);
-    EXPECT_EQ(vm_.pollBlockPick(42).state, BlockPickState::Idle);
+    EXPECT_EQ(vm_.pollBlockPick(token).state, BlockPickState::Miss);
 }
 
 TEST_F(EditorViewModelTest, DispatchesSettingsAndCompactMenuModalsAndClosesActiveModal) {

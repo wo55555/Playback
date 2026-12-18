@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/utils/PathUtils.h"
@@ -16,12 +17,10 @@
 #include <share.h>
 #endif
 
-#include "playback/utils/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
+#include "playback/utils/PathUtf8.h"
 
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -46,9 +45,18 @@ using state::editing::model::TimeOfDayKeyframe;
 using state::editing::model::WeatherKeyframe;
 using state::editing::model::WeatherOverride;
 using testing::ScopedTempDir;
+
+struct TestStorage {
+    game::StoragePaths previous = std::get<0>(game::system::storagePaths(game::activeContext()));
+    explicit TestStorage(std::filesystem::path const& root) {
+        game::fake::setStoragePaths(
+            game::activeContext(),
+            {core::util::pathToUtf8(root / "data"), core::util::pathToUtf8(root / "data/replays")}
+        );
+    }
+    ~TestStorage() { game::fake::setStoragePaths(game::activeContext(), previous); }
+};
 using testing::builders::makeSampleCameraKeyframe;
-using testing::fakes::FakePlatformHost;
-using testing::fakes::ScopedFakePlatformHost;
 using utils::PathUtils;
 
 void writeRawFile(std::filesystem::path const& path, std::string_view content) {
@@ -167,11 +175,10 @@ TEST(ProjectPersistenceTest, ProjectStoreSaveAndLoadRoundtripsFullProjectState) 
 }
 
 TEST(ProjectPersistenceTest, SameStemArchivesResolveToIndependentProjects) {
-    ScopedTempDir          temp("same_stem_projects");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             playback = core::util::pathToUtf8(temp.child("take.playback"));
-    auto const             zip      = core::util::pathToUtf8(temp.child("take.zip"));
+    ScopedTempDir temp("same_stem_projects");
+    TestStorage   host(temp.path());
+    auto const    playback = core::util::pathToUtf8(temp.child("take.playback"));
+    auto const    zip      = core::util::pathToUtf8(temp.child("take.zip"));
     writeRawFile(utf8ToPath(playback), "playback");
     writeRawFile(utf8ToPath(zip), "zip");
     auto const playbackProject = ProjectStore::defaultProjectPath(playback);
@@ -186,11 +193,10 @@ TEST(ProjectPersistenceTest, SameStemArchivesResolveToIndependentProjects) {
 }
 
 TEST(ProjectPersistenceTest, ZipAndPlaybackWithZipInItsStemKeepDistinctEdits) {
-    ScopedTempDir          temp("zip_project_namespace");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             zip      = core::util::pathToUtf8(temp.child("take.zip"));
-    auto const             playback = core::util::pathToUtf8(temp.child("take.zip.playback"));
+    ScopedTempDir temp("zip_project_namespace");
+    TestStorage   host(temp.path());
+    auto const    zip      = core::util::pathToUtf8(temp.child("take.zip"));
+    auto const    playback = core::util::pathToUtf8(temp.child("take.zip.playback"));
     writeRawFile(utf8ToPath(zip), "zip");
     writeRawFile(utf8ToPath(playback), "playback");
     auto const zipProject      = ProjectStore::defaultProjectPath(zip);
@@ -213,10 +219,9 @@ TEST(ProjectPersistenceTest, ZipAndPlaybackWithZipInItsStemKeepDistinctEdits) {
 }
 
 TEST(ProjectPersistenceTest, ProjectKeysPreserveArchiveExtensionCase) {
-    ScopedTempDir          temp("project_extension_case");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             projects = PathUtils::getProjectsDir();
+    ScopedTempDir temp("project_extension_case");
+    TestStorage   host(temp.path());
+    auto const    projects = PathUtils::getProjectsDir();
 
     // Compare keys lexically: a case-folding filesystem cannot hold both ZIP spellings.
     EXPECT_EQ(ProjectStore::defaultProjectPath("take.zip"), projects / "zip-projects" / "take.zip.pbproj");
@@ -226,13 +231,12 @@ TEST(ProjectPersistenceTest, ProjectKeysPreserveArchiveExtensionCase) {
 }
 
 TEST(ProjectPersistenceTest, LegacyZipLookupLoadsAndPlansMigrationOfPrimaryOrBackupAlone) {
-    ScopedTempDir          temp("zip_migration");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             archive  = temp.child("take.zip");
-    auto const             zip      = core::util::pathToUtf8(archive);
-    auto const             projects = PathUtils::getProjectsDir();
-    auto const             project  = makeSampleProject();
+    ScopedTempDir temp("zip_migration");
+    TestStorage   host(temp.path());
+    auto const    archive  = temp.child("take.zip");
+    auto const    zip      = core::util::pathToUtf8(archive);
+    auto const    projects = PathUtils::getProjectsDir();
+    auto const    project  = makeSampleProject();
     writeRawFile(archive, "zip");
     for (auto const* name : {"take.zip.pbproj", "zip-projects/take.pbproj", "take.pbproj"}) {
         auto const legacy = projects / name;
@@ -256,12 +260,11 @@ TEST(ProjectPersistenceTest, LegacyZipLookupLoadsAndPlansMigrationOfPrimaryOrBac
 }
 
 TEST(ProjectPersistenceTest, LegacyZipLookupSkipsOnlyKeysOwnedByPlaybackSiblings) {
-    ScopedTempDir          temp("zip_sibling_keys");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             archive  = temp.child("take.zip");
-    auto const             zip      = core::util::pathToUtf8(archive);
-    auto const             projects = PathUtils::getProjectsDir();
+    ScopedTempDir temp("zip_sibling_keys");
+    TestStorage   host(temp.path());
+    auto const    archive  = temp.child("take.zip");
+    auto const    zip      = core::util::pathToUtf8(archive);
+    auto const    projects = PathUtils::getProjectsDir();
     writeRawFile(archive, "zip");
     writeRawFile(projects / "take.zip.pbproj.old", "named backup");
     writeRawFile(projects / "take.pbproj.bak", "flat backup");
@@ -277,11 +280,10 @@ TEST(ProjectPersistenceTest, LegacyZipLookupSkipsOnlyKeysOwnedByPlaybackSiblings
 }
 
 TEST(ProjectPersistenceTest, LegacyZipLookupRequiresNoPlaybackSibling) {
-    ScopedTempDir          temp("zip_legacy_lookup");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             zip    = core::util::pathToUtf8(temp.child("take.zip"));
-    auto const             legacy = PathUtils::getProjectsDir() / "take.pbproj";
+    ScopedTempDir temp("zip_legacy_lookup");
+    TestStorage   host(temp.path());
+    auto const    zip    = core::util::pathToUtf8(temp.child("take.zip"));
+    auto const    legacy = PathUtils::getProjectsDir() / "take.pbproj";
     writeRawFile(utf8ToPath(zip), "zip");
     std::string    err;
     auto const     project = makeSampleProject();
@@ -303,14 +305,13 @@ TEST(ProjectPersistenceTest, LegacyZipLookupRequiresNoPlaybackSibling) {
 }
 
 TEST(ProjectPersistenceTest, PrimaryReadErrorDoesNotPromoteValidOldProject) {
-    ScopedTempDir          temp("project_read_error");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             target = ProjectStore::defaultProjectPath("take.playback");
-    auto const             backup = ProjectStore::backupPathFor(target);
-    std::string            err;
-    auto                   project = makeSampleProject();
-    project.projectName            = "Older";
+    ScopedTempDir temp("project_read_error");
+    TestStorage   host(temp.path());
+    auto const    target = ProjectStore::defaultProjectPath("take.playback");
+    auto const    backup = ProjectStore::backupPathFor(target);
+    std::string   err;
+    auto          project = makeSampleProject();
+    project.projectName   = "Older";
     ASSERT_TRUE(ProjectStore::save(project, target, err)) << err;
     project.projectName = "Current";
     ASSERT_TRUE(ProjectStore::save(project, target, err)) << err;
@@ -328,11 +329,10 @@ TEST(ProjectPersistenceTest, PrimaryReadErrorDoesNotPromoteValidOldProject) {
 }
 
 TEST(ProjectPersistenceTest, RecoveryOfUnsavedEditsLeavesFailedLoadTargetAndBackupIntact) {
-    ScopedTempDir          temp("project_close_recovery");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             target = ProjectStore::defaultProjectPath("take.playback");
-    auto const             backup = ProjectStore::backupPathFor(target);
+    ScopedTempDir temp("project_close_recovery");
+    TestStorage   host(temp.path());
+    auto const    target = ProjectStore::defaultProjectPath("take.playback");
+    auto const    backup = ProjectStore::backupPathFor(target);
     writeRawFile(target, "{unreadable primary");
     writeRawFile(backup, "{unreadable backup");
     EditorStateExt loaded;
@@ -354,10 +354,9 @@ TEST(ProjectPersistenceTest, RecoveryOfUnsavedEditsLeavesFailedLoadTargetAndBack
 }
 
 TEST(ProjectPersistenceTest, SaveRefusesToReplaceUnreadableAutosaveTarget) {
-    ScopedTempDir          temp("unreadable_project");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
-    auto const             target = ProjectStore::defaultProjectPath("take.playback");
+    ScopedTempDir temp("unreadable_project");
+    TestStorage   host(temp.path());
+    auto const    target = ProjectStore::defaultProjectPath("take.playback");
     writeRawFile(target, "original contents");
     withUnreadableProject(target, [&] {
         auto const source = ProjectStore::projectPathForLoad("take.playback");
@@ -567,10 +566,9 @@ TEST(ExportPresetsTest, FailedReadBlocksStatsSavesUntilSuccessfulReload) {
     EXPECT_EQ(original.stats().samples, 1u);
 }
 
-TEST(ProjectPersistenceTest, PathUtilsResolvesDirectoriesWithFakePlatformHost) {
-    ScopedTempDir          temp("path_utils_host");
-    FakePlatformHost       host(temp.path());
-    ScopedFakePlatformHost scopedHost(host);
+TEST(ProjectPersistenceTest, PathUtilsResolvesDirectoriesWithTestStorage) {
+    ScopedTempDir temp("path_utils_host");
+    TestStorage   host(temp.path());
 
     EXPECT_EQ(PathUtils::getReplaysDir(), temp.child("data/replays"));
     EXPECT_EQ(PathUtils::getProjectsDir(), temp.child("data/projects"));

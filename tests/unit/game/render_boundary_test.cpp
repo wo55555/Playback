@@ -6,106 +6,77 @@
 namespace playback::game {
 namespace {
 
-TEST(RenderBoundaryTest, OnlyRegisteredRendererReceivesCurrentMetrics) {
-    struct Overlay final : IOverlayRenderer {
-        int            draws{};
-        SurfaceMetrics last;
-        void           onRenderOverlay(const SurfaceMetrics& metrics) override {
-            ++draws;
-            last = metrics;
-        }
-    } overlay;
-    fake::ScopedFakeContext ctx;
+TEST(RenderBoundaryTest, SuccessfulCaptureReturnsOnePackedFrameWithTiming) {
+    std::vector<FrameCaptureReceipt> receipts;
+    fake::ScopedFakeContext          ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto guard = fake::advanceWorldGuard(ctx, 0);
     fake::setSurfaceMetrics(ctx, {800, 600, 1.5f});
     const auto surface = std::get<SurfaceMetrics>(render::surfaceMetrics(ctx));
     EXPECT_EQ(surface.width, 800u);
     EXPECT_EQ(surface.height, 600u);
     EXPECT_FLOAT_EQ(surface.dpiScale, 1.5f);
-    ASSERT_TRUE(isOk(render::registerOverlayRenderer(ctx, overlay)));
-    fake::emitOverlayRender(ctx);
-    EXPECT_EQ(overlay.draws, 1);
-    EXPECT_EQ(overlay.last.width, surface.width);
-    EXPECT_EQ(overlay.last.height, surface.height);
-    EXPECT_FLOAT_EQ(overlay.last.dpiScale, surface.dpiScale);
-    EXPECT_EQ(std::get<Error>(render::releaseRenderResources(ctx)).code, ErrorCode::Busy);
-    ASSERT_TRUE(isOk(render::unregisterOverlayRenderer(ctx, overlay)));
-    fake::emitOverlayRender(ctx);
-    EXPECT_EQ(overlay.draws, 1);
-    EXPECT_TRUE(isOk(render::releaseRenderResources(ctx)));
-}
-
-TEST(RenderBoundaryTest, SuccessfulCaptureReturnsOnePackedFrame) {
-    std::vector<FrameCaptureReceipt> receipts;
-    fake::ScopedFakeContext          ctx;
-    fake::setAllCapabilitiesAvailable(ctx, true);
-    const auto request = render::requestFrameCapture(ctx, {3, 2, 23, true}, [&](FrameCaptureReceipt receipt) {
-        receipts.push_back(std::move(receipt));
-    });
-    const auto ticket  = std::get<Ticket>(request);
-    EXPECT_EQ(render::pendingCaptureCount(ctx), 1u);
+    FrameCaptureRequest request{CapturePurpose::Thumbnail, 3, 2, 23, 23, 60, 0xff00ff};
+    auto                done   = [&](FrameCaptureReceipt receipt) { receipts.push_back(std::move(receipt)); };
+    const auto          ticket = std::get<Ticket>(render::requestFrameCapture(ctx, guard, request, done));
+    EXPECT_TRUE(receipts.empty());
     EXPECT_TRUE(fake::completeNextFrameCapture(ctx));
     EXPECT_FALSE(fake::completeNextFrameCapture(ctx));
     ASSERT_EQ(receipts.size(), 1u);
     const auto& frame = receipts.front();
-    EXPECT_EQ(frame.ticket.sequence, ticket.sequence);
-    EXPECT_EQ(frame.ticket.generation, ticket.generation);
-    EXPECT_EQ(frame.frameIndex, 23u);
+    EXPECT_EQ(frame.ticket, ticket);
     EXPECT_EQ(frame.error.code, ErrorCode::None);
+    EXPECT_EQ(frame.frameIndex, 23u);
+    EXPECT_EQ(frame.ptsNumerator, 23);
+    EXPECT_EQ(frame.ptsDenominator, 60);
+    EXPECT_TRUE(frame.alphaKeyed);
     EXPECT_EQ(frame.width, 3u);
     EXPECT_EQ(frame.height, 2u);
     EXPECT_EQ(frame.rgbaBytes.size(), 24u);
-    EXPECT_EQ(render::pendingCaptureCount(ctx), 0u);
-    EXPECT_TRUE(system::isSettled(ctx));
 }
 
-TEST(RenderBoundaryTest, EvictionAndDrainCountEachCaptureThroughReceiptDelivery) {
+TEST(RenderBoundaryTest, EvictionAndReleaseDeliverDistinctTerminalReceiptsOnce) {
     std::vector<FrameCaptureReceipt> receipts;
-    std::vector<std::size_t>         counts;
     fake::ScopedFakeContext          ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
     fake::setMaxPendingCaptures(ctx, 1);
-    auto done = [&](FrameCaptureReceipt receipt) {
-        receipts.push_back(std::move(receipt));
-        counts.push_back(render::pendingCaptureCount(ctx));
-    };
-    const auto first  = std::get<Ticket>(render::requestFrameCapture(ctx, {2, 3, 10, false}, done));
-    const auto second = std::get<Ticket>(render::requestFrameCapture(ctx, {2, 3, 11, false}, done));
-    EXPECT_NE(first.sequence, second.sequence);
+    const auto          guard = fake::advanceWorldGuard(ctx, 0);
+    auto                done  = [&](FrameCaptureReceipt receipt) { receipts.push_back(std::move(receipt)); };
+    FrameCaptureRequest request{CapturePurpose::Thumbnail, 2, 3, 10};
+    const auto          first = std::get<Ticket>(render::requestFrameCapture(ctx, guard, request, done));
+    ++request.frameIndex;
+    const auto second = std::get<Ticket>(render::requestFrameCapture(ctx, guard, request, done));
     ASSERT_EQ(receipts.size(), 1u);
-    EXPECT_EQ(receipts[0].ticket.sequence, first.sequence);
-    EXPECT_EQ(receipts[0].frameIndex, 10u);
-    EXPECT_EQ(receipts[0].error.code, ErrorCode::Evicted);
-    EXPECT_TRUE(receipts[0].rgbaBytes.empty());
-    EXPECT_EQ(counts[0], 2u);
-    EXPECT_EQ(render::pendingCaptureCount(ctx), 1u);
-    EXPECT_FALSE(system::isSettled(ctx));
-    EXPECT_TRUE(isOk(render::drainCaptures(ctx)));
-    EXPECT_TRUE(isOk(render::drainCaptures(ctx)));
+    EXPECT_EQ(receipts.front().ticket, first);
+    EXPECT_EQ(receipts.front().error.code, ErrorCode::Evicted);
+    ASSERT_TRUE(isOk(render::releaseRenderResources(ctx)));
+    ASSERT_TRUE(isOk(render::releaseRenderResources(ctx)));
     EXPECT_FALSE(fake::completeNextFrameCapture(ctx));
     ASSERT_EQ(receipts.size(), 2u);
-    EXPECT_EQ(receipts[1].ticket.sequence, second.sequence);
-    EXPECT_EQ(receipts[1].frameIndex, 11u);
-    EXPECT_EQ(receipts[1].error.code, ErrorCode::Cancelled);
-    EXPECT_TRUE(receipts[1].rgbaBytes.empty());
-    EXPECT_EQ(counts[1], 1u);
-    EXPECT_EQ(render::pendingCaptureCount(ctx), 0u);
-    EXPECT_TRUE(system::isSettled(ctx));
+    EXPECT_EQ(receipts.back().ticket, second);
+    EXPECT_EQ(receipts.back().error.code, ErrorCode::Cancelled);
+    EXPECT_TRUE(receipts.back().rgbaBytes.empty());
 }
 
-TEST(RenderBoundaryTest, ReleaseResetsExportClockAndEcoMode) {
-    fake::ScopedFakeContext ctx;
+TEST(RenderBoundaryTest, OfflineRenderOwnsExportCapacityAndEcoMode) {
+    std::vector<FrameCaptureReceipt> frames;
+    fake::ScopedFakeContext          ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
-    ASSERT_TRUE(isOk(render::setExportClockOverride(ctx, 0.125)));
-    EXPECT_DOUBLE_EQ(fake::exportClockOverride(ctx).value(), 0.125);
-    EXPECT_TRUE(isOk(render::clearExportClockOverride(ctx)));
-    EXPECT_FALSE(fake::exportClockOverride(ctx).has_value());
-    EXPECT_TRUE(isOk(render::setExportClockOverride(ctx, 0.25)));
-    EXPECT_TRUE(isOk(render::setExportEcoMode(ctx, true)));
+    const auto          guard = fake::advanceWorldGuard(ctx, 0);
+    FrameCaptureRequest request{CapturePurpose::Export, 4, 2, 7};
+    auto                capture = [&] {
+        return render::requestFrameCapture(ctx, guard, request, [&](FrameCaptureReceipt r) { frames.push_back(r); });
+    };
+    EXPECT_EQ(std::get<Error>(capture()).code, ErrorCode::Unavailable);
+    ASSERT_TRUE(isOk(render::beginOfflineRender(ctx, guard, {4, 2, 1, 1, true})));
     EXPECT_TRUE(fake::exportEcoMode(ctx));
-    EXPECT_TRUE(isOk(render::releaseRenderResources(ctx)));
-    EXPECT_FALSE(fake::exportClockOverride(ctx).has_value());
+    ASSERT_TRUE(isOk(capture()));
+    EXPECT_EQ(std::get<Error>(capture()).code, ErrorCode::Busy);
+    ASSERT_TRUE(isOk(render::endOfflineRender(ctx)));
+    ASSERT_EQ(frames.size(), 1u);
+    EXPECT_EQ(frames.front().error.code, ErrorCode::Cancelled);
     EXPECT_FALSE(fake::exportEcoMode(ctx));
+    EXPECT_FALSE(fake::exportClockOverride(ctx).has_value());
 }
 
 } // namespace

@@ -9,13 +9,12 @@
 namespace playback::core::ui {
 namespace {
 namespace fs = std::filesystem;
-using ports::FilePickMode;
 
 class FileBrowserModelTest : public ::testing::Test {
 protected:
     fs::path               root;
     FileBrowserModel       model;
-    ports::FilePickRequest request;
+    FilePickRequest request;
 
     void SetUp() override {
         auto const candidate = fs::temp_directory_path() / ("pb-browser-" + std::to_string(std::random_device{}()));

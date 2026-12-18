@@ -3,8 +3,8 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
-#include "playback/platform/io/LibzipArchive.h"
-#include "testing/fakes/fake_zip_archive.h"
+#include "playback/io/ArchiveEntryWriter.h"
+#include "playback/io/ZipArchive.h"
 
 #include <uuid.h>
 #include <xxhash.h>
@@ -38,10 +38,10 @@ std::string generateReplayUuid() {
 }
 
 bool appendCompressedCacheSlices(
-    std::vector<std::string> const&    cache,
-    char const*                        directoryName,
-    std::vector<ports::ZipWriteEntry>& entries,
-    std::string*                       error
+    std::vector<std::string> const& cache,
+    char const*                     directoryName,
+    std::vector<io::ZipWriteEntry>& entries,
+    std::string*                    error
 ) {
     for (std::size_t offset = 0, sliceIndex = 0; offset < cache.size(); offset += kChunkCacheSize, ++sliceIndex) {
         std::size_t const        end = std::min(offset + kChunkCacheSize, cache.size());
@@ -58,7 +58,7 @@ bool appendCompressedCacheSlices(
             );
             return false;
         }
-        ports::ZipWriteEntry entry;
+        io::ZipWriteEntry entry;
         entry.name = std::string(directoryName) + "/" + std::to_string(sliceIndex) + ".bin";
         entry.data.assign(
             reinterpret_cast<uint8_t const*>(compressed.data()),
@@ -302,11 +302,7 @@ void PlaybackArchiveWriter::recordTick() {
 
 void PlaybackArchiveWriter::setThumbnailPng(std::vector<uint8_t> pngBytes) { mThumbnailPng = std::move(pngBytes); }
 
-bool PlaybackArchiveWriter::finishAndSave(
-    ports::IZipArchive&          zip,
-    std::filesystem::path const& outputPath,
-    std::string*                 error
-) {
+bool PlaybackArchiveWriter::finishAndSave(std::filesystem::path const& outputPath, std::string* error) {
     if (!mActive) {
         setWriterError(error, "PlaybackArchiveWriter: finishAndSave() called when writer is not active");
         return false;
@@ -317,7 +313,7 @@ bool PlaybackArchiveWriter::finishAndSave(
         finalizeCurrentChunk();
     }
 
-    std::vector<ports::ZipWriteEntry> entries;
+    std::vector<io::ZipWriteEntry> entries;
     entries.reserve(mFinalizedChunks.size() + 4);
 
     PlaybackMeta meta;
@@ -333,7 +329,7 @@ bool PlaybackArchiveWriter::finishAndSave(
     for (std::size_t idx = 0; idx < mFinalizedChunks.size(); ++idx) {
         std::string chunkName = "chunk_" + std::to_string(idx) + ".bin";
         meta.chunks.insert_or_assign(chunkName, PlaybackChunkMeta{mFinalizedChunks[idx].duration, false});
-        entries.push_back(ports::ZipWriteEntry{std::move(chunkName), toByteVector(mFinalizedChunks[idx].bytes)});
+        entries.push_back(io::ZipWriteEntry{std::move(chunkName), toByteVector(mFinalizedChunks[idx].bytes)});
     }
 
     if (!appendCompressedCacheSlices(mChunkCache, "level_chunk_caches", entries, error)) {
@@ -341,21 +337,13 @@ bool PlaybackArchiveWriter::finishAndSave(
     }
 
     std::string const metaJson = meta.toJson();
-    entries.push_back(ports::ZipWriteEntry{"metadata.json", toByteVector(metaJson)});
+    entries.push_back(io::ZipWriteEntry{"metadata.json", toByteVector(metaJson)});
     if (!mThumbnailPng.empty()) {
-        entries.push_back(ports::ZipWriteEntry{"icon.png", mThumbnailPng});
+        entries.push_back(io::ZipWriteEntry{"icon.png", mThumbnailPng});
     }
 
     std::string writeError;
-    bool        saved = false;
-    if (auto* fake = dynamic_cast<testing::fakes::FakeZipArchive*>(&zip)) {
-        saved = fake->writeArchive(outputPath, entries, writeError);
-    } else if (auto* libzip = dynamic_cast<platform::io::LibzipArchive*>(&zip)) {
-        saved = libzip->writeArchive(outputPath, entries, writeError);
-    } else {
-        writeError = "PlaybackArchiveWriter: unsupported ZIP backend";
-    }
-    if (!saved) {
+    if (!io::writeArchive(outputPath, entries, writeError)) {
         setWriterError(
             error,
             writeError.empty() ? "PlaybackArchiveWriter: failed to write ZIP archive" : std::move(writeError)

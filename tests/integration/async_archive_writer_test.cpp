@@ -7,7 +7,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
-#include "playback/platform/io/LibzipArchive.h"
+#include "playback/io/ZipArchive.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -28,7 +28,6 @@ namespace {
 
 namespace PacketIds = playback::core::protocol::PacketIds;
 using playback::core::recording::ReplayArchiveExporter;
-using playback::platform::io::LibzipArchive;
 using playback::testing::ScopedTempDir;
 
 [[nodiscard]] std::span<uint8_t const> asBytes(std::string_view sv) noexcept {
@@ -526,10 +525,9 @@ TEST(AsyncArchiveWriterTest, ExportsStagedDirectoryAndReadsBackViaArchiveReader)
     ASSERT_TRUE(ReplayArchiveExporter::exportReplay(stagingDir, outputZip, "Exported Async Replay"));
     ASSERT_TRUE(std::filesystem::is_regular_file(outputZip));
 
-    LibzipArchive         zip;
     PlaybackArchiveReader reader;
     std::string           err;
-    ASSERT_TRUE(reader.open(zip, outputZip, &err)) << err;
+    ASSERT_TRUE(reader.open(outputZip, &err)) << err;
     EXPECT_EQ(reader.meta().name, "Exported Async Replay");
     EXPECT_EQ(reader.meta().protocolVersion, 2225);
     EXPECT_EQ(reader.meta().storageVersion, 1);

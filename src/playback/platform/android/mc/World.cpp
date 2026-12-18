@@ -2,6 +2,8 @@
 
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -21,6 +23,7 @@
 #include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -1288,7 +1291,8 @@ bool definitionInsertReady(Runtime const& rt) {
 bool registrationAnchorsReady(Runtime const& rt) {
     using namespace platform::android::detail;
     auto const& a = rt.anchors();
-    return definitionInsertReady(rt) && a.dimensionManagerDefGroupOff >= 0
+    return a.hasDimensionManagerAnchors() && a.dimensionManagerFactoryOff >= 0 && definitionInsertReady(rt)
+        && a.dimensionManagerDefGroupOff >= 0
         && isCodePtrInImage(a.dimensionManagerRegisterVa, a) && isCodePtrInImage(a.dimensionManagerRegisterFactoryVa, a);
 }
 void publishLevel(void* level, void* handler, uint64_t session) {
@@ -1466,10 +1470,68 @@ Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile con
 }
 Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
     return onGameThread(c, "registerDimension", g, [&](Runtime& rt) -> Status {
-        if (!validProfile(p)) return invalid("registerDimension");
+        if (!validProfile(p) || p.dimensionId >= UINT16_MAX) return invalid("registerDimension");
         if (!registrationAnchorsReady(rt)) return unavailable("registerDimension", "Registration anchors unresolved");
-        // The manager's group offset is not a Level -> manager accessor. Never infer a manager from a CNH group.
-        return failure(ErrorCode::Rejected, "registerDimension", "No verified native manager and factory binding");
+        auto const& a = rt.anchors();
+        auto pointerAt = [](void* base, int32_t offset) -> void* {
+            if (!isSanePtr(base) || offset < 0 || offset % alignof(void*)) return nullptr;
+            auto address = mc::stripTag(reinterpret_cast<uintptr_t>(base)) + static_cast<uintptr_t>(offset);
+            void* value{};
+            return readProcessMemory(address, sizeof(value), &value) && isSanePtr(value) ? value : nullptr;
+        };
+        auto owner   = pointerAt(liveLevel(g), a.levelDimensionMgrPtrOff);
+        auto manager = pointerAt(owner, a.levelDimensionMgrSubOff);
+        auto factory = pointerAt(manager, a.dimensionManagerFactoryOff);
+        auto table   = pointerAt(factory, 0);
+        uintptr_t groupHeader{};
+        if (!isSanePtr(manager)
+            || !readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(manager)) + a.dimensionManagerDefGroupOff,
+                                  sizeof(groupHeader), &groupHeader)
+            || !isValidVtable(reinterpret_cast<uintptr_t>(table), a)
+            || !isCodePtrInImage(reinterpret_cast<uintptr_t>(pointerAt(table, 0x20)), a))
+            return unavailable("registerDimension", "Dimension factory unavailable");
+
+        std::vector<DimensionProfile> definitions;
+        {
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session != g.sessionId || !c.observed.definitions
+                || !core::protocol::parseDimensionDataPacket(*c.observed.definitions, definitions))
+                return unavailable("registerDimension", "Missing installed definitions");
+        }
+        bool found = false;
+        for (auto const& def : definitions) {
+            if (def.name != p.name && def.dimensionId != p.dimensionId) continue;
+            if (found || def.name != p.name || def.dimensionId != p.dimensionId || def.bounds.minY != p.bounds.minY
+                || def.bounds.maxY != p.bounds.maxY || def.generatorType != p.generatorType)
+                return failure(ErrorCode::Rejected, "registerDimension", "Conflicting dimension definition");
+            found = true;
+        }
+        if (!found) return failure(ErrorCode::Rejected, "registerDimension", "Definition not installed");
+
+        // The DimensionData handler already installed the definition. Only invoke the factory step once.
+        struct Registrations {
+            uint64_t generation{}, session{};
+            void* manager{};
+            std::unordered_map<int32_t, std::string> names;
+        };
+        static thread_local Registrations registered;
+        if (registered.generation != g.generation || registered.session != g.sessionId || registered.manager != manager)
+            registered = {g.generation, g.sessionId, manager, {}};
+        auto [it, inserted] = registered.names.emplace(p.dimensionId, p.name);
+        if (!inserted) {
+            if (it->second != p.name) return failure(ErrorCode::Rejected, "registerDimension", "ID already registered");
+            return okStatus();
+        }
+        try {
+            using RegisterFactory = void (*)(void*, std::string const*, int32_t);
+            reinterpret_cast<RegisterFactory>(mc::stripTag(a.dimensionManagerRegisterFactoryVa))(
+                manager, &p.name, p.dimensionId
+            );
+        } catch (...) {
+            registered.names.erase(p.dimensionId);
+            return failure(ErrorCode::Rejected, "registerDimension", "Factory registration failed");
+        }
+        return okStatus();
     });
 }
 Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) {
@@ -1569,9 +1631,77 @@ Status releaseColumn(Context& c, ColumnLease const& lease) {
     }
     return okStatus();
 }
+namespace {
+std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, SerializedColumn const& packets) {
+    auto const& a = rt.anchors();
+    auto level = core::protocol::parseLevelChunkPacket(packets.level.payload);
+    if (!level || level->cacheEnabled || level->payload.empty() || !isCodePtrInImage(a.subChunkSerializeVa, a)
+        || !isValidVtable(a.vtableBinaryStream, a) || !isValidVtable(a.vtableVarIntDataOutput, a)) return {};
+    bool degraded{};
+    auto [low, high] = rt.readDimensionHeightRange(level->dimensionId, &degraded);
+    if (degraded || low % 16 || high % 16 || low >= high) return {};
+    core::format::PersistentChunkColumn column;
+    column.chunkX           = level->chunkX;
+    column.chunkZ           = level->chunkZ;
+    column.dimensionId      = level->dimensionId;
+    column.minimumSubChunkY = low / 16;
+    column.biomesAndBorders = level->payload;
+    auto serialize = reinterpret_cast<SubChunkSerializeFn>(mc::stripTag(a.subChunkSerializeVa));
+    auto entities = isCodePtrInImage(a.levelChunkSerializeSubChunkBlockEntitiesVa, a)
+        ? reinterpret_cast<LevelChunkSerializeSubChunkBlockEntitiesFn>(mc::stripTag(a.levelChunkSerializeSubChunkBlockEntitiesVa))
+        : nullptr;
+    // The snapshot path already checked that the block entity list is empty if this hook is absent.
+    std::unordered_set<int32_t> seen;
+    for (auto const& packet : packets.subs) {
+        auto sub = core::protocol::parseSubChunkPacket(packet.payload);
+        if (!sub || sub->cacheEnabled || sub->dimensionId != column.dimensionId) return {};
+        for (auto const& entry : sub->entries) {
+            int64_t const y = int64_t{sub->originY} + entry.dy;
+            if (int64_t{sub->originX} + entry.dx != column.chunkX || int64_t{sub->originZ} + entry.dz != column.chunkZ
+                || y < column.minimumSubChunkY || y >= high / 16 || !std::in_range<int16_t>(y)
+                || !std::in_range<int8_t>(y - column.minimumSubChunkY) || !seen.insert(static_cast<int32_t>(y)).second)
+                return {};
+            auto& data = column.subChunks.emplace_back();
+            data.offsetY = static_cast<int8_t>(y - column.minimumSubChunkY);
+            data.allAir = entry.result == core::protocol::kSubChunkResultSuccessAllAir;
+            if (!data.allAir && entry.result != core::protocol::kSubChunkResultSuccess) return {};
+            if (entry.heightMap.type <= 3) data.heightMapType = static_cast<int8_t>(entry.heightMap.type);
+            if (data.heightMapType == 1) {
+                if (entry.heightMap.bytes.size() != 256) return {};
+                data.heightMapBytes = entry.heightMap.bytes;
+            }
+            // Network palettes contain runtime IDs. Let the native persistent serializer write block NBT.
+            McBinaryStream stream{};
+            stream.vptr = mc::stripTag(a.vtableBinaryStream);
+            stream.mBuffer = &stream.mOwnedBuffer;
+            auto release = [free = reinterpret_cast<DeleteVoidFn>(rt.mcDeleteFn())](McBinaryStream* s) {
+                auto const& words = s->mOwnedBuffer.words;
+                if ((words[0] & 1u) && isSaneAddr(words[2])) free(reinterpret_cast<void*>(words[2]));
+            };
+            std::unique_ptr<McBinaryStream, decltype(release)> cleanup(&stream, release);
+            McVarIntDataOutput out{reinterpret_cast<void const*>(mc::stripTag(a.vtableVarIntDataOutput)), &stream};
+            if (!data.allAir) {
+                auto native = rt.getLevelChunkSubChunk(chunk, static_cast<int16_t>(y));
+                if (!isSanePtr(native)) return {};
+                serialize(native, &out, false);
+            }
+            if (entities) {
+                BlockPosData const pos{column.chunkX, static_cast<int32_t>(y), column.chunkZ};
+                uint8_t const networkSaveContext = 1;
+                entities(chunk, &out, &pos, &networkSaveContext);
+            }
+            if (stream.mHasOverflowed) return {};
+            data.serializedSubChunk = extractAndFreeMcPacketBuffer(stream.mOwnedBuffer, rt.mcDeleteFn());
+            if (!data.allAir && data.serializedSubChunk.empty()) return {};
+        }
+    }
+    if (column.subChunks.empty()) return {};
+    return core::format::encodePersistentChunkColumn(column);
+}
+} // namespace
 Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
     return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
-        if (persistent || !rt.hasWorldSnapshotBinding()) return unavailable("serializeColumn");
+        if (!rt.hasWorldSnapshotBinding()) return unavailable("serializeColumn");
         auto pin = ready(c, g, key);
         if (auto e = errorOf(pin)) return *e;
         auto level = rt.serializeLiveLevelChunkPacket(g.dimensionId, key.first, key.second);
@@ -1582,6 +1712,10 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key
             result.subs.push_back({sub.packetId, std::move(sub.payload)});
         if (result.subs.empty() || !result.validFor(g.dimensionId, key.first, key.second))
             return failed("serializeColumn");
+        if (persistent) {
+            result.persistentChunk = encodePersistentColumnFromPackets(rt, std::get<Pin>(pin)->sp.ptr, result);
+            if (result.persistentChunk.empty()) return failed("serializeColumn");
+        }
         auto check = ready(c, g, key);
         if (auto e = errorOf(check)) return *e;
         if (std::get<Pin>(check)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
@@ -1930,12 +2064,56 @@ Status resetEntityInterpolation(Context& c, WorldGuard g, uint64_t id) {
 }
 Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
     return onGameThread(c, "holdItemUseBetweenTicks", g, [&](Runtime& rt) -> Status {
-        if (!rt.hasActorEnumerationBinding()) return unavailable("holdItemUseBetweenTicks");
+        auto const& a = rt.anchors();
+        auto level = liveLevel(g);
+        if (!rt.hasActorEnumerationBinding() || !a.hasItemInUseComponentAnchors() || a.itemInUsePayloadOff != 0x50
+            || a.itemInUseStride != 0x10 || a.itemInUseItemOff != 0 || a.itemInUseDurationOff != 8
+            || !isCodePtrInImage(a.levelFetchEntityVa, a) || !isSanePtr(level))
+            return unavailable("holdItemUseBetweenTicks");
         auto local = rt.readLocalIdentity();
+        if (local.worldSessionId != g.sessionId || !local.isValid()) return unavailable("holdItemUseBetweenTicks");
+        using Fetch = void* (*)(void*, int64_t, bool);
+        auto fetchActor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa));
+        struct Use {
+            uint64_t runtimeId;
+            uintptr_t item;
+            int32_t duration;
+        };
+        using Uses = std::unordered_map<int64_t, Use>;
+        static thread_local WorldGuard previousGuard{};
+        static thread_local Uses previous;
+        Uses next;
         for (auto const& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId)) {
-            if (actor.isPlayer && actor.runtimeId != local.runtimeId)
-                return unavailable("holdItemUseBetweenTicks", "ItemInUseComponent layout unresolved");
+            if (!actor.isPlayer || actor.runtimeId == *local.runtimeId || actor.uniqueId == *local.uniqueId
+                || actor.dimensionId != g.dimensionId) continue;
+            auto raw = fetchActor(level, actor.uniqueId, false);
+            if (!isSanePtr(raw)) continue;
+            auto address = mc::stripTag(reinterpret_cast<uintptr_t>(raw));
+            if (probeEnttActorComponent<uint64_t>(address, platform::android::kRuntimeIdComponentId) != actor.runtimeId)
+                continue;
+            uint8_t bytes[0x10]{};
+            void* component{};
+            auto reader = [&](uintptr_t at, size_t size, void* out) {
+                if (!readProcessMemory(at, size, out)) return false;
+                if (out == bytes) component = reinterpret_cast<void*>(at);
+                return true;
+            };
+            auto probe = platform::android::probeEntityComponentBytes(
+                reader, address, a.itemInUseTypeHash, a.itemInUseStride, 0, bytes, sizeof(bytes)
+            );
+            if (probe.stage != platform::android::ProbeStage::ok || !isSanePtr(component)) continue;
+            Use use{actor.runtimeId, 0, 0};
+            std::memcpy(&use.item, bytes + a.itemInUseItemOff, sizeof(use.item));
+            std::memcpy(&use.duration, bytes + a.itemInUseDurationOff, sizeof(use.duration));
+            if (auto it = previous.find(actor.uniqueId); previousGuard == g && it != previous.end()
+                && it->second.runtimeId == use.runtimeId && it->second.item == use.item && use.duration < it->second.duration) {
+                use.duration = it->second.duration;
+                writeField(component, a.itemInUseDurationOff, use.duration);
+            }
+            next.emplace(actor.uniqueId, use);
         }
+        previousGuard = g;
+        previous.swap(next);
         return okStatus();
     });
 }

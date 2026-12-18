@@ -264,19 +264,15 @@ jobs:
             echo "Expected Android release asset missing: ${asset_path}" >&2
             exit 1
           fi
-          unzip -l "${asset_path}"
-          tmpdir="$(mktemp -d)"
-          unzip -j -q "${asset_path}" "Playback/libplayback_android.so" -d "${tmpdir}"
-          if readelf -S "${tmpdir}/libplayback_android.so" | grep -q '\.debug_info'; then
-            echo "libplayback_android.so inside ${ANDROID_ASSET} still contains .debug_info!" >&2
-            exit 1
-          fi
-          rm -rf "${tmpdir}"
+          python3 -m unittest discover -s tests/scripts -v
+          python3 scripts/verify_levipack.py "${asset_path}" --require-stripped --write-sha256
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ github.event.repository.name }}-${{ env.TAG }}-android-arm64
-          path: build-android/${{ needs.plan.outputs.android_asset }}
+          path: |
+            build-android/${{ needs.plan.outputs.android_asset }}
+            build-android/${{ needs.plan.outputs.android_asset }}.sha256
 
   upload-to-release:
     needs:
@@ -324,6 +320,7 @@ jobs:
           done
           if [ -n "${ANDROID_ASSET:-}" ]; then
             cp "artifacts/${PREFIX}android-arm64/${ANDROID_ASSET}" "release-assets/${ANDROID_ASSET}"
+            cp "artifacts/${PREFIX}android-arm64/${ANDROID_ASSET}.sha256" release-assets/
           fi
           ls -la release-assets/
 

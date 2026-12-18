@@ -5,6 +5,8 @@
 #include <string>
 #include <unordered_set>
 
+#include "fakes/FakeGame.h"
+#include "playback/ui/HostUi.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::ui {
@@ -19,7 +21,7 @@ TEST(UiFontPlanTest, IdentifiesNotoCjkTtcCaseInsensitively) {
 }
 
 TEST(UiFontPlanTest, BuildsWindowsPlanWithoutPrimarySans) {
-    ports::UiFontPaths paths;
+    UiFontPaths paths;
     paths.cjkFonts = {
         std::filesystem::path("C:/Windows/Fonts/msyh.ttc"),
         std::filesystem::path("C:/Windows/Fonts/msyh.ttf"),
@@ -60,7 +62,7 @@ TEST(UiFontPlanTest, BuildsWindowsPlanWithoutPrimarySans) {
 }
 
 TEST(UiFontPlanTest, BuildsAndroidPlanWithPrimarySansAndNotoCjkFontNo) {
-    ports::UiFontPaths paths;
+    UiFontPaths paths;
     paths.primarySansFonts = {
         std::filesystem::path("/system/fonts/RobotoStatic-Regular.ttf"),
         std::filesystem::path("/system/fonts/Roboto-Regular.ttf"),
@@ -98,8 +100,12 @@ TEST(UiFontPlanTest, BuildsAndroidPlanWithPrimarySansAndNotoCjkFontNo) {
 }
 
 TEST(UiFontPlanTest, HandlesMissingIconAndInvalidBaseFontSize) {
-    ports::UiFontPaths paths;
-    paths.iconFont = std::filesystem::path("/assets/lucide.ttf");
+    auto const previous = game::fake::hostState();
+    game::fake::HostState host;
+    host.fonts.iconFont = std::filesystem::path("/assets/lucide.ttf");
+    game::fake::setHostState(host);
+    auto const paths = playback::ui::uiFontPaths();
+    game::fake::setHostState(previous);
 
     auto const neverExists = [](std::filesystem::path const&) { return false; };
 

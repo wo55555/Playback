@@ -1,4 +1,4 @@
-#include "playback/ports/IPreferencesStore.h"
+#include "playback/configuration/PreferencesStore.h"
 
 #include <array>
 #include <cmath>
@@ -10,34 +10,30 @@
 #include "playback/state/editor/EditorUiAction.h"
 #include "playback/state/editor/EditorViewModel.h"
 
+#include "fakes/FakeGame.h"
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_platform_host.h"
-#include "testing/fakes/fake_preferences_store.h"
 #include "testing/test_framework.h"
 
-namespace playback::ports {
+namespace playback::configuration {
 namespace {
 
+using core::ui::InputMode;
 using EditorViewModel          = playback::state::editor::EditorViewModel;
 using ShortcutKeyframeLensMode = playback::state::editor::ShortcutKeyframeLensMode;
 namespace actions              = playback::state::editor::actions;
 using playback::testing::builders::makeSampleEditorState;
-using playback::testing::fakes::FakePlatformHost;
-using playback::testing::fakes::FakePreferencesStore;
-using playback::testing::fakes::ScopedFakePlatformHost;
 
-TEST(PreferencesStoreContractTest, StoreLoadSaveAndHooksContract) {
-    FakePreferencesStore store;
-    IPreferencesStore&   port = store;
+TEST(PreferencesStoreContractTest, StoreLoadSaveRoundTrip) {
+    game::fake::ScopedFakeContext ctx;
+    PreferencesStore              store(*ctx);
 
-    auto const defaults = port.loadEditorLayout();
+    auto const defaults = store.loadEditorLayout();
     EXPECT_NEAR(defaults.detailsWidthRatio, 0.215f, 1e-4f);
     EXPECT_NEAR(defaults.timelineHeightRatio, 0.281f, 1e-4f);
     EXPECT_TRUE(defaults.cameraPathVisible);
     EXPECT_FALSE(defaults.infoOverlayVisible);
     EXPECT_TRUE(defaults.hudVisibility.empty());
     EXPECT_FALSE(defaults.previewAudio.has_value());
-    EXPECT_EQ(store.loadEditorLayoutCalls, 1);
 
     EditorLayoutPreferences updated;
     updated.detailsWidthRatio                  = 0.31f;
@@ -60,10 +56,9 @@ TEST(PreferencesStoreContractTest, StoreLoadSaveAndHooksContract) {
     updated.hudVisibility["chat"]              = false;
     updated.hudVisibility["hotbar"]            = true;
     updated.previewAudio                       = PreviewAudioPreferences{true, 0.45f, false};
-    port.saveEditorLayout(updated);
-    EXPECT_EQ(store.saveEditorLayoutCalls, 1);
+    store.saveEditorLayout(updated);
 
-    auto const reloaded = port.loadEditorLayout();
+    auto const reloaded = store.loadEditorLayout();
     EXPECT_NEAR(reloaded.detailsWidthRatio, 0.31f, 1e-4f);
     EXPECT_NEAR(reloaded.timelineHeightRatio, 0.38f, 1e-4f);
     EXPECT_NEAR(reloaded.videoAspectRatio, 4.0f / 3.0f, 1e-4f);
@@ -91,18 +86,14 @@ TEST(PreferencesStoreContractTest, StoreLoadSaveAndHooksContract) {
     EXPECT_NEAR(reloaded.previewAudio->volume, 0.45f, 1e-4f);
     EXPECT_FALSE(reloaded.previewAudio->silentWhilePaused);
 
-    port.saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition::TopLeft);
-    EXPECT_EQ(store.saveRecordingIndicatorCalls, 1);
-    EXPECT_EQ(port.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
-    EXPECT_EQ(store.loadRecordingIndicatorCalls, 1);
+    store.saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition::TopLeft);
+    EXPECT_EQ(store.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
 
     ReplayPreferences replayPrefs;
     replayPrefs.disableServerResourcePacks = true;
     replayPrefs.ignoredCustomPackets       = {"custom.alpha", "custom.beta"};
-    port.saveReplayPreferences(replayPrefs);
-    EXPECT_EQ(store.saveReplayPreferencesCalls, 1);
-    auto const loadedReplay = port.loadReplayPreferences();
-    EXPECT_EQ(store.loadReplayPreferencesCalls, 1);
+    store.saveReplayPreferences(replayPrefs);
+    auto const loadedReplay = store.loadReplayPreferences();
     EXPECT_TRUE(loadedReplay.disableServerResourcePacks);
     ASSERT_EQ(loadedReplay.ignoredCustomPackets.size(), 2u);
     EXPECT_EQ(loadedReplay.ignoredCustomPackets[0], "custom.alpha");
@@ -110,73 +101,66 @@ TEST(PreferencesStoreContractTest, StoreLoadSaveAndHooksContract) {
 }
 
 TEST(PreferencesStoreContractTest, PartialSaveNonClobberingAndZeroGlobalSideEffects) {
-    FakePlatformHost       host;
-    ScopedFakePlatformHost scopedHost(host);
-    host.config().replay.disableServerResourcePacks = false;
-    host.config().replay.ignoredCustomPackets       = {"sentinel.packet"};
-
-    FakePreferencesStore store;
-    IPreferencesStore&   port = store;
+    game::fake::ScopedFakeContext ctx;
+    PreferencesStore              store(*ctx);
+    ASSERT_TRUE(game::isOk(game::system::writePreference(ctx, game::PreferenceFile::Config, "sentinel")));
 
     ReplayPreferences replayPrefs;
     replayPrefs.disableServerResourcePacks = true;
     replayPrefs.ignoredCustomPackets       = {"custom.one", "custom.two"};
-    port.saveReplayPreferences(replayPrefs);
-    port.saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition::TopLeft);
+    store.saveReplayPreferences(replayPrefs);
+    store.saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition::TopLeft);
 
     // Saving layout must not clobber replay prefs or recording indicator.
     EditorLayoutPreferences layout;
     layout.detailsWidthRatio     = 0.29f;
     layout.hudVisibility["chat"] = false;
     layout.previewAudio          = PreviewAudioPreferences{true, 0.6f, false};
-    port.saveEditorLayout(layout);
+    store.saveEditorLayout(layout);
 
-    auto const afterLayoutReplay = port.loadReplayPreferences();
+    auto const afterLayoutReplay = store.loadReplayPreferences();
     EXPECT_TRUE(afterLayoutReplay.disableServerResourcePacks);
     ASSERT_EQ(afterLayoutReplay.ignoredCustomPackets.size(), 2u);
     EXPECT_EQ(afterLayoutReplay.ignoredCustomPackets[0], "custom.one");
-    EXPECT_EQ(port.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
+    EXPECT_EQ(store.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
 
     // Saving replay prefs must not clobber layout or recording indicator.
     ReplayPreferences updatedReplay;
     updatedReplay.disableServerResourcePacks = false;
     updatedReplay.ignoredCustomPackets       = {"custom.three"};
-    port.saveReplayPreferences(updatedReplay);
+    store.saveReplayPreferences(updatedReplay);
 
-    auto const afterReplayLayout = port.loadEditorLayout();
+    auto const afterReplayLayout = store.loadEditorLayout();
     EXPECT_NEAR(afterReplayLayout.detailsWidthRatio, 0.29f, 1e-4f);
     ASSERT_TRUE(afterReplayLayout.hudVisibility.contains("chat"));
     EXPECT_FALSE(afterReplayLayout.hudVisibility.at("chat"));
     ASSERT_TRUE(afterReplayLayout.previewAudio.has_value());
     EXPECT_NEAR(afterReplayLayout.previewAudio->volume, 0.6f, 1e-4f);
-    EXPECT_EQ(port.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
+    EXPECT_EQ(store.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::TopLeft);
 
-    // Zero global side effects on platformHost().config().
-    EXPECT_FALSE(host.config().replay.disableServerResourcePacks);
-    ASSERT_EQ(host.config().replay.ignoredCustomPackets.size(), 1u);
-    EXPECT_EQ(host.config().replay.ignoredCustomPackets[0], "sentinel.packet");
+    auto const config = game::system::readPreference(ctx, game::PreferenceFile::Config);
+    ASSERT_TRUE(game::isOk(config));
+    EXPECT_EQ(std::get<0>(config), "sentinel");
 }
 
-TEST(PreferencesStoreContractTest, GlobalRegistryRoundtrip) {
-    auto* const previous = tryPreferencesStore();
-    setPreferencesStore(nullptr);
-    EXPECT_FALSE(hasPreferencesStore());
-    EXPECT_EQ(tryPreferencesStore(), nullptr);
-
-    FakePreferencesStore store;
-    setPreferencesStore(&store);
-    EXPECT_TRUE(hasPreferencesStore());
-    EXPECT_EQ(tryPreferencesStore(), &store);
-
-    setPreferencesStore(previous);
+TEST(PreferencesStoreContractTest, FailedReadPreservesExistingLayout) {
+    game::fake::ScopedFakeContext ctx;
+    PreferencesStore              store(*ctx);
+    EditorLayoutPreferences       layout;
+    layout.detailsWidthRatio = 0.33f;
+    store.saveEditorLayout(layout);
+    game::fake::failNextCall(ctx, "readPreference");
+    store.saveEditorLayout({});
+    EXPECT_FLOAT_EQ(store.loadEditorLayout().detailsWidthRatio, 0.33f);
 }
 
 TEST(PreferencesStoreContractTest, EditorViewModelMultiComponentPersistenceRoundtrip) {
-    FakePreferencesStore store;
-    auto                 domain = makeSampleEditorState(300, 0.0);
-    auto                 proj   = std::make_shared<playback::state::editing::model::EditorStateExt>(*domain.project);
-    proj->projectPath           = "session_replay.playback";
-    domain.project              = proj;
+    game::fake::ScopedFakeContext ctx;
+    PreferencesStore              store(*ctx);
+    auto                          domain = makeSampleEditorState(300, 0.0);
+    auto proj         = std::make_shared<playback::state::editing::model::EditorStateExt>(*domain.project);
+    proj->projectPath = "session_replay.playback";
+    domain.project    = proj;
 
     {
         EditorViewModel vm1(&store);
@@ -204,7 +188,6 @@ TEST(PreferencesStoreContractTest, EditorViewModelMultiComponentPersistenceRound
         vm1.savePreferences();
     }
 
-    EXPECT_GT(store.saveEditorLayoutCalls, 0);
 
     {
         EditorViewModel vm2(&store);
@@ -235,11 +218,14 @@ TEST(PreferencesStoreContractTest, EditorViewModelMultiComponentPersistenceRound
 }
 
 TEST(PreferencesStoreContractTest, EditorViewModelHudPreviewAudioAndIndicatorCallbacks) {
-    FakePreferencesStore store;
-    store.editorLayout.hudVisibility["chat"]       = false;
-    store.editorLayout.hudVisibility["scoreboard"] = false;
-    store.editorLayout.previewAudio                = PreviewAudioPreferences{true, 0.35f, false};
+    game::fake::ScopedFakeContext ctx;
+    PreferencesStore              store(*ctx);
+    EditorLayoutPreferences       layout;
+    layout.hudVisibility["chat"]       = false;
+    layout.hudVisibility["scoreboard"] = false;
+    layout.previewAudio                = PreviewAudioPreferences{true, 0.35f, false};
 
+    store.saveEditorLayout(layout);
     std::array<bool, playback::visuals::HudElementCount> runtimeHud{};
     runtimeHud.fill(true);
     bool                                                               runtimeMuted             = false;
@@ -280,19 +266,19 @@ TEST(PreferencesStoreContractTest, EditorViewModelHudPreviewAudioAndIndicatorCal
     runtimeSilentWhilePaused                                                  = true;
     vm.savePreferences();
 
-    ASSERT_TRUE(store.editorLayout.hudVisibility.contains("chat"));
-    EXPECT_TRUE(store.editorLayout.hudVisibility.at("chat"));
-    ASSERT_TRUE(store.editorLayout.previewAudio.has_value());
-    EXPECT_FALSE(store.editorLayout.previewAudio->muted);
-    EXPECT_NEAR(store.editorLayout.previewAudio->volume, 0.8f, 1e-4f);
-    EXPECT_TRUE(store.editorLayout.previewAudio->silentWhilePaused);
+    layout = store.loadEditorLayout();
+    ASSERT_TRUE(layout.hudVisibility.contains("chat"));
+    EXPECT_TRUE(layout.hudVisibility.at("chat"));
+    ASSERT_TRUE(layout.previewAudio.has_value());
+    EXPECT_FALSE(layout.previewAudio->muted);
+    EXPECT_NEAR(layout.previewAudio->volume, 0.8f, 1e-4f);
+    EXPECT_TRUE(layout.previewAudio->silentWhilePaused);
 
     vm.setRecordingIndicatorPosition(playback::configuration::RecordingIndicatorPosition::Hidden);
     ASSERT_TRUE(observedIndicator.has_value());
     EXPECT_EQ(*observedIndicator, playback::configuration::RecordingIndicatorPosition::Hidden);
-    EXPECT_EQ(store.recordingIndicator, playback::configuration::RecordingIndicatorPosition::Hidden);
-    EXPECT_EQ(store.saveRecordingIndicatorCalls, 1);
+    EXPECT_EQ(store.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::Hidden);
 }
 
 } // namespace
-} // namespace playback::ports
+} // namespace playback::configuration

@@ -326,19 +326,15 @@ jobs:
             echo "Expected 1 .levipack file, found ${#packs[@]}" >&2
             exit 1
           fi
-          unzip -l "${packs[0]}"
-          tmpdir="$(mktemp -d)"
-          unzip -j -q "${packs[0]}" "Playback/libplayback_android.so" -d "${tmpdir}"
-          if readelf -S "${tmpdir}/libplayback_android.so" | grep -q '\.debug_info'; then
-            echo "libplayback_android.so inside .levipack still contains .debug_info!" >&2
-            exit 1
-          fi
-          rm -rf "${tmpdir}"
+          python3 -m unittest discover -s tests/scripts -v
+          python3 scripts/verify_levipack.py "${packs[0]}" --require-stripped --write-sha256
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-android-arm64
-          path: build-android/playback-android-*-arm64-v8a.levipack
+          path: |
+            build-android/playback-android-*-arm64-v8a.levipack
+            build-android/playback-android-*-arm64-v8a.levipack.sha256
 
   notify-discord:
     needs:

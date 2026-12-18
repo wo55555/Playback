@@ -6,14 +6,14 @@
 
 #include "playback/core/model/CameraKeyframeMode.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IReplaySession.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
 namespace {
 
 using Phase     = ReplayExportTimelinePhase;
-using TickState = ports::ReplayExportTickState;
+using TickState = ReplayExportTickState;
 using Settle    = ReplayExportTimelineSettle;
 
 Settle settled(int currentTick = 0, int totalTicks = 100) {

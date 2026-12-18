@@ -132,7 +132,9 @@ void completeNativeScene(Context& c) {
     receipt.frameIndex        = step->sample.frameIndex;
     receipt.clockApplied      = true;
     receipt.sceneSubmitted    = !step->sample.capture || (capture == step->sample.capture && submitted);
-    receipt.uiStable          = !runtime().isDimensionTransitionScreenVisible();
+    auto const transition     = runtime().readDimensionTransitionSnapshot();
+    receipt.uiStable          = !transition.loadingScreenVisible
+        && (!step->sample.forceFinishDimensionLoading || (transition.readyToRender && !transition.waitingForAck));
     receipt.renderSizeChanged = runtime().isExportRenderSizeActive();
     auto metrics              = render::surfaceMetrics(c);
     if (auto e = errorOf(metrics)) receipt.error = *e;
@@ -211,19 +213,39 @@ Result<Ticket>
 renderSample(Context& c, WorldGuard g, RenderSample const& sample, std::function<void(RenderReceipt)> done) {
     return onGameThread<Ticket>(c, "renderSample", g, [&](Runtime& rt) -> Result<Ticket> {
         if (!done || !sample.replayTime.isValid() || !sample.clientTime.isValid() || !std::isfinite(sample.deltaTicks)
-            || sample.deltaTicks < 0 || sample.wholeTicks < 0
+            || sample.deltaTicks < 0 || sample.wholeTicks < 0 || sample.pass > RenderPass::Capture
             || bool(sample.capture) != (sample.pass == RenderPass::Capture))
             return invalid("renderSample");
-        if (!isOk(surfaceMetrics(c)) || sample.forceFinishDimensionLoading) return unavailable("renderSample");
-        std::lock_guard lock(c.mutex);
-        if (!c.offline || c.renderGuard != g) return unavailable("renderSample");
-        if (c.step) return busy();
-        if (sample.capture) {
+        if (!isOk(surfaceMetrics(c))) return unavailable("renderSample");
+        std::unique_lock lock(c.mutex);
+        auto validate = [&]() -> std::optional<Error> {
+            if (!c.offline || c.renderGuard != g) return unavailable("renderSample");
+            if (c.step) return busy();
+            if (!sample.capture) return {};
             auto it = c.captures.find(sample.capture->sequence);
             if (sample.capture->generation != c.generation || it == c.captures.end() || it->second.guard != g
                 || it->second.request.purpose != CapturePurpose::Export
                 || it->second.request.frameIndex != sample.frameIndex || it->second.submitted)
                 return invalid("renderSample");
+            return {};
+        };
+        if (auto error = validate()) return *error;
+        if (sample.forceFinishDimensionLoading) {
+            // Sending an ACK can re-enter packet callbacks. Never hold the render mutex across it.
+            lock.unlock();
+            auto const transition = rt.readDimensionTransitionSnapshot();
+            if (!rt.anchors().hasDimensionTransitionScreenHooks() || rt.anchors().dimensionWaitComponentStride <= 0)
+                return unavailable("renderSample", "Dimension loading state unavailable");
+            if (transition.localDimensionId != g.dimensionId || !transition.playerAvailable || !transition.clientAvailable)
+                return busy();
+            if (transition.waitingForAck) {
+                if (!rt.anchors().hasDimensionAckHooks()) return unavailable("renderSample", "Dimension ACK unavailable");
+                if (!rt.sendDimensionChangeAck()) return failure(ErrorCode::Failed, "renderSample", "Dimension ACK failed");
+            }
+            // Keep rendering warmup frames while the native loader and chunk rebuilds settle.
+            if (currentGuard(c) != g) return failure(ErrorCode::StaleSession, "renderSample", "World changed");
+            lock.lock();
+            if (auto error = validate()) return *error;
         }
         using Kind = exporting::OfflineRenderClockKind;
         auto kind  = sample.pass == RenderPass::Capture     ? Kind::Capture

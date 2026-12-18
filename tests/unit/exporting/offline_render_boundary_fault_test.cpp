@@ -1,404 +1,204 @@
+#include "fakes/FakeGame.h"
+#include "playback/core/replay/Replayer.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/state/editing/models/EditorStateExt.h"
-#include "playback/visuals/ExportFrameCapture.h"
-
-#include "testing/fakes/fake_replay_session.h"
+#include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
-#include <chrono>
-#include <cstdint>
-#include <deque>
-#include <memory>
-#include <optional>
+#include <algorithm>
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace playback::exporting {
 namespace {
 
-using testing::fakes::FakeReplaySession;
+struct BoundaryFixture : testing::ReplayTestContext {
+    testing::ScopedTempDir dir;
+    core::replay::Replayer replay{ctx};
+    OfflineRenderBoundary  boundary{ctx, replay};
+    ExportFramePlan        frame{};
 
-// Matches OfflineRenderBoundary.cpp. The constant is file-local, so the test restates the value it drives.
-constexpr auto RenderWaitTimeout = std::chrono::seconds{30};
-
-class FakeFrameExecutor final : public IOfflineRenderFrameExecutor {
-public:
-    [[nodiscard]] bool
-    open(ExportSettings const&, state::editing::model::EditorStateExt const&, std::optional<std::string>) override {
-        ++openCalls;
-        if (!openResult) return false;
-        opened = true;
-        return true;
-    }
-    void close() override {
-        ++closeCalls;
-        opened = false;
-    }
-    [[nodiscard]] OfflineRenderFrameExecutionResult
-    executeSample(ExportFramePlan const& frame, OfflineRenderClockToken) override {
-        sampleFrames.push_back(frame.ticket.frameIndex);
-        return sampleResult;
-    }
-    [[nodiscard]] OfflineRenderFrameExecutionResult executeWarmup(OfflineRenderClockToken) override {
-        ++warmupCalls;
-        return warmupResult;
-    }
-    void                   completeWarmup() override { ++completeWarmupCalls; }
-    void                   completeSample(visuals::FrameTicket const&) override { ++completeSampleCalls; }
-    void                   pollCapture() override { ++pollCalls; }
-    [[nodiscard]] uint32_t extraRenders() const override { return 0; }
-    [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override {
-        auto current     = executorStatus;
-        current.uiStable = uiStable;
-        return current;
-    }
-    [[nodiscard]] bool isUiStable() const override { return uiStable; }
-    bool               forceFinishDimensionLoading() const override { return false; }
-
-    bool                              openResult{true};
-    bool                              opened{false};
-    int                               openCalls{};
-    int                               closeCalls{};
-    OfflineRenderFrameExecutionResult sampleResult{OfflineRenderFrameExecutionResult::Executed};
-    OfflineRenderFrameExecutionResult warmupResult{OfflineRenderFrameExecutionResult::Executed};
-    std::vector<uint64_t>             sampleFrames;
-    int                               warmupCalls{};
-    int                               completeWarmupCalls{};
-    int                               completeSampleCalls{};
-    int                               pollCalls{};
-    bool                              uiStable{true};
-    OfflineRenderFrameExecutorStatus  executorStatus{};
-};
-
-class FakeFrameCapture final : public visuals::IExportFrameCapture {
-public:
-    [[nodiscard]] bool openExportCapture(uint32_t, uint32_t, std::optional<uint32_t>) override {
-        ++openCalls;
-        if (!openResult) return false;
-        captureStatus.state = visuals::FrameTapState::Active;
-        return true;
-    }
-    void closeExportCapture() override {
-        ++closeCalls;
-        captureStatus = {};
-    }
-    [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override {
-        ++armCalls;
-        armedTicket         = ticket;
-        captureStatus.armed = true;
-        return armResult;
-    }
-    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(std::chrono::milliseconds) override {
-        ++collectCalls;
-        if (readyFrames.empty()) return std::nullopt;
-        auto frame = std::move(readyFrames.front());
-        readyFrames.pop_front();
-        captureStatus.bufferedFrames = static_cast<uint32_t>(readyFrames.size());
-        return frame;
-    }
-    [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override { return captureStatus; }
-    [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
-    void                                  pollFrameCapture() override {}
-
-    bool                                openResult{true};
-    int                                 openCalls{};
-    int                                 closeCalls{};
-    int                                 armCalls{};
-    int                                 collectCalls{};
-    bool                                armResult{true};
-    std::optional<visuals::FrameTicket> armedTicket;
-    std::deque<visuals::CapturedFrame>  readyFrames;
-    visuals::FrameTapStatus             captureStatus{};
-};
-
-struct Harness {
-    FakeReplaySession                     session;
-    FakeFrameExecutor*                    executor{};
-    FakeFrameCapture                      capture;
-    std::chrono::steady_clock::time_point clock{};
-    uint64_t                              nextClockId{1};
-    uint64_t                              nextTickId{1};
-    int                                   beginTickGateCalls{};
-    int                                   endTickGateCalls{};
-    int                                   requestTickCalls{};
-    int                                   publishCalls{};
-    int                                   clearCalls{};
-    // replayTickAfter reported for the tick token requested next; -1 keeps the applied tick.
-    int tickAfter{-1};
-    // First N publish attempts are rejected as Busy, then the rest are published.
-    int  busyPublishes{};
-    bool tickCompleted{true};
-
-    // Bound only by the stall case: a bound retry that reports a miss restarts the capture timer.
-    bool                                   bindRetry{false};
-    int                                    retryCalls{};
-    bool                                   retryMissed{false};
-    std::unique_ptr<OfflineRenderBoundary> boundary;
-
-    Harness() { build(ExportSettings{}); }
-
-    void build(ExportSettings const& settings) {
-        auto owned                        = std::make_unique<FakeFrameExecutor>();
-        executor                          = owned.get();
-        executor->executorStatus.uiStable = true;
-        clock                             = std::chrono::steady_clock::time_point{};
-        OfflineRenderPlatformPort port;
-        port.isClockInstalled   = [] { return true; };
-        port.now                = [this] { return clock; };
-        port.publishClockSample = [this](OfflineRenderClockSample, OfflineRenderClockToken& token) {
-            ++publishCalls;
-            if (busyPublishes > 0) {
-                --busyPublishes;
-                return OfflineRenderClockPublishResult::Busy;
-            }
-            token.id = nextClockId++;
-            return OfflineRenderClockPublishResult::Published;
-        };
-        port.clearClockSample = [this](OfflineRenderClockToken) { ++clearCalls; };
-        port.wasSampleApplied = [](OfflineRenderClockToken) { return true; };
-        if (bindRetry) {
-            port.retryMissedScene = [this](OfflineRenderClockToken) {
-                ++retryCalls;
-                return retryMissed;
-            };
+    void open() {
+        game::fake::setSurfaceMetrics(ctx, {16, 16});
+        core::format::PlaybackArchiveWriter writer;
+        writer.begin({"Boundary", "1.26.60", 944}, {.dimensionId = 0, .dimensionName = "overworld"});
+        for (int tick = 0; tick < 20; ++tick) writer.recordTick();
+        auto const path = dir.child("boundary.playback");
+        std::string error;
+        ASSERT_TRUE(writer.finishAndSave(path, &error)) << error;
+        ASSERT_TRUE(replay.start(path));
+        testing::makeReadyReplayWorld(replay);
+        while (game::fake::runNextTask(ctx)) {}
+        for (int i = 0; i < 16 && !replay.isReadyForExport(); ++i) {
+            testing::driveTick(replay);
+            testing::driveUpdate(replay);
+            while (game::fake::runNextTask(ctx)) {}
         }
-        port.beginTickGate = [this] {
-            ++beginTickGateCalls;
-            return true;
-        };
-        port.endTickGate = [this] { ++endTickGateCalls; };
-        port.requestTick = [this](runtime::OfflineReplayTickToken& token) {
-            ++requestTickCalls;
-            token.id = nextTickId++;
-            return runtime::OfflineReplayTickRequestResult::Requested;
-        };
-        port.wasTickCompleted = [this](runtime::OfflineReplayTickToken) { return tickCompleted; };
-        port.tickCompletion   = [this](runtime::OfflineReplayTickToken token) {
-            runtime::OfflineReplayTickCompletion completion;
-            completion.token              = token.id;
-            completion.replayTickBefore   = session.appliedTick;
-            completion.replayTickAfter    = tickAfter < 0 ? session.appliedTick : tickAfter;
-            completion.clientTickExecuted = true;
-            return std::optional<runtime::OfflineReplayTickCompletion>{completion};
-        };
-        port.capture = &capture;
-        boundary     = std::make_unique<OfflineRenderBoundary>(session, std::move(port), std::move(owned));
-        (void)settings;
+        ASSERT_TRUE(replay.isReadyForExport());
+        ExportSettings settings;
+        settings.format       = ExportFormat::PngSequence;
+        settings.container    = ExportContainer::PngSequence;
+        settings.videoCodec   = ExportVideoCodec::Png;
+        settings.endTick      = 20;
+        settings.warmupFrames = 1;
+        frame.replayTickDenominator = frame.clientTickDenominator = frame.ticket.ptsDenominator = 1;
+        ASSERT_TRUE(boundary.open(2, settings, {})) << boundary.status().message;
+    }
+
+    OfflineRenderStepResult step() {
+        while (game::fake::runNextTask(ctx)) {}
+        testing::driveUpdate(replay);
+        auto const now = game::system::steadyNowNs(ctx);
+        game::TickSample tick{static_cast<uint64_t>(now / 16'000'000), 0.016, now,
+                              game::client::sessionState(ctx).guard, game::fake::replayState(ctx).simulation.grantTick};
+        if (boundary.beforeTick(tick, replay.appliedTick())) {
+            replay.onTick(tick);
+            boundary.afterTick(tick, replay.appliedTick());
+        }
+        return boundary.advance(frame);
+    }
+
+    void waitFor(OfflineRenderWaitReason reason) {
+        for (int i = 0; i < 128 && boundary.lastWaitReason() != reason; ++i) {
+            ASSERT_NE(step(), OfflineRenderStepResult::Failed) << boundary.status().message;
+        }
+        ASSERT_EQ(boundary.lastWaitReason(), reason);
+    }
+
+    void expectFault(OfflineRenderBoundaryError expected, std::string const& message) {
+        auto const status = boundary.status();
+        EXPECT_EQ(status.state, OfflineRenderBoundaryState::Faulted);
+        EXPECT_EQ(status.error, expected);
+        EXPECT_EQ(status.message, message);
+        EXPECT_FALSE(game::fake::exportEcoMode(ctx));
+        EXPECT_FALSE(game::fake::replayState(ctx).simulation.gateClientTicks);
+        EXPECT_EQ(replay.exportPhase(), core::replay::ReplayExportTimelinePhase::Inactive);
     }
 };
 
-ExportFramePlan makeFrame(uint64_t index, int64_t tick) {
-    ExportFramePlan frame;
-    frame.replayTickNumerator   = tick;
-    frame.replayTickDenominator = 1;
-    frame.clientTickNumerator   = tick;
-    frame.clientTickDenominator = 1;
-    frame.ticket.frameIndex     = index;
-    frame.ticket.ptsNumerator   = static_cast<int64_t>(index);
-    frame.ticket.ptsDenominator = 1;
-    return frame;
+TEST(OfflineRenderBoundaryFaultTest, WarmupReceiptFailureClosesBeforeCapture) {
+    BoundaryFixture f;
+    f.open();
+    game::fake::RenderInputs inputs;
+    inputs.renderError = game::makeError(game::ErrorCode::Failed, {}, "renderSample", "warm-up rejected");
+    game::fake::setRenderInputs(f.ctx, inputs);
+    f.waitFor(OfflineRenderWaitReason::WarmupCpu);
+    EXPECT_EQ(f.step(), OfflineRenderStepResult::Failed);
+    f.expectFault(OfflineRenderBoundaryError::CaptureFailed, "warm-up rejected");
+    EXPECT_TRUE(game::fake::actions(f.ctx).captures.empty());
 }
 
-ExportSettings shortWarmup(int endTick) {
-    ExportSettings settings;
-    settings.endTick      = endTick;
-    settings.warmupFrames = 1;
-    return settings;
+TEST(OfflineRenderBoundaryFaultTest, BusyWarmupRetriesButUnappliedClockFaults) {
+    BoundaryFixture f;
+    f.open();
+    game::fake::failNextCall(f.ctx, "renderSample", game::ErrorCode::Busy);
+    game::fake::RenderInputs inputs;
+    inputs.clockApplied = false;
+    game::fake::setRenderInputs(f.ctx, inputs);
+    f.waitFor(OfflineRenderWaitReason::WarmupCpu);
+    EXPECT_TRUE(game::fake::actions(f.ctx).renders.empty());
+    EXPECT_EQ(f.step(), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(game::fake::actions(f.ctx).renders.size(), 1u);
+    EXPECT_EQ(f.step(), OfflineRenderStepResult::Failed);
+    f.expectFault(OfflineRenderBoundaryError::ClockUnavailable, "Offline scene did not apply its clock");
 }
 
-// Step until the first frame has armed its capture, which is past warm-up and the tick handshake.
-void armFirstFrame(Harness& harness, ExportFramePlan const& frame) {
-    for (int step = 0; step < 8 && harness.capture.armCalls == 0; ++step) {
-        ASSERT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    }
-    ASSERT_EQ(harness.capture.armCalls, 1);
+TEST(OfflineRenderBoundaryFaultTest, UncollectedCaptureTimesOutOnlyAfterThirtySeconds) {
+    BoundaryFixture f;
+    f.open();
+    f.waitFor(OfflineRenderWaitReason::CapturePending);
+    ASSERT_EQ(game::fake::actions(f.ctx).captures.size(), 1u);
+    auto const now = game::system::steadyNowNs(f.ctx);
+    game::fake::setSteadyNowNs(f.ctx, now + 30'000'000'000LL);
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(f.boundary.status().state, OfflineRenderBoundaryState::AwaitingDownload);
+    game::fake::setSteadyNowNs(f.ctx, now + 31'000'000'000LL);
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Failed);
+    f.expectFault(OfflineRenderBoundaryError::CaptureFailed, "Export capture receipt timed out");
+    EXPECT_FALSE(f.boundary.finishDownload().has_value());
 }
 
-TEST(OfflineRenderBoundaryFaultTest, ExecutorWarmupFailureFailsExport) {
-    Harness    harness;
-    auto const settings = shortWarmup(20);
-    harness.tickAfter   = 0;
-    harness.build(settings);
-    harness.executor->warmupResult           = OfflineRenderFrameExecutionResult::Failed;
-    harness.executor->executorStatus.message = "warm-up renderer rejected the scene";
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-
-    EXPECT_EQ(harness.boundary->advance(makeFrame(0, 0)), OfflineRenderStepResult::Failed);
-
-    auto const current = harness.boundary->status();
-    EXPECT_EQ(current.state, OfflineRenderBoundaryState::Faulted);
-    EXPECT_EQ(current.error, OfflineRenderBoundaryError::CaptureUnavailable);
-    EXPECT_EQ(current.message, "warm-up renderer rejected the scene");
-    EXPECT_EQ(harness.executor->warmupCalls, 1);
-    EXPECT_EQ(harness.capture.armCalls, 0);
+TEST(OfflineRenderBoundaryFaultTest, FailedCaptureReceiptCannotSubmitFrame) {
+    BoundaryFixture f;
+    f.open();
+    game::fake::RenderInputs inputs;
+    inputs.captureError = game::makeError(game::ErrorCode::Failed, {}, "requestFrameCapture", "readback lost");
+    game::fake::setRenderInputs(f.ctx, inputs);
+    f.waitFor(OfflineRenderWaitReason::CapturePending);
+    EXPECT_FALSE(f.boundary.finishDownload().has_value());
+    f.expectFault(OfflineRenderBoundaryError::CaptureFailed, "readback lost");
 }
 
-TEST(OfflineRenderBoundaryFaultTest, CaptureStallTimesOutAfterInjectedClockAdvances) {
-    Harness    harness;
-    auto const settings = shortWarmup(20);
-    harness.tickAfter   = 0;
-    harness.bindRetry   = true;
-    harness.build(settings);
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    auto const frame = makeFrame(0, 0);
-    armFirstFrame(harness, frame);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::CapturePending);
-
-    // A reported miss restarts the stall timer, so the same 30 s budget begins again.
-    harness.retryMissed  = true;
-    harness.clock       += RenderWaitTimeout;
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::CapturePending);
-    EXPECT_GT(harness.retryCalls, 0);
-    auto const retriesAfterRestart = harness.retryCalls;
-
-    harness.retryMissed  = false;
-    harness.clock       += RenderWaitTimeout;
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::AwaitingDownload);
-    // The miss is polled once more on the advance that starts the fresh budget, then not again.
-    EXPECT_EQ(harness.retryCalls, retriesAfterRestart + 1);
-    auto const retriesWhileWaiting = harness.retryCalls;
-
-    harness.clock += std::chrono::seconds{1};
-    EXPECT_EQ(harness.retryCalls, retriesWhileWaiting);
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Failed);
-    auto const current = harness.boundary->status();
-    EXPECT_EQ(current.state, OfflineRenderBoundaryState::Faulted);
-    EXPECT_EQ(current.error, OfflineRenderBoundaryError::CaptureFailed);
-    EXPECT_NE(current.message.find("30 seconds"), std::string::npos);
+TEST(OfflineRenderBoundaryFaultTest, SeekWaitsForTicksAndOnlyMatchingGrantAdvancesNextFrame) {
+    BoundaryFixture f;
+    f.open();
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(f.boundary.lastWaitReason(), OfflineRenderWaitReason::ReplayPreparation);
+    EXPECT_TRUE(game::fake::actions(f.ctx).captures.empty());
+    f.waitFor(OfflineRenderWaitReason::CapturePending);
+    ASSERT_TRUE(f.boundary.finishDownload().has_value());
+    ASSERT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::FrameSubmitted);
+    f.frame.ticket.frameIndex = f.frame.ticket.ptsNumerator = 1;
+    f.frame.replayTickNumerator = f.frame.clientTickNumerator = 1;
+    f.waitFor(OfflineRenderWaitReason::NativeTick);
+    auto const grant = game::fake::replayState(f.ctx).simulation.grantTick;
+    ASSERT_TRUE(grant.has_value());
+    game::TickSample stale{};
+    stale.guard = game::client::sessionState(f.ctx).guard;
+    stale.offlineTick = *grant + 1;
+    EXPECT_FALSE(f.boundary.beforeTick(stale, f.replay.appliedTick()));
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(game::fake::actions(f.ctx).captures.size(), 1u);
+    f.waitFor(OfflineRenderWaitReason::CapturePending);
+    EXPECT_EQ(f.replay.appliedTick(), 1);
+    EXPECT_EQ(game::fake::actions(f.ctx).captures.size(), 2u);
+    ASSERT_TRUE(f.boundary.finishDownload().has_value());
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::FrameSubmitted);
 }
 
-TEST(OfflineRenderBoundaryFaultTest, SeekPendingBlocksUntilCleared) {
-    Harness    harness;
-    auto const settings = shortWarmup(20);
-    harness.tickAfter   = 0;
-    harness.build(settings);
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    auto const frame = makeFrame(0, 0);
-    // The pending seek is only consulted once a tick has completed, so the first advance still initializes.
-    harness.session.seekPending = true;
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.session.finishInitializationCalls, 1);
-    EXPECT_EQ(harness.capture.armCalls, 0);
-
-    // The pending seek is only consulted once warm-up has finished and a tick is requested.
-    harness.session.prepareTickResult = ports::ReplayExportTickState::Waiting;
-    for (int step = 0; step < 6 && harness.requestTickCalls == 0; ++step) {
-        ASSERT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    }
-    EXPECT_EQ(harness.requestTickCalls, 1);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::NativeTick);
-    EXPECT_EQ(harness.capture.armCalls, 0);
-    auto const ticksWhileWaiting = harness.requestTickCalls;
-
-    harness.session.seekPending       = false;
-    harness.session.prepareTickResult = ports::ReplayExportTickState::Ready;
-    armFirstFrame(harness, frame);
-    EXPECT_EQ(harness.capture.armCalls, 1);
-    EXPECT_EQ(harness.requestTickCalls, ticksWhileWaiting);
+TEST(OfflineRenderBoundaryFaultTest, ChangedDimensionReleasesGateAndWarmsNewSurface) {
+    BoundaryFixture f;
+    f.open();
+    f.waitFor(OfflineRenderWaitReason::WarmupUi);
+    ASSERT_TRUE(game::fake::replayState(f.ctx).simulation.gateClientTicks);
+    auto world = game::client::sessionState(f.ctx);
+    ++world.guard.dimensionId;
+    world.worldReady = false;
+    game::fake::setSessionState(f.ctx, world);
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(f.boundary.lastWaitReason(), OfflineRenderWaitReason::DimensionTransition);
+    EXPECT_FALSE(game::fake::replayState(f.ctx).simulation.gateClientTicks);
+    EXPECT_FALSE(game::fake::exportEcoMode(f.ctx));
+    world.worldReady = true;
+    game::fake::setSessionState(f.ctx, world);
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(f.boundary.lastWaitReason(), OfflineRenderWaitReason::UiStable);
+    EXPECT_TRUE(game::fake::exportEcoMode(f.ctx));
+    EXPECT_EQ(f.boundary.status().warmupStableFrames, 0u);
+    EXPECT_TRUE(game::fake::actions(f.ctx).captures.empty());
+    f.waitFor(OfflineRenderWaitReason::CapturePending);
+    EXPECT_TRUE(game::fake::replayState(f.ctx).simulation.gateClientTicks);
+    EXPECT_TRUE(f.boundary.finishDownload().has_value());
 }
 
-TEST(OfflineRenderBoundaryFaultTest, DimensionTransitionPendingWaitsThenProceeds) {
-    Harness    harness;
-    auto const settings = shortWarmup(20);
-    harness.tickAfter   = 0;
-    harness.build(settings);
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    auto const frame = makeFrame(0, 0);
-    armFirstFrame(harness, frame);
-    EXPECT_EQ(harness.beginTickGateCalls, 1);
-    // The first frame is still pending, so the transition is noticed once its download is collected.
-    harness.session.dimensionTransitionPending = true;
-    visuals::CapturedFrame captured;
-    captured.ticket = frame.ticket;
-    harness.capture.readyFrames.push_back(captured);
-    harness.capture.captureStatus.bufferedFrames = 1;
-    ASSERT_TRUE(harness.boundary->finishDownload().has_value());
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::FrameSubmitted);
-
-    // A new frame warms up before it is prepared, which is the only state that consults the transition.
-    harness.session.prepareTickResult = ports::ReplayExportTickState::Ready;
-    auto const next                   = makeFrame(1, 1);
-    for (int step = 0; step < 6 && harness.boundary->status().state != OfflineRenderBoundaryState::PreparingReplay;
-         ++step) {
-        ASSERT_EQ(harness.boundary->advance(next), OfflineRenderStepResult::Waiting);
-    }
-    ASSERT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::PreparingReplay);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::DimensionTransition);
-    EXPECT_EQ(harness.endTickGateCalls, 1);
-    EXPECT_EQ(harness.beginTickGateCalls, 1);
-    EXPECT_EQ(harness.capture.armCalls, 1);
-
-    // The suspended gate reopens on the next advance and the new dimension owes its warm-up again.
-    EXPECT_EQ(harness.boundary->advance(next), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
-    EXPECT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::WarmingUp);
-    EXPECT_EQ(harness.beginTickGateCalls, 2);
-    EXPECT_EQ(harness.capture.armCalls, 1);
-
-    harness.session.dimensionTransitionPending = false;
-    harness.session.prepareTickResult          = ports::ReplayExportTickState::Ready;
-    harness.session.appliedTick                = 1;
-    harness.tickAfter                          = 1;
-    for (int step = 0; step < 8 && harness.capture.armCalls == 1; ++step) {
-        ASSERT_EQ(harness.boundary->advance(next), OfflineRenderStepResult::Waiting);
-    }
-    EXPECT_EQ(harness.capture.armCalls, 2);
-    EXPECT_EQ(harness.beginTickGateCalls, 2);
-    EXPECT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::AwaitingDownload);
-}
-
-TEST(OfflineRenderBoundaryFaultTest, ClockPublishRejectedRetriesThenFails) {
-    Harness    harness;
-    auto const settings   = shortWarmup(20);
-    harness.tickAfter     = 0;
-    harness.busyPublishes = 1;
-    harness.build(settings);
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    auto const frame = makeFrame(0, 0);
-
-    // The first warm-up publish is Busy, which is a hard fault: the boundary does not retry it itself.
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Failed);
-    EXPECT_EQ(harness.publishCalls, 1);
-    auto const rejected = harness.boundary->status();
-    EXPECT_EQ(rejected.state, OfflineRenderBoundaryState::Faulted);
-    EXPECT_EQ(rejected.error, OfflineRenderBoundaryError::ClockUnavailable);
-
-    // A later open with the rejection spent publishes the warm-up step and keeps going.
-    harness.executor->warmupResult = OfflineRenderFrameExecutionResult::Executed;
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.publishCalls, 2);
-    EXPECT_EQ(harness.boundary->status().error, OfflineRenderBoundaryError::None);
-    EXPECT_EQ(harness.executor->warmupCalls, 1);
-}
-
-TEST(OfflineRenderBoundaryFaultTest, CancelDuringWarmupEndsTimelineOnce) {
-    Harness    harness;
-    auto const settings = shortWarmup(20);
-    harness.tickAfter   = 0;
-    harness.build(settings);
-    EXPECT_TRUE(harness.boundary->open(2, settings, {}));
-    auto const frame = makeFrame(0, 0);
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Waiting);
-    EXPECT_EQ(harness.boundary->lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
-    EXPECT_EQ(harness.executor->warmupCalls, 1);
-    EXPECT_EQ(harness.session.finishInitializationCalls, 1);
-    auto const endsBeforeCancel = harness.session.endTimelineCalls;
-
-    harness.boundary->cancel();
-
-    EXPECT_EQ(harness.session.endTimelineCalls, endsBeforeCancel + 1);
-    EXPECT_EQ(harness.endTickGateCalls, 1);
-    EXPECT_GT(harness.executor->closeCalls, 0);
-    EXPECT_GT(harness.capture.closeCalls, 0);
-    EXPECT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::Cancelled);
-    // A second cancel must not end the timeline again; cancel is not re-entrant on the replay side.
-    harness.boundary->cancel();
-    EXPECT_EQ(harness.session.endTimelineCalls, endsBeforeCancel + 2);
-    EXPECT_EQ(harness.boundary->advance(frame), OfflineRenderStepResult::Failed);
+TEST(OfflineRenderBoundaryFaultTest, CancelDuringWarmupClosesPendingRenderAndTimelineOnce) {
+    BoundaryFixture f;
+    f.open();
+    game::fake::RenderInputs inputs;
+    inputs.autoComplete = false;
+    game::fake::setRenderInputs(f.ctx, inputs);
+    f.waitFor(OfflineRenderWaitReason::WarmupCpu);
+    game::fake::clearTrace(f.ctx);
+    f.boundary.cancel();
+    f.boundary.cancel();
+    EXPECT_EQ(f.boundary.status().state, OfflineRenderBoundaryState::Cancelled);
+    EXPECT_EQ(f.replay.exportPhase(), core::replay::ReplayExportTimelinePhase::Inactive);
+    EXPECT_FALSE(game::fake::replayState(f.ctx).simulation.gateClientTicks);
+    EXPECT_FALSE(game::fake::completeNextRender(f.ctx));
+    auto const trace = game::fake::traceSnapshot(f.ctx);
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "endOfflineRender"), 1);
+    EXPECT_EQ(f.boundary.advance(f.frame), OfflineRenderStepResult::Failed);
 }
 
 } // namespace

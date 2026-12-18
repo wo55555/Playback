@@ -1,5 +1,6 @@
 #include "FakeGame.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/ui/HostUi.h"
 
 #include <algorithm>
@@ -10,6 +11,21 @@
 #include <new>
 #include <set>
 #include <thread>
+
+#ifndef PLAYBACK_UI_PREVIEW_REPO_ROOT
+namespace playback::editor::graphics {
+IOverlayRenderer& overlayRenderer() {
+    struct FakeOverlayRenderer final : IOverlayRenderer {
+        void setContext(state::EditorContext*) override {}
+        void requestReplayThumbnailCapture() override {}
+        bool saveReplayThumbnail(std::filesystem::path const&) override { return false; }
+        void* acquireReplayThumbnailTexture(std::filesystem::path const&) override { return nullptr; }
+    };
+    static FakeOverlayRenderer renderer;
+    return renderer;
+}
+} // namespace playback::editor::graphics
+#endif
 
 namespace playback::game {
 namespace {

@@ -6,10 +6,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -861,7 +863,780 @@ void resolveActorWriteCompletionAnchors(ResolveContext& ctx) {
     }
 }
 
+namespace {
+
+using Addresses = ResolveContext::Addresses;
+
+uintptr_t renderCall(RuntimeImage const& img, uintptr_t fn, uint32_t const* p, size_t i) {
+    auto const b = decBBl(p[i], fn + 4 * i);
+    if (!b || !b->isBl) return 0;
+    auto const target = img.resolveVeneer(b->target);
+    return img.isText(target) && !img.isPltStub(target) ? target : 0;
+}
+
+int32_t pointerGetter(RuntimeImage const& img, uintptr_t fn) {
+    auto const [p, n] = img.getInsns(fn, 2);
+    if (n != 2 || p[1] != kInsnRet) return -1;
+    auto const ld = decLdrXUimm(p[0]);
+    return ld && !ld->rn && !ld->rt ? ld->off : -1;
+}
+
+std::set<uintptr_t> renderCallees(RuntimeImage const& img, uintptr_t fn) {
+    std::set<uintptr_t> result;
+    auto const [size, p, n] = img.getFuncInsns(fn, 4096);
+    for (size_t i = 0; i < n; ++i) {
+        if (auto target = renderCall(img, fn, p, i)) result.insert(target);
+    }
+    return result;
+}
+
+void collectHandRenderers(ResolveContext const& ctx, uintptr_t fn, std::set<uintptr_t>& methods,
+                          std::set<uintptr_t>& preferred) {
+    auto const& img = ctx.img;
+    if (!ctx.concreteEntry(fn) || img.funcSize(fn) < 0x100) return;
+    auto const [size, p, n] = img.getFuncInsns(fn);
+    CoordinatorRegs regs;
+    for (size_t i = 0; i < n; ++i) {
+        auto const ld = decLdrXUimm(p[i]);
+        // The renderer can be loaded through a saved context rather than the incoming screen.
+        if (ld && !ld->rt && ld->rn >= 19 && ld->rn <= 28 && ld->off == 0xb0) {
+            regs.reg[0] = ld->off;
+        } else if (ld && regs.reg[ld->rn] == CoordinatorRegs::Self && ld->off >= 0x60 && ld->off <= 0x180) {
+            regs.reg[ld->rt] = ld->off;
+        } else if (arm64decode::isBl(p[i]) || decBrBlr(p[i])) {
+            if (regs.reg[0] > 0) {
+                auto const target = renderCall(img, fn, p, i);
+                if (ctx.concreteEntry(target)) {
+                    if (regs.reg[0] == 0xb0) preferred.insert(target);
+                    else if (img.funcSize(target) >= 0x300) methods.insert(target);
+                }
+            }
+            regs.call();
+        } else regs.step(p[i], CoordinatorRegs::Map);
+    }
+}
+
+void resolveHands(ResolveContext& ctx, Addresses const& slots, Addresses const& render, Addresses const& workaround) {
+    auto& out = ctx.out;
+    auto const& img = ctx.img;
+    std::set<uintptr_t> screens, levels;
+    for (auto pc : render) {
+        auto const fn = img.funcBounds(pc).first;
+        if (ctx.concreteEntry(fn) && std::find(slots.begin(), slots.end(), fn) != slots.end()) screens.insert(fn);
+    }
+    if (screens.size() == 1) out.inGamePlayScreenRenderVa = *screens.begin();
+    auto calls = renderCallees(img, out.inGamePlayScreenRenderVa);
+    // _renderLevel is virtual on builds that retain the screen interface dispatch.
+    auto const [renderSize, code, count] = img.getFuncInsns(out.inGamePlayScreenRenderVa, 4096);
+    for (size_t i = 0; i < count; ++i) {
+        auto const slot = virtualSlot(code, i);
+        if (slot >= 0 && size_t(slot) < slots.size()) calls.insert(slots[slot]);
+    }
+    for (auto pc : workaround) {
+        auto const fn = img.funcBounds(pc).first;
+        if (ctx.concreteEntry(fn) && (!out.inGamePlayScreenRenderVa || calls.count(fn))) levels.insert(fn);
+    }
+    if (levels.empty() && ctx.concreteEntry(ctx.igpsRenderLevelVa)
+        && (!out.inGamePlayScreenRenderVa || calls.count(ctx.igpsRenderLevelVa))) levels.insert(ctx.igpsRenderLevelVa);
+    if (levels.size() != 1) return;
+    auto const fn = *levels.begin();
+    out.inGamePlayScreenRenderLevelVa = fn;
+    auto const [size, p, n] = img.getFuncInsns(fn, 4096);
+    std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t>> hands, preferredHands, guardedHands;
+    for (auto pc : workaround) {
+        if (pc < fn || (pc - fn) / 4 >= n) continue;
+        size_t const ref = (pc - fn) / 4;
+        for (size_t i = ref; i && ref - i < 200;) {
+            auto const w = p[--i];
+            auto const tb = decTbzBit0W(w, fn + i * 4, false);
+            if ((!tb || tb->reg) && (w & 0xff00001fu) != 0x34000000u) continue; // cbz w0
+            auto const skip = tb ? tb->target : fn + i * 4 + signExt((w >> 5) & 0x7ffffu, 19) * 4;
+            if (skip <= fn + i * 4 || skip > fn + size) continue;
+            uintptr_t guard = 0;
+            for (size_t j = i; j && i - j < 4;) {
+                guard = renderCall(img, fn, p, --j);
+                if (guard || decBrBlr(p[j])) break;
+            }
+            if (!guard) continue;
+            auto const end = std::min({n, ref + 41, size_t((skip - fn) / 4)});
+            for (size_t j = i + 1; j < end; ++j) {
+                auto const wrapper = renderCall(img, fn, p, j);
+                if (!wrapper) continue;
+                std::set<uintptr_t> methods, preferred;
+                collectHandRenderers(ctx, wrapper, methods, preferred);
+                for (auto method : methods) hands.emplace(guard, wrapper, method);
+                for (auto method : preferred) {
+                    preferredHands.emplace(guard, wrapper, method);
+                    // Prefer the immediate predicate and short block over an enclosing guard.
+                    if (tb && i && arm64decode::isBl(p[i - 1]) && skip <= pc && skip - (fn + i * 4) <= 0x80)
+                        guardedHands.emplace(guard, wrapper, method);
+                }
+            }
+        }
+    }
+    if (!guardedHands.empty()) hands = std::move(guardedHands);
+    else if (!preferredHands.empty()) hands = std::move(preferredHands);
+    // Several methods can share the same +0xb0 receiver and screen predicate.
+    std::set<std::pair<uintptr_t, uintptr_t>> pairs;
+    std::pair<size_t, uintptr_t> largest{};
+    for (auto const& [guard, wrapper, method] : hands) {
+        pairs.emplace(guard, wrapper);
+        largest = std::max(largest, std::pair{img.funcSize(method), method});
+    }
+    if (pairs.size() > 1) {
+        // Exclude small accessors only when disambiguating competing screen paths.
+        pairs.clear();
+        for (auto const& [guard, wrapper, method] : hands)
+            if (img.funcSize(method) >= 0x300) pairs.emplace(guard, wrapper);
+    }
+    if (pairs.size() != 1) return;
+    std::tie(out.inGamePlayScreenShouldRenderItemInHandVa, out.inGamePlayScreenRenderItemInHandVa) = *pairs.begin();
+    out.itemInHandRendererRenderVa = largest.second;
+}
+
+void resolveCameraRoll(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    auto const& img = ctx.img;
+    // A unique screen call site takes precedence over the highest-address getFov caller.
+    if (out.inGamePlayScreenRenderVa) {
+        auto const fn = out.inGamePlayScreenRenderVa;
+        auto const [size, p, n] = img.getFuncInsns(fn, 4096);
+        std::set<uintptr_t> setups;
+        for (size_t i = 0; i < n; ++i) {
+            auto const getter = renderCall(img, fn, p, i);
+            if (!getter) continue;
+            auto const off = pointerGetter(img, getter);
+            if (out.lrLevelRendererPlayerOff >= 0 ? off != out.lrLevelRendererPlayerOff : off < 0x300 || off > 0x600)
+                continue;
+            bool camera = false;
+            for (size_t j = i + 1; j < std::min(n, i + 15); ++j) {
+                if (auto ld = decLdrXUimm(p[j]); ld && ld->rt == 1) camera = ld->off == 0x18;
+                if (decBrBlr(p[j])) break;
+                if (!camera || !arm64decode::isBl(p[j])) continue;
+                auto const target = renderCall(img, fn, p, j);
+                if (target) setups.insert(target);
+                break;
+            }
+        }
+        if (setups.size() == 1) out.lrpSetupCameraVa = *setups.begin();
+    }
+    auto const [size, p, n] = img.getFuncInsns(out.lrpSetupCameraVa, 48);
+    for (size_t i = 0; i < n; ++i) {
+        if (!arm64decode::isBl(p[i])) continue;
+        out.matrixStackGetTopVa = renderCall(img, out.lrpSetupCameraVa, p, i);
+        break;
+    }
+    auto const [sz, code, count] = img.getFuncInsns(out.lrcRenderVa, 50);
+    for (size_t i = 0; i < count; ++i) {
+        auto const ld = decLdrXUimm(code[i]);
+        if (!ld || ld->rt || ld->off != 0x18 || ld->rn == 31) continue;
+        for (size_t j = i + 1; j < std::min(count, i + 10); ++j) {
+            if (decBrBlr(code[j]) || (decMovXReg(code[j]) && !(code[j] & 31u))
+                || (decLdrXUimm(code[j]) && !(code[j] & 31u))) break;
+            if (!arm64decode::isBl(code[j])) continue;
+            out.cameraUpdateVa = renderCall(img, out.lrcRenderVa, code, j);
+            if (out.cameraUpdateVa) return;
+            break;
+        }
+    }
+}
+
+using AlphaFields = std::pair<int32_t, int32_t>;
+
+bool frameAlphaSetter(RuntimeImage const& img, uintptr_t fn, int32_t alpha) {
+    auto const [p, n] = img.getInsns(fn, 3);
+    if (n != 3 || p[2] != kInsnRet) return false;
+    // add Xd,X0,X1,lsl #2 or add Xd,X0,W1,{uxtb,uxtw} #2
+    auto const add = p[0] & 0xffffffe0u;
+    if (add != 0x8b010800u && add != 0x8b210800u && add != 0x8b214800u) return false;
+    auto const store = decStrSUimm(p[1]);
+    return store && !store->rt && store->rn != 31 && store->rn == (p[0] & 31u) && store->off == alpha;
+}
+
+std::optional<AlphaFields> frameAlphaFields(RuntimeImage const& img, uintptr_t fn) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 12);
+    if (!n || size > 0x30) return {};
+    auto const idx = decLdrbUimm(p[0]);
+    if (!idx || idx->rn || idx->off < 0x40 || idx->off > 0x100) return {};
+    bool checked = false;
+    int32_t alpha = -1;
+    for (size_t i = 1; i < n; ++i) {
+        if (p[i] == (0x7100101fu | (uint32_t(idx->rt) << 5))) checked = true; // cmp Widx,#4
+        auto const mask = p[i] & 0xfffffc00u;
+        if (((p[i] >> 5) & 31u) == idx->rt && (mask == 0x12000400u || mask == 0x12001c00u
+            || mask == 0x53001c00u)) checked = true; // and #3/#255 or uxtb
+        if ((p[i] & 0xffe0ffe0u) == 0x8b200800u && ((p[i] >> 16) & 31u) == idx->rt) checked = true;
+        auto const op = decLdrSUimm(p[i]);
+        if (op && !op->rt && op->rn != 31 && op->off >= 0xc0 && op->off <= 0x200) alpha = op->off;
+        if (p[i] == kInsnRet) {
+            if (checked && alpha >= 0) return AlphaFields{idx->off, alpha};
+            break;
+        }
+    }
+    return {};
+}
+
+void resolveFrameAlpha(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    auto& out = ctx.out;
+    auto direct = renderCallees(img, out.inGamePlayScreenRenderLevelVa);
+    direct.merge(renderCallees(img, out.inGamePlayScreenRenderVa));
+    auto candidates = direct;
+    for (auto fn : direct) {
+        auto const nested = renderCallees(img, fn);
+        candidates.insert(nested.begin(), nested.end());
+    }
+    std::set<std::tuple<uintptr_t, int32_t, int32_t>> getters;
+    for (auto fn : candidates) {
+        if (auto fields = frameAlphaFields(img, fn)) getters.emplace(fn, fields->first, fields->second);
+    }
+    if (getters.size() != 1) return;
+    auto const [fn, idx, alpha] = *getters.begin();
+    out.screenContextGetFrameAlphaVa = fn;
+    out.screenContextFrameAlphaIdxOff = idx;
+    out.screenContextFrameAlphaOff = alpha;
+    auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), fn);
+    while (it != img.ehStarts.begin() && fn - *--it <= 0x40) {
+        if (frameAlphaSetter(img, *it, out.screenContextFrameAlphaOff)) {
+            out.screenContextSetFrameAlphaVa = *it;
+            break;
+        }
+    }
+}
+
+uintptr_t observerHandler(ResolveContext const& ctx, char const* dispKey) {
+    auto const& dsl = ctx.getSlots(dispKey);
+    auto const idx = static_cast<size_t>(ctx.out.dispatcherHandleSlot);
+    if (idx >= dsl.size()) return 0;
+    auto const fn = dsl[idx];
+    auto const& img = ctx.img;
+    auto const& handlers = ctx.getSlots("ClientNetworkHandler");
+    // Match ResolveNetwork C4: small BLR slots can be unrelated helper calls.
+    if (!img.isText(fn) || img.isPltStub(fn)) return 0;
+    auto const [size, p, n] = img.getFuncInsns(fn, 32);
+    if (!p) return 0;
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        auto const ld = decLdrXUimm(p[i]);
+        if (!ld || ld->off <= 0 || ld->off % 8) continue;
+        int const slot = ld->off / 8;
+        if (size_t(slot) >= handlers.size() || slot >= ctx.out.necSlotCount || !img.isText(handlers[slot])) continue;
+        for (size_t j = i + 1; j < std::min(n, i + 5) && p[j] != kInsnRet; ++j) {
+            auto const br = decBrBlr(p[j]);
+            if (!br) continue;
+            if (br->rn == ld->rt && (!br->isBlr || slot >= 20)) return handlers[slot];
+            break;
+        }
+    }
+    return 0;
+}
+
+// Packet handlers can forward to a helper by BL or a tail branch.
+std::set<uintptr_t> observerHelpers(ResolveContext const& ctx, uintptr_t handler) {
+    std::set<uintptr_t> helpers;
+    auto const [size, p, n] = ctx.img.getFuncInsns(handler);
+    for (size_t i = 0; i < n; ++i) {
+        auto const b = decBBl(p[i], handler + i * 4);
+        if (!b || (b->target >= handler && b->target < handler + size)) continue;
+        auto const target = ctx.img.resolveVeneer(b->target);
+        if (ctx.concreteEntry(target)) helpers.insert(target);
+    }
+    return helpers;
+}
+
+void resolveObserverSkin(ResolveContext& ctx, Addresses const& refs, uintptr_t handler) {
+    auto const& img = ctx.img;
+    auto& out = ctx.out;
+    auto calls = observerHelpers(ctx, handler);
+    auto const direct = calls;
+    for (auto helper : direct) calls.merge(observerHelpers(ctx, helper));
+    std::set<std::tuple<uintptr_t, uintptr_t, int32_t>> candidates;
+    decltype(candidates) nearby;
+    for (auto pc : refs) {
+        auto const fn = img.funcBounds(pc).first;
+        if (!ctx.concreteEntry(fn)) continue;
+        auto const [size, p, n] = img.getFuncInsns(fn);
+        CoordinatorRegs regs;
+        std::set<int32_t> fields;
+        for (size_t i = 0; i < n; ++i) {
+            if (auto ld = decLdrXUimm(p[i]); ld && regs.reg[ld->rn] == CoordinatorRegs::Self) fields.insert(ld->off);
+            if (auto add = decAddXUimm(p[i]); add && regs.reg[add->rn] == CoordinatorRegs::Self) fields.insert(add->imm);
+            if (arm64decode::isBl(p[i]) || decBrBlr(p[i])) regs.call();
+            else regs.step(p[i], CoordinatorRegs::Map);
+        }
+        auto const lo = fn > 0x400 ? fn - 0x400 : 0;
+        for (auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), lo);
+             it != img.ehStarts.end() && *it <= fn + size + 0x400; ++it) {
+            auto const off = pointerGetter(img, *it);
+            if (off < 0x400 || off > 0x1200 || !fields.count(off)) continue;
+            if (*it > fn && *it - fn <= 0x400 && off >= 0x500) candidates.emplace(fn, *it, off);
+            else nearby.emplace(fn, *it, off);
+        }
+    }
+    if (candidates.empty()) candidates = std::move(nearby);
+    if (candidates.size() > 1)
+        std::erase_if(candidates, [&](auto const& candidate) { return !calls.count(std::get<0>(candidate)); });
+    if (candidates.size() != 1) return;
+    auto const [update, getter, off] = *candidates.begin();
+    if (!calls.count(update)) {
+        std::set<uintptr_t> callers;
+        auto const branches = img.findBranchCallersBatch({update});
+        if (auto it = branches.find(update); it != branches.end()) {
+            for (auto const& hit : it->second) callers.insert(img.funcBounds(hit.pc).first);
+        }
+        if (callers.empty()) return;
+    }
+    out.playerUpdateSkinVa = update;
+    out.playerGetSkinVa = getter;
+    out.playerSkinOff = off;
+}
+
+// Require both the integer slot and the ItemStack reference to be consumed as arguments.
+bool inventorySetter(RuntimeImage const& img, uintptr_t fn) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 48);
+    bool slot = false, item = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (auto mv = decMovWReg(p[i]); mv && mv->src == 1 && mv->dst >= 19 && mv->dst <= 28) slot = true;
+        if (auto mv = decMovXReg(p[i]); mv && mv->src == 2 && mv->dst >= 19 && mv->dst <= 28) item = true;
+        if (auto ld = decLdrXUimm(p[i]); ld && ld->rn == 2) item = true;
+        if ((p[i] & 0xffc003ffu) == 0x7100003fu || (p[i] & 0xffffffe0u) == 0x93407c20u) slot = true;
+        if (arm64decode::isBl(p[i]) || decBrBlr(p[i])) return slot && item;
+        if (p[i] == kInsnRet) break;
+    }
+    return false;
+}
+
+using Selection = std::tuple<uintptr_t, int32_t, uintptr_t, int32_t, int32_t, int>;
+
+void collectInventory(ResolveContext const& ctx, uintptr_t handler, Addresses const& slots,
+                      std::set<Selection>& selections, std::set<Selection>& dispatched, bool requireDirect) {
+    auto const& img = ctx.img;
+    auto const [size, p, n] = img.getFuncInsns(handler);
+    for (size_t i = 0; i < n; ++i) {
+        auto const getter = renderCall(img, handler, p, i);
+        if (!getter) continue;
+        auto const supplies = pointerGetter(img, getter);
+        if (supplies < 0x300 || supplies > 0x900) continue;
+        for (size_t j = i + 1; j < std::min(n, i + 16); ++j) {
+            if (decBrBlr(p[j])) break;
+            auto const b = decBBl(p[j], handler + 4 * j);
+            if (!b) continue;
+            if (!b->isBl && b->target >= handler && b->target < handler + size) continue;
+            auto const select = img.resolveVeneer(b->target);
+            if (!ctx.concreteEntry(select)) break;
+            auto const [sz, code, count] = img.getFuncInsns(select);
+            CoordinatorRegs regs;
+            std::set<int32_t> stores, loads, written, containers, directContainers;
+            std::set<std::pair<int32_t, int>> receivers;
+            for (size_t k = 0; k < count; ++k) {
+                auto const w = code[k];
+                // An early return sets w0/x0 and jumps to the epilogue. The main path still has self in x0.
+                if (k + 1 < count && !(w & 31u)
+                    && (decMovWReg(w) || decMovXReg(w) || (w & 0x7f800000u) == 0x52800000u
+                        || decLdrWUimm(w) || decLdrXUimm(w) || decAddXUimm(w))) {
+                    auto const pc = select + 4 * (k + 1);
+                    if (auto eb = decBBl(code[k + 1], pc); eb && !eb->isBl && eb->target > pc && eb->target < select + sz) {
+                        ++k;
+                        continue;
+                    }
+                }
+                if (auto ld = decLdrXUimm(w); ld && regs.reg[ld->rn] == CoordinatorRegs::Self
+                    && ld->rt != 31 && ld->off >= 8 && ld->off <= 0x200) {
+                    regs.reg[ld->rt] = ld->off;
+                    if (ld->off >= 0x60 && ld->off <= 0x180) {
+                        containers.insert(ld->off);
+                        if (!ld->rn) directContainers.insert(ld->off);
+                    }
+                    continue;
+                }
+                if (auto ld = decLdrWUimm(w); ld && regs.reg[ld->rn] == CoordinatorRegs::Self && ld->off <= 0x80)
+                    loads.insert(ld->off);
+                if (auto st = decStrWUimm(w); st && regs.reg[st->rn] == CoordinatorRegs::Self && st->off <= 0x80) {
+                    written.insert(st->off);
+                    if (regs.reg[st->rt] == CoordinatorRegs::Source) stores.insert(st->off);
+                }
+                if (regs.reg[0] > 0 && decBrBlr(w)) {
+                    auto const slot = virtualSlot(code, k);
+                    if (slot >= 6 && slot <= 12 && size_t(slot) < slots.size() && ctx.concreteEntry(slots[slot]))
+                        receivers.emplace(regs.reg[0], slot);
+                }
+                if (auto mv = decMovWReg(w); mv && regs.reg[mv->src] == CoordinatorRegs::Source)
+                    regs.reg[mv->dst] = CoordinatorRegs::Source;
+                else if (arm64decode::isBl(w) || decBrBlr(w)) regs.call();
+                else regs.step(w, CoordinatorRegs::Map);
+            }
+            // The incoming x0 supplies the inventory before later loads through saved self
+            // access bookkeeping fields. Pair it with the slot copied from w1 and read back.
+            auto copied = stores;
+            std::erase_if(copied, [&](int32_t off) { return !loads.count(off); });
+            if (copied.size() == 1 && directContainers.size() == 1) {
+                auto const receiver = *directContainers.begin();
+                if (requireDirect || receivers.size() > 1)
+                    std::erase_if(receivers, [&](auto const& entry) { return entry.first != receiver; });
+                containers = directContainers;
+                stores = copied;
+            } else if (requireDirect) break;
+            // A normalized slot may no longer be a direct copy of w1. Prefer a field both read and written.
+            auto selected = stores.empty() ? loads : stores;
+            if (selected.size() > 1) {
+                std::erase_if(selected, [&](int32_t off) { return !written.count(off) || !loads.count(off); });
+            }
+            if (selected.size() == 1 && receivers.size() == 1) {
+                auto const [receiver, slot] = *receivers.begin();
+                dispatched.emplace(getter, supplies, select, *selected.begin(), receiver, slot);
+            } else if (selected.size() == 1) {
+                // Devirtualized selectSlot also reads bookkeeping pointers after the inventory.
+                if (containers.size() > 1)
+                    std::erase_if(containers, [](int32_t off) { return off < 0x80 || off > 0xd0; });
+                if (containers.size() == 1)
+                    selections.emplace(getter, supplies, select, *selected.begin(), *containers.begin(), -1);
+            }
+            break;
+        }
+    }
+}
+
+void resolveInventory(ResolveContext& ctx, uintptr_t handler, Addresses const& slots) {
+    auto const& img = ctx.img;
+    auto& out = ctx.out;
+    std::set<Selection> selections, dispatched;
+    if (handler) {
+        collectInventory(ctx, handler, slots, selections, dispatched, false);
+        if (selections.empty() && dispatched.empty()) {
+            for (auto helper : observerHelpers(ctx, handler))
+                collectInventory(ctx, helper, slots, selections, dispatched, true);
+        }
+    } else {
+        // Without a unique dispatcher, require the full getter, slot and receiver signature.
+        for (auto fn : ctx.getSlots("ClientNetworkHandler")) {
+            if (ctx.concreteEntry(fn)) collectInventory(ctx, fn, slots, selections, dispatched, true);
+        }
+        selections.merge(dispatched);
+    }
+    if (handler && !dispatched.empty()) selections = std::move(dispatched);
+    if (selections.size() != 1) return;
+    std::tie(out.playerGetSuppliesVa, out.playerSuppliesOff, out.playerInventorySelectSlotVa,
+             out.playerInventorySelectedOff, out.playerInventoryContainerOff, out.inventoryGetItemSlot) = *selections.begin();
+    auto const [sz, code, count] = img.getFuncInsns(out.playerInventorySelectSlotVa);
+    std::set<int> getters, setters;
+    if (out.inventoryGetItemSlot >= 0) getters.insert(out.inventoryGetItemSlot);
+    for (size_t i = 0; out.inventoryGetItemSlot < 0 && i < count; ++i) {
+        int const slot = virtualSlot(code, i);
+        if (slot < 6 || slot > 12 || size_t(slot) >= slots.size() || !ctx.concreteEntry(slots[slot])) continue;
+        // Walk back through the method and vptr loads to the inventory member.
+        auto reg = decBrBlr(code[i])->rn;
+        int stage = 0;
+        for (size_t j = i; j && i - j < 48;) {
+            auto const w = code[--j];
+            if ((arm64decode::isBl(w) || decBrBlr(w)) && (reg < 19 || reg > 28)) break;
+            if (auto mv = decMovXReg(w); mv && mv->dst == reg) reg = mv->src;
+            auto const ld = decLdrXUimm(w);
+            if (!ld || ld->rt != reg) continue;
+            if (stage == 2) {
+                if (ld->off == out.playerInventoryContainerOff) getters.insert(slot);
+                break;
+            }
+            if (ld->off != (stage ? 0 : slot * 8)) break;
+            ++stage;
+            reg = ld->rn;
+        }
+    }
+    // With direct calls there is no BLR slot to recover. Check the Inventory ABI pair together.
+    if (getters.empty() && slots.size() > 13 && slots[8] != slots[13] && ctx.concreteEntry(slots[8])
+        && ctx.concreteEntry(slots[13]) && inventorySetter(img, slots[13])) {
+        auto const [getterSize, body, length] = img.getFuncInsns(slots[8], 128);
+        bool reference = false;
+        for (size_t i = 0; i < length; ++i) {
+            auto const w = body[i];
+            if (arm64decode::isBl(w) || decBrBlr(w) || (decLdrWUimm(w) && !(w & 31u))) reference = false;
+            if (!(w & 31u) && (decLdrXUimm(w) || decMovXReg(w) || decAddXUimm(w)
+                || (w & 0xff200000u) == 0x8b000000u)) reference = true;
+            if (w == kInsnRet && reference) {
+                out.inventoryGetItemSlot = 8;
+                out.inventorySetItemSlot = 13;
+                return;
+            }
+        }
+    }
+    if (getters.size() != 1) return;
+    out.inventoryGetItemSlot = *getters.begin();
+    for (int slot = std::max(10, out.inventoryGetItemSlot + 1); slot <= 18 && size_t(slot) < slots.size(); ++slot) {
+        if (ctx.concreteEntry(slots[slot]) && inventorySetter(img, slots[slot])) setters.insert(slot);
+    }
+    if (setters.size() != 1) return;
+    int const setSlot = *setters.begin();
+    out.inventorySetItemSlot = setSlot;
+
+    // The three-argument overload may supply forceBalance in w3 and tail-call the detected setter.
+    if (setSlot <= 0 || !ctx.concreteEntry(slots[setSlot - 1])) return;
+    auto const [thunkSize, thunkCode, thunkCount] = img.getFuncInsns(slots[setSlot - 1], 8);
+    if (thunkSize > 0x20) return;
+    int vtableReg = -1, targetReg = -1;
+    bool defaultArg = false;
+    for (size_t i = 0; i < thunkCount; ++i) {
+        auto const w = thunkCode[i];
+        if (auto br = decBrBlr(w)) {
+            if (!br->isBlr && br->rn == targetReg && defaultArg) out.inventorySetItemSlot = setSlot - 1;
+            break;
+        }
+        if (decMovWWzr(w) == 3 || w == 0x52800003u || decMovWImm1(w) == 3) {
+            defaultArg = true;
+            continue;
+        }
+        auto const ld = decLdrXUimm(w);
+        if (!ld || ld->rt < 4 || ld->rt == 31) break;
+        if (vtableReg < 0 && ld->rn == 0 && ld->off == 0) vtableReg = ld->rt;
+        else if (ld->rn == vtableReg && ld->off == setSlot * 8) targetReg = ld->rt;
+        else break;
+    }
+}
+
+bool loadsHash(uint32_t const* p, size_t n, size_t i, uint32_t hash) {
+    if ((p[i] & 0xffffffe0u) != (0x52800000u | ((hash & 0xffffu) << 5))) return false;
+    auto const high = 0x72a00000u | ((hash >> 16) << 5) | (p[i] & 31u);
+    for (size_t j = i + 1; j < std::min(n, i + 9); ++j) {
+        if (p[j] == high) return true;
+        if (arm64decode::isBl(p[j]) || p[j] == kInsnRet) break;
+    }
+    return false;
+}
+
+bool gameTypeGetter(ResolveContext const& ctx, uintptr_t fn) {
+    auto const& img = ctx.img;
+    auto const [sz, code, count] = img.getFuncInsns(fn, 128);
+    if (sz > 0x200) return false;
+    bool hash = false;
+    for (size_t j = 0; j < count; ++j) {
+        if (loadsHash(code, count, j, 0x88d3eddfu)) hash = true;
+        if (code[j] != 0x7100141fu) continue; // cmp w0,#5
+        if (hash) return true;
+        // An outlined component lookup returns the game type directly in w0.
+        if (!j || !arm64decode::isBl(code[j - 1])) continue;
+        auto const lookup = renderCall(img, fn, code, j - 1);
+        if (!ctx.concreteEntry(lookup)) continue;
+        auto const [lookupSize, body, length] = img.getFuncInsns(lookup);
+        for (size_t k = 0; k < length; ++k)
+            if (loadsHash(body, length, k, 0x88d3eddfu)) return true;
+    }
+    return false;
+}
+
+void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std::pair<int, uintptr_t>>& matches) {
+    auto const& img = ctx.img;
+    auto const& player = ctx.getSlots("Player");
+    auto const [size, p, n] = img.getFuncInsns(handler);
+    std::set<int> setters, directSetters;
+    std::set<uintptr_t> directGetters;
+    for (size_t i = 0; i < n; ++i) {
+        if (arm64decode::isBl(p[i])) {
+            auto const target = renderCall(img, handler, p, i);
+            if (!ctx.concreteEntry(target)) continue;
+            if (gameTypeGetter(ctx, target)) {
+                directGetters.insert(target);
+                continue;
+            }
+            // Devirtualized calls identify the slot by its unique implementation.
+            if (player.size() <= 2) continue;
+            auto const it = std::find(player.begin() + 2, player.end(), target);
+            if (it != player.end() && std::find(it + 1, player.end(), target) == player.end())
+                directSetters.insert(static_cast<int>(it - player.begin()));
+            continue;
+        }
+        auto const slot = virtualSlot(p, i);
+        if (slot < 0 || size_t(slot) >= player.size() || !ctx.concreteEntry(player[slot])) continue;
+        // A short forwarding thunk may pass the incoming w1 through unchanged.
+        bool gameType = i < 16 && size <= 0x40;
+        for (size_t j = i; j && i - j < 16;) {
+            auto const w = p[--j];
+            if (arm64decode::isBl(w) || decBrBlr(w)) {
+                gameType = false;
+                break;
+            }
+            if ((w & 31u) != 1) continue;
+            if (decLdrWUimm(w) || decLdrbUimm(w) || decMovWReg(w)) {
+                gameType = true;
+                break;
+            }
+            if (decLdrXUimm(w) || decMovXReg(w)) {
+                gameType = false;
+                break;
+            }
+        }
+        // The packet helper can forward w1 without materializing it near the call.
+        // Only allow that fallback for the known Player slot, still requiring the getter signature.
+        if (!gameType && slot != 211) continue;
+        setters.insert(slot);
+    }
+    for (int slot : directSetters) {
+        setters.insert(slot);
+        for (auto getter : directGetters) matches.emplace(slot, getter);
+    }
+    for (int slot : setters) {
+        auto const setter = player[slot];
+        uintptr_t const radius = slot == 211 ? 0x40000 : 0x2000;
+        auto const lo = setter > radius ? setter - radius : 0;
+        for (auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), lo);
+             it != img.ehStarts.end() && *it <= setter + radius; ++it) {
+            if (*it != setter && gameTypeGetter(ctx, *it)) matches.emplace(slot, *it);
+        }
+    }
+}
+
+void resolveGameType(ResolveContext& ctx, uintptr_t handler) {
+    std::set<std::pair<int, uintptr_t>> matches;
+    collectGameTypes(ctx, handler, matches);
+    if (matches.empty()) {
+        for (auto helper : observerHelpers(ctx, handler)) collectGameTypes(ctx, helper, matches);
+    }
+    if (matches.size() == 1) std::tie(ctx.out.playerSetGameTypeSlot, ctx.out.playerGetGameTypeVa) = *matches.begin();
+}
+
+constexpr uint32_t componentHash(std::string_view name) {
+    uint32_t hash = 2166136261u;
+    for (auto c : name) hash = (hash ^ static_cast<uint8_t>(c)) * 16777619u;
+    return hash;
+}
+
+using ItemLayout = std::tuple<int32_t, int32_t, int32_t, int32_t>;
+
+// Follow storage->payload[page] + index * stride. A vectorized swap alone cannot
+// identify the two fields, so also inspect scalar accesses in hash lookup callers.
+void collectItemLayout(uint32_t const* p, size_t n, size_t start, std::set<ItemLayout>& layouts) {
+    for (size_t i = start; i < n; ++i) {
+        auto const payload = decLdrXUimm(p[i]);
+        if (!payload || payload->rn == 31 || payload->rt == 31 || payload->off < 0x20 || payload->off > 0x100) continue;
+        std::array<int, 32> shifts{};
+        std::array<bool, 32> pages{};
+        for (size_t j = i + 1; j < std::min(n, i + 24); ++j) {
+            auto const w = p[j];
+            if (w == kInsnRet || arm64decode::isBl(w) || decBrBlr(w)) break;
+            auto const rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+            if (rd == 31) continue;
+            // Register offsets may already be byte offsets (S=0) or scaled indices (S=1).
+            if (((w & 0xffe00c00u) == 0xf8600800u) && rn == payload->rt) pages[rd] = true;
+            if (auto ld = decLdrXUimm(w); ld && ld->rn == payload->rt) pages[rd] = true;
+            if ((w & 0xffc00000u) == 0xd3400000u && ((w >> 10) & 63u) + 1 == ((w >> 16) & 63u))
+                shifts[rd] = 64 - int((w >> 16) & 63u); // lsl Xd,Xn,#k
+            if ((w & 0xffe00000u) != 0x8b000000u) continue;
+            int shift = int((w >> 10) & 63u);
+            if (pages[rn] && !shift) shift = shifts[rm];
+            else if (pages[rm] && !shift) shift = shifts[rn];
+            else if (!pages[rn]) continue;
+            if (shift < 4 || shift > 7) continue;
+            int const stride = 1 << shift;
+            bool item = false;
+            int32_t duration = -1;
+            for (size_t k = j + 1; k < std::min(n, j + 25); ++k) {
+                auto const op = p[k];
+                if (op == kInsnRet || decBrBlr(op)) break;
+                if (arm64decode::isBl(op) && (rd < 19 || rd > 28)) break;
+                auto ptr = decLdrXUimm(op);
+                if (!ptr) ptr = decStrXUimm(op);
+                if (ptr && ptr->rn == rd && !ptr->off) item = true;
+                auto word = decLdrWUimm(op);
+                if (!word) word = decStrWUimm(op);
+                if (word && word->rn == rd && word->off >= 8 && word->off < stride) duration = word->off;
+                if (item && duration >= 0) layouts.emplace(payload->off, stride, 0, duration);
+            }
+        }
+    }
+}
+
+void resolveItemInUse(ResolveContext& ctx) {
+    constexpr auto hash = componentHash("ItemInUseComponent");
+    auto const& img = ctx.img;
+    auto const range = img.textRange;
+    if (!range.start || range.start >= range.end) return;
+    auto const [p, n] = img.getInsns(range.start, (range.end - range.start) / 4);
+    std::set<ItemLayout> layouts;
+    bool lookup = false;
+    for (size_t i = 0; i < n; ++i) {
+        if ((p[i] & 0xffffffe0u) != (0x52800000u | ((hash & 0xffffu) << 5)) || !loadsHash(p, n, i, hash)) continue;
+        auto const pc = range.start + i * 4;
+        auto const [fn, end] = img.funcBounds(pc);
+        if (fn > pc || end <= pc) continue;
+        auto const limit = std::min(n, i + std::min<size_t>(128, (end - pc) / 4));
+        bool context = false, access = false;
+        for (size_t j = i - std::min({i, size_t(16), size_t((pc - fn) / 4)}); j < limit; ++j) {
+            if (auto ld = decLdrXUimm(p[j]); ld && ld->rn != 31 && ld->off <= 0x30) context = true;
+            if (j > i && (arm64decode::isBl(p[j]) || (p[j] & 0xffe00c00u) == 0xf8600800u)) access = true;
+        }
+        if (!context || !access) continue;
+        lookup = true;
+        collectItemLayout(p, limit, i, layouts);
+    }
+    if (!lookup) return;
+    ctx.out.itemInUseTypeHash = hash;
+    constexpr std::string_view storage = "N4entt13basic_storageI18ItemInUseComponent";
+    auto const names = img.findRodataCstrSubstr(storage);
+    RodataExactCache cache;
+    for (auto const& [va, name] : names) {
+        if (name.starts_with(storage)) cache[name].push_back(va);
+    }
+    std::set<ItemLayout> storageLayouts;
+    for (auto const& [name, hits] : cache) {
+        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) {
+            for (auto fn : vt.slots) {
+                if (!ctx.concreteEntry(fn)) continue;
+                auto const [sz, code, count] = img.getFuncInsns(fn, 256);
+                collectItemLayout(code, count, 0, storageLayouts);
+            }
+        }
+    }
+    if (!storageLayouts.empty()) {
+        if (layouts.empty()) layouts = std::move(storageLayouts);
+        else std::erase_if(layouts, [&](auto const& entry) { return !storageLayouts.count(entry); });
+    }
+    auto& out = ctx.out;
+    if (layouts.size() == 1)
+        std::tie(out.itemInUsePayloadOff, out.itemInUseStride, out.itemInUseItemOff, out.itemInUseDurationOff) =
+            *layouts.begin();
+}
+
+void resolveScreenAndObserver(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    constexpr std::string_view render = "Game play screen - Render";
+    constexpr std::string_view workaround = "Game Play Screen - Render 1st person objects workaround";
+    constexpr std::string_view skin = "variable.use_blinking_animation";
+    auto cache = img.findRodataCstrTailBatch({render, workaround, skin, "16InGamePlayScreen"});
+    Addresses targets;
+    for (auto key : {render, workaround, skin}) {
+        auto& hits = cache[key];
+        if (key != skin) {
+            Addresses scopes;
+            for (auto va : hits) {
+                for (auto ref : img.findRelroRefs(va)) {
+                    for (uintptr_t delta : {0u, 8u, 16u}) {
+                        if (ref >= delta) scopes.push_back(ref - delta);
+                    }
+                }
+            }
+            hits.insert(hits.end(), scopes.begin(), scopes.end());
+        }
+        targets.insert(targets.end(), hits.begin(), hits.end());
+    }
+    auto const refs = img.findAdrpAddXrefsBatch(targets);
+    auto references = [&](std::string_view key) {
+        Addresses pcs;
+        for (auto va : cache.at(key)) {
+            if (auto it = refs.find(va); it != refs.end()) pcs.insert(pcs.end(), it->second.begin(), it->second.end());
+        }
+        return pcs;
+    };
+    auto const screens = img.resolvePrimaryVtable("16InGamePlayScreen", &cache, false);
+    Addresses const empty;
+    resolveHands(ctx, screens.size() == 1 ? screens.front().slots : empty, references(render), references(workaround));
+    resolveCameraRoll(ctx);
+    resolveFrameAlpha(ctx);
+    resolveObserverSkin(ctx, references(skin), observerHandler(ctx, "Dispatcher_PlayerSkinPacket"));
+    resolveInventory(ctx, observerHandler(ctx, "Dispatcher_PlayerHotbarPacket"), ctx.getSlots("Inventory"));
+    resolveGameType(ctx, observerHandler(ctx, "Dispatcher_SetPlayerGameTypePacket"));
+    resolveItemInUse(ctx);
+}
+
+} // namespace
+
 void resolveEntityRenderAnchors(ResolveContext& ctx) {
+    resolveScreenAndObserver(ctx);
     auto&       img                     = ctx.img;
     auto&       out                     = ctx.out;
     auto const& acSlots                 = ctx.getSlots("Actor");

@@ -1066,6 +1066,72 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
+    auto const& viewAnchors = mDetourAnchors;
+    auto&       hooks       = presentationHooks;
+    hooks.closing           = false;
+    if (viewAnchors.hasCameraRollAnchors() && isCodePtrInImage(viewAnchors.matrixStackGetTopVa, viewAnchors)
+        && isCodePtrInImage(viewAnchors.cameraUpdateVa, viewAnchors))
+        installDetour(
+            viewAnchors.lrpSetupCameraVa,
+            viewAnchors,
+            hookEntry<&setupCameraDetour>(),
+            hooks.setupOriginal,
+            mHookOwner->setupCameraHook,
+            hooks.setup,
+            "LevelRendererPlayer::setupCamera"
+        );
+    if (viewAnchors.inGamePlayScreenShouldRenderItemInHandVa)
+        installDetour(
+            viewAnchors.inGamePlayScreenShouldRenderItemInHandVa,
+            viewAnchors,
+            hookEntry<&shouldRenderHandsDetour>(),
+            hooks.handsOriginal,
+            mHookOwner->handsHook,
+            hooks.hands,
+            "InGamePlayScreen::_shouldRenderItemInHand"
+        );
+    if (viewAnchors.particleEngineTickVa)
+        hooks.particle = installDetour(
+            viewAnchors.particleEngineTickVa,
+            viewAnchors,
+            hookEntry<&particleEngineTickDetour>(),
+            mOrigParticleEngineTick,
+            mHookOwner->particleEngineTickHook,
+            mParticleEngineTickHooked,
+            "ParticleSystemEngine::tick"
+        );
+    if (viewAnchors.hasFrameAlphaAnchors()) {
+        hooks.frame = installDetour(
+            viewAnchors.gameRendererRenderCurrentFrameVa,
+            viewAnchors,
+            hookEntry<&gameRendererRenderCurrentFrameDetour>(),
+            mOrigGameRendererRenderCurrentFrame,
+            mHookOwner->gameRendererRenderCurrentFrameHook,
+            mGameRendererRenderCurrentFrameHooked,
+            "GameRenderer::renderCurrentFrame"
+        );
+        if (viewAnchors.screenContextFrameAlphaIdxOff >= 0 && viewAnchors.screenContextFrameAlphaOff >= 0
+            && viewAnchors.inGamePlayScreenRenderLevelVa)
+            installDetour(
+                viewAnchors.inGamePlayScreenRenderLevelVa,
+                viewAnchors,
+                hookEntry<&renderLevelAlphaDetour>(),
+                hooks.renderLevelOriginal,
+                mHookOwner->renderLevelAlphaHook,
+                hooks.renderLevel,
+                "InGamePlayScreen::_renderLevel"
+            );
+        if (!hooks.renderLevel && viewAnchors.screenContextGetFrameAlphaVa)
+            installDetour(
+                viewAnchors.screenContextGetFrameAlphaVa,
+                viewAnchors,
+                hookEntry<&frameAlphaDetour>(),
+                hooks.alphaOriginal,
+                mHookOwner->frameAlphaHook,
+                hooks.alpha,
+                "ScreenContext::getFrameAlpha"
+            );
+    }
     if (installDetour(
             mDetourAnchors.lrcCameraPosUpdaterVa,
             mDetourAnchors,
@@ -1169,6 +1235,12 @@ bool AndroidGameRuntime::initialize() {
 }
 
 bool AndroidGameRuntime::shutdown() {
+    presentationHooks.closing = true;
+    if (presentationHooks.active && !isStopping() && !runOnGameThreadSync([] {
+            game::restorePresentation(game::activeContext());
+            return !presentationHooks.active.load();
+        }))
+        return false;
     // Fence new disables before the final game-thread restore. Once stopping is set, queued
     // work is discarded and ClientInstance::update no longer services the sync gate.
     bool restoreThrottle;
@@ -1261,6 +1333,11 @@ bool AndroidGameRuntime::shutdown() {
         mScBindHooked.store(false, std::memory_order_release);
         mHscTickHooked.store(false, std::memory_order_release);
         mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
+        presentationHooks.setup = presentationHooks.hands = presentationHooks.particle = false;
+        presentationHooks.frame = presentationHooks.renderLevel = presentationHooks.alpha = false;
+        presentationHooks.reset();
+        mGameRendererRenderCurrentFrameHooked = false;
+        mParticleEngineTickHooked = false;
         mLrpGetFovHooked.store(false, std::memory_order_release);
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);
@@ -1939,6 +2016,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     mInWorld.store(inGame, std::memory_order_release);
     if (prevInWorld && !inGame) {
+        game::restorePresentation(game::activeContext());
         // The next world has not published an id yet, so dimension reads are unsupported again.
         mLocalDimensionReadLatch.reset();
         mLoggedDimensionId.store(false, std::memory_order_release);
@@ -2981,11 +3059,9 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
         std::lock_guard lock(mExportClockMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
-            mHookOwner->gameRendererRenderCurrentFrameHook.reset();
             mHookOwner->timerAdvanceTimeHook.reset();
         }
 #endif
-        mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
         mExportClockHooked.store(false, std::memory_order_release);
         return syncMcUpdateGraphicsHookLocked();
@@ -3013,9 +3089,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
     }
 
     auto rollback = [&]() {
-        mHookOwner->gameRendererRenderCurrentFrameHook.reset();
         mHookOwner->timerAdvanceTimeHook.reset();
-        mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
         mExportClockHooked.store(false, std::memory_order_release);
         (void)syncMcUpdateGraphicsHookLocked();
@@ -3043,6 +3117,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
                                    "GameRenderer::renderCurrentFrame"
                             );
 
+    presentationHooks.frame = renderFrameOk;
     mExportClockHooked.store(timerOk && onTickOk && renderFrameOk, std::memory_order_release);
     bool const mgOk = syncMcUpdateGraphicsHookLocked() && mMcUpdateGraphicsHooked.load();
     if (mgOk && mExportClockHooked.load()) {
@@ -3322,6 +3397,8 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
 
     auto orig = reinterpret_cast<GameRendererRenderCurrentFrameFn>(loadOrigPtr(mOrigGameRendererRenderCurrentFrame));
     if (orig) {
+        float const alpha = presentationHooks.partialTick.load();
+        if (alpha >= 0 && !isStopping() && isInWorld()) partialTick = alpha;
         orig(gr, partialTick);
         if (!mStopping.load() && isInWorld()) game::completeNativeScene(game::activeContext());
     }
@@ -3723,8 +3800,8 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.hasRegistrationAnchors = registrationAnchorsReady(rt);
     input.installDimensionDefinitionBound = input.hasDefinitionInsertAnchors && rt.isPacketReplayReady()
                                          && activeContext().networkHandler.load();
-    // No verified Level -> DimensionManager accessor in the current anchor contract.
-    input.registerDimensionBound = false;
+    input.registerDimensionBound =
+        input.hasRegistrationAnchors && input.installDimensionDefinitionBound && st.updateHooked && input.hasLevel;
     input.readDimensionDefinitionsBound = rt.isPacketCaptureReady();
     input.inventoryAndHudBound = rt.hasActorEnumerationBinding() && rt.isPacketCaptureReady();
     input.columnRetentionBound =
@@ -3752,6 +3829,16 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.hasPersistentBlockAnchors                               = anchors.hasPersistentBlockHooks();
     input.hasPersistentItemAnchors                                = anchors.hasPersistentItemHooks();
     input.hasParticleAgingAnchors                                 = anchors.particleEngineTickVa != 0;
+    auto const& hooks                                             = platform::android::detail::presentationHooks;
+    input.hasCameraRollAnchors       = anchors.hasCameraRollAnchors() && anchors.cameraUpdateVa != 0;
+    input.cameraRollBound            = input.hasCameraRollAnchors && hooks.setup && rt.isCameraRenderInstalled();
+    input.hasFirstPersonHandsAnchors = anchors.hasFirstPersonHandsAnchors();
+    input.firstPersonHandsBound      = input.hasFirstPersonHandsAnchors && hooks.hands;
+    input.hasObserverSkinHudAnchors  = anchors.hasObserverSkinHudAnchors();
+    input.observerSkinHudBound       = st.updateHooked && platform::android::detail::observerBindingsReady(anchors);
+    input.particleTickHooked         = hooks.particle;
+    input.particleAgingBound         = input.hasParticleAgingAnchors && input.particleTickHooked;
+    input.particleAgingReady         = input.particleAgingBound && input.initialized && !input.stopping;
     input.createPacketHooked                                      = st.createPacketHooked;
 
     input.hasClientTickAnchors       = anchors.ciUpdateVa != 0 && anchors.levelTickVa != 0;

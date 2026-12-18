@@ -1,12 +1,11 @@
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PacketModels.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidPacketAnchors.h"
-#include "playback/ports/PacketCodec.h"
-#include "playback/ports/PacketModels.h"
-#include "testing/fake_packet_codec.h"
 #include "testing/test_framework.h"
 
 #include <algorithm>
@@ -23,6 +22,9 @@ namespace playback::platform::android {
 namespace {
 
 namespace PacketIds = core::protocol::PacketIds;
+using core::protocol::LocalPlayerRemapSpec;
+using core::protocol::LocalPlayerRemapStatus;
+using core::protocol::PacketTransformStatus;
 using UuidBytes     = std::array<uint8_t, 16>;
 
 constexpr int64_t  kSourceUniqueId  = 4201;
@@ -39,7 +41,7 @@ constexpr std::array<uint8_t, 16>
 constexpr std::array<uint8_t, 16>
     kOtherUuid{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x46, 0x27, 0x88, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
 
-constexpr ports::LocalPlayerRemapSpec
+constexpr LocalPlayerRemapSpec
     kDefaultSpec{kSourceUniqueId, kSourceRuntimeId, kSourceUuid, kTargetUniqueId, kTargetRuntimeId, kTargetUuid};
 
 struct FreeTracker {
@@ -1003,7 +1005,7 @@ TEST(AndroidNativePacketRemapTest, MissingAnchorsNullPacketUnsupportedIdAndEmpty
         EXPECT_FALSE(remapNativePacketInPlace(id, nullptr, validAnchors, kDefaultSpec, &FreeTracker::freeFn));
         EXPECT_FALSE(remapNativePacketInPlace(id, pkt.data(), emptyAnchors, kDefaultSpec, &FreeTracker::freeFn));
         EXPECT_FALSE(
-            remapNativePacketInPlace(id, pkt.data(), validAnchors, ports::LocalPlayerRemapSpec{}, &FreeTracker::freeFn)
+            remapNativePacketInPlace(id, pkt.data(), validAnchors, LocalPlayerRemapSpec{}, &FreeTracker::freeFn)
         );
     }
 
@@ -1091,7 +1093,7 @@ void verifySingleIdExtendedPackets(
 
             EXPECT_FALSE(remapNativePacketInPlace(entry.packetId, nullptr, a, kDefaultSpec, nullptr));
             EXPECT_FALSE(
-                remapNativePacketInPlace(entry.packetId, pkt.data(), a, ports::LocalPlayerRemapSpec{}, nullptr)
+                remapNativePacketInPlace(entry.packetId, pkt.data(), a, LocalPlayerRemapSpec{}, nullptr)
             );
         }
     }
@@ -1377,7 +1379,7 @@ TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNo
         setVectorBounds(pkt.data(), a.playerListEntriesVecOff, e, 1, a.playerListEntryStride);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::NotMatched
+            LocalPlayerRemapStatus::NotMatched
         );
 
         // Local entry with valid privacy strings returns Remapped.
@@ -1387,7 +1389,7 @@ TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNo
         writeMcSsoString(e, a.playerListAddPlatformOnlineIdOff, "local_online");
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::Remapped
+            LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(readAt<int64_t>(e, a.playerListAddUniqueIdOff), kTargetUniqueId);
         EXPECT_EQ(readAt<UuidBytes>(e, a.playerListAddUuidOff), kTargetUuid);
@@ -1403,11 +1405,11 @@ TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNo
                 kDefaultSpec,
                 &FreeTracker::freeFn
             ),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, nullptr, a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
 
         // Invalid vector bounds return Failed.
@@ -1415,7 +1417,7 @@ TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNo
         writeAt(pkt.data(), a.playerListEntriesVecOff, std::array<uintptr_t, 3>{begin + 8, begin, begin + 8});
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
 
         // Corrupted privacy string fails scrubbing and preserves original local IDs.
@@ -1426,7 +1428,7 @@ TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNo
         writeMcSsoString(e, a.playerListAddPlatformOnlineIdOff, "local_online");
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
         EXPECT_EQ(readAt<int64_t>(e, a.playerListAddUniqueIdOff), kSourceUniqueId);
         EXPECT_EQ(readAt<UuidBytes>(e, a.playerListAddUuidOff), kSourceUuid);
@@ -1534,19 +1536,19 @@ TEST(AndroidNativePacketRemapTest, StartGameAndUpdateTradeInPlaceRemapAndStatus)
         writeAt<uint64_t>(sgPkt.data(), a.startGameRuntimeIdOff, kSourceRuntimeId);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::Remapped
+            LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(readAt<int64_t>(sgPkt.data(), a.startGameEntityIdOff), kTargetUniqueId);
         EXPECT_EQ(readAt<uint64_t>(sgPkt.data(), a.startGameRuntimeIdOff), kTargetRuntimeId);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::NotMatched
+            LocalPlayerRemapStatus::NotMatched
         );
 
-        ports::LocalPlayerRemapSpec const uuidOnly{.sourceUuid = kSourceUuid, .targetUuid = kTargetUuid};
+        LocalPlayerRemapSpec const uuidOnly{.sourceUuid = kSourceUuid, .targetUuid = kTargetUuid};
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, uuidOnly, nullptr),
-            ports::LocalPlayerRemapStatus::SourceUnresolved
+            LocalPlayerRemapStatus::SourceUnresolved
         );
 
         auto brokenSg                 = a;
@@ -1554,7 +1556,7 @@ TEST(AndroidNativePacketRemapTest, StartGameAndUpdateTradeInPlaceRemapAndStatus)
         EXPECT_FALSE(hasRemapLayout(PacketIds::StartGame, brokenSg));
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), brokenSg, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
 
         // UpdateTrade: entityUniqueId, lastTradingPlayer, both, neither, SourceUnresolved, missing layout
@@ -1563,31 +1565,31 @@ TEST(AndroidNativePacketRemapTest, StartGameAndUpdateTradeInPlaceRemapAndStatus)
         writeAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff, kSourceUniqueId);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::Remapped
+            LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff), kOtherUniqueId);
         EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff), kTargetUniqueId);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::NotMatched
+            LocalPlayerRemapStatus::NotMatched
         );
 
         writeAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff, kSourceUniqueId);
         writeAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff, kOtherUniqueId);
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::Remapped
+            LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff), kTargetUniqueId);
         EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff), kOtherUniqueId);
 
-        ports::LocalPlayerRemapSpec const runtimeOnly{
+        LocalPlayerRemapSpec const runtimeOnly{
             .sourceRuntimeId = kSourceRuntimeId,
             .targetRuntimeId = kTargetRuntimeId,
         };
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, runtimeOnly, nullptr),
-            ports::LocalPlayerRemapStatus::SourceUnresolved
+            LocalPlayerRemapStatus::SourceUnresolved
         );
 
         auto brokenTrade                     = a;
@@ -1595,13 +1597,13 @@ TEST(AndroidNativePacketRemapTest, StartGameAndUpdateTradeInPlaceRemapAndStatus)
         EXPECT_FALSE(hasRemapLayout(PacketIds::UpdateTrade, brokenTrade));
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), brokenTrade, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
 
         // Non-remap packet ID returns NotApplicable
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::SetTime, sgPkt.data(), a, kDefaultSpec, nullptr),
-            ports::LocalPlayerRemapStatus::NotApplicable
+            LocalPlayerRemapStatus::NotApplicable
         );
     }
 }
@@ -1615,9 +1617,9 @@ TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
         writeAt<uint8_t>(skin.data(), a.serializedSkinPrimaryUserOff, 1);
         writeAt<uintptr_t>(skinPkt.data(), a.playerSkinRefOff, reinterpret_cast<uintptr_t>(skin.data()));
 
-        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), ports::PacketTransformStatus::Changed);
-        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), ports::PacketTransformStatus::Unchanged);
-        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(nullptr, a, true), ports::PacketTransformStatus::Invalid);
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), PacketTransformStatus::Changed);
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), PacketTransformStatus::Unchanged);
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(nullptr, a, true), PacketTransformStatus::Invalid);
 
         // PlayerList unknown action / variant tag -> Failed (remap) and Invalid (skin trust)
         alignas(16) std::array<uint8_t, 0x80> plPkt{};
@@ -1630,9 +1632,9 @@ TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
         }
         EXPECT_EQ(
             remapNativePacketInPlaceStatus(PacketIds::PlayerList, plPkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
-            ports::LocalPlayerRemapStatus::Failed
+            LocalPlayerRemapStatus::Failed
         );
-        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), ports::PacketTransformStatus::Invalid);
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), PacketTransformStatus::Invalid);
 
         // Valid PlayerList skin trust status: Changed -> Unchanged -> Invalid (null)
         writeAt<uint8_t>(skin.data(), a.serializedSkinTrustedOff, 1);
@@ -1643,19 +1645,17 @@ TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
         } else {
             writeAt<uint8_t>(plPkt.data(), a.playerListActionOff, 0);
         }
-        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), ports::PacketTransformStatus::Changed);
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), PacketTransformStatus::Changed);
         EXPECT_EQ(
             setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true),
-            ports::PacketTransformStatus::Unchanged
+            PacketTransformStatus::Unchanged
         );
-        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(nullptr, a, true), ports::PacketTransformStatus::Invalid);
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(nullptr, a, true), PacketTransformStatus::Invalid);
     }
 }
 
 TEST(AndroidNativePacketRemapTest, NonZeroSerializationModeReturnsUnsupportedWithoutDowngrade) {
-    testing::FakePacketCodec   fakeCodec;
-    ports::IPacketCodec const& codec = fakeCodec;
-    core::format::ByteBuffer   removeBuf;
+    core::format::ByteBuffer removeBuf;
     removeBuf.writeVarInt64(kSourceUniqueId);
 
     core::format::ByteBuffer skinBuf;
@@ -1674,42 +1674,43 @@ TEST(AndroidNativePacketRemapTest, NonZeroSerializationModeReturnsUnsupportedWit
     // Baseline default/zero mode performs the expected remap and skin trust transforms.
     for (std::optional<uint32_t> const zeroMode : {std::optional<uint32_t>{}, std::optional<uint32_t>{0u}}) {
         EXPECT_EQ(
-            codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, zeroMode).status,
-            ports::LocalPlayerRemapStatus::Remapped
+            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, zeroMode)
+                .status,
+            LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(
-            codec.setPlayerSkinTrusted(skinBuf.view(), true, zeroMode).status,
-            ports::PacketTransformStatus::Changed
+            core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, zeroMode).status,
+            PacketTransformStatus::Changed
         );
         EXPECT_EQ(
-            codec.setPlayerListSkinsTrusted(listBuf.view(), true, zeroMode).status,
-            ports::PacketTransformStatus::Changed
+            core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, zeroMode).status,
+            PacketTransformStatus::Changed
         );
     }
 
     // Explicit non-zero serializationMode (1u, 2u) must fail closed as Unsupported without silent downgrade.
     for (uint32_t const nonZeroMode : {1u, 2u}) {
         auto const remapRemove =
-            codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, nonZeroMode);
-        EXPECT_EQ(remapRemove.status, ports::LocalPlayerRemapStatus::Unsupported);
+            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapRemove.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapRemove.payload.empty());
 
         auto const remapSkin =
-            codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), kDefaultSpec, nonZeroMode);
-        EXPECT_EQ(remapSkin.status, ports::LocalPlayerRemapStatus::Unsupported);
+            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapSkin.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapSkin.payload.empty());
 
         auto const remapList =
-            codec.remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, nonZeroMode);
-        EXPECT_EQ(remapList.status, ports::LocalPlayerRemapStatus::Unsupported);
+            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapList.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapList.payload.empty());
 
-        auto const skinTrust = codec.setPlayerSkinTrusted(skinBuf.view(), true, nonZeroMode);
-        EXPECT_EQ(skinTrust.status, ports::PacketTransformStatus::Unsupported);
+        auto const skinTrust = core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, nonZeroMode);
+        EXPECT_EQ(skinTrust.status, PacketTransformStatus::Unsupported);
         EXPECT_TRUE(skinTrust.payload.empty());
 
-        auto const listSkinTrust = codec.setPlayerListSkinsTrusted(listBuf.view(), true, nonZeroMode);
-        EXPECT_EQ(listSkinTrust.status, ports::PacketTransformStatus::Unsupported);
+        auto const listSkinTrust = core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, nonZeroMode);
+        EXPECT_EQ(listSkinTrust.status, PacketTransformStatus::Unsupported);
         EXPECT_TRUE(listSkinTrust.payload.empty());
     }
 }

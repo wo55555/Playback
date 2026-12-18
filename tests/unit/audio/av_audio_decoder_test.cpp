@@ -1,14 +1,10 @@
 #include "playback/audio/AvAudioDecoder.h"
 #include "playback/audio/ExternalAudioCache.h"
-#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/WavDecode.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
-#include "playback/ports/AudioFileDecoder.h"
-#include "playback/ports/PcmAudioOutput.h"
-#include "playback/ports/ScopedPortRegistration.h"
-#include "playback/state/editing/models/EditorStateExt.h"
+#include "playback/media/AudioFileDecoder.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -238,15 +234,15 @@ void verifyEncodedAndDecoded(
     EXPECT_LE(frames, maxFrames);
     EXPECT_GT(computeRms(pcm), 0.1);
 
-    AvAudioFileDecoder                                            avDecoder;
-    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const decoderGuard(
-        &avDecoder,
-        &ports::tryAudioFileDecoder,
-        &ports::setAudioFileDecoder
-    );
+    media::DecodedPcmStream stream;
+    ASSERT_FALSE(media::decodeFile(filePath, stream, MaxDecodedFrames).has_value());
+    EXPECT_EQ(stream.sampleRate, 48000u);
+    EXPECT_EQ(stream.channels, 2u);
+    EXPECT_TRUE(stream.pcmInterleaved == pcm);
 
     auto const asset = loadAudioFileSync(core::util::pathToUtf8(filePath));
     ASSERT_NE(asset, nullptr);
+    EXPECT_EQ(asset->filePath, core::util::pathToUtf8(filePath));
     EXPECT_EQ(asset->state, AudioLoadState::Ready);
     EXPECT_GE(asset->frameCount(), minFrames);
     EXPECT_LE(asset->frameCount(), maxFrames);
@@ -257,13 +253,7 @@ TEST(ExternalAudioCacheTest, RepeatedShutdownClearsAssetsAndAllowsFreshDecodeAft
     ScopedTempDir const dir("audio_cache_restart");
     auto const          file = dir.path / "tone.mka";
     writeSineAudioFile(file, AV_CODEC_ID_FLAC, 44100, 1, 0.25, "matroska");
-    auto const                                                    path = core::util::pathToUtf8(file);
-    AvAudioFileDecoder                                            decoder;
-    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const guard(
-        &decoder,
-        &ports::tryAudioFileDecoder,
-        &ports::setAudioFileDecoder
-    );
+    auto const path = core::util::pathToUtf8(file);
     ExternalAudioCache cache;
     for (int cycle = 0; cycle < 2; ++cycle) {
         cache.startup();
@@ -307,52 +297,6 @@ TEST(ExternalAudioCacheTest, RejectsOversizedSparseFileBeforeDecode) {
 }
 #endif
 
-TEST(ExternalAudioPreviewTest, RepeatedShutdownClosesOnceAndStartupReopensDevice) {
-    struct Output final : ports::IPcmAudioOutput {
-        bool opened{};
-        int  closes{};
-        bool isOpen() const noexcept override { return opened; }
-        bool open(ports::PcmAudioSpec const&) override {
-            opened = true;
-            return true;
-        }
-        void close() override {
-            ++closes;
-            opened = false;
-        }
-        void        reset() override {}
-        void        reclaimCompleted() override {}
-        std::size_t inFlightCount() const noexcept override { return 0; }
-        std::size_t availableSlotCount() const noexcept override { return 0; }
-        bool        submitBuffer(int16_t const*, std::size_t) override { return false; }
-    } output;
-    ports::ScopedPortRegistration<ports::IPcmAudioOutput> const guard(
-        &output,
-        &ports::tryPcmAudioOutput,
-        &ports::setPcmAudioOutput
-    );
-    state::editing::model::EditorStateExt project;
-    project.totalTicks = 200;
-    auto& track        = project.audioTracks.emplace_back();
-    track.enabled      = true;
-    track.volume       = 1.0f;
-    auto& clip         = track.clips.emplace_back();
-    clip.filePath      = "preview.wav";
-    clip.volume        = 1.0f;
-    ExternalAudioPreview preview;
-    auto const           update = [&] { preview.update(project, 0.0L, true, false, false, 1.0f, false); };
-    for (int cycle = 1; cycle <= 2; ++cycle) {
-        preview.startup();
-        update();
-        ASSERT_TRUE(output.isOpen());
-        preview.shutdown();
-        preview.shutdown();
-        update();
-        EXPECT_FALSE(output.isOpen());
-        EXPECT_EQ(output.closes, cycle);
-    }
-}
-
 TEST(AvAudioDecoderTest, DecodesFlac44100MonoTo48kStereo) {
     ScopedTempDir const dir("av_audio_flac");
     verifyEncodedAndDecoded(dir.path / "tone.mka", AV_CODEC_ID_FLAC, 44100, 1, 11000, 13000, "matroska");
@@ -378,6 +322,9 @@ TEST(AvAudioDecoderTest, RejectsAudioExceedingMaxFramesCap) {
     EXPECT_TRUE(err.has_value());
     EXPECT_FALSE(err->empty());
     EXPECT_TRUE(pcm.empty());
+    media::DecodedPcmStream stream;
+    EXPECT_EQ(media::decodeFile(flacPath, stream, 1000), err);
+    EXPECT_TRUE(stream.pcmInterleaved.empty());
 }
 
 TEST(AvAudioDecoderTest, RejectsMissingAndCorruptFiles) {

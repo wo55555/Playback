@@ -32,11 +32,18 @@
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/core/protocol/CustomPacketFilter.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/profiles/TargetProfile.h"
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_platform_host.h"
-#include "testing/fakes/fake_zip_archive.h"
+#include "fakes/FakeGame.h"
+#include "playback/core/format/PlaybackArchiveLimits.h"
+#include "playback/io/ZipArchive.h"
+#include "playback/utils/PathUtf8.h"
+#include "testing/scoped_temp_dir.h"
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <zip.h>
 #include "testing/test_framework.h"
 
 namespace playback::core::format {
@@ -48,7 +55,7 @@ namespace {
 
 using playback::core::replay::computeMemorySoundVolume;
 namespace ActionNames = playback::core::action::ActionNames;
-using ports::MinimalAddPlayerSpec;
+using protocol::MinimalAddPlayerSpec;
 namespace PacketIds = playback::core::protocol::PacketIds;
 using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::integration::CompatCameraResolveInput;
@@ -60,9 +67,7 @@ using playback::packet::extractRuntimePacketId;
 using playback::packet::hashCustomPacketId;
 using playback::packet::parseCustomPacketRuntimeId;
 using playback::testing::builders::makeSampleMeta;
-using playback::testing::fakes::FakePlatformHost;
-using playback::testing::fakes::FakeZipArchive;
-using playback::testing::fakes::ScopedFakePlatformHost;
+namespace archive = playback::io;
 
 [[nodiscard]] std::span<uint8_t const> asBytes(std::string_view sv) noexcept {
     return {reinterpret_cast<uint8_t const*>(sv.data()), sv.size()};
@@ -241,7 +246,7 @@ struct ChannelSink {
     return writer.popBuffer();
 }
 
-void writeMultiChunkTestArchive(FakeZipArchive& fakeZip, std::filesystem::path const& archivePath) {
+void writeMultiChunkTestArchive(std::filesystem::path const& archivePath) {
     PlaybackSnapshotContext initialCtx{};
     initialCtx.dimensionId        = 0;
     initialCtx.dimensionMinHeight = -64;
@@ -309,7 +314,7 @@ void writeMultiChunkTestArchive(FakeZipArchive& fakeZip, std::filesystem::path c
     EXPECT_EQ(writer.totalTicks(), 12);
 
     std::string err;
-    ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err));
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err));
     EXPECT_FALSE(writer.isActive());
 }
 
@@ -941,18 +946,18 @@ TEST(PlaybackChunkCodecTest, DecodesModAndPersistentV1Actions) {
 // --- PlaybackArchive tests ---
 
 TEST(PlaybackArchiveTest, DeduplicatesCachedChunksAndSplitsChunksOnSave) {
-    FakeZipArchive              fakeZip;
-    std::filesystem::path const archivePath("memory/roundtrip_test.playback");
-    writeMultiChunkTestArchive(fakeZip, archivePath);
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("roundtrip_test.playback");
+    writeMultiChunkTestArchive(archivePath);
 
     std::string err;
-    EXPECT_TRUE(fakeZip.readEntry(archivePath, "chunk_0.bin", 1024u * 1024u, &err).has_value());
-    EXPECT_TRUE(fakeZip.readEntry(archivePath, "chunk_1.bin", 1024u * 1024u, &err).has_value());
-    EXPECT_TRUE(fakeZip.readEntry(archivePath, "chunk_2.bin", 1024u * 1024u, &err).has_value());
-    EXPECT_FALSE(fakeZip.readEntry(archivePath, "chunk_3.bin", 1024u * 1024u, nullptr).has_value());
+    EXPECT_TRUE(playback::io::readEntry(archivePath, "chunk_0.bin", 1024u * 1024u, &err).has_value());
+    EXPECT_TRUE(playback::io::readEntry(archivePath, "chunk_1.bin", 1024u * 1024u, &err).has_value());
+    EXPECT_TRUE(playback::io::readEntry(archivePath, "chunk_2.bin", 1024u * 1024u, &err).has_value());
+    EXPECT_FALSE(playback::io::readEntry(archivePath, "chunk_3.bin", 1024u * 1024u, nullptr).has_value());
 
     PlaybackArchiveReader reader;
-    ASSERT_TRUE(reader.open(fakeZip, archivePath, &err));
+    ASSERT_TRUE(reader.open(archivePath, &err));
     EXPECT_TRUE(reader.isOpen());
     EXPECT_EQ(reader.totalTicks(), 12);
     EXPECT_EQ(reader.meta().chunks.size(), 3u);
@@ -962,13 +967,13 @@ TEST(PlaybackArchiveTest, DeduplicatesCachedChunksAndSplitsChunksOnSave) {
 }
 
 TEST(PlaybackArchiveTest, LoadsSnapshotWithConfigPrecedenceAndCachedChunks) {
-    FakeZipArchive              fakeZip;
-    std::filesystem::path const archivePath("memory/roundtrip_test.playback");
-    writeMultiChunkTestArchive(fakeZip, archivePath);
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("roundtrip_test.playback");
+    writeMultiChunkTestArchive(archivePath);
 
     PlaybackArchiveReader reader;
     std::string           err;
-    ASSERT_TRUE(reader.open(fakeZip, archivePath, &err));
+    ASSERT_TRUE(reader.open(archivePath, &err));
 
     std::vector<ReplayPacketEvent> snapPackets;
     PlaybackSnapshotContext        snapCtx{};
@@ -1021,13 +1026,13 @@ TEST(PlaybackArchiveTest, LoadsSnapshotWithConfigPrecedenceAndCachedChunks) {
 }
 
 TEST(PlaybackArchiveTest, StepsAcrossChunkBoundariesAndDetectsEof) {
-    FakeZipArchive              fakeZip;
-    std::filesystem::path const archivePath("memory/roundtrip_test.playback");
-    writeMultiChunkTestArchive(fakeZip, archivePath);
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("roundtrip_test.playback");
+    writeMultiChunkTestArchive(archivePath);
 
     PlaybackArchiveReader reader;
     std::string           err;
-    ASSERT_TRUE(reader.open(fakeZip, archivePath, &err));
+    ASSERT_TRUE(reader.open(archivePath, &err));
 
     for (int expectedTick = 0; expectedTick < 12; ++expectedTick) {
         ReplayTickBatch batch;
@@ -1055,13 +1060,13 @@ TEST(PlaybackArchiveTest, StepsAcrossChunkBoundariesAndDetectsEof) {
 }
 
 TEST(PlaybackArchiveTest, SeeksForwardAndBackwardWithCatchUpPackets) {
-    FakeZipArchive              fakeZip;
-    std::filesystem::path const archivePath("memory/roundtrip_test.playback");
-    writeMultiChunkTestArchive(fakeZip, archivePath);
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("roundtrip_test.playback");
+    writeMultiChunkTestArchive(archivePath);
 
     PlaybackArchiveReader reader;
     std::string           err;
-    ASSERT_TRUE(reader.open(fakeZip, archivePath, &err));
+    ASSERT_TRUE(reader.open(archivePath, &err));
 
     std::vector<ReplayPacketEvent> seekPackets;
     ASSERT_TRUE(reader.seekToTick(7, seekPackets, nullptr, &err));
@@ -1126,8 +1131,8 @@ TEST(PlaybackArchiveTest, SeeksForwardAndBackwardWithCatchUpPackets) {
 }
 
 TEST(PlaybackArchiveTest, OrdersPlayerListBeforeCreateLocalPlayerOnRollover) {
-    FakeZipArchive              fakeZip;
-    std::filesystem::path const archivePath("memory/rollover_order.playback");
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("rollover_order.playback");
 
     std::array<uint8_t, 16> const localUuid{
         0x41,
@@ -1168,18 +1173,18 @@ TEST(PlaybackArchiveTest, OrdersPlayerListBeforeCreateLocalPlayerOnRollover) {
     MinimalAddPlayerSpec spec;
     spec.uuid = localUuid;
     spec.name = "LocalHero";
-    writer.recordCreateLocalPlayer(ports::packetCodec().encodeMinimalAddPlayer(spec));
+    writer.recordCreateLocalPlayer(protocol::encodeMinimalAddPlayer(spec));
 
     writer.recordTick();
     writer.recordTick();
     writer.recordTick();
 
     std::string err;
-    ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err));
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err));
 
     PlaybackArchiveReader          reader;
     std::vector<ReplayPacketEvent> chunk1Pkts;
-    ASSERT_TRUE(reader.open(fakeZip, archivePath, &err));
+    ASSERT_TRUE(reader.open(archivePath, &err));
     ASSERT_TRUE(reader.loadChunkSnapshot(1, chunk1Pkts, nullptr, &err));
 
     int plIdx = -1;
@@ -1241,18 +1246,18 @@ TEST(ReplayChunkScheduleTest, ClearsPartialScheduleOnTimelineOverflow) {
 }
 
 TEST(PlaybackArchiveTest, RejectsTimelineOverflowAndClosesReader) {
-    FakeZipArchive              fake;
-    std::filesystem::path const path = "overflow.playback";
-    writeMultiChunkTestArchive(fake, path);
+    testing::ScopedTempDir const temp;
+    auto const path = temp.child("overflow.playback");
+    writeMultiChunkTestArchive(path);
     PlaybackArchiveReader reader;
     std::string           error;
-    ASSERT_TRUE(reader.open(fake, path, &error)) << error;
+    ASSERT_TRUE(reader.open(path, &error)) << error;
     PlaybackMeta meta;
     meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{(std::numeric_limits<int>::max)(), false});
     meta.chunks.insert("chunk_1.bin", PlaybackChunkMeta{1, false});
-    ASSERT_TRUE(fake.replaceEntry(path, "metadata.json", meta.toJson(), error));
+    ASSERT_TRUE(playback::io::replaceEntry(path, "metadata.json", meta.toJson(), error));
     error.clear();
-    EXPECT_FALSE(reader.open(fake, path, &error));
+    EXPECT_FALSE(reader.open(path, &error));
     EXPECT_FALSE(error.empty());
     EXPECT_FALSE(reader.isOpen());
     EXPECT_EQ(reader.chunkCount(), 0);
@@ -1260,47 +1265,49 @@ TEST(PlaybackArchiveTest, RejectsTimelineOverflowAndClosesReader) {
 }
 
 TEST(PlaybackArchiveTest, FallsBackToLevelCacheOnlyForMissingSubCache) {
-    using Status = ports::ZipEntryReadStatus;
-    using Path   = std::filesystem::path;
-    struct CacheZip final : ports::IZipArchive {
-        FakeZipArchive fake;
-        Status         status     = Status::NotFound;
-        mutable int    levelReads = 0;
-
-        ports::ZipEntryReadResult
-        readEntryDetailed(Path const& path, std::string_view name, std::size_t cap) const override {
-            if (name == "sub_chunk_caches/0.bin") return {status, {}, "sub-cache unavailable"};
-            if (name == "level_chunk_caches/0.bin") ++levelReads;
-            return fake.readEntryDetailed(path, name, cap);
-        }
-        bool hasEntry(Path const& path, std::string_view name) const override { return fake.hasEntry(path, name); }
-        bool
-        replaceEntry(Path const& path, std::string_view name, std::string_view data, std::string& err) const override {
-            return fake.replaceEntry(path, name, data, err);
-        }
-    } zip;
-
-    Path const          path = "cache.playback";
+    using Status = playback::io::ZipEntryReadStatus;
     PlaybackChunkWriter writer;
     writer.writeHeader();
     writer.startSnapshot();
     writer.writeSubChunkCached(0);
     writer.endSnapshot();
+    writer.writeLevelChunkCached(0);
     writer.writeNextTick();
     PlaybackMeta meta;
     meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
     std::string cache, error;
     ASSERT_TRUE(encodeChunkCache({"level-only"}, cache));
-    ASSERT_TRUE(zip.fake.writeArchive(path, {}, error));
-    ASSERT_TRUE(zip.replaceEntry(path, "metadata.json", meta.toJson(), error));
-    ASSERT_TRUE(zip.replaceEntry(path, "chunk_0.bin", writer.popBuffer(), error));
-    ASSERT_TRUE(zip.replaceEntry(path, "level_chunk_caches/0.bin", cache, error));
+    auto const chunk = writer.popBuffer();
+    constexpr auto sub = "sub_chunk_caches/0.bin";
 
     for (auto status : {Status::NotFound, Status::Error, Status::TooLarge}) {
-        zip.status     = status;
-        zip.levelReads = 0;
+        testing::ScopedTempDir const temp;
+        auto const path = temp.child("cache.playback");
+        ASSERT_TRUE(archive::replaceEntry(path, "metadata.json", meta.toJson(), error));
+        ASSERT_TRUE(archive::replaceEntry(path, "chunk_0.bin", chunk, error));
+        ASSERT_TRUE(archive::replaceEntry(path, "level_chunk_caches/0.bin", cache, error));
+        if (status != Status::NotFound) {
+            ASSERT_TRUE(archive::replaceEntry(path, sub, cache, error));
+            // Change only the last central directory record: an unsupported compression method
+            // fails on open, and an oversized declared length fails before allocating the buffer.
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            std::string const bytes{std::istreambuf_iterator<char>(file), {}};
+            auto const record = bytes.rfind("PK\x01\x02");
+            ASSERT_NE(record, std::string::npos);
+            ASSERT_EQ(bytes.substr(record + 46, std::strlen(sub)), sub);
+            if (status == Status::Error) {
+                file.seekp(static_cast<std::streamoff>(record + 10));
+                file.write("\xfe\x7f", 2);
+            } else {
+                file.seekp(static_cast<std::streamoff>(record + 24));
+                file.write("\x01\x00\x00\x10", 4); // 256 MiB + 1
+            }
+            ASSERT_TRUE(file.good());
+        }
+        auto const result = archive::readEntryDetailed(path, sub, kMaxArchiveChunkOrCacheBytes);
+        ASSERT_EQ(result.status, status);
         PlaybackArchiveReader reader;
-        ASSERT_TRUE(reader.open(zip, path, &error)) << error;
+        ASSERT_TRUE(reader.open(path, &error)) << error;
         ReplaySnapshotBatch snapshot;
         error.clear();
         bool const loaded = reader.loadChunkSnapshot(0, snapshot, &error);
@@ -1308,21 +1315,38 @@ TEST(PlaybackArchiveTest, FallsBackToLevelCacheOnlyForMissingSubCache) {
             ASSERT_TRUE(loaded) << error;
             ASSERT_EQ(snapshot.packets.size(), 1u);
             EXPECT_EQ(snapshot.packets.front().payload, "level-only");
-            EXPECT_EQ(zip.levelReads, 1);
         } else {
             EXPECT_FALSE(loaded);
             EXPECT_FALSE(error.empty());
             EXPECT_TRUE(snapshot.packets.empty());
-            EXPECT_EQ(zip.levelReads, 0);
+            EXPECT_EQ(error, result.error);
         }
+        // The timeline can reuse the original level slice only if the snapshot read it.
+        ASSERT_TRUE(std::filesystem::remove(path));
+        std::string updated;
+        ASSERT_TRUE(encodeChunkCache({"updated"}, updated));
+        ASSERT_TRUE(archive::replaceEntry(path, "level_chunk_caches/0.bin", updated, error));
+        ReplayTickBatch tick;
+        bool end = false;
+        ASSERT_TRUE(reader.readNextTick(tick, end, &error)) << error;
+        ASSERT_EQ(tick.packets.size(), 1u);
+        EXPECT_EQ(tick.packets.front().payload, status == Status::NotFound ? "level-only" : "updated");
     }
 }
 
 TEST(PlaybackMetaTest, RoundTripsJsonAndReadsHostVersions) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
+    auto& ctx = game::activeContext();
+    struct RestoreVersions {
+        game::Context& ctx;
+        std::string version = game::system::gameVersion(ctx);
+        game::fake::RecordingInputs inputs = game::fake::recordingInputs(ctx);
+        ~RestoreVersions() {
+            game::fake::setGameVersion(ctx, std::move(version));
+            game::fake::setRecordingInputs(ctx, std::move(inputs));
+        }
+    } restore{ctx};
+    game::fake::setGameVersion(ctx, "1.26.60");
+    game::fake::setRecordingInputs(ctx, {.protocolVersion = 944});
 
     auto meta = makeSampleMeta("Showcase", "1.26.60", 944);
     meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{120, false});
@@ -1981,8 +2005,8 @@ TEST(TargetProfileTest, ResolvesNetworkProtocolVersionForGameVersion) {
 }
 
 TEST(PlaybackArchiveWriterTest, WritesUnifiedChunkCacheAndPersistsStorageVersion) {
-    FakeZipArchive              zip;
-    std::filesystem::path const archivePath("unified_writer_test.playback");
+    testing::ScopedTempDir const temp;
+    auto const archivePath = temp.child("unified_writer_test.playback");
 
     PlaybackArchiveWriter writer;
     writer.begin(
@@ -2009,22 +2033,26 @@ TEST(PlaybackArchiveWriterTest, WritesUnifiedChunkCacheAndPersistsStorageVersion
     EXPECT_EQ(writer.subChunkCacheCount(), 2u);
 
     std::string err;
-    ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err)) << err;
     EXPECT_FALSE(writer.isActive());
 
-    auto const archiveIt = zip.archives.find(archivePath.lexically_normal());
-    ASSERT_TRUE(archiveIt != zip.archives.end());
-    auto const& entries = archiveIt->second;
-
-    EXPECT_TRUE(entries.contains("level_chunk_caches/0.bin"));
-    EXPECT_FALSE(entries.contains("sub_chunk_caches/0.bin"));
-    for (auto const& [entryName, entryData] : entries) {
-        (void)entryData;
-        EXPECT_FALSE(entryName.starts_with("sub_chunk_caches/"));
+    EXPECT_TRUE(archive::hasEntry(archivePath, "level_chunk_caches/0.bin"));
+    EXPECT_FALSE(archive::hasEntry(archivePath, "sub_chunk_caches/0.bin"));
+    std::unique_ptr<zip_t, decltype(&zip_discard)> zip(
+        zip_open(util::pathToUtf8(archivePath).c_str(), ZIP_RDONLY, nullptr), &zip_discard
+    );
+    ASSERT_NE(zip.get(), nullptr);
+    auto const count = zip_get_num_entries(zip.get(), 0);
+    ASSERT_GT(count, 0);
+    for (zip_int64_t i = 0; i < count; ++i) {
+        auto const* name = zip_get_name(zip.get(), static_cast<zip_uint64_t>(i), 0);
+        ASSERT_NE(name, nullptr);
+        EXPECT_FALSE(std::string_view(name).starts_with("sub_chunk_caches/"));
     }
 
-    ASSERT_TRUE(entries.contains("metadata.json"));
-    PlaybackMeta const parsedMeta = PlaybackMeta::fromJson(entries.at("metadata.json"));
+    auto const metadata = archive::readEntry(archivePath, "metadata.json", kMaxArchiveMetaBytes, &err);
+    ASSERT_TRUE(metadata.has_value()) << err;
+    PlaybackMeta const parsedMeta = PlaybackMeta::fromJson(*metadata);
     EXPECT_EQ(parsedMeta.protocolVersion, 2225);
     EXPECT_EQ(parsedMeta.storageVersion, 3);
 }

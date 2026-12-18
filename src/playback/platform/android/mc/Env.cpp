@@ -25,6 +25,57 @@ namespace playback::platform::android {
 
 using namespace detail;
 
+void* detail::liveWeather(void* level, int32_t dimension, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(level) || a.dimensionWeatherOff < 0) return nullptr;
+    auto lookup = reinterpret_cast<GetDimensionFn>(
+        resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+    );
+    if (!lookup) return nullptr;
+    auto dim = lookup(level, dimension);
+    if (!isSanePtr(dim.ptr)) return nullptr;
+    auto* weather = readField<void*>(dim.ptr, a.dimensionWeatherOff);
+    return isSanePtr(weather) ? weather : nullptr;
+}
+
+float detail::frameAlphaDetour(void* screen) {
+    float const alpha = presentationHooks.partialTick.load();
+    auto&       rt    = AndroidGameRuntime::instance();
+    if (alpha >= 0 && !rt.isStopping() && rt.isInWorld()) return alpha;
+    auto orig = reinterpret_cast<decltype(&frameAlphaDetour)>(loadOrigPtr(presentationHooks.alphaOriginal));
+    return orig ? orig(screen) : 0.f;
+}
+
+void detail::renderLevelAlphaDetour(void* self, void* screen, void const* frame) {
+    auto orig = reinterpret_cast<decltype(&renderLevelAlphaDetour)>(loadOrigPtr(presentationHooks.renderLevelOriginal));
+    if (!orig) return;
+    auto&       rt    = AndroidGameRuntime::instance();
+    float const alpha = presentationHooks.partialTick.load();
+    if (alpha < 0 || !isSanePtr(screen) || rt.isStopping() || !rt.isInWorld()) return orig(self, screen, frame);
+    auto const& a     = rt.anchors();
+    auto const  index = readField<uint8_t>(screen, a.screenContextFrameAlphaIdxOff);
+    if (index >= 4) return orig(self, screen, frame);
+    auto const offset = a.screenContextFrameAlphaOff + 4 * index;
+    auto const saved  = isCodePtrInImage(a.screenContextGetFrameAlphaVa, a)
+                          ? reinterpret_cast<float (*)(void*)>(mc::stripTag(a.screenContextGetFrameAlphaVa))(screen)
+                          : readField<float>(screen, offset);
+    auto       set    = [&](float value) {
+        if (isCodePtrInImage(a.screenContextSetFrameAlphaVa, a))
+            reinterpret_cast<void (*)(void*, uint32_t, float)>(mc::stripTag(a.screenContextSetFrameAlphaVa))(
+                screen,
+                index,
+                value
+            );
+        else writeField(screen, offset, value);
+    };
+    struct Restore {
+        decltype(set)& setter;
+        float          previous;
+        ~Restore() { setter(previous); }
+    } restore{set, saved};
+    set(alpha);
+    orig(self, screen, frame);
+}
+
 void AndroidGameRuntime::setForceHideHud(bool hide) noexcept { mForceHideHud.store(hide, std::memory_order_release); }
 
 bool AndroidGameRuntime::isForceHideHud() const noexcept { return mForceHideHud.load(std::memory_order_acquire); }
@@ -158,18 +209,17 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
 }
 
 void AndroidGameRuntime::pinWeatherAsync(
-    float rain,
-    float lightning,
-    float /*fog*/,
+    float                   rain,
+    float                   lightning,
+    float                   fog,
     bool                    writeFog,
     EnvApplyCallback        onComplete,
     EnvironmentGuard const& guard
 ) {
     enqueueGameTask(
-        [this, rain, lightning, writeFog, guard, onComplete = std::move(onComplete)](void* ci) {
+        [this, rain, lightning, fog, writeFog, guard, onComplete = std::move(onComplete)](void* ci) {
             EnvApplyResult result{onComplete};
-            // Android exposes only rain and lightning targets. Don't acknowledge a renderer-owned fog write.
-            if (writeFog || !isSanePtr(ci)) return;
+            if (!isSanePtr(ci) || (writeFog && (!mDetourAnchors.hasWeatherFogAnchors() || !std::isfinite(fog)))) return;
             AndroidGameAnchors const& a     = mDetourAnchors;
             bool const                ready = a.clientLevelGetDimensionSlot >= 0 && a.dimensionWeatherOff >= 0
                             && a.weatherRainTargetOff >= 0 && a.weatherLightningTargetOff >= 0
@@ -194,7 +244,12 @@ void AndroidGameRuntime::pinWeatherAsync(
             void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
             if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
-            result.applied = pinWeatherOnGameThread(level, rain, lightning);
+            auto* weather = liveWeather(level, guard.world.dimensionId, a);
+            if (!weather) return;
+            writeField(weather, a.weatherRainTargetOff, rain);
+            writeField(weather, a.weatherLightningTargetOff, lightning);
+            if (writeFog) writeField(weather, a.weatherFogLevelOff, fog);
+            result.applied = true;
         },
         /*notifyOnDiscard=*/true
     );
@@ -366,10 +421,12 @@ float AndroidGameRuntime::onDimensionGetTimeOfDay(void* dim, int32_t time, float
 
     auto orig = reinterpret_cast<DimensionGetTimeOfDayFn>(loadOrigPtr(mOrigDimensionGetTimeOfDay));
     if (!mStopping.load(std::memory_order_acquire)) {
+        float const overrideAlpha = presentationHooks.partialTick.load();
+        if (overrideAlpha >= 0) alpha = overrideAlpha;
         int   whole = time;
         float frac  = alpha;
         if (visuals::resolveReplayTimeOfDay(whole, frac)) {
-            return orig ? orig(dim, whole, frac) : 0.0f;
+            return orig ? orig(dim, whole, overrideAlpha >= 0 ? overrideAlpha : frac) : 0.0f;
         }
     }
     return orig ? orig(dim, time, alpha) : 0.0f;
@@ -491,23 +548,6 @@ void AndroidGameRuntime::beginOfflineRenderTime() {
         anchorsCopy = mDetourAnchors;
     }
     if (initialized && !mStopping.load(std::memory_order_acquire) && mHookOwner) {
-        if (!mParticleEngineTickHooked.load(std::memory_order_acquire) && anchorsCopy.particleEngineTickVa != 0
-            && anchorsCopy.particleEngineInitializedOff >= 0 && anchorsCopy.particleEngineLastTickTimeOff >= 0) {
-            if (!installDetour(
-                    anchorsCopy.particleEngineTickVa,
-                    anchorsCopy,
-                    hookEntry<&particleEngineTickDetour>(),
-                    mOrigParticleEngineTick,
-                    mHookOwner->particleEngineTickHook,
-                    mParticleEngineTickHooked,
-                    "ParticleSystemEngine::tick"
-                )) {
-                playback::log::warn(
-                    game::activeContext(),
-                    "Export timing of particle systems is unavailable; they follow the wall clock"
-                );
-            }
-        }
         if (!mScreenViewRenderHooked.load(std::memory_order_acquire) && anchorsCopy.screenViewRenderVa != 0
             && anchorsCopy.screenViewCurrentTimeOff >= 0) {
             if (!installDetour(
@@ -551,11 +591,9 @@ void AndroidGameRuntime::endOfflineRenderTime() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHookOwner) {
         mHookOwner->screenViewRenderHook.reset();
-        mHookOwner->particleEngineTickHook.reset();
     }
 #endif
     mScreenViewRenderHooked.store(false, std::memory_order_release);
-    mParticleEngineTickHooked.store(false, std::memory_order_release);
 }
 
 void AndroidGameRuntime::advanceOfflineRenderTime(
@@ -616,12 +654,18 @@ void AndroidGameRuntime::onParticleEngineTick(void* engine, float deltaSeconds, 
     DetourDepthGuard depthGuard(mActiveDetours);
 
     auto orig = reinterpret_cast<ParticleEngineTickFn>(loadOrigPtr(mOrigParticleEngineTick));
+    bool const freeze = presentationHooks.pauseParticles && !isStopping() && isInWorld();
+    if (freeze) {
+        paused       = true;
+        deltaSeconds = 0.f;
+    }
     if (!mStopping.load(std::memory_order_acquire) && engine != nullptr
         && mDetourAnchors.particleEngineInitializedOff >= 0 && mDetourAnchors.particleEngineLastTickTimeOff >= 0) {
         std::optional<std::chrono::nanoseconds> step;
         {
             std::lock_guard lock(mOfflineRenderTimeMutex);
             step = mOfflineRenderTimeState.takeRenderSceneStep();
+            if (freeze) step = std::chrono::nanoseconds::zero();
         }
         uint8_t initialized = 0;
         std::memcpy(

@@ -14,8 +14,8 @@ TEST(SystemBoundaryTest, ContextsStartIsolatedWithNoAvailableCapabilities) {
     ASSERT_NE(second.ctx.get(), nullptr);
     EXPECT_NE(first.ctx.get(), second.ctx.get());
     fake::setAllCapabilitiesAvailable(first, true);
-    EXPECT_TRUE(client::capabilitySnapshot(first).clientTick.available);
-    const auto caps = client::capabilitySnapshot(second);
+    EXPECT_TRUE(client::capabilities(first).clientTick.available);
+    const auto caps = client::capabilities(second);
     EXPECT_FALSE(caps.clientTick.available);
     EXPECT_FALSE(caps.worldLaunch.available);
     EXPECT_FALSE(caps.dimensionChange.available);
@@ -36,7 +36,7 @@ TEST(SystemBoundaryTest, ContextsStartIsolatedWithNoAvailableCapabilities) {
     EXPECT_FALSE(caps.exportClock.available);
     EXPECT_FALSE(caps.screenPreview.available);
     EXPECT_FALSE(caps.blockRaycast.available);
-    EXPECT_TRUE(system::isSettled(second));
+    EXPECT_FALSE(fake::runNextTask(second));
 }
 
 TEST(SystemBoundaryTest, ReportsConfiguredPathsClocksAndHostProperties) {
@@ -65,14 +65,14 @@ TEST(SystemBoundaryTest, ReportsConfiguredPathsClocksAndHostProperties) {
     EXPECT_EQ(messages.front(), "ready");
 }
 
-TEST(SystemBoundaryTest, MountAndUnmountRefreshCapabilitiesEvenOnPartialFailure) {
+TEST(SystemBoundaryTest, OnlySuccessfulPackChangesRefreshCapabilities) {
     fake::ScopedFakeContext ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
     const std::vector<ResourcePackEntry> packs{
         {"a", "1", "base",  0},
         {"b", "2", "extra", 1}
     };
-    auto       revision = client::capabilitySnapshot(ctx).revision;
+    auto       revision = client::capabilities(ctx).revision;
     const auto full     = std::get<ResourcePackMountReport>(system::mountResourcePacks(ctx, packs));
     EXPECT_TRUE(full.allMounted);
     EXPECT_TRUE(full.failures.empty());
@@ -80,23 +80,22 @@ TEST(SystemBoundaryTest, MountAndUnmountRefreshCapabilitiesEvenOnPartialFailure)
     EXPECT_EQ(full.mountedIds[0], "a");
     EXPECT_EQ(full.mountedIds[1], "b");
     EXPECT_EQ(std::get<0>(system::activeResourcePacks(ctx)).size(), 2u);
-    EXPECT_GT(client::capabilitySnapshot(ctx).revision, revision);
-    revision = client::capabilitySnapshot(ctx).revision;
+    EXPECT_GT(client::capabilities(ctx).revision, revision);
+    revision = client::capabilities(ctx).revision;
     EXPECT_TRUE(isOk(system::unmountResourcePacks(ctx)));
     EXPECT_TRUE(std::get<0>(system::activeResourcePacks(ctx)).empty());
-    EXPECT_GT(client::capabilitySnapshot(ctx).revision, revision);
+    EXPECT_GT(client::capabilities(ctx).revision, revision);
 
     fake::setMountFailures(ctx, {makeError(ErrorCode::Failed, "1", "mount", "missing b")});
-    revision           = client::capabilitySnapshot(ctx).revision;
+    revision           = client::capabilities(ctx).revision;
     const auto partial = std::get<ResourcePackMountReport>(system::mountResourcePacks(ctx, packs));
     EXPECT_FALSE(partial.allMounted);
     ASSERT_EQ(partial.failures.size(), 1u);
     EXPECT_EQ(partial.failures.front().code, ErrorCode::Failed);
     EXPECT_EQ(partial.failures.front().reason, "missing b");
-    EXPECT_GT(client::capabilitySnapshot(ctx).revision, revision);
-    EXPECT_EQ(std::get<Error>(world::launchReplayWorld(ctx, {"test", "id"})).code, ErrorCode::Rejected);
-    EXPECT_TRUE(isOk(system::unmountResourcePacks(ctx)));
-    EXPECT_TRUE(isOk(world::launchReplayWorld(ctx, {"test", "id"})));
+    EXPECT_EQ(client::capabilities(ctx).revision, revision);
+    EXPECT_TRUE(partial.mountedIds.empty());
+    EXPECT_TRUE(std::get<0>(system::activeResourcePacks(ctx)).empty());
 }
 
 TEST(SystemBoundaryTest, ExecutesCurrentTasksAndCancelsExpiredGuards) {
@@ -106,7 +105,7 @@ TEST(SystemBoundaryTest, ExecutesCurrentTasksAndCancelsExpiredGuards) {
     fake::setAllCapabilitiesAvailable(ctx, true);
     const auto guard = fake::advanceWorldGuard(ctx, 1);
     auto       post  = [&] {
-        return system::postToGameThread(ctx, guard, [&] { ++runs; }, [&](TaskOutcome o) { outcomes.push_back(o); });
+        return client::postToGameThread(ctx, guard, [&] { ++runs; }, [&](TaskOutcome o) { outcomes.push_back(o); });
     };
     ASSERT_TRUE(isOk(post()));
     ASSERT_TRUE(fake::runNextTask(ctx));
@@ -118,13 +117,12 @@ TEST(SystemBoundaryTest, ExecutesCurrentTasksAndCancelsExpiredGuards) {
     ASSERT_EQ(outcomes.size(), 2u);
     EXPECT_EQ(outcomes[0], TaskOutcome::Executed);
     EXPECT_EQ(outcomes[1], TaskOutcome::Cancelled);
-    EXPECT_TRUE(system::isSettled(ctx));
+    EXPECT_FALSE(fake::runNextTask(ctx));
 }
 
-TEST(SystemBoundaryTest, EvictionAndShutdownCountTasksUntilCompletionReturns) {
+TEST(SystemBoundaryTest, EvictionAndUninstallCompleteQueuedTasksOnce) {
     int                      runs = 0;
     std::vector<TaskOutcome> outcomes;
-    std::vector<std::size_t> counts;
     std::vector<int>         completed;
     fake::ScopedFakeContext  ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
@@ -135,39 +133,30 @@ TEST(SystemBoundaryTest, EvictionAndShutdownCountTasksUntilCompletionReturns) {
         return [&, id](TaskOutcome outcome) {
             completed.push_back(id);
             outcomes.push_back(outcome);
-            counts.push_back(system::pendingTaskCount(ctx));
         };
     };
-    ASSERT_TRUE(isOk(system::postToGameThread(ctx, guard, run, done(1))));
-    ASSERT_TRUE(isOk(system::postToGameThread(ctx, guard, run, done(2))));
+    ASSERT_TRUE(isOk(client::postToGameThread(ctx, guard, run, done(1))));
+    ASSERT_TRUE(isOk(client::postToGameThread(ctx, guard, run, done(2))));
     ASSERT_EQ(outcomes.size(), 1u);
     EXPECT_EQ(completed.front(), 1);
     EXPECT_EQ(outcomes.front(), TaskOutcome::Evicted);
-    EXPECT_EQ(counts.front(), 2u);
-    EXPECT_EQ(system::pendingTaskCount(ctx), 1u);
-    EXPECT_FALSE(system::isSettled(ctx));
-    EXPECT_TRUE(isOk(system::drainTasks(ctx)));
-    EXPECT_TRUE(isOk(system::drainTasks(ctx)));
+    EXPECT_TRUE(isOk(client::uninstallEvents(ctx)));
+    EXPECT_TRUE(isOk(client::uninstallEvents(ctx)));
     EXPECT_FALSE(fake::runNextTask(ctx));
     ASSERT_EQ(outcomes.size(), 2u);
     EXPECT_EQ(completed.back(), 2);
     EXPECT_EQ(outcomes.back(), TaskOutcome::Shutdown);
-    EXPECT_EQ(counts.back(), 1u);
     EXPECT_EQ(runs, 0);
-    EXPECT_EQ(system::pendingTaskCount(ctx), 0u);
-    EXPECT_TRUE(system::isSettled(ctx));
 }
 
 TEST(SystemBoundaryTest, SynchronousRejectionReleasesBothCallbacks) {
     auto                    calls = std::make_shared<int>(0);
     fake::ScopedFakeContext ctx;
     const auto              guard = fake::advanceWorldGuard(ctx, 0);
-    const auto result = system::postToGameThread(ctx, guard, [calls] { ++*calls; }, [calls](TaskOutcome) { ++*calls; });
+    const auto result = client::postToGameThread(ctx, guard, [calls] { ++*calls; }, [calls](TaskOutcome) { ++*calls; });
     EXPECT_EQ(std::get<Error>(result).code, ErrorCode::Unavailable);
     EXPECT_EQ(calls.use_count(), 1L);
-    EXPECT_EQ(system::pendingTaskCount(ctx), 0u);
     EXPECT_FALSE(fake::runNextTask(ctx));
-    EXPECT_TRUE(isOk(system::drainTasks(ctx)));
     EXPECT_EQ(*calls, 0);
 }
 

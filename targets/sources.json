@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "core": [
-    "src/playback/Playback.cpp",
     "src/playback/audio/AudioWaveform.cpp",
     "src/playback/audio/AvAudioDecoder.cpp",
+    "src/playback/audio/ExportAudioCapture.cpp",
     "src/playback/audio/ExportAudioMuxer.cpp",
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioCache.cpp",
@@ -164,6 +164,8 @@
     "src/playback/visuals/ReplayWorldEnvCore.cpp"
   ],
   "ui": [
+    "src/playback/Playback.cpp",
+    "src/playback/editor/EditorRuntimeHost.cpp",
     "src/playback/editor/input/KeyMap.cpp",
     "src/playback/ui/component/Button.cpp",
     "src/playback/ui/component/ListItem.cpp",
@@ -216,8 +218,6 @@
   ],
   "mod": {
     "shared": [
-      "src/playback/audio/ExportAudioCapture.cpp",
-      "src/playback/editor/EditorRuntimeHost.cpp",
       "src/playback/screen/RecordDialogs.cpp",
       "src/playback/screen/SelectReplayScreen.cpp",
       "src/playback/state/EditorController.cpp",
@@ -282,6 +282,7 @@
     "android": [
       "src/playback/platform/android/AndroidJniBridge.cpp",
       "src/playback/platform/android/AndroidModEntry.cpp",
+      "src/playback/platform/android/AndroidProcessIdentity.cpp",
       "src/playback/platform/android/AndroidRuntimeBootstrap.cpp",
       "src/playback/platform/android/HostUi.cpp",
       "src/playback/platform/android/audio/AndroidAAudioOutput.cpp",
@@ -330,7 +331,6 @@
   "tests": {
     "support": [
       "tests/fakes/FakeGame.cpp",
-      "tests/testing/fake_packet_codec.cpp",
       "tests/testing/playback_archive_writer.cpp",
       "tests/testing/test_main.cpp"
     ],
@@ -342,12 +342,6 @@
       "tests/platform/android/address_norm_test.cpp",
       "tests/platform/android/android_capability_probe_test.cpp",
       "tests/platform/android/android_native_packet_remap_test.cpp",
-      "tests/platform/android/chunk_injection_queue_test.cpp",
-      "tests/platform/android/entity_delta_state_test.cpp",
-      "tests/platform/android/observer_sync_state_test.cpp",
-      "tests/platform/android/snapshot_stepper_test.cpp",
-      "tests/platform/android/terrain_reconstruction_test.cpp",
-      "tests/platform/android/world_configuration_test.cpp",
       "tests/unit/app/playback_lifecycle_test.cpp",
       "tests/unit/audio/av_audio_decoder_test.cpp",
       "tests/unit/audio/preview_audio_test.cpp",
@@ -365,7 +359,6 @@
       "tests/unit/core/file_browser_model_test.cpp",
       "tests/unit/core/format_codec_test.cpp",
       "tests/unit/core/gain_stage_lifecycle_test.cpp",
-      "tests/unit/core/game_runtime_replay_native_ports_test.cpp",
       "tests/unit/core/game_runtime_replay_support_test.cpp",
       "tests/unit/core/hud_and_overlay_policy_test.cpp",
       "tests/unit/core/input_routing_test.cpp",
@@ -410,7 +403,6 @@
       "tests/unit/exporting/offline_render_boundary_test.cpp",
       "tests/unit/exporting/replay_export_driver_test.cpp",
       "tests/unit/exporting/replay_export_service_test.cpp",
-      "tests/unit/exporting/software_offline_render_test.cpp",
       "tests/unit/game/audio_boundary_test.cpp",
       "tests/unit/game/client_boundary_test.cpp",
       "tests/unit/game/render_boundary_test.cpp",
@@ -420,7 +412,6 @@
       "tests/unit/keyframe/keyframe_evaluators_test.cpp",
       "tests/unit/keyframe/third_person_pull_back_test.cpp",
       "tests/unit/media/av_support_test.cpp",
-      "tests/unit/ports/replay_session_defaults_test.cpp",
       "tests/unit/state/editing_commands_test.cpp",
       "tests/unit/state/editor_view_model_test.cpp",
       "tests/unit/state/recording_view_model_test.cpp",

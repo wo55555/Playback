@@ -1,6 +1,7 @@
 #include "playback/core/ui/CompactPreviewModels.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/PointerOwnership.h"
 #include "playback/core/ui/TouchDisambiguator.h"
@@ -532,9 +533,6 @@ TEST(TouchAndInputCoreTest, EvaluatesViewportLongPressForConsumedAndPassthroughT
 }
 
 TEST(TouchAndInputCoreTest, TracksOrthogonalInputCapabilitiesAndSimulatedOverrides) {
-    using playback::ports::InputCapabilities;
-    using playback::ports::InputMode;
-    using playback::ports::PrimaryPointer;
 
     InputModeTracker tracker(InputMode::Touch);
     EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
@@ -587,9 +585,6 @@ TEST(TouchAndInputCoreTest, TracksOrthogonalInputCapabilitiesAndSimulatedOverrid
 }
 
 TEST(TouchAndInputCoreTest, DerivesDisplayAndUiMetricsFromInputCapabilities) {
-    using playback::ports::InputCapabilities;
-    using playback::ports::InputMode;
-    using playback::ports::PrimaryPointer;
 
     {
         DisplayMetrics dm{};

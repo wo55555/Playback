@@ -10,7 +10,7 @@ namespace {
 
 using Input    = mc::AndroidStartupProbeInput;
 using Snapshot = game::CapabilitySnapshot;
-using Reason   = game::RefreshReason;
+using Reason   = mc::RefreshReason;
 
 struct CapabilityCase {
     const char*           primitive;
@@ -23,7 +23,17 @@ constexpr CapabilityCase kCases[] = {
     {"clientTick",                  &Snapshot::clientTick,         &Input::hasClientTickAnchors,      &Input::clientTickBound        },
     {"launchReplayWorld",           &Snapshot::worldLaunch,        &Input::hasWorldLaunchAnchors,     &Input::worldLaunchBound       },
     {"changeDimension",             &Snapshot::dimensionChange,    &Input::hasDimensionChangeAnchors, &Input::dimensionChangeBound   },
-    {"injectSubChunk",              &Snapshot::chunkInjection,     &Input::hasSubChunkDirectAnchors,  &Input::chunkInjectionBound    },
+    {"readColumnState", &Snapshot::readColumnState, &Input::hasColumnStateAnchors, &Input::readColumnStateBound},
+    {"serializeItemRegistry", &Snapshot::serializeItemRegistry, &Input::hasItemRegistryAnchors, &Input::serializeItemRegistryBound},
+    {"installDimensionDefinition", &Snapshot::installDimensionDefinition, &Input::hasDefinitionInsertAnchors, &Input::installDimensionDefinitionBound},
+    {"registerDimension", &Snapshot::registerDimension, &Input::hasRegistrationAnchors, &Input::registerDimensionBound},
+    {"readDimensionDefinitions", &Snapshot::readDimensionDefinitions, nullptr, &Input::readDimensionDefinitionsBound},
+    {"retainColumn", &Snapshot::columnRetention, nullptr, &Input::columnRetentionBound},
+    {"readInventoryAndHud", &Snapshot::inventoryAndHud, nullptr, &Input::inventoryAndHudBound},
+    {"setServerObserverFeet", &Snapshot::serverObserverFeet, &Input::hasDimensionChangeAnchors, &Input::serverObserverFeetBound},
+    {"requestFrameCapture", &Snapshot::frameCapture, nullptr, &Input::frameCaptureBound},
+    {"renderSample", &Snapshot::offlineRender, &Input::hasExportClockAnchors, &Input::offlineRenderBound},
+    {"applySubChunk",               &Snapshot::chunkInjection,     &Input::hasSubChunkDirectAnchors,  &Input::chunkInjectionBound    },
     {"writePersistentChunk",
      &Snapshot::persistentChunks,
      &Input::hasPersistentChunkAnchors,
@@ -72,7 +82,33 @@ constexpr CapabilityCase kCases[] = {
     {"setListener",                 &Snapshot::nativeSpatialAudio, nullptr,                           &Input::nativeSpatialAudioBound},
     {"setParticleAgingPaused",      &Snapshot::particleAging,      &Input::hasParticleAgingAnchors,   &Input::particleAgingBound     },
 };
-static_assert(std::size(kCases) == 30);
+static_assert(std::size(kCases) == 40);
+
+using Field = game::CapabilityState Snapshot::*;
+struct Dependency {
+    Field aggregate;
+    Field leaf;
+};
+
+// Aggregates publish the first unavailable prerequisite, in diagnostic priority order.
+constexpr Dependency kDependencies[] = {
+    {&Snapshot::worldSnapshot, &Snapshot::readColumnState},
+    {&Snapshot::worldSnapshot, &Snapshot::serializeItemRegistry},
+    {&Snapshot::worldSnapshot, &Snapshot::inventoryAndHud},
+    {&Snapshot::worldSnapshot, &Snapshot::packetCodec},
+    {&Snapshot::registerDimension, &Snapshot::installDimensionDefinition},
+    {&Snapshot::chunkInjection, &Snapshot::readColumnState},
+    {&Snapshot::chunkInjection, &Snapshot::columnRetention},
+    {&Snapshot::chunkInjection, &Snapshot::packetReplay},
+    {&Snapshot::offlineRender, &Snapshot::exportClock},
+    {&Snapshot::offlineRender, &Snapshot::frameCapture},
+};
+
+std::size_t affectedCount(Field field) {
+    std::size_t count = 1;
+    for (auto const& dependency : kDependencies) count += dependency.leaf == field;
+    return count;
+}
 
 struct GateCase {
     bool Input::*         flag;
@@ -116,6 +152,7 @@ Input readyInput() {
     input.initialized               = true;
     input.anchorsResolved           = true;
     input.hasClientInstance         = true;
+    input.hasLevel                  = true;
     input.hasScreenModel            = true;
     input.eglReady                  = true;
     input.resourcePackRepoReady     = true;
@@ -145,7 +182,17 @@ void checkSnapshot(const mc::AndroidStartupProbeReport& report) {
         const auto& entry = report.entries[i];
         const auto& field = report.snapshot.*kCases[i].field;
         EXPECT_EQ(entry.primitive, kCases[i].primitive);
-        EXPECT_EQ(entry.state.primitive, entry.primitive);
+        auto expected = kCases[i].primitive;
+        for (auto const& [aggregate, leaf] : kDependencies) {
+            if (aggregate != kCases[i].field || (report.snapshot.*leaf).available) continue;
+            for (auto const& item : kCases) {
+                if (item.field == leaf) expected = item.primitive;
+            }
+            EXPECT_FALSE(entry.state.available);
+            EXPECT_EQ(entry.state.reason, (report.snapshot.*leaf).reason);
+            break;
+        }
+        EXPECT_EQ(entry.state.primitive, expected);
         EXPECT_EQ(entry.state.version, report.snapshot.gameVersion);
         EXPECT_EQ(field.version, entry.state.version);
         EXPECT_EQ(field.primitive, entry.state.primitive);
@@ -189,7 +236,9 @@ TEST(AndroidCapabilityProbeTest, EachAnchorIsRequiredEvenAfterInstallation) {
         input.*item.anchor = false;
         const auto report  = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
-        EXPECT_EQ(report.unavailableCount(), 1U);
+        auto const shared = item.anchor == &Input::hasDimensionChangeAnchors
+                         || item.anchor == &Input::hasExportClockAnchors;
+        EXPECT_EQ(report.unavailableCount(), shared ? 2U : affectedCount(item.field));
         const auto& state = report.snapshot.*item.field;
         EXPECT_EQ(state.reason, "Required anchor unresolved for " + state.primitive);
     }
@@ -206,16 +255,17 @@ TEST(AndroidCapabilityProbeTest, AnchorsAloneNeverProveInstallation) {
     const auto report = mc::evaluateAndroidCapabilities(input);
     checkSnapshot(report);
     EXPECT_EQ(report.availableCount(), 0U);
-    for (const auto& entry : report.entries) {
+    for (std::size_t i = 0; i < report.entries.size(); ++i) {
+        const auto& entry = report.entries[i];
         EXPECT_TRUE(entry.resolved);
-        if (entry.primitive == "packetCodec" || entry.primitive == "asyncExport" || entry.primitive == "playMemorySound"
-            || entry.primitive == "setListener") {
+        if (kCases[i].field == &Snapshot::frameCapture || entry.primitive == "packetCodec"
+            || entry.primitive == "asyncExport" || entry.primitive == "playMemorySound" || entry.primitive == "setListener") {
             EXPECT_TRUE(entry.installed);
             EXPECT_FALSE(entry.runtimeReady);
             continue;
         }
         EXPECT_FALSE(entry.installed);
-        EXPECT_TRUE(entry.state.reason.starts_with("Required hook not installed for " + entry.primitive));
+        EXPECT_TRUE(entry.state.reason.starts_with("Required hook not installed for " + entry.state.primitive));
     }
 }
 
@@ -250,7 +300,9 @@ TEST(AndroidCapabilityProbeTest, PrerequisitesPrecedeBindingAndPreserveMountErro
     EXPECT_EQ(snapshot.resourcePacks.reason, "ResourcePackRepository not ready");
     EXPECT_EQ(snapshot.fmodCapture.reason, "FMOD live mixer unavailable");
     EXPECT_EQ(snapshot.packEmbedding.reason, "ResourcePackRepository not ready");
-    EXPECT_EQ(report.unavailableCount(), 8U);
+    EXPECT_EQ(snapshot.frameCapture.reason, "EGL surface not ready");
+    EXPECT_EQ(snapshot.offlineRender.reason, "EGL surface not ready");
+    EXPECT_EQ(report.unavailableCount(), 10U);
     for (const auto& entry : report.entries) EXPECT_EQ(entry.runtimeReady, entry.state.available);
 
     input.eglReady         = true;
@@ -290,7 +342,7 @@ TEST(AndroidCapabilityProbeTest, RecordingAndReplayPrerequisitesAreIndependentOf
         input.*item.flag  = false;
         const auto report = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
-        EXPECT_EQ(report.unavailableCount(), item.flag == &Input::packetCodecReady ? 2U : 1U);
+        EXPECT_EQ(report.unavailableCount(), affectedCount(item.field));
         EXPECT_EQ((report.snapshot.*item.field).reason, item.name);
     }
 }
@@ -341,7 +393,8 @@ TEST(AndroidCapabilityProbeTest, SnapshotNamesMissingSerializerAnchorsAndRecover
     input.packetCodecReady = false;
     const auto state       = mc::evaluateAndroidCapabilities(input).snapshot.worldSnapshot;
     EXPECT_FALSE(state.available);
-    EXPECT_EQ(state.reason, "packetCodec unavailable");
+    EXPECT_EQ(state.primitive, "packetCodec");
+    EXPECT_EQ(state.reason, "Packet codec not ready");
     input.packetCodecReady = true;
     EXPECT_TRUE(mc::evaluateAndroidCapabilities(input).snapshot.worldSnapshot.available);
 }
@@ -395,7 +448,7 @@ TEST(AndroidCapabilityProbeTest, EveryPrimitiveNeedsItsOwnBinding) {
         input.*item.binding = false;
         const auto report   = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
-        EXPECT_EQ(report.availableCount(), std::size(kCases) - 1U);
+        EXPECT_EQ(report.availableCount(), std::size(kCases) - affectedCount(item.field));
         for (const auto& entry : report.entries) {
             EXPECT_TRUE(entry.resolved && entry.installed && entry.runtimeReady);
         }
@@ -451,10 +504,10 @@ TEST(AndroidCapabilityProbeTest, RefreshUsesCurrentMeasurementsAndCallerRevision
 }
 
 TEST(AndroidCapabilityProbeTest, EngineAndUiObserveTheSamePublishedSnapshotAcrossRefreshes) {
-    auto                   input = readyInput();
-    Snapshot               ui;
-    game::IngressCallbacks ingress;
-    ingress.onCapabilitiesChanged = [&ui](const Snapshot& published) { ui = published; };
+    auto         input = readyInput();
+    Snapshot     ui;
+    game::Events events;
+    events.capabilitiesChanged = [&ui](const Snapshot& published) { ui = published; };
     for (const auto reason : {Reason::Startup, Reason::WorldEnter, Reason::ResourcePackMount, Reason::WorldLeave}) {
         input.reason = reason;
         ++input.revision;
@@ -465,7 +518,7 @@ TEST(AndroidCapabilityProbeTest, EngineAndUiObserveTheSamePublishedSnapshotAcros
         const auto report = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
         const auto& engine = report.snapshot;
-        ingress.onCapabilitiesChanged(engine);
+        events.capabilitiesChanged(engine);
         EXPECT_EQ(engine.revision, input.revision);
         EXPECT_EQ(ui.revision, engine.revision);
         EXPECT_EQ(ui.gameVersion, engine.gameVersion);
@@ -495,7 +548,7 @@ TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLine
     const auto report                = mc::evaluateAndroidCapabilities(input);
     const auto text                  = mc::formatAndroidStartupReport(report);
     EXPECT_TRUE(text.find("version=1.26.60 majorLine=26.60 buildId=aabbccdd") != std::string::npos);
-    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=29") != std::string::npos);
+    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=39") != std::string::npos);
     EXPECT_TRUE(text.find("requestBlockPick") == std::string::npos);
     for (const auto& entry : report.entries) {
         if (entry.state.available) continue;

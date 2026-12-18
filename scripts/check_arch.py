@@ -1069,7 +1069,7 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
                         f"forbidden in cross-platform tests: {line.strip()}"
                     )
 
-    forbidden_unit_io_include = re.compile(r'^\s*#\s*include\s*[<"](testing/scoped_temp_dir\.h)')
+    # Concrete archive tests use testing/scoped_temp_dir.h for isolated temporary files.
     unit_base = ROOT / "tests" / "unit"
     if unit_base.exists():
         for file_path in sorted(unit_base.rglob("*")):
@@ -1077,14 +1077,6 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
             errors.extend(_scan_shared_purity(rel))
-            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            for lineno, line in enumerate(cleaned.splitlines(), 1):
-                match = forbidden_unit_io_include.search(line)
-                if match:
-                    errors.append(
-                        f"[test-arch] {rel}:{lineno}: disk/ZIP include '{match.group(1)}' "
-                        f"belongs in tests/integration/: {line.strip()}"
-                    )
 
     test_cpp_name_re = re.compile(r"^[a-z][a-z0-9_]*_test\.cpp$")
     for rel_dir in ("tests/unit", "tests/integration", "tests/platform"):

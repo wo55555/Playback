@@ -3,6 +3,7 @@
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/audio/AndroidFmodGainStage.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/RuntimeInternal.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -95,6 +96,20 @@ struct Voice {
 struct Vector {
     float x, y, z;
 };
+constexpr unsigned FMOD_3D               = 0x10u;
+constexpr unsigned FMOD_3D_LINEARROLLOFF = 0x00200000u;
+using Set3DAttributes     = int (*)(void*, Vector const*, Vector const*);
+using Set3DMinMaxDistance = int (*)(void*, float, float);
+template <class Fn>
+Fn spatialFunction(char const* name, uintptr_t platform::android::AndroidGameAnchors::*stub) {
+    if (auto symbol = dlsym(RTLD_DEFAULT, name)) return reinterpret_cast<Fn>(symbol);
+    auto const& anchors = runtime().anchors();
+    auto const  va      = anchors.*stub;
+    if (!anchors.textStart || anchors.textEnd <= anchors.textStart || (va & 3u)
+        || !platform::android::detail::isCodePtrInImage(va, anchors))
+        return nullptr;
+    return reinterpret_cast<Fn>(va);
+}
 using Listener = int (*)(void*, int, Vector const*, Vector const*, Vector const*, Vector const*);
 Listener listenerApi() {
     return reinterpret_cast<Listener>(dlsym(RTLD_DEFAULT, "FMOD_System_Set3DListenerAttributes"));
@@ -163,11 +178,35 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
     if (sound.bytes.empty() || sound.bytes.size() > 16u * 1024 * 1024 || !std::isfinite(sound.volume)
         || !std::isfinite(sound.pitch) || sound.volume < 0 || sound.pitch <= 0)
         return invalid("playMemorySound");
-    if (sound.is3D || !memoryAudioAvailable()) return unavailable("playMemorySound");
+    if (!memoryAudioAvailable()) return unavailable("playMemorySound");
     std::lock_guard      lock(c.audioMutex);
-    auto&                voices = state(c).voices;
+    auto&                audioState = state(c);
+    auto&                voices     = audioState.voices;
     hooks::FmodCallScope call;
     if (!call) return unavailable("playMemorySound");
+    Set3DAttributes     setAttributes{};
+    Set3DMinMaxDistance setDistance{};
+    Vector              position{}, velocity{};
+    float               minDistance{}, maxDistance{};
+    if (sound.is3D) {
+        using platform::android::AndroidGameAnchors;
+        setAttributes = spatialFunction<Set3DAttributes>(
+            "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_",
+            &AndroidGameAnchors::fmodChannelSet3DAttributesPltVa
+        );
+        setDistance = spatialFunction<Set3DMinMaxDistance>(
+            "_ZN4FMOD5Sound19set3DMinMaxDistanceEff",
+            &AndroidGameAnchors::fmodSoundSet3DMinMaxDistancePltVa
+        );
+        if (!setAttributes || !setDistance) return unavailable("playMemorySound");
+        if (!std::isfinite(sound.minDistance) || !std::isfinite(sound.maxDistance)) return invalid("playMemorySound");
+        minDistance = std::max(0.01f, sound.minDistance);
+        maxDistance = std::max(minDistance + 0.01f, sound.maxDistance);
+        if (maxDistance <= minDistance) return invalid("playMemorySound");
+        // Memory sound events carry no emitter coordinates. Start at the last known listener position.
+        auto const& listener = audioState.listener;
+        if (listener.valid) position = {listener.x, listener.y, listener.z};
+    }
     if (voices.size() >= 64) {
         if (!retire(voices.front())) return busy();
         voices.erase(voices.begin());
@@ -177,12 +216,15 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
     auto const&            api = hooks::fmodApi();
     FMOD_CREATESOUNDEXINFO info{};
     info.length = uint32_t(sound.bytes.size());
-    auto  mode  = FMOD_OPENMEMORY | FMOD_CREATESAMPLE | FMOD_LOOP_OFF | FMOD_2D | FMOD_IGNORETAGS;
+    auto mode = FMOD_OPENMEMORY | FMOD_CREATESAMPLE | FMOD_LOOP_OFF | FMOD_IGNORETAGS
+              | (sound.is3D ? FMOD_3D | FMOD_3D_LINEARROLLOFF : FMOD_2D);
     Voice v{lease.system(), lease.generation(), nullptr, nullptr};
     if (api.createSound(v.system, reinterpret_cast<char const*>(sound.bytes.data()), mode, &info, &v.sound) || !v.sound)
         return unavailable("createSound");
-    if (api.playSound(v.system, v.sound, nullptr, 1, &v.channel) || !v.channel
+    if ((sound.is3D && setDistance(v.sound, minDistance, maxDistance))
+        || api.playSound(v.system, v.sound, nullptr, 1, &v.channel) || !v.channel
         || api.channelSetVolume(v.channel, sound.volume) || api.channelSetPitch(v.channel, sound.pitch)
+        || (sound.is3D && setAttributes(v.channel, &position, &velocity))
         || api.channelSetPaused(v.channel, 0)) {
         if (v.channel) api.channelStop(v.channel);
         if (api.soundRelease(v.sound)) voices.push_back(v);

@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 
 #include <cstdint>
@@ -10,37 +11,14 @@
 #include <vector>
 
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/platform/io/LibzipArchive.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/io/ZipArchive.h"
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
 namespace {
 
-class ScopedLibzipPort {
-public:
-    ScopedLibzipPort() noexcept
-    : mHadPrevious(ports::hasZipArchive()),
-      mPrevious(mHadPrevious ? &ports::zipArchive() : nullptr) {
-        ports::setZipArchive(&mArchive);
-    }
-
-    ~ScopedLibzipPort() { ports::setZipArchive(mHadPrevious ? mPrevious : nullptr); }
-
-    ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
-    ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
-
-    [[nodiscard]] platform::io::LibzipArchive& get() noexcept { return mArchive; }
-
-private:
-    platform::io::LibzipArchive mArchive;
-    bool                        mHadPrevious{false};
-    ports::IZipArchive*         mPrevious{nullptr};
-};
 
 [[nodiscard]] std::vector<uint8_t> toBytes(std::string_view text) {
     return {reinterpret_cast<uint8_t const*>(text.data()), reinterpret_cast<uint8_t const*>(text.data()) + text.size()};
@@ -55,12 +33,7 @@ void writeRawBytes(std::filesystem::path const& path, std::string_view bytes) {
 }
 
 TEST(LegacyReplayLoaderTest, LoadsValidLegacyMcprWithTrackAndEntities) {
-    testing::ScopedTempDir           temp("legacy_replay_valid");
-    testing::fakes::FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort                       zipPort;
+    testing::ScopedTempDir temp("legacy_replay_valid");
 
     auto meta       = testing::builders::makeSampleMeta("Android Legacy Run", "1.26.60", 944);
     meta.worldName  = "Bedrock Mobile World";
@@ -80,15 +53,17 @@ TEST(LegacyReplayLoaderTest, LoadsValidLegacyMcprWithTrackAndEntities) {
 
     std::filesystem::path const mcprPath = temp.child("legacy_mobile.mcpr");
     std::string                 zipErr;
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        mcprPath,
-        {
-            ports::ZipWriteEntry{"metadata.json",      toBytes(meta.toJson())},
-            ports::ZipWriteEntry{"android_track.json", toBytes(trackJson)    },
-            ports::ZipWriteEntry{"entities.json",      toBytes(entitiesJson) },
+    ASSERT_TRUE(
+        io::writeArchive(
+            mcprPath,
+            {
+                io::ZipWriteEntry{"metadata.json",      toBytes(meta.toJson())},
+                io::ZipWriteEntry{"android_track.json", toBytes(trackJson)    },
+                io::ZipWriteEntry{"entities.json",      toBytes(entitiesJson) },
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
 
     LegacyReplayData data;
     std::string      err;
@@ -114,25 +89,22 @@ TEST(LegacyReplayLoaderTest, LoadsValidLegacyMcprWithTrackAndEntities) {
 }
 
 TEST(LegacyReplayLoaderTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMalformed) {
-    testing::ScopedTempDir           temp("legacy_replay_fallback");
-    testing::fakes::FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort                       zipPort;
+    testing::ScopedTempDir temp("legacy_replay_fallback");
 
     auto const meta = testing::builders::makeSampleMeta("No Track Archive", "1.26.60", 944);
 
     // Archive with metadata.json only (no android_track.json).
     std::filesystem::path const noTrackPath = temp.child("missing_track.mcpr");
     std::string                 zipErr;
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        noTrackPath,
-        {
-            ports::ZipWriteEntry{"metadata.json", toBytes(meta.toJson())}
+    ASSERT_TRUE(
+        io::writeArchive(
+            noTrackPath,
+            {
+                io::ZipWriteEntry{"metadata.json", toBytes(meta.toJson())}
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
 
     LegacyReplayData noTrackData;
     std::string      err;
@@ -141,39 +113,41 @@ TEST(LegacyReplayLoaderTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMal
     EXPECT_FALSE(noTrackData.entities.empty());
     EXPECT_FALSE(noTrackData.players.empty());
 
+    auto const logCount = game::fake::logMessages(game::activeContext()).size();
     // Archive with malformed android_track.json logs a warning and degrades to synthesized baseline.
     std::filesystem::path const badTrackPath = temp.child("malformed_track.mcpr");
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        badTrackPath,
-        {
-            ports::ZipWriteEntry{"metadata.json",      toBytes(meta.toJson())    },
-            ports::ZipWriteEntry{"android_track.json", toBytes("{not valid json")},
+    ASSERT_TRUE(
+        io::writeArchive(
+            badTrackPath,
+            {
+                io::ZipWriteEntry{"metadata.json",      toBytes(meta.toJson())    },
+                io::ZipWriteEntry{"android_track.json", toBytes("{not valid json")},
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
 
     LegacyReplayData badTrackData;
     ASSERT_TRUE(loadLegacyReplay(badTrackPath, badTrackData, err, "1.26.60", 944));
     EXPECT_FALSE(badTrackData.samples.empty());
-    EXPECT_FALSE(host.logs.empty());
+    EXPECT_GT(game::fake::logMessages(game::activeContext()).size(), logCount);
 }
 
 TEST(LegacyReplayLoaderTest, RejectsMaxTicksBeforeSynthesizingMissingTrack) {
-    testing::ScopedTempDir                 temp("legacy_max_ticks");
-    testing::fakes::FakePlatformHost       host(temp.path());
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort                       zipPort;
-    auto                                   meta = testing::builders::makeSampleMeta();
-    meta.totalTicks                             = (std::numeric_limits<int>::max)();
-    auto const  path                            = temp.child("max_ticks.mcpr");
+    testing::ScopedTempDir temp("legacy_max_ticks");
+    auto                   meta = testing::builders::makeSampleMeta();
+    meta.totalTicks             = (std::numeric_limits<int>::max)();
+    auto const  path            = temp.child("max_ticks.mcpr");
     std::string err;
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        path,
-        {
-            {"meta.json", toBytes(meta.toJson())}
+    ASSERT_TRUE(
+        io::writeArchive(
+            path,
+            {
+                {"meta.json", toBytes(meta.toJson())}
     },
-        err
-    )) << err;
+            err
+        )
+    ) << err;
 
     LegacyReplayData data;
     EXPECT_FALSE(loadLegacyReplay(path, data, err, "1.26.60", 944));
@@ -182,21 +156,18 @@ TEST(LegacyReplayLoaderTest, RejectsMaxTicksBeforeSynthesizingMissingTrack) {
 }
 
 TEST(LegacyReplayLoaderTest, RejectsModernArchiveWithMissingOrCorruptChunk) {
-    testing::ScopedTempDir                 temp("legacy_modern_chunks");
-    testing::fakes::FakePlatformHost       host(temp.path());
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort                       zipPort;
-    auto                                   meta = testing::builders::makeSampleMeta();
+    testing::ScopedTempDir temp("legacy_modern_chunks");
+    auto                   meta = testing::builders::makeSampleMeta();
     meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{meta.totalTicks, false});
     for (bool corrupt : {false, true}) {
-        auto const                        path = temp.child(corrupt ? "corrupt.mcpr" : "missing.mcpr");
-        std::vector<ports::ZipWriteEntry> entries{
+        auto const                     path = temp.child(corrupt ? "corrupt.mcpr" : "missing.mcpr");
+        std::vector<io::ZipWriteEntry> entries{
             {"metadata.json",      toBytes(meta.toJson())},
             {"android_track.json", toBytes("[]")         },
         };
         if (corrupt) entries.push_back({"chunk_0.bin", toBytes("invalid chunk")});
         std::string err;
-        ASSERT_TRUE(zipPort.get().writeArchive(path, entries, err)) << err;
+        ASSERT_TRUE(io::writeArchive(path, entries, err)) << err;
         EXPECT_FALSE(isLegacyReplayArchive(path));
         LegacyReplayData data;
         EXPECT_FALSE(loadLegacyReplay(path, data, err, "1.26.60", 944));
@@ -206,12 +177,7 @@ TEST(LegacyReplayLoaderTest, RejectsModernArchiveWithMissingOrCorruptChunk) {
 }
 
 TEST(LegacyReplayLoaderTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
-    testing::ScopedTempDir           temp("legacy_replay_errors");
-    testing::fakes::FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort                       zipPort;
+    testing::ScopedTempDir temp("legacy_replay_errors");
 
     LegacyReplayData data;
     std::string      err;
@@ -230,26 +196,30 @@ TEST(LegacyReplayLoaderTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
     // 3. Valid ZIP missing metadata.json / meta.json.
     std::filesystem::path const missingMeta = temp.child("missing_meta.mcpr");
     std::string                 zipErr;
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        missingMeta,
-        {
-            ports::ZipWriteEntry{"android_track.json", toBytes("[]")}
+    ASSERT_TRUE(
+        io::writeArchive(
+            missingMeta,
+            {
+                io::ZipWriteEntry{"android_track.json", toBytes("[]")}
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
     err.clear();
     EXPECT_FALSE(loadLegacyReplay(missingMeta, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 
     // 4. Malformed metadata.json.
     std::filesystem::path const badMeta = temp.child("malformed_meta.mcpr");
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        badMeta,
-        {
-            ports::ZipWriteEntry{"metadata.json", toBytes("{broken json")}
+    ASSERT_TRUE(
+        io::writeArchive(
+            badMeta,
+            {
+                io::ZipWriteEntry{"metadata.json", toBytes("{broken json")}
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
     err.clear();
     EXPECT_FALSE(loadLegacyReplay(badMeta, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
@@ -257,13 +227,15 @@ TEST(LegacyReplayLoaderTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
     // 5. Incompatible protocolVersion (0).
     auto                        incompatibleMeta = testing::builders::makeSampleMeta("Old", "1.20.0", 0);
     std::filesystem::path const incompatPath     = temp.child("incompatible_proto.mcpr");
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        incompatPath,
-        {
-            ports::ZipWriteEntry{"metadata.json", toBytes(incompatibleMeta.toJson())}
+    ASSERT_TRUE(
+        io::writeArchive(
+            incompatPath,
+            {
+                io::ZipWriteEntry{"metadata.json", toBytes(incompatibleMeta.toJson())}
     },
-        zipErr
-    ));
+            zipErr
+        )
+    );
     err.clear();
     EXPECT_FALSE(loadLegacyReplay(incompatPath, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());

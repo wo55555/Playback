@@ -5,7 +5,6 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/TransparentBackground.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/FramePixelBufferPool.h"
 #include "playback/visuals/FrameTap.h"
@@ -24,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-#include "testing/fakes/fake_platform_host.h"
+#include "fakes/FakeGame.h"
 #include "testing/test_framework.h"
 
 namespace playback::exporting {
@@ -384,9 +383,10 @@ TEST(ExportPlanCompilerTest, NativeSizeCompilesAndSupersampleIsRejected) {
 }
 
 TEST(ExportPlanCompilerTest, NativeSurfaceTraitForcesSavedResolutionToZero) {
-    testing::fakes::FakePlatformHost host;
-    host.hostTraits.exportsAtNativeSurfaceSize = true;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    auto const previous = game::fake::hostState();
+    auto       host     = previous;
+    host.traits.exportsAtNativeSurfaceSize = true;
+    game::fake::setHostState(host);
 
     auto const     project = makeExportProject(false);
     ExportSettings settings;
@@ -401,6 +401,7 @@ TEST(ExportPlanCompilerTest, NativeSurfaceTraitForcesSavedResolutionToZero) {
     settings.ssaa            = 2;
 
     auto const compiled = ExportPlanCompiler::compile(settings, project);
+    game::fake::setHostState(previous);
     ASSERT_TRUE(static_cast<bool>(compiled));
     EXPECT_EQ(compiled.plan->settings.resolutionX, 0u);
     EXPECT_EQ(compiled.plan->settings.resolutionY, 0u);

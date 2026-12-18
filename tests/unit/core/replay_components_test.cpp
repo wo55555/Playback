@@ -1,3 +1,6 @@
+#include "playback/io/ZipArchive.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/replay_tick_driver.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -10,12 +13,11 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
-#include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
-#include "playback/ports/PacketCodec.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/core/protocol/PacketCodec.h"
 
 #include <chrono>
 #include <cstddef>
@@ -30,87 +32,44 @@
 #include <vector>
 
 #include "fakes/FakeGame.h"
-#include "testing/fakes/fake_game_runtime.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
 namespace {
 
-class FakeZipArchive final : public ports::IZipArchive {
-public:
-    void setEntry(std::string name, std::string content) {
-        mEntries.insert_or_assign(std::move(name), std::move(content));
-    }
-
-    [[nodiscard]] int readEntryCallCount() const noexcept { return mReadEntryCallCount; }
-
-    [[nodiscard]] bool hasEntry(std::filesystem::path const&, std::string_view entryName) const override {
-        return mEntries.contains(std::string(entryName));
-    }
-
-    [[nodiscard]] ports::ZipEntryReadResult readEntryDetailed(
-        std::filesystem::path const& /*archivePath*/,
-        std::string_view entryName,
-        std::size_t      maxBytes
-    ) const override {
-        ++mReadEntryCallCount;
-        mLastEntryName = std::string(entryName);
-        auto const it  = mEntries.find(mLastEntryName);
-        if (it == mEntries.end()) {
-            return {ports::ZipEntryReadStatus::NotFound, {}, "Missing entry"};
-        }
-        if (it->second.size() > maxBytes) {
-            return {ports::ZipEntryReadStatus::TooLarge, {}, "Entry exceeds size limit"};
-        }
-        return {ports::ZipEntryReadStatus::Ok, it->second, {}};
-    }
-
-    [[nodiscard]] bool replaceEntry(
-        std::filesystem::path const& /*archivePath*/,
-        std::string_view /*entryName*/,
-        std::string_view /*content*/,
-        std::string& /*error*/
-    ) const override {
-        return false;
-    }
-
-    [[nodiscard]] std::string const& lastEntryName() const noexcept { return mLastEntryName; }
-
-private:
-    std::unordered_map<std::string, std::string> mEntries;
-    mutable int                                  mReadEntryCallCount{0};
-    mutable std::string                          mLastEntryName;
-};
 
 std::string indexedSubChunkPayload() {
-    ports::SubChunkEntryData entry{};
+    protocol::SubChunkEntryData entry{};
     entry.coord              = {0, 0, 4, 0};
     entry.result             = 1;
     entry.serializedSubChunk = std::string("\x09\x00\x01\x02", 4);
-    return ports::packetCodec().encodeSubChunkPacket(0, 0, 4, 0, std::span{&entry, 1});
+    return protocol::encodeSubChunkPacket(0, 0, 4, 0, std::span{&entry, 1});
 }
 
-TEST(ReplayPacketStreamerTest, IndexedSnapshotTicketCompletesAtCacheInsertion) {
-    ReplayPacketStreamer streamer;
+TEST(PacketStreamerTest, IndexedSnapshotTicketCompletesAtCacheInsertion) {
+    testing::ReplayTestContext runtime;
+    testing::makeReadyReplayWorld(runtime.ctx);
+    PacketStreamer streamer(runtime.ctx);
     streamer.beginExternalStream();
     streamer.beginExternalSnapshot(0, {});
     auto const ticket =
-        streamer.pushExternalPacket(protocol::PacketIds::SubChunkPacket, indexedSubChunkPayload(), false, false, false);
+        streamer.enqueueTrackedPacket(protocol::PacketIds::SubChunkPacket, indexedSubChunkPayload(), false, false, false);
     ASSERT_TRUE(ticket.has_value());
-    EXPECT_EQ(streamer.packetTicketState(*ticket), ReplayPacketStreamer::PacketTicketState::Pending);
+    EXPECT_EQ(streamer.packetTicketState(*ticket), PacketStreamer::PacketTicketState::Pending);
     streamer.endExternalSnapshot();
     ASSERT_EQ(streamer.indexedSubChunkCount(), 1u);
-    EXPECT_TRUE(streamer.isPacketTicketCompleted(*ticket));
+    EXPECT_EQ(streamer.packetTicketState(*ticket), PacketStreamer::PacketTicketState::Indexed);
     EXPECT_EQ(streamer.pendingSubChunkCount(), 0u);
 }
 
-TEST(ReplayPacketStreamerTest, MixedSnapshotSettlesIndexedAndFallbackTickets) {
-    playback::testing::fakes::FakeGameRuntime runtime;
-    ReplayPacketStreamer                      streamer;
+TEST(PacketStreamerTest, MixedSnapshotSettlesIndexedAndFallbackTickets) {
+    testing::ReplayTestContext runtime;
+    testing::makeReadyReplayWorld(runtime.ctx);
+    PacketStreamer streamer(runtime.ctx);
     streamer.beginExternalStream();
     streamer.beginExternalSnapshot(0, {});
     auto const push = [&](std::string_view payload) {
-        return streamer.pushExternalPacket(protocol::PacketIds::SubChunkPacket, payload, false, false, false);
+        return streamer.enqueueTrackedPacket(protocol::PacketIds::SubChunkPacket, payload, false, false, false);
     };
     auto const indexed  = push(indexedSubChunkPayload());
     auto const fallback = push("bad");
@@ -118,14 +77,14 @@ TEST(ReplayPacketStreamerTest, MixedSnapshotSettlesIndexedAndFallbackTickets) {
     ASSERT_TRUE(fallback.has_value());
     streamer.endExternalSnapshot();
     ASSERT_EQ(streamer.indexedSubChunkCount(), 1u);
-    EXPECT_TRUE(streamer.isPacketTicketCompleted(*indexed));
-    EXPECT_EQ(streamer.packetTicketState(*fallback), ReplayPacketStreamer::PacketTicketState::Pending);
+    EXPECT_EQ(streamer.packetTicketState(*indexed), PacketStreamer::PacketTicketState::Indexed);
+    EXPECT_EQ(streamer.packetTicketState(*fallback), PacketStreamer::PacketTicketState::Pending);
     streamer.tickSubChunkWaves(2.0f, 0);
     ASSERT_EQ(streamer.pendingSubChunkCount(), 1u);
-    streamer.dispatchInjectBatch(runtime, true);
-    runtime.drainGameThreadTasks();
+    streamer.dispatchInjectBatch(true);
+    while (game::fake::runNextTask(runtime.ctx)) {}
     EXPECT_EQ(streamer.injectedOkCount(), 1u);
-    EXPECT_TRUE(streamer.isPacketTicketCompleted(*indexed));
+    EXPECT_EQ(streamer.packetTicketState(*indexed), PacketStreamer::PacketTicketState::Indexed);
     EXPECT_TRUE(streamer.isPacketTicketCompleted(*fallback));
     EXPECT_TRUE(streamer.isInitialSnapshotDrained());
 }
@@ -135,11 +94,12 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
     writer.writeHeader();
     writer.startSnapshot();
     writer.writeSnapshotContext(format::PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
-    playback::testing::fakes::FakeGameRuntime runtime;
-    ReplayPacketStreamer                      streamer;
+    testing::ReplayTestContext runtime;
+    testing::makeReadyReplayWorld(runtime.ctx);
+    PacketStreamer streamer(runtime.ctx);
     streamer.beginExternalStream();
     auto const addPlayer = [&](uint8_t tag, bool listed, bool local) {
-        ports::MinimalAddPlayerSpec player{};
+        protocol::MinimalAddPlayerSpec player{};
         player.uuid[0]   = tag;
         player.name      = "Player" + std::to_string(tag);
         player.runtimeId = 5000 + tag;
@@ -152,19 +112,19 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
             list.writeVarInt64(player.uniqueId);
             list.writeString(player.name);
             writer.writeGamePacket(protocol::PacketIds::PlayerList, list.view());
-            streamer.pushExternalPacket(protocol::PacketIds::PlayerList, list.view(), false, false, false);
+            streamer.enqueueTrackedPacket(protocol::PacketIds::PlayerList, list.view(), false, false, false);
         }
-        auto const payload = ports::packetCodec().encodeMinimalAddPlayer(player);
+        auto const payload = protocol::encodeMinimalAddPlayer(player);
         if (local) writer.writeCreateLocalPlayer(payload);
         else writer.writeGamePacket(protocol::PacketIds::AddPlayer, payload);
-        streamer.pushExternalPacket(protocol::PacketIds::AddPlayer, payload, false, local, false);
+        streamer.enqueueTrackedPacket(protocol::PacketIds::AddPlayer, payload, false, local, false);
         return protocol::formatUuidString(player.uuid);
     };
     auto const listed   = addPlayer(1, true, false);
     auto const fallback = addPlayer(2, false, false);
     auto const local    = addPlayer(3, true, true);
-    streamer.dispatchInjectBatch(runtime, true);
-    runtime.drainGameThreadTasks();
+    streamer.dispatchInjectBatch(true);
+    while (game::fake::runNextTask(runtime.ctx)) {}
     ASSERT_EQ(streamer.injectedOkCount(), 5u);
     writer.endSnapshot();
     writer.writeNextTick();
@@ -178,19 +138,20 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
     meta.gameVersion     = "1.26.60";
     meta.protocolVersion = 944;
     meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
-    FakeZipArchive zip;
-    zip.setEntry("metadata.json", meta.toJson());
-    zip.setEntry("chunk_0.bin", writer.popBuffer());
-    game::fake::ScopedFakeContext ctx;
-    game::fake::setAllCapabilitiesAvailable(ctx, true);
-    auto session            = game::client::sessionState(ctx);
-    session.playerAvailable = true;
-    game::fake::setSessionState(ctx, session);
-    WorldDriver driver(*ctx);
-    driver.streamer().beginExternalStream();
+    testing::ScopedTempDir dir;
+    auto path = dir.child("subjects.playback");
+    auto metadata = meta.toJson();
+    auto chunk = writer.popBuffer();
+    std::string zipError;
+    ASSERT_TRUE(playback::io::writeArchive(path, {{"metadata.json", {metadata.begin(), metadata.end()}}, {"chunk_0.bin", {chunk.begin(), chunk.end()}}}, zipError)) << zipError;
+    testing::ReplayTestContext world;
+    WorldDriver driver(world.ctx);
+    ASSERT_TRUE(driver.onArchiveOpened({.filePath=path}));
+    ASSERT_TRUE(driver.enterReplayWorld({}));
+    testing::makeReadyReplayWorld(driver);
     ReplayArchiveDispatch dispatch;
     std::string           error;
-    ASSERT_TRUE(dispatch.open(zip, "memory/subjects.playback", "1.26.60", 944, &error)) << error;
+    ASSERT_TRUE(dispatch.open(path, "1.26.60", 944, &error)) << error;
     ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
     auto const check = [&](std::string_view uuid, int64_t expected) {
         EXPECT_EQ(streamer.resolveSubjectRawId(uuid), std::optional<int64_t>{expected});
@@ -678,23 +639,17 @@ TEST(ReplayMemorySoundCacheTest, EvictsFifoRejectsOversizedAndCachesArchiveReads
     EXPECT_EQ(cache.cachedBytes(), 5u);
 
     // Archive load hit/miss with fake IZipArchive
-    FakeZipArchive     fakeArchive;
-    constexpr uint64_t kArchiveHash = 0x1234abcdULL;
-    fakeArchive.setEntry(formatMemorySoundArchivePath(kArchiveHash), "abcd");
-
-    auto const* firstLoad = cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", kArchiveHash);
-    ASSERT_NE(firstLoad, nullptr);
-    EXPECT_EQ(*firstLoad, (std::vector<uint8_t>{'a', 'b', 'c', 'd'}));
-    EXPECT_EQ(fakeArchive.readEntryCallCount(), 1);
-    EXPECT_EQ(fakeArchive.lastEntryName(), "sounds/000000001234abcd.bin");
-
-    auto const* secondLoad = cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", kArchiveHash);
-    ASSERT_NE(secondLoad, nullptr);
-    EXPECT_EQ(*secondLoad, (std::vector<uint8_t>{'a', 'b', 'c', 'd'}));
-    EXPECT_EQ(fakeArchive.readEntryCallCount(), 1);
-
-    EXPECT_EQ(cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", 0xdeadbeefULL), nullptr);
-    EXPECT_EQ(fakeArchive.readEntryCallCount(), 2);
+    testing::ScopedTempDir dir;
+    auto path = dir.child("replay.mcpr");
+    constexpr uint64_t hash = 0x1234abcdULL;
+    std::string error;
+    ASSERT_TRUE(playback::io::writeArchive(path, {{"sounds/000000001234abcd.bin", {'a','b','c','d'}}}, error)) << error;
+    auto first = cache.getOrLoadFromArchive(path, hash);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(*first, (std::vector<uint8_t>{'a','b','c','d'}));
+    ASSERT_TRUE(std::filesystem::remove(path));
+    EXPECT_EQ(cache.getOrLoadFromArchive(path, hash), first);
+    EXPECT_EQ(cache.getOrLoadFromArchive(path, 0xdeadbeefULL), nullptr);
 }
 
 TEST(ReplayDimensionStateTest, TracksGenerationsCancelsSupersededRequestsAndCompletesCleanly) {

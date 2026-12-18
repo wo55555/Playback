@@ -119,8 +119,7 @@ namespace {
 namespace {
 
 // One row per counted anchor. Unresolved means the field still holds its default:
-// int / int32_t slots and offsets are -1; uintptr_t / size_t pointers, vtables and int slot counts are 0.
-// The two lists exist so each predicate compares against the field's own default.
+// Slots, offsets and strides default to -1; addresses, counts and type hashes default to 0.
 #define PLAYBACK_ANCHOR_PTR_FIELDS(X)                                                                                  \
     X(vtableClientInstance)                                                                                            \
     X(vtableMinecraftGame)                                                                                             \
@@ -138,6 +137,7 @@ namespace {
     X(vtableBlockSource)                                                                                               \
     X(vtableStringByteInput)                                                                                           \
     X(vtableCompoundTag)                                                                                               \
+    X(vtableInventory)                                                                                                 \
     X(vtableItemStack)                                                                                                 \
     X(vtableItemStackBase)                                                                                             \
     X(vtableOptions)                                                                                                   \
@@ -383,7 +383,8 @@ namespace {
     X(ciSetViewportInfoVa)                                                                                             \
     X(bgfxGlUpdateResolutionVa)                                                                                        \
     X(bgfxGlContextResizeVa)                                                                                           \
-    X(bgfxGlSubmitVa)
+    X(bgfxGlSubmitVa)                                                                                                  \
+    X(itemInUseTypeHash)
 
 #define PLAYBACK_ANCHOR_INT_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -618,9 +619,31 @@ namespace {
     X(levelChunkSerializeBorderBlocksVa)                                                                               \
     X(levelChunkSerializeBlockEntitiesVa)                                                                              \
     X(levelChunkSerializeSubChunkBlockEntitiesVa)                                                                      \
-    X(levelChunkPopulateHeightMapVa)
+    X(levelChunkPopulateHeightMapVa)                                                                                   \
+    X(blockPaletteGetBlockVa)                                                                                          \
+    X(blockGetSerializationIdVa)                                                                                       \
+    X(compoundTagWriteVa)                                                                                              \
+    X(nbtIoWriteVa)                                                                                                    \
+    X(itemStackBaseSaveVa)                                                                                             \
+    X(screenContextSetFrameAlphaVa)                                                                                    \
+    X(screenContextGetFrameAlphaVa)                                                                                    \
+    X(matrixStackGetTopVa)                                                                                             \
+    X(cameraUpdateVa)                                                                                                  \
+    X(inGamePlayScreenRenderVa)                                                                                        \
+    X(inGamePlayScreenRenderLevelVa)                                                                                   \
+    X(inGamePlayScreenShouldRenderItemInHandVa)                                                                        \
+    X(inGamePlayScreenRenderItemInHandVa)                                                                              \
+    X(itemInHandRendererRenderVa)                                                                                      \
+    X(playerGetSkinVa)                                                                                                 \
+    X(playerUpdateSkinVa)                                                                                              \
+    X(playerGetSuppliesVa)                                                                                             \
+    X(playerInventorySelectSlotVa)                                                                                     \
+    X(playerGetGameTypeVa)                                                                                             \
+    X(ssfPlayAtVa)                                                                                                     \
+    X(fmodChannelSet3DAttributesPltVa)                                                                                 \
+    X(fmodSoundSet3DMinMaxDistancePltVa)
 
-#define PLAYBACK_WORLD_SLOTS(X)                                                                                        \
+#define PLAYBACK_WORLD_SHORT_SLOTS(X)                                                                                  \
     X(networkChunkSourceGetExistingChunkSlot)                                                                          \
     X(networkChunkSourceGetStorageSlot)                                                                                \
     X(clientLevelOnSubChunkLoadedSlot)                                                                                 \
@@ -628,6 +651,14 @@ namespace {
     X(cnhHandleItemRegistryPacketSlot)                                                                                 \
     X(levelGetItemRegistrySlot)                                                                                        \
     X(cnhHandleDimensionDataPacketSlot)
+
+#define PLAYBACK_WORLD_FULL_SLOTS(X)                                                                                   \
+    X(levelGetBlockPaletteSlot)                                                                                        \
+    X(compoundTagWriteSlot)                                                                                            \
+    X(inventoryGetItemSlot)                                                                                            \
+    X(inventorySetItemSlot)                                                                                            \
+    X(playerSetGameTypeSlot)                                                                                           \
+    X(ssfPlayAtSlot)
 
 #define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \
     X(dimensionChunkSourceOff)                                                                                         \
@@ -648,7 +679,23 @@ namespace {
     X(dimensionHeightRangeOff)                                                                                         \
     X(subChunkBlocksOff)                                                                                               \
     X(subChunkStateOff)                                                                                                \
-    X(subChunkAbsoluteIndexOff)
+    X(subChunkAbsoluteIndexOff)                                                                                        \
+    X(levelDimensionMgrPtrOff)                                                                                         \
+    X(levelDimensionMgrSubOff)                                                                                         \
+    X(dimensionManagerFactoryOff)                                                                                      \
+    X(levelBlockPaletteOff)                                                                                            \
+    X(blockSerializationIdOff)                                                                                         \
+    X(weatherFogLevelOff)                                                                                              \
+    X(screenContextFrameAlphaOff)                                                                                      \
+    X(screenContextFrameAlphaIdxOff)                                                                                   \
+    X(playerSkinOff)                                                                                                   \
+    X(playerSuppliesOff)                                                                                               \
+    X(playerInventorySelectedOff)                                                                                      \
+    X(playerInventoryContainerOff)                                                                                     \
+    X(itemInUsePayloadOff)                                                                                             \
+    X(itemInUseStride)                                                                                                 \
+    X(itemInUseItemOff)                                                                                                \
+    X(itemInUseDurationOff)
 
 #define PLAYBACK_WORLD_READINESS(X)                                                                                    \
     X(hasChunkSourceAnchors)                                                                                           \
@@ -656,7 +703,15 @@ namespace {
     X(hasSubChunkRequestAnchors)                                                                                       \
     X(hasRegistryAnchors)                                                                                              \
     X(hasDimensionProfileAnchors)                                                                                      \
-    X(hasChunkSerializationAnchors)
+    X(hasChunkSerializationAnchors)                                                                                    \
+    X(hasDimensionManagerAnchors)                                                                                      \
+    X(hasPersistentNbtExtractAnchors)                                                                                  \
+    X(hasWeatherFogAnchors)                                                                                            \
+    X(hasFrameAlphaAnchors)                                                                                            \
+    X(hasCameraRollAnchors)                                                                                            \
+    X(hasFirstPersonHandsAnchors)                                                                                      \
+    X(hasObserverSkinHudAnchors)                                                                                       \
+    X(hasItemInUseComponentAnchors)
 
 struct AnchorRow {
     std::string_view name;
@@ -668,7 +723,8 @@ struct AnchorRow {
 
 constexpr AnchorRow kAnchorRows[] = {
     PLAYBACK_PTR_ROW(levelChunkStateLoadedVal)
-    PLAYBACK_WORLD_VAS(PLAYBACK_PTR_ROW) PLAYBACK_WORLD_SLOTS(PLAYBACK_SIG_ROW) PLAYBACK_WORLD_OFFSETS(PLAYBACK_SIG_ROW)
+    PLAYBACK_WORLD_VAS(PLAYBACK_PTR_ROW) PLAYBACK_WORLD_SHORT_SLOTS(PLAYBACK_SIG_ROW)
+    PLAYBACK_WORLD_FULL_SLOTS(PLAYBACK_SIG_ROW) PLAYBACK_WORLD_OFFSETS(PLAYBACK_SIG_ROW)
         PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW) PLAYBACK_ANCHOR_INT_FIELDS(PLAYBACK_SIG_ROW){
                                                                                                   "containerIsStillValidVas",
                                                                                                   [](AndroidGameAnchors const& a) noexcept { return !a.containerIsStillValidVas.empty(); }
@@ -786,6 +842,7 @@ std::string AndroidGameAnchors::toJson() const {
 #define PLAYBACK_JSON_READY(method) os << "  \"" #method "\": " << (method() ? "true" : "false") << ",\n";
     PLAYBACK_WORLD_READINESS(PLAYBACK_JSON_READY)
     os << "  \"levelChunkStateLoadedVal\": " << static_cast<unsigned>(levelChunkStateLoadedVal) << ",\n";
+    os << "  \"itemInUseTypeHash\": " << itemInUseTypeHash << ",\n";
 #undef PLAYBACK_JSON_READY
     os << "  \"hasItemRegistryScopeAnchors\": " << (hasItemRegistryScopeAnchors() ? "true" : "false") << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
@@ -819,6 +876,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"BlockSource\": " << formatRvaHex(vtableBlockSource, loadBias) << ",\n";
     os << "    \"StringByteInput\": " << formatRvaHex(vtableStringByteInput, loadBias) << ",\n";
     os << "    \"CompoundTag\": " << formatRvaHex(vtableCompoundTag, loadBias) << ",\n";
+    os << "    \"vtableInventory\": " << formatRvaHex(vtableInventory, loadBias) << ",\n";
     os << "    \"ItemStack\": " << formatRvaHex(vtableItemStack, loadBias) << ",\n";
     os << "    \"ItemStackBase\": " << formatRvaHex(vtableItemStackBase, loadBias) << ",\n";
     os << "    \"Options\": " << formatRvaHex(vtableOptions, loadBias) << ",\n";
@@ -854,8 +912,11 @@ std::string AndroidGameAnchors::toJson() const {
         os << "    \"" << name << "\": " << slot << ",\n";
     };
 #define PLAYBACK_JSON_SLOT(field) emitSlot(#field, field);
-    PLAYBACK_WORLD_SLOTS(PLAYBACK_JSON_SLOT)
+    PLAYBACK_WORLD_SHORT_SLOTS(PLAYBACK_JSON_SLOT)
 #undef PLAYBACK_JSON_SLOT
+#define PLAYBACK_JSON_FULL_SLOT(field) if (field >= 0) os << "    \"" #field "\": " << field << ",\n";
+    PLAYBACK_WORLD_FULL_SLOTS(PLAYBACK_JSON_FULL_SLOT)
+#undef PLAYBACK_JSON_FULL_SLOT
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
     os << "    \"ciGetLocalPlayer\": " << ciGetLocalPlayerSlot << ",\n";
     os << "    \"ciGetMinecraftGame\": " << ciGetMinecraftGameSlot << ",\n";
@@ -1271,7 +1332,9 @@ std::string AndroidGameAnchors::summaryString() const {
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
-    PLAYBACK_WORLD_SLOTS(PLAYBACK_TEXT_INT)
+    os << " itemInUseTypeHash=0x" << std::hex << itemInUseTypeHash << std::dec;
+    PLAYBACK_WORLD_SHORT_SLOTS(PLAYBACK_TEXT_INT)
+    PLAYBACK_WORLD_FULL_SLOTS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_OFFSETS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_VAS(PLAYBACK_TEXT_VA)
 #undef PLAYBACK_TEXT_READY
@@ -1281,7 +1344,8 @@ std::string AndroidGameAnchors::summaryString() const {
 }
 
 #undef PLAYBACK_WORLD_READINESS
-#undef PLAYBACK_WORLD_SLOTS
+#undef PLAYBACK_WORLD_SHORT_SLOTS
+#undef PLAYBACK_WORLD_FULL_SLOTS
 #undef PLAYBACK_WORLD_OFFSETS
 #undef PLAYBACK_WORLD_VAS
 

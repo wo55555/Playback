@@ -1,9 +1,10 @@
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/WorldSync.h"
-#include "playback/ports/IReplaySession.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/io/ZipArchive.h"
+#include "testing/scoped_temp_dir.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,11 +21,11 @@ namespace {
 
 namespace fake = game::fake;
 namespace ids  = protocol::PacketIds;
-using Launch   = game::world::LaunchWorldOutcome;
+using Launch   = game::NativeProgress;
 using Phase    = WorldSync::Phase;
 using Ensure   = WorldSync::DimensionEnsureOutcome;
 using Poll     = WorldSync::DimensionPollOutcome;
-using Packs    = ports::ServerResourcePackStatus;
+using Packs    = ServerResourcePackStatus;
 using Ticket   = PacketStreamer::PacketTicketState;
 
 struct WorldSyncTest : ::testing::Test {
@@ -47,8 +48,8 @@ struct WorldSyncTest : ::testing::Test {
     void at(int ms) { sync.setNowForTest(WorldSync::TimePoint{} + std::chrono::milliseconds(ms)); }
 
     void expectIsolation(bool active, bool joined, bool suppress) {
-        auto const state = fake::replayState(ctx).isolation;
-        EXPECT_EQ(state.active, active);
+        auto const state = fake::replayState(ctx).simulation;
+        EXPECT_EQ(state.isolated, active);
         EXPECT_EQ(state.joined, joined);
         EXPECT_EQ(state.suppressServerSubTick, suppress);
     }
@@ -65,7 +66,7 @@ struct WorldSyncTest : ::testing::Test {
         session.levelId         = request->levelId;
         session.worldName       = request->worldName;
         fake::setSessionState(ctx, session);
-        fake::setLaunchWorldStatus(ctx, {Launch::Ready, {}, session.levelId});
+        fake::setLaunchWorldStatus(ctx, {Launch::Ready, session.levelId, {}});
     }
 
     void join() {
@@ -77,19 +78,14 @@ struct WorldSyncTest : ::testing::Test {
 
     void arrive(bool waitingForAck) {
         session.guard.dimensionId = 1;
-        session.dimensionId       = 1;
         fake::setSessionState(ctx, session);
-        auto status          = game::world::dimensionChangeStatus(ctx);
-        status.pending       = false;
-        status.completed     = true;
-        status.waitingForAck = waitingForAck;
-        fake::setDimensionChangeStatus(ctx, status);
+        fake::setDimensionChangeStatus(ctx, {Launch::Ready, session.guard.sessionId, 1, waitingForAck, {}});
     }
 };
 
 TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedCleanup) {
     ASSERT_TRUE(sync.enterReplayWorld({}));
-    EXPECT_EQ(game::world::launchWorldStatus(ctx).outcome, Launch::Pending);
+    EXPECT_EQ(std::get<0>(game::world::launchStatus(ctx)).progress, Launch::Pending);
     EXPECT_EQ(sync.phase(), Phase::Launching);
     EXPECT_TRUE(sync.worldState().transitioning);
     EXPECT_FALSE(sync.enterReplayWorld({}));
@@ -131,11 +127,34 @@ TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedC
 
 TEST_F(WorldSyncTest, PropagatesLaunchFailureUntilReset) {
     ASSERT_TRUE(sync.enterReplayWorld({}));
-    auto const id = game::world::launchWorldStatus(ctx).levelId;
-    fake::setLaunchWorldStatus(ctx, {Launch::Failed, "launch refused", id});
+    auto const id = std::get<0>(game::world::launchStatus(ctx)).levelId;
+    fake::setLaunchWorldStatus(ctx, {Launch::Failed, id, "launch refused"});
     auto const result = sync.tickWorldLifecycle(0.05f);
     EXPECT_TRUE(result.launchFailed);
     EXPECT_EQ(result.failureReason, "launch refused");
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    EXPECT_TRUE(sync.worldState().failed);
+    EXPECT_FALSE(sync.worldState().ready);
+    expectIsolation(false, false, false);
+    // A dispatched launch owns a temporary level until cleanup completes.
+    fake::setSessionState(ctx, session);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+        EXPECT_TRUE(sync.worldState().failed);
+    }
+    ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{id});
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_TRUE(sync.worldState().failed);
+    sync.reset();
+    EXPECT_FALSE(sync.worldState().failed);
+}
+
+TEST_F(WorldSyncTest, ImmediateLaunchRejectionFailsWithoutCleanupUntilReset) {
+    fake::failNextCall(ctx, "launchReplayWorld", game::ErrorCode::Failed, "launch refused");
+    std::string error;
+    ASSERT_FALSE(sync.enterReplayWorld({}, &error));
+    EXPECT_EQ(error, "launch refused");
     EXPECT_EQ(sync.phase(), Phase::Failed);
     EXPECT_TRUE(sync.worldState().failed);
     EXPECT_FALSE(sync.worldState().ready);
@@ -166,20 +185,22 @@ TEST_F(WorldSyncTest, RetriesFailedAckAtOneSecondIntervalsAndRequiresTwoStableUp
     EXPECT_EQ(attempts(), 2);
     EXPECT_TRUE(sync.worldState().dimensionTransitionPending);
     at(2050);
+    EXPECT_EQ(sync.pollDimensionTransition(), Poll::Pending);
+    at(2100);
     EXPECT_EQ(sync.pollDimensionTransition(), Poll::Completed);
     EXPECT_EQ(sync.pollDimensionTransition(), Poll::Idle);
     EXPECT_EQ(sync.currentDimensionId(), 1);
     expectIsolation(true, true, true);
 }
 
-TEST_F(WorldSyncTest, StaleGenerationInterruptsConsecutiveDimensionConfirmations) {
+TEST_F(WorldSyncTest, StaleSessionInterruptsConsecutiveDimensionConfirmations) {
     join();
     ASSERT_EQ(sync.ensureDimension(1), Ensure::Pending);
     arrive(false);
-    auto const current = game::world::dimensionChangeStatus(ctx);
+    auto const current = std::get<0>(game::world::dimensionStatus(ctx));
     EXPECT_EQ(sync.pollDimensionTransition(), Poll::Pending);
     auto stale = current;
-    --stale.generation;
+    --stale.sessionId;
     fake::setDimensionChangeStatus(ctx, stale);
     EXPECT_EQ(sync.pollDimensionTransition(), Poll::Pending);
     fake::setDimensionChangeStatus(ctx, current);
@@ -208,35 +229,69 @@ TEST_F(WorldSyncTest, DimensionTimeoutLatchesAtThirtySecondsUntilTrackingReset) 
 TEST_F(WorldSyncTest, ResetCancelsPendingDimensionAndClearsIsolation) {
     join();
     ASSERT_EQ(sync.ensureDimension(1), Ensure::Pending);
-    ASSERT_TRUE(game::world::dimensionChangeStatus(ctx).pending);
+    ASSERT_EQ(std::get<0>(game::world::dimensionStatus(ctx)).progress, Launch::Pending);
     expectIsolation(true, true, false);
     sync.reset();
-    EXPECT_FALSE(game::world::dimensionChangeStatus(ctx).pending);
+    EXPECT_EQ(std::get<0>(game::world::dimensionStatus(ctx)).progress, Launch::Idle);
     EXPECT_FALSE(sync.isDimensionTransitionPending());
     expectIsolation(false, false, false);
 }
 
 TEST_F(WorldSyncTest, MapsPackStatusAndRollsBackPartialMount) {
-    game::ReplayResourcePackStatusData data;
+    playback::testing::ScopedTempDir dir;
+    auto const                       file = dir.path() / "replay.zip";
+    game::StoragePaths               paths;
+    paths.cache = dir.path().string();
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+    auto        bytes = [](std::string_view s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    std::string error;
+    ASSERT_TRUE(
+        io::writeArchive(
+            file,
+            {
+                {"resource_packs/index.json",
+                 bytes(
+                     R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})"
+                 )},
+                {"resource_packs/abcdef012345/manifest.json",
+                 bytes(
+                     R"({"format_version":2,"header":{"uuid":"11111111-1111-1111-1111-111111111111","version":[1,0,0]}})"
+                 )}
+    },
+            error
+        )
+    ) << error;
     ASSERT_TRUE(sync.reloadReplayResourcePacks("archive"));
     EXPECT_EQ(sync.serverResourcePackStatus(), Packs::None);
-    data.hasServerPacks = true;
-    data.mountedCount   = 1;
-    fake::setReplayResourcePackStatus(ctx, data);
-    ASSERT_TRUE(sync.reloadReplayResourcePacks("archive"));
-    EXPECT_EQ(fake::replayState(ctx).archivePath, "archive");
+    ReplayArchiveContext archive;
+    archive.filePath               = file;
+    archive.hasServerResourcePacks = true;
+    ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
+    ASSERT_TRUE(sync.reloadReplayResourcePacks(file, &error)) << error;
+    EXPECT_EQ(std::get<0>(game::system::activeResourcePacks(ctx)).size(), 1u);
     EXPECT_EQ(sync.serverResourcePackStatus(), Packs::Loaded);
-    data.failedCount = 1;
-    data.error       = "invalid pack";
-    fake::setReplayResourcePackStatus(ctx, data);
-    std::string error;
-    EXPECT_FALSE(sync.reloadReplayResourcePacks("archive", &error));
+    fake::setMountFailures(ctx, {game::makeError(game::ErrorCode::Failed, {}, "mountResourcePacks", "invalid pack")});
+    EXPECT_FALSE(sync.reloadReplayResourcePacks(file, &error));
     EXPECT_EQ(sync.serverResourcePackStatus(), Packs::Failed);
-    EXPECT_EQ(error, data.error);
-    EXPECT_TRUE(fake::replayState(ctx).archivePath.empty());
+    EXPECT_EQ(error, "Incomplete replay pack mount");
+    EXPECT_TRUE(std::get<0>(game::system::activeResourcePacks(ctx)).empty());
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "unmountResourcePacks"), 2);
     fake::setAllCapabilitiesAvailable(ctx, false);
-    ASSERT_TRUE(sync.reloadReplayResourcePacks("archive"));
+    ASSERT_TRUE(sync.reloadReplayResourcePacks(file));
     EXPECT_EQ(sync.serverResourcePackStatus(), Packs::Unavailable);
+
+    // The launch option enables packs; the opened archive supplies their actual path.
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    fake::setMountFailures(ctx, {});
+    fake::failNextCall(ctx, "launchReplayWorld", game::ErrorCode::Failed, "launch refused");
+    fake::clearTrace(ctx);
+    EXPECT_FALSE(sync.enterReplayWorld({.replayFile = dir.path() / "missing.zip"}, &error));
+    EXPECT_EQ(error, "launch refused");
+    auto const calls = fake::traceSnapshot(ctx);
+    EXPECT_EQ(std::ranges::count(calls, "mountResourcePacks"), 1);
+    EXPECT_EQ(std::ranges::count(calls, "unmountResourcePacks"), 1);
+    EXPECT_TRUE(std::get<0>(game::system::activeResourcePacks(ctx)).empty());
 }
 
 TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {
@@ -268,6 +323,7 @@ struct PacketStreamerTest : ::testing::Test {
     fake::ScopedFakeContext ctx;
     PacketStreamer          stream{*ctx};
     game::WorldGuard        guard{};
+    uint64_t                requestCount{};
 
     void SetUp() override {
         fake::setAllCapabilitiesAvailable(ctx, true);
@@ -276,11 +332,11 @@ struct PacketStreamerTest : ::testing::Test {
     }
 
     static std::string terrainPacket(int x, int z, std::string const& content) {
-        std::vector<ports::SubChunkEntryData> entries(1);
+        std::vector<protocol::SubChunkEntryData> entries(1);
         entries.front().coord              = {0, x, 4, z};
-        entries.front().result             = ports::kSubChunkResultSuccess;
+        entries.front().result             = protocol::kSubChunkResultSuccess;
         entries.front().serializedSubChunk = content;
-        return ports::packetCodec().encodeSubChunkPacket(0, x, 4, z, entries);
+        return protocol::encodeSubChunkPacket(0, x, 4, z, entries);
     }
 
     void indexTerrain(int x = 3, int z = 5, std::string const& content = "terrain") {
@@ -307,18 +363,18 @@ struct PacketStreamerTest : ::testing::Test {
         request.writeUnsignedInt(centerX);
         request.writeUnsignedInt(4);
         request.writeUnsignedInt(centerZ);
-        fake::pushSubChunkRequest(ctx, request.mBuffer);
-        stream.tickSubChunkWaves(0.05f);
+        std::string const requests[]{std::string(request.view())};
+        stream.tickSubChunkWaves(0.05f, ++requestCount, requests);
     }
 
     void expectOriginContent(std::size_t index, std::string const& content) {
         auto const sent = fake::traceSentPackets(ctx);
         ASSERT_LT(index, sent.size());
         EXPECT_EQ(sent[index].packetId, ids::SubChunkPacket);
-        std::vector<ports::SubChunkEntryData> entries;
-        ASSERT_TRUE(ports::packetCodec().parseSubChunkPacketEntries(sent[index].payload, entries));
+        std::vector<protocol::SubChunkEntryData> entries;
+        ASSERT_TRUE(protocol::parseSubChunkPacketEntries(sent[index].payload, entries));
         ASSERT_EQ(entries.size(), 1u);
-        EXPECT_EQ(entries.front().coord, (ports::SubChunkCoord{0, 0, 4, 0}));
+        EXPECT_EQ(entries.front().coord, (protocol::SubChunkCoord{0, 0, 4, 0}));
         EXPECT_EQ(entries.front().serializedSubChunk, content);
     }
 
@@ -373,7 +429,7 @@ TEST_F(PacketStreamerTest, OrdersConfigurationSnapshotAndGamePacketsAndTracksCom
 TEST_F(PacketStreamerTest, RejectedConfigurationCanRetryAndOnlySuccessfulDeliveryIsDeduplicated) {
     auto const first = stream.enqueueTrackedPacket(ids::BiomeDefinitionList, "biomes", true);
     ASSERT_TRUE(first);
-    fake::failNextReplayCall(ctx, "sendPacketToClient");
+    fake::failNextReplayCall(ctx, "applyPacket");
     stream.pumpOnGameThread();
     EXPECT_EQ(stream.packetTicketState(*first), Ticket::Rejected);
     EXPECT_FALSE(stream.isPacketTicketCompleted(*first));
@@ -398,10 +454,10 @@ TEST_F(PacketStreamerTest, CoalescesPendingRequestsAndSuppressesAlreadyDelivered
     ASSERT_EQ(sent.size(), 1u);
     EXPECT_EQ(sent.front().packetId, ids::SubChunkPacket);
     EXPECT_EQ(sent.front().guard, guard);
-    std::vector<ports::SubChunkEntryData> entries;
-    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacketEntries(sent.front().payload, entries));
+    std::vector<protocol::SubChunkEntryData> entries;
+    ASSERT_TRUE(protocol::parseSubChunkPacketEntries(sent.front().payload, entries));
     ASSERT_EQ(entries.size(), 1u);
-    EXPECT_EQ(entries.front().coord, (ports::SubChunkCoord{0, 3, 4, 5}));
+    EXPECT_EQ(entries.front().coord, (protocol::SubChunkCoord{0, 3, 4, 5}));
     EXPECT_EQ(entries.front().serializedSubChunk, "terrain");
     requestTerrain();
     EXPECT_EQ(stream.discardedSubChunkRequestCount(), 2u);
@@ -454,7 +510,7 @@ TEST_F(PacketStreamerTest, FailedSubChunkSendReleasesCoordinateForRetry) {
     indexTerrain();
     requestTerrain();
     ASSERT_EQ(stream.pendingSubChunkCount(), 1u);
-    fake::failNextReplayCall(ctx, "sendPacketToClient");
+    fake::failNextReplayCall(ctx, "applyPacket");
     stream.pumpOnGameThread();
     expectRetryDeliveredOnce();
 }
@@ -525,11 +581,11 @@ TEST_F(PacketStreamerTest, RejectedRemovalRestoresAcceptedEntityAndAdvancesRevis
     stream.pumpOnGameThread();
     EXPECT_GT(stream.entityBindingRevision(), initial);
     EXPECT_EQ(stream.roster().resolveRuntimeId(42), 91u);
-    auto const removal = stream.injectGamePacket(ids::RemoveActor, ports::packetCodec().encodeRemoveActor(42));
+    auto const removal = stream.injectGamePacket(ids::RemoveActor, protocol::encodeRemoveActor(42));
     ASSERT_TRUE(removal);
     EXPECT_FALSE(stream.roster().resolveRuntimeId(42));
     auto const speculative = stream.entityBindingRevision();
-    fake::failNextReplayCall(ctx, "sendPacketToClient");
+    fake::failNextReplayCall(ctx, "applyPacket");
     stream.pumpOnGameThread();
     EXPECT_EQ(stream.packetTicketState(*removal), Ticket::Rejected);
     EXPECT_GT(stream.entityBindingRevision(), speculative);
@@ -541,7 +597,7 @@ TEST_F(PacketStreamerTest, RejectedRemovalRestoresAcceptedEntityAndAdvancesRevis
 TEST_F(PacketStreamerTest, CompatibilityStatsAddOnlyFailuresAndSaturate) {
     ASSERT_TRUE(stream.injectGamePacket(ids::SetTime, "failed"));
     ASSERT_TRUE(stream.injectGamePacket(ids::SetTime, "accepted"));
-    fake::failNextReplayCall(ctx, "sendPacketToClient");
+    fake::failNextReplayCall(ctx, "applyPacket");
     stream.pumpOnGameThread();
     format::ReplayCompatibilityReport report;
     report.droppedPackets = 5;

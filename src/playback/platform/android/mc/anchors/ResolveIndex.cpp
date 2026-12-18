@@ -305,6 +305,13 @@ bool resolveIndexAndPreCandidates(ResolveContext& ctx) {
         "11CompoundTag",
         "9ItemStack",
         "13ItemStackBase",
+        "9Inventory",
+        "31PacketHandlerDispatcherInstanceI18PlayerHotbarPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI18PlayerHotbarPacketLb1EE",
+        "31PacketHandlerDispatcherInstanceI23SetPlayerGameTypePacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI23SetPlayerGameTypePacketLb1EE",
+        "31PacketHandlerDispatcherInstanceI16PlayerSkinPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI16PlayerSkinPacketLb1EE",
         "name",
         "version",
         "states",
@@ -407,6 +414,25 @@ bool resolveIndexAndPreCandidates(ResolveContext& ctx) {
     resolveRequired("CompoundTag", {"11CompoundTag"}, false);
     resolveRequired("ItemStack", {"9ItemStack"}, false);
     resolveRequired("ItemStackBase", {"13ItemStackBase"}, false);
+    resolveRequired("Inventory", {"9Inventory"}, false);
+    resolveRequired(
+        "Dispatcher_PlayerHotbarPacket",
+        {"31PacketHandlerDispatcherInstanceI18PlayerHotbarPacketLb0EE",
+         "31PacketHandlerDispatcherInstanceI18PlayerHotbarPacketLb1EE"},
+        false
+    );
+    resolveRequired(
+        "Dispatcher_SetPlayerGameTypePacket",
+        {"31PacketHandlerDispatcherInstanceI23SetPlayerGameTypePacketLb0EE",
+         "31PacketHandlerDispatcherInstanceI23SetPlayerGameTypePacketLb1EE"},
+        false
+    );
+    resolveRequired(
+        "Dispatcher_PlayerSkinPacket",
+        {"31PacketHandlerDispatcherInstanceI16PlayerSkinPacketLb0EE",
+         "31PacketHandlerDispatcherInstanceI16PlayerSkinPacketLb1EE"},
+        false
+    );
     resolveRequired(
         "Dispatcher_MobEquipmentPacket",
         {"31PacketHandlerDispatcherInstanceI18MobEquipmentPacketLb1EE",
@@ -510,6 +536,7 @@ bool resolveIndexAndPreCandidates(ResolveContext& ctx) {
     assignVt("CompoundTag", out.vtableCompoundTag);
     assignVt("ItemStack", out.vtableItemStack);
     assignVt("ItemStackBase", out.vtableItemStackBase);
+    assignVt("Inventory", out.vtableInventory);
     assignVt("TheEndDimension", out.vtableTheEndDimension, &out.theEndDimensionSlotCount);
     assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
     assignVt("Player", out.vtablePlayer, &out.playerSlotCount);

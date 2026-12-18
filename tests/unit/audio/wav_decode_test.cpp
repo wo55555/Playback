@@ -1,13 +1,11 @@
 #include "playback/audio/WavDecode.h"
-#include "playback/ports/AudioFileDecoder.h"
+#include "playback/media/AudioFileDecoder.h"
+#include "playback/utils/PathUtf8.h"
+#include "testing/scoped_temp_dir.h"
 
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <format>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -375,134 +373,34 @@ TEST(WavDecodeTest, NormalizePcmRejectsInvalidParameters) {
     EXPECT_FALSE(zeroChanErr->empty());
 }
 
-TEST(WavDecodeTest, LoadAudioFileSyncUsesRegisteredPlatformDecoderForNonWav) {
-    struct ScopedTempFile {
-        std::filesystem::path path;
-
-        explicit ScopedTempFile(std::string_view tag) {
-            static std::atomic<uint64_t> counter{0};
-            auto const                   seq   = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-            auto const                   ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-            path                               = std::filesystem::temp_directory_path()
-                 / std::format("pb_wav_decode_test_{}_{}_{}.ogg", tag, ticks, seq);
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
-            out << "OggS";
-        }
-
-        ~ScopedTempFile() {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
-
-        ScopedTempFile(ScopedTempFile const&)            = delete;
-        ScopedTempFile& operator=(ScopedTempFile const&) = delete;
-    };
-
-    class ScopedAudioFileDecoder final : public ports::IAudioFileDecoder {
-    public:
-        explicit ScopedAudioFileDecoder() : mPrevious(ports::tryAudioFileDecoder()) {
-            ports::setAudioFileDecoder(this);
-        }
-
-        ~ScopedAudioFileDecoder() override { ports::setAudioFileDecoder(mPrevious); }
-
-        ScopedAudioFileDecoder(ScopedAudioFileDecoder const&)            = delete;
-        ScopedAudioFileDecoder& operator=(ScopedAudioFileDecoder const&) = delete;
-
-        std::optional<std::string> decodeFile(
-            std::filesystem::path const& filePath,
-            ports::DecodedPcmStream&     outStream,
-            uint64_t                     maxFramesAt48k
-        ) const override {
-            ++callCount;
-            lastPath           = filePath;
-            lastMaxFramesAt48k = maxFramesAt48k;
-            if (errorToReturn.has_value()) {
-                return errorToReturn;
-            }
-            outStream = streamToReturn;
-            return std::nullopt;
-        }
-
-        mutable int                   callCount{0};
-        mutable std::filesystem::path lastPath;
-        mutable uint64_t              lastMaxFramesAt48k{0};
-        ports::DecodedPcmStream       streamToReturn;
-        std::optional<std::string>    errorToReturn;
-
-    private:
-        ports::IAudioFileDecoder* mPrevious{nullptr};
-    };
-
-    ScopedTempFile const tempFile("platform_decoder");
-    auto const           u8Path = tempFile.path.u8string();
-    std::string const    utf8Path(reinterpret_cast<char const*>(u8Path.data()), u8Path.size());
-
-    ScopedAudioFileDecoder fakeDecoder;
-    fakeDecoder.streamToReturn.sampleRate     = 24000;
-    fakeDecoder.streamToReturn.channels       = 1;
-    fakeDecoder.streamToReturn.pcmInterleaved = std::vector<float>(240, 0.5f); // 10 ms at 24 kHz
-
-    auto const asset = loadAudioFileSync(utf8Path);
-    ASSERT_NE(asset, nullptr);
-    EXPECT_EQ(fakeDecoder.callCount, 1);
-    EXPECT_EQ(fakeDecoder.lastPath, tempFile.path);
-    EXPECT_EQ(fakeDecoder.lastMaxFramesAt48k, MaxDecodedFrames);
-    EXPECT_EQ(asset->state, AudioLoadState::Ready);
-    EXPECT_EQ(asset->frameCount(), 480u);
-    EXPECT_EQ(asset->pcmInterleaved.size(), 480u * 2u);
-    EXPECT_NEAR(asset->durationSeconds, 0.01, 1e-6);
-    EXPECT_NEAR(asset->pcmInterleaved[0], 0.5f, 1e-6f);
-    EXPECT_NEAR(asset->pcmInterleaved[1], 0.5f, 1e-6f);
-
-    fakeDecoder.errorToReturn = std::string("Simulated decoder failure");
-    auto const failedAsset    = loadAudioFileSync(utf8Path);
-    ASSERT_NE(failedAsset, nullptr);
-    EXPECT_EQ(fakeDecoder.callCount, 2);
-    EXPECT_EQ(failedAsset->state, AudioLoadState::Failed);
-    EXPECT_EQ(failedAsset->errorMessage, "Simulated decoder failure");
+TEST(WavDecodeTest, NormalizesDecodedMonoStreamTo48kStereo) {
+    media::DecodedPcmStream const stream{24000, 1, std::vector<float>(240, 0.5f)};
+    DecodedAudioAsset asset;
+    ASSERT_FALSE(normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, asset).has_value());
+    EXPECT_EQ(asset.state, AudioLoadState::Ready);
+    EXPECT_EQ(asset.frameCount(), 480u);
+    ASSERT_EQ(asset.pcmInterleaved.size(), 480u * 2u);
+    EXPECT_NEAR(asset.durationSeconds, 0.01, 1e-6);
+    EXPECT_NEAR(asset.pcmInterleaved[0], 0.5f, 1e-6f);
+    EXPECT_NEAR(asset.pcmInterleaved[1], 0.5f, 1e-6f);
 }
 
-TEST(WavDecodeTest, LoadAudioFileSyncFailsCleanlyWithoutRegisteredDecoder) {
-    struct ScopedNullAudioFileDecoder {
-        explicit ScopedNullAudioFileDecoder() noexcept : mPrevious(ports::tryAudioFileDecoder()) {
-            ports::setAudioFileDecoder(nullptr);
-        }
-
-        ~ScopedNullAudioFileDecoder() noexcept { ports::setAudioFileDecoder(mPrevious); }
-
-        ScopedNullAudioFileDecoder(ScopedNullAudioFileDecoder const&)            = delete;
-        ScopedNullAudioFileDecoder& operator=(ScopedNullAudioFileDecoder const&) = delete;
-
-    private:
-        ports::IAudioFileDecoder* mPrevious{nullptr};
-    };
-
-    static std::atomic<uint64_t> counter{0};
-    auto const                   seq   = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-    auto const                   ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto const                   path =
-        std::filesystem::temp_directory_path() / std::format("pb_wav_decode_no_decoder_{}_{}.ogg", ticks, seq);
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out << "OggS";
-    }
-    struct Cleanup {
-        std::filesystem::path target;
-        ~Cleanup() {
-            std::error_code ec;
-            std::filesystem::remove(target, ec);
-        }
-    } cleanup{path};
-
-    auto const        u8Path = path.u8string();
-    std::string const utf8Path(reinterpret_cast<char const*>(u8Path.data()), u8Path.size());
-
-    ScopedNullAudioFileDecoder const nullDecoderGuard;
-    auto const                       asset = loadAudioFileSync(utf8Path);
+TEST(WavDecodeTest, LoadAudioFileSyncPropagatesNonWavDecoderFailure) {
+    testing::ScopedTempDir const temp;
+    auto const path = temp.child("truncated.ogg");
+    std::ofstream(path, std::ios::binary) << "OggS";
+    media::DecodedPcmStream stream;
+    auto const error = media::decodeFile(path, stream, MaxDecodedFrames);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_FALSE(error->empty());
+    EXPECT_TRUE(stream.pcmInterleaved.empty());
+    auto const utf8Path = core::util::pathToUtf8(path);
+    auto const asset = loadAudioFileSync(utf8Path);
     ASSERT_NE(asset, nullptr);
+    EXPECT_EQ(asset->filePath, utf8Path);
     EXPECT_EQ(asset->state, AudioLoadState::Failed);
-    EXPECT_EQ(asset->errorMessage, "Platform audio decoder unavailable");
+    EXPECT_EQ(asset->errorMessage, *error);
+    EXPECT_TRUE(asset->pcmInterleaved.empty());
 }
 
 } // namespace

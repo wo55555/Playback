@@ -1,65 +1,81 @@
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/RecordingWorldCapture.h"
-#include "playback/ports/IArchiveEntryWriter.h"
-#include "playback/ports/ImageCodec.h"
-
-#include <cstdint>
-#include <filesystem>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
-#include <vector>
-
+#include "playback/core/recording/Recorder.h"
+#include "playback/core/recording/WorldCapture.h"
+#include "playback/media/ImageCodec.h"
+#include "playback/io/ArchiveEntryWriter.h"
+#include "playback/io/ReplayPackArchive.h"
+#include "playback/io/ZipArchive.h"
+#include "playback/utils/PathUtf8.h"
 #include "fakes/FakeGame.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
+
+#include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <zip.h>
 
 namespace playback::core::recording {
 namespace {
-
 namespace ids = protocol::PacketIds;
-using Status  = RecordingSnapshotStatus;
+namespace fake = game::fake;
+using Status = RecordingSnapshotStatus;
 
-struct RecordingWorldCaptureTest : ::testing::Test {
-    game::fake::ScopedFakeContext ctx;
-    RecordingWorldCapture         capture{*ctx};
-    game::SessionState            session;
-    game::fake::RecordingInputs   inputs;
-    RecordingSnapshotBundle       bundle;
-    std::string                   error;
+struct WorldCaptureTest : ::testing::Test {
+    fake::ScopedFakeContext ctx;
+    WorldCapture capture{*ctx};
+    game::SessionState session;
+    fake::RecordingInputs inputs;
+    std::string error;
 
     void enterWorld() {
-        game::fake::setAllCapabilitiesAvailable(ctx, true);
-        session.guard                   = {1, 42, 0};
-        session.inWorld                 = true;
-        session.worldReady              = true;
-        session.playerAvailable         = true;
-        session.clientAvailable         = true;
-        session.readyToRender           = true;
-        session.hasDimensionHeightRange = true;
-        session.dimensionMinHeight      = -32;
-        session.dimensionMaxHeight      = 192;
-        session.worldName               = "Test world";
-        session.localIdentityTrusted    = true;
-        session.localRuntimeId          = 123;
-        game::fake::setSessionState(ctx, session);
+        fake::setAllCapabilitiesAvailable(ctx,true);
+        session.guard = {1,42,0};
+        session.inWorld = session.worldReady = session.playerAvailable = true;
+        session.clientAvailable = session.readyToRender = session.networkReady = true;
+        session.worldName = "Test world";
+        session.localIdentityTrusted = true;
+        session.localRuntimeId = 123;
+        session.localActorId = 42;
+        fake::setSessionState(ctx,session);
+        inputs.protocolVersion = 944;
+        inputs.profiles[0] = {0,"Overworld",{-32,192}};
+        inputs.localActor = game::ActorState{.uniqueId=42,.runtimeId=123,.displayName="Recorder",.position={25,65,7},.isPlayer=true};
+        format::ByteBuffer registry;
+        registry.writeUnsignedVarInt(1);
+        registry.writeString("minecraft:stone");
+        registry.write(std::string("\x01\0\0\0\x0a\0\0",7).data(),7);
+        inputs.itemRegistry = registry.mBuffer;
+        fake::setRecordingInputs(ctx,inputs);
     }
-
     void start() {
         enterWorld();
-        capture.onRecordingStarted("stage", {17, {}});
+        capture.onRecordingStarted(session,{17,{}});
     }
-
-    game::fake::RecordingState state() { return game::fake::recordingState(ctx); }
+    void addColumn() {
+        format::PersistentChunkColumn column;
+        column.biomesAndBorders = "biomes";
+        column.subChunks.emplace_back().allAir = true;
+        auto packets = protocol::encodePersistentChunkPackets(column);
+        auto& col = inputs.columns[{0,0}];
+        col.state.fingerprint=1;
+        col.data.level={ids::FullChunkData,packets.levelChunkPayload};
+        col.data.subs={{ids::SubChunkPacket,packets.subChunkPayload}};
+        col.data.persistentChunk=format::encodePersistentChunkColumn(column);
+        fake::setRecordingInputs(ctx,inputs);
+    }
 };
 
-TEST_F(RecordingWorldCaptureTest, MapsCapabilitiesAndGatesPersistentAndAsyncSupportOnWorldSnapshots) {
+TEST_F(WorldCaptureTest, MapsCapabilitiesAndGatesPersistentAndAsyncSupportOnWorldSnapshots) {
     auto caps = capture.capabilities();
     EXPECT_FALSE(caps.packetCapture);
     EXPECT_FALSE(caps.packetCodec);
     EXPECT_FALSE(caps.clientTick);
     EXPECT_TRUE(caps.passivePacketCache);
-    EXPECT_FALSE(caps.requireInWorldToStart);
+    EXPECT_TRUE(caps.requireInWorldToStart);
     EXPECT_FALSE(caps.supportsPersistentCrossVersion);
     EXPECT_FALSE(caps.supportsResourcePackEmbed);
     EXPECT_FALSE(caps.supportsAsyncExport);
@@ -90,401 +106,335 @@ TEST_F(RecordingWorldCaptureTest, MapsCapabilitiesAndGatesPersistentAndAsyncSupp
     EXPECT_TRUE(caps.supportsAsyncExport);
 }
 
-TEST_F(RecordingWorldCaptureTest, WaitsForLoadingAndDimensionAckBeforeRequestingSnapshot) {
+TEST_F(WorldCaptureTest, WaitsForLoadingAndDimensionAckBeforeRequestingSnapshot) {
     start();
     auto step = [&](bool pending) {
-        game::fake::setSessionState(ctx, session);
-        return capture.stepInitialSnapshot(bundle, false, pending, &error);
+        fake::setSessionState(ctx,session);
+        return capture.stepInitialSnapshot(false,pending).status;
     };
-    session.inWorld = false;
-    EXPECT_EQ(step(true), Status::NotReady);
-    EXPECT_FALSE(capture.isInWorld());
-    session.inWorld              = true;
-    session.loadingScreenVisible = true;
-    EXPECT_EQ(step(false), Status::Pending);
-    EXPECT_EQ(capture.stepRotationSnapshot(bundle, false, &error), Status::Pending);
-    session.loadingScreenVisible   = false;
-    session.waitingForDimensionAck = true;
-    EXPECT_EQ(step(false), Status::Pending);
-    EXPECT_FALSE(capture.beginRotationSnapshot(&error));
-    session.waitingForDimensionAck = false;
-    for (auto flag :
-         {&game::SessionState::playerAvailable,
-          &game::SessionState::clientAvailable,
-          &game::SessionState::readyToRender}) {
-        session.*flag = false;
-        EXPECT_EQ(step(false), Status::NotReady);
-        EXPECT_EQ(step(true), Status::Pending);
-        session.*flag = true;
+    for (auto flag : {&game::SessionState::inWorld,&game::SessionState::playerAvailable,&game::SessionState::clientAvailable,&game::SessionState::readyToRender,&game::SessionState::worldReady}) {
+        session.*flag=false;
+        EXPECT_EQ(step(false),Status::NotReady);
+        EXPECT_EQ(step(true),Status::NotReady);
+        session.*flag=true;
     }
-    session.dimensionId = -1;
-    EXPECT_EQ(step(false), Status::NotReady);
-    EXPECT_EQ(step(true), Status::Pending);
-    EXPECT_FALSE(state().lastRequest.has_value());
-    session.dimensionId = 0;
-    EXPECT_EQ(step(false), Status::Ready);
-    EXPECT_TRUE(capture.isInWorldForThumbnail());
-    EXPECT_EQ(capture.currentWorldName(), session.worldName);
-    EXPECT_EQ(capture.currentLocalPlayerRuntimeId(), 123);
-    EXPECT_EQ(capture.currentDimension().minHeight, -32);
-    EXPECT_EQ(capture.currentDimension().maxHeight, 192);
+    for (auto flag : {&game::SessionState::loadingScreenVisible,&game::SessionState::waitingForDimensionAck}) {
+        session.*flag=true;
+        EXPECT_EQ(step(false),Status::NotReady);
+        EXPECT_EQ(capture.stepRotationSnapshot(false).status,Status::NotReady);
+        session.*flag=false;
+    }
+    session.guard.dimensionId=-1;
+    EXPECT_EQ(step(false),Status::NotReady);
+    session.guard.dimensionId=0;
+    EXPECT_EQ(step(false),Status::Ready);
+    EXPECT_EQ(capture.currentLocalPlayerRuntimeId(),123);
+    EXPECT_EQ(capture.currentDimension().minHeight,-32);
+    EXPECT_EQ(capture.currentDimension().maxHeight,192);
 }
 
-TEST_F(RecordingWorldCaptureTest, CachesIdleAndPausedPacketsAndForwardsCaptureControls) {
+TEST_F(WorldCaptureTest, CachesIdleAndPausedPacketsAndForwardsCaptureControls) {
     enterWorld();
-    EXPECT_FALSE(capture.hasPassiveCacheData());
-    capture.onIdleObservedPacket(ids::FullChunkData, "ignored");
-    EXPECT_FALSE(capture.hasPassiveCacheData());
-    capture.onIdleObservedPacket(ids::SetTime, "day");
-    EXPECT_TRUE(capture.hasPassiveCacheData());
-    capture.clearPassiveCache();
-    EXPECT_FALSE(capture.hasPassiveCacheData());
-    capture.setPacketCaptureEnabled(true);
-    capture.onRecordingPaused(true);
-    EXPECT_TRUE(state().packetCaptureEnabled);
-    EXPECT_TRUE(state().paused);
-    capture.onPausedObservedPacket(ids::SetTime, "night");
-    EXPECT_TRUE(capture.hasPassiveCacheData());
-    capture.onRecordingPaused(false);
-    capture.setPacketCaptureEnabled(false);
-    EXPECT_FALSE(state().paused);
-    EXPECT_FALSE(state().packetCaptureEnabled);
-    capture.onWorldSessionChanged(43);
-    EXPECT_EQ(state().worldSessionId, 43u);
-    EXPECT_FALSE(capture.hasPassiveCacheData());
+    testing::ScopedTempDir dir;
+    // The archive writer resolves its temporary directory through the active context.
+    struct RestoreStorage {
+        game::StoragePaths previous;
+        ~RestoreStorage() { fake::setStoragePaths(game::activeContext(), previous); }
+    } restore{std::get<game::StoragePaths>(game::system::storagePaths(game::activeContext()))};
+    auto const root = util::pathToUtf8(dir.path());
+    fake::setStoragePaths(game::activeContext(), {.root = root, .replays = root});
+    Recorder recorder(ctx,dir.path());
+    recorder.onSessionChanged(session);
+    auto& cache=recorder.capture();
+    EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Passive);
+    cache.onPassiveObservedPacket(ids::FullChunkData,"ignored");
+    EXPECT_FALSE(cache.hasPassiveCacheData());
+    cache.onPassiveObservedPacket(ids::SetTime,"day");
+    EXPECT_TRUE(cache.hasPassiveCacheData());
+    cache.clearPassiveCache();
+    EXPECT_FALSE(cache.hasPassiveCacheData());
+    ASSERT_TRUE(recorder.startRecording(&error)) << error;
+    EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Recording);
+    ASSERT_TRUE(recorder.pause());
+    EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Paused);
+    recorder.onPacket({.guard=session.guard,.packetId=ids::SetTime,.payload="night"});
+    recorder.onTick({1,0.05,50000000,session.guard,{}});
+    ASSERT_TRUE(recorder.resume());
+    EXPECT_TRUE(cache.hasPassiveCacheData());
+    EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Recording);
+    recorder.onTick({2, 0.05, 100'000'000, session.guard, {}});
+    ASSERT_TRUE(recorder.isRecording());
+    auto const baseline = recorder.recordedPacketCount();
+    format::ByteBuffer time;
+    time.writeVarInt(6000);
+    recorder.onPacket({.guard = session.guard, .packetId = ids::SetTime, .payload = time.mBuffer});
+    recorder.onPacket({.guard = session.guard, .packetId = ids::SetTime, .payload = time.mBuffer, .synthetic = true});
+    recorder.onTick({3, 0.05, 150'000'000, session.guard, {}});
+    EXPECT_EQ(recorder.recordedPacketCount(), baseline + 1);
+    recorder.discard();
+    EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Passive);
+    cache.onWorldSessionChanged({1,43,0});
+    EXPECT_FALSE(cache.hasPassiveCacheData());
 }
 
-TEST_F(RecordingWorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
+TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     start();
-    auto& snapshot      = inputs.initialSnapshot.emplace();
-    snapshot.status     = game::WorldSnapshotStatus::Pending;
-    inputs.itemRegistry = game::SerializedPacketData{ids::ItemRegistryPacket, "registry", std::nullopt};
-    game::fake::setRecordingInputs(ctx, inputs);
-    EXPECT_EQ(capture.stepInitialSnapshot(bundle, false, true, &error), Status::Pending);
-    auto request = state().lastRequest;
-    ASSERT_TRUE(request.has_value());
-    EXPECT_TRUE(request->pendingDimensionSnapshot);
-    EXPECT_FALSE(request->finishNow);
-    EXPECT_EQ(request->session.sessionId, 17u);
-    EXPECT_EQ(request->remapSpec.sourceRuntimeId, session.localRuntimeId);
-
-    snapshot.status    = game::WorldSnapshotStatus::Ready;
-    snapshot.context.x = 25.0f;
-    snapshot.levelChunkPackets.push_back({ids::FullChunkData, "column", std::nullopt});
-    snapshot.subChunkPackets.push_back({ids::SubChunkPacket, "section", std::nullopt});
-    snapshot.entityPackets.push_back({ids::AddActor, "actor", std::nullopt});
-    snapshot.persistentChunks   = {"persistent"};
-    snapshot.localPlayerPayload = "player";
-    game::fake::setRecordingInputs(ctx, inputs);
-    ASSERT_EQ(capture.stepInitialSnapshot(bundle, true, true, &error), Status::Ready);
-    request = state().lastRequest;
-    ASSERT_TRUE(request.has_value());
-    EXPECT_TRUE(request->finishNow);
-    ASSERT_EQ(bundle.configurationPackets.size(), 1u);
-    EXPECT_EQ(bundle.configurationPackets.front().payload, "registry");
-    ASSERT_EQ(bundle.levelChunkPackets.size(), 1u);
-    EXPECT_EQ(bundle.levelChunkPackets.front().payload, "column");
-    ASSERT_EQ(bundle.subChunkPackets.size(), 1u);
-    EXPECT_EQ(bundle.subChunkPackets.front().payload, "section");
-    ASSERT_EQ(bundle.entityPackets.size(), 1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload, "actor");
-    EXPECT_EQ(bundle.localPlayerPayload, snapshot.localPlayerPayload);
+    EXPECT_EQ(capture.stepInitialSnapshot(false,true).status,Status::NotReady);
+    protocol::MinimalAddPlayerSpec player;
+    player.uniqueId=91; player.runtimeId=191; player.uuid[0]=22;
+    auto spawn=protocol::encodeMinimalAddPlayer(player);
+    inputs.actors.push_back({.uniqueId=91,.runtimeId=191,.isPlayer=true,.spawnPacket=game::Packet{ids::AddPlayer,spawn}});
+    addColumn();
+    auto bundle=capture.stepInitialSnapshot(true,true);
+    ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
+    ASSERT_EQ(bundle.configurationPackets.size(),1u);
+    EXPECT_EQ(bundle.configurationPackets.front().payload,inputs.itemRegistry);
+    auto const& data=inputs.columns.begin()->second.data;
+    ASSERT_EQ(bundle.levelChunkPackets.size(),1u);
+    EXPECT_EQ(bundle.levelChunkPackets.front().payload,data.level.payload);
+    ASSERT_EQ(bundle.subChunkPackets.size(),1u);
+    EXPECT_EQ(bundle.subChunkPackets.front().payload,data.subs.front().payload);
+    ASSERT_EQ(bundle.entityPackets.size(),1u);
+    EXPECT_EQ(bundle.entityPackets.front().payload,spawn);
+    ASSERT_TRUE(bundle.localPlayerPayload);
+    auto local=protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
+    ASSERT_TRUE(local);
+    EXPECT_EQ(local->runtimeId,protocol::kRecordedPlayerRuntimeId);
+    EXPECT_EQ(local->uuid,protocol::kSyntheticRecordedPlayerUuid);
+    EXPECT_FLOAT_EQ(bundle.context.x,25.f);
+    EXPECT_EQ(bundle.persistentChunks,std::vector<std::string>{data.persistentChunk});
     capture.onChunkSnapshotCommitted(bundle);
-    auto const committed = state().committed;
-    ASSERT_TRUE(committed.has_value());
-    EXPECT_EQ(committed->status, game::WorldSnapshotStatus::Ready);
-    EXPECT_FLOAT_EQ(committed->context.x, 25.0f);
-    EXPECT_EQ(committed->persistentChunks, snapshot.persistentChunks);
-    EXPECT_EQ(committed->localPlayerPayload, snapshot.localPlayerPayload);
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(capture.beginRotationSnapshot(&error));
+    EXPECT_EQ(capture.stepRotationSnapshot(true).status,Status::Ready);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx),"serializeColumn"),0);
 }
 
-TEST_F(RecordingWorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPass) {
+TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPass) {
     start();
-    inputs.rotationSnapshot.emplace().status = game::WorldSnapshotStatus::Pending;
-    game::fake::setRecordingInputs(ctx, inputs);
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
-    EXPECT_EQ(capture.stepRotationSnapshot(bundle, false, &error), Status::Pending);
-    EXPECT_TRUE(state().rotationGuard.has_value());
+    EXPECT_EQ(capture.stepRotationSnapshot(false).status,Status::Pending);
     capture.discardRotationSnapshot();
-    EXPECT_FALSE(state().rotationGuard.has_value());
+    EXPECT_EQ(capture.stepRotationSnapshot(true).status,Status::Failed);
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
-    inputs.rotationSnapshot->status             = game::WorldSnapshotStatus::Ready;
-    inputs.rotationSnapshot->localPlayerPayload = "rotated";
-    game::fake::setRecordingInputs(ctx, inputs);
-    ASSERT_EQ(capture.stepRotationSnapshot(bundle, true, &error), Status::Ready);
-    EXPECT_EQ(bundle.localPlayerPayload, inputs.rotationSnapshot->localPlayerPayload);
-    EXPECT_TRUE(state().finalPass);
-    EXPECT_FALSE(state().rotationGuard.has_value());
-    EXPECT_TRUE(state().workersActive);
-    capture.releaseWorkerPool();
-    EXPECT_FALSE(state().workersActive);
+    inputs.localActor->displayName="rotated";
+    fake::setRecordingInputs(ctx,inputs);
+    auto bundle=capture.stepRotationSnapshot(true);
+    ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
+    ASSERT_TRUE(bundle.localPlayerPayload);
+    auto local=protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
+    ASSERT_TRUE(local);
+    EXPECT_EQ(local->name,"rotated");
 }
 
-TEST_F(RecordingWorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
+TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     enterWorld();
-    auto caps                    = game::client::capabilitySnapshot(ctx);
-    caps.worldSnapshot.available = false;
-    game::fake::setCapabilities(ctx, caps);
-    game::fake::setLiveCameraPose(
-        ctx,
-        {
-            {3, 65, 7},
-            30,
-            10,
-            0,
-            80,
-            true
-    }
-    );
-    capture.onIdleObservedPacket(ids::SetTime, "day");
-    capture.onRecordingStarted("stage", {17, {}});
-    ASSERT_EQ(capture.stepInitialSnapshot(bundle, false, false, &error), Status::Ready);
-    ASSERT_EQ(bundle.entityPackets.size(), 1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload, "day");
+    game::CameraPose view{{3,65,7},30,10,0,80,true};
+    inputs.camera=game::RenderedCamera{view,view};
+    inputs.playerPose = game::PlayerPose{3, 65, 7, 30, 10, 80, true, true, true, true};
+    fake::setRecordingInputs(ctx,inputs);
+    capture.onPassiveObservedPacket(ids::SetTime,"day");
+    capture.onRecordingStarted(session,{17,{}});
+    auto bundle=capture.stepInitialSnapshot(false,false);
+    ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
+    ASSERT_EQ(bundle.entityPackets.size(),1u);
+    EXPECT_EQ(bundle.entityPackets.front().payload,"day");
     EXPECT_TRUE(bundle.context.hasView);
-    EXPECT_FLOAT_EQ(bundle.context.y, 65.0f);
-    EXPECT_FLOAT_EQ(bundle.context.fov, 80.0f);
-    ASSERT_TRUE(bundle.localPlayerPayload.has_value());
-    EXPECT_FALSE(bundle.localPlayerPayload->empty());
-    capture.onPausedObservedPacket(ids::SetTime, "night");
+    EXPECT_FLOAT_EQ(bundle.context.y,65.f);
+    EXPECT_FLOAT_EQ(bundle.context.fov,80.f);
+    ASSERT_TRUE(bundle.localPlayerPayload);
+    capture.onPassiveObservedPacket(ids::SetTime,"night");
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
-    ASSERT_EQ(capture.stepRotationSnapshot(bundle, true, &error), Status::Ready);
-    ASSERT_EQ(bundle.entityPackets.size(), 1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload, "night");
-    EXPECT_FALSE(state().lastRequest.has_value());
-    EXPECT_FALSE(state().workersActive);
+    bundle=capture.stepRotationSnapshot(true);
+    ASSERT_EQ(bundle.status,Status::Ready);
+    ASSERT_EQ(bundle.entityPackets.size(),1u);
+    EXPECT_EQ(bundle.entityPackets.front().payload,"night");
 }
 
-TEST_F(RecordingWorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) {
+TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) {
     start();
-    std::string payload                       = "time";
-    inputs.persistentUpdates.persistentChunks = {"aborted"};
-    game::fake::setRecordingInputs(ctx, inputs);
+    auto observe=[&](int dim,int x){
+        session.guard.dimensionId=dim;
+        fake::setSessionState(ctx,session);
+        inputs.persistentUpdates.blocks={{.x=x}};
+        fake::setRecordingInputs(ctx,inputs);
+        std::string payload="time";
+        ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
+    };
     capture.beginDimensionTransitionStaging(1);
-    EXPECT_EQ(state().stagedDimension, 1);
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime, payload));
+    observe(1,1);
     capture.abortDimensionTransitionStaging();
-    EXPECT_FALSE(state().stagedDimension.has_value());
-    inputs.persistentUpdates.persistentChunks = {"origin"};
-    game::fake::setRecordingInputs(ctx, inputs);
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime, payload));
-    capture.partitionDimensionTransition(0, 2, false);
-    EXPECT_EQ(state().stagedDimension, 2);
-    inputs.persistentUpdates.persistentChunks = {"destination"};
-    game::fake::setRecordingInputs(ctx, inputs);
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime, payload));
+    observe(0,2);
+    capture.partitionDimensionTransition(0,2,false);
+    observe(2,3);
     RecordingTickDelta delta;
     capture.collectPendingPacketsDelta(delta);
-    EXPECT_TRUE(delta.persistentChunks.empty());
+    EXPECT_TRUE(delta.persistentBlockUpdates.empty());
     capture.commitDimensionTransition(2);
-    EXPECT_FALSE(state().stagedDimension.has_value());
+    capture.onDimensionChanged(0,2);
     capture.collectPendingPacketsDelta(delta);
-    EXPECT_EQ(delta.persistentChunks, inputs.persistentUpdates.persistentChunks);
-    capture.onDimensionChanged(0, 2);
-    auto const change = state().dimensionChange;
-    ASSERT_TRUE(change.has_value());
-    EXPECT_EQ(change->first, 0);
-    EXPECT_EQ(change->second, 2);
+    EXPECT_EQ(delta.persistentBlockDimension,2);
+    EXPECT_EQ(delta.persistentBlockUpdates,inputs.persistentUpdates.blocks);
 }
 
-TEST_F(RecordingWorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToPinnedPose) {
+TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToPinnedPose) {
     start();
-    inputs.terrain.disposition = game::TerrainCaptureDisposition::DeferredForReconstruction;
-    inputs.terrain.packets.push_back({ids::FullChunkData, "rebuilt", std::nullopt});
-    inputs.terrain.persistentChunks = {"column"};
-    inputs.persistentUpdates.packets.push_back({ids::UpdateBlock, "block", std::nullopt});
-    inputs.liveDelta.entityMoves.emplace_back().actorUniqueId = 91;
-    game::fake::setRecordingInputs(ctx, inputs);
-    ASSERT_TRUE(game::isOk(game::world::handleTerrainCapturePacket(ctx, ids::FullChunkData, "queued", std::nullopt)));
+    inputs.persistentUpdates.blocks={{.x=42}};
+    inputs.actors.push_back({.uniqueId=91,.runtimeId=191});
+    game::CameraPose view{{10,72,12},45,5,0,75,true};
+    inputs.camera=game::RenderedCamera{view,view};
+    inputs.playerPose=game::PlayerPose{10,72,12,45,5,75,true};
+    addColumn();
+    std::string cached(15,'\0');
+    cached[4]=cached[5]=1; // Cache flag, one 64-bit hash, empty payload.
+    EXPECT_FALSE(capture.filterObservedPacket(ids::FullChunkData,cached));
+    EXPECT_EQ(capture.terrainStats().deferredTerrainReconstructions,1u);
+    capture.drainTerrain();
     RecordingTickDelta delta;
-    capture.flushDeferredTerrainBeforeTick(delta.packets, delta.persistentChunks);
-    ASSERT_EQ(delta.packets.size(), 1u);
-    EXPECT_EQ(delta.packets.front().payload, "rebuilt");
-    EXPECT_EQ(delta.persistentChunks, inputs.terrain.persistentChunks);
-    std::string payload = "time";
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime, payload));
+    capture.flushDeferredTerrainBeforeTick(delta.packets,delta.persistentChunks);
+    capture.flushDeferredTerrainBeforeTick(delta.packets,delta.persistentChunks);
+    ASSERT_EQ(delta.packets.size(),2u);
+    EXPECT_EQ(delta.packets.front().payload,inputs.columns.begin()->second.data.level.payload);
+    EXPECT_EQ(delta.persistentChunks,std::vector<std::string>{inputs.columns.begin()->second.data.persistentChunk});
+    std::string payload="time";
+    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
     capture.collectPendingPacketsDelta(delta);
+    EXPECT_EQ(delta.persistentBlockUpdates,inputs.persistentUpdates.blocks);
     capture.collectPendingPacketsDelta(delta);
-    ASSERT_EQ(delta.packets.size(), 2u);
-    EXPECT_EQ(delta.packets.back().payload, "block");
-    game::fake::setLiveCameraPose(
-        ctx,
-        {
-            {10, 72, 12},
-            45,
-            5,
-            0,
-            75,
-            true
-    }
-    );
-    LivePoseSample const pinned{8, 69, 12, 30, 2, 70, true};
-    capture.collectTickStateDelta(delta, &pinned);
+    EXPECT_TRUE(delta.persistentBlockUpdates.empty());
+    LivePoseSample const pinned{8,69,12,30,2,70,true};
+    capture.collectTickStateDelta(delta,&pinned);
     EXPECT_TRUE(delta.failure.empty());
-    auto const pose = state().pinnedPose;
-    ASSERT_TRUE(pose.has_value());
-    EXPECT_FLOAT_EQ(pose->yaw, pinned.yaw);
-    ASSERT_EQ(delta.entityMoves.size(), 1u);
-    EXPECT_EQ(delta.entityMoves.front().actorUniqueId, 91);
-    ASSERT_TRUE(delta.cameraSample.has_value());
-    EXPECT_FLOAT_EQ(delta.cameraSample->offsetX, 2.0f);
-    EXPECT_FLOAT_EQ(delta.cameraSample->offsetY, 3.0f);
-    EXPECT_FLOAT_EQ(delta.cameraSample->viewYaw, 45.0f);
+    auto local=std::ranges::find(delta.entityMoves,protocol::kRecordedPlayerUniqueId,&format::EntityMoveSample::actorUniqueId);
+    ASSERT_NE(local,delta.entityMoves.end());
+    EXPECT_FLOAT_EQ(local->yaw,pinned.yaw);
+    EXPECT_TRUE(std::ranges::any_of(delta.entityMoves,[](auto const& m){return m.actorUniqueId==91;}));
+    ASSERT_TRUE(delta.cameraSample);
+    EXPECT_FLOAT_EQ(delta.cameraSample->offsetX,2.f);
+    EXPECT_FLOAT_EQ(delta.cameraSample->offsetY,3.f);
+    EXPECT_FLOAT_EQ(delta.cameraSample->viewYaw,45.f);
 }
 
-TEST_F(RecordingWorldCaptureTest, PreservesFirstDeltaFailureAndPropagatesSnapshotErrors) {
+TEST_F(WorldCaptureTest, PreservesFirstDeltaFailureAndPropagatesSnapshotErrors) {
     start();
-    game::fake::failNextRecordingCall(ctx, "drainPersistentEntityUpdates");
+    fake::failNextRecordingCall(ctx,"readPersistentUpdates");
+    std::string payload="time";
+    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
     RecordingTickDelta delta;
-    capture.collectPendingPacketsDelta(delta);
-    EXPECT_EQ(delta.failure, "drainPersistentEntityUpdates: injected failure");
-    game::fake::failNextRecordingCall(ctx, "collectLiveEntityDelta");
-    capture.collectTickStateDelta(delta, nullptr);
-    EXPECT_EQ(delta.failure, "drainPersistentEntityUpdates: injected failure");
-    game::fake::failNextRecordingCall(ctx, "stepInitialWorldSnapshot", game::ErrorCode::Busy);
-    EXPECT_EQ(capture.stepInitialSnapshot(bundle, false, false, &error), Status::Pending);
-    game::fake::failNextRecordingCall(ctx, "stepInitialWorldSnapshot");
-    EXPECT_EQ(capture.stepInitialSnapshot(bundle, true, false, &error), Status::Failed);
-    EXPECT_EQ(error, "injected failure");
+    fake::failNextRecordingCall(ctx,"enumerateActors");
+    capture.collectTickStateDelta(delta,nullptr);
+    EXPECT_EQ(delta.failure,"readPersistentUpdates: injected failure");
+    capture.collectTickStateDelta(delta,nullptr);
+    EXPECT_EQ(delta.failure,"enumerateActors: injected failure");
+    fake::failNextRecordingCall(ctx,"isWorldReady",game::ErrorCode::Busy);
+    EXPECT_EQ(capture.stepInitialSnapshot(false,false).status,Status::NotReady);
+    fake::failNextRecordingCall(ctx,"isWorldReady");
+    auto bundle=capture.stepInitialSnapshot(true,false);
+    EXPECT_EQ(bundle.status,Status::Failed);
+    EXPECT_EQ(bundle.error,"isWorldReady: injected failure");
 }
 
-struct ScopedThumbnailCodec final : ports::IImageCodec {
-    struct EncodeObserved {};
-
-    ports::IImageCodec* const       previous = ports::tryImageCodec();
-    mutable unsigned                writes{};
-    mutable std::filesystem::path   outPath;
-    mutable ports::DecodedRgbaImage image;
-    mutable std::uint32_t           pitch{};
-    mutable bool                    alpha{};
-
-    ScopedThumbnailCodec() { ports::setImageCodec(this); }
-    ~ScopedThumbnailCodec() override { ports::setImageCodec(previous); }
-    ScopedThumbnailCodec(ScopedThumbnailCodec const&)            = delete;
-    ScopedThumbnailCodec& operator=(ScopedThumbnailCodec const&) = delete;
-
-    bool encodeRgbaPngToFile(
-        std::filesystem::path const& output,
-        std::uint32_t                width,
-        std::uint32_t                height,
-        std::uint8_t const*          rgba,
-        std::uint32_t                rowPitch,
-        bool                         keepAlpha
-    ) const override {
-        ++writes;
-        outPath      = output;
-        image.width  = width;
-        image.height = height;
-        pitch        = rowPitch;
-        alpha        = keepAlpha;
-        if (rgba) image.rgba.assign(rgba, rgba + std::uint64_t{width} * height * 4u);
-        // Both return values trigger filesystem operations (rename or remove) in the caller.
-        throw EncodeObserved{};
-    }
-
-    bool decodePngToRgba(
-        std::span<std::uint8_t const>,
-        ports::DecodedRgbaImage&,
-        std::uint32_t,
-        std::uint32_t,
-        std::uint32_t
-    ) const override {
-        return false;
-    }
-};
-
-TEST_F(RecordingWorldCaptureTest, ThumbnailProviderIsIndependentOfScreenPreview) {
-    ScopedThumbnailCodec     codec;
+TEST_F(WorldCaptureTest, ThumbnailProviderIsIndependentOfScreenPreview) {
     game::CapabilitySnapshot caps;
-    caps.screenPreview.available = true;
-    game::fake::setCapabilities(ctx, caps);
-    game::fake::setFrameCaptureAvailable(ctx, false);
+    caps.screenPreview.available=true;
+    fake::setCapabilities(ctx,caps);
+    fake::setFrameCaptureAvailable(ctx,false);
     EXPECT_FALSE(capture.hasThumbnailProvider());
-
-    caps.screenPreview.available = false;
-    game::fake::setCapabilities(ctx, caps);
-    game::fake::setFrameCaptureAvailable(ctx, true);
+    caps.screenPreview.available=false;
+    fake::setCapabilities(ctx,caps);
+    fake::setFrameCaptureAvailable(ctx,true);
     EXPECT_TRUE(capture.hasThumbnailProvider());
 }
 
-TEST_F(RecordingWorldCaptureTest, RejectsLateThumbnailReceiptAndEncodesOnlyFreshFrame) {
+TEST_F(WorldCaptureTest, RejectsLateThumbnailReceiptAndEncodesOnlyFreshFrame) {
     enterWorld();
-    game::fake::setFrameCaptureAvailable(ctx, true);
-    ScopedThumbnailCodec        codec;
-    std::filesystem::path const path{"thumbnail.png"};
-    ASSERT_TRUE(capture.hasThumbnailProvider());
-    capture.requestThumbnailCapture(17);
+    testing::ScopedTempDir dir;
+    auto path=dir.child("thumbnail.png");
+    ASSERT_TRUE(capture.requestThumbnailCapture(17));
     capture.cancelThumbnailCapture(17);
-    ASSERT_TRUE(game::fake::completeNextFrameCapture(ctx));
-    EXPECT_FALSE(capture.saveCapturedThumbnailPng(17, path));
-    EXPECT_EQ(codec.writes, 0u);
-    capture.requestThumbnailCapture(17);
-    ASSERT_TRUE(game::fake::completeNextFrameCapture(ctx));
-    EXPECT_FALSE(capture.saveCapturedThumbnailPng(18, path));
-    EXPECT_EQ(codec.writes, 0u);
-    ASSERT_THROW((void)capture.saveCapturedThumbnailPng(17, path), ScopedThumbnailCodec::EncodeObserved);
-    EXPECT_EQ(codec.outPath, std::filesystem::path{"thumbnail.png.tmp"});
-    EXPECT_EQ(codec.image.width, 640u);
-    EXPECT_EQ(codec.image.height, 360u);
-    EXPECT_EQ(codec.pitch, 640u * 4u);
-    EXPECT_FALSE(codec.alpha);
-    EXPECT_EQ(codec.image.rgba, std::vector<std::uint8_t>(640u * 360u * 4u, 0));
-    EXPECT_FALSE(capture.saveCapturedThumbnailPng(17, path));
-    EXPECT_EQ(codec.writes, 1u);
+    ASSERT_TRUE(fake::completeNextFrameCapture(ctx));
+    EXPECT_FALSE(capture.saveCapturedThumbnailPng(17,path));
+    ASSERT_TRUE(capture.requestThumbnailCapture(17));
+    ASSERT_TRUE(fake::completeNextFrameCapture(ctx));
+    EXPECT_FALSE(capture.saveCapturedThumbnailPng(18,path));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    ASSERT_TRUE(capture.saveCapturedThumbnailPng(17,path));
+    EXPECT_FALSE(std::filesystem::exists(dir.child("thumbnail.png.tmp")));
+    std::ifstream file(path,std::ios::binary);
+    std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
+    media::DecodedRgbaImage image;
+    ASSERT_TRUE(media::decodePngToRgba(bytes,image));
+    EXPECT_EQ(image.width,640u);
+    EXPECT_EQ(image.height,360u);
+    ASSERT_EQ(image.rgba.size(),640u*360u*4u);
+    EXPECT_EQ(image.rgba[0],0);
+    EXPECT_EQ(image.rgba[3],255);
+    EXPECT_FALSE(capture.saveCapturedThumbnailPng(17,path));
 }
 
-struct PackWriter final : ports::IArchiveEntryWriter {
-    std::string               name;
-    std::vector<std::uint8_t> bytes;
-
-    bool writeBuffer(std::string_view entry, std::span<std::uint8_t const> data, ports::ArchiveCompression) override {
-        name = entry;
-        bytes.assign(data.begin(), data.end());
-        return true;
-    }
-    bool writeFile(std::string_view, std::filesystem::path const&, ports::ArchiveCompression) override { return false; }
-};
-
-TEST_F(RecordingWorldCaptureTest, TransfersPackExportOnceAndCancelsCaptureOnAbort) {
+TEST_F(WorldCaptureTest, FiltersUnannouncedPacksHonorsOptOutAndCancelsCaptureOnAbort) {
     enterWorld();
-    constexpr char staging[] = "virtual/staging";
-    capture.onRecordingStarted(staging, {17, {}});
-    inputs.packCount   = 1;
-    inputs.packEntries = {
-        {"packs/data", {1, 0, 255}}
-    };
-    game::fake::setRecordingInputs(ctx, inputs);
-    capture.onSnapshotConfigurationPackets({
-        {ids::ResourcePacksInfo, std::string("a\0b", 3)}
-    });
-    auto const active = state();
-    ASSERT_TRUE(active.stagingDir.has_value());
-    EXPECT_EQ(*active.stagingDir, staging);
-    ASSERT_EQ(active.configPackets.size(), 1u);
-    EXPECT_EQ(active.configPackets.front().first, ids::ResourcePacksInfo);
-    EXPECT_EQ(active.configPackets.front().second, (std::vector<std::uint8_t>{'a', 0, 'b'}));
-    auto job = capture.takePackExportJob();
-    ASSERT_TRUE(static_cast<bool>(job.finalizeStagedPacks));
-    ASSERT_TRUE(static_cast<bool>(job.writeResourcePacks));
-    EXPECT_FALSE(static_cast<bool>(capture.takePackExportJob().writeResourcePacks));
-    PackWriter writer;
-    job.finalizeStagedPacks(staging);
-    auto const stats = job.writeResourcePacks(writer, staging);
-    EXPECT_EQ(stats.packs, 1u);
-    EXPECT_EQ(stats.entries, 1u);
-    EXPECT_EQ(stats.bytes, 3u);
-    EXPECT_EQ(writer.name, inputs.packEntries.front().first);
-    EXPECT_EQ(writer.bytes, inputs.packEntries.front().second);
-    capture.onRecordingStopped();
-    EXPECT_EQ(state().stopKind, game::RecordingStopKind::Stopped);
-    capture.onRecordingStarted("next", {18, {}});
-    ASSERT_TRUE(state().stagingDir.has_value());
+    testing::ScopedTempDir dir;
+    auto source=dir.child("pack");
+    std::filesystem::create_directories(source);
+    std::string uuid="11111111-1111-1111-1111-111111111111";
+    std::ofstream(source/"manifest.json") << R"({"header":{"uuid":"11111111-1111-1111-1111-111111111111","version":[1,0,0]}})";
+    std::ofstream(source/"data",std::ios::binary).write("a\0b",3);
+    auto const local = dir.child("local-pack");
+    std::filesystem::create_directories(local);
+    std::string const localUuid = "22222222-2222-2222-2222-222222222222";
+    std::ofstream(local / "manifest.json")
+        << R"({"header":{"uuid":"22222222-2222-2222-2222-222222222222","version":[1,0,0]}})";
+    std::ofstream(local / "private.txt") << "local only";
+    inputs.packs = {{localUuid, "1.0.0", local.string()}, {uuid, "1.0.0", source.string()}};
+    fake::setRecordingInputs(ctx,inputs);
+    capture.onRecordingStarted(session,{16,{}});
+    EXPECT_FALSE(capture.takePackExportJob().writeResourcePacks);
     capture.onRecordingAborted();
-    auto const aborted = state();
-    EXPECT_EQ(aborted.stopKind, game::RecordingStopKind::Aborted);
-    EXPECT_FALSE(aborted.session.has_value());
-    EXPECT_FALSE(aborted.stagingDir.has_value());
-    EXPECT_TRUE(aborted.packsAborted.value_or(false));
+    format::ByteBuffer stack;
+    stack.writeBool(false);
+    stack.writeUnsignedVarInt(1);
+    stack.writeString(uuid);
+    stack.writeString("1.0.0");
+    stack.writeString("");
+    capture.onPassiveObservedPacket(ids::ResourcePackStack,stack.mBuffer);
+    capture.onRecordingStarted(session,{17,{}});
+    capture.onRecordingStopped();
+    auto job=capture.takePackExportJob();
+    ASSERT_TRUE(job.finalizeStagedPacks);
+    ASSERT_TRUE(job.writeResourcePacks);
+    auto staging=dir.child("staging");
+    std::filesystem::create_directories(staging);
+    job.finalizeStagedPacks(staging);
+    auto path=dir.child("packs.zip");
+    std::unique_ptr<zip_t,decltype(&zip_discard)> archive(zip_open(path.string().c_str(),ZIP_CREATE,nullptr),zip_discard);
+    ASSERT_TRUE(archive);
+    playback::io::ArchiveEntryWriter writer(archive.get());
+    auto stats=job.writeResourcePacks(writer,staging);
+    EXPECT_EQ(stats.packs,1u);
+    EXPECT_GE(stats.entries,2u);
+    EXPECT_GE(stats.bytes,3u);
+    ASSERT_TRUE(writer.good()) << writer.error();
+    ASSERT_EQ(zip_close(archive.release()),0);
+    auto entry="resource_packs/"+io::packs::folderFor(io::packs::packKey(uuid,"1.0.0"))+"/data";
+    EXPECT_EQ(playback::io::readEntry(path,entry,3),std::string("a\0b",3));
+    auto const localFolder = io::packs::folderFor(io::packs::packKey(localUuid, "1.0.0"));
+    EXPECT_FALSE(playback::io::hasEntry(path, "resource_packs/" + localFolder + "/private.txt"));
+    capture.onPendingRecordingDiscarded();
+    EXPECT_FALSE(capture.takePackExportJob().writeResourcePacks);
+    capture.onRecordingStarted(session,{18,{}});
+    ASSERT_TRUE(capture.takePackExportJob().writeResourcePacks);
+    capture.onRecordingAborted();
+    EXPECT_FALSE(capture.takePackExportJob().writeResourcePacks);
+    capture.onRecordingStarted(session,{19,{}});
+    capture.onRecordingStopped();
+    ASSERT_TRUE(capture.takePackExportJob().writeResourcePacks);
+    ASSERT_TRUE(game::isOk(game::system::writePreference(ctx,game::PreferenceFile::Config,R"({"record":{"embedServerPacks":false}})")));
+    EXPECT_FALSE(capture.takePackExportJob().writeResourcePacks);
+    capture.onPendingRecordingDiscarded();
+    capture.onRecordingStarted(session,{20,{}});
+    ASSERT_TRUE(game::isOk(game::system::writePreference(ctx,game::PreferenceFile::Config,R"({"record":{"embedServerPacks":true}})")));
+    EXPECT_FALSE(capture.takePackExportJob().writeResourcePacks);
 }
 
 } // namespace

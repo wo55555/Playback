@@ -19,7 +19,7 @@ TEST(AudioBoundaryTest, StopClosesProductionAndCompletionReportsDeliveredFramesO
         [&](AudioReceipt receipt) { receipts.push_back(std::move(receipt)); }
     );
     const auto ticket = std::get<Ticket>(result);
-    EXPECT_EQ(audio::pendingReceiptCount(ctx), 1u);
+    EXPECT_EQ(std::get<Error>(audio::drainReceipts(ctx)).code, ErrorCode::Busy);
     fake::emitAudioChunk(
         ctx,
         {
@@ -56,7 +56,7 @@ TEST(AudioBoundaryTest, StopClosesProductionAndCompletionReportsDeliveredFramesO
     ASSERT_EQ(chunks[1].interleavedPcm.size(), 2u);
     EXPECT_FLOAT_EQ(chunks[1].interleavedPcm[1], 0.75f);
     EXPECT_TRUE(receipts.empty());
-    EXPECT_FALSE(system::isSettled(ctx));
+    EXPECT_EQ(std::get<Error>(audio::releaseAudioResources(ctx)).code, ErrorCode::Busy);
     EXPECT_TRUE(fake::completeNextAudioReceipt(ctx));
     EXPECT_FALSE(fake::completeNextAudioReceipt(ctx));
     EXPECT_TRUE(isOk(audio::drainReceipts(ctx)));
@@ -66,18 +66,15 @@ TEST(AudioBoundaryTest, StopClosesProductionAndCompletionReportsDeliveredFramesO
     EXPECT_EQ(receipts.front().outcome, TaskOutcome::Executed);
     EXPECT_EQ(receipts.front().error.code, ErrorCode::None);
     EXPECT_EQ(receipts.front().framesDelivered, 3u);
-    EXPECT_EQ(audio::pendingReceiptCount(ctx), 0u);
-    EXPECT_TRUE(system::isSettled(ctx));
     EXPECT_TRUE(isOk(audio::releaseAudioResources(ctx)));
 }
 
-TEST(AudioBoundaryTest, DrainDeliversOneShutdownReceiptPerStoppedCapture) {
+TEST(AudioBoundaryTest, DrainDeliversOneReceiptPerStoppedCaptureInOrder) {
     std::vector<AudioReceipt> receipts;
-    std::vector<std::size_t>  counts;
     fake::ScopedFakeContext   ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);
     auto done = [&](AudioReceipt receipt) {
-        counts.push_back(audio::pendingReceiptCount(ctx));
+        EXPECT_EQ(std::get<Error>(audio::releaseAudioResources(ctx)).code, ErrorCode::Busy);
         receipts.push_back(std::move(receipt));
     };
     auto       start = [&] { return std::get<Ticket>(audio::startCapture(ctx, [](AudioChunk) {}, done)); };
@@ -86,7 +83,7 @@ TEST(AudioBoundaryTest, DrainDeliversOneShutdownReceiptPerStoppedCapture) {
     const auto second = start();
     ASSERT_TRUE(isOk(audio::stopCapture(ctx)));
     EXPECT_NE(first.sequence, second.sequence);
-    EXPECT_EQ(audio::pendingReceiptCount(ctx), 2u);
+    EXPECT_TRUE(receipts.empty());
     EXPECT_EQ(std::get<Error>(audio::releaseAudioResources(ctx)).code, ErrorCode::Busy);
     EXPECT_TRUE(isOk(audio::drainReceipts(ctx)));
     EXPECT_TRUE(isOk(audio::drainReceipts(ctx)));
@@ -94,18 +91,14 @@ TEST(AudioBoundaryTest, DrainDeliversOneShutdownReceiptPerStoppedCapture) {
     ASSERT_EQ(receipts.size(), 2u);
     EXPECT_EQ(receipts[0].ticket.sequence, first.sequence);
     EXPECT_EQ(receipts[1].ticket.sequence, second.sequence);
-    EXPECT_EQ(counts[0], 2u);
-    EXPECT_EQ(counts[1], 1u);
     for (const auto& receipt : receipts) {
-        EXPECT_EQ(receipt.outcome, TaskOutcome::Shutdown);
-        EXPECT_EQ(receipt.error.code, ErrorCode::Cancelled);
+        EXPECT_EQ(receipt.outcome, TaskOutcome::Executed);
+        EXPECT_EQ(receipt.error.code, ErrorCode::None);
     }
-    EXPECT_EQ(audio::pendingReceiptCount(ctx), 0u);
-    EXPECT_TRUE(system::isSettled(ctx));
     EXPECT_TRUE(isOk(audio::releaseAudioResources(ctx)));
 }
 
-TEST(AudioBoundaryTest, GainRejectsInvalidValuesAndFlushRestoresOriginalState) {
+TEST(AudioBoundaryTest, GainRejectsInvalidValuesAndReleaseRestoresOriginalState) {
     fake::ScopedFakeContext ctx;
     const auto              original = fake::activeMasterGain(ctx);
     ASSERT_TRUE(isOk(audio::setMasterGain(ctx, 0.0f)));
@@ -116,10 +109,10 @@ TEST(AudioBoundaryTest, GainRejectsInvalidValuesAndFlushRestoresOriginalState) {
         EXPECT_EQ(std::get<Error>(audio::setMasterGain(ctx, invalid)).code, ErrorCode::InvalidArgument);
         EXPECT_FLOAT_EQ(fake::activeMasterGain(ctx).value(), 1.25f);
     }
-    EXPECT_EQ(std::get<Error>(audio::releaseAudioResources(ctx)).code, ErrorCode::Busy);
-    EXPECT_TRUE(isOk(audio::flushGainRelease(ctx)));
+    EXPECT_TRUE(isOk(audio::setMasterGain(ctx, std::nullopt)));
     EXPECT_EQ(fake::activeMasterGain(ctx), original);
-    EXPECT_TRUE(isOk(audio::flushGainRelease(ctx)));
+    ASSERT_TRUE(isOk(audio::setMasterGain(ctx, 0.5f)));
+    EXPECT_TRUE(isOk(audio::releaseAudioResources(ctx)));
     EXPECT_EQ(fake::activeMasterGain(ctx), original);
     EXPECT_TRUE(isOk(audio::releaseAudioResources(ctx)));
 }
@@ -177,7 +170,7 @@ TEST(AudioBoundaryTest, MemorySoundFailuresLeaveCacheAndTraceUntouchedUntilRetry
     request.bytes.clear();
     EXPECT_EQ(fake::replayState(ctx).memorySoundCache.at(request.contentHash), bytes);
     ASSERT_TRUE(isOk(audio::playMemorySound(ctx, request)));
-    ASSERT_TRUE(isOk(audio::clearMemorySoundCache(ctx)));
+    ASSERT_TRUE(isOk(audio::releaseAudioResources(ctx)));
     EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.empty());
     EXPECT_EQ(std::get<Error>(audio::playMemorySound(ctx, request)).code, ErrorCode::Unavailable);
     const auto sounds = fake::traceMemorySounds(ctx);

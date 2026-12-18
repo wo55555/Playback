@@ -19,7 +19,7 @@ namespace {
 using Output = WindowsWaveOutAudioOutput;
 using Ops    = Output::WaveOutOps;
 
-constexpr ports::PcmAudioSpec    SingleSlot{.framesPerBuffer = 2, .bufferCount = 1};
+constexpr audio::PcmAudioSpec    SingleSlot{.framesPerBuffer = 2, .bufferCount = 1};
 constexpr std::array<int16_t, 4> Samples{123, -456, 789, -1011};
 constexpr std::array<int16_t, 4> Replacement{1, 2, 3, 4};
 

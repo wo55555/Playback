@@ -1,24 +1,27 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/model/SceneVisibility.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/RecordingEngine.h"
-#include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/Replayer.h"
 #include "playback/integration/ModDataRegistry.h"
-#include "playback/platform/io/LibzipArchive.h"
-#include "playback/ports/PacketCodec.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/io/ZipArchive.h"
+#include "playback/utils/PathUtf8.h"
+#include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
+#include <fstream>
+#include <iterator>
 
 #include "fakes/FakeGame.h"
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -42,37 +45,11 @@ using core::format::ByteBuffer;
 using core::format::PlaybackSnapshotContext;
 namespace PacketIds = core::protocol::PacketIds;
 using core::model::SceneVisibility;
-using core::recording::RecordingEngine;
 using core::replay::isReplayWorldId;
-using core::replay::ReplayEngine;
+using core::replay::Replayer;
 using core::replay::ReplayWeatherMode;
 using core::replay::ReplayWorldSpec;
-using platform::io::LibzipArchive;
-using ports::IZipArchive;
 using testing::ScopedTempDir;
-using testing::fakes::FakePlatformHost;
-using testing::fakes::ScopedFakePlatformHost;
-
-class ScopedLibzipPort {
-public:
-    ScopedLibzipPort() noexcept
-    : mHadPrevious(ports::hasZipArchive()),
-      mPrevious(mHadPrevious ? &ports::zipArchive() : nullptr) {
-        ports::setZipArchive(&mArchive);
-    }
-
-    ~ScopedLibzipPort() { ports::setZipArchive(mHadPrevious ? mPrevious : nullptr); }
-
-    ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
-    ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
-
-    [[nodiscard]] LibzipArchive& get() noexcept { return mArchive; }
-
-private:
-    LibzipArchive mArchive;
-    bool          mHadPrevious{false};
-    IZipArchive*  mPrevious{nullptr};
-};
 
 [[nodiscard]] std::string buildSingleEntrySubChunkPacket(
     int32_t          dimension,
@@ -104,6 +81,25 @@ private:
 
 namespace fake = game::fake;
 
+std::string startGamePayload() {
+    ByteBuffer bytes;
+    bytes.writeVarInt64(core::protocol::kRecordedPlayerUniqueId);
+    bytes.writeUnsignedVarInt64(core::protocol::kRecordedPlayerRuntimeId);
+    bytes.writeVarInt(1);
+    for (float v : {10.f, 70.f, -20.f, 10.f, 45.f}) bytes.writeFloat(v);
+    return std::string(bytes.view());
+}
+
+std::string dimensionDataPayload() {
+    ByteBuffer bytes;
+    bytes.writeUnsignedVarInt(1);
+    bytes.writeString("minecraft:overworld");
+    bytes.writeVarInt(320);
+    bytes.writeVarInt(-64);
+    bytes.writeVarInt(1);
+    return std::string(bytes.view());
+}
+
 std::string persistentColumn(int x) {
     core::format::PersistentChunkColumn column;
     column.chunkX                                      = x;
@@ -113,8 +109,8 @@ std::string persistentColumn(int x) {
     return core::format::encodePersistentChunkColumn(column);
 }
 
-[[nodiscard]] game::SnapshotContextData makeSnapshotContext(int32_t dimensionId, std::string dimensionName) {
-    game::SnapshotContextData ctx{};
+[[nodiscard]] PlaybackSnapshotContext makeSnapshotContext(int32_t dimensionId, std::string dimensionName) {
+    PlaybackSnapshotContext ctx{};
     ctx.dimensionId        = dimensionId;
     ctx.dimensionMinHeight = (dimensionId == 1) ? 0 : -64;
     ctx.dimensionMaxHeight = (dimensionId == 1) ? 128 : 320;
@@ -135,65 +131,13 @@ std::string persistentColumn(int x) {
     return ctx;
 }
 
-game::fake::RecordingInputs makeRecordingInputs(game::SessionState const& session, bool includeAllV1Actions) {
-    game::WorldSnapshotStepResult snapshot;
-    snapshot.status      = game::WorldSnapshotStatus::Ready;
-    snapshot.dimensionId = session.dimensionId;
-    snapshot.context     = makeSnapshotContext(session.dimensionId, session.dimensionName);
-    snapshot.configurationPackets.push_back({PacketIds::StartGame, "config_start_game"});
-    snapshot.configurationPackets.push_back({PacketIds::DimensionDataPacket, "dimensions"});
-    snapshot.levelChunkPackets.push_back(
-        {PacketIds::FullChunkData, "level_chunk_dim_" + std::to_string(session.dimensionId)}
-    );
-    snapshot.subChunkPackets.push_back(
-        {PacketIds::SubChunkPacket,
-         buildSingleEntrySubChunkPacket(session.dimensionId, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))}
-    );
-    if (includeAllV1Actions) snapshot.persistentChunks.push_back(persistentColumn(0));
-    ports::MinimalAddPlayerSpec player;
-    player.runtimeId            = core::protocol::kRecordedPlayerRuntimeId;
-    player.uniqueId             = core::protocol::kRecordedPlayerUniqueId;
-    player.x                    = snapshot.context.x;
-    player.y                    = snapshot.context.y - core::camera::kPlayerEyeHeight;
-    player.z                    = snapshot.context.z;
-    snapshot.localPlayerPayload = ports::packetCodec().encodeMinimalAddPlayer(player);
-
-    game::fake::RecordingInputs inputs;
-    inputs.protocolVersion     = 944;
-    inputs.localViewSampleRate = includeAllV1Actions ? 60 : 20;
-    inputs.initialSnapshot     = snapshot;
-    inputs.rotationSnapshot    = std::move(snapshot);
-    return inputs;
-}
-
-game::SessionState prepareRecordingSession(game::Context& ctx) {
-    game::fake::setGameVersion(ctx, "1.26.60");
-    game::fake::setAllCapabilitiesAvailable(ctx, true);
-    auto caps                  = game::client::capabilitySnapshot(ctx);
-    caps.asyncExport.available = caps.packEmbedding.available = false;
-    game::fake::setCapabilities(ctx, std::move(caps));
-    game::fake::setPersistentCodecReady(ctx, true);
-    game::SessionState session;
-    session.guard   = game::fake::advanceWorldGuard(ctx, 0);
-    session.inWorld = session.worldReady = session.networkReady = true;
-    session.playerAvailable = session.clientAvailable = session.readyToRender = true;
-    session.localIdentityTrusted = session.hasDimensionHeightRange = true;
-    session.localActorId                                           = -101;
-    session.localRuntimeId                                         = 101;
-    session.worldName                                              = "FakeReplayWorld";
-    game::fake::setSessionState(ctx, session);
-    game::fake::setLiveCameraPose(
-        ctx,
-        {
-            {10.0f, 70.0f, -20.0f},
-            45.0f,
-            10.0f,
-            0.0f,
-            75.0f,
-            true
-    }
-    );
-    return session;
+std::string localPlayerPayload() {
+    auto const                           ctx = makeSnapshotContext(0, "minecraft:overworld");
+    core::protocol::MinimalAddPlayerSpec player;
+    player.x = ctx.x;
+    player.y = ctx.y - core::camera::kPlayerEyeHeight;
+    player.z = ctx.z;
+    return core::protocol::encodeMinimalAddPlayer(player);
 }
 
 struct ModChannel {
@@ -227,45 +171,32 @@ struct ModChannel {
 };
 
 struct ReplayWorld {
-    fake::ScopedFakeContext ctx;
-    ReplayEngine            replay{*ctx};
+    testing::ReplayTestContext fixture;
+    game::Context&             ctx{fixture.ctx};
+    Replayer                   replay{ctx};
 
     explicit ReplayWorld(std::filesystem::path const& root, int protocol = 944) {
-        fake::setAllCapabilitiesAvailable(ctx, true);
-        fake::setGameVersion(ctx, "1.26.60");
         fake::setPersistentCodecReady(ctx, true);
         fake::RecordingInputs inputs;
         inputs.protocolVersion = protocol;
-        fake::setRecordingInputs(ctx, inputs);
-        game::StoragePaths paths;
-        paths.worldsRoot = root.string();
-        fake::setStoragePaths(ctx, paths);
-        auto state            = game::client::sessionState(ctx);
-        state.clientAvailable = state.leaveDone = true;
-        fake::setSessionState(ctx, state);
+        // The snapshot and the two persistent timeline columns must be ready for subchunk injection.
+        for (int x = 0; x <= 2; ++x) inputs.columns[{x, 0}].state.loaded = true;
+        fake::setRecordingInputs(ctx, std::move(inputs));
+        fake::setStoragePaths(ctx, {.cache = core::util::pathToUtf8(root.parent_path() / "cache"),
+                                    .worldsRoot = core::util::pathToUtf8(root)});
     }
 
     void tick() {
-        replay.onClientTick({});
-        replay.onClientUpdate({});
+        while (fake::runNextTask(ctx)) {}
+        testing::driveTick(replay);
+        testing::driveUpdate(replay);
+        while (fake::runNextTask(ctx)) {}
     }
 
     bool join() {
-        auto const launch = fake::replayState(ctx).launchRequest;
-        if (!launch) return false;
-        auto state = game::client::sessionState(ctx);
-        ++state.guard.sessionId;
-        state.inWorld = state.worldReady = state.networkReady = true;
-        state.playerAvailable = state.readyToRender = true;
-        state.leaveDone                             = false;
-        state.levelId                               = launch->levelId;
-        state.worldName                             = launch->worldName;
-        fake::setSessionState(ctx, state);
-        fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, state.levelId});
-        replay.driver().tickWorldLifecycle(0.25f);
-        replay.driver().tickWorldLifecycle(0.25f);
-        replay.onClientUpdate({});
-        tick();
+        testing::makeReadyReplayWorld(replay);
+        while (fake::runNextTask(ctx)) {}
+        for (int i = 0; i < 16 && replay.isSeekDrainPending(); ++i) tick();
         return replay.isReplayWorldReady();
     }
 
@@ -279,155 +210,124 @@ struct ReplayWorld {
         ASSERT_FALSE(replay.isSeekPending());
         EXPECT_EQ(replay.seekFinishCount(), before + 1);
         EXPECT_EQ(replay.getCurrentTick(), target);
-        EXPECT_EQ(replay.getAppliedReplayTick(), target);
+        EXPECT_EQ(replay.appliedTick(), target);
     }
 
     void playTo(int target) {
         ASSERT_TRUE(replay.setPaused(false));
-        for (int i = 0; i < target + 32 && replay.getAppliedReplayTick() < target; ++i) tick();
-        EXPECT_EQ(replay.getAppliedReplayTick(), target);
+        for (int i = 0; i < target + 32 && replay.appliedTick() < target; ++i) tick();
+        EXPECT_EQ(replay.appliedTick(), target);
     }
 };
 
-[[nodiscard]] std::filesystem::path
-recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeAllV1Actions, int ticksPerChunk = 3) {
-    game::fake::ScopedFakeContext context;
-    auto&                         ctx = context.get();
-    if (!game::isOk(game::client::probeStartup(ctx))) return {};
-    auto const session = prepareRecordingSession(ctx);
-    auto       inputs  = makeRecordingInputs(session, includeAllV1Actions);
-    game::fake::setRecordingInputs(ctx, inputs);
-    auto const&      initial = inputs.initialSnapshot->context;
-    game::CameraPose pose{
-        {initial.x, initial.y, initial.z},
-        initial.yaw,
-        initial.pitch,
-        0.0f,
-        initial.fov,
-        true
-    };
-    RecordingEngine recorder(ctx, replaysDir);
-    // Reserve the last tick of the second chunk for the closing tick.
-    recorder.setChunkDurationTicks(ticksPerChunk);
-    recorder.openIngress();
-    if (!game::isOk(game::client::installIngress(ctx, recorder.makeIngressCallbacks()))) return {};
-
-    std::string err;
-    if (!recorder.startRecording(&err)) return {};
-
-    std::array<uint8_t, 4> const soundBytes{0x52, 0x49, 0x46, 0x46};
-    std::array<uint8_t, 3> const statePayload{0x10, 0x20, 0x30};
-    std::array<uint8_t, 2> const eventPayload{0xAA, 0xBB};
-
-    for (int tick = 0; tick < 2 * ticksPerChunk - 1; ++tick) {
-        pose.position.x += 1.5f;
-        pose.yaw        += 5.0f;
-        pose.pitch      += 1.0f;
-
-        game::fake::setLiveCameraPose(ctx, pose);
-        auto& delta = inputs.liveDelta;
-        delta       = {};
-        // Leave later ticks free of pending packets so native movement can be checked independently.
-        if (includeAllV1Actions && tick == 0) {
-            delta.packets.push_back(
-                game::SerializedPacketData{PacketIds::UpdateBlock, "live_block_tick_" + std::to_string(tick)}
-            );
-        }
-        delta.entityMoves.push_back(
-            game::EntityMoveSampleData{
-                .actorUniqueId = 5001,
-                .x             = 20.0f + static_cast<float>(tick),
-                .y             = 64.0f,
-                .z             = -5.0f,
-                .pitch         = 0.0f,
-                .yaw           = static_cast<float>(tick) * 10.0f,
-                .headYaw       = static_cast<float>(tick) * 10.0f,
-                .bodyYaw       = static_cast<float>(tick) * 10.0f,
-                .onGround      = true,
-                .isPlayer      = false,
-            }
-        );
-
-        if (includeAllV1Actions) {
-            delta.cameraSample = game::RecordingTickDeltaData::CameraSample{
-                .offsetX   = 0.1f * static_cast<float>(tick + 1),
-                .offsetY   = 1.62f,
-                .offsetZ   = -0.2f * static_cast<float>(tick + 1),
-                .fov       = 75.0f + static_cast<float>(tick),
-                .hasView   = true,
-                .viewX     = pose.position.x,
-                .viewY     = pose.position.y,
-                .viewZ     = pose.position.z,
-                .viewYaw   = pose.yaw,
-                .viewPitch = pose.pitch,
-            };
-
-            if (tick == 0 || tick == 1) {
-                delta.persistentChunks.push_back(persistentColumn(tick + 1));
-                delta.persistentBlockDimension = session.dimensionId;
-                delta.persistentBlockUpdates.push_back(
-                    game::PersistentBlockUpdateData{
-                        .x        = 1 + tick,
-                        .y        = 65,
-                        .z        = -2,
-                        .layer    = 0u,
-                        .blockNbt = "block_nbt_" + std::to_string(tick),
-                    }
-                );
-                delta.persistentItemUpdates.push_back(
-                    game::PersistentItemUpdateData{
-                        .actorUniqueId  = 5001,
-                        .actorRuntimeId = 5001u,
-                        .slot           = game::PersistentItemSlotKind::MainHand,
-                        .wasNonEmpty    = true,
-                        .itemNbt        = "item_nbt_" + std::to_string(tick),
-                    }
-                );
-            }
-
-            recorder.recordMemorySound(
-                "custom.sound.hit",
-                reinterpret_cast<char const*>(soundBytes.data()),
-                soundBytes.size(),
-                true,
-                1.0f,
-                16.0f,
-                1.0f,
-                1.0f,
-                false,
-                false
-            );
-            (void)recorder.recordModData("test_mod:state", 0u, 1u, 5001, statePayload);
-            (void)recorder.recordModData("test_mod:event", 1u, 1u, 5001, eventPayload);
-            game::fake::emitLocalViewFrame(ctx, 0.5f);
-        }
-
-        game::fake::setRecordingInputs(ctx, inputs);
-        game::fake::emitClientTick(ctx, {.tickIndex = static_cast<uint64_t>(tick + 1), .guard = session.guard});
+std::filesystem::path writeMovementArchive(std::filesystem::path const& dir, int ticksPerChunk = 3) {
+    core::format::PlaybackArchiveWriter writer;
+    writer.begin(
+        {.displayName = "Movement", .gameVersion = "1.26.60", .protocolVersion = 944, .ticksPerChunk = ticksPerChunk},
+        makeSnapshotContext(0, "minecraft:overworld")
+    );
+    writer.recordSnapshotPacket(PacketIds::StartGame, startGamePayload());
+    writer.recordSnapshotPacket(
+        PacketIds::FullChunkData,
+        core::protocol::encodeLevelChunkPacket(0, 0, 0, "biomes").payload
+    );
+    writer.recordCreateLocalPlayer(localPlayerPayload());
+    for (int tick = 0; tick < 2 * ticksPerChunk; ++tick) {
+        core::format::EntityMoveSample
+            move{.actorUniqueId = 5001, .x = 20.f + static_cast<float>(tick), .y = 64.f, .z = -5.f, .onGround = true};
+        writer.recordMoveEntities(std::span{&move, 1});
+        writer.recordTick();
     }
-    inputs.liveDelta = {};
-    game::fake::setRecordingInputs(ctx, std::move(inputs));
-
-    std::filesystem::path savedPath;
-    bool const            saved = recorder.stopAndSave(&savedPath, &err);
-    EXPECT_TRUE(game::isOk(game::client::detachIngress(ctx)));
-    EXPECT_TRUE(game::isOk(game::client::quiesceCallbacks(ctx)));
-    recorder.closeIngress();
-    return saved ? savedPath : std::filesystem::path{};
+    auto const  path = dir / "movement.playback";
+    std::string error;
+    EXPECT_TRUE(writer.finishAndSave(path, &error)) << error;
+    return path;
 }
 
-TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
-    ScopedTempDir    temp("replay_full_roundtrip");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+// Persistent terrain, sound blobs and mod channels need the production writer's sidecar files.
+void writeFullArchive(std::filesystem::path const& path) {
+    using core::format::AsyncArchiveWriter;
+    using core::format::EntityMoveSample;
+    using core::format::PersistentItemSlotKind;
+    using core::format::PlaybackChunkMeta;
+    using core::format::PlaybackChunkWriter;
+    using core::format::PlaybackMeta;
+
+    PlaybackMeta meta;
+    meta.name = meta.worldName = "FullArchive";
+    meta.replayUuid            = "full-archive-uuid";
+    meta.gameVersion           = "1.26.60";
+    meta.protocolVersion       = 944;
+    meta.storageVersion        = 1;
+    meta.totalTicks            = 6;
+    AsyncArchiveWriter writer(path.parent_path() / "staging");
+    for (int index = 0; index < 2; ++index) {
+        ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunk) {
+            chunk.startSnapshot();
+            chunk.writeSnapshotContext(makeSnapshotContext(0, "minecraft:overworld"));
+            chunk.writeConfigurationPacket(PacketIds::StartGame, startGamePayload());
+            chunk.writeConfigurationPacket(PacketIds::DimensionDataPacket, dimensionDataPayload());
+            chunk.writeCreateLocalPlayer(localPlayerPayload());
+        }));
+        ASSERT_TRUE(writer.writeGamePackets({
+            core::protocol::encodeLevelChunkPacket(0, 0, 0, "biomes"),
+            {PacketIds::SubChunkPacket,
+             buildSingleEntrySubChunkPacket(0, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))}
+        }));
+        ASSERT_TRUE(writer.writePersistentChunks({persistentColumn(0)}));
+        ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunk) { chunk.endSnapshot(); }));
+        ASSERT_TRUE(writer.writeGamePackets({
+            {PacketIds::UpdateBlock, "live_block"}
+        }));
+        ASSERT_TRUE(writer.writePersistentChunks({persistentColumn(index + 1)}));
+        ASSERT_TRUE(writer.writePersistentBlockUpdates({0, {{1, 65, -2, 0, "block_nbt"}}}));
+        ASSERT_TRUE(
+            writer.writePersistentItemUpdates({{{5001, 5001, PersistentItemSlotKind::MainHand, true, "item_nbt"}}})
+        );
+        ASSERT_TRUE(writer.writeModData(
+            {
+                {1, 0, 1, "test_mod:state"},
+                {2, 1, 1, "test_mod:event"}
+        },
+            {{1, false, 5001, {0x10, 0x20, 0x30}}, {2, false, 5001, {0xAA, 0xBB}}}
+        ));
+        ASSERT_TRUE(writer.writeMemorySounds({
+            {1, "custom.sound.hit", true, 1.f, 16.f, 1.f, 1.f, false, false, "RIFF"}
+        }));
+        ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunk) {
+            chunk.writeNextTick();
+            EntityMoveSample move{.actorUniqueId = 5001, .x = 20.f, .y = 64.f, .z = -5.f};
+            chunk.writeMoveEntities(std::span{&move, 1});
+            chunk.writeNextTick();
+            chunk.writeNextTick();
+        }));
+        auto const name = "chunk_" + std::to_string(index) + ".bin";
+        meta.chunks.insert_or_assign(name, PlaybackChunkMeta{3, false});
+        ASSERT_TRUE(writer.writeReplayChunk(name, meta.toJson()));
+    }
+    auto const staging = writer.finish();
+    ASSERT_FALSE(staging.empty());
+    std::vector<io::ZipWriteEntry> entries;
+    for (auto const& file : std::filesystem::recursive_directory_iterator(staging)) {
+        if (!file.is_regular_file()) continue;
+        std::ifstream input(file.path(), std::ios::binary);
+        ASSERT_TRUE(input);
+        auto& entry = entries.emplace_back();
+        entry.name  = file.path().lexically_relative(staging).generic_string();
+        entry.data.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    std::string error;
+    ASSERT_TRUE(io::writeArchive(path, entries, error)) << error;
+}
+
+TEST(ReplayerTest, FullArchiveRoundTripDispatchesAllV1Actions) {
+    ScopedTempDir temp("replay_full_roundtrip");
 
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
 
-    std::filesystem::path const savedPath = recordTwoChunkFullArchive(replaysDir, true);
+    std::filesystem::path const savedPath = replaysDir / "full.playback";
+    writeFullArchive(savedPath);
     ASSERT_FALSE(savedPath.empty());
     ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
 
@@ -443,19 +343,9 @@ TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
     EXPECT_EQ(replay.currentChunkIndex(), 0);
     auto const totalTicks = replay.getTotalTicks();
     world.playTo(totalTicks - 1);
-    auto const batches = fake::traceNativeChunks(world.ctx);
-    ASSERT_FALSE(batches.empty());
-    EXPECT_TRUE(batches.front().isSnapshot);
-    bool sawFullChunk = false;
-    bool sawSubChunk  = false;
-    for (auto const& batch : batches) {
-        for (auto const& packet : batch.packets) {
-            if (packet.packetId == PacketIds::FullChunkData) sawFullChunk = true;
-            if (packet.packetId == PacketIds::SubChunkPacket) sawSubChunk = true;
-        }
-    }
-    EXPECT_TRUE(sawFullChunk);
-    EXPECT_TRUE(sawSubChunk);
+    auto const actions = fake::actions(world.ctx);
+    EXPECT_FALSE(actions.levelChunks.empty());
+    EXPECT_FALSE(actions.subChunks.empty());
     auto const sent = fake::traceSentPackets(world.ctx);
     EXPECT_EQ(std::ranges::count(sent, PacketIds::StartGame, &fake::SentPacket::packetId), 0);
     EXPECT_EQ(std::ranges::count(sent, PacketIds::DimensionDataPacket, &fake::SentPacket::packetId), 1);
@@ -489,22 +379,14 @@ TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
     ASSERT_TRUE(upgraded.start(savedPath));
     upgraded.playTo(totalTicks - 1);
     EXPECT_EQ(upgraded.replay.compatibilityReport().mode, core::format::ReplayCompatibilityMode::Upgrade);
-    EXPECT_GE(
-        std::ranges::count(fake::traceSentPackets(upgraded.ctx), PacketIds::FullChunkData, &fake::SentPacket::packetId),
-        2
-    );
+    EXPECT_GE(fake::actions(upgraded.ctx).levelChunks.size(), 2u);
     EXPECT_FALSE(fake::tracePersistentBlocks(upgraded.ctx).empty());
     EXPECT_FALSE(fake::tracePersistentItems(upgraded.ctx).empty());
     upgraded.replay.requestStop();
 }
 
-TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
-    ScopedTempDir    temp("replay_seek_coalesce");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+TEST(ReplayerTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
+    ScopedTempDir temp("replay_seek_coalesce");
 
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
@@ -512,7 +394,7 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     // Reload chunk 1, coalesce its first five moves, then replay the final 40 individually.
     constexpr int               ticksPerChunk = 48;
     constexpr int               targetTick    = ticksPerChunk + 45;
-    std::filesystem::path const savedPath     = recordTwoChunkFullArchive(replaysDir, false, ticksPerChunk);
+    std::filesystem::path const savedPath     = writeMovementArchive(replaysDir, ticksPerChunk);
     ASSERT_FALSE(savedPath.empty());
 
     ReplayWorld world(temp.child("worlds"));
@@ -522,88 +404,28 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     fake::clearTrace(world.ctx);
     world.seek(targetTick);
     EXPECT_EQ(replay.currentChunkIndex(), 1);
-    auto const trace = fake::traceSnapshot(world.ctx);
-    auto const begin = std::ranges::find(trace, "setSeekBulkCatchUp");
-    ASSERT_NE(begin, trace.end());
-    auto const end = std::find(begin + 1, trace.end(), "setSeekBulkCatchUp");
-    ASSERT_NE(end, trace.end());
-    EXPECT_NE(std::find(begin, end, "applyEntityMoveSample"), end);
-    EXPECT_FALSE(fake::replayState(world.ctx).seekBulkCatchUp);
+    EXPECT_FALSE(replay.isSeekDrainPending());
     auto const         moves = fake::traceEntityMoves(world.ctx);
     std::vector<float> positions;
     for (auto const& move : moves)
         if (move.actorUniqueId == 5001) positions.push_back(move.x);
     ASSERT_EQ(positions.size(), 41u);
     for (std::size_t i = 0; i < positions.size(); ++i) EXPECT_FLOAT_EQ(positions[i], 72.0f + static_cast<float>(i));
-    auto const snapshots = fake::traceNativeChunks(world.ctx).size();
+    auto const snapshots = fake::actions(world.ctx).levelChunks.size();
     world.seek(1);
     EXPECT_EQ(replay.currentChunkIndex(), 0);
-    EXPECT_GT(fake::traceNativeChunks(world.ctx).size(), snapshots);
+    EXPECT_GT(fake::actions(world.ctx).levelChunks.size(), snapshots);
 
     replay.requestStop();
 }
 
-TEST(ReplayEngineTest, DimensionTransitionTicksReportedFromRecordedArchive) {
-    ScopedTempDir    temp("replay_dim_transitions");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+TEST(ReplayerTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
+    ScopedTempDir temp("replay_env_visibility");
 
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
 
-    game::fake::ScopedFakeContext context;
-    auto&                         ctx = context.get();
-    ASSERT_TRUE(game::isOk(game::client::probeStartup(ctx)));
-    auto session = prepareRecordingSession(ctx);
-    game::fake::setRecordingInputs(ctx, makeRecordingInputs(session, false));
-    RecordingEngine recorder(ctx, replaysDir);
-    recorder.openIngress();
-    ASSERT_TRUE(game::isOk(game::client::installIngress(ctx, recorder.makeIngressCallbacks())));
-
-    std::string err;
-    ASSERT_TRUE(recorder.startRecording(&err)) << err;
-    game::fake::emitClientTick(ctx, {.tickIndex = 1, .guard = session.guard});
-    game::fake::emitClientTick(ctx, {.tickIndex = 2, .guard = session.guard});
-
-    session.dimensionId = session.guard.dimensionId = 1;
-    session.dimensionMinHeight                      = 0;
-    session.dimensionMaxHeight                      = 128;
-    session.dimensionName                           = "minecraft:nether";
-    game::fake::setRecordingInputs(ctx, makeRecordingInputs(session, false));
-    game::fake::emitSessionChanged(ctx, session);
-    game::fake::emitClientTick(ctx, {.tickIndex = 3, .guard = session.guard});
-    game::fake::emitClientTick(ctx, {.tickIndex = 4, .guard = session.guard});
-
-    std::filesystem::path savedPath;
-    ASSERT_TRUE(recorder.stopAndSave(&savedPath, &err)) << err;
-    ASSERT_TRUE(game::isOk(game::client::detachIngress(ctx)));
-    ASSERT_TRUE(game::isOk(game::client::quiesceCallbacks(ctx)));
-    recorder.closeIngress();
-
-    ReplayWorld world(temp.child("worlds"));
-    auto&       replay = world.replay;
-    ASSERT_TRUE(world.start(savedPath));
-
-    EXPECT_FALSE(replay.getDimensionTransitionTicks().empty());
-
-    replay.requestStop();
-}
-
-TEST(ReplayEngineTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
-    ScopedTempDir    temp("replay_env_visibility");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
-
-    std::filesystem::path const replaysDir = temp.child("replays");
-    std::filesystem::create_directories(replaysDir);
-
-    std::filesystem::path const savedPath = recordTwoChunkFullArchive(replaysDir, false);
+    std::filesystem::path const savedPath = writeMovementArchive(replaysDir);
     ASSERT_FALSE(savedPath.empty());
 
     ReplayWorld world(temp.child("worlds"));
@@ -635,12 +457,12 @@ TEST(ReplayEngineTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
     visibility.hideParticles = true;
     fake::clearTrace(world.ctx);
     replay.applyEntityVisibility(visibility, 7u);
-    EXPECT_TRUE(fake::replayState(world.ctx).view.particlesHidden);
+    EXPECT_TRUE(fake::replayState(world.ctx).view.visibility.scene.hideParticles);
     replay.invalidateEntityVisibility();
     replay.applyEntityVisibility(visibility, 7u);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(world.ctx), "setParticlesHidden"), 2);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(world.ctx), "applyPresentation"), 2);
     replay.clearEntityVisibility();
-    EXPECT_FALSE(fake::replayState(world.ctx).view.particlesHidden);
+    EXPECT_FALSE(fake::replayState(world.ctx).view.visibility.scene.hideParticles);
 
     EXPECT_TRUE(replay.setPaused(true));
     EXPECT_TRUE(replay.isPaused());
@@ -664,24 +486,28 @@ TEST(ReplayEngineTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
     menu.leaveDone                                                            = true;
     menu.clientAvailable                                                      = true;
     fake::setSessionState(world.ctx, menu);
-    for (int i = 0; i < 6; ++i) replay.driver().tickWorldLifecycle(0.25f);
-    replay.onClientUpdate({});
+    replay.onSessionChanged(menu);
+    testing::driveUpdate(replay);
+    for (int i = 0; i < 10 && replay.hasPendingReload(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        testing::driveUpdate(replay);
+    }
     ASSERT_FALSE(replay.hasPendingReload());
     ASSERT_TRUE(world.join());
     for (int i = 0; i < 32 && replay.isSeekPending(); ++i) world.tick();
-    EXPECT_EQ(replay.getAppliedReplayTick(), 2);
+    EXPECT_EQ(replay.appliedTick(), 2);
 
     replay.requestStop();
     EXPECT_FALSE(replay.isActive());
     EXPECT_FALSE(replay.hasJoinedReplayWorld());
-    EXPECT_FALSE(fake::replayState(world.ctx).isolation.joined);
+    EXPECT_FALSE(fake::replayState(world.ctx).simulation.joined);
 }
 
-TEST(ReplayEngineTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
+TEST(ReplayerTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
     audio::preview::resetState();
 
     fake::ScopedFakeContext ctx;
-    ReplayEngine            replay(*ctx);
+    Replayer                replay(*ctx);
 
     audio::preview::setVolume(0.35f);
     audio::preview::setMuted(true);
@@ -704,11 +530,7 @@ TEST(ReplayEngineTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
     return std::vector<uint8_t>(text.begin(), text.end());
 }
 
-void writeSyntheticTwoChunkArchive(
-    std::filesystem::path const& archivePath,
-    LibzipArchive&               zip,
-    bool                         chunk1ForcePlaySnapshot
-) {
+void writeSyntheticTwoChunkArchive(std::filesystem::path const& archivePath, bool chunk1ForcePlaySnapshot) {
     namespace ActionNames = core::action::ActionNames;
 
     auto buildChunk = [](int32_t                     dimensionId,
@@ -728,7 +550,7 @@ void writeSyntheticTwoChunkArchive(
             }
         );
         if (includeStartGame) {
-            writer.writeConfigurationPacket(PacketIds::StartGame, "config_start_game");
+            writer.writeConfigurationPacket(PacketIds::StartGame, startGamePayload());
         }
         std::array<core::format::ModChannelDictEntry, 1> const dictEntries{
             core::format::ModChannelDictEntry{1u, 0u, 1u, std::string(channelName)},
@@ -777,31 +599,36 @@ void writeSyntheticTwoChunkArchive(
     meta.chunks.insert_or_assign("chunk_1.bin", core::format::PlaybackChunkMeta{2, chunk1ForcePlaySnapshot});
 
     std::string zipErr;
-    ASSERT_TRUE(zip.writeArchive(
-        archivePath,
-        {
-            ports::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
-            ports::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
-            ports::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
+    ASSERT_TRUE(
+        io::writeArchive(
+            archivePath,
+            {
+                io::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
+                io::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
+                io::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
     },
-        zipErr
-    )) << zipErr;
+            zipErr
+        )
+    ) << zipErr;
 }
 
-TEST(ReplayEngineTest, DetectsEmbeddedPackWithoutPacketDeclarations) {
-    ScopedTempDir    temp("replay_embedded_pack");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zip;
-    auto const             path = temp.child("embedded.playback");
-    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+TEST(ReplayerTest, DetectsEmbeddedPackWithoutPacketDeclarations) {
+    ScopedTempDir temp("replay_embedded_pack");
+    auto const    path = temp.child("embedded.playback");
+    writeSyntheticTwoChunkArchive(path, false);
     std::string err;
-    ASSERT_TRUE(zip.get().replaceEntry(
+    ASSERT_TRUE(
+        io::replaceEntry(
+            path,
+            "resource_packs/index.json",
+            R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})",
+            err
+        )
+    ) << err;
+    ASSERT_TRUE(io::replaceEntry(
         path,
-        "resource_packs/index.json",
-        R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})",
+        "resource_packs/abcdef012345/manifest.json",
+        R"({"header":{"uuid":"11111111-1111-1111-1111-111111111111","version":[1,0,0]}})",
         err
     )) << err;
     ReplayWorld world(temp.child("worlds"));
@@ -810,36 +637,26 @@ TEST(ReplayEngineTest, DetectsEmbeddedPackWithoutPacketDeclarations) {
     EXPECT_TRUE(replay.replayHasServerResourcePacks());
 }
 
-TEST(ReplayEngineTest, RejectsMalformedAndOverLimitPackIndexes) {
-    ScopedTempDir    temp("replay_bad_index");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zip;
-    auto const             path = temp.child("bad_index.playback");
-    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+TEST(ReplayerTest, RejectsMalformedAndOverLimitPackIndexes) {
+    ScopedTempDir temp("replay_bad_index");
+    auto const    path = temp.child("bad_index.playback");
+    writeSyntheticTwoChunkArchive(path, false);
     // Valid JSON beyond the read limit must not be mistaken for an absent index.
     for (auto const& index : {std::string("{"), std::string(4u * 1024u * 1024u, ' ') + R"({"packs":[]})"}) {
         std::string err;
-        ASSERT_TRUE(zip.get().replaceEntry(path, "resource_packs/index.json", index, err)) << err;
+        ASSERT_TRUE(io::replaceEntry(path, "resource_packs/index.json", index, err)) << err;
         ReplayWorld world(temp.child("worlds"));
         auto&       replay = world.replay;
         EXPECT_FALSE(replay.start(path)) << index.size();
     }
 }
 
-TEST(ReplayEngineTest, BrokenModernChunkNeverInvokesLegacyLoader) {
-    ScopedTempDir    temp("replay_broken_modern");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zip;
-    auto const             path = temp.child("broken.playback");
-    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+TEST(ReplayerTest, BrokenModernChunkNeverInvokesLegacyLoader) {
+    ScopedTempDir temp("replay_broken_modern");
+    auto const    path = temp.child("broken.playback");
+    writeSyntheticTwoChunkArchive(path, false);
     std::string err;
-    ASSERT_TRUE(zip.get().replaceEntry(path, "chunk_0.bin", "bad", err)) << err;
+    ASSERT_TRUE(io::replaceEntry(path, "chunk_0.bin", "bad", err)) << err;
     bool        legacyCalled = false;
     ReplayWorld world(temp.child("worlds"));
     auto&       replay = world.replay;
@@ -851,16 +668,11 @@ TEST(ReplayEngineTest, BrokenModernChunkNeverInvokesLegacyLoader) {
     EXPECT_FALSE(legacyCalled);
 }
 
-TEST(ReplayEngineTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChunks) {
-    ScopedTempDir    temp("replay_seq_mod_dict");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+TEST(ReplayerTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChunks) {
+    ScopedTempDir temp("replay_seq_mod_dict");
 
     std::filesystem::path const archivePath = temp.child("seq_mod_dict.playback");
-    writeSyntheticTwoChunkArchive(archivePath, zipPort.get(), false);
+    writeSyntheticTwoChunkArchive(archivePath, false);
 
     ModChannel  a("mod:a");
     ModChannel  b("mod:b");
@@ -874,16 +686,11 @@ TEST(ReplayEngineTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChun
     EXPECT_EQ(b.records.front().payload, (std::vector<uint8_t>{0x02}));
 }
 
-TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
-    ScopedTempDir    temp("replay_seq_forced_snapshot");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+TEST(ReplayerTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
+    ScopedTempDir temp("replay_seq_forced_snapshot");
 
     std::filesystem::path const archivePath = temp.child("seq_forced_snapshot.playback");
-    writeSyntheticTwoChunkArchive(archivePath, zipPort.get(), true);
+    writeSyntheticTwoChunkArchive(archivePath, true);
 
     ReplayWorld world(temp.child("worlds"));
     auto&       replay = world.replay;
@@ -892,18 +699,25 @@ TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
     ASSERT_TRUE(replay.setPaused(false));
     for (int i = 0; i < 16 && !replay.isDimensionTransitionPending(); ++i) world.tick();
     ASSERT_TRUE(replay.isDimensionTransitionPending());
-    auto status = game::world::dimensionChangeStatus(world.ctx);
+    EXPECT_FALSE(replay.getDimensionTransitionTicks().empty());
+    auto const result = game::world::dimensionStatus(world.ctx);
+    ASSERT_TRUE(game::isOk(result));
+    auto status = std::get<0>(result);
     ASSERT_EQ(status.targetDimensionId, 1);
-    auto session        = game::client::sessionState(world.ctx);
-    session.dimensionId = session.guard.dimensionId = 1;
+    auto session              = game::client::sessionState(world.ctx);
+    session.guard.dimensionId = 1;
     fake::setSessionState(world.ctx, session);
-    status.completed     = true;
+    status.progress      = game::NativeProgress::Ready;
     status.waitingForAck = false;
     fake::setDimensionChangeStatus(world.ctx, status);
-    replay.onClientUpdate({});
-    replay.onClientUpdate({});
+    testing::driveUpdate(replay);
+    testing::driveUpdate(replay);
     ASSERT_FALSE(replay.isDimensionTransitionPending());
     world.playTo(3);
+    // Drain the last tick's queued packets without advancing into chunk 1's second tick.
+    ASSERT_TRUE(replay.setPaused(true));
+    world.tick();
+    EXPECT_EQ(replay.appliedTick(), 3);
     EXPECT_EQ(replay.currentChunkIndex(), 1);
     EXPECT_FALSE(replay.hasDeferredSnapshot());
     bool sawChunk1Tick0 = false;
@@ -915,15 +729,10 @@ TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
     EXPECT_TRUE(sawChunk1Tick0);
 }
 
-TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTick) {
+TEST(ReplayerTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTick) {
     namespace ActionNames = core::action::ActionNames;
 
-    ScopedTempDir    temp("replay_seek_mod_tick");
-    FakePlatformHost host(temp.path());
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    ScopedLibzipPort       zipPort;
+    ScopedTempDir temp("replay_seek_mod_tick");
 
     std::array<core::format::ModChannelDictEntry, 1> const dictEntries{
         core::format::ModChannelDictEntry{1u, 0u, 1u, "test_mod:state"},
@@ -940,7 +749,7 @@ TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTi
                 .dimensionName = "minecraft:overworld",
             }
         );
-        writer.writeConfigurationPacket(PacketIds::StartGame, "config_start_game");
+        writer.writeConfigurationPacket(PacketIds::StartGame, startGamePayload());
         writer.startAction(ActionNames::ModChannelDict);
         core::format::writeModChannelDict(writer.stream(), dictEntries);
         writer.finishAction(ActionNames::ModChannelDict);
@@ -994,15 +803,17 @@ TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTi
 
     std::filesystem::path const archivePath = temp.child("mod_tick.playback");
     std::string                 zipErr;
-    ASSERT_TRUE(zipPort.get().writeArchive(
-        archivePath,
-        {
-            ports::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
-            ports::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
-            ports::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
+    ASSERT_TRUE(
+        io::writeArchive(
+            archivePath,
+            {
+                io::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
+                io::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
+                io::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
     },
-        zipErr
-    )) << zipErr;
+            zipErr
+        )
+    ) << zipErr;
 
     ModChannel  channel("test_mod:state");
     ReplayWorld world(temp.child("worlds"));
@@ -1032,9 +843,10 @@ TEST(ReplayWorldLifecycleTest, ForwardsNativeSpecWithoutWritingLevelDat) {
 
     playback::testing::ScopedTempDir temp("replay_native_launch");
 
-    ReplayWorld world(temp.path());
-    ASSERT_TRUE(world.replay.driver().enterReplayWorld(spec));
-    EXPECT_FALSE(world.replay.driver().hasJoinedReplayWorld());
+    ReplayWorld               world(temp.path());
+    core::replay::WorldDriver driver(world.ctx);
+    ASSERT_TRUE(driver.enterReplayWorld(spec));
+    EXPECT_FALSE(driver.hasJoinedReplayWorld());
     auto const request = fake::replayState(world.ctx).launchRequest;
     ASSERT_TRUE(request);
     EXPECT_TRUE(isReplayWorldId(request->levelId));

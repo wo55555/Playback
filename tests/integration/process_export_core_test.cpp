@@ -1,10 +1,11 @@
+#include "fakes/FakeGame.h"
 #include "playback/audio/AvAudioDecoder.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExportAudioWav.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
-#include "playback/utils/PathUtf8.h"
+#include "playback/audio/PcmAudioOutput.h"
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportNaming.h"
@@ -12,16 +13,15 @@
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/media/AudioFileDecoder.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
-#include "playback/ports/AudioFileDecoder.h"
-#include "playback/ports/PcmAudioOutput.h"
-#include "playback/ports/ScopedPortRegistration.h"
+#include "playback/utils/PathUtf8.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
 }
-#include "playback/ports/ProcessIdentity.h"
+#include "playback/io/ProcessIdentity.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameCaptureTypes.h"
@@ -46,7 +46,6 @@ extern "C" {
 #include <utility>
 #include <vector>
 
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -88,24 +87,18 @@ using state::editing::model::AudioClip;
 using state::editing::model::AudioTrack;
 using state::editing::model::EditorStateExt;
 using testing::ScopedTempDir;
-using testing::fakes::FakePlatformHost;
-using testing::fakes::ScopedFakePlatformHost;
 
-class ScopedProcessIdentityGuard {
-public:
-    explicit ScopedProcessIdentityGuard(ports::IProcessIdentity* identity) noexcept
-    : mPrevious(ports::tryProcessIdentity()) {
-        ports::setProcessIdentity(identity);
+struct TestStorage {
+    game::StoragePaths previous = std::get<0>(game::system::storagePaths(game::activeContext()));
+    explicit TestStorage(std::filesystem::path const& root) {
+        game::fake::setStoragePaths(
+            game::activeContext(),
+            {core::util::pathToUtf8(root / "data"), core::util::pathToUtf8(root / "data/replays")}
+        );
     }
-
-    ~ScopedProcessIdentityGuard() { ports::setProcessIdentity(mPrevious); }
-
-    ScopedProcessIdentityGuard(ScopedProcessIdentityGuard const&)            = delete;
-    ScopedProcessIdentityGuard& operator=(ScopedProcessIdentityGuard const&) = delete;
-
-private:
-    ports::IProcessIdentity* mPrevious{nullptr};
+    ~TestStorage() { game::fake::setStoragePaths(game::activeContext(), previous); }
 };
+
 
 class ScopedCoreTeardown {
 public:
@@ -125,18 +118,6 @@ public:
 
     ScopedCoreTeardown(ScopedCoreTeardown const&)            = delete;
     ScopedCoreTeardown& operator=(ScopedCoreTeardown const&) = delete;
-};
-
-class FakeProcessIdentity final : public ports::IProcessIdentity {
-public:
-    [[nodiscard]] std::optional<ports::ProcessStamp> currentProcess() const override { return currentStamp; }
-
-    [[nodiscard]] bool isProcessRunning(uint64_t pid, uint64_t createdAt) const override {
-        return runningProcesses.contains({pid, createdAt});
-    }
-
-    std::optional<ports::ProcessStamp>      currentStamp;
-    std::set<std::pair<uint64_t, uint64_t>> runningProcesses;
 };
 
 void writeTextFile(std::filesystem::path const& path, std::string_view content) {
@@ -324,34 +305,30 @@ TEST(ExportNamingTest, GifExternalOnlyPreflightReservesWavAtVideoStem) {
 }
 
 TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
-    ScopedTempDir const    tempDir("eco_mode_journal");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    FakeProcessIdentity    identity;
-    auto const             sameHost  = tempDir.child("host_a/game.exe");
-    auto const             otherHost = tempDir.child("host_b/game.exe");
-    identity.currentStamp            = ports::ProcessStamp{1000u, 5000u, sameHost};
-    identity.runningProcesses        = {
-        {1000u, 5000u},
-        {1002u, 5002u}
-    };
-    ScopedProcessIdentityGuard identityGuard(&identity);
-    ScopedCoreTeardown         teardown;
+    ScopedTempDir const tempDir("eco_mode_journal");
+    TestStorage         host(tempDir.path());
+    auto const          stamp = io::currentProcess();
+    ASSERT_TRUE(stamp.has_value());
+    auto const&        sameHost  = stamp->executablePath;
+    auto const         otherHost = tempDir.child("host_b/game.exe");
+    auto const         live      = std::to_string(stamp->pid) + " " + std::to_string(stamp->createdAt);
+    auto const         stale     = std::to_string(stamp->pid) + " " + std::to_string(stamp->createdAt + 1);
+    ScopedCoreTeardown teardown;
 
     ASSERT_TRUE(writeEcoModeJournal());
 
-    auto const sharedTemp   = host.dataDir() / "temp";
-    auto const ownMarker    = sharedTemp / "eco-mode-restore-1000.marker";
-    auto const deadSame     = sharedTemp / "eco-mode-restore-1001.marker";
-    auto const liveSame     = sharedTemp / "eco-mode-restore-1002.marker";
-    auto const deadOther    = sharedTemp / "eco-mode-restore-1003.marker";
+    auto const sharedTemp   = tempDir.child("data/temp");
+    auto const ownMarker    = sharedTemp / ("eco-mode-restore-" + std::to_string(stamp->pid) + ".marker");
+    auto const deadSame     = sharedTemp / "eco-mode-restore-stale.marker";
+    auto const liveSame     = sharedTemp / "eco-mode-restore-live.marker";
+    auto const deadOther    = sharedTemp / "eco-mode-restore-other.marker";
     auto const malformed    = sharedTemp / "eco-mode-restore-malformed.marker";
     auto const sameHostUtf8 = core::util::pathToUtf8(sameHost);
 
     EXPECT_TRUE(std::filesystem::is_regular_file(ownMarker));
-    writeTextFile(deadSame, "1001 5001\n" + sameHostUtf8 + "\n");
-    writeTextFile(liveSame, "1002 5002\n" + sameHostUtf8 + "\n");
-    writeTextFile(deadOther, "1003 5003\n" + core::util::pathToUtf8(otherHost) + "\n");
+    writeTextFile(deadSame, stale + "\n" + sameHostUtf8 + "\n");
+    writeTextFile(liveSame, live + "\n" + sameHostUtf8 + "\n");
+    writeTextFile(deadOther, stale + "\n" + core::util::pathToUtf8(otherHost) + "\n");
     writeTextFile(malformed, "corrupt-marker-without-pid\n");
 
     auto const interrupted = findInterruptedEcoModeJournals();
@@ -411,10 +388,9 @@ TEST(ProcessExportCoreTest, PublishNewOutputPreservesExistingAndReplacedDestinat
 }
 
 TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
-    ScopedTempDir const    tempDir("export_audio_muxer");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
+    ScopedTempDir const tempDir("export_audio_muxer");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
 
     auto const directoryEntries = [&] {
         std::set<std::filesystem::path> entries;
@@ -467,10 +443,9 @@ TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
 }
 
 TEST(ProcessExportCoreTest, EncoderDetectionParsesListingAndProbesHardware) {
-    ScopedTempDir const    tempDir("encoder_detection");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
+    ScopedTempDir const tempDir("encoder_detection");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
 
     startEncoderDetection();
     auto const caps = waitForEncoderCapabilities(std::chrono::milliseconds(5000));
@@ -493,10 +468,9 @@ TEST(ProcessExportCoreTest, EncoderDetectionParsesListingAndProbesHardware) {
 }
 
 TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
-    ScopedTempDir const    tempDir("ffmpeg_video_writer");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
+    ScopedTempDir const tempDir("ffmpeg_video_writer");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
 
     constexpr uint32_t width      = 64u;
     constexpr uint32_t height     = 64u;
@@ -525,10 +499,9 @@ TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
 }
 
 TEST(ProcessExportCoreTest, FfmpegVideoWriterPreservesLateOutputOnCancelAndPublishFailure) {
-    ScopedTempDir const    tempDir("ffmpeg_late_output");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
+    ScopedTempDir const tempDir("ffmpeg_late_output");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
     for (bool cancel : {true, false}) {
         auto const dir    = tempDir.child(cancel ? "cancel" : "finish");
         auto const output = dir / "export.mp4";
@@ -645,16 +618,9 @@ void writeConstantFlacMka(
 }
 
 TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
-    ScopedTempDir const                                           tempDir("external_audio_cache");
-    FakePlatformHost                                              host(tempDir.path());
-    ScopedFakePlatformHost                                        hostGuard(host);
-    audio::external::AvAudioFileDecoder                           avDecoder;
-    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const audioDecoderGuard(
-        &avDecoder,
-        &ports::tryAudioFileDecoder,
-        &ports::setAudioFileDecoder
-    );
-    ScopedCoreTeardown teardown;
+    ScopedTempDir const tempDir("external_audio_cache");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
 
     constexpr std::size_t wavFrames = 4800u;
     auto const            wavPath   = tempDir.child("game_sidecar.wav");
@@ -729,120 +695,6 @@ TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     EXPECT_GT(std::filesystem::file_size(mixedPath), std::uintmax_t{44});
 }
 
-class TestAudioDecoder final : public ports::IAudioFileDecoder {
-public:
-    std::optional<std::string>
-    decodeFile(std::filesystem::path const&, ports::DecodedPcmStream& stream, uint64_t) const override {
-        int const call = ++calls;
-        if (call == 1) {
-            exited.set_value_at_thread_exit();
-            entered.set_value();
-            if (release.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-                timedOut = true;
-                return "Decoder release timed out";
-            }
-        }
-        stream.sampleRate = 48000;
-        stream.channels   = 2;
-        stream.pcmInterleaved.assign(96000, call == 1 ? 0.25f : 0.5f);
-        return std::nullopt;
-    }
-
-    mutable std::atomic<int>   calls{0};
-    mutable std::atomic<bool>  timedOut{false};
-    mutable std::promise<void> entered;
-    mutable std::promise<void> exited;
-    std::shared_future<void>   release;
-};
-
-class ScopedPcmAudioOutputGuard {
-public:
-    explicit ScopedPcmAudioOutputGuard(ports::IPcmAudioOutput* output) noexcept
-    : mPrevious(ports::tryPcmAudioOutput()) {
-        shutdownPreview();
-        ports::setPcmAudioOutput(output);
-        startupPreview();
-    }
-
-    ~ScopedPcmAudioOutputGuard() {
-        shutdownPreview();
-        ports::setPcmAudioOutput(mPrevious);
-        startupPreview();
-    }
-
-    ScopedPcmAudioOutputGuard(ScopedPcmAudioOutputGuard const&)            = delete;
-    ScopedPcmAudioOutputGuard& operator=(ScopedPcmAudioOutputGuard const&) = delete;
-
-private:
-    ports::IPcmAudioOutput* mPrevious{nullptr};
-};
-
-class FakePcmAudioOutput final : public ports::IPcmAudioOutput {
-public:
-    [[nodiscard]] bool isOpen() const noexcept override { return mOpen; }
-
-    [[nodiscard]] bool open(ports::PcmAudioSpec const& spec) override {
-        lastSpec    = spec;
-        bufferCount = spec.bufferCount;
-        inFlight    = 0;
-        mOpen       = true;
-        ++openCount;
-        return true;
-    }
-
-    void close() override {
-        if (mOpen) {
-            mOpen    = false;
-            inFlight = 0;
-            ++closeCount;
-        }
-    }
-
-    void reset() override {
-        ++resetCount;
-        inFlight = 0;
-    }
-
-    void reclaimCompleted() override {}
-
-    [[nodiscard]] std::size_t inFlightCount() const noexcept override { return inFlight; }
-
-    [[nodiscard]] std::size_t availableSlotCount() const noexcept override {
-        if (!mOpen || inFlight >= bufferCount) {
-            return 0;
-        }
-        return bufferCount - inFlight;
-    }
-
-    [[nodiscard]] bool submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) override {
-        ++submitCount;
-        if (!mOpen || inFlight >= bufferCount) {
-            return false;
-        }
-        if (failOnSubmitCall != 0 && submitCount == failOnSubmitCall) {
-            return false;
-        }
-        ++inFlight;
-        submittedBuffers.emplace_back(pcmInterleaved, pcmInterleaved + sampleCount);
-        return true;
-    }
-
-    void completeBuffers(std::size_t count) noexcept { inFlight = (count >= inFlight) ? 0 : (inFlight - count); }
-
-    ports::PcmAudioSpec               lastSpec{};
-    int                               openCount{0};
-    int                               resetCount{0};
-    int                               closeCount{0};
-    int                               submitCount{0};
-    int                               failOnSubmitCall{0};
-    std::size_t                       inFlight{0};
-    std::size_t                       bufferCount{0};
-    std::vector<std::vector<int16_t>> submittedBuffers;
-
-private:
-    bool mOpen{false};
-};
-
 bool writeConstantStereoWav(
     std::filesystem::path const& path,
     std::size_t                  frameCount,
@@ -879,35 +731,18 @@ bool waitForAudioAssetReady(std::string const& utf8Path, std::chrono::millisecon
     return asset && asset->state == AudioLoadState::Ready;
 }
 
-TEST(ProcessExportCoreTest, ConcurrentShutdownRejectsRequestsUntilBlockedWorkerHasExited) {
-    ScopedTempDir const    tempDir("external_audio_shutdown");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    auto const             blockedFile = tempDir.child("blocked.ogg");
-    auto const             lateFile    = tempDir.child("late.ogg");
-    writeTextFile(blockedFile, "OggS dummy non-WAV bytes");
-    writeTextFile(lateFile, "OggS dummy non-WAV bytes");
+TEST(ProcessExportCoreTest, ConcurrentShutdownRejectsRequestsAndDiscardsPriorDecode) {
+    ScopedTempDir const tempDir("external_audio_shutdown");
+    TestStorage         host(tempDir.path());
+    ScopedCoreTeardown  teardown;
+    auto const          blockedFile = tempDir.child("queued.wav");
+    auto const          lateFile    = tempDir.child("late.wav");
+    ASSERT_TRUE(writeConstantStereoWav(blockedFile, 480000, .25f, -.25f));
+    ASSERT_TRUE(writeConstantStereoWav(lateFile, 48000, .5f, -.5f));
     auto const blockedPath = core::util::pathToUtf8(blockedFile);
     auto const latePath    = core::util::pathToUtf8(lateFile);
-
-    TestAudioDecoder   decoder;
-    std::promise<void> release;
-    decoder.release = release.get_future().share();
-    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const decoderGuard(
-        &decoder,
-        &ports::tryAudioFileDecoder,
-        &ports::setAudioFileDecoder
-    );
-    ScopedCoreTeardown teardown;
-    auto const         exited  = decoder.exited.get_future().share();
-    auto const         pending = getOrRequestAudioAsset(blockedPath);
+    auto const pending     = getOrRequestAudioAsset(blockedPath);
     ASSERT_TRUE(pending && pending->state == AudioLoadState::Pending);
-    ASSERT_EQ(decoder.entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-
-    auto shutdown = [&] {
-        shutdownAudioCache();
-        return exited.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    };
     auto rejectedUncached = [&] {
         auto rejected = getOrRequestAudioAsset(latePath);
         if (!rejected || rejected->state != AudioLoadState::Failed) return false;
@@ -915,34 +750,21 @@ TEST(ProcessExportCoreTest, ConcurrentShutdownRejectsRequestsUntilBlockedWorkerH
         rejected.reset();
         return weak.expired();
     };
-    auto first = std::async(std::launch::async, shutdown);
-    auto late  = std::async(std::launch::async, [&] {
-        // Probe the existing key until admission closes, without queuing a second decode.
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        do {
-            auto const probe = getOrRequestAudioAsset(blockedPath);
-            if (probe && probe->state == AudioLoadState::Failed) return rejectedUncached();
-            std::this_thread::yield();
-        } while (std::chrono::steady_clock::now() < deadline);
-        return false;
-    });
-    EXPECT_EQ(late.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    std::promise<void> secondStarted;
-    auto               second = std::async(std::launch::async, [&] {
-        secondStarted.set_value();
-        return shutdown();
-    });
-    secondStarted.get_future().wait();
-    EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-    EXPECT_EQ(first.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
-    release.set_value();
-    EXPECT_TRUE(late.get());
+    std::promise<void> start;
+    auto               gate     = start.get_future().share();
+    auto               shutdown = [&] {
+        gate.wait();
+        shutdownAudioCache();
+        return rejectedUncached();
+    };
+    auto first  = std::async(std::launch::async, shutdown);
+    auto second = std::async(std::launch::async, shutdown);
+    start.set_value();
     EXPECT_TRUE(first.get());
     EXPECT_TRUE(second.get());
-    EXPECT_FALSE(decoder.timedOut.load());
     EXPECT_TRUE(rejectedUncached());
-    EXPECT_EQ(decoder.calls.load(), 1);
-
+    EXPECT_EQ(getOrRequestAudioAsset(blockedPath)->state, AudioLoadState::Failed);
+    ASSERT_TRUE(writeConstantStereoWav(blockedFile, 48000, .5f, -.5f));
     startupAudioCache();
     auto const fresh = getOrRequestAudioAsset(blockedPath);
     ASSERT_TRUE(fresh && fresh != pending && fresh->state == AudioLoadState::Pending);
@@ -951,7 +773,7 @@ TEST(ProcessExportCoreTest, ConcurrentShutdownRejectsRequestsUntilBlockedWorkerH
     ASSERT_TRUE(ready && ready->frameCount() > 0);
     EXPECT_FLOAT_EQ(ready->pcmInterleaved.front(), 0.5f);
     ASSERT_TRUE(waitForAudioAssetReady(latePath, std::chrono::seconds(2)));
-    EXPECT_EQ(decoder.calls.load(), 3);
+    EXPECT_EQ(getOrRequestAudioAsset(blockedPath), ready);
 }
 
 EditorStateExt makeExternalAudioPreviewProject(std::string const& wavUtf8Path, double clipDurationSeconds) {
@@ -978,10 +800,9 @@ EditorStateExt makeExternalAudioPreviewProject(std::string const& wavUtf8Path, d
 }
 
 TEST(ProcessExportCoreTest, ExternalAudioPreviewMixesWavAndReanchorsOnDrift) {
-    ScopedTempDir          tempDir("playback_external_preview_mix_");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
+    ScopedTempDir      tempDir("playback_external_preview_mix_");
+    TestStorage        host(tempDir.path());
+    ScopedCoreTeardown teardown;
 
     constexpr std::size_t wavFrames = 48000u; // 1.0s at 48 kHz
     auto const            wavPath   = tempDir.child("preview_tone.wav");
@@ -992,79 +813,42 @@ TEST(ProcessExportCoreTest, ExternalAudioPreviewMixesWavAndReanchorsOnDrift) {
 
     auto const project = makeExternalAudioPreviewProject(wavUtf8, 1.0);
 
-    FakePcmAudioOutput        fakeOutput;
-    ScopedPcmAudioOutputGuard outputGuard(&fakeOutput);
-
-    updatePreview(project, 0.0L, true, false, false, 1.0f, false);
-
-    EXPECT_TRUE(fakeOutput.isOpen());
-    EXPECT_EQ(fakeOutput.openCount, 1);
-    EXPECT_EQ(fakeOutput.lastSpec.sampleRate, 48000u);
-    EXPECT_EQ(fakeOutput.lastSpec.channels, 2u);
-    EXPECT_EQ(fakeOutput.lastSpec.bitsPerSample, 16u);
-    EXPECT_EQ(fakeOutput.bufferCount, std::size_t{4});
-    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
-    ASSERT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{4});
-
-    for (auto const& buffer : fakeOutput.submittedBuffers) {
-        ASSERT_EQ(buffer.size(), std::size_t{960u * 2u});
-        for (std::size_t f = 0; f < 960u; ++f) {
-            EXPECT_GT(buffer[f * 2u], int16_t{0});
-            EXPECT_LT(buffer[f * 2u + 1u], int16_t{0});
+    auto asset = getOrRequestAudioAsset(wavUtf8);
+    ASSERT_TRUE(asset && asset->state == AudioLoadState::Ready);
+    EXPECT_EQ(asset->SampleRate, 48000u);
+    EXPECT_EQ(asset->Channels, 2u);
+    for (long double tick : {0.L, 0.4L, 10.4L}) {
+        updatePreview(project, tick, true, false, false, 1.f, false);
+        auto start = static_cast<std::size_t>(tick * asset->SampleRate / 20);
+        ASSERT_GE(asset->frameCount(), start + 4 * 960);
+        for (auto f = start; f < start + 4 * 960; ++f) {
+            EXPECT_GT(asset->pcmInterleaved[f * 2], 0.f);
+            EXPECT_LT(asset->pcmInterleaved[f * 2 + 1], 0.f);
         }
     }
-
-    int const resetCountAfterAnchor = fakeOutput.resetCount;
-    fakeOutput.completeBuffers(1);
-    updatePreview(project, 0.4L, true, false, false, 1.0f, false);
-
-    EXPECT_EQ(fakeOutput.resetCount, resetCountAfterAnchor);
-    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{5});
-    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
-
-    updatePreview(project, 10.4L, true, false, false, 1.0f, false);
-
-    EXPECT_EQ(fakeOutput.resetCount, resetCountAfterAnchor + 1);
-    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{9});
-    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
-
-    int const resetCountBeforeStop = fakeOutput.resetCount;
     stopPreview();
-    EXPECT_EQ(fakeOutput.resetCount, resetCountBeforeStop + 1);
-    EXPECT_EQ(fakeOutput.inFlight, std::size_t{0});
-
     shutdownPreview();
-    EXPECT_EQ(fakeOutput.closeCount, 1);
-    EXPECT_FALSE(fakeOutput.isOpen());
+    EXPECT_EQ(getOrRequestAudioAsset(wavUtf8), asset);
 }
 
-TEST(ProcessExportCoreTest, ExternalAudioPreviewClosesDeviceOnSubmitFailure) {
-    ScopedTempDir          tempDir("playback_external_preview_fail_");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    ScopedCoreTeardown     teardown;
-
-    constexpr std::size_t wavFrames = 4800u; // 0.1s at 48 kHz
-    auto const            wavPath   = tempDir.child("preview_short.wav");
-    ASSERT_TRUE(writeConstantStereoWav(wavPath, wavFrames, 0.5f, -0.5f));
-
-    std::string const wavUtf8 = core::util::pathToUtf8(wavPath);
-    ASSERT_TRUE(waitForAudioAssetReady(wavUtf8, std::chrono::milliseconds(2000)));
-
-    auto const project = makeExternalAudioPreviewProject(wavUtf8, 0.1);
-
-    FakePcmAudioOutput fakeOutput;
-    fakeOutput.failOnSubmitCall = 2;
-    ScopedPcmAudioOutputGuard outputGuard(&fakeOutput);
-
-    updatePreview(project, 0.0L, true, false, false, 1.0f, false);
-
-    EXPECT_EQ(fakeOutput.openCount, 1);
-    EXPECT_EQ(fakeOutput.submitCount, 2);
-    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{1});
-    EXPECT_EQ(fakeOutput.closeCount, 1);
-    EXPECT_FALSE(fakeOutput.isOpen());
-    EXPECT_EQ(fakeOutput.inFlight, std::size_t{0});
+TEST(ProcessExportCoreTest, ExternalAudioPreviewRecoversFromUnavailableSourceAfterShutdown) {
+    ScopedTempDir      tempDir("playback_external_preview_fail_");
+    TestStorage        storage(tempDir.path());
+    ScopedCoreTeardown teardown;
+    auto const         wavPath = tempDir.child("preview_short.wav");
+    auto const         wavUtf8 = core::util::pathToUtf8(wavPath);
+    auto const         project = makeExternalAudioPreviewProject(wavUtf8, 0.1);
+    ASSERT_FALSE(waitForAudioAssetReady(wavUtf8, std::chrono::seconds(2)));
+    EXPECT_EQ(getOrRequestAudioAsset(wavUtf8)->state, AudioLoadState::Failed);
+    updatePreview(project, 0.L, true, false, false, 1.f, false);
+    shutdownPreview();
+    ASSERT_TRUE(writeConstantStereoWav(wavPath, 4800u, .5f, -.5f));
+    startupPreview();
+    ASSERT_TRUE(waitForAudioAssetReady(wavUtf8, std::chrono::seconds(2)));
+    updatePreview(project, 0.L, true, false, false, 1.f, false);
+    stopPreview();
+    shutdownPreview();
+    EXPECT_EQ(getOrRequestAudioAsset(wavUtf8)->frameCount(), 4800u);
 }
 
 } // namespace

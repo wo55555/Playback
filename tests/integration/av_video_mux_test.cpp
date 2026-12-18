@@ -25,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -36,8 +35,6 @@ using audio::exportcap::WavWriter;
 using audio::exportmux::muxAudioIntoVideo;
 using media::AvCustomIo;
 using testing::ScopedTempDir;
-using testing::fakes::FakePlatformHost;
-using testing::fakes::ScopedFakePlatformHost;
 
 static_assert(!std::is_copy_constructible_v<AvCustomIo> && !std::is_move_constructible_v<AvCustomIo>);
 
@@ -352,9 +349,7 @@ void writeBytes(std::filesystem::path const& path, std::string_view content) {
 }
 
 TEST(AvVideoMuxTest, EncodesMp4H264AndDemuxesStream) {
-    ScopedTempDir const    tempDir("av_video_mp4_h264");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_video_mp4_h264");
     ScopedVideoTestGuard   guard;
 
     auto const outputPath = tempDir.child("clip.mp4");
@@ -372,9 +367,7 @@ TEST(AvVideoMuxTest, EncodesMp4H264AndDemuxesStream) {
 }
 
 TEST(AvVideoMuxTest, MediaCodecH264PreservesDisplayDimensionsAndDrainsMp4AndMkv) {
-    ScopedTempDir const    tempDir("av_video_mediacodec");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_video_mediacodec");
     ScopedVideoTestGuard   guard;
     guard.waitForDetection();
     if (!encoderCapabilitiesOrSoftware().has("h264_mediacodec")) {
@@ -406,9 +399,7 @@ TEST(AvVideoMuxTest, MediaCodecH264PreservesDisplayDimensionsAndDrainsMp4AndMkv)
 }
 
 TEST(AvVideoMuxTest, PadsOddDimensionsToEvenForH264Mp4) {
-    ScopedTempDir const    tempDir("av_video_mp4_odd");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_video_mp4_odd");
     ScopedVideoTestGuard   guard;
 
     auto const outputPath = tempDir.child("odd.mp4");
@@ -425,9 +416,7 @@ TEST(AvVideoMuxTest, PadsOddDimensionsToEvenForH264Mp4) {
 }
 
 TEST(AvVideoMuxTest, EncodesWebmVp9MovProResAlphaAndGifOpaqueAndAlpha) {
-    ScopedTempDir const    tempDir("av_video_codecs");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_video_codecs");
     ScopedVideoTestGuard   guard;
 
     {
@@ -493,9 +482,7 @@ TEST(AvVideoMuxTest, EncodesWebmVp9MovProResAlphaAndGifOpaqueAndAlpha) {
 }
 
 TEST(AvVideoMuxTest, ZeroFrameFinishCancelsWithoutLeavingFiles) {
-    ScopedTempDir const    tempDir("av_video_zero_frames");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_video_zero_frames");
     ScopedVideoTestGuard   guard;
 
     auto const outputPath = tempDir.child("empty.mp4");
@@ -516,9 +503,7 @@ TEST(AvVideoMuxTest, ZeroFrameFinishCancelsWithoutLeavingFiles) {
 }
 
 TEST(AvVideoMuxTest, MuxesAudioIntoMp4WebmAndMkvAndPreservesOnCorruptInput) {
-    ScopedTempDir const    tempDir("av_audio_mux");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
+    ScopedTempDir const tempDir("av_audio_mux");
     ScopedVideoTestGuard   guard;
 
     struct MuxCase {

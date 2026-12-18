@@ -1,6 +1,5 @@
 #include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
-#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -10,13 +9,23 @@
 #include <string_view>
 #include <vector>
 
-#include "testing/fakes/fake_platform_host.h"
+#include "fakes/FakeGame.h"
 #include "testing/test_framework.h"
 
 namespace playback::exporting {
 namespace {
 
 namespace export_layout = editor::ui::export_layout;
+
+struct ScopedNativeSurface {
+    game::fake::HostState previous = game::fake::hostState();
+    explicit ScopedNativeSurface(bool enabled) {
+        auto host = previous;
+        host.traits.exportsAtNativeSurfaceSize = enabled;
+        game::fake::setHostState(host);
+    }
+    ~ScopedNativeSurface() { game::fake::setHostState(previous); }
+};
 
 std::filesystem::path androidTestExportRoot() {
 #ifdef _WIN32
@@ -688,9 +697,7 @@ TEST(ExportPageModelTest, InitializesExportPageFromDefaultPresetAndValidResoluti
 }
 
 TEST(ExportPageModelTest, NativeSurfaceTraitKeepsZeroResolutionAndSsaaOne) {
-    testing::fakes::FakePlatformHost host;
-    host.hostTraits.exportsAtNativeSurfaceSize = true;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    ScopedNativeSurface const surface(true);
 
     ExportSettings saved;
     saved.resolutionX = 1920;
@@ -709,9 +716,7 @@ TEST(ExportPageModelTest, NativeSurfaceTraitKeepsZeroResolutionAndSsaaOne) {
 }
 
 TEST(ExportPageModelTest, TraitOffKeepsExplicitResolution) {
-    testing::fakes::FakePlatformHost host;
-    EXPECT_FALSE(host.hostTraits.exportsAtNativeSurfaceSize);
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    ScopedNativeSurface const surface(false);
 
     ExportSettings settings;
     settings.resolutionX = 1280;
@@ -759,11 +764,11 @@ TEST(ExportPageModelTest, PresetChangeDoesNotAlterOutputDirectory) {
     EXPECT_EQ(state.settings.videoCodec, ExportVideoCodec::ProRes);
 }
 
-TEST(ExportPageModelTest, DefaultFakeHostReportsEmptyExportRoot) {
-    testing::fakes::FakePlatformHost       host;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    EXPECT_TRUE(ports::platformHost().exportRootDir().empty());
-    EXPECT_TRUE(host.exportRootDir().empty());
+TEST(ExportPageModelTest, DefaultGameStorageReportsEmptyExportRoot) {
+    game::fake::ScopedFakeContext ctx;
+    auto const paths = game::system::storagePaths(*ctx);
+    ASSERT_TRUE(game::isOk(paths));
+    EXPECT_TRUE(std::get<game::StoragePaths>(paths).exports.empty());
 }
 
 TEST(ExportPageModelTest, ComputesRowSegmentsAndFlowLinesForNarrowInspector) {

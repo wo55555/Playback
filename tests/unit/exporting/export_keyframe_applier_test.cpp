@@ -1,29 +1,19 @@
-#include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/Replayer.h"
 #include "playback/exporting/ExportKeyframeApplier.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/CameraEntity.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "testing/fakes/fake_replay_session.h"
+#include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
+
+#include <utility>
 
 namespace playback::exporting {
 namespace {
-
-using playback::testing::fakes::FakeReplaySession;
-
-struct VisualCalls {
-    int  hiddenCalls{};
-    int  thirdPersonCalls{};
-    bool lastHidden{true};
-    bool lastThirdPerson{true};
-};
 
 state::editing::model::EditorStateExt makeCameraProject(state::editing::model::CameraKeyframeMode mode) {
     state::editing::model::EditorStateExt project;
@@ -45,113 +35,77 @@ state::editing::model::EditorStateExt makeCameraProject(state::editing::model::C
     return project;
 }
 
-ExportKeyframePorts makePorts(FakeReplaySession& session, VisualCalls& visuals, int& sampleCalls) {
-    ExportKeyframePorts ports;
-    ports.session                  = &session;
-    ports.sampleRecordedPlayerView = [&sampleCalls](core::replay::ReplaySampleTime const&) {
-        ++sampleCalls;
-        return keyframe::CameraRenderState{1.0f, 2.0f, 3.0f, 10.0f, -5.0f, 0.0f, 70.0f};
-    };
-    ports.setSubjectHidden = [&visuals](bool hidden) {
-        ++visuals.hiddenCalls;
-        visuals.lastHidden = hidden;
-    };
-    ports.setSubjectThirdPerson = [&visuals](bool thirdPerson) {
-        ++visuals.thirdPersonCalls;
-        visuals.lastThirdPerson = thirdPerson;
-    };
-    return ports;
-}
+struct CameraFixture : testing::ReplayTestContext {
+    testing::ScopedTempDir dir;
+    core::replay::Replayer replay{ctx};
 
-core::replay::ReplaySampleTime sampleTime() { return core::replay::ReplaySampleTime{0, 1}; }
+    void start() {
+        core::format::PlaybackArchiveWriter writer;
+        writer.begin({"Camera", "1.26.60", 944}, {.dimensionId = 0, .dimensionName = "overworld"});
+        for (int i = 0; i < 40; ++i) {
+            writer.updatePlayerPose(1.f, 65.f, 3.f, 10.f, -5.f, 70.f);
+            writer.recordTick();
+        }
+        auto const path = dir.child("camera.playback");
+        ASSERT_TRUE(writer.finishAndSave(path));
+        ASSERT_TRUE(replay.start(path));
+        testing::makeReadyReplayWorld(replay);
+    }
+};
 
 TEST(ExportKeyframeApplierTest, ConfigureSkipsWhenProjectHasNoCameras) {
-    FakeReplaySession     session;
-    VisualCalls           visuals;
-    int                   sampleCalls = 0;
-    ExportKeyframeApplier applier(makePorts(session, visuals, sampleCalls));
-
-    state::editing::model::EditorStateExt project;
-    applier.configure(project);
-
+    CameraFixture         f;
+    ExportKeyframeApplier applier(&f.replay);
+    applier.configure({});
     EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
-    EXPECT_EQ(session.shotSubjectCalls, 0);
-    EXPECT_EQ(visuals.hiddenCalls, 1);
-    EXPECT_FALSE(visuals.lastHidden);
-    EXPECT_EQ(visuals.thirdPersonCalls, 1);
-    EXPECT_FALSE(visuals.lastThirdPerson);
 }
 
 TEST(ExportKeyframeApplierTest, ConfigureBuildsTimelineAndPublishesExportSource) {
-    FakeReplaySession session;
-    session.dimensionTransitions = {12};
-    VisualCalls           visuals;
-    int                   sampleCalls = 0;
-    ExportKeyframeApplier applier(makePorts(session, visuals, sampleCalls));
-
-    applier.configure(makeCameraProject(state::editing::model::CameraKeyframeMode::ThirdPerson));
-
+    CameraFixture f;
+    f.start();
+    ExportKeyframeApplier applier(&f.replay);
+    applier.configure(makeCameraProject(core::model::CameraKeyframeMode::ThirdPerson));
     auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Export);
     ASSERT_TRUE(timeline != nullptr);
-    EXPECT_EQ(timeline->dimensionTransitionTicks(), std::vector<int>{12});
-    auto const sampled = timeline->sample(sampleTime());
+    EXPECT_EQ(timeline->dimensionTransitionTicks(), f.replay.getDimensionTransitionTicks());
+    core::replay::ReplaySampleTime const time{1, 1};
+    auto const                           eye = f.replay.sampleRecordedPlayerView(time);
+    ASSERT_TRUE(eye.has_value());
+    auto const expected = f.replay.thirdPersonView(*eye);
+    auto const sampled  = timeline->sample(time);
     ASSERT_TRUE(sampled.has_value());
     EXPECT_EQ(sampled->cameraId, "camera_1");
-    EXPECT_EQ(sampled->mode, state::editing::model::CameraKeyframeMode::ThirdPerson);
-    EXPECT_EQ(session.shotSubject, std::string{});
-    EXPECT_EQ(sampleCalls, 1);
-    EXPECT_EQ(session.thirdPersonCalls, 1);
-    EXPECT_NEAR(sampled->state.z, -1.0f, 1e-4f);
-
-    applier.reset();
-    EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
+    EXPECT_EQ(sampled->mode, core::model::CameraKeyframeMode::ThirdPerson);
+    EXPECT_NEAR(sampled->state.x, expected.x, 1e-4f);
+    EXPECT_NEAR(sampled->state.y, expected.y, 1e-4f);
+    EXPECT_NEAR(sampled->state.z, expected.z, 1e-4f);
 }
 
-TEST(ExportKeyframeApplierTest, ResetClearsHiddenAndThirdPersonAndSubject) {
-    FakeReplaySession session;
-    session.active = true;
-    VisualCalls           visuals;
-    int                   sampleCalls = 0;
-    ExportKeyframeApplier applier(makePorts(session, visuals, sampleCalls));
-    applier.configure(makeCameraProject(state::editing::model::CameraKeyframeMode::FirstPerson));
-    auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Export);
-    ASSERT_TRUE(timeline != nullptr);
-    EXPECT_TRUE(timeline->sample(sampleTime()).has_value());
-    auto const shotCallsBeforeReset = session.shotSubjectCalls;
-    auto const compatBeforeReset    = session.compatPublishes;
-
+TEST(ExportKeyframeApplierTest, ResetRestoresUserSubjectAndClearsTimeline) {
+    CameraFixture f;
+    f.start();
+    f.replay.setReplaySubjectChoice("missing-actor");
+    core::replay::ReplaySampleTime const time{1, 1};
+    ASSERT_FALSE(f.replay.sampleRecordedPlayerView(time).has_value());
+    ExportKeyframeApplier applier(&f.replay);
+    applier.configure(makeCameraProject(core::model::CameraKeyframeMode::FirstPerson));
+    ASSERT_TRUE(keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, time).has_value());
+    EXPECT_TRUE(f.replay.sampleRecordedPlayerView(time).has_value());
     applier.reset();
-
-    EXPECT_GT(shotCallsBeforeReset, 0);
-    EXPECT_EQ(session.shotSubjectCalls, shotCallsBeforeReset + 1);
-    EXPECT_FALSE(session.shotSubject.has_value());
-    EXPECT_EQ(session.compatPublishes, compatBeforeReset + 1);
-    EXPECT_FALSE(visuals.lastHidden);
-    EXPECT_FALSE(visuals.lastThirdPerson);
-    EXPECT_GE(visuals.hiddenCalls, 2);
-    EXPECT_GE(visuals.thirdPersonCalls, 2);
-
-    auto const callsAfterIdleReset = session.shotSubjectCalls;
+    EXPECT_FALSE(f.replay.sampleRecordedPlayerView(time).has_value());
+    EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
     applier.reset();
-    EXPECT_EQ(session.shotSubjectCalls, callsAfterIdleReset);
-    EXPECT_EQ(session.compatPublishes, compatBeforeReset + 2);
+    EXPECT_EQ(f.replay.userReplaySubjectChoice(), "missing-actor");
 }
 
 TEST(ExportKeyframeApplierTest, DestructorResets) {
-    FakeReplaySession session;
-    session.active = true;
-    VisualCalls visuals;
-    int         sampleCalls = 0;
+    CameraFixture f;
     {
-        ExportKeyframeApplier applier(makePorts(session, visuals, sampleCalls));
-        applier.configure(makeCameraProject(state::editing::model::CameraKeyframeMode::Interpolated));
+        ExportKeyframeApplier applier(&f.replay);
+        applier.configure(makeCameraProject(core::model::CameraKeyframeMode::Interpolated));
         EXPECT_TRUE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
     }
-    // configure resets before publishing, and the destructor resets again.
     EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
-    EXPECT_FALSE(visuals.lastHidden);
-    EXPECT_FALSE(visuals.lastThirdPerson);
-    EXPECT_EQ(session.compatPublishes, 2);
 }
 
 } // namespace

@@ -229,6 +229,17 @@ struct AndroidGameAnchors {
     uintptr_t blockSourceClipVa              = 0;
     uintptr_t hitResultWeakRefReleaseVa      = 0;
 
+    // Persistent block and item NBT extraction
+    int32_t   levelBlockPaletteOff      = -1;
+    int       levelGetBlockPaletteSlot  = -1;
+    uintptr_t blockPaletteGetBlockVa    = 0;
+    uintptr_t blockGetSerializationIdVa = 0;
+    int32_t   blockSerializationIdOff   = -1;
+    int       compoundTagWriteSlot      = -1;
+    uintptr_t compoundTagWriteVa        = 0;
+    uintptr_t nbtIoWriteVa              = 0;
+    uintptr_t itemStackBaseSaveVa       = 0;
+
     // Persistent updates share the binary NBT reader and the owning tag's deleting destructor.
     uintptr_t nbtIoReadVa                  = 0;
     uintptr_t compoundTagDeletingDtorVa    = 0;
@@ -260,6 +271,28 @@ struct AndroidGameAnchors {
     uintptr_t actorSetCarriedItemVa        = 0;
     int       actorSetOffhandSlotSlot      = -1;
     uintptr_t actorSetOffhandSlotVa        = 0;
+
+    // Observer skin and HUD mirroring
+    uintptr_t playerGetSkinVa             = 0;
+    int32_t   playerSkinOff               = -1;
+    uintptr_t playerUpdateSkinVa          = 0;
+    uintptr_t playerGetSuppliesVa         = 0;
+    int32_t   playerSuppliesOff           = -1;
+    int32_t   playerInventorySelectedOff  = -1;
+    uintptr_t playerInventorySelectSlotVa = 0;
+    int32_t   playerInventoryContainerOff = -1;
+    uintptr_t vtableInventory             = 0;
+    int       inventoryGetItemSlot        = -1;
+    int       inventorySetItemSlot        = -1;
+    uintptr_t playerGetGameTypeVa         = 0;
+    int       playerSetGameTypeSlot       = -1;
+
+    // ItemInUseComponent layout
+    uint32_t itemInUseTypeHash    = 0;
+    int32_t  itemInUsePayloadOff  = -1;
+    int32_t  itemInUseStride      = -1;
+    int32_t  itemInUseItemOff     = -1;
+    int32_t  itemInUseDurationOff = -1;
 
     // Camera & actor anchors
     int       actorIsAliveSlot                 = -1;
@@ -323,6 +356,7 @@ struct AndroidGameAnchors {
     int32_t dimensionWeatherOff       = -1;
     int32_t weatherRainTargetOff      = -1;
     int32_t weatherLightningTargetOff = -1;
+    int32_t weatherFogLevelOff        = -1;
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
@@ -358,6 +392,21 @@ struct AndroidGameAnchors {
     // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
     // from the main vtable at +0x5C8. Optional.
     uintptr_t itemInHandRendererTickVa = 0;
+
+    // Frame interpolation and camera roll
+    uintptr_t screenContextSetFrameAlphaVa  = 0;
+    uintptr_t screenContextGetFrameAlphaVa  = 0;
+    int32_t   screenContextFrameAlphaOff    = -1;
+    int32_t   screenContextFrameAlphaIdxOff = -1;
+    uintptr_t matrixStackGetTopVa           = 0;
+    uintptr_t cameraUpdateVa                = 0;
+
+    // First-person hands
+    uintptr_t inGamePlayScreenRenderVa                 = 0;
+    uintptr_t inGamePlayScreenRenderLevelVa            = 0;
+    uintptr_t inGamePlayScreenShouldRenderItemInHandVa = 0;
+    uintptr_t inGamePlayScreenRenderItemInHandVa       = 0;
+    uintptr_t itemInHandRendererRenderVa               = 0;
 
     int       optionsSetPlayerViewPerspectiveSlot = -1;
     uintptr_t optionsSetPlayerViewPerspectiveVa   = 0;
@@ -529,6 +578,12 @@ struct AndroidGameAnchors {
     int       ssfLoadFromMemorySlot  = -1;
     uintptr_t ssfLoadFromMemoryVa    = 0;
 
+    // FMOD 3D playback fallback (optional)
+    int       ssfPlayAtSlot                     = -1;
+    uintptr_t ssfPlayAtVa                       = 0;
+    uintptr_t fmodChannelSet3DAttributesPltVa   = 0;
+    uintptr_t fmodSoundSet3DMinMaxDistancePltVa = 0;
+
     // Entity render & live pose anchors (A5.4, optional)
     uintptr_t actorRenderDispatcherRender6Va = 0;
     uintptr_t actorRenderDispatcherRender5Va = 0;
@@ -594,6 +649,9 @@ struct AndroidGameAnchors {
     uintptr_t dimensionDefGroupInsertVa        = 0;
     uintptr_t dimensionManagerRegisterVa       = 0;
     uintptr_t dimensionManagerRegisterFactoryVa = 0;
+    int32_t   levelDimensionMgrPtrOff           = -1;
+    int32_t   levelDimensionMgrSubOff           = -1;
+    int32_t   dimensionManagerFactoryOff        = -1;
     int32_t   dimensionManagerDefGroupOff       = -1;
     int32_t   cnhDimensionDefGroupOff           = -1;
 
@@ -708,6 +766,36 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
         return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;
+    }
+    [[nodiscard]] bool hasDimensionManagerAnchors() const noexcept {
+        return levelDimensionMgrPtrOff >= 0 && levelDimensionMgrSubOff >= 0 && dimensionManagerRegisterVa != 0
+            && dimensionManagerRegisterFactoryVa != 0 && dimensionDefGroupInsertVa != 0;
+    }
+    [[nodiscard]] bool hasPersistentNbtExtractAnchors() const noexcept {
+        return levelBlockPaletteOff >= 0 && blockPaletteGetBlockVa != 0 && blockSerializationIdOff >= 0
+            && (nbtIoWriteVa != 0 || compoundTagWriteVa != 0) && itemStackBaseSaveVa != 0;
+    }
+    [[nodiscard]] bool hasWeatherFogAnchors() const noexcept {
+        return dimensionWeatherOff >= 0 && weatherFogLevelOff >= 0;
+    }
+    [[nodiscard]] bool hasFrameAlphaAnchors() const noexcept {
+        return (screenContextSetFrameAlphaVa != 0 && screenContextGetFrameAlphaVa != 0)
+            || (screenContextFrameAlphaOff >= 0 && screenContextFrameAlphaIdxOff >= 0);
+    }
+    [[nodiscard]] bool hasCameraRollAnchors() const noexcept {
+        return lrpSetupCameraVa != 0 && matrixStackGetTopVa != 0;
+    }
+    [[nodiscard]] bool hasFirstPersonHandsAnchors() const noexcept {
+        return inGamePlayScreenShouldRenderItemInHandVa != 0 || inGamePlayScreenRenderItemInHandVa != 0;
+    }
+    [[nodiscard]] bool hasObserverSkinHudAnchors() const noexcept {
+        return playerSkinOff >= 0 && playerUpdateSkinVa != 0 && playerSuppliesOff >= 0
+            && playerInventorySelectedOff >= 0 && playerInventoryContainerOff >= 0 && inventoryGetItemSlot >= 0
+            && inventorySetItemSlot >= 0 && playerGetGameTypeVa != 0;
+    }
+    [[nodiscard]] bool hasItemInUseComponentAnchors() const noexcept {
+        return itemInUseTypeHash != 0 && itemInUsePayloadOff >= 0 && itemInUseStride > 0 && itemInUseItemOff >= 0
+            && itemInUseDurationOff >= 0;
     }
     [[nodiscard]] const char* chunkSerializationError() const noexcept {
         if (!subChunkSerializeVa) return "subChunkSerialize unresolved";

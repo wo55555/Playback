@@ -34,6 +34,30 @@
 
 namespace playback::platform::android::detail {
 
+// The runtime is a singleton. Trampolines use the same dispatch leases and
+// shutdown drain as HookOwner; only scalar presentation state crosses threads.
+struct PresentationHooks {
+    void *             setupOriginal{}, *handsOriginal{}, *renderLevelOriginal{}, *alphaOriginal{};
+    std::atomic_bool   setup{}, hands{}, particle{}, frame{}, renderLevel{}, alpha{};
+    std::atomic_bool   active{}, closing{};
+    std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
+    std::atomic<float> roll{}, partialTick{-1.f};
+
+    bool frameReady() const noexcept { return frame && (renderLevel || alpha); }
+    void reset() noexcept {
+        mHideFirstPersonHands = pauseParticles = false;
+        roll                                   = 0.f;
+        partialTick                            = -1.f;
+    }
+};
+inline PresentationHooks presentationHooks;
+void                     setupCameraDetour(void*, void*, float);
+bool                     shouldRenderHandsDetour(void*);
+void                     renderLevelAlphaDetour(void*, void*, void const*);
+float                    frameAlphaDetour(void*);
+bool                     observerBindingsReady(AndroidGameAnchors const&) noexcept;
+void*                    liveWeather(void* level, int32_t dimension, AndroidGameAnchors const&) noexcept;
+
 struct EnvApplyResult {
     AndroidGameRuntime::EnvApplyCallback const& onComplete;
     bool                                        applied{false};
@@ -1035,6 +1059,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
+    detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;
     detail::HookHandle sceneClearPassCreateHook, lrcRenderSkyHook, lrcRenderCloudsHook;

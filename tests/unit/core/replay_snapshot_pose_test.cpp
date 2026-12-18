@@ -9,16 +9,18 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 
 #include "fakes/FakeGame.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/ports/PacketCodec.h"
-#include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -30,26 +32,24 @@ using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
 using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
-using playback::testing::fakes::FakeZipArchive;
-using ports::MinimalAddPlayerSpec;
+using playback::testing::ScopedTempDir;
+using protocol::MinimalAddPlayerSpec;
 
 namespace fake = game::fake;
 
 struct SnapshotWorld {
-    fake::ScopedFakeContext ctx;
-    WorldDriver             driver{*ctx};
+    playback::testing::ReplayTestContext gameContext;
+    game::Context&                       ctx{gameContext.ctx};
+    WorldDriver                          driver{ctx};
 
     SnapshotWorld() {
-        fake::setAllCapabilitiesAvailable(ctx, true);
-        auto caps                     = game::client::capabilitySnapshot(ctx);
+        auto caps                     = game::client::capabilities(ctx);
         caps.chunkInjection.available = false;
         fake::setCapabilities(ctx, caps);
-        auto session    = game::client::sessionState(ctx);
-        session.guard   = fake::advanceWorldGuard(ctx, 0);
-        session.inWorld = session.worldReady = session.networkReady = true;
-        session.clientAvailable = session.playerAvailable = true;
-        fake::setSessionState(ctx, session);
-        driver.streamer().beginExternalStream();
+        std::string error;
+        if (!driver.enterReplayWorld({}, &error)) throw std::runtime_error(error);
+        playback::testing::makeReadyReplayWorld(driver);
+        EXPECT_TRUE(driver.worldState().ready);
     }
 
     auto sentPackets() {
@@ -88,11 +88,10 @@ struct SnapshotWorld {
     spec.x         = x;
     spec.y         = y - camera::kPlayerEyeHeight;
     spec.z         = z;
-    return ports::packetCodec().encodeMinimalAddPlayer(spec);
+    return protocol::encodeMinimalAddPlayer(spec);
 }
 
 [[nodiscard]] bool writePoseArchive(
-    FakeZipArchive&                zip,
     std::filesystem::path const&   path,
     PlaybackSnapshotContext const& context,
     std::optional<float>           moveY,
@@ -125,7 +124,7 @@ struct SnapshotWorld {
         writer.recordMoveEntities(std::span{&move, 1});
     }
     writer.recordTick();
-    return writer.finishAndSave(zip, path, error);
+    return writer.finishAndSave(path, error);
 }
 
 TEST(ReplaySnapshotPoseTest, HelperRejectsPlaceholderAndKeepsDimensionRange) {
@@ -159,15 +158,15 @@ TEST(ReplaySnapshotPoseTest, SpawnBlockFloorsTowardNegativeInfinity) {
 }
 
 TEST(ReplaySnapshotPoseTest, BogusSnapshotLeavesAnchorEmptyUntilFirstMove) {
-    FakeZipArchive zip;
-    std::string    err;
+    ScopedTempDir dir;
+    std::string   err;
     ASSERT_TRUE(
-        writePoseArchive(zip, "memory/bogus_pose.playback", poseContext(0.5f, 32769.621f, 0.5f, false), 65.62f, &err)
+        writePoseArchive(dir.path() / "bogus_pose.playback", poseContext(0.5f, 32769.621f, 0.5f, false), 65.62f, &err)
     ) << err;
 
     ReplayArchiveDispatch dispatch;
     SnapshotWorld         world;
-    ASSERT_TRUE(dispatch.open(zip, "memory/bogus_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.open(dir.path() / "bogus_pose.playback", "1.26.60", 944, &err)) << err;
     // No view and a position outside the dimension: history stays empty, so tick 0 has no anchor.
     EXPECT_FALSE(dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {}).has_value());
     EXPECT_FALSE(dispatch.initialCameraPose().has_value());
@@ -184,14 +183,14 @@ TEST(ReplaySnapshotPoseTest, BogusSnapshotLeavesAnchorEmptyUntilFirstMove) {
 }
 
 TEST(ReplaySnapshotPoseTest, SaneSnapshotWithoutViewStillSeeds) {
-    FakeZipArchive zip;
-    std::string    err;
+    ScopedTempDir dir;
+    std::string   err;
     ASSERT_TRUE(
-        writePoseArchive(zip, "memory/sane_pose.playback", poseContext(0.5f, 64.62f, 0.5f, false), std::nullopt, &err)
+        writePoseArchive(dir.path() / "sane_pose.playback", poseContext(0.5f, 64.62f, 0.5f, false), std::nullopt, &err)
     ) << err;
 
     ReplayArchiveDispatch dispatch;
-    ASSERT_TRUE(dispatch.open(zip, "memory/sane_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.open(dir.path() / "sane_pose.playback", "1.26.60", 944, &err)) << err;
     auto const seeded = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
     ASSERT_TRUE(seeded.has_value());
     EXPECT_NEAR(seeded->y, 64.62f, 1e-3f);
@@ -204,18 +203,17 @@ TEST(ReplaySnapshotPoseTest, SaneSnapshotWithoutViewStillSeeds) {
 }
 
 TEST(ReplaySnapshotPoseTest, ViewKeepsBogusPosition) {
-    FakeZipArchive zip;
-    std::string    err;
+    ScopedTempDir dir;
+    std::string   err;
     ASSERT_TRUE(writePoseArchive(
-        zip,
-        "memory/view_pose.playback",
+        dir.path() / "view_pose.playback",
         poseContext(0.5f, 32769.621f, 0.5f, true),
         std::nullopt,
         &err
     )) << err;
 
     ReplayArchiveDispatch dispatch;
-    ASSERT_TRUE(dispatch.open(zip, "memory/view_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.open(dir.path() / "view_pose.playback", "1.26.60", 944, &err)) << err;
     auto const viewed = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
     ASSERT_TRUE(viewed.has_value());
     EXPECT_NEAR(viewed->y, 32769.621f, 1e-2f);
@@ -288,8 +286,8 @@ TEST(ReplaySnapshotPoseTest, StreamerClampUsesRecordedDimensionHeightRange) {
 }
 
 TEST(ReplaySnapshotPoseTest, ArchiveDispatchInitialCameraUsesRecordedHeightRange) {
-    FakeZipArchive zip;
-    std::string    err;
+    ScopedTempDir dir;
+    std::string   err;
 
     auto makeRangeContext = [](int32_t minHeight, int32_t maxHeight, float y) {
         auto ctx               = poseContext(0.5f, y, 0.5f, false);
@@ -300,54 +298,52 @@ TEST(ReplaySnapshotPoseTest, ArchiveDispatchInitialCameraUsesRecordedHeightRange
 
     // Custom dimension (-128..512) preserves in-range Y above 300 and below -58.
     ASSERT_TRUE(writePoseArchive(
-        zip,
-        "memory/custom_high_pose.playback",
+        dir.path() / "custom_high_pose.playback",
         makeRangeContext(-128, 512, 400.5f),
         std::nullopt,
         &err
     )) << err;
     ReplayArchiveDispatch customHighDispatch;
-    ASSERT_TRUE(customHighDispatch.open(zip, "memory/custom_high_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(customHighDispatch.open(dir.path() / "custom_high_pose.playback", "1.26.60", 944, &err)) << err;
     auto const customHighCam = customHighDispatch.initialCameraPose();
     ASSERT_TRUE(customHighCam.has_value());
     EXPECT_NEAR(customHighCam->y, 400.5f, 1e-3f);
 
     ASSERT_TRUE(writePoseArchive(
-        zip,
-        "memory/custom_low_pose.playback",
+        dir.path() / "custom_low_pose.playback",
         makeRangeContext(-128, 512, -100.5f),
         std::nullopt,
         &err
     )) << err;
     ReplayArchiveDispatch customLowDispatch;
-    ASSERT_TRUE(customLowDispatch.open(zip, "memory/custom_low_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(customLowDispatch.open(dir.path() / "custom_low_pose.playback", "1.26.60", 944, &err)) << err;
     auto const customLowCam = customLowDispatch.initialCameraPose();
     ASSERT_TRUE(customLowCam.has_value());
     EXPECT_NEAR(customLowCam->y, -100.5f, 1e-3f);
 
     // Nether (0..128) keeps boundary Y=128 and rejects out-of-range Y=135 when hasView is false.
     ASSERT_TRUE(
-        writePoseArchive(zip, "memory/nether_edge_pose.playback", makeRangeContext(0, 128, 128.0f), std::nullopt, &err)
+        writePoseArchive(dir.path() / "nether_edge_pose.playback", makeRangeContext(0, 128, 128.0f), std::nullopt, &err)
     ) << err;
     ReplayArchiveDispatch netherEdgeDispatch;
-    ASSERT_TRUE(netherEdgeDispatch.open(zip, "memory/nether_edge_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(netherEdgeDispatch.open(dir.path() / "nether_edge_pose.playback", "1.26.60", 944, &err)) << err;
     auto const netherEdgeCam = netherEdgeDispatch.initialCameraPose();
     ASSERT_TRUE(netherEdgeCam.has_value());
     EXPECT_NEAR(netherEdgeCam->y, 128.0f, 1e-3f);
 
     ASSERT_TRUE(
-        writePoseArchive(zip, "memory/nether_oob_pose.playback", makeRangeContext(0, 128, 135.0f), std::nullopt, &err)
+        writePoseArchive(dir.path() / "nether_oob_pose.playback", makeRangeContext(0, 128, 135.0f), std::nullopt, &err)
     ) << err;
     ReplayArchiveDispatch netherOobDispatch;
-    ASSERT_TRUE(netherOobDispatch.open(zip, "memory/nether_oob_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(netherOobDispatch.open(dir.path() / "nether_oob_pose.playback", "1.26.60", 944, &err)) << err;
     EXPECT_FALSE(netherOobDispatch.initialCameraPose().has_value());
 
     // Unset range (0..0) falls back to [-58, 300] clamp for plausible fallback positions.
     ASSERT_TRUE(
-        writePoseArchive(zip, "memory/fallback_high_pose.playback", makeRangeContext(0, 0, 315.0f), std::nullopt, &err)
+        writePoseArchive(dir.path() / "fallback_high_pose.playback", makeRangeContext(0, 0, 315.0f), std::nullopt, &err)
     ) << err;
     ReplayArchiveDispatch fallbackHighDispatch;
-    ASSERT_TRUE(fallbackHighDispatch.open(zip, "memory/fallback_high_pose.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(fallbackHighDispatch.open(dir.path() / "fallback_high_pose.playback", "1.26.60", 944, &err)) << err;
     auto const fallbackHighCam = fallbackHighDispatch.initialCameraPose();
     ASSERT_TRUE(fallbackHighCam.has_value());
     EXPECT_NEAR(fallbackHighCam->y, 300.0f, 1e-3f);
@@ -385,11 +381,10 @@ TEST(ReplaySnapshotPoseTest, ExternalSnapshotEmitsDimensionDataBeforeChunksOnce)
 }
 
 TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionDataBeforeChunks) {
-    FakeZipArchive                       zip;
-    testing::fakes::ScopedFakeZipArchive scopedZip(zip);
-    std::string                          err;
-    std::filesystem::path const          archivePath("memory/seek_filter_test.playback");
-    constexpr int                        targetTick = 45;
+    ScopedTempDir               dir;
+    std::string                 err;
+    std::filesystem::path const archivePath(dir.path() / "seek_filter_test.playback");
+    constexpr int               targetTick = 45;
 
     PlaybackArchiveWriter writer;
     writer.begin(
@@ -414,17 +409,20 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
     for (int tick = 1; tick <= targetTick; ++tick) {
         writer.recordTick();
     }
-    ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err)) << err;
 
     for (bool const exportSeek : {true, false}) {
         SCOPED_TRACE(exportSeek ? "export seek" : "preview seek");
         SnapshotWorld         world;
         ReplayArchiveDispatch dispatch;
-        ASSERT_TRUE(dispatch.open(zip, archivePath, "1.26.60", 944, &err)) << err;
+        ASSERT_TRUE(dispatch.open(archivePath, "1.26.60", 944, &err)) << err;
         ASSERT_TRUE(dispatch.seekToTick(targetTick, world.driver, {.exportSeek = exportSeek}, &err)) << err;
         EXPECT_EQ(dispatch.currentTick(), targetTick);
         auto const packets = world.sentPackets();
-        EXPECT_FALSE(fake::replayState(world.ctx).seekBulkCatchUp);
+        world.driver.injectGamePacket(protocol::PacketIds::PlaySound, "after_seek");
+        auto const afterSeek = world.sentPackets();
+        ASSERT_FALSE(afterSeek.empty());
+        EXPECT_EQ(afterSeek.back().payload, "after_seek");
         auto const findPacket = [&](uint16_t packetId) {
             return std::find_if(packets.begin(), packets.end(), [packetId](auto const& packet) {
                 return packet.packetId == packetId;

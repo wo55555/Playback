@@ -22,6 +22,28 @@ namespace playback::platform::android {
 
 using namespace detail;
 
+void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
+    auto original = reinterpret_cast<decltype(&setupCameraDetour)>(loadOrigPtr(presentationHooks.setupOriginal));
+    if (!original) return;
+    original(lrp, camera, alpha);
+    auto&       rt      = AndroidGameRuntime::instance();
+    float const degrees = presentationHooks.roll.load();
+    if (!degrees || !isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
+    auto const& a      = rt.anchors();
+    auto        top    = reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.matrixStackGetTopVa));
+    auto*       matrix = static_cast<float*>(top(camera));
+    if (!isSanePtr(matrix)) return;
+    float const angle = degrees * core::camera::kRadiansPerDegree;
+    float const c = std::cos(angle), s = std::sin(angle);
+    // Left multiply each column, including translation, by the view-space rotation.
+    for (int i = 0; i < 16; i += 4) {
+        float const x = matrix[i], y = matrix[i + 1];
+        matrix[i]     = c * x - s * y;
+        matrix[i + 1] = s * x + c * y;
+    }
+    reinterpret_cast<void (*)(void*)>(mc::stripTag(a.cameraUpdateVa))(camera);
+}
+
 namespace {
 
 struct ObserverComponents {
@@ -205,6 +227,7 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
 }
 
 void AndroidGameRuntime::clearCameraOverride() {
+    presentationHooks.roll = 0.f;
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard lock(mOverrideMutex);
@@ -527,7 +550,7 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         state.z     = ov.z;
         state.yaw   = ov.yaw;
         state.pitch = ov.pitch;
-        state.roll  = 0.0f;
+        state.roll  = presentationHooks.roll.load();
         state.fov   = core::camera::clampRuntimeCameraFov(ov.fov).value_or(fallbackFov);
     } else if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
         Vec3Data const eye = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);

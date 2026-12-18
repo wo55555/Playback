@@ -12,7 +12,7 @@
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/game/Client.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 
 #include <array>
 #include <atomic>
@@ -24,7 +24,6 @@
 #include <string>
 #include <vector>
 
-#include "testing/fake_packet_codec.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::recording {
@@ -608,52 +607,50 @@ buildPlayerListAddPayload(std::array<uint8_t, 16> const& uuid, int64_t uniqueId,
 
 TEST(DeferredSensitivePacketQueueTest, PassesUnrelatedAndRemotePacketsAndDropsFailedOrUnsupportedPackets) {
     using Decision = SensitivePacketDecision;
-    testing::FakePacketCodec     codec;
     DeferredSensitivePacketQueue queue;
-    ports::LocalPlayerRemapSpec  spec;
+    protocol::LocalPlayerRemapSpec  spec;
     spec.sourceUniqueId   = 42;
     spec.targetUniqueId   = 7;
     auto const  id        = protocol::PacketIds::RemoveActor;
     std::string unrelated = "block";
     EXPECT_EQ(
-        codec.remapLocalPlayerPacket(protocol::PacketIds::UpdateBlock, unrelated, {}, {}).status,
-        ports::LocalPlayerRemapStatus::NotApplicable
+        protocol::remapLocalPlayerPacket(protocol::PacketIds::UpdateBlock, unrelated, {}, {}).status,
+        protocol::LocalPlayerRemapStatus::NotApplicable
     );
-    EXPECT_EQ(queue.processIncoming(protocol::PacketIds::UpdateBlock, unrelated, {}, {}, codec), Decision::PassThrough);
+    EXPECT_EQ(queue.processIncoming(protocol::PacketIds::UpdateBlock, unrelated, {}, {}), Decision::PassThrough);
     EXPECT_EQ(unrelated, "block");
-    auto remote = codec.encodeRemoveActor(99);
-    EXPECT_EQ(queue.processIncoming(id, remote, {}, spec, codec), Decision::PassThrough);
-    EXPECT_EQ(remote, codec.encodeRemoveActor(99));
+    auto remote = protocol::encodeRemoveActor(99);
+    EXPECT_EQ(queue.processIncoming(id, remote, {}, spec), Decision::PassThrough);
+    EXPECT_EQ(remote, protocol::encodeRemoveActor(99));
     std::string malformed;
-    EXPECT_EQ(queue.processIncoming(id, malformed, {}, spec, codec), Decision::Drop);
+    EXPECT_EQ(queue.processIncoming(id, malformed, {}, spec), Decision::Drop);
     EXPECT_EQ(queue.stats().droppedFailedCount, 1u);
-    auto local = codec.encodeRemoveActor(42);
-    EXPECT_EQ(queue.processIncoming(id, local, 1u, spec, codec), Decision::Drop);
+    auto local = protocol::encodeRemoveActor(42);
+    EXPECT_EQ(queue.processIncoming(id, local, 1u, spec), Decision::Drop);
     EXPECT_EQ(queue.stats().droppedFailedCount, 2u);
     EXPECT_EQ(queue.pendingCount(), 0u);
 }
 
 TEST(DeferredSensitivePacketQueueTest, PacketLimitEvictsOldestAndDrainsResolvedInOrder) {
-    testing::FakePacketCodec     codec;
     DeferredSensitivePacketQueue queue(2);
     auto const                   id = protocol::PacketIds::RemoveActor;
     for (auto actor : {11, 42, 99}) {
-        auto payload = codec.encodeRemoveActor(actor);
-        ASSERT_EQ(queue.processIncoming(id, payload, {}, {}, codec), SensitivePacketDecision::Deferred);
+        auto payload = protocol::encodeRemoveActor(actor);
+        ASSERT_EQ(queue.processIncoming(id, payload, {}, {}), SensitivePacketDecision::Deferred);
     }
     EXPECT_EQ(queue.stats().deferredCount, 3u);
     EXPECT_EQ(queue.stats().droppedOverflowCount, 1u);
     std::vector<format::SerializedPacket> ready;
-    queue.drainResolved({}, codec, ready);
+    queue.drainResolved({}, ready);
     EXPECT_TRUE(ready.empty());
     EXPECT_EQ(queue.pendingCount(), 2u);
-    ports::LocalPlayerRemapSpec spec;
+    protocol::LocalPlayerRemapSpec spec;
     spec.sourceUniqueId = 42;
     spec.targetUniqueId = 7;
-    queue.drainResolved(spec, codec, ready);
+    queue.drainResolved(spec, ready);
     ASSERT_EQ(ready.size(), 2u);
-    EXPECT_EQ(ready[0].payload, codec.encodeRemoveActor(7));
-    EXPECT_EQ(ready[1].payload, codec.encodeRemoveActor(99));
+    EXPECT_EQ(ready[0].payload, protocol::encodeRemoveActor(7));
+    EXPECT_EQ(ready[1].payload, protocol::encodeRemoveActor(99));
     EXPECT_EQ(queue.stats().flushedRemappedCount, 1u);
     EXPECT_EQ(queue.stats().flushedRemoteCount, 1u);
     EXPECT_EQ(queue.pendingCount(), 0u);
@@ -661,10 +658,9 @@ TEST(DeferredSensitivePacketQueueTest, PacketLimitEvictsOldestAndDrainsResolvedI
 }
 
 TEST(DeferredSensitivePacketQueueTest, ByteLimitEvictsOldestAndRejectsOversizedPackets) {
-    testing::FakePacketCodec     codec;
     DeferredSensitivePacketQueue queue(8, 4);
     auto const                   enqueue = [&](std::string payload) {
-        return queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {}, codec);
+        return queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {});
     };
     EXPECT_EQ(enqueue("ab"), SensitivePacketDecision::Deferred);
     EXPECT_EQ(enqueue("cd"), SensitivePacketDecision::Deferred);
@@ -681,28 +677,27 @@ TEST(DeferredSensitivePacketQueueTest, ByteLimitEvictsOldestAndRejectsOversizedP
 }
 
 TEST(DeferredSensitivePacketQueueTest, HoldsResolvedPacketsUntilDimensionPromotionOrDiscard) {
-    testing::FakePacketCodec     codec;
     DeferredSensitivePacketQueue queue;
     for (int dim : {1, 2, 3}) {
-        auto payload = codec.encodeRemoveActor(dim);
+        auto payload = protocol::encodeRemoveActor(dim);
         ASSERT_EQ(
-            queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {}, codec, dim),
+            queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {}, dim),
             SensitivePacketDecision::Deferred
         );
     }
-    ports::LocalPlayerRemapSpec spec;
+    protocol::LocalPlayerRemapSpec spec;
     spec.sourceUniqueId = 1;
     spec.targetUniqueId = 7;
     std::vector<format::SerializedPacket> ready;
-    queue.drainResolved(spec, codec, ready);
+    queue.drainResolved(spec, ready);
     EXPECT_TRUE(ready.empty());
     EXPECT_EQ(queue.pendingCount(), 3u);
     EXPECT_EQ(queue.discardStagedDimension(2), 1u);
     queue.promoteStagedDimension(1);
     EXPECT_EQ(queue.stats().droppedUnresolvedCount, 2u);
-    queue.drainResolved(spec, codec, ready);
+    queue.drainResolved(spec, ready);
     ASSERT_EQ(ready.size(), 1u);
-    EXPECT_EQ(ready.front().payload, codec.encodeRemoveActor(7));
+    EXPECT_EQ(ready.front().payload, protocol::encodeRemoveActor(7));
     EXPECT_EQ(queue.pendingBytes(), 0u);
 }
 
@@ -732,38 +727,37 @@ TEST(RecordingSnapshotReadinessTest, SessionStateDistinguishesTransitionAndMissi
             EXPECT_EQ(evaluateSnapshotReadiness(missing, pending).status, waiting);
         }
         auto invalid        = ready;
-        invalid.dimensionId = -1;
+        invalid.guard.dimensionId = -1;
         EXPECT_EQ(evaluateSnapshotReadiness(invalid, pending).status, waiting);
     }
 }
 
 TEST(RecordingSnapshotReadinessTest, SessionStateHonorsHeightRangeAndDegradationFlags) {
-    game::SessionState session;
+    game::DimensionProfile session;
     session.dimensionId        = 42;
-    session.dimensionName      = "Extended";
-    session.dimensionMinHeight = -16;
-    session.dimensionMaxHeight = 512;
-    auto const fallback        = resolveRecordingDimensionInfo(session.dimensionId, &session);
+    session.name      = "Extended";
+    session.bounds.minY = -16;
+    session.bounds.maxY = 512;
+    auto const fallback        = resolveRecordingDimensionInfo(session.dimensionId);
     EXPECT_TRUE(fallback.valid);
     EXPECT_TRUE(fallback.degradedDimensionRange);
     EXPECT_EQ(fallback.name, "unknown:42");
     EXPECT_EQ(fallback.minHeight, -64);
     EXPECT_EQ(fallback.maxHeight, 320);
-    session.hasDimensionHeightRange = true;
     for (bool degraded : {false, true}) {
-        session.degradedDimensionRange = degraded;
+        session.bounds.degraded = degraded;
         auto const info                = resolveRecordingDimensionInfo(session.dimensionId, &session);
         EXPECT_TRUE(info.valid);
         EXPECT_EQ(info.dimensionId, session.dimensionId);
         EXPECT_EQ(info.degradedDimensionRange, degraded);
-        EXPECT_EQ(info.name, session.dimensionName);
+        EXPECT_EQ(info.name, session.name);
         EXPECT_EQ(info.minHeight, -16);
         EXPECT_EQ(info.maxHeight, 512);
     }
-    session.degradedDimensionRange = false;
-    session.dimensionMaxHeight     = session.dimensionMinHeight;
+    session.bounds.degraded = false;
+    session.bounds.maxY     = session.bounds.minY;
     EXPECT_TRUE(resolveRecordingDimensionInfo(42, &session).degradedDimensionRange);
-    session.dimensionName.clear();
+    session.name.clear();
     auto const nether = resolveRecordingDimensionInfo(1, &session);
     EXPECT_EQ(nether.name, "Nether");
     EXPECT_EQ(nether.minHeight, 0);
@@ -772,29 +766,31 @@ TEST(RecordingSnapshotReadinessTest, SessionStateHonorsHeightRangeAndDegradation
 }
 
 TEST(RecordingSnapshotReadinessTest, DistinguishesInitialAndPendingDimensionSnapshots) {
-    using Status   = ports::RecordingSnapshotStatus;
-    using Snapshot = ports::DimensionTransitionSnapshot;
+    using Status   = RecordingSnapshotStatus;
+    using Snapshot = game::SessionState;
     Snapshot ready{};
-    ready.localDimensionId = 0;
+    ready.guard.dimensionId = 0;
     ready.playerAvailable = ready.clientAvailable = ready.readyToRender = true;
-    ready.loadingScreenVisible = ready.waitingForAck = false;
+    ready.loadingScreenVisible = ready.waitingForDimensionAck = false;
     for (bool pending : {false, true}) {
-        EXPECT_EQ(evaluateSnapshotReadiness(false, ready, pending).status, Status::NotReady);
-        EXPECT_EQ(evaluateSnapshotReadiness(true, ready, pending).status, Status::Ready);
-        for (auto flag : {&Snapshot::loadingScreenVisible, &Snapshot::waitingForAck}) {
+        ready.inWorld = false;
+        EXPECT_EQ(evaluateSnapshotReadiness(ready, pending).status, Status::NotReady);
+        ready.inWorld = true;
+        EXPECT_EQ(evaluateSnapshotReadiness(ready, pending).status, Status::Ready);
+        for (auto flag : {&Snapshot::loadingScreenVisible, &Snapshot::waitingForDimensionAck}) {
             auto snapshot  = ready;
             snapshot.*flag = true;
-            EXPECT_EQ(evaluateSnapshotReadiness(true, snapshot, pending).status, Status::Pending);
+            EXPECT_EQ(evaluateSnapshotReadiness(snapshot, pending).status, Status::Pending);
         }
         auto const waiting = pending ? Status::Pending : Status::NotReady;
         for (auto flag : {&Snapshot::playerAvailable, &Snapshot::clientAvailable, &Snapshot::readyToRender}) {
             auto snapshot  = ready;
             snapshot.*flag = false;
-            EXPECT_EQ(evaluateSnapshotReadiness(true, snapshot, pending).status, waiting);
+            EXPECT_EQ(evaluateSnapshotReadiness(snapshot, pending).status, waiting);
         }
         auto unknown             = ready;
-        unknown.localDimensionId = -1;
-        EXPECT_EQ(evaluateSnapshotReadiness(true, unknown, pending).status, waiting);
+        unknown.guard.dimensionId = -1;
+        EXPECT_EQ(evaluateSnapshotReadiness(unknown, pending).status, waiting);
     }
 }
 
@@ -811,12 +807,12 @@ TEST(RecordingSnapshotReadinessTest, ResolvesDefaultRuntimeAndDegradedDimensionB
     check(0, -64, 320, "Overworld");
     check(1, 0, 128, "Nether");
     check(2, 0, 256, "TheEnd");
-    ports::DimensionTransitionSnapshot runtime{};
-    runtime.dimensionMinHeight = -16;
-    runtime.dimensionMaxHeight = 512;
-    runtime.dimensionName      = "Extended";
+    game::DimensionProfile runtime{};
+    runtime.bounds.minY = -16;
+    runtime.bounds.maxY = 512;
+    runtime.name      = "Extended";
     for (int id : {1, 42}) {
-        runtime.localDimensionId = id;
+        runtime.dimensionId = id;
         auto const info          = resolveRecordingDimensionInfo(id, &runtime);
         EXPECT_TRUE(info.valid);
         EXPECT_FALSE(info.degradedDimensionRange);
@@ -824,7 +820,7 @@ TEST(RecordingSnapshotReadinessTest, ResolvesDefaultRuntimeAndDegradedDimensionB
         EXPECT_EQ(info.maxHeight, 512);
         EXPECT_EQ(info.name, "Extended");
     }
-    runtime.dimensionMaxHeight = -16;
+    runtime.bounds.maxY = -16;
     auto const fallback        = resolveRecordingDimensionInfo(42, &runtime);
     EXPECT_TRUE(fallback.valid);
     EXPECT_TRUE(fallback.degradedDimensionRange);
@@ -922,18 +918,6 @@ TEST(ClientTickDeduplicatorTest, AcceptsOnlyClientTicksOnceUntilReset) {
     EXPECT_TRUE(ticks.shouldAccept(&client, &client, &server, true, 11));
 }
 
-class ScopedFakePacketCodec {
-public:
-    ScopedFakePacketCodec() : mPrevious(ports::tryPacketCodec()) { ports::setPacketCodec(&mCodec); }
-    ~ScopedFakePacketCodec() { ports::setPacketCodec(mPrevious); }
-
-    ScopedFakePacketCodec(ScopedFakePacketCodec const&)            = delete;
-    ScopedFakePacketCodec& operator=(ScopedFakePacketCodec const&) = delete;
-
-private:
-    testing::FakePacketCodec mCodec;
-    ports::IPacketCodec*     mPrevious;
-};
 
 [[nodiscard]] std::string fullChunkAt(int32_t dimension, std::string_view state, bool cached = false) {
     format::ByteBuffer buf;
@@ -941,18 +925,23 @@ private:
     buf.writeVarInt(3);
     buf.writeVarInt(dimension);
     buf.writeUnsignedVarInt(1);
-    buf.writeBool(false); // Request mode
+    buf.writeBool(false); // No optional subchunk limit.
     buf.writeBool(cached);
+    buf.writeUnsignedVarInt(cached ? 1 : 0); // The hash vector is present even without caching.
+    if (cached) {
+        buf.writeUnsignedInt(42);
+        buf.writeUnsignedInt(0);
+    }
     buf.writeString(state);
     return std::string(buf.view());
 }
 
 [[nodiscard]] std::string subChunkAt(int32_t dimension, std::string_view state, bool includeFailure = false) {
-    std::vector<ports::SubChunkEntryData> entries;
+    std::vector<protocol::SubChunkEntryData> entries;
     if (!state.empty()) {
         auto& entry              = entries.emplace_back();
         entry.coord              = {dimension, 2, 4, 3};
-        entry.result             = ports::kSubChunkResultSuccess;
+        entry.result             = protocol::kSubChunkResultSuccess;
         entry.serializedSubChunk = std::string(state);
     }
     if (includeFailure) {
@@ -960,11 +949,10 @@ private:
         entry.coord  = {dimension, 2, 5, 3};
         entry.result = 2;
     }
-    return ports::packetCodec().encodeSubChunkPacket(dimension, 2, 4, 3, entries);
+    return protocol::encodeSubChunkPacket(dimension, 2, 4, 3, entries);
 }
 
 TEST(PassiveWorldCacheTest, CoordinateDedupKeepsLatestStateAcrossRevertsAndIsolatesDimensions) {
-    ScopedFakePacketCodec const codec;
     for (auto const id : {protocol::PacketIds::FullChunkData, protocol::PacketIds::SubChunkPacket}) {
         PassiveWorldCache cache;
         auto const        packet = id == protocol::PacketIds::FullChunkData ? fullChunkAt : subChunkAt;
@@ -989,7 +977,6 @@ TEST(PassiveWorldCacheTest, CoordinateDedupKeepsLatestStateAcrossRevertsAndIsola
 }
 
 TEST(PassiveWorldCacheTest, UnparsedTerrainKeepsArrivalOrderWithAdjacentOnlyDedup) {
-    ScopedFakePacketCodec const codec;
     PassiveWorldCache           cache;
     for (auto const* payload : {"A", "A", "B", "A"}) {
         cache.observePacket(protocol::PacketIds::FullChunkData, payload);
@@ -1003,7 +990,6 @@ TEST(PassiveWorldCacheTest, UnparsedTerrainKeepsArrivalOrderWithAdjacentOnlyDedu
 }
 
 TEST(PassiveWorldCacheTest, DropsBlobDependentAndInvalidTerrainAndFiltersPartialSubChunks) {
-    ScopedFakePacketCodec const codec;
     PassiveWorldCache           cache;
     cache.observePacket(protocol::PacketIds::FullChunkData, fullChunkAt(0, "blob", true));
     cache.observePacket(protocol::PacketIds::SubChunkPacket, subChunkAt(0, "", true));
@@ -1020,7 +1006,6 @@ TEST(PassiveWorldCacheTest, DropsBlobDependentAndInvalidTerrainAndFiltersPartial
 }
 
 TEST(PassiveWorldCacheTest, PlayerListRemoveClearsLocalCandidateAndWorldSessionChangeResetsCache) {
-    ScopedFakePacketCodec const   codec;
     PassiveWorldCache             cache;
     std::array<uint8_t, 16> const uuid{0x41};
     cache.onWorldSessionChanged(1);

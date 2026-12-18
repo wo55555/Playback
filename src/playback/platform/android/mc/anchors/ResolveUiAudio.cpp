@@ -574,6 +574,16 @@ void resolveFmodAnchors(ResolveContext& ctx) {
     auto&       out      = ctx.out;
     auto const& ssfSlots = ctx.getSlots("SoundSystemFMOD");
 
+    out.fmodChannelSet3DAttributesPltVa =
+        img.findPltStubBySymbol("_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_");
+    out.fmodSoundSet3DMinMaxDistancePltVa = img.findPltStubBySymbol("_ZN4FMOD5Sound19set3DMinMaxDistanceEff");
+    if (!out.fmodChannelSet3DAttributesPltVa) {
+        out.notes.push_back("FMOD::ChannelControl::set3DAttributes PLT stub not found");
+    }
+    if (!out.fmodSoundSet3DMinMaxDistancePltVa) {
+        out.notes.push_back("FMOD::Sound::set3DMinMaxDistance PLT stub not found");
+    }
+
     // H3) SoundSystemFMOD NRT anchors: FMOD::System::update thunk, SoundSystemFMOD::update +
     // mEnabled, and stream-pause busy-wait slot.
     if (!ssfSlots.empty()) {
@@ -641,8 +651,34 @@ void resolveFmodAnchors(ResolveContext& ctx) {
             return false;
         };
 
+        // Adjacent playUI and playAt wrappers call (BL) or tail-call (B) the same helper with opposite flags in w3.
+        auto playHelper = [&](uintptr_t fn, bool ui) -> uintptr_t {
+            fn = img.resolveVeneer(fn);
+            if (!img.isText(fn) || img.isPltStub(fn)) return 0;
+            auto const [sz, ins, count] = img.getFuncInsns(fn, 48u);
+            (void)sz;
+            bool matches = false;
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t const w = ins[i];
+                if (w == kInsnRet || decBrBlr(w)) break;
+                if (auto const mov = decMovzW(w); mov && mov->rd == 3u) matches = mov->imm16 == (ui ? 1u : 0u);
+                if (auto const mov = decMovWReg(w); mov && mov->dst == 3u) matches = !ui && mov->src == 31u;
+                auto const br = decBBl(w, fn + i * 4u);
+                if (!br) continue;
+                if (!matches || !img.isText(br->target) || img.isPltStub(br->target)) break;
+                return img.resolveVeneer(br->target);
+            }
+            return 0;
+        };
+
         using Candidates = std::vector<std::pair<int, uintptr_t>>;
-        Candidates outputCands, enableCands, memoryCands;
+        Candidates outputCands, enableCands, memoryCands, playAtCands;
+        for (size_t idx = 20u; idx + 1u < ssfSlots.size() && idx < 30u; ++idx) {
+            uintptr_t const helper = playHelper(ssfSlots[idx], true);
+            if (helper && helper == playHelper(ssfSlots[idx + 1u], false)) {
+                playAtCands.emplace_back(static_cast<int>(idx + 1u), ssfSlots[idx + 1u]);
+            }
+        }
         for (size_t idx = 0; idx < ssfSlots.size(); ++idx) {
             uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
             if (!img.isText(fn) || img.isPltStub(fn)) continue;
@@ -691,6 +727,7 @@ void resolveFmodAnchors(ResolveContext& ctx) {
         uniqueSlot(outputCands, out.ssfSetOutputDeviceSlot, out.ssfSetOutputDeviceVa, "setOutputDevice");
         uniqueSlot(enableCands, out.ssfEnableSlot, out.ssfEnableVa, "enable");
         uniqueSlot(memoryCands, out.ssfLoadFromMemorySlot, out.ssfLoadFromMemoryVa, "loadFromMemory");
+        uniqueSlot(playAtCands, out.ssfPlayAtSlot, out.ssfPlayAtVa, "playAt");
 
         if (fmodUpdatePlt == 0) {
             out.notes.push_back("FMOD::System::update PLT stub not found");
