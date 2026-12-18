@@ -1,4 +1,4 @@
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/Services.h"

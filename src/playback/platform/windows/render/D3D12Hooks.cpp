@@ -4,7 +4,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/game/field/FieldAccess.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/ports/PlatformHost.h"

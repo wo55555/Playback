@@ -20,7 +20,7 @@
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsWaveOutAudioOutput.h"

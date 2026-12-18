@@ -1,4 +1,4 @@
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/visuals/ReplayHudGameType.h"
 
 #include "testing/test_framework.h"
 

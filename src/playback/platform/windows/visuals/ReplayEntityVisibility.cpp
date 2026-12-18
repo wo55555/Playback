@@ -1,6 +1,6 @@
 #include "playback/visuals/ReplayEntityVisibility.h"
 
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"

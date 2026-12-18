@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/profiles/GameSymbolKeys.h"
 #include "playback/profiles/ProfileBase.h"
 
 #include <array>

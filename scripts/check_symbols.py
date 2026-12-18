@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static and build-time (.obj) symbol & signature binding validator for GameSymbols.h."""
+"""Static and build-time (.obj) symbol & signature binding validator for GameSymbolKeys.h."""
 
 from __future__ import annotations
 
@@ -12,10 +12,15 @@ import sys
 from collections import defaultdict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-GAME_SYMBOLS_PATH = ROOT / "src" / "playback" / "game" / "sym" / "GameSymbols.h"
-PROFILES_DIR = ROOT / "src" / "playback" / "profiles"
-PROFILE_TARGETS_DIR = PROFILES_DIR / "targets"
 SRC_PLAYBACK_DIR = ROOT / "src" / "playback"
+PROFILES_DIR = SRC_PLAYBACK_DIR / "profiles"
+PROFILE_TARGETS_DIR = PROFILES_DIR / "targets"
+GAME_SYMBOL_KEYS_PATH = PROFILES_DIR / "GameSymbolKeys.h"
+SYMBOL_HEADERS = {
+    GAME_SYMBOL_KEYS_PATH,
+    SRC_PLAYBACK_DIR / "game/sym/GameSymbols.h",
+    SRC_PLAYBACK_DIR / "platform/windows/game/sym/GameSymbols.h",
+}
 MATRIX_JSON_PATH = ROOT / "targets" / "matrix.json"
 
 CPP_COMMENT_OR_STR_RE = re.compile(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/)', re.DOTALL)
@@ -53,7 +58,7 @@ def strip_lua_comments(text: str) -> str:
 
 
 def parse_game_symbols(
-    path: pathlib.Path = GAME_SYMBOLS_PATH,
+    path: pathlib.Path = GAME_SYMBOL_KEYS_PATH,
 ) -> tuple[dict[str, str], dict[str, str], set[str], list[str]]:
     errors: list[str] = []
     if not path.is_file():
@@ -66,9 +71,9 @@ def parse_game_symbols(
     for match in KEY_DECL_RE.finditer(cleaned):
         name, literal = match.group(1), match.group(2)
         if name in name_to_lit:
-            errors.append(f"[check_symbols] GameSymbols.h: duplicate key name '{name}'")
+            errors.append(f"[check_symbols] {path.name}: duplicate key name '{name}'")
         if literal in lit_to_name:
-            errors.append(f"[check_symbols] GameSymbols.h: duplicate key literal '{literal}'")
+            errors.append(f"[check_symbols] {path.name}: duplicate key literal '{literal}'")
         name_to_lit[name] = literal
         lit_to_name[literal] = name
 
@@ -77,7 +82,7 @@ def parse_game_symbols(
     if opt_block:
         for opt_name in re.findall(r'(?:keys::)?([A-Za-z_]\w*)', opt_block.group(1)):
             if opt_name not in name_to_lit:
-                errors.append(f"[check_symbols] GameSymbols.h: unknown key '{opt_name}' in kOptionalKeys")
+                errors.append(f"[check_symbols] {path.name}: unknown key '{opt_name}' in kOptionalKeys")
             else:
                 optional_names.add(opt_name)
 
@@ -125,12 +130,12 @@ def check_static_symbols() -> list[str]:
             errors.extend(prof_errors)
             referenced_keys.update(bound_names)
 
-    # 2. Scan callsites under src/playback/ (excluding GameSymbols.h and profiles/)
+    # 2. Scan callsites under src/playback/ (excluding symbol headers and profiles/)
     if SRC_PLAYBACK_DIR.is_dir():
         for file_path in sorted(SRC_PLAYBACK_DIR.rglob("*")):
             if file_path.suffix not in (".h", ".hpp", ".cpp"):
                 continue
-            if file_path == GAME_SYMBOLS_PATH or file_path.is_relative_to(PROFILES_DIR):
+            if file_path in SYMBOL_HEADERS or file_path.is_relative_to(PROFILES_DIR):
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
             cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
@@ -145,7 +150,7 @@ def check_static_symbols() -> list[str]:
     # 3. Dead key check
     for dead_key in sorted(set(name_to_lit.keys()) - referenced_keys):
         errors.append(
-            f'[check_symbols] GameSymbols.h: dead key \'{dead_key}\' ("{name_to_lit[dead_key]}") '
+            f'[check_symbols] {GAME_SYMBOL_KEYS_PATH.name}: dead key \'{dead_key}\' ("{name_to_lit[dead_key]}") '
             f"is not referenced anywhere in src/playback/"
         )
 
@@ -167,7 +172,7 @@ def _find_playback_obj_dir(build_dir: pathlib.Path) -> pathlib.Path | None:
 def check_build_dir(build_dir: pathlib.Path, profile_path: pathlib.Path) -> tuple[list[str], str]:
     name_to_lit, lit_to_name, optional_names, errors = parse_game_symbols()
     if not name_to_lit:
-        return errors or ["[check_symbols] no symbol keys parsed from GameSymbols.h"], ""
+        return errors or [f"[check_symbols] no symbol keys parsed from {GAME_SYMBOL_KEYS_PATH.name}"], ""
 
     obj_dir = _find_playback_obj_dir(build_dir)
     if obj_dir is None:

@@ -1,7 +1,7 @@
 #include "playback/platform/windows/visuals/ReplayAttachableHooks.h"
 
 #include "playback/platform/windows/game/HookGroup.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"

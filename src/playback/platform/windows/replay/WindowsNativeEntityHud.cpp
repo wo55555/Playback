@@ -1,7 +1,7 @@
 #include "playback/platform/windows/replay/WindowsNativeEntityView.h"
 
 #include "playback/platform/windows/game/compat/SdkCompat.h"
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"

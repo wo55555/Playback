@@ -17,7 +17,7 @@
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 

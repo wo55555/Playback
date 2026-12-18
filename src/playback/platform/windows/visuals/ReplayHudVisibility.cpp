@@ -6,7 +6,7 @@
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 
 #include "ll/api/memory/Hook.h"
 

@@ -1,4 +1,4 @@
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"

@@ -15,7 +15,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/compat/AbiCompat.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"

@@ -6,7 +6,7 @@
 #include "playback/audio/FmodMinimal.h"
 #include "playback/audio/PreviewAudio.h"
 
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"

@@ -10,7 +10,7 @@
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/ports/PortLogger.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
-#include "playback/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "mc/client/game/ClientInstance.h"

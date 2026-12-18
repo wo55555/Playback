@@ -1,7 +1,7 @@
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
 
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/ports/PlatformHost.h"
 
