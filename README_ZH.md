@@ -2,10 +2,10 @@
   <img src="assets/pack_icon.png" alt="Playback 图标" width="160">
   <h1>Playback</h1>
   <p><strong>录下此刻，再现世界。</strong></p>
-  <p>面向 Windows x64 LeviLamina 与实验性 Android ARM64（PreLoader / LeviLauncher）的开源 Minecraft 基岩版回放录制与电影相机编辑模组，并在 Windows 上提供实验性视频导出。</p>
+  <p>面向 Windows x64 LeviLamina 与实验性 Android ARM64（PreLoader / LeviLauncher）的开源 Minecraft 基岩版回放录制与电影相机编辑模组，并在两个平台上提供实验性视频导出。</p>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.4.4-4c8bf5?style=flat-square" alt="Playback v0.4.4">
+    <img src="https://img.shields.io/badge/release-v0.5.0-4c8bf5?style=flat-square" alt="Playback v0.5.0">
     <img src="https://img.shields.io/badge/Minecraft%20Bedrock-Windows%20x64-62b47a?style=flat-square" alt="Windows x64 Minecraft 基岩版">
     <img src="https://img.shields.io/badge/Android%20ARM64-%E5%AE%9E%E9%AA%8C%E6%80%A7-e69f00?style=flat-square" alt="Android ARM64 实验性">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 许可证"></a>
@@ -38,7 +38,7 @@
 > [!WARNING]
 > Playback 目前仍处于早期开发阶段，现有公开版本均为预发布版本。请备份重要世界和录制文件；在 Minecraft、LeviLamina、PreLoader 或 Playback 版本发生变化后，不保证旧回放仍然兼容。
 
-Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回放文件，在隔离的本地回放世界中重建场景，并提供基于时间线的电影相机关键帧。当前在 Windows 上还提供供测试使用的多格式视频与 PNG 序列导出。
+Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回放文件，在隔离的本地回放世界中重建场景，并提供基于时间线的电影相机关键帧。两个平台均提供实验性的多格式视频与 PNG 序列导出。
 
 ## 快速开始
 
@@ -48,13 +48,13 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 ### Windows x64（LeviLamina）
 
 1. 为目标 Minecraft 版本创建或选择干净的 LeviLamina 客户端实例。
-2. 通过 LeviLauncher/Lip 安装匹配的 Playback 变体（例如 `client_mc26_20`），或从 Release 解压对应的 `Playback-mc<ver>-windows-x64.zip`。
+2. 通过 LeviLauncher/Lip 安装匹配的 Playback 变体（例如 `lip install github.com/wo55555/Playback@0.5.0#client_mc26_20`），或从 Release 解压对应的 `Playback-mc<ver>-windows-x64.zip`。
 3. 启动游戏，使用 `record start` / `record pause` / `record stop`（或暂停菜单中的录制按钮）进行录制，然后从主菜单的 **Playback** 浏览器打开导出的回放。
 
 ### Android ARM64（实验性，LeviLauncher / PreLoader）
 
 1. 在 LeviLauncher 中安装受支持的 Minecraft 基岩版 `arm64-v8a`（`1.26.1x`–`1.26.6x`）实例并启用 PreLoader。
-2. 将通用的 `playback-android-0.4.4-arm64-v8a.levipack` 作为原生预加载模组导入。
+2. 将通用的 `playback-android-0.5.0-arm64-v8a.levipack` 作为原生预加载模组导入。
 3. 启动游戏后，通过悬浮胶囊或主菜单的 **Playback** 入口进行录制、浏览回放，并在触控优先的工作区中编辑相机。
 
 截图、完整 Lip 命令、手动安装、Android 触控操作以及录制回放说明见[安装与使用指南](docs/getting-started.zh-CN.md)。
@@ -109,11 +109,7 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ## 本版更新
 
-`v0.4.4` 在检查器中新增了“世界”页面，支持隐藏单个实体、按类别过滤渲染，以及设置用于抠像的纯色天空。在预览视口中右键即可隐藏或跟随实体、复制方块坐标。编辑器还新增了预览构图辅助线，并重新设计了工具栏和状态栏。时间线跳转后，方块会继续产生粒子；附加包的自定义维度现可正常渲染，重新加载服务器资源包后也会自动从保存的时间点继续回放。
-
-检查器中重新设计的“导出”页面提供导出预设、文件大小与耗时估算，导出过程中可随时暂停和继续。Windows 内置 FFmpeg 8.1.2 支持导出 MP4、MKV、MOV、WebM、GIF 和 PNG 序列，提供 H.264、H.265、AV1、VP9 和 ProRes 编码，并可在设备支持时使用硬件编码。在主世界使用原版渲染器时，PNG 序列、ProRes 4444 和 VP9 WebM 可导出透明背景。导出时会等待可见地形加载完成并跳过区块淡入，第三方相机模组的镜头效果也不再导致导出卡顿。兼容性 API 现可准确报告导出和相机状态。
-
-当前统一分支通过 `targets/matrix.json` 将全部 Windows x64 目标（`26.10`–`26.60`）整合到单一代码库中，并引入支持 `1.26.1x`–`1.26.6x` 的实验性通用 Android ARM64 构建及触控优先紧凑界面。`26.60` 发行线要求 LeviLamina `>=26.60.12 <26.61.0`。使用实验性渲染路径前请先阅读下方限制。
+`v0.5.0` 将 Windows x64 和实验性 Android ARM64 版本合并发布。在 Android 上，你可以通过悬浮胶囊开始录制，拖动时间线浏览回放，用虚拟摇杆和旋转触控板取景，并直接在设备上导出视频和音频。
 
 > [!CAUTION]
 > Playback 仍为预发布版本，可能进行不兼容的格式或配置更新。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
@@ -127,25 +123,25 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ### Windows x64（LeviLamina）
 
-Playback 现已基于 `targets/matrix.json` 从单一代码库构建所有活跃的 Windows x64 目标。统一发行版会在单个 `v<version>` 标签下同时发布全部活跃的 Windows ZIP、 `playback-ui.mcpack` 与实验性 Android `.levipack`（既有的 `v0.4.3-mc*` 标签也仍在 GitHub Releases 中保留）。请仅安装与你的 Minecraft 和 LeviLamina 运行时匹配的压缩包或变体。
+`v0.5.0` 标签下提供五个 Windows ZIP、`playback-ui.mcpack` 和通用 Android `.levipack`。请根据 Minecraft 与 LeviLamina 版本选择对应的 Windows 变体。
 
 | 目标 ID | Minecraft / LeviLamina | Lip 变体 | Windows ZIP 产物 | 状态 |
 | --- | --- | --- | --- | --- |
 | `win-x64-26.10` | `26.10.*` | `client_mc26_10` | `Playback-mc26.10-windows-x64.zip` | 预发布 |
 | `win-x64-26.20` | `26.20.*` | `client_mc26_20` | `Playback-mc26.20-windows-x64.zip` | 预发布 |
-| `win-x64-26.40` | `26.40.*`（`>=26.40.5 <26.50.0`） | `client_mc26_40` | `Playback-mc26.40-windows-x64.zip` | 预发布 |
+| `win-x64-26.40` | `26.40.*`（`>=26.40.5 <26.41.0`） | `client_mc26_40` | `Playback-mc26.40-windows-x64.zip` | 预发布 |
 | `win-x64-26.50` | `26.51.*` | `client_mc26_50` | `Playback-mc26.50-windows-x64.zip` | 预发布 |
 | `win-x64-26.60` | `26.60.*`（`1.26.60.5` 需 `>=26.60.12 <26.61.0`） | `client_mc26_60` | `Playback-mc26.60-windows-x64.zip` | 预发布 |
 
-所有 Windows 目标均作为 Windows x64 上的 LeviLamina 纯客户端模组运行。`win-x64-26.50`（`client_mc26_50`）对应 Minecraft 26.51；`win-x64-26.60`（`client_mc26_60`）严格要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`，不支持其他 26.60 游戏构建；26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
+所有 Windows 目标均作为 Windows x64 上的 LeviLamina 纯客户端模组运行。`win-x64-26.50`（`client_mc26_50`）对应 Minecraft 26.51；`win-x64-26.60`（`client_mc26_60`）严格要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`，不支持其他 26.60 游戏构建；26.40 的依赖范围为 `>=26.40.5 <26.41.0`。
 
 ### Android ARM64（实验性）
 
 | 发行包 | ABI / 加载器 | 支持的 Android Minecraft 基岩版 | 状态 |
 | --- | --- | --- | --- |
-| `playback-android-0.4.4-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） | 实验性 |
+| `playback-android-0.5.0-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） | 实验性 |
 
-Android 发行包为单一通用二进制，通过运行时符号解析跨 `1.26.1x`–`1.26.6x` 生效。基于 FFmpeg 的离线视频导出仅支持 Windows；Android 版当前专注于录制、回放播放以及触控优先的相机与时间线编辑。
+Android 发行包为单一通用二进制，通过运行时符号解析跨 `1.26.1x`–`1.26.6x` 生效。
 
 > [!NOTE]
 > MC 26.20 有意跳过 `0.2.0` 版本。该运行时上的视频导出无法工作：26.20 头文件错误声明了结构体对齐，导致采集路径从填充字节读取渲染项数量，把所有提交都判定为纯覆盖层，每次导出都卡在第 0 帧。因此 26.20 发行线从 `v0.1.2-mc26.20` 直接进入包含该修复的 `v0.2.1-mc26.20`。MC 26.10 发行线不受影响，已正常发布 `v0.2.0-mc26.10`。
@@ -200,7 +196,7 @@ Playback 是面向 Windows x64（LeviLamina）与实验性 Android ARM64（PreLo
 
 ### Playback 可以将回放导出为视频吗？
 
-可以，Windows 版提供实验性视频导出。“导出”页支持 MP4、MKV、MOV、WebM、GIF 与 PNG 序列，视频编码支持 H.264、H.265、AV1、VP9 与 ProRes（支持时可启用 NVIDIA、AMD、Intel 或 Media Foundation 硬件编码），音频可选单声道或立体声的 AAC、Opus 或 FLAC（GIF 与 PNG 序列使用附属 `.audio.wav`）。在原版渲染器下支持通过 PNG 序列、ProRes 4444（MOV/MKV）或 VP9（WebM）保留透明背景。预览音量和静音不影响导出。基于 FFmpeg 的离线导出仅支持 Windows；Android 版当前专注于录制、回放播放与触控优先编辑。
+可以，两个平台均支持实验性视频导出。Windows 版的“导出”页支持 MP4、MKV、MOV、WebM、GIF 与 PNG 序列，视频编码支持 H.264、H.265、AV1、VP9 与 ProRes（支持时可启用 NVIDIA、AMD、Intel 或 Media Foundation 硬件编码），音频可选单声道或立体声的 AAC、Opus 或 FLAC（GIF 与 PNG 序列使用附属 `.audio.wav`）。在原版渲染器下支持通过 PNG 序列、ProRes 4444（MOV/MKV）或 VP9（WebM）保留透明背景。预览音量和静音不影响导出。
 
 ### 相机关键帧会跨维度插值吗？
 
@@ -208,7 +204,7 @@ Playback 是面向 Windows x64（LeviLamina）与实验性 Android ARM64（PreLo
 
 ### 应该安装哪个 Playback 版本？
 
-请按[兼容性](#兼容性)表选择。在 Windows 上请选择与当前 Minecraft 和 LeviLamina 版本匹配的目标（`26.51.*` 对应 `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`，`win-x64-26.60` / `client_mc26_60` 仅支持 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`）。在 Android ARM64 上，为 `1.26.1x`–`1.26.6x` 安装同一个通用的 `playback-android-0.4.4-arm64-v8a.levipack` 即可。
+请按[兼容性](#兼容性)表选择。在 Windows 上请选择与当前 Minecraft 和 LeviLamina 版本匹配的目标（`26.51.*` 对应 `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`，`win-x64-26.60` / `client_mc26_60` 仅支持 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`）。在 Android ARM64 上，为 `1.26.1x`–`1.26.6x` 安装同一个通用的 `playback-android-0.5.0-arm64-v8a.levipack` 即可。
 
 ## 开发状态与计划
 
@@ -224,7 +220,7 @@ Playback 是面向 Windows x64（LeviLamina）与实验性 Android ARM64（PreLo
 - 回放格式仍在开发中，Alpha 版本之间可能发生变化。
 - Playback 重建的是已录制的客户端可见状态，并不是原始服务器模拟过程的确定性副本。
 - 当前不会将待处理的计划刻以及村庄、袭击、POI 等服务端系统保存为权威模拟状态。
-- 视频导出仍为实验性功能，可能仍存在运行时问题。基于 FFmpeg 的离线视频导出仅限 Windows，Android 暂不可用。
+- 视频导出仍为实验性功能，可能仍存在运行时问题。
 - 日常录制、回放和导出建议使用原版标准／精美画质。光线追踪与灵动视效（Vibrant Visuals）已进行针对性的导出测试和计时修复，但仍属实验性路径，不代表已保证广泛的渲染器或着色器包兼容性。
 - 纯色天空与透明背景导出要求使用原版渲染器、位于主世界，且镜头不在水或熔岩中。
 - 部分导出的规则网格／抖动图案，以及偶发的原生维度加载警告仍在调查中。遇到问题请附上渲染器、导出设置、日志和可复现的短片段。

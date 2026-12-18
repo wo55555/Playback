@@ -7,21 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 ### Added
 
-- Added a touch-first compact mobile workspace shell with a safe-area-aware adaptive top bar, a draggable three-detent timeline sheet with a collapsed mini-scrubber, a virtual free-camera joystick and third-person orbit pad with touch look dragging, a floating quick-action rail, and a slide-over inspector drawer with horizontal page tabs.
-- Added an experimental universal Android ARM64 preload build supporting Minecraft 1.26.1x through 1.26.6x with a transparent live-3D overlay viewport, a localized collapsible and draggable floating glass launcher pill, Android Back-button hierarchical dismissal, touch-driven Replay Browser and compact editor, `.playback` archive management, runtime world-tick and camera hooks, and full feature parity with desktop editing and export.
+- One experimental Android ARM64 package brings desktop replay editing and export to mobile. A movable, collapsible button opens the replay browser and editor over the live world, and Back closes one panel at a time.
+- The touch editor includes an adaptive toolbar, a three-position timeline with a compact scrubber, a free-camera joystick, an orbit pad, drag-to-look controls, quick actions, and a tabbed inspector.
+- On Android, you can adjust camera roll, fog, and frame alpha and show or hide the first-person hand.
+- Observer mode on Android mirrors the recorded player’s skin, hotbar, and game mode.
+- Pausing an Android replay freezes particles so they no longer age or disappear while paused.
+- Android replays register custom dimensions on supported game versions.
 - Android video export now supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with hardware and software encoders, custom output resolutions, and supersampling (SSAA) independent of the device screen size.
-- Android now supports game audio capture and export mixing, external audio preview playback, replay preview audio gain control, and recording and replaying in-memory mod sound effects.
+- On Android, you can capture and mix game audio for export, preview external audio, and adjust replay preview volume.
+- Android now records mod sound effects loaded from memory and plays them back at their original positions in 3D space.
 - Android replay editing now supports cross-version persistent chunk, block, and item replay, frozen-frame timeline scrubbing, viewport screen preview, and block raycast targeting.
 - Android now includes a touch-friendly in-app file and folder picker for importing replays, choosing external audio, and selecting export directories, system share and folder reveal with clipboard and in-app browser fallback, and automatic config and project saving plus recording pause/resume when the app moves to the background.
 
 ### Changed
 
-- The main menu replay entry is now a square pixel-icon button matching the Realms button height, placed to the right of Realms and falling back to the right of Play when Realms is hidden, while vanilla main menu buttons keep their original size and centered alignment.
+- The main menu now has a square replay button beside the other controls, which keep their original size and centered alignment.
 - The compact Android preview no longer goes fullscreen. A Hold button in the upper left pins the raised bottom two-row zoomable timeline clear of the first-person hotbar, moving the directional controls or free camera hides the dock after a short delay, opening the multi-track drawer or modal sheets hides native touch controls, and the tick input bar sits directly above a numeric soft keyboard.
 - Export dialogs, the transport bar, and the multi-track header now size their labels to the current language on both desktop and Android, so Chinese and English text stay fully visible.
-- Updated FFmpeg to 8.1.2 and unified video encoding, audio muxing, and external audio decoding onto bundled in-process libraries across Windows and Android, removing the external FFmpeg subprocess dependency on Windows.
+- Desktop video export and external audio playback no longer require a separate media tool.
 - The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
 - Moved the desktop camera selector next to the transport tick control and replaced the edit icon on the tick chip with a text label alongside the tick number.
 - Refined the Android multi-track header to show a labeled Add Track button and ordered the quick actions as Add Key, Split, and Marker.
@@ -32,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Seeking, pausing, and freeze tracks now keep the world on the mapped tick, including across dimension changes, and a failed replay world stops instead of continuing in a broken session.
 - The compact timeline stays visible when the free camera jumps, the Android preview no longer covers the live world with a viewport matte, and the editor scale follows the game interface scale.
 - Replay worlds now open paused at tick zero and stay on the initial snapshot until playback is resumed.
-- Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
+- The desktop editor now uses the selected language as soon as it starts.
 - Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
 - Fixed desktop and timeline icon glyphs sitting misaligned relative to adjacent labels and controls in the transport bar, track headers, and dropdown chips.
 - Fixed camera perspective and mode keyframe labels overlapping keyframe markers on the timeline by increasing vertical clearance and aligning labels below each marker.
@@ -533,7 +540,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...v0.5.0
 [0.4.4-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...v0.4.4-mc26.20
 [0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
 [0.4.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.1-mc26.20...v0.4.2-mc26.20

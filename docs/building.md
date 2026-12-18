@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) | [简体中文](building.zh-CN.md)
 
-Playback uses a **single-branch unified build matrix** defined in [`targets/matrix.json`](../targets/matrix.json). All active Windows x64 targets (`26.10`–`26.60`) and the experimental universal Android ARM64 build are built from the same source tree.
+Playback uses a **single-branch unified build matrix** defined in [`targets/matrix.json`](../targets/matrix.json). All active Windows x64 targets (`26.10`–`26.60`) and the experimental universal Android ARM64 build are built from the same source tree. Both xmake and CMake read [`targets/sources.json`](../targets/sources.json) to select shared and platform-specific sources. Run `python3 scripts/check_arch.py` from the repository root to check source lists and dependency boundaries.
 
 ## Windows x64 Build (xmake)
 
@@ -28,13 +28,16 @@ All five targets are prereleases. `win-x64-26.50` (`client_mc26_50`) targets Min
 
 ### Configure, Test, and Build
 
-From the repository root, select a target with `--target_id=<id>` (or shorthand `--mc=<ver>`, such as `--mc=26.20`), run the offline editor unit tests, build the mod, and run the architecture check:
+Select a Windows target with `--target_id=<id>` or `--mc=26.20`. Build the mod and standalone UI preview, then build and run both offline test suites:
 
 ```powershell
 xmake f -a x64 -m release -p windows --target_type=client --target_id=win-x64-26.20 -y
-xmake build editor-unit-tests && xmake run editor-unit-tests
-xmake
-python3 scripts/check_arch.py
+xmake build playback
+xmake build ui-preview
+xmake build playback_unit_tests
+xmake run playback_unit_tests
+xmake build playback_integration_tests
+xmake run playback_integration_tests
 ```
 
 Xmake stages all packaged output under `<builddir>/bin/`, leaving the source tree's `bin/` untouched. All `bin/` paths below are relative to the build directory selected with `xmake f -o <builddir>`.
@@ -64,22 +67,32 @@ The experimental universal Android ARM64 build compiles a single `libplayback_an
 - Android NDK (`r28+`)
 - CMake `>= 3.22`
 - Ninja
+- Python 3
+- Set `ANDROID_NDK_HOME` to the NDK root. Build the static ARM64 FFmpeg libraries before configuring CMake, or point `PLAYBACK_ANDROID_FFMPEG_DIR` at an existing prefix containing `include/` and `lib/`.
 
 ### Configure and Build
 
 ```bash
+bash scripts/build_ffmpeg_android.sh --ndk "$ANDROID_NDK_HOME" --prefix "$PWD/build-android-ffmpeg" --api 26
+
 cmake -S android -B build-android -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-26 \
+  -DPLAYBACK_ANDROID_FFMPEG_DIR="$PWD/build-android-ffmpeg" \
+  -DPLAYBACK_BUILD_TESTS=ON \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build-android --target playback_android playback_android_levipack -j
+cmake --build build-android --target playback_android_unit_tests playback_android_integration_tests -j
+python3 scripts/verify_levipack.py build-android/playback-android-0.5.0-arm64-v8a.levipack --expected-version 0.5.0 --require-stripped
 ```
+
+Run both test executables on an ARM64 Android device or emulator. The verifier checks the archive and version; omit `--require-stripped` if you disabled `PLAYBACK_STRIP_LEVIPACK`.
 
 The build stages `manifest.json`, `libplayback_android.so`, `fonts/lucide.ttf`, `lang/*.json`, and `resources/` into the universal package at:
 
-- `build-android/playback-android-<version>-arm64-v8a.levipack`
+- `build-android/playback-android-0.5.0-arm64-v8a.levipack`
 
 ### Dependencies and Optional Overrides
 
@@ -104,6 +117,6 @@ Before publishing a unified release, keep these files and checks aligned:
 - Release badges, compatibility tables, installation commands, and compatibility notes in the bilingual documentation (`README.md`, `README_ZH.md`, `docs/getting-started.md`, `docs/getting-started.zh-CN.md`, `docs/building.md`, and `docs/building.zh-CN.md`).
 - Header and module version arrays in `resources/manifest.json` only when the resource pack itself changes semantically.
 
-External schema fields such as Tooth `format_version`, resource-pack `format_version`, and VS Code configuration versions are not Playback release versions and must not be changed as part of a version bump.
+External schema fields such as Tooth `format_version`, resource-pack `format_version` are not Playback release versions and must not be changed as part of a version bump.
 
 Before submitting changes, follow the formatting and validation requirements in [CONTRIBUTING.md](../CONTRIBUTING.md).
