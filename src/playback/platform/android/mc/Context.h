@@ -167,6 +167,6 @@ void                  publishLevel(void*, void*, uint64_t);
 bool                  audioCaptureAvailable();
 bool                  memoryAudioAvailable();
 bool                  spatialAudioAvailable();
-void                  restorePresentation(Context&);
+void                  restorePresentation(Context&, bool dimensionChangeOnly = false);
 void                  completeNativeScene(Context&);
 } // namespace playback::game

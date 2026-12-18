@@ -114,6 +114,26 @@ using Listener = int (*)(void*, int, Vector const*, Vector const*, Vector const*
 Listener listenerApi() {
     return reinterpret_cast<Listener>(dlsym(RTLD_DEFAULT, "FMOD_System_Set3DListenerAttributes"));
 }
+struct SpatialApi {
+    Set3DAttributes     setAttributes{};
+    Set3DMinMaxDistance setDistance{};
+
+    explicit operator bool() const noexcept { return setAttributes && setDistance; }
+};
+SpatialApi spatialApi() {
+    using platform::android::AndroidGameAnchors;
+    if (!listenerApi() || !dlsym(RTLD_DEFAULT, "FMOD_System_Get3DListenerAttributes")) return {};
+    return {
+        spatialFunction<Set3DAttributes>(
+            "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_",
+            &AndroidGameAnchors::fmodChannelSet3DAttributesPltVa
+        ),
+        spatialFunction<Set3DMinMaxDistance>(
+            "_ZN4FMOD5Sound19set3DMinMaxDistanceEff",
+            &AndroidGameAnchors::fmodSoundSet3DMinMaxDistancePltVa
+        )
+    };
+}
 Error busy() { return failure(ErrorCode::Busy, "audio", "Audio callbacks or native release pending"); }
 Error invalid(char const* name) { return failure(ErrorCode::InvalidArgument, name, "Invalid audio request"); }
 } // namespace
@@ -122,7 +142,6 @@ struct AudioState {
     platform::android::AndroidFmodGainStage gain;
     bool                                    gainActive{};
     std::vector<Voice>                      voices;
-    AudioListenerData                       listener;
 };
 namespace {
 AudioState& state(Context& c) {
@@ -153,16 +172,12 @@ bool audioCaptureAvailable() {
 }
 bool spatialAudioAvailable() {
     hooks::FmodCallScope call;
-    return call && listenerApi() && hooks::currentSystem();
+    return call && hooks::currentSystem() && spatialApi();
 }
 namespace audio {
 Status setListener(Context& c, AudioListenerData const& listener) {
     std::lock_guard lock(c.audioMutex);
-    auto&           a = state(c);
-    if (!listener.valid) {
-        a.listener = {};
-        return okStatus();
-    }
+    if (!listener.valid) return okStatus();
     if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
         return invalid("setListener");
     hooks::FmodCallScope call;
@@ -171,7 +186,6 @@ Status setListener(Context& c, AudioListenerData const& listener) {
     auto   lease = hooks::acquireCurrentSystemLease();
     Vector pos{listener.x, listener.y, listener.z};
     if (!lease || set(lease.system(), 0, &pos, nullptr, nullptr, nullptr) != FMOD_OK) return unavailable("setListener");
-    a.listener = listener;
     return okStatus();
 }
 Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
@@ -180,32 +194,19 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
         return invalid("playMemorySound");
     if (!memoryAudioAvailable()) return unavailable("playMemorySound");
     std::lock_guard      lock(c.audioMutex);
-    auto&                audioState = state(c);
-    auto&                voices     = audioState.voices;
+    auto&                voices = state(c).voices;
     hooks::FmodCallScope call;
     if (!call) return unavailable("playMemorySound");
-    Set3DAttributes     setAttributes{};
-    Set3DMinMaxDistance setDistance{};
-    Vector              position{}, velocity{};
-    float               minDistance{}, maxDistance{};
-    if (sound.is3D) {
-        using platform::android::AndroidGameAnchors;
-        setAttributes = spatialFunction<Set3DAttributes>(
-            "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_",
-            &AndroidGameAnchors::fmodChannelSet3DAttributesPltVa
-        );
-        setDistance = spatialFunction<Set3DMinMaxDistance>(
-            "_ZN4FMOD5Sound19set3DMinMaxDistanceEff",
-            &AndroidGameAnchors::fmodSoundSet3DMinMaxDistancePltVa
-        );
-        if (!setAttributes || !setDistance) return unavailable("playMemorySound");
+    // WorldDriver keeps is3D set even when it has already attenuated the volume in software.
+    auto const spatial = sound.is3D ? spatialApi() : SpatialApi{};
+    // Match the Windows playAt origin for memory events without emitter coordinates.
+    Vector const position{}, velocity{};
+    float        minDistance{}, maxDistance{};
+    if (spatial) {
         if (!std::isfinite(sound.minDistance) || !std::isfinite(sound.maxDistance)) return invalid("playMemorySound");
         minDistance = std::max(0.01f, sound.minDistance);
         maxDistance = std::max(minDistance + 0.01f, sound.maxDistance);
         if (maxDistance <= minDistance) return invalid("playMemorySound");
-        // Memory sound events carry no emitter coordinates. Start at the last known listener position.
-        auto const& listener = audioState.listener;
-        if (listener.valid) position = {listener.x, listener.y, listener.z};
     }
     if (voices.size() >= 64) {
         if (!retire(voices.front())) return busy();
@@ -217,14 +218,14 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
     FMOD_CREATESOUNDEXINFO info{};
     info.length = uint32_t(sound.bytes.size());
     auto mode = FMOD_OPENMEMORY | FMOD_CREATESAMPLE | FMOD_LOOP_OFF | FMOD_IGNORETAGS
-              | (sound.is3D ? FMOD_3D | FMOD_3D_LINEARROLLOFF : FMOD_2D);
+              | (spatial ? FMOD_3D | FMOD_3D_LINEARROLLOFF : FMOD_2D);
     Voice v{lease.system(), lease.generation(), nullptr, nullptr};
     if (api.createSound(v.system, reinterpret_cast<char const*>(sound.bytes.data()), mode, &info, &v.sound) || !v.sound)
         return unavailable("createSound");
-    if ((sound.is3D && setDistance(v.sound, minDistance, maxDistance))
+    if ((spatial && spatial.setDistance(v.sound, minDistance, maxDistance))
         || api.playSound(v.system, v.sound, nullptr, 1, &v.channel) || !v.channel
         || api.channelSetVolume(v.channel, sound.volume) || api.channelSetPitch(v.channel, sound.pitch)
-        || (sound.is3D && setAttributes(v.channel, &position, &velocity))
+        || (spatial && spatial.setAttributes(v.channel, &position, &velocity))
         || api.channelSetPaused(v.channel, 0)) {
         if (v.channel) api.channelStop(v.channel);
         if (api.soundRelease(v.sound)) voices.push_back(v);

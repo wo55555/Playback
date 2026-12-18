@@ -1292,7 +1292,8 @@ bool registrationAnchorsReady(Runtime const& rt) {
     using namespace platform::android::detail;
     auto const& a = rt.anchors();
     return a.hasDimensionManagerAnchors() && a.dimensionManagerFactoryOff >= 0 && definitionInsertReady(rt)
-        && a.dimensionManagerDefGroupOff >= 0
+        && a.dimensionManagerDefGroupOff > 0 && a.clientLevelGetDimensionSlot >= 0 && a.dimensionHeightRangeOff >= 0
+        && isCodePtrInImage(a.clientLevelGetDimensionVa, a)
         && isCodePtrInImage(a.dimensionManagerRegisterVa, a) && isCodePtrInImage(a.dimensionManagerRegisterFactoryVa, a);
 }
 void publishLevel(void* level, void* handler, uint64_t session) {
@@ -1470,27 +1471,33 @@ Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile con
 }
 Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
     return onGameThread(c, "registerDimension", g, [&](Runtime& rt) -> Status {
-        if (!validProfile(p) || p.dimensionId >= UINT16_MAX) return invalid("registerDimension");
-        if (!registrationAnchorsReady(rt)) return unavailable("registerDimension", "Registration anchors unresolved");
+        bool const vanilla = p.dimensionId >= 0 && p.dimensionId <= 2;
+        if ((!vanilla && !validProfile(p)) || p.dimensionId >= UINT16_MAX) return invalid("registerDimension");
         auto const& a = rt.anchors();
-        auto pointerAt = [](void* base, int32_t offset) -> void* {
-            if (!isSanePtr(base) || offset < 0 || offset % alignof(void*)) return nullptr;
-            auto address = mc::stripTag(reinterpret_cast<uintptr_t>(base)) + static_cast<uintptr_t>(offset);
-            void* value{};
-            return readProcessMemory(address, sizeof(value), &value) && isSanePtr(value) ? value : nullptr;
+        auto level = liveLevel(g);
+        if (&c != &activeContext() || !isSanePtr(level) || a.dimensionHeightRangeOff < 0 || a.clientLevelGetDimensionSlot < 0
+            || !isCodePtrInImage(a.clientLevelGetDimensionVa, a))
+            return unavailable("registerDimension", "Dimension lookup unavailable");
+        auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+            resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+        );
+        if (!lookup) return unavailable("registerDimension", "Dimension lookup unavailable");
+        auto verifyLive = [&](void* dimension) -> Status {
+            int16_t range[2]{};
+            if (!isSanePtr(dimension)
+                || !readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(dimension)) + a.dimensionHeightRangeOff,
+                                      sizeof(range), range))
+                return unavailable("registerDimension", "Live dimension unconfirmed");
+            if (range[0] != p.bounds.minY || range[1] != p.bounds.maxY)
+                return failure(ErrorCode::Rejected, "registerDimension", "Conflicting live dimension bounds");
+            return okStatus();
         };
-        auto owner   = pointerAt(liveLevel(g), a.levelDimensionMgrPtrOff);
-        auto manager = pointerAt(owner, a.levelDimensionMgrSubOff);
-        auto factory = pointerAt(manager, a.dimensionManagerFactoryOff);
-        auto table   = pointerAt(factory, 0);
-        uintptr_t groupHeader{};
-        if (!isSanePtr(manager)
-            || !readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(manager)) + a.dimensionManagerDefGroupOff,
-                                  sizeof(groupHeader), &groupHeader)
-            || !isValidVtable(reinterpret_cast<uintptr_t>(table), a)
-            || !isCodePtrInImage(reinterpret_cast<uintptr_t>(pointerAt(table, 0x20)), a))
-            return unavailable("registerDimension", "Dimension factory unavailable");
-
+        if (vanilla) {
+            constexpr char const* names[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
+            if (p.name != names[p.dimensionId] || p.generatorType != 1)
+                return failure(ErrorCode::Rejected, "registerDimension", "Conflicting vanilla dimension");
+            return verifyLive(lookup(level, p.dimensionId).ptr);
+        }
         std::vector<DimensionProfile> definitions;
         {
             std::lock_guard lock(c.mutex);
@@ -1507,20 +1514,55 @@ Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
             found = true;
         }
         if (!found) return failure(ErrorCode::Rejected, "registerDimension", "Definition not installed");
+        if (auto dimension = lookup(level, p.dimensionId); dimension.ptr) return verifyLive(dimension.ptr);
+        if (!registrationAnchorsReady(rt)) return unavailable("registerDimension", "Registration anchors unresolved");
+        auto pointerAt = [](void* base, int32_t offset) -> void* {
+            if (!isSanePtr(base) || offset < 0 || offset % alignof(void*)) return nullptr;
+            auto address = mc::stripTag(reinterpret_cast<uintptr_t>(base)) + static_cast<uintptr_t>(offset);
+            void* value{};
+            return readProcessMemory(address, sizeof(value), &value) && isSanePtr(value) ? value : nullptr;
+        };
+        auto owner   = pointerAt(level, a.levelDimensionMgrPtrOff);
+        auto manager = pointerAt(owner, a.levelDimensionMgrSubOff);
+        auto factory = pointerAt(manager, a.dimensionManagerFactoryOff);
+        auto table   = pointerAt(factory, 0);
+        if (!isValidVtable(reinterpret_cast<uintptr_t>(pointerAt(manager, 0)), a)
+            || !isValidVtable(reinterpret_cast<uintptr_t>(table), a)
+            || !isCodePtrInImage(reinterpret_cast<uintptr_t>(pointerAt(table, 0x20)), a))
+            return unavailable("registerDimension", "Dimension factory unavailable");
 
-        // The DimensionData handler already installed the definition. Only invoke the factory step once.
-        struct Registrations {
+        // Android's DimensionDataPacket handler populates the client definition group. Unlike Windows we have
+        // no direct name/ID store binding. Check the manager's embedded libc++ hash table separately.
+        struct GroupHeader {
+            void*  buckets;
+            size_t bucketCount;
+            void*  firstNode;
+            size_t size;
+        } header{};
+        auto group = mc::stripTag(reinterpret_cast<uintptr_t>(manager)) + a.dimensionManagerDefGroupOff;
+        if (group % alignof(GroupHeader) || !readProcessMemory(group, sizeof(header), &header)
+            || !isSanePtr(header.buckets) || !header.bucketCount || !isSanePtr(header.firstNode) || !header.size)
+            return unavailable("registerDimension", "Missing native dimension definitions");
+
+        // Custom dimensions may stay lazy until first entry. Cache only successful factory calls.
+        struct FactoryRegistrations {
             uint64_t generation{}, session{};
             void* manager{};
             std::unordered_map<int32_t, std::string> names;
         };
-        static thread_local Registrations registered;
-        if (registered.generation != g.generation || registered.session != g.sessionId || registered.manager != manager)
-            registered = {g.generation, g.sessionId, manager, {}};
-        auto [it, inserted] = registered.names.emplace(p.dimensionId, p.name);
-        if (!inserted) {
-            if (it->second != p.name) return failure(ErrorCode::Rejected, "registerDimension", "ID already registered");
-            return okStatus();
+        static FactoryRegistrations registered;
+        auto sameScope = [&] {
+            return registered.generation == g.generation && registered.session == g.sessionId && registered.manager == manager;
+        };
+        {
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session != g.sessionId || liveLevel(g) != level) return failed("registerDimension");
+            if (!sameScope()) registered = {g.generation, g.sessionId, manager, {}};
+            for (auto const& [id, name] : registered.names) {
+                if (id == p.dimensionId && name == p.name) return okStatus();
+                if (id == p.dimensionId || name == p.name)
+                    return failure(ErrorCode::Rejected, "registerDimension", "Conflicting factory registration");
+            }
         }
         try {
             using RegisterFactory = void (*)(void*, std::string const*, int32_t);
@@ -1528,8 +1570,16 @@ Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
                 manager, &p.name, p.dimensionId
             );
         } catch (...) {
-            registered.names.erase(p.dimensionId);
             return failure(ErrorCode::Rejected, "registerDimension", "Factory registration failed");
+        }
+        if (currentGuard(c) != g || liveLevel(g) != level) return failed("registerDimension");
+        if (auto dimension = lookup(level, p.dimensionId); dimension.ptr) {
+            if (auto status = verifyLive(dimension.ptr); !isOk(status)) return status;
+        }
+        {
+            std::lock_guard lock(c.mutex);
+            if (!sameScope() || c.observed.session != g.sessionId || liveLevel(g) != level) return failed("registerDimension");
+            registered.names.emplace(p.dimensionId, p.name);
         }
         return okStatus();
     });

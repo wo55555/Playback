@@ -1236,9 +1236,10 @@ bool AndroidGameRuntime::initialize() {
 
 bool AndroidGameRuntime::shutdown() {
     presentationHooks.closing = true;
-    if (presentationHooks.active && !isStopping() && !runOnGameThreadSync([] {
+    // Finish pending detach work while the game-thread gate and native receivers are still live.
+    if (!isStopping() && (presentationHooks.active || presentationHooks.restorePending) && !runOnGameThreadSync([] {
             game::restorePresentation(game::activeContext());
-            return !presentationHooks.active.load();
+            return !presentationHooks.active && !presentationHooks.restorePending;
         }))
         return false;
     // Fence new disables before the final game-thread restore. Once stopping is set, queued
@@ -1283,6 +1284,7 @@ bool AndroidGameRuntime::shutdown() {
                 return false;
             }
             std::scoped_lock lock(mBgfxResizeMutex, mTaskMutex);
+            if (presentationHooks.active || presentationHooks.restorePending) return false;
             if (hasPendingExportViewportRestore()) {
                 playback::log::warn(
                     game::activeContext(),
@@ -2064,6 +2066,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     bool const endSession = exitedWorldOrServer || leaveFinishedEdge;
     if ((prevInWorld && !inGame) || endSession) clearDimensionRuntime(endSession);
+    if (presentationHooks.restorePending) game::restorePresentation(game::activeContext());
     if (endSession) {
         if (exitedWorldOrServer) clearCapturedNetworkState();
         playback::log::info(
@@ -2577,6 +2580,7 @@ bool AndroidGameRuntime::setContainerKeepOpen(bool enable) {
     std::lock_guard lock(mContainerKeepOpenMutex);
     bool const      enabled = enable && installContainerKeepOpenLocked() && isContainerKeepOpenAvailable();
     mContainerKeepOpenEnabled.store(enabled, std::memory_order_release);
+    presentationHooks.previewEnabled = enabled;
     return enabled == enable;
 }
 
@@ -2629,6 +2633,7 @@ void AndroidGameRuntime::releaseContainerKeepOpen() {
 
 void AndroidGameRuntime::releaseContainerKeepOpenLocked() {
     mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+    presentationHooks.previewEnabled = false;
     mContainerKeepOpenHooked.store(false, std::memory_order_release);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHookOwner) {
@@ -3834,8 +3839,10 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.cameraRollBound            = input.hasCameraRollAnchors && hooks.setup && rt.isCameraRenderInstalled();
     input.hasFirstPersonHandsAnchors = anchors.hasFirstPersonHandsAnchors();
     input.firstPersonHandsBound      = input.hasFirstPersonHandsAnchors && hooks.hands;
-    input.hasObserverSkinHudAnchors  = anchors.hasObserverSkinHudAnchors();
-    input.observerSkinHudBound       = st.updateHooked && platform::android::detail::observerBindingsReady(anchors);
+    input.hasObserverSkinHudAnchors = anchors.hasObserverSkinHudAnchors() && anchors.hasActorEnumerationAnchors()
+                                   && anchors.hasItemInUseComponentAnchors() && anchors.levelGetRuntimeEntityVa != 0;
+    input.observerSkinHudBound = st.updateHooked && rt.hasActorEnumerationBinding() && input.hasObserverSkinHudAnchors
+                              && platform::android::detail::observerBindingsReady(anchors);
     input.particleTickHooked         = hooks.particle;
     input.particleAgingBound         = input.hasParticleAgingAnchors && input.particleTickHooked;
     input.particleAgingReady         = input.particleAgingBound && input.initialized && !input.stopping;
@@ -4241,7 +4248,8 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
 }
 void dispatchSessionChanged(game::Context& c, game::SessionState const& state) {
     if (state.guard != game::currentGuard(c)) return;
-    if (c.presentationGuard && *c.presentationGuard != state.guard) game::restorePresentation(c);
+    if (c.presentationGuard && *c.presentationGuard != state.guard)
+        game::restorePresentation(c, /*dimensionChangeOnly=*/true);
     decltype(c.leases)                expired;
     std::function<void(game::Status)> cancelled;
     {

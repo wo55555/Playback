@@ -1190,12 +1190,58 @@ void resolveObserverSkin(ResolveContext& ctx, Addresses const& refs, uintptr_t h
     out.playerSkinOff = off;
 }
 
+bool readsReg3(uint32_t w) {
+    bool const rt = (w & 31u) == 3, rn = ((w >> 5) & 31u) == 3;
+    bool const rm = ((w >> 16) & 31u) == 3, second = ((w >> 10) & 31u) == 3;
+    if (auto br = decBrBlr(w); br && br->rn == 3) return true;
+    if ((w & 0x7c000000u) == 0x34000000u) return rt; // CBZ/CBNZ, TBZ/TBNZ
+    if ((w & 0x1c000000u) == 0x10000000u) {
+        switch ((w >> 23) & 7u) {
+        case 0: case 1: return false; // ADR/ADRP
+        case 5: return rt && ((w >> 29) & 3u) == 3; // MOVK preserves other bits
+        case 6: return rn || (rt && ((w >> 29) & 3u) == 1); // BFM merges into Rd
+        case 7: return rn || rm; // EXTR
+        default: return rn;
+        }
+    }
+    if ((w & 0x0e000000u) == 0x0a000000u) {
+        if ((w & 0x1fe00800u) == 0x1a400800u || (w & 0x5fe00000u) == 0x5ac00000u)
+            return rn; // conditional compare immediate or one-source operation
+        return rn || rm || ((w & 0x1f000000u) == 0x1b000000u && second);
+    }
+    bool const integer = !(w & 0x04000000u), store = !(w & 0x00400000u);
+    if ((w & 0x3f200000u) == 0x08000000u) return rn || (store && rt); // single exclusive or ordered
+    if ((w & 0xbfa00000u) == 0x88200000u) return rn || (store && (rt || second)); // pair exclusive
+    if ((w & 0x3a000000u) == 0x28000000u) return rn || (integer && store && (rt || second));
+    if ((w & 0x3a000000u) == 0x38000000u)
+        return rn || (integer && !(w & 0x00c00000u) && rt) || ((w & 0x01200c00u) == 0x00200800u && rm);
+    return false;
+}
+
+bool overwritesReg3(uint32_t w) {
+    bool const rd = (w & 31u) == 3;
+    if ((w & 0x3e400000u) == 0x28400000u) return rd || ((w >> 10) & 31u) == 3; // LDP
+    if (!rd) return false;
+    if ((w & 0x1c000000u) == 0x10000000u) return true;
+    if ((w & 0x0e000000u) == 0x0a000000u) return (w & 0x1fe00000u) != 0x1a400000u; // exclude CCMP/CCMN
+    if ((w & 0x3f000000u) == 0x18000000u) return (w >> 30) != 3; // literal load, exclude PRFM
+    if ((w & 0x3e000000u) != 0x38000000u) return false;
+    auto const opc = (w >> 22) & 3u;
+    return opc == 1 || (opc >= 2 && (w >> 30) != 3); // integer loads, including sign extension
+}
+
 // Require both the integer slot and the ItemStack reference to be consumed as arguments.
-bool inventorySetter(RuntimeImage const& img, uintptr_t fn) {
+bool inventorySetter(RuntimeImage const& img, uintptr_t fn, bool suppliesW3 = false) {
     auto const [size, p, n] = img.getFuncInsns(fn, 48);
-    bool slot = false, item = false;
+    bool slot = false, item = false, incomingW3 = !suppliesW3;
     for (size_t i = 0; i < n; ++i) {
-        if (auto mv = decMovWReg(p[i]); mv && mv->src == 1 && mv->dst >= 19 && mv->dst <= 28) slot = true;
+        auto const w = p[i];
+        auto const mvW = decMovWReg(w);
+        if (incomingW3) {
+            if (readsReg3(w)) return false;
+            if (overwritesReg3(w)) incomingW3 = false;
+        }
+        if (mvW && mvW->src == 1 && mvW->dst >= 19 && mvW->dst <= 28) slot = true;
         if (auto mv = decMovXReg(p[i]); mv && mv->src == 2 && mv->dst >= 19 && mv->dst <= 28) item = true;
         if (auto ld = decLdrXUimm(p[i]); ld && ld->rn == 2) item = true;
         if ((p[i] & 0xffc003ffu) == 0x7100003fu || (p[i] & 0xffffffe0u) == 0x93407c20u) slot = true;
@@ -1359,35 +1405,34 @@ void resolveInventory(ResolveContext& ctx, uintptr_t handler, Addresses const& s
     }
     if (getters.size() != 1) return;
     out.inventoryGetItemSlot = *getters.begin();
+    // Only a verified forwarding overload may supply forceBalance to a setter that reads w3.
+    auto const forwardsWithW3 = [&](int setSlot) {
+        if (!ctx.concreteEntry(slots[setSlot - 1])) return false;
+        auto const [thunkSize, thunkCode, thunkCount] = img.getFuncInsns(slots[setSlot - 1], 8);
+        if (thunkSize > 0x20) return false;
+        int vtableReg = -1, targetReg = -1;
+        bool defaultArg = false;
+        for (size_t i = 0; i < thunkCount; ++i) {
+            auto const w = thunkCode[i];
+            if (auto br = decBrBlr(w)) return !br->isBlr && br->rn == targetReg && defaultArg;
+            if (w == 0x2a1f03e3u || (w & 0xff80001fu) == 0x52800003u || decMovWImm1(w) == 3) {
+                defaultArg = true;
+                continue;
+            }
+            auto const ld = decLdrXUimm(w);
+            if (!ld || ld->rt < 4 || ld->rt == 31 || targetReg >= 0) return false;
+            if (vtableReg < 0 && ld->rn == 0 && ld->off == 0) vtableReg = ld->rt;
+            else if (ld->rn == vtableReg && ld->off == setSlot * 8) targetReg = ld->rt;
+            else return false;
+        }
+        return false;
+    };
     for (int slot = std::max(10, out.inventoryGetItemSlot + 1); slot <= 18 && size_t(slot) < slots.size(); ++slot) {
-        if (ctx.concreteEntry(slots[slot]) && inventorySetter(img, slots[slot])) setters.insert(slot);
+        if (!ctx.concreteEntry(slots[slot])) continue;
+        bool const forwarded = forwardsWithW3(slot);
+        if (inventorySetter(img, slots[slot], forwarded)) setters.insert(forwarded ? slot - 1 : slot);
     }
-    if (setters.size() != 1) return;
-    int const setSlot = *setters.begin();
-    out.inventorySetItemSlot = setSlot;
-
-    // The three-argument overload may supply forceBalance in w3 and tail-call the detected setter.
-    if (setSlot <= 0 || !ctx.concreteEntry(slots[setSlot - 1])) return;
-    auto const [thunkSize, thunkCode, thunkCount] = img.getFuncInsns(slots[setSlot - 1], 8);
-    if (thunkSize > 0x20) return;
-    int vtableReg = -1, targetReg = -1;
-    bool defaultArg = false;
-    for (size_t i = 0; i < thunkCount; ++i) {
-        auto const w = thunkCode[i];
-        if (auto br = decBrBlr(w)) {
-            if (!br->isBlr && br->rn == targetReg && defaultArg) out.inventorySetItemSlot = setSlot - 1;
-            break;
-        }
-        if (decMovWWzr(w) == 3 || w == 0x52800003u || decMovWImm1(w) == 3) {
-            defaultArg = true;
-            continue;
-        }
-        auto const ld = decLdrXUimm(w);
-        if (!ld || ld->rt < 4 || ld->rt == 31) break;
-        if (vtableReg < 0 && ld->rn == 0 && ld->off == 0) vtableReg = ld->rt;
-        else if (ld->rn == vtableReg && ld->off == setSlot * 8) targetReg = ld->rt;
-        else break;
-    }
+    if (setters.size() == 1) out.inventorySetItemSlot = *setters.begin();
 }
 
 bool loadsHash(uint32_t const* p, size_t n, size_t i, uint32_t hash) {

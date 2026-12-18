@@ -33,7 +33,7 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     auto        top    = reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.matrixStackGetTopVa));
     auto*       matrix = static_cast<float*>(top(camera));
     if (!isSanePtr(matrix)) return;
-    float const angle = degrees * core::camera::kRadiansPerDegree;
+    float const angle = -degrees * core::camera::kRadiansPerDegree;
     float const c = std::cos(angle), s = std::sin(angle);
     // Left multiply each column, including translation, by the view-space rotation.
     for (int i = 0; i < 16; i += 4) {

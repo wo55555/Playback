@@ -2,9 +2,14 @@
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include <algorithm>
+#include <android/log.h>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 
 namespace playback::platform::android::detail {
 bool shouldRenderHandsDetour(void* self) {
@@ -16,6 +21,9 @@ bool shouldRenderHandsDetour(void* self) {
 
 bool observerBindingsReady(AndroidGameAnchors const& a) noexcept {
     return a.hasObserverSkinHudAnchors() && a.playerSetGameTypeSlot >= 0 && isValidVtable(a.vtableInventory, a)
+        && a.hasItemInUseComponentAnchors() && a.itemInUsePayloadOff == 0x50 && a.itemInUseStride == 0x10
+        && a.itemInUseItemOff == 0 && a.itemInUseDurationOff == 8 && isCodePtrInImage(a.ciGetLevelVa, a)
+        && a.levelGetRuntimeEntitySlot >= 0 && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)
         && isValidVtable(a.vtableLocalPlayer, a) && isValidVtable(a.vtableRemotePlayer, a)
         && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.levelFetchEntityVa, a)
         && isCodePtrInImage(a.playerGetSkinVa, a) && isCodePtrInImage(a.playerUpdateSkinVa, a)
@@ -156,20 +164,69 @@ struct SavedHud {
 // Game-thread only. Remember identities for comparison; re-resolve every native receiver before use.
 struct NativeBaseline {
     void *                             player{}, *weather{};
+    unsigned                           restoreAttempts{};
+    std::optional<int>                 perspective;
     float                              fog{};
     std::unique_ptr<ScopedMcSharedPtr> skin;
     std::unique_ptr<SavedHud>          hud;
+
+    void discardReplacedPlayer(void* live) {
+        if (!player || !live || player == live) return;
+        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding observer baseline: local player replaced");
+        player = nullptr;
+        skin.reset();
+        hud.reset();
+    }
+    void discardReplacedWeather(void* live) {
+        if (!weather || !live || weather == live) return;
+        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding fog baseline: weather receiver replaced");
+        weather = nullptr;
+    }
 };
 NativeBaseline& nativeBaseline() {
     static auto* saved = new NativeBaseline;
     return *saved;
 }
 
+struct Perspective {
+    void*                 options{};
+    OptionsSetViewPerspFn set{};
+    int                   original{};
+
+    bool resolve(Context& c, Anchors const& a, bool capture) {
+        auto ci = c.clientInstance.load();
+        if (!isSanePtr(ci) || a.ciOptionsOff < 0) return false;
+        options = readField<void*>(ci, a.ciOptionsOff);
+        if (!isSanePtr(options)) return false;
+        set = reinterpret_cast<OptionsSetViewPerspFn>(
+            resolveInstanceVtableFn(options, a.optionsSetPlayerViewPerspectiveSlot, a.optionsSetPlayerViewPerspectiveVa, a)
+        );
+        if (!set) return false;
+        if (!capture) return true;
+        auto get = resolveInstanceVtableFn(
+            options, a.optionsGetPlayerViewPerspectiveSlot, a.optionsGetPlayerViewPerspectiveVa, a
+        );
+        if (!get) return false;
+        original = reinterpret_cast<int (*)(void*)>(get)(options);
+        return original >= 0 && original <= 2;
+    }
+};
+
+void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a) {
+    auto ci = c.clientInstance.load();
+    if (!isSanePtr(ci) || guard.sessionId != c.levelSession.load()) return nullptr;
+    auto get = resolveInstanceVtableFn(ci, matches(ci, a.vtableClientInstance) ? a.ciGetLevelSlot : -1, a.ciGetLevelVa, a);
+    auto level = get ? reinterpret_cast<CiPtrFn>(get)(ci) : nullptr;
+    return isSanePtr(level) && level == c.level.load() ? level : nullptr;
+}
+
 bool mirrorObserver(Context& c, ObserverState const& o, Anchors const& a) {
     auto& saved = nativeBaseline();
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return true;
     auto player = localPlayer(c, a);
-    if (!player || (saved.player && saved.player != player)) return false;
+    if (!player) return false;
+    saved.discardReplacedPlayer(player);
+    if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return true;
     auto subject = o.mirrorHud || o.mirrorSkin ? subjectPlayer(c.level.load(), o, a) : nullptr;
     if ((o.mirrorHud || o.mirrorSkin) && !subject) return false;
     ScopedMcSharedPtr                  targetSkin{Runtime::RawSharedPtr{}};
@@ -237,7 +294,7 @@ Error invalid(char const* name) { return failure(ErrorCode::InvalidArgument, nam
 bool  needsBaseline(EnvironmentState const& e) {
     return e.rainLevel || e.lightningLevel || e.lockWeather || e.stopDaylightCycle || e.timeOfDay;
 }
-void environment(Runtime& rt, WorldGuard guard, EnvironmentState const& e, std::optional<WorldSample> const& baseline) {
+void environmentVisuals(EnvironmentState const& e) {
     auto rgb     = e.solidSkyColor.value_or(Vec3{});
     auto channel = [](float f) { return uint32_t(f * 255 + .5f); };
     visuals::setReplaySolidSky(
@@ -249,61 +306,128 @@ void environment(Runtime& rt, WorldGuard guard, EnvironmentState const& e, std::
     visuals::setReplayWorldTimeOverride(e.timeOfDay);
     presentationHooks.partialTick = e.partialTickOverride.value_or(-1.f);
     visuals::setReplayWorldEnvActive(needsBaseline(e) || e.solidSkyColor || e.disableFog || e.partialTickOverride);
-    if (!baseline || guard != currentGuard(activeContext())) return;
-    auto identity = rt.activeWorldIdentity();
-    auto ticks    = e.timeOfDay.value_or(static_cast<int32_t>(baseline->timeOfDay));
-    rt.applyWorldTimeAsync(ticks, {}, {guard.generation, guard.sessionId, identity.levelId, identity.worldName});
-    rt.setDaylightCycleStoppedAsync(
-        e.stopDaylightCycle || !baseline->daylightCycle,
-        {},
-        {guard.generation, guard.sessionId, identity.levelId, identity.worldName}
-    );
-    rt.pinWeatherAsync(
-        e.rainLevel.value_or(baseline->rainLevel),
-        e.lightningLevel.value_or(baseline->lightningLevel),
-        0,
-        false,
-        {},
-        {guard.generation, guard.sessionId, identity.levelId, identity.worldName}
-    );
 }
+
+// Apply and restore inline so a queued override cannot outlive its baseline.
+bool writeEnvironment(Context& c, WorldGuard guard, EnvironmentState const& e, WorldSample const& baseline) {
+    auto& rt = runtime();
+    if (!rt.isOnGameThread() || !rt.isInWorld() || guard != currentGuard(c) || rt.isDimensionTransitionScreenVisible())
+        return false;
+    auto const& a = rt.anchors();
+    auto level = presentationLevel(c, guard, a);
+    if (!level || !a.hasWorldTimeHooks() || !platform::android::timeManagerReady(level, a.levelTimeManagerOff)
+        || a.weatherRainTargetOff < 0 || a.weatherLightningTargetOff < 0) return false;
+    auto setTime = resolveInstanceVtableFn(level, matches(level, a.vtableLevel) ? a.levelSetTimeSlot : -1, a.levelSetTimeVa, a);
+    auto weather = liveWeather(level, guard.dimensionId, a);
+    if (!setTime || !weather) return false;
+    auto stop = isCodePtrInImage(a.worldClockSetStoppedVa, a)
+                  ? reinterpret_cast<platform::android::SetWorldClockStoppedFn>(mc::stripTag(a.worldClockSetStoppedVa))
+                  : nullptr;
+    if (!platform::android::setDaylightCycleStoppedInLevel(
+            level, a.levelTimeManagerOff, a.tickTimeManagerClockCtrlOff, a.tickTimeManagerClockRegistryOff,
+            a.worldClockRegistryKeysOff, a.worldClockRegistryValuesOff, a.worldClockStoppedFlagOff, stop,
+            e.stopDaylightCycle || !baseline.daylightCycle
+        )) return false;
+    reinterpret_cast<LevelSetTimeFn>(setTime)(level, e.timeOfDay.value_or(static_cast<int32_t>(baseline.timeOfDay)));
+    writeField(weather, a.weatherRainTargetOff, e.rainLevel.value_or(baseline.rainLevel));
+    writeField(weather, a.weatherLightningTargetOff, e.lightningLevel.value_or(baseline.lightningLevel));
+    return true;
+}
+// Multiple detach callers can join the same restoration, including later game-tick retries.
+struct RestoreFence {
+    std::mutex              mutex;
+    std::condition_variable done;
+    uint64_t                completed{};
+};
 } // namespace
-void restorePresentation(Context& c) {
+void restorePresentation(Context& c, bool dimensionChangeOnly) {
     using namespace platform::android::detail;
     auto& rt = runtime();
+    static auto* fence = new RestoreFence;
     if (!rt.isOnGameThread() && &c == &activeContext()) {
-        // The singleton context survives callback teardown. Native owners must
-        // also be released on the game thread; shutdown drains this path first.
-        if (presentationHooks.active && !rt.isStopping())
-            rt.enqueueGameThreadCallback([] { restorePresentation(activeContext()); });
+        using namespace std::chrono;
+        auto const deadline = steady_clock::now() + milliseconds(500);
+        std::unique_lock lock(fence->mutex);
+        if (!presentationHooks.active || rt.isStopping()) return;
+        auto const completed = fence->completed;
+        if (!presentationHooks.restorePending.exchange(true)) {
+            lock.unlock();
+            rt.enqueueGameThreadCallback([] {
+                if (presentationHooks.restorePending) restorePresentation(activeContext());
+            });
+            lock.lock();
+        }
+        while (completed == fence->completed && !rt.isStopping() && steady_clock::now() < deadline) {
+            fence->done.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(10)));
+        }
         return;
     }
-    if (!c.presentationGuard) return;
-    presentationHooks.reset();
-    auto const guard = *c.presentationGuard;
-    if (rt.isOnGameThread() && (nativeBaseline().player || nativeBaseline().weather)
-        && guard.sessionId == rt.worldSessionId() && guard.sessionId == c.levelSession.load()) {
-        auto const& a     = rt.anchors();
-        auto        ci    = c.clientInstance.load();
-        auto        level = isSanePtr(ci) && isCodePtrInImage(a.ciGetLevelVa, a)
-                              ? reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci)
-                              : nullptr;
-        if (isSanePtr(level) && level == c.level.load()) {
-            (void)mirrorObserver(c, {}, a);
-            if (nativeBaseline().weather) applyFog(liveWeather(level, guard.dimensionId, a), false, a);
+    auto finish = [&] {
+        if (&c != &activeContext()) return;
+        std::lock_guard lock(fence->mutex);
+        presentationHooks.restorePending = false;
+        presentationHooks.active = false;
+        ++fence->completed;
+        fence->done.notify_all();
+    };
+    if (!c.presentationGuard) return finish();
+    auto guard = *c.presentationGuard;
+    auto& saved = nativeBaseline();
+    auto const& a = rt.anchors();
+    bool const sameSession = rt.isOnGameThread() && guard.generation == c.generation
+                          && guard.sessionId == rt.worldSessionId() && !rt.isStopping();
+    if (sameSession && rt.isInWorld()) {
+        auto const current = currentGuard(c);
+        if (current.sessionId == guard.sessionId && current.dimensionId != guard.dimensionId) {
+            // Only fog belongs to the outgoing dimension. Keep the original session baselines.
+            saved.weather = nullptr;
+            c.presentationGuard = guard = current;
+            if (dimensionChangeOnly && !presentationHooks.restorePending && !presentationHooks.closing) return;
         }
     }
-    nativeBaseline() = {};
+    presentationHooks.reset();
+    bool pending = false;
+    if (sameSession && (saved.player || saved.weather)) {
+        auto level = presentationLevel(c, guard, a);
+        if (saved.player && (!level || !mirrorObserver(c, {}, a))) pending = true;
+        if (saved.weather) {
+            auto weather = level ? liveWeather(level, guard.dimensionId, a) : nullptr;
+            saved.discardReplacedWeather(weather);
+            if (!weather) pending = true;
+            else if (saved.weather) applyFog(weather, false, a);
+        }
+    }
     rt.clearCameraOverride();
     rt.clearEntityVisibility();
     rt.setForceHideHud(c.baselineHud);
-    if (c.presentation.camera.thirdPerson) rt.setThirdPerson(false);
-    if (c.presentation.visibility.screenPreview) (void)rt.setContainerKeepOpen(c.baselinePreview);
-    environment(rt, *c.presentationGuard, {}, c.baseline);
+    if (saved.perspective && rt.isOnGameThread()) {
+        Perspective perspective;
+        if (perspective.resolve(c, a, false)) {
+            perspective.set(perspective.options, *saved.perspective);
+            saved.perspective.reset();
+        } else pending = true;
+    }
+    if (c.presentation.visibility.screenPreview) {
+        if (rt.setContainerKeepOpen(c.baselinePreview)) c.presentation.visibility.screenPreview = false;
+        else pending = true;
+    }
+    environmentVisuals({});
+    if (sameSession && c.baseline) {
+        if (writeEnvironment(c, guard, {}, *c.baseline)) c.baseline.reset();
+        else pending = true;
+    }
+    // All unresolved receivers share one budget for this restoration.
+    if (pending && sameSession && !presentationHooks.closing && rt.isInWorld() && ++saved.restoreAttempts < 3) {
+        presentationHooks.restorePending = true;
+        return;
+    }
+    if (pending || saved.player || saved.weather || c.baseline)
+        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding unresolved presentation baselines after teardown or retry limit");
+    saved = {};
     c.presentationGuard.reset();
     c.presentation = {};
     c.baseline.reset();
-    presentationHooks.active = false;
+    finish();
 }
 namespace view {
 Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
@@ -315,7 +439,11 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         auto const& scene  = v.scene;
         auto const& a      = rt.anchors();
         if (presentationHooks.closing) return unavailable("applyPresentation", "Runtime shutting down");
-        if (c.presentationGuard && *c.presentationGuard != g) restorePresentation(c);
+        if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g)) {
+            restorePresentation(c);
+            if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g))
+                return unavailable("applyPresentation", "Presentation restore pending");
+        }
         if (camera.mode != CameraMode::NativeFree && !camera.pose) return invalid("camera.pose");
         if (camera.pose) {
             auto const& pose = *camera.pose;
@@ -330,7 +458,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             && g.sessionId != c.levelSession.load())
             return unavailable("applyPresentation", "Level changed");
         if (mirror && !o.subjectActorId && !o.followedRuntimeId) return invalid("observerSkinHud");
-        if (mirror && !observerBindingsReady(a)) return unavailable("observerSkinHud");
+        if (mirror && (!rt.hasActorEnumerationBinding() || !observerBindingsReady(a))) return unavailable("observerSkinHud");
         if (!v.firstPersonHandsVisible && !presentationHooks.hands) return unavailable("firstPersonHands");
         if (v.pauseParticleAging && !presentationHooks.particle) return unavailable("particleAging");
         if (v.hideSubject && !o.subjectActorId) return invalid("hideSubject");
@@ -355,6 +483,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
             && !v.pauseParticleAging) {
             restorePresentation(c);
+            if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
             return okStatus();
         }
         core::replay::EntityVisibilityState visibility{
@@ -392,18 +521,26 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         } applying{c};
         presentationHooks.active = true;
         if (presentationHooks.closing) return unavailable("applyPresentation", "Runtime shutting down");
-        auto weather =
-            e.disableFog || nativeBaseline().weather ? liveWeather(c.level.load(), g.dimensionId, a) : nullptr;
-        if ((e.disableFog || nativeBaseline().weather)
-            && (!weather || !std::isfinite(readField<float>(weather, a.weatherFogLevelOff))))
+        auto& saved = nativeBaseline();
+        auto weather = e.disableFog || saved.weather ? liveWeather(c.level.load(), g.dimensionId, a) : nullptr;
+        saved.discardReplacedWeather(weather);
+        if ((e.disableFog || saved.weather) && (!weather || !std::isfinite(readField<float>(weather, a.weatherFogLevelOff)))) {
+            if (!e.disableFog && saved.weather) presentationHooks.restorePending = true;
             return unavailable("disableFog");
-        auto oldPreview = c.presentation.visibility.screenPreview;
-        if (oldPreview != v.screenPreview && !rt.setContainerKeepOpen(v.screenPreview)) {
+        }
+        Perspective perspective;
+        bool const changePerspective = camera.thirdPerson != saved.perspective.has_value();
+        if (changePerspective && !perspective.resolve(c, a, camera.thirdPerson)) return unavailable("perspective");
+        bool const changePreview = c.presentation.visibility.screenPreview != v.screenPreview;
+        bool const oldPreview = presentationHooks.previewEnabled.load();
+        if (changePreview && v.screenPreview) c.baselinePreview = oldPreview;
+        if (changePreview && !rt.setContainerKeepOpen(v.screenPreview || c.baselinePreview)) {
             (void)rt.setContainerKeepOpen(oldPreview);
             return unavailable("screenPreview");
         }
         if (!mirrorObserver(c, o, a)) {
-            if (oldPreview != v.screenPreview) (void)rt.setContainerKeepOpen(oldPreview);
+            if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
+            if (!mirror && saved.player) presentationHooks.restorePending = true;
             return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
         }
         if (!c.presentationGuard) {
@@ -419,11 +556,20 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         presentationHooks.mHideFirstPersonHands = !v.firstPersonHandsVisible;
         presentationHooks.pauseParticles        = v.pauseParticleAging;
         applyFog(weather, e.disableFog, a);
-        if (camera.thirdPerson != c.presentation.camera.thirdPerson) rt.setThirdPerson(camera.thirdPerson);
+        if (changePerspective) {
+            if (camera.thirdPerson) saved.perspective = perspective.original;
+            perspective.set(perspective.options, camera.thirdPerson ? 1 : *saved.perspective);
+            if (!camera.thirdPerson) saved.perspective.reset();
+        }
         rt.setEntityVisibility(std::move(visibility));
         rt.setForceHideHud(v.hideHud || c.baselineHud);
         if (c.presentation.environment.timeOfDay && !e.timeOfDay) visuals::setReplayWorldEnvActive(false);
-        environment(rt, g, e, baseline);
+        if (baseline && !writeEnvironment(c, g, e, *baseline)) {
+            c.presentation = std::move(copy);
+            restorePresentation(c);
+            return unavailable("environment");
+        }
+        environmentVisuals(e);
         c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
         c.presentation = std::move(copy);
         return okStatus();

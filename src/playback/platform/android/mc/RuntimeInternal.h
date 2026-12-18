@@ -40,6 +40,7 @@ struct PresentationHooks {
     void *             setupOriginal{}, *handsOriginal{}, *renderLevelOriginal{}, *alphaOriginal{};
     std::atomic_bool   setup{}, hands{}, particle{}, frame{}, renderLevel{}, alpha{};
     std::atomic_bool   active{}, closing{};
+    std::atomic_bool   restorePending{}, previewEnabled{};
     std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
     std::atomic<float> roll{}, partialTick{-1.f};
 
@@ -495,8 +496,7 @@ using McTagOwner   = std::unique_ptr<void, McDestructor>;
 [[nodiscard]] McTagOwner readPersistentTag(AndroidGameAnchors const& a, std::string_view bytes);
 
 // Copies [address, address + bytes) without ever raising. process_vm_readv returns EFAULT for an
-// unmapped page instead of delivering SIGSEGV, which Breakpad would otherwise swallow while leaving
-// the game thread dead. A short or failed read is a miss, never a signal.
+// unmapped page instead of delivering SIGSEGV to the native crash handler. A short or failed read is a miss.
 [[nodiscard]] bool readProcessMemory(uintptr_t address, size_t bytes, void* out) noexcept;
 
 template <typename T>
