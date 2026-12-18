@@ -7,8 +7,10 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/game/System.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 #include "playback/utils/Log.h"
@@ -1266,6 +1268,32 @@ bool AndroidGameRuntime::unmountReplayResourcePacksLocked() {
 
 } // namespace playback::platform::android
 
+namespace playback::platform::android::mc {
+bool persistentChunkCodecReady(AndroidGameRuntime const& rt) {
+    auto const& a = rt.anchors();
+    return rt.isPacketCodecReady() && rt.mcDeleteFn() && detail::isValidVtable(a.vtableBinaryStream, a)
+        && detail::isValidVtable(a.vtableVarIntDataOutput, a);
+}
+bool persistentChunksBound(AndroidGameRuntime const& rt) {
+    auto const& a = rt.anchors();
+    return a.hasChunkSerializationAnchors() && detail::isCodePtrInImage(a.subChunkSerializeVa, a)
+        && game::columnStateReady(rt) && rt.hasWorldSnapshotBinding() && persistentChunkCodecReady(rt);
+}
+bool persistentBlockExtractionReady(AndroidGameRuntime const& rt) {
+    auto const& a = rt.anchors();
+    return a.hasPersistentNbtExtractAnchors() && detail::isCodePtrInImage(a.blockPaletteGetBlockVa, a)
+        && detail::isValidVtable(a.vtableCompoundTag, a)
+        && (detail::isCodePtrInImage(a.compoundTagWriteVa, a) || detail::isCodePtrInImage(a.nbtIoWriteVa, a))
+        && persistentChunkCodecReady(rt);
+}
+bool persistentItemExtractionReady(AndroidGameRuntime const& rt) {
+    auto const& a = rt.anchors();
+    return persistentBlockExtractionReady(rt) && game::itemRegistryReady(rt) && detail::hasPersistentNbtHooks(a)
+        && detail::isCodePtrInImage(a.itemStackBaseSaveVa, a) && detail::isCodePtrInImage(a.itemStackFromTagVa, a)
+        && detail::isCodePtrInImage(a.itemStackDtorVa, a);
+}
+} // namespace playback::platform::android::mc
+
 namespace playback::game {
 bool columnStateReady(Runtime const& rt) {
     using namespace platform::android::detail;
@@ -1682,6 +1710,27 @@ Status releaseColumn(Context& c, ColumnLease const& lease) {
     return okStatus();
 }
 namespace {
+struct PersistentOutput {
+    McBinaryStream     stream{};
+    McVarIntDataOutput output;
+    void*              freeFn;
+
+    explicit PersistentOutput(Runtime& rt)
+    : output{reinterpret_cast<void const*>(mc::stripTag(rt.anchors().vtableVarIntDataOutput)), &stream},
+      freeFn(rt.mcDeleteFn()) {
+        stream.vptr    = mc::stripTag(rt.anchors().vtableBinaryStream);
+        stream.mBuffer = &stream.mOwnedBuffer;
+    }
+    ~PersistentOutput() {
+        auto const& words = stream.mOwnedBuffer.words;
+        if ((words[0] & 1u) && isSaneAddr(words[2]))
+            reinterpret_cast<DeleteVoidFn>(freeFn)(reinterpret_cast<void*>(words[2]));
+    }
+    std::string take() {
+        if (stream.mHasOverflowed) return {};
+        return extractAndFreeMcPacketBuffer(stream.mOwnedBuffer, freeFn);
+    }
+};
 std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, SerializedColumn const& packets) {
     auto const& a = rt.anchors();
     auto level = core::protocol::parseLevelChunkPacket(packets.level.payload);
@@ -1721,15 +1770,8 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
                 data.heightMapBytes = entry.heightMap.bytes;
             }
             // Network palettes contain runtime IDs. Let the native persistent serializer write block NBT.
-            McBinaryStream stream{};
-            stream.vptr = mc::stripTag(a.vtableBinaryStream);
-            stream.mBuffer = &stream.mOwnedBuffer;
-            auto release = [free = reinterpret_cast<DeleteVoidFn>(rt.mcDeleteFn())](McBinaryStream* s) {
-                auto const& words = s->mOwnedBuffer.words;
-                if ((words[0] & 1u) && isSaneAddr(words[2])) free(reinterpret_cast<void*>(words[2]));
-            };
-            std::unique_ptr<McBinaryStream, decltype(release)> cleanup(&stream, release);
-            McVarIntDataOutput out{reinterpret_cast<void const*>(mc::stripTag(a.vtableVarIntDataOutput)), &stream};
+            PersistentOutput buffer(rt);
+            auto& out = buffer.output;
             if (!data.allAir) {
                 auto native = rt.getLevelChunkSubChunk(chunk, static_cast<int16_t>(y));
                 if (!isSanePtr(native)) return {};
@@ -1740,8 +1782,8 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
                 uint8_t const networkSaveContext = 1;
                 entities(chunk, &out, &pos, &networkSaveContext);
             }
-            if (stream.mHasOverflowed) return {};
-            data.serializedSubChunk = extractAndFreeMcPacketBuffer(stream.mOwnedBuffer, rt.mcDeleteFn());
+            if (buffer.stream.mHasOverflowed) return {};
+            data.serializedSubChunk = buffer.take();
             if (!data.allAir && data.serializedSubChunk.empty()) return {};
         }
     }
@@ -1751,7 +1793,8 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
 } // namespace
 Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
     return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
-        if (!rt.hasWorldSnapshotBinding()) return unavailable("serializeColumn");
+        if (persistent ? !mc::persistentChunksBound(rt) : !rt.hasWorldSnapshotBinding())
+            return unavailable("serializeColumn");
         auto pin = ready(c, g, key);
         if (auto e = errorOf(pin)) return *e;
         auto level = rt.serializeLiveLevelChunkPacket(g.dimensionId, key.first, key.second);
@@ -1778,7 +1821,9 @@ Status launchReplayWorld(Context& c, LaunchWorldRequest const& request) {
         if (!core::replay::isReplayWorldId(request.levelId) || request.initialDimensionId < 0
             || request.initialDimensionId > 2)
             return invalid("launchReplayWorld");
-        if (!rt.canLaunchReplayWorld() || request.usePersistentChunks) return unavailable("launchReplayWorld");
+        // Launch precedes the live Level; only the native bindings can be checked here.
+        if (!rt.canLaunchReplayWorld() || (request.usePersistentChunks && !mc::persistentChunksBound(rt)))
+            return unavailable("launchReplayWorld");
         auto progress = c.progress;
         {
             std::lock_guard lock(progress->mutex);
@@ -2071,13 +2116,278 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
         return packets;
     });
 }
-Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view) {
-    return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime&) -> Result<PersistentUpdates> {
-        if (id == ids::UpdateBlock || id == ids::UpdateBlockSynced || id == ids::UpdateSubChunkBlocks
-            || id == ids::MobArmorEquipment || id == ids::AddItemActor || id == ids::PlayerEquipment)
+namespace {
+struct BadUpdate {};
+struct UpdateReader {
+    std::string_view bytes;
+    std::string_view take(size_t n) {
+        if (n > bytes.size()) throw BadUpdate{};
+        auto value = bytes.substr(0, n);
+        bytes.remove_prefix(n);
+        return value;
+    }
+    template <class T> T fixed() {
+        T value;
+        std::memcpy(&value, take(sizeof(T)).data(), sizeof(T));
+        return value;
+    }
+    uint64_t wide() {
+        auto value = core::protocol::readVarUInt(bytes);
+        if (!value) throw BadUpdate{};
+        return *value;
+    }
+    uint32_t word() {
+        auto value = wide();
+        if (value > UINT32_MAX) throw BadUpdate{};
+        return static_cast<uint32_t>(value);
+    }
+    int32_t integer() {
+        auto value = word();
+        return static_cast<int32_t>((value >> 1) ^ (0u - (value & 1u)));
+    }
+};
+
+// VarIntDataOutput writes network NBT. The archive and StringByteInput use fixed-width little endian.
+template <class T> void appendFixed(std::string& out, T value) {
+    out.append(reinterpret_cast<char const*>(&value), sizeof(value));
+}
+void appendNbtString(std::string& out, std::string_view text) {
+    if (text.size() > UINT16_MAX) throw BadUpdate{};
+    appendFixed(out, static_cast<uint16_t>(text.size()));
+    out.append(text);
+}
+void transcodeTag(UpdateReader& in, std::string& out, uint8_t type, bool network, unsigned depth = 0) {
+    if (depth > 64) throw BadUpdate{};
+    auto string = [&] { appendNbtString(out, in.take(network ? in.word() : in.fixed<uint16_t>())); };
+    switch (type) {
+    case 1: out.append(in.take(1)); break;
+    case 2: out.append(in.take(2)); break;
+    case 3: appendFixed(out, network ? in.integer() : in.fixed<int32_t>()); break;
+    case 4: {
+        auto n = network ? in.wide() : in.fixed<uint64_t>();
+        appendFixed(out, network ? (n >> 1) ^ (uint64_t{0} - (n & 1u)) : n);
+        break;
+    }
+    case 5: out.append(in.take(4)); break;
+    case 6: out.append(in.take(8)); break;
+    case 8: string(); break;
+    case 7:
+    case 9:
+    case 11:
+    case 12: {
+        uint8_t child = type == 11 ? 3 : 4;
+        if (type == 9) {
+            child = in.fixed<uint8_t>();
+            if (child > 12) throw BadUpdate{};
+            appendFixed(out, child);
+        }
+        auto n = network ? in.integer() : in.fixed<int32_t>();
+        if (n < 0 || static_cast<size_t>(n) > in.bytes.size()) throw BadUpdate{};
+        appendFixed(out, n);
+        if (type == 7) out.append(in.take(n));
+        else for (int32_t i = 0; i < n; ++i) transcodeTag(in, out, child, network, depth + 1);
+        break;
+    }
+    case 10:
+        for (;;) {
+            auto child = in.fixed<uint8_t>();
+            appendFixed(out, child);
+            if (!child) break;
+            string();
+            transcodeTag(in, out, child, network, depth + 1);
+        }
+        break;
+    default: throw BadUpdate{};
+    }
+}
+void compoundHeader(UpdateReader& in, bool network) {
+    if (in.fixed<uint8_t>() != 10) throw BadUpdate{};
+    in.take(network ? in.word() : in.fixed<uint16_t>());
+}
+std::string saveCompound(Runtime& rt, void const* tag) {
+    auto const& a = rt.anchors();
+    if (!isSanePtr(tag) || mc::stripTag(readField<uintptr_t>(tag, 0)) != mc::stripTag(a.vtableCompoundTag))
+        return {};
+    PersistentOutput buffer(rt);
+    bool const bodyOnly = isCodePtrInImage(a.compoundTagWriteVa, a);
+    using Write = void (*)(void const*, McVarIntDataOutput*);
+    reinterpret_cast<Write>(mc::stripTag(bodyOnly ? a.compoundTagWriteVa : a.nbtIoWriteVa))(tag, &buffer.output);
+    auto bytes = buffer.take();
+    UpdateReader in{bytes};
+    if (!bodyOnly) compoundHeader(in, true);
+    std::string out("\x0a\x00\x00", 3);
+    transcodeTag(in, out, 10, true);
+    if (!in.bytes.empty()) return {};
+    return out;
+}
+std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
+    auto const& a = rt.anchors();
+    auto palette = readField<void*>(level, a.levelBlockPaletteOff);
+    if (!isSanePtr(palette)) return {};
+    using GetBlock = void const* (*)(void const*, uint32_t);
+    auto block = reinterpret_cast<GetBlock>(mc::stripTag(a.blockPaletteGetBlockVa))(palette, runtimeId);
+    if (!isSanePtr(block)) return {};
+    return saveCompound(rt, static_cast<uint8_t const*>(block) + a.blockSerializationIdOff);
+}
+
+// Equipment carries network IDs. Resolve names once per world, never retain a native registry or actor pointer.
+std::string_view itemName(Context& c, WorldGuard g, int32_t id) {
+    static thread_local WorldGuard cached{};
+    static thread_local std::unordered_map<int32_t, std::string> names;
+    if (cached != g || names.empty()) {
+        auto registry = serializeItemRegistry(c, g);
+        if (errorOf(registry)) return {};
+        UpdateReader in{std::get<std::string>(registry)};
+        std::unordered_map<int32_t, std::string> next;
+        std::string scratch;
+        for (auto n = in.word(); n; --n) {
+            auto name = in.take(in.word());
+            auto key = in.fixed<int16_t>();
+            in.take(1);
+            in.integer();
+            compoundHeader(in, true);
+            scratch.clear();
+            transcodeTag(in, scratch, 10, true);
+            next.emplace(key, name);
+        }
+        names.swap(next);
+        cached = g;
+    }
+    auto it = names.find(id);
+    return it == names.end() ? std::string_view{} : std::string_view{it->second};
+}
+
+// Reconstruct the descriptor from this packet, even if the actor has since changed equipment.
+std::string saveEquipment(Context& c, WorldGuard g, Runtime& rt, void* level, UpdateReader& in) {
+    auto id = in.integer();
+    if (!id) return {};
+    auto count = in.fixed<uint16_t>();
+    auto damage = in.word();
+    auto const hasStackNetworkId = in.fixed<uint8_t>();
+    if (hasStackNetworkId > 1) throw BadUpdate{};
+    if (hasStackNetworkId) in.integer(); // Stack network IDs are session-local.
+    auto blockId = in.integer();
+    UpdateReader extra{in.take(in.word())};
+    auto name = itemName(c, g, id);
+    if (name.empty() || !count || count > UINT8_MAX || damage > UINT16_MAX) throw BadUpdate{};
+    std::string bytes("\x0a\x00\x00", 3);
+    auto field = [&](uint8_t type, std::string_view key) {
+        appendFixed(bytes, type);
+        appendNbtString(bytes, key);
+    };
+    field(8, "Name");
+    appendNbtString(bytes, name);
+    field(1, "Count");
+    appendFixed(bytes, static_cast<uint8_t>(count));
+    field(2, "Damage");
+    appendFixed(bytes, static_cast<uint16_t>(damage));
+    if (blockId) {
+        auto block = saveBlock(rt, level, static_cast<uint32_t>(blockId));
+        if (block.size() < 4) throw BadUpdate{};
+        field(10, "Block");
+        bytes.append(block, 3);
+    }
+    auto marker = extra.fixed<uint16_t>();
+    if (marker) {
+        if (marker == UINT16_MAX && extra.fixed<uint8_t>() != 1) throw BadUpdate{};
+        compoundHeader(extra, false);
+        field(10, "tag");
+        transcodeTag(extra, bytes, 10, false);
+    }
+    for (auto key : {"CanPlaceOn", "CanDestroy"}) {
+        auto n = extra.fixed<uint32_t>();
+        if (!n) continue;
+        if (n > extra.bytes.size() / 2) throw BadUpdate{};
+        field(9, key);
+        appendFixed(bytes, uint8_t{8});
+        appendFixed(bytes, n);
+        while (n--) appendNbtString(bytes, extra.take(extra.fixed<uint16_t>()));
+    }
+    bytes.push_back('\0');
+    auto const& a = rt.anchors();
+    auto source = readPersistentTag(a, bytes);
+    if (!source) throw BadUpdate{};
+    using FromTag = McItemStackSret (*)(void const*);
+    using Save = McCompoundTagSret (*)(void const*, uint8_t const*);
+    auto stack = reinterpret_cast<FromTag>(mc::stripTag(a.itemStackFromTagVa))(source.get());
+    McTagOwner destroyStack(stack.bytes, reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa)));
+    if (!stack.bytes[0x23] || (!readField<void*>(stack.bytes, 8) && !stack.bytes[0x22])) throw BadUpdate{};
+    constexpr uint8_t clone = 2;
+    auto saved = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(stack.bytes, &clone);
+    if (!isSanePtr(saved.ptr)) throw BadUpdate{};
+    McTagOwner tag(saved.ptr, reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa)));
+    auto result = saveCompound(rt, tag.get());
+    if (result.empty()) throw BadUpdate{};
+    return result;
+}
+} // namespace
+
+Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
+    return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime& rt) -> Result<PersistentUpdates> {
+        bool const hand = id == ids::PlayerEquipment;
+        bool const equipment = hand || id == ids::MobArmorEquipment;
+        if (!equipment && id != ids::UpdateBlock && id != ids::UpdateBlockSynced && id != ids::UpdateSubChunkBlocks)
+            return PersistentUpdates{};
+        if (equipment ? !mc::persistentItemExtractionReady(rt) : !mc::persistentBlockExtractionReady(rt))
             return unavailable("readPersistentUpdates");
-        return PersistentUpdates{};
+        auto level = liveLevel(g);
+        if (!isSanePtr(level)) return failed("readPersistentUpdates");
+        UpdateReader in{payload};
+        PersistentUpdates out;
+        if (equipment) {
+            using Slot = core::format::PersistentItemSlotKind;
+            auto actor = in.wide();
+            auto emit = [&](Slot slot) {
+                auto& entry = out.items.emplace_back();
+                entry.actorRuntimeId = actor;
+                entry.slot = slot;
+                entry.itemNbt = saveEquipment(c, g, rt, level, in);
+                entry.wasNonEmpty = !entry.itemNbt.empty();
+            };
+            if (hand) {
+                if (in.bytes.size() < 4) throw BadUpdate{};
+                auto container = static_cast<uint8_t>(in.bytes.back());
+                if (container != 0 && container != 119) return out;
+                emit(container == 0 ? Slot::MainHand : Slot::Offhand);
+                in.take(3); // Inventory slot, hotbar slot, container ID.
+            } else {
+                for (auto slot : {Slot::ArmorHead, Slot::ArmorChest, Slot::ArmorLegs, Slot::ArmorFeet, Slot::ArmorBody})
+                    emit(slot);
+            }
+        } else {
+            bool const batch = id == ids::UpdateSubChunkBlocks;
+            bool const signedY = playback::game::system::protocolVersion(c) >= 944;
+            auto readBlock = [&](uint32_t layer) {
+                auto& entry = out.blocks.emplace_back();
+                entry.x = in.integer();
+                entry.y = signedY ? in.integer() : static_cast<int32_t>(in.word());
+                entry.z = in.integer();
+                auto runtimeId = in.word();
+                in.word(); // Update flags.
+                entry.layer = batch ? layer : in.word();
+                if (batch || id == ids::UpdateBlockSynced) {
+                    in.wide(); // Synchronised actor ID and transition type.
+                    in.wide();
+                }
+                entry.blockNbt = saveBlock(rt, level, runtimeId);
+                if (entry.blockNbt.empty()) throw BadUpdate{};
+            };
+            if (batch) {
+                for (int i = 0; i < 3; ++i) in.word(); // Subchunk origin.
+                for (uint32_t layer : {0u, 1u}) {
+                    auto n = in.word();
+                    if (n > 4096 || n > in.bytes.size() / 7) throw BadUpdate{};
+                    while (n--) readBlock(layer);
+                }
+            } else readBlock(0);
+        }
+        if (!in.bytes.empty()) return invalid("readPersistentUpdates");
+        return out;
     });
+} catch (BadUpdate const&) {
+    return invalid("readPersistentUpdates");
+} catch (...) {
+    return failed("readPersistentUpdates");
 }
 Status applyPersistentBlockUpdates(
     Context&                                                  c,

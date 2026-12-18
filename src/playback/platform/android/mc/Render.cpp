@@ -92,12 +92,25 @@ void completeNativeScene(Context& c) {
     std::optional<RenderWork> step;
     std::optional<Ticket>     capture;
     uint64_t                  frame{};
+    uint32_t                  renderWidth{}, renderHeight{};
+    Error                     stepError{};
+    auto&                     rt = runtime();
     {
         std::lock_guard lock(c.mutex);
         step = std::exchange(c.step, {});
         if (step) {
             ++c.renderCallbacks;
-            capture = step->sample.capture;
+            // Android advances time synchronously before publishing c.step. This native
+            // scene callback is its completion signal; there is no separate clock token.
+            if (!c.offline || step->id.generation != c.generation || c.renderGuard != currentGuard(c))
+                stepError = failure(ErrorCode::StaleSession, "renderSample", "World changed");
+            else if (!rt.isExportClockHooksInstalled() || rt.isStopping())
+                stepError = unavailable("renderSample", "Offline clock inactive");
+            else {
+                capture      = step->sample.capture;
+                renderWidth  = c.offline->width * c.offline->sampleCount;
+                renderHeight = c.offline->height * c.offline->sampleCount;
+            }
         }
         if (!capture)
             for (auto& [seq, work] : c.captures)
@@ -117,31 +130,47 @@ void completeNativeScene(Context& c) {
     bool submitted = true;
     if (capture) {
         // Both purposes use the pre-UI EGL readback. It is armed only by the native scene hook.
-        submitted = Overlay::instance().requestThumbnailRgba(frame, [&c, id = *capture](FrameCaptureReceipt r) {
-            finishCapture(c, id, std::move(r));
-        });
+        bool const exporting = step && step->sample.capture == capture;
+        submitted = Overlay::instance().requestThumbnailRgba(
+            frame,
+            [&c, id = *capture, exporting, renderWidth, renderHeight](FrameCaptureReceipt r) {
+                if (exporting && renderWidth && r.error.code == ErrorCode::None
+                    && (r.width != renderWidth || r.height != renderHeight))
+                    r.error = failure(ErrorCode::Failed, "requestFrameCapture", "Unexpected export framebuffer size");
+                finishCapture(c, id, std::move(r));
+            }
+        );
         if (!submitted) {
             std::lock_guard lock(c.mutex);
             if (auto it = c.captures.find(capture->sequence); it != c.captures.end()) it->second.submitted = false;
         }
     }
     if (!step) return;
-    runtime().finishOfflineRenderTime();
+    rt.finishOfflineRenderTime();
     RenderReceipt receipt;
     receipt.ticket            = step->id;
     receipt.frameIndex        = step->sample.frameIndex;
-    receipt.clockApplied      = true;
-    receipt.sceneSubmitted    = !step->sample.capture || (capture == step->sample.capture && submitted);
-    auto const transition     = runtime().readDimensionTransitionSnapshot();
-    receipt.uiStable          = !transition.loadingScreenVisible
-        && (!step->sample.forceFinishDimensionLoading || (transition.readyToRender && !transition.waitingForAck));
-    receipt.renderSizeChanged = runtime().isExportRenderSizeActive();
+    receipt.error             = std::move(stepError);
+    receipt.clockApplied      = receipt.error.code == ErrorCode::None;
+    receipt.sceneSubmitted    = receipt.clockApplied
+                             && (!step->sample.capture || (capture == step->sample.capture && submitted));
+    auto const transition     = rt.readDimensionTransitionSnapshot();
+    receipt.uiStable          = receipt.clockApplied && transition.readyToRender && transition.playerAvailable
+                             && transition.clientAvailable && !transition.loadingScreenVisible && !transition.waitingForAck;
+    receipt.renderSizeChanged = renderWidth && rt.isExportRenderSizeActive();
     auto metrics              = render::surfaceMetrics(c);
-    if (auto e = errorOf(metrics)) receipt.error = *e;
-    else receipt.surface = std::get<0>(metrics);
-    if (runtime().isRenderChunkHooksInstalled()) {
+    if (auto e = errorOf(metrics)) {
+        if (receipt.error.code == ErrorCode::None) receipt.error = *e;
+    } else {
+        receipt.surface = std::get<0>(metrics);
+        if (receipt.renderSizeChanged) {
+            receipt.surface.width  = renderWidth;
+            receipt.surface.height = renderHeight;
+        }
+    }
+    if (receipt.clockApplied && rt.isRenderChunkHooksInstalled()) {
         // Android exposes completed rebuilds only; the exporter tracks progress between samples.
-        receipt.chunks = ChunkSettleSample{.progressCounter = runtime().renderChunkRebuildCount()};
+        receipt.chunks = ChunkSettleSample{.progressCounter = rt.renderChunkRebuildCount()};
     }
     try {
         step->done(std::move(receipt));
@@ -176,17 +205,26 @@ Result<Ticket> requestFrameCapture(
         return pair.second.request.purpose == q.purpose;
     });
     if (n >= (exporting ? c.offline->capacity : 1)) return busy();
+    auto request = q;
+    if (exporting && c.offline->width) {
+        if (q.targetWidth && (q.targetWidth != c.offline->width || q.targetHeight != c.offline->height))
+            return invalid("requestFrameCapture");
+        request.targetWidth  = c.offline->width;
+        request.targetHeight = c.offline->height;
+    }
     auto id = c.ticket();
-    c.captures.emplace(id.sequence, CaptureWork{g, q, std::move(done)});
+    c.captures.emplace(id.sequence, CaptureWork{g, request, std::move(done)});
     return id;
 }
 Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const& settings) {
     return onGameThread(c, "beginOfflineRender", g, [&](Runtime& rt) -> Status {
+        auto const renderWidth  = uint64_t(settings.width) * settings.sampleCount;
+        auto const renderHeight = uint64_t(settings.height) * settings.sampleCount;
         if (!settings.capacity || !settings.sampleCount || bool(settings.width) != bool(settings.height)
-            || settings.width > 32768 || settings.height > 32768)
+            || (!settings.width && settings.sampleCount != 1) || renderWidth > 16384 || renderHeight > 16384)
             return invalid("beginOfflineRender");
-        if (&c != &activeContext() || !isOk(surfaceMetrics(c)) || settings.ecoMode)
-            return unavailable("beginOfflineRender");
+        // ecoMode is a desktop scheduling hint; Android accepts it without changing policy.
+        if (&c != &activeContext() || !isOk(surfaceMetrics(c))) return unavailable("beginOfflineRender");
         {
             std::lock_guard lock(c.mutex);
             if (c.offline || c.renderCallbacks) return busy();
@@ -194,7 +232,7 @@ Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const&
         bool install = !rt.isExportClockHooksInstalled();
         if (install && !rt.setExportClockHooksEnabled(true)) return unavailable("exportClock");
         if (!rt.isOfflineRenderClockAvailable()
-            || (settings.width && !rt.configureExportRenderSize(settings.width, settings.height))) {
+             || (renderWidth && !rt.configureExportRenderSize(uint32_t(renderWidth), uint32_t(renderHeight)))) {
             rt.restoreExportRenderSize();
             if (install) rt.setExportClockHooksEnabled(false);
             return unavailable("beginOfflineRender", "Clock or render size unavailable");
@@ -216,7 +254,7 @@ renderSample(Context& c, WorldGuard g, RenderSample const& sample, std::function
             || sample.deltaTicks < 0 || sample.wholeTicks < 0 || sample.pass > RenderPass::Capture
             || bool(sample.capture) != (sample.pass == RenderPass::Capture))
             return invalid("renderSample");
-        if (!isOk(surfaceMetrics(c))) return unavailable("renderSample");
+        if (!isOk(surfaceMetrics(c)) || !rt.isExportClockHooksInstalled()) return unavailable("renderSample");
         std::unique_lock lock(c.mutex);
         auto validate = [&]() -> std::optional<Error> {
             if (!c.offline || c.renderGuard != g) return unavailable("renderSample");

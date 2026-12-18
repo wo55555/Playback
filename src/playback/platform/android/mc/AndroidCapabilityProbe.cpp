@@ -185,7 +185,11 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         p.observerPoseBound,
         p.observerPosePrereqError);
     add(snapshot.cameraRoll, "cameraRoll", p.hasCameraRollAnchors, camera, p.cameraRollBound);
-    add(snapshot.hideParticles, "hideParticles", p.hasHideParticlesAnchors, entities, p.hideParticlesBound);
+    add(snapshot.hideParticles,
+        "hideParticles",
+        p.hasHideParticlesAnchors,
+        {p.particleRenderHooked, "particleRender"},
+        p.hideParticlesBound);
     add(snapshot.solidSky, "solidSky", p.hasSolidSkyAnchors, sky, p.solidSkyBound);
     add(snapshot.seekFreeze, "seekFreeze", p.hasSeekFreezeAnchors, freeze, p.seekFreezeBound, egl);
     add(snapshot.subjectHidden, "setSubjectHidden", p.hasEntityRenderAnchors, entities, p.subjectHiddenBound);

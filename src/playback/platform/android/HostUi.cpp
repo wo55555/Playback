@@ -4,6 +4,7 @@
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/game/System.h"
 #include "playback/platform/android/AndroidJniBridge.h"
+#include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/utils/Log.h"
 
@@ -54,8 +55,8 @@ core::ui::PlatformTraits traits() noexcept {
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,
         .exportsAtNativeSurfaceSize = false,
-        .supportsCameraRoll         = false,
-        .supportsHideParticles      = false,
+        .supportsCameraRoll         = platform::android::mc::cameraRollAvailable(),
+        .supportsHideParticles      = platform::android::mc::particleSuppressionAvailable(),
     };
 }
 

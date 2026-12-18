@@ -3754,6 +3754,25 @@ uintptr_t AndroidGameRuntime::onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_
 } // namespace playback::platform::android
 
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
+namespace playback::platform::android::mc {
+bool cameraRollAvailable() noexcept {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    auto const& rt = AndroidGameRuntime::instance();
+    // UI traits run on the render thread; avoid taking the runtime lifecycle mutex here.
+    if (rt.isStopping() || !detail::presentationHooks.setup || !rt.isCameraRenderInstalled()) return false;
+    auto const& a = rt.anchors();
+    return a.hasCameraRollAnchors() && a.cameraUpdateVa;
+#else
+    return false;
+#endif
+}
+
+bool particleSuppressionAvailable() noexcept {
+    // Wave U2.2 needs a dedicated particle-render skip hook. Entity rendering cannot suppress particles.
+    return false;
+}
+} // namespace playback::platform::android::mc
+
 namespace playback::game {
 namespace {
 const char* chunkPrerequisite(auto& rt) {
@@ -3800,6 +3819,9 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.hasLevel = rt.isInWorld() && rt.worldSessionId() && activeContext().levelSession == rt.worldSessionId()
                   && activeContext().level.load();
     input.hasColumnStateAnchors = input.readColumnStateBound = columnStateReady(rt);
+    input.hasPersistentChunkAnchors = anchors.hasChunkSerializationAnchors() && anchors.vtableBinaryStream;
+    input.persistentChunkCodecReady = mc::persistentChunkCodecReady(rt);
+    input.persistentChunksBound     = input.hasLevel && mc::persistentChunksBound(rt);
     input.hasItemRegistryAnchors = input.serializeItemRegistryBound = itemRegistryReady(rt);
     input.hasDefinitionInsertAnchors = definitionInsertReady(rt);
     input.hasRegistrationAnchors = registrationAnchorsReady(rt);
@@ -3819,8 +3841,9 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.nativeSpatialAudioReady = input.nativeSpatialAudioBound = spatialAudioAvailable();
     input.blockRaycastBound                                       = rt.hasBlockRaycastHooks();
     input.screenPreviewBound                                      = rt.hasScreenPreviewHooks();
-    input.hasHideParticlesAnchors                                 = anchors.hasEntityRenderHooks();
-    input.hideParticlesBound                                      = rt.isEntityRenderHooksInstalled();
+    input.hasHideParticlesAnchors = false;
+    input.particleRenderHooked    = false;
+    input.hideParticlesBound      = mc::particleSuppressionAvailable();
     input.packetCaptureReady                                      = rt.isPacketCaptureReady();
     input.packetCodecReady                                        = rt.isPacketCodecReady();
     input.packEmbeddingReady                                      = rt.isPackEmbeddingReady();
@@ -3836,7 +3859,7 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.hasParticleAgingAnchors                                 = anchors.particleEngineTickVa != 0;
     auto const& hooks                                             = platform::android::detail::presentationHooks;
     input.hasCameraRollAnchors       = anchors.hasCameraRollAnchors() && anchors.cameraUpdateVa != 0;
-    input.cameraRollBound            = input.hasCameraRollAnchors && hooks.setup && rt.isCameraRenderInstalled();
+    input.cameraRollBound            = mc::cameraRollAvailable();
     input.hasFirstPersonHandsAnchors = anchors.hasFirstPersonHandsAnchors();
     input.firstPersonHandsBound      = input.hasFirstPersonHandsAnchors && hooks.hands;
     input.hasObserverSkinHudAnchors = anchors.hasObserverSkinHudAnchors() && anchors.hasActorEnumerationAnchors()
@@ -3907,12 +3930,21 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
         input.observerPosePrereqError = "Observer transform unavailable";
     else if (!input.cameraPosHooked) input.observerPosePrereqError = "Camera render hooks unavailable";
     input.observerPoseBound     = input.observerPosePrereqError.empty();
-    // The native hooks apply replay NBT. They do not extract persistent NBT from recording packets.
+    PacketCaptureMode mode;
     {
         std::lock_guard lock(ctx.mutex);
-        bool const recording = ctx.mode == PacketCaptureMode::Recording || ctx.mode == PacketCaptureMode::Passive
-                            || ctx.mode == PacketCaptureMode::Paused;
-        input.persistentBlocksBound = input.persistentItemsBound = !recording;
+        mode = ctx.mode;
+    }
+    bool const recording = mode == PacketCaptureMode::Recording || mode == PacketCaptureMode::Passive
+                        || mode == PacketCaptureMode::Paused;
+    if (recording) {
+        input.hasPersistentBlockAnchors = input.hasPersistentItemAnchors = anchors.hasPersistentNbtExtractAnchors();
+        // WorldCapture requests both packet families whenever either flag is set.
+        bool const extract = mc::persistentItemExtractionReady(rt); // Includes the block palette and NBT writer.
+        input.persistentBlocksReady = input.persistentBlocksBound = extract;
+        input.persistentItemsReady = input.persistentItemsBound = extract;
+    } else {
+        input.persistentBlocksBound = input.persistentItemsBound = true;
     }
     input.solidSkyBound         = true;
     input.resourcePacksBound    = true;

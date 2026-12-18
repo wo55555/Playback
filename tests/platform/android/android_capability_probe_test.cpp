@@ -128,6 +128,7 @@ constexpr GateCase kHooks[] = {
     {&Input::seekFreezeHooked,           &Snapshot::seekFreeze,       "seekFreeze"                  },
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,       "mcUpdateGraphics"            },
     {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,    "entityRender3/5/6"           },
+    {&Input::particleRenderHooked,       &Snapshot::hideParticles,    "particleRender"              },
     {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud,  "containerKeepOpen"           },
     {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,      "fmod"                        },
     {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
@@ -278,6 +279,30 @@ TEST(AndroidCapabilityProbeTest, MissingHookIsNamedEvenForPartialInstallation) {
         EXPECT_FALSE(state.available);
         EXPECT_TRUE(state.reason.starts_with("Required hook not installed for " + state.primitive));
         EXPECT_TRUE(state.reason.find(item.name, state.reason.find('(')) != std::string::npos);
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, HideParticlesRequiresItsOwnRenderHook) {
+    auto input                       = readyInput();
+    input.entityRenderHooksInstalled = true;
+    input.particleRenderHooked       = false;
+    const auto entitiesOnly          = mc::evaluateAndroidCapabilities(input);
+    EXPECT_TRUE(entitiesOnly.snapshot.subjectHidden.available);
+    EXPECT_FALSE(entitiesOnly.snapshot.hideParticles.available);
+
+    input.particleRenderHooked = true;
+    EXPECT_TRUE(mc::evaluateAndroidCapabilities(input).snapshot.hideParticles.available);
+    input.entityRenderHooksInstalled = false;
+    EXPECT_TRUE(mc::evaluateAndroidCapabilities(input).snapshot.hideParticles.available);
+}
+
+TEST(AndroidCapabilityProbeTest, PersistentChunksRequireCodecAnchorsAndBinding) {
+    const auto ready = readyInput();
+    EXPECT_TRUE(mc::evaluateAndroidCapabilities(ready).snapshot.persistentChunks.available);
+    for (auto flag : {&Input::persistentChunkCodecReady, &Input::hasPersistentChunkAnchors, &Input::persistentChunksBound}) {
+        auto input  = ready;
+        input.*flag = false;
+        EXPECT_FALSE(mc::evaluateAndroidCapabilities(input).snapshot.persistentChunks.available);
     }
 }
 

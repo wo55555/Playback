@@ -8,7 +8,18 @@
 #include <string>
 #include <vector>
 
+namespace playback::platform::android {
+class AndroidGameRuntime;
+}
+
 namespace playback::platform::android::mc {
+
+[[nodiscard]] bool persistentChunkCodecReady(AndroidGameRuntime const&);
+[[nodiscard]] bool persistentChunksBound(AndroidGameRuntime const&);
+[[nodiscard]] bool persistentBlockExtractionReady(AndroidGameRuntime const&);
+[[nodiscard]] bool persistentItemExtractionReady(AndroidGameRuntime const&);
+[[nodiscard]] bool cameraRollAvailable() noexcept;
+[[nodiscard]] bool particleSuppressionAvailable() noexcept;
 
 enum class RefreshReason { Startup, WorldEnter, WorldLeave, DimensionChange, ResourcePackMount, Manual };
 
@@ -87,6 +98,7 @@ struct AndroidStartupProbeInput {
     bool seekFreezeHooked{false};
     bool mcUpdateGraphicsHooked{false};
     bool entityRenderHooksInstalled{false};
+    bool particleRenderHooked{false};
     bool containerKeepOpenAvailable{false};
     bool fmodHooksInstalled{false};
     bool exportClockHooksInstalled{false};
