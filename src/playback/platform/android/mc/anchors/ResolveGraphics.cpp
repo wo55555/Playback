@@ -442,6 +442,86 @@ void resolveGlExport(RuntimeImage const& img, AndroidGameAnchors& out, std::vect
     out.bgfxGlMsaaBackBufferFboOff      = gl.msaa;
 }
 
+// Permit entry hints and a frame record around the otherwise trivial setter.
+std::optional<int32_t> lowFreqSetterOffset(RuntimeImage const& img, uintptr_t fn) {
+    auto const [size, ins, count] = img.getFuncInsns(fn, 16u);
+    if (!ins || size > 16u * 4u) return std::nullopt;
+    std::optional<int32_t> offset;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = ins[i];
+        if (w == kInsnRet) return offset;
+        if ((w & 0xFFFFF01Fu) == 0xD503201Fu) continue; // HINT (including BTI/PAC)
+        if ((w & 0xFFC003FFu) == 0xD10003FFu || (w & 0xFFC003FFu) == 0x910003FFu
+            || (w & 0xFFC003FFu) == 0x910003FDu) continue; // sub/add sp or set fp
+        if ((w & 0xFE407FFFu) == 0xA8007BFDu || (w & 0xFE407FFFu) == 0xA8407BFDu) continue; // stp/ldp fp,lr
+        auto const st = decStrbUimm(w);
+        if (offset || !st || st->rn != 0u || st->rt != 1u || st->off <= 0) break;
+        offset = st->off;
+    }
+    return std::nullopt;
+}
+
+// Track register value identities so a reload or a call cannot reuse a stale receiver.
+void collectInlineLowFreqOffsets(uint32_t const* ins, size_t count, size_t call, std::set<int32_t>& offsets) {
+    constexpr size_t radius = 32u;
+    std::array<size_t, 31> values{};
+    size_t next = 0;
+    for (auto& value : values) value = ++next;
+    size_t receiver = 0;
+    std::vector<std::pair<size_t, int32_t>> stores;
+    for (size_t i = call > radius ? call - radius : 0; i < std::min(count, call + radius + 1u); ++i) {
+        uint32_t const w = ins[i];
+        if (i == call) receiver = values[0];
+        auto const direct = decBBl(w, 0);
+        auto const indirect = decBrBlr(w);
+        if (w == kInsnRet || (direct && !direct->isBl) || (indirect && !indirect->isBlr)) {
+            if (i > call) break;
+            stores.clear();
+            for (auto& value : values) value = ++next;
+            continue;
+        }
+        if (auto st = decStrbUimm(w); st && st->rn < 31u && st->off >= 0x100 && st->off <= 0x600) {
+            stores.emplace_back(values[st->rn], st->off);
+        }
+        if (auto mv = decMovXReg(w); mv && mv->dst < 31u && mv->src < 31u) {
+            values[mv->dst] = values[mv->src];
+        } else {
+            uint32_t const writes = overwrittenGpRegMask(w);
+            for (size_t r = 0; r < values.size(); ++r) {
+                if (writes & (1u << r)) values[r] = ++next;
+            }
+        }
+    }
+    for (auto const& [base, off] : stores) {
+        if (base == receiver) offsets.insert(off);
+    }
+}
+
+bool hasVirtualDispatch(RuntimeImage const& img, uintptr_t fn) {
+    auto const [start, end] = img.funcBounds(fn);
+    auto const [ins, count] = img.getInsns(start, (end - start) / 4u);
+    uint32_t tables = 0, slots = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = ins[i];
+        auto const br = decBrBlr(w);
+        if (br && (slots & (1u << br->rn))) return true;
+        auto const direct = decBBl(w, 0);
+        if (w == kInsnRet || (br && !br->isBlr) || (direct && !direct->isBl)) {
+            tables = slots = 0;
+            continue;
+        }
+        auto const ld = decLdrXUimm(w);
+        bool const fromTable = ld && (tables & (1u << ld->rn));
+        tables = updateTrackedRegMask(tables, w);
+        slots  = updateTrackedRegMask(slots, w);
+        if (ld && ld->rt < 31u && ld->rn < 31u) {
+            if (fromTable) slots |= 1u << ld->rt;
+            if (ld->off == 0) tables |= 1u << ld->rt;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
@@ -512,11 +592,42 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
             if (lowFreqHits.size() == 1u) {
                 out.gameRendererSetLowFreqUIRenderVa = lowFreqHits.begin()->first;
                 out.gameRendererLowFreqUIRenderOff   = lowFreqHits.begin()->second;
-            } else {
-                out.notes.push_back(
-                    "GameRenderer::setLowFrequencyUIRender: expected 1 candidate, got "
-                    + std::to_string(lowFreqHits.size())
-                );
+            }
+            if (out.gameRendererSetLowFreqUIRenderVa == 0) {
+                auto const callers = img.findBranchCallersBatch({out.gameRendererRenderCurrentFrameVa});
+                for (auto const& [target, hits] : callers) {
+                    (void)target;
+                    for (auto const& hit : hits) {
+                        if (!hit.isBl) continue;
+                        uintptr_t const fn = img.funcBounds(hit.pc).first;
+                        if (img.isText(fn) && !img.isPltStub(fn)) callerFns.insert(fn);
+                    }
+                }
+                std::set<int32_t> inlineOffsets;
+                for (uintptr_t fn : callerFns) {
+                    auto const [start, end] = img.funcBounds(fn);
+                    auto const [ins, count] = img.getInsns(start, (end - start) / 4u);
+                    for (size_t i = 0; i < count; ++i) {
+                        auto const br = decBBl(ins[i], start + i * 4u);
+                        if (!br || !br->isBl) continue;
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        if (tgt == out.gameRendererRenderCurrentFrameVa) {
+                            collectInlineLowFreqOffsets(ins, count, i, inlineOffsets);
+                        } else if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                            if (auto off = lowFreqSetterOffset(img, tgt)) lowFreqHits.emplace(tgt, *off);
+                        }
+                    }
+                }
+                if (lowFreqHits.size() == 1u) {
+                    out.gameRendererSetLowFreqUIRenderVa = lowFreqHits.begin()->first;
+                    out.gameRendererLowFreqUIRenderOff   = lowFreqHits.begin()->second;
+                } else {
+                    if (inlineOffsets.size() == 1u) out.gameRendererLowFreqUIRenderOff = *inlineOffsets.begin();
+                    out.notes.push_back(
+                        "GameRenderer::setLowFrequencyUIRender: expected 1 candidate, got "
+                        + std::to_string(lowFreqHits.size()) + "; inline offsets: " + std::to_string(inlineOffsets.size())
+                    );
+                }
             }
         }
 
@@ -596,7 +707,8 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
         };
 
         // Render graph closures store the vtable address point; slot 6 executes the pass.
-        auto closureExecutors = [&](uintptr_t start, size_t limit, bool firstInPass = false) {
+        enum class ClosureScan { Direct, IncludeStack, FirstInPass };
+        auto closureExecutors = [&](uintptr_t start, size_t limit, ClosureScan mode = ClosureScan::Direct) {
             std::set<uintptr_t> result;
             auto const [size, ins, count] = img.getFuncInsns(start, limit);
             (void)size;
@@ -619,7 +731,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                             continue;
                         }
                         auto const st = decStrXUimm(ins[k]);
-                        if (firstInPass) {
+                        if (mode != ClosureScan::Direct) {
                             // Heap closures can pair the vptr with a capture; small closures live on the stack.
                             auto const pair = decStpXSigned(ins[k]);
                             if (!(st && st->rt == reg && (st->off == 0 || st->rn == 31u))
@@ -634,7 +746,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                         auto const exec = img.resolveVeneer(raw);
                         if (img.isText(exec) && !img.isPltStub(exec)) {
                             result.insert(exec);
-                            if (firstInPass) return result;
+                            if (mode == ClosureScan::FirstInPass) return result;
                         }
                         break;
                     }
@@ -716,9 +828,51 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                         }
                     }
                     if (passX1) {
-                        out.sceneClearPassCreateVa = tgt;
+                        out.sceneClearPassCreateVa     = tgt;
+                        out.sceneClearPassNameArgIndex = 1;
                         break;
                     }
+                }
+            }
+
+            // Inline string construction can interleave the stack stores and argument setup.
+            // Require one unambiguous target and name register across the scan window.
+            if (!out.sceneClearPassCreateVa && strReg != 31u) {
+                std::set<std::pair<uintptr_t, int32_t>> candidates;
+                std::set<int32_t>                     stores;
+                std::array<std::optional<int32_t>, 4> args{};
+                for (size_t i = 0; i < xCnt; ++i) {
+                    auto const w = xIns[i];
+                    if (w == kInsnRet) break;
+                    if (auto const br = decBBl(w, xrefPc + i * 4u)) {
+                        if (br->isBl) {
+                            auto const tgt = img.resolveVeneer(br->target);
+                            if (i > strAddIdx && img.isText(tgt) && !img.isPltStub(tgt)) {
+                                int32_t reg = 0;
+                                for (size_t j = 0; j < args.size(); ++j) {
+                                    auto const& arg = args[j];
+                                    if (!arg || !stores.contains(*arg)) continue;
+                                    if (reg != 0) {
+                                        reg = -1;
+                                        break;
+                                    }
+                                    reg = static_cast<int32_t>(j + 1u);
+                                }
+                                if (reg == 1 || reg == 3) candidates.emplace(tgt, reg);
+                            }
+                        }
+                        args = {};
+                        continue;
+                    }
+                    if (auto const add = decAddXSpImm(w); add && add->rd >= 1u && add->rd <= 4u) {
+                        args[add->rd - 1u] = add->imm;
+                    }
+                    if (auto const st = decStrQUimm(w); st && st->rn == 31u) stores.insert(st->off);
+                    if (auto const st = decStpXSigned(w); st && st->rn == 31u) stores.insert(st->off);
+                }
+                if (candidates.size() == 1u) {
+                    out.sceneClearPassCreateVa     = candidates.begin()->first;
+                    out.sceneClearPassNameArgIndex = candidates.begin()->second;
                 }
             }
 
@@ -726,7 +880,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                 out.notes.push_back("SceneClearPass: create function BL not found after [ClearColorDepth][Scene]");
             } else {
                 std::set<std::pair<uintptr_t, uintptr_t>> execAndClear;
-                for (auto execVa : closureExecutors(out.sceneClearPassCreateVa, 1024u)) {
+                auto findClear = [&](uintptr_t execVa) {
                     auto const [eSz, eIns, eCnt] = img.getFuncInsns(execVa, 256u);
                     (void)eSz;
                     std::set<uintptr_t> clearTargets;
@@ -752,10 +906,22 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                     if (clearTargets.size() == 1u) {
                         execAndClear.emplace(execVa, *clearTargets.begin());
                     }
+                };
+                auto const direct = closureExecutors(out.sceneClearPassCreateVa, 1024u);
+                for (auto execVa : direct) findClear(execVa);
+                if (execAndClear.empty()) {
+                    auto const all = closureExecutors(out.sceneClearPassCreateVa, 1024u, ClosureScan::IncludeStack);
+                    for (auto execVa : all) {
+                        if (!direct.contains(execVa)) findClear(execVa);
+                    }
+                    // An inlined clear has no separate target. Only accept an unambiguous slot 6.
+                    if (execAndClear.empty() && all.size() == 1u) out.sceneClearPassExecuteVa = *all.begin();
                 }
                 if (execAndClear.size() == 1u) {
                     out.sceneClearPassExecuteVa = execAndClear.begin()->first;
                     out.bgfxSetViewClearVa      = execAndClear.begin()->second;
+                } else if (out.sceneClearPassExecuteVa) {
+                    out.notes.push_back("SceneClearPass: no unique standalone bgfx::setViewClear target");
                 } else {
                     out.notes.push_back(
                         "SceneClearPass: expected 1 (execute, bgfx::setViewClear) pair, got "
@@ -786,7 +952,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                         if (br->target >= start && br->target < end) resume = br->target;
                         break;
                     }
-                    auto found = closureExecutors(block, len, true);
+                    auto found = closureExecutors(block, len, ClosureScan::FirstInPass);
                     if (!found.empty()) {
                         candidates.merge(found);
                         break;
@@ -1032,6 +1198,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
             auto const          rcBuildXrefs = ctx.collectXrefs(hitsRenderChunkBuild);
             std::set<uintptr_t> visitedTables;
             std::set<uintptr_t> endRebuildCands;
+            std::set<uintptr_t> builderTargets;
             for (uintptr_t xrefPc : rcBuildXrefs) {
                 auto const [insns, cnt] = img.getInsns(xrefPc, 1024u);
                 if (!insns || cnt < 2u) continue;
@@ -1072,6 +1239,7 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                                 if (!br || !br->isBl) continue;
                                 uintptr_t const tgt = img.resolveVeneer(br->target);
                                 if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                                builderTargets.insert(tgt);
                                 uintptr_t const diff = (tgt >= out.renderChunkClearMeshDataVa)
                                                          ? (tgt - out.renderChunkClearMeshDataVa)
                                                          : (out.renderChunkClearMeshDataVa - tgt);
@@ -1093,10 +1261,56 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
             }
             if (endRebuildCands.size() == 1u) {
                 out.renderChunkEndRebuildVa = *endRebuildCands.begin();
-            } else {
-                out.notes.push_back(
-                    "RenderChunkShared::endRebuild: expected 1 candidate, got " + std::to_string(endRebuildCands.size())
-                );
+            }
+            if (out.renderChunkEndRebuildVa == 0) {
+                // Include direct calls from the build string owners as well as the table methods above.
+                std::set<uintptr_t> builders;
+                for (uintptr_t pc : rcBuildXrefs) builders.insert(img.funcBounds(pc).first);
+                for (uintptr_t fn : builders) {
+                    auto const [start, end] = img.funcBounds(fn);
+                    auto const [ins, count] = img.getInsns(start, (end - start) / 4u);
+                    for (size_t i = 0; i < count; ++i) {
+                        auto const br = decBBl(ins[i], start + i * 4u);
+                        if (br && br->isBl) builderTargets.insert(img.resolveVeneer(br->target));
+                    }
+                }
+                std::set<uintptr_t> candidates;
+                auto const callers = img.findBranchCallersBatch({out.renderChunkClearMeshDataVa});
+                for (auto const& [target, hits] : callers) {
+                    for (auto const& hit : hits) {
+                        if (!hit.isBl) continue;
+                        auto const [fn, end] = img.funcBounds(hit.pc);
+                        if (!img.isText(fn) || img.isPltStub(fn) || hit.pc >= end || fn == target) continue;
+                        // funcBounds synthesizes a range starting at the call if unwind data is absent.
+                        if (!std::binary_search(img.ehStarts.begin(), img.ehStarts.end(), fn)) continue;
+                        if (builderTargets.contains(fn) || hasVirtualDispatch(img, fn)) candidates.insert(fn);
+                    }
+                }
+                if (candidates.size() > 1u) {
+                    // Exclude cleanup/unregister wrappers that dispatch through a global singleton (adrp).
+                    std::set<uintptr_t> filtered;
+                    for (uintptr_t fn : candidates) {
+                        auto const [fSz, fIns, fCnt] = img.getFuncInsns(fn, 256u);
+                        (void)fSz;
+                        bool hasAdrp = false;
+                        for (size_t i = 0; fIns && i < fCnt; ++i) {
+                            if (decAdrp(fIns[i], fn + i * 4u)) {
+                                hasAdrp = true;
+                                break;
+                            }
+                        }
+                        if (!hasAdrp) filtered.insert(fn);
+                    }
+                    if (!filtered.empty()) candidates = std::move(filtered);
+                }
+                if (candidates.size() == 1u) {
+                    out.renderChunkEndRebuildVa = *candidates.begin();
+                } else {
+                    out.notes.push_back(
+                        "RenderChunkShared::endRebuild: expected 1 candidate, got " + std::to_string(endRebuildCands.size())
+                        + "; clearMeshData callers: " + std::to_string(candidates.size())
+                    );
+                }
             }
         }
     }

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -596,8 +598,15 @@ void resolveDimensionSource(ResolveContext& ctx, uintptr_t vt, ResolveContext::A
         ChunkAliases self(0);
         for (size_t i = 0; i < at; ++i) self.step(ins[i]);
         std::optional<ChunkAliases> table, source;
-        for (size_t i = at; i < std::min(count, at + 160u); ++i) {
+        bool                        jumped = false;
+        for (size_t i = at; i < std::min(count, at + 320u); ++i) {
             auto const w = ins[i];
+            if (auto const b = decBBl(w, fn + i * 4u);
+                !jumped && i <= at + 16u && b && !b->isBl && b->target > fn + i * 4u && b->target < fn + count * 4u) {
+                i      = static_cast<size_t>((b->target - fn) / 4u) - 1u;
+                jumped = true;
+                continue;
+            }
             if (auto st = decStrXUimm(w)) {
                 if (table && table->regs[st->rt] && !st->off && st->rn != 31 && !self.regs[st->rn])
                     source.emplace(st->rn);
@@ -689,6 +698,30 @@ std::set<int32_t> inlineManagerLoads(RuntimeImage const& img, std::set<uintptr_t
                         if (auto const mvx = decMovXReg(ins[k]); mvx && mvx->dst == 0u) break;
                         if (auto const adx = decAddXUimm(ins[k]); adx && adx->rd == 0u) break;
                     }
+                }
+                manager.step(ins[j]);
+            }
+        }
+    }
+    if (!offsets.empty()) return offsets;
+    for (auto fn : handlers) {
+        auto const [size, ins, count] = img.getFuncInsns(fn, 8192u);
+        bool afterBlr                 = false;
+        for (size_t i = 0; ins && i < count; ++i) {
+            if (arm64decode::blrReg(ins[i])) afterBlr = true;
+            if (!afterBlr) continue;
+            auto const ld = decLdrXUimm(ins[i]);
+            if (!ld || ld->rn == 31 || ld->rt == 31 || ld->off < 0x400 || ld->off > 0xc00 || ld->off % 8 != 0)
+                continue;
+            ChunkAliases manager(ld->rt);
+            for (size_t j = i + 1u; j <= i + 32u && j < count; ++j) {
+                auto const next = decLdrXUimm(ins[j]);
+                auto const pair = decLdpXSigned(ins[j]);
+                auto       inQueueRange = [](int32_t off) { return off >= 0x18 && off <= 0x60 && off % 8 == 0; };
+                if ((next && manager.regs[next->rn] && inQueueRange(next->off))
+                    || (pair && manager.regs[pair->rn] && inQueueRange(pair->off))) {
+                    offsets.insert(ld->off);
+                    break;
                 }
                 manager.step(ins[j]);
             }
@@ -854,7 +887,7 @@ void resolveSubChunkLayout(ResolveContext& ctx) {
 
 struct ChunkFeatures {
     size_t            size = 0;
-    std::set<int32_t> pointers, byteReads, byteWrites, calls, states, listHeads;
+    std::set<int32_t> pointers, byteReads, byteWrites, calls, listHeads;
     bool              version9     = false;
     bool              biomeSize    = false;
     bool              limit256     = false;
@@ -869,12 +902,28 @@ ChunkFeatures inspectChunkFunction(RuntimeImage const& img, uintptr_t fn) {
     auto const [size, ins, count] = img.getFuncInsns(fn, 4096u);
     f.size                        = size;
     ChunkAliases            self(0), output(2);
+    std::set<std::pair<uint8_t, int32_t>> spills;
     std::array<int32_t, 32> fields{};
     auto                    heightAccess = [&](uint8_t base, int32_t off) {
         if (output.regs[base] && off >= 0x28 && off <= 0x128) f.heightOutput = true;
     };
     for (size_t i = 0; ins && i < count; ++i) {
         auto const w = ins[i];
+        constexpr uint32_t loadBit = 1u << 22;
+        auto mem = decStrXUimm(w & ~loadBit);
+        if (!mem) mem = decSturX(w & ~loadBit);
+        bool handledSelfSpill = false;
+        if (mem && (mem->rn == 29 || mem->rn == 31)) {
+            auto const slot = std::pair{mem->rn, mem->off};
+            if (w & loadBit) {
+                if (mem->rt != 31) self.regs[mem->rt] = spills.contains(slot);
+                handledSelfSpill = true;
+            } else if (self.regs[mem->rt]) {
+                spills.insert(slot);
+            } else {
+                spills.erase(slot);
+            }
+        }
         if (auto ld = decLdrXUimm(w)) {
             if (self.regs[ld->rn]) f.pointers.insert(ld->off);
             if (!ld->off && fields[ld->rn] >= 0x1000 && fields[ld->rn] <= 0x1800) f.listHeads.insert(fields[ld->rn]);
@@ -909,11 +958,6 @@ ChunkFeatures inspectChunkFunction(RuntimeImage const& img, uintptr_t fn) {
             heightAccess((w >> 5) & 31u, ((w >> 10) & 0xfffu) * 2u);
         if ((w & 0xFFF00C00u) == 0x38000000u) // STURB, nonnegative signed offset
             heightAccess((w >> 5) & 31u, (w >> 12) & 0xffu);
-        if (auto ld = decLdrWUimm(w); ld && ld->rn != 31 && ld->off > 0 && ld->off < 0x68) {
-            for (size_t j = i + 1u; j < std::min(count, i + 6u); ++j) {
-                if (decCmpWImm(ins[j], 4) == ld->rt) f.states.insert(ld->off);
-            }
-        }
         if (auto mz = decMovzW(w & 0x7FFFFFFFu)) {
             if (mz->rd == 1 && mz->imm16 == 9 && !(w >> 31)) f.version9 = true;
             if (mz->rd == 2 && mz->imm16 == 0x200) f.biomeSize = true;
@@ -926,7 +970,7 @@ ChunkFeatures inspectChunkFunction(RuntimeImage const& img, uintptr_t fn) {
         auto const op = w & 0xFFE0FC00u;
         if (op == 0x4E606400u) f.neonSmax = true;
         if (op == 0x4E606C00u) f.neonSmin = true;
-        self.step(w);
+        if (!handledSelfSpill) self.step(w);
         output.step(w);
     }
     if (f.listHeads.empty() && f.calls.count(0x18)) {
@@ -935,6 +979,58 @@ ChunkFeatures inspectChunkFunction(RuntimeImage const& img, uintptr_t fn) {
         }
     }
     return f;
+}
+
+void resolveInlinedSubChunkState(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    if (out.subChunkStateOff >= 0) return;
+    for (auto fn : {out.levelChunkDeserializeSubChunkVa, out.subChunkDeserializeVa}) {
+        if (!fn) continue;
+        auto const [size, ins, count] = ctx.img.getFuncInsns(fn, 4096u);
+        (void)size;
+        ChunkAliases                          self(0);
+        std::set<std::pair<uint8_t, int32_t>> spills;
+        std::set<int32_t>                     states;
+        for (size_t i = 0; ins && i < count; ++i) {
+            auto const w = ins[i];
+            if (auto ld = decLdrWUimm(w); ld && self.regs[ld->rn] && ld->rt != 31 && ld->off > 0 && ld->off < 0x80) {
+                // SUBS WZR, Wt, #4 (CMP Wt, #4).
+                auto const cmp = 0x7100101Fu | (static_cast<uint32_t>(ld->rt) << 5);
+                for (size_t j = i + 1; j < count && j <= i + 4; ++j) {
+                    if (ins[j] == cmp) {
+                        states.insert(ld->off);
+                        break;
+                    }
+                    if (arm64decode::isBl(ins[j]) || arm64decode::blrReg(ins[j]) || (ins[j] & 31u) == ld->rt) break;
+                }
+            }
+
+            // LDR/LDUR share STR/STUR's addressing modes and differ by the load bit.
+            constexpr uint32_t loadBit = 1u << 22;
+            auto mem = decStrXUimm(w & ~loadBit);
+            if (!mem) mem = decSturX(w & ~loadBit);
+            if (mem && (mem->rn == 29 || mem->rn == 31)) {
+                auto const slot = std::pair{mem->rn, mem->off};
+                if (w & loadBit) {
+                    if (mem->rt != 31) self.regs[mem->rt] = spills.contains(slot);
+                } else if (self.regs[mem->rt]) {
+                    spills.insert(slot);
+                } else {
+                    spills.erase(slot);
+                }
+            } else if (mem && (w & loadBit)) {
+                self.regs[mem->rt] = false;
+            } else if (auto mv = decMovWReg(w)) {
+                self.regs[mv->dst] = false;
+            } else {
+                self.step(w);
+            }
+        }
+        if (states.size() == 1u) {
+            out.subChunkStateOff = *states.begin();
+            return;
+        }
+    }
 }
 
 void resolveSubChunkCodec(ResolveContext& ctx) {
@@ -974,21 +1070,35 @@ void resolveSubChunkCodec(ResolveContext& ctx) {
             auto const prev = img.funcBounds(end - 4u).first;
             if (prev >= end || (end != reader && reader - prev > 0x400u) || !img.isText(prev)) break;
             auto const f = inspectChunkFunction(img, prev);
-            if (f.version9 && f.byteReads.count(off) && (f.calls.count(0x88) || f.calls.count(0x90))
-                && (f.pointers.count(out.subChunkBlocksOff) || f.pointers.count(out.subChunkBlocksOff + 8)))
-                codecs.emplace(prev, reader, off);
+            if (f.version9 && f.byteReads.count(off)
+                && (f.calls.count(0x80) || f.calls.count(0x88) || f.calls.count(0x90))) {
+                if (out.subChunkBlocksOff >= 0) {
+                    if (f.pointers.count(out.subChunkBlocksOff) || f.pointers.count(out.subChunkBlocksOff + 8))
+                        codecs.emplace(prev, reader, off);
+                } else {
+                    for (auto p : f.pointers) {
+                        if (p >= 0x20 && p <= 0x50 && f.pointers.count(p + 8)) {
+                            codecs.emplace(prev, reader, off);
+                            break;
+                        }
+                    }
+                }
+            }
             end = prev;
         }
     }
     if (codecs.size() == 1u) {
         std::tie(out.subChunkSerializeVa, out.subChunkDeserializeVa, out.subChunkAbsoluteIndexOff) = *codecs.begin();
+        if (out.subChunkBlocksOff < 0) {
+            auto const f = inspectChunkFunction(img, out.subChunkSerializeVa);
+            std::set<int32_t> blockOffs;
+            for (auto p : f.pointers) {
+                if (p >= 0x20 && p <= 0x50 && f.pointers.count(p + 8)) blockOffs.insert(p);
+            }
+            if (blockOffs.size() == 1u) out.subChunkBlocksOff = *blockOffs.begin();
+        }
     } else if (readers.size() == 1u) {
         std::tie(out.subChunkDeserializeVa, out.subChunkAbsoluteIndexOff) = *readers.begin();
-    }
-    if (out.subChunkStateOff < 0) {
-        auto states = inspectChunkFunction(img, out.levelChunkDeserializeSubChunkVa).states;
-        if (out.subChunkDeserializeVa) states.merge(inspectChunkFunction(img, out.subChunkDeserializeVa).states);
-        if (states.size() == 1u) out.subChunkStateOff = *states.begin();
     }
 }
 
@@ -1022,11 +1132,14 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
         out.levelChunkDeserializeSubChunkVa ? out.levelChunkDeserializeSubChunkVa : out.levelChunkDeserializeBiomesVa;
     if (recompute.size() != 1u && img.isText(anchor)) {
         recompute.clear();
-        auto const lo = anchor - std::min<uintptr_t>(anchor - img.textRange.start, 0x20000u);
-        auto const hi = std::min(img.textRange.end, anchor + 0x20000u);
+        auto const lo = anchor - std::min<uintptr_t>(anchor - img.textRange.start, 0x30000u);
+        auto const hi = std::min(img.textRange.end, anchor + 0x30000u);
         for (auto pc = lo; pc <= hi && pc < img.textRange.end;) {
             auto const [fn, end] = img.funcBounds(pc);
-            if (end <= pc) break;
+            if (end <= pc) {
+                pc += 4u;
+                continue;
+            }
             if (fn >= lo && fn <= hi && img.funcSize(fn) >= 0x400u) {
                 auto const& f = features(fn);
                 if (f.neonSmax && f.neonSmin) recompute.insert(fn);
@@ -1038,50 +1151,57 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
 
     std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t, int32_t>> sequences;
     std::set<uintptr_t>                                            otherCalls;
-    for (auto fn : builders) {
-        auto const calls       = chunkCalls(img, fn);
-        uintptr_t  serializePc = 0;
-        bool       wholeChunk  = false;
-        for (size_t i = 0; i + 2u < calls.size(); ++i) {
-            if (calls[i].target == out.subChunkSerializeVa) {
-                serializePc = calls[i].pc;
-                continue;
-            }
-            if (!serializePc || calls[i].pc - serializePc > 0x240u) continue;
-            auto const& biomes = features(calls[i].target);
-            if (!biomes.calls.count(0x30)) continue;
-            if (!(biomes.biomeSize || biomes.limit255)
-                && (!biomes.calls.count(0x88) || biomes.byteReads.lower_bound(0x800) == biomes.byteReads.end()))
-                continue;
-            for (size_t j = i + 1u; j <= i + 4u && j + 1u < calls.size(); ++j) {
-                if (calls[j].pc - serializePc > 0x240u) break;
-                auto const& border = features(calls[j].target);
-                if (!border.calls.count(0x30)) continue;
-                if (!border.limit256 && img.funcBounds(calls[i].target).second != calls[j].target) continue;
-                auto const [ins, count] = img.getInsns(calls[j].pc + 4u, 3u);
-                bool testsResult        = false;
-                for (size_t n = 0; n < count; ++n) {
-                    if ((ins[n] & 0x7EF8001Fu) == 0x36000000u || (ins[n] & 0x7E00001Fu) == 0x34000000u)
-                        testsResult = true;
+    auto collectSequences = [&](std::set<uintptr_t> const& fns, bool requireSerialize) {
+        for (auto fn : fns) {
+            auto const calls       = chunkCalls(img, fn);
+            uintptr_t  serializePc = 0;
+            bool       wholeChunk  = false;
+            for (size_t i = 0; i + 2u < calls.size(); ++i) {
+                if (requireSerialize) {
+                    if (calls[i].target == out.subChunkSerializeVa) {
+                        serializePc = calls[i].pc;
+                        continue;
+                    }
+                    if (!serializePc || calls[i].pc - serializePc > 0x240u) continue;
                 }
-                if (!testsResult) continue;
-                for (size_t k = j + 1u; k <= j + 4u && k < calls.size(); ++k) {
-                    if (calls[k].pc - serializePc > 0x240u) break;
-                    auto const& entities = features(calls[k].target);
-                    if (!entities.calls.count(0x18)) continue;
-                    for (auto head : entities.listHeads) {
-                        sequences.emplace(calls[i].target, calls[j].target, calls[k].target, head);
-                        wholeChunk = true;
+                auto const& biomes = features(calls[i].target);
+                if (!biomes.calls.count(0x30)) continue;
+                if (!(biomes.biomeSize || biomes.limit255)
+                    && (!biomes.calls.count(0x88) || biomes.byteReads.lower_bound(0x800) == biomes.byteReads.end()))
+                    continue;
+                uintptr_t const basePc = requireSerialize ? serializePc : calls[i].pc;
+                for (size_t j = i + 1u; j <= i + 4u && j + 1u < calls.size(); ++j) {
+                    if (calls[j].pc - basePc > 0x240u) break;
+                    auto const& border = features(calls[j].target);
+                    if (!border.calls.count(0x30)) continue;
+                    if (!border.limit256 && img.funcBounds(calls[i].target).second != calls[j].target) continue;
+                    auto const [ins, count] = img.getInsns(calls[j].pc + 4u, 3u);
+                    bool testsResult        = false;
+                    for (size_t n = 0; n < count; ++n) {
+                        if ((ins[n] & 0x7EF8001Fu) == 0x36000000u || (ins[n] & 0x7E00001Fu) == 0x34000000u)
+                            testsResult = true;
+                    }
+                    if (!testsResult) continue;
+                    for (size_t k = j + 1u; k <= j + 4u && k < calls.size(); ++k) {
+                        if (calls[k].pc - basePc > 0x240u) break;
+                        auto const& entities = features(calls[k].target);
+                        if (!entities.calls.count(0x18)) continue;
+                        for (auto head : entities.listHeads) {
+                            sequences.emplace(calls[i].target, calls[j].target, calls[k].target, head);
+                            wholeChunk = true;
+                        }
                     }
                 }
             }
+            if (wholeChunk) {
+                publishers.insert(fn);
+            } else if (requireSerialize) {
+                for (auto call : calls) otherCalls.insert(call.target);
+            }
         }
-        if (wholeChunk) {
-            publishers.insert(fn);
-        } else {
-            for (auto call : calls) otherCalls.insert(call.target);
-        }
-    }
+    };
+    collectSequences(builders, true);
+    if (sequences.empty()) collectSequences(publishers, false);
     resolveChunkLoadState(ctx, publishers);
     int32_t listHead = -1;
     if (sequences.size() == 1u) {
@@ -1105,11 +1225,11 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
         if (matchesPopulate(f)) populate.insert(fn);
     }
     if (populate.empty() && out.levelChunkRecomputeHeightMapVa != 0 && out.levelChunkSubChunksOff >= 0) {
-        auto const end = std::min(img.textRange.end, out.levelChunkRecomputeHeightMapVa + 0x8000u);
+        auto const end = std::min(img.textRange.end, out.levelChunkRecomputeHeightMapVa + 0x30000u);
         for (auto pc = out.levelChunkRecomputeHeightMapVa; pc < end;) {
             auto const next = img.funcBounds(pc).second;
             if (next <= pc) break;
-            if (next - pc >= 0x100 && next - pc <= 0x600) {
+            if (next - pc >= 0x100 && next - pc <= 0x800) {
                 if (matchesPopulate(features(pc))) populate.insert(pc);
             }
             pc = next;
@@ -1127,21 +1247,29 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
 
     // A5.4b) SubChunk reset & LevelChunk deserializers
     {
-        if (out.subChunkStateGetVa != 0) {
+        auto const resolveSubChunkResetLights = [&] {
+            std::set<uintptr_t> centers{out.subChunkStateGetVa};
+            if (!out.subChunkStateGetVa) centers = {out.subChunkSerializeVa, out.subChunkDeserializeVa};
+            centers.erase(0);
+            if (centers.empty()) {
+                out.notes.push_back("SubChunk::resetLights skipped: state getter and codecs unresolved");
+                return;
+            }
             uintptr_t const memsetPlt = img.findPltStubBySymbol("memset");
-            uintptr_t const scanLo =
-                (out.subChunkStateGetVa > 0x20000u) ? (out.subChunkStateGetVa - 0x20000u) : img.textRange.start;
-            uintptr_t const scanHi = std::min(img.textRange.end, out.subChunkStateGetVa + 0x20000u);
-
-            std::unordered_map<uintptr_t, int> resetLightHits;
-            if (scanLo + 16u < scanHi) {
+            // Overlapping codec windows must not count the same memset twice.
+            std::unordered_map<uintptr_t, std::set<uintptr_t>> resetLightHits;
+            for (auto center : centers) {
+                if (!img.isText(center)) continue;
+                auto const scanLo = center - std::min<uintptr_t>(center - img.textRange.start, 0x20000u);
+                auto const scanHi = std::min(img.textRange.end, center + 0x20000u);
                 auto const*  words = reinterpret_cast<uint32_t const*>(scanLo);
                 size_t const count = static_cast<size_t>((scanHi - scanLo) / 4u);
                 for (size_t i = 0u; i + 4u < count; ++i) {
                     // mov w1, #0xff (0x52801fe1); mov w2, #0x800 (0x52810002)
                     if (words[i] != 0x52801FE1u || words[i + 1u] != 0x52810002u) continue;
                     bool callsMemset = false;
-                    for (size_t k = 2u; k <= 4u && i + k < count; ++k) {
+                    for (size_t k = 2u; k <= 8u && i + k < count; ++k) {
+                        if (words[i + k] == kInsnRet || arm64decode::blrReg(words[i + k])) break;
                         uintptr_t const bpc = scanLo + (i + k) * 4u;
                         auto const      br  = decBBl(words[i + k], bpc);
                         if (!br) continue;
@@ -1150,18 +1278,19 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                             callsMemset = true;
                             break;
                         }
+                        break;
                     }
                     if (!callsMemset) continue;
                     uintptr_t const fn = img.funcBounds(scanLo + i * 4u).first;
                     if (img.isText(fn) && !img.isPltStub(fn)) {
-                        ++resetLightHits[fn];
+                        resetLightHits[fn].insert(scanLo + i * 4u);
                     }
                 }
             }
 
             std::vector<uintptr_t> rlCands;
-            for (auto const& [fn, hitCnt] : resetLightHits) {
-                if (hitCnt < 2) continue;
+            for (auto const& [fn, hits] : resetLightHits) {
+                if (hits.size() < 2) continue;
                 auto const [fSz, fIns, fCnt] = img.getFuncInsns(fn, 128u);
                 (void)fSz;
                 bool hasLdr8  = false;
@@ -1177,8 +1306,8 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
             if (rlCands.size() == 1u) {
                 out.subChunkResetLightsVa = rlCands[0];
 
-                uintptr_t const rlLo = (out.subChunkResetLightsVa > 0x20000u) ? (out.subChunkResetLightsVa - 0x20000u)
-                                                                              : img.textRange.start;
+                uintptr_t const rlLo = out.subChunkResetLightsVa
+                                     - std::min<uintptr_t>(out.subChunkResetLightsVa - img.textRange.start, 0x20000u);
                 uintptr_t const rlHi = std::min(img.textRange.end, out.subChunkResetLightsVa + 0x20000u);
                 std::set<uintptr_t> callers;
                 if (rlLo < rlHi) {
@@ -1206,8 +1335,9 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                     bool hasLdrbOff64 = false;
                     for (size_t j = 0u; cIns && j < cCnt; ++j) {
                         if ((cIns[j] & 0xFF00001Fu) == 0xB4000001u) hasCbzX1 = true;
-                        if (cIns[j] == 0xF9001E7Fu) hasStrXzr38 = true;
-                        if (auto const lb = decLdrbUimm(cIns[j]); lb && lb->rn == 0u && lb->off == 0x64) {
+                        if (auto const st = decStrXUimm(cIns[j]); st && st->rt == 31u && st->off == 0x38)
+                            hasStrXzr38 = true;
+                        if (auto const lb = decLdrbUimm(cIns[j]); lb && lb->rn == 0u && lb->off >= 0x4c && lb->off <= 0x68) {
                             hasLdrbOff64 = true;
                         }
                     }
@@ -1215,6 +1345,11 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                         resetCands.insert(cfn);
                     } else if (hasLdrbOff64) {
                         uniformCands.insert(cfn);
+                    }
+                }
+                if (uniformCands.empty() && callers.size() == 2u && resetCands.size() == 1u) {
+                    for (uintptr_t cfn : callers) {
+                        if (!resetCands.count(cfn)) uniformCands.insert(cfn);
                     }
                 }
                 if (resetCands.size() == 1u) {
@@ -1236,9 +1371,7 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                     "SubChunk::resetLights: expected 1 candidate, got " + std::to_string(rlCands.size())
                 );
             }
-        } else {
-            out.notes.push_back("SubChunk::resetLights skipped: subChunkStateGetVa unresolved");
-        }
+        };
 
         if (out.cnhHandleLevelChunkVa != 0) {
             auto const [lcSz, lcIns, lcCnt] = img.getFuncInsns(out.cnhHandleLevelChunkVa, 1024u);
@@ -1271,6 +1404,8 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
             std::set<uintptr_t>                     deserBiomesCands;
             std::set<uintptr_t>                     deserBorderCands;
             std::set<std::pair<uintptr_t, int32_t>> getSubChunkCands;
+            std::set<uintptr_t>                     stackSubChunkCands, stackBiomesCands;
+            std::set<std::pair<uintptr_t, size_t>>  fallbackTargets;
 
             auto hasSmaddlOrUmaddl = [](uint32_t const* ins, size_t cnt, int32_t* outStride) -> bool {
                 int32_t movzImm[32];
@@ -1298,6 +1433,16 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                 return false;
             };
 
+            auto matchesBorder = [&](uintptr_t tgt, size_t len) {
+                auto const [ins, cnt] = img.getInsns(tgt, len / 4u);
+                bool hasAndFf = false, hasStrbReg = false;
+                for (size_t k = 0u; ins && k < cnt; ++k) {
+                    if ((ins[k] & 0xFFFFFC00u) == 0x92401C00u) hasAndFf = true;
+                    if ((ins[k] & 0xFFE0FC00u) == 0x38206800u) hasStrbReg = true;
+                }
+                return hasAndFf && hasStrbReg;
+            };
+
             for (uintptr_t vtAddr : visitedTables) {
                 uintptr_t const rawFn = mc::stripTag(img.readRelroU64(vtAddr + 0x30u));
                 uintptr_t const slot6 = img.resolveVeneer(rawFn);
@@ -1313,27 +1458,43 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                     uintptr_t const tgt = img.resolveVeneer(br->target);
                     if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
 
-                    // 1) deserializeSubChunk: preceded by mov x3,xzr; mov x4,xzr; mov x5,xzr
+                    // 1) deserializeSubChunk: older callers pass a stack pointer in x3 instead of zero.
                     if (j >= 3u) {
-                        bool hasX3 = false;
-                        bool hasX4 = false;
-                        bool hasX5 = false;
-                        for (size_t k = (j >= 5u ? j - 5u : 0u); k < j; ++k) {
+                        bool hasX3   = false;
+                        bool hasX4   = false;
+                        bool hasX5   = false;
+                        bool addX3Sp = false;
+                        for (size_t k = (j >= 8u ? j - 8u : 0u); k < j; ++k) {
+                            if (arm64decode::isBl(lIns[k]) || arm64decode::blrReg(lIns[k])) {
+                                hasX3 = hasX4 = hasX5 = addX3Sp = false;
+                                continue;
+                            }
                             if (lIns[k] == 0xAA1F03E3u) hasX3 = true;
                             if (lIns[k] == 0xAA1F03E4u) hasX4 = true;
                             if (lIns[k] == 0xAA1F03E5u) hasX5 = true;
+                            if (auto add = decAddXUimm(lIns[k]); add && add->rd == 3u && (add->rn == 31u || add->rn == 29u))
+                                addX3Sp = true;
+                            if (auto sub = decSubXUimm(lIns[k]); sub && sub->rd == 3u && (sub->rn == 31u || sub->rn == 29u))
+                                addX3Sp = true;
                         }
-                        if (hasX3 && hasX4 && hasX5) {
-                            deserSubChunkCands.insert(tgt);
-                            // 2) deserializeBiomes: next BL within 16 insns preceded by mov w2, #1
-                            size_t const bEnd = std::min(lCnt, j + 16u);
+                        if ((hasX3 || addX3Sp) && hasX4 && hasX5) {
+                            auto const tsz = img.funcSize(tgt);
+                            if (tsz > 0u && tsz <= 0x400u)
+                                (hasX3 ? deserSubChunkCands : stackSubChunkCands).insert(tgt);
+                            else if (tsz > 0x400u && out.subChunkDeserializeVa == 0)
+                                out.subChunkDeserializeVa = tgt;
+                            // 2) The stack argument shifts the next BL's biome flag from w2 to w3 (or keeps w2 on 1.26.10).
+                            size_t const bEnd = std::min(lCnt, j + 20u);
                             for (size_t k = j + 1u; k < bEnd; ++k) {
                                 auto const br2 = decBBl(lIns[k], slot6 + k * 4u);
                                 if (!br2 || !br2->isBl) continue;
-                                if (lIns[k - 1u] == 0x52800022u) {
+                                bool const flagMatch = hasX3
+                                    ? (lIns[k - 1u] == 0x52800022u)
+                                    : (lIns[k - 1u] == 0x52800022u || lIns[k - 1u] == 0x52800023u);
+                                if (flagMatch) {
                                     uintptr_t const bt = img.resolveVeneer(br2->target);
                                     if (img.isText(bt) && !img.isPltStub(bt)) {
-                                        deserBiomesCands.insert(bt);
+                                        (hasX3 ? deserBiomesCands : stackBiomesCands).insert(bt);
                                     }
                                 }
                                 break;
@@ -1344,18 +1505,9 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                     // 3) deserializeBorderBlocks: small function (0x40..0x100) with and #0xff + strb w, [x, x]
                     auto const [tSt, tEn] = img.funcBounds(tgt);
                     size_t const tLen     = (tEn > tSt) ? static_cast<size_t>(tEn - tSt) : 0u;
-                    if (tSt == tgt && tLen >= 0x40u && tLen <= 0x100u) {
-                        auto const [tIns, tCnt] = img.getInsns(tgt, tLen / 4u);
-                        bool hasAndFf           = false;
-                        bool hasStrbReg         = false;
-                        for (size_t k = 0u; tIns && k < tCnt; ++k) {
-                            if ((tIns[k] & 0xFFFFFC00u) == 0x92401C00u) hasAndFf = true;
-                            if ((tIns[k] & 0xFFE0FC00u) == 0x38206800u) hasStrbReg = true;
-                        }
-                        if (hasAndFf && hasStrbReg) {
-                            deserBorderCands.insert(tgt);
-                        }
-                    }
+                    if (tSt != tgt || tLen < 0x40u || tLen > 0x900u) continue;
+                    fallbackTargets.emplace(tgt, tLen);
+                    if (tLen <= 0x100u && matchesBorder(tgt, tLen)) deserBorderCands.insert(tgt);
 
                     // 4) getSubChunks -> next FDE getSubChunk + subChunkStride
                     if (tSt == tgt && tLen >= 0x40u && tLen <= 0x200u) {
@@ -1370,6 +1522,122 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
                                     getSubChunkCands.emplace(nextFn, stride);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            if (deserSubChunkCands.empty()) {
+                deserSubChunkCands.swap(stackSubChunkCands);
+                deserBiomesCands.swap(stackBiomesCands);
+            }
+            if (deserSubChunkCands.empty() && out.subChunkDeserializeVa != 0) {
+                for (auto const& [tgt, hits] : img.findBranchCallersBatch({out.subChunkDeserializeVa})) {
+                    (void)tgt;
+                    for (auto const& hit : hits) {
+                        if (!hit.isBl) continue;
+                        auto const [cfn, cend] = img.funcBounds(hit.pc);
+                        if (cend <= cfn || cend - cfn < 0x80u || cend - cfn > 0x400u) continue;
+                        auto const [cIns, cCnt] = img.getInsns(cfn, (cend - cfn) / 4u);
+                        bool hasStrbAbs         = false;
+                        bool loadsDimFromX0     = false;
+                        for (size_t k = 0u; cIns && k < cCnt; ++k) {
+                            if ((cIns[k] & 0xFFC00000u) == 0x39000000u) {
+                                int32_t const off = static_cast<int32_t>((cIns[k] >> 10) & 0xFFFu);
+                                if (off >= 0x50 && off <= 0x67) hasStrbAbs = true;
+                            }
+                            if ((cIns[k] & 0xFFFFFFE0u) == 0xF9401800u) loadsDimFromX0 = true;
+                        }
+                        if (hasStrbAbs && !loadsDimFromX0 && hasSmaddlOrUmaddl(cIns, cCnt, nullptr))
+                            deserSubChunkCands.insert(cfn);
+                    }
+                }
+            }
+            if (deserBorderCands.empty()) {
+                for (auto const& [tgt, len] : fallbackTargets) {
+                    if (len > 0x100u && matchesBorder(tgt, len)) deserBorderCands.insert(tgt);
+                }
+            }
+            if (getSubChunkCands.empty()) {
+                // Older builds use larger adjacent FDEs. Collect every distinct (function, stride)
+                // so that conflicting multiplies within one function also fail uniqueness.
+                auto scanProducts = [&](uintptr_t fn, size_t len, bool collect) {
+                    auto const [ins, cnt] = img.getInsns(fn, len / 4u);
+                    std::array<int32_t, 32> strides{};
+                    bool found = false;
+                    for (size_t k = 0; ins && k < cnt; ++k) {
+                        auto const w = ins[k];
+                        if (auto mz = decMovzW(w); mz && mz->rd < 31u) {
+                            strides[mz->rd] = mz->imm16;
+                            continue;
+                        }
+                        if (arm64decode::isBl(w) || arm64decode::blrReg(w)) {
+                            std::fill_n(strides.begin(), 19, 0);
+                            continue;
+                        }
+                        bool const longAdd = (w & 0xFF608000u) == 0x9B200000u && ((w >> 10) & 31u) != 31u;
+                        bool const madd64  = (w & 0xFFE08000u) == 0x9B000000u; // includes MUL
+                        bool const umulh   = (w & 0xFFE0FC00u) == 0x9BC07C00u;
+                        if (longAdd || madd64 || umulh) {
+                            if (longAdd) found = true;
+                            for (auto reg : {(w >> 5) & 31u, (w >> 16) & 31u}) {
+                                auto const stride = strides[reg];
+                                if (stride < 0x38 || stride > 0x90 || stride % 8 != 0) continue;
+                                found = true;
+                                if (collect) getSubChunkCands.emplace(fn, stride);
+                            }
+                        }
+                        // Invalidate integer destinations, including MOVK pieces of reciprocal constants.
+                        if ((w & 0x1C000000u) == 0x10000000u || (w & 0x0E000000u) == 0x0A000000u
+                            || (w & 0x0A400000u) == 0x08400000u)
+                            strides[w & 31u] = 0;
+                        if ((w & 0x3E400000u) == 0x28400000u) strides[(w >> 10) & 31u] = 0;
+                    }
+                    return found;
+                };
+                for (auto const& [tgt, len] : fallbackTargets) {
+                    if (len > 0x800u || !scanProducts(tgt, len, false)) continue;
+                    auto const nextFn = tgt + len;
+                    if (!img.isText(nextFn) || img.isPltStub(nextFn)) continue;
+                    auto const [start, end] = img.funcBounds(nextFn);
+                    if (start == nextFn && end > start && end - start <= 0x800u)
+                        scanProducts(nextFn, end - start, true);
+                }
+                if (getSubChunkCands.empty()) {
+                    for (auto const& [tgt, len] : fallbackTargets) {
+                        if (len > 0x800u || !scanProducts(tgt, len, false)) continue;
+                        auto const nextFn = tgt + len;
+                        if (!img.isText(nextFn) || img.isPltStub(nextFn)) continue;
+                        for (auto const& call : chunkCalls(img, nextFn)) {
+                            auto const csz = img.funcSize(call.target);
+                            if (csz < 0x40u || csz > 0x300u || !scanProducts(call.target, csz, false)) continue;
+                            auto const [ci, cc] = img.getInsns(call.target, 64u);
+                            bool loadsDim       = false;
+                            for (size_t k = 0; ci && k < cc; ++k) {
+                                if (auto ld = decLdrXUimm(ci[k]); ld && ld->rn == 0u && ld->off == 0x30) {
+                                    loadsDim = true;
+                                    break;
+                                }
+                            }
+                            if (loadsDim) scanProducts(call.target, csz, true);
+                        }
+                    }
+                }
+                if (getSubChunkCands.empty() && deserSubChunkCands.size() == 1u) {
+                    auto const nextFn = img.funcBounds(*deserSubChunkCands.begin()).second;
+                    if (img.isText(nextFn) && !img.isPltStub(nextFn)) {
+                        for (auto const& call : chunkCalls(img, nextFn)) {
+                            auto const csz = img.funcSize(call.target);
+                            if (csz < 0x40u || csz > 0x300u || !scanProducts(call.target, csz, false)) continue;
+                            auto const [ci, cc] = img.getInsns(call.target, 64u);
+                            bool loadsDim       = false;
+                            for (size_t k = 0; ci && k < cc; ++k) {
+                                if (auto ld = decLdrXUimm(ci[k]); ld && ld->rn == 0u && ld->off == 0x30) {
+                                    loadsDim = true;
+                                    break;
+                                }
+                            }
+                            if (loadsDim) scanProducts(call.target, csz, true);
                         }
                     }
                 }
@@ -1410,11 +1678,44 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
         } else {
             out.notes.push_back("LevelChunk deserializers skipped: cnhHandleLevelChunkVa unresolved");
         }
+        auto publishers = resolveChunkReferences(ctx);
+        resolveSubChunkLayout(ctx);
+        resolveInlinedSubChunkState(ctx);
+        resolveSubChunkCodec(ctx);
+        resolveSubChunkResetLights();
+        resolveChunkPacketCalls(ctx, std::move(publishers));
     }
-    auto publishers = resolveChunkReferences(ctx);
-    resolveSubChunkLayout(ctx);
-    resolveSubChunkCodec(ctx);
-    resolveChunkPacketCalls(ctx, std::move(publishers));
+
+    if (out.blockSerializationIdOff < 0 && out.itemStackBaseSaveVa != 0) {
+        auto const [size, ins, count] = img.getFuncInsns(out.itemStackBaseSaveVa, 2048u);
+        (void)size;
+        std::set<int32_t> idOffs;
+        for (size_t i = 0; ins && i < count; ++i) {
+            auto const mz = decMovzW(ins[i]);
+            if (!mz || mz->imm16 != 0x6C42u) continue;
+            bool hasBloc = false;
+            for (size_t j = i + 1u; j <= i + 4u && j < count; ++j) {
+                uint32_t const w = ins[j];
+                if ((w & 0xFFE0001Fu) == (0x72A00000u | mz->rd) && ((w >> 5) & 0xFFFFu) == 0x636Fu) {
+                    hasBloc = true;
+                    break;
+                }
+            }
+            if (!hasBloc) continue;
+            for (size_t j = i + 1u; j <= i + 32u && j + 2u < count; ++j) {
+                auto const add = decAddXUimm(ins[j]);
+                if (!add || add->rd != 1u || add->rn == 31u || add->rn == 29u || add->imm < 0x40 || add->imm > 0x200)
+                    continue;
+                for (size_t k = j + 1u; k <= j + 3u && k < count; ++k) {
+                    if (arm64decode::isBl(ins[k])) {
+                        idOffs.insert(add->imm);
+                        break;
+                    }
+                }
+            }
+        }
+        if (idOffs.size() == 1u) out.blockSerializationIdOff = *idOffs.begin();
+    }
 }
 
 } // namespace playback::platform::android::anchors_detail

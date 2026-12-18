@@ -737,6 +737,8 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         return false;
     }
 
+    if (!anchorsCopy.hasSolidSkyHooks()) return false;
+
     if (installDetour(
             anchorsCopy.sceneClearPassCreateVa,
             anchorsCopy,
@@ -784,14 +786,23 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
 
 bool AndroidGameRuntime::isSolidSkyHooked() const noexcept { return mSolidSkyHooked.load(std::memory_order_acquire); }
 
-void* AndroidGameRuntime::onSceneClearPassCreate(
-    void*       graph,
-    void const* name,
-    void*       resource,
-    void*       colorClear,
-    void*       depthStencilClear
-) {
+void* AndroidGameRuntime::onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5) {
     DetourDepthGuard depthGuard(mActiveDetours);
+    auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
+    if (!orig) return nullptr;
+
+    int32_t const nameArg    = mDetourAnchors.sceneClearPassNameArgIndex;
+    void const*   name       = nullptr;
+    void*         colorClear = nullptr;
+    if (nameArg == 1) {
+        name       = a1;
+        colorClear = a3;
+    } else if (nameArg == 3) {
+        name       = a3;
+        colorClear = a2;
+    } else {
+        return orig(a0, a1, a2, a3, a4, a5);
+    }
 
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(colorClear) && isSanePtr(name)) {
         std::string_view const passName = viewMcLibcxxString(name);
@@ -816,8 +827,7 @@ void* AndroidGameRuntime::onSceneClearPassCreate(
         }
     }
 
-    auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
-    return orig ? orig(graph, name, resource, colorClear, depthStencilClear) : nullptr;
+    return orig(a0, a1, a2, a3, a4, a5);
 }
 
 void AndroidGameRuntime::onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3) {

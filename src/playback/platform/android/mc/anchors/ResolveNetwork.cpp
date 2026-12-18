@@ -805,20 +805,21 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                 if (wcTickVa != 0) {
                     auto const [wsz, wins, wcnt] = img.getFuncInsns(wcTickVa, 24u);
                     (void)wsz;
+                    std::set<int32_t> stoppedOffsets;
                     for (size_t j = 0; j + 1u < wcnt; ++j) {
                         auto const ldb = decLdrbUimm(wins[j]);
                         if (!ldb || ldb->rn != 0 || ldb->off <= 0 || ldb->off >= 0x100) continue;
                         uint32_t const next    = wins[j + 1u];
                         bool const     isTbz0  = (next & 0xFFF8001Fu) == (0x36000000u | ldb->rt);
                         bool const     isTbnz0 = (next & 0xFFF8001Fu) == (0x37000000u | ldb->rt);
-                        if (isTbz0 || isTbnz0) {
-                            out.worldClockStoppedFlagOff = ldb->off;
-                            break;
-                        }
+                        // CBZ/CBNZ Wt differ only in bit 24; match the loaded register too.
+                        bool const isCbzOrCbnz = (next & 0xFE00001Fu) == (0x34000000u | ldb->rt);
+                        if (isTbz0 || isTbnz0 || isCbzOrCbnz) stoppedOffsets.insert(ldb->off);
                     }
-                    if (out.worldClockStoppedFlagOff < 0) {
-                        note("WorldClock::tick stopped-flag ldrb+tb(n)z not found");
+                    if (stoppedOffsets.size() != 1u) {
+                        note("WorldClock::tick expected 1 stopped-flag offset, got " + std::to_string(stoppedOffsets.size()));
                     } else {
+                        out.worldClockStoppedFlagOff = *stoppedOffsets.begin();
                         uintptr_t const winStart =
                             (wcTickVa > img.textRange.start + 0x4000u) ? (wcTickVa - 0x4000u) : img.textRange.start;
                         uintptr_t const        winEnd = std::min(img.textRange.end, wcTickVa + 0x2000u);
@@ -864,6 +865,64 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                     }
                 } else {
                     note("WorldClockRegistryClient::tick call to WorldClock::tick not found");
+                }
+            }
+
+            // Older Level::getTime implementations bypass getClock. Adjacency only proposes a
+            // candidate: require the destructor to pass the loaded vector begin to cleanup.
+            constexpr int32_t vectorBytes = 3 * 8; // AArch64 begin, end, capacity
+            if (out.worldClockRegistryValuesOff >= vectorBytes && out.worldClockRegistryKeysOff < 0) {
+                int32_t const candOff = out.worldClockRegistryValuesOff - vectorBytes;
+                auto const destroysKeys = [&](auto const& scan, uintptr_t fn, bool followHelper) -> bool {
+                    if (!img.isText(fn)) return false;
+                    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 256u);
+                    (void)sz;
+                    enum Origin { Unknown, Self, KeysBegin };
+                    Origin regs[32]{Self};
+                    for (size_t j = 0; j < cnt; ++j) {
+                        uint32_t const w = ins[j];
+                        if (w == kInsnRet) break;
+                        if (auto const branch = decBBl(w, fn + j * 4u)) {
+                            // An intra-function jump is not evidence of a cleanup call.
+                            if (!branch->isBl && branch->target >= fn && branch->target < fn + cnt * 4u) break;
+                            if (img.isText(branch->target)) {
+                                if (regs[0] == KeysBegin) return true; // BL or tail call
+                                if (followHelper && regs[0] == Self && scan(scan, branch->target, false)) return true;
+                            }
+                            if (!branch->isBl) break;
+                            std::fill_n(regs, 19, Unknown);
+                        } else if (auto const br = decBrBlr(w)) {
+                            if (!br->isBlr) break;
+                            std::fill_n(regs, 19, Unknown);
+                        } else if (auto const mv = decMovXReg(w)) {
+                            regs[mv->dst] = regs[mv->src];
+                        } else if (auto const ld = decLdrXUimm(w)) {
+                            regs[ld->rt] = regs[ld->rn] == Self && ld->off == candOff ? KeysBegin : Unknown;
+                        } else if (auto const lp = decLdpXSigned(w)) {
+                            regs[lp->rt1] = regs[lp->rn] == Self && lp->off == candOff ? KeysBegin : Unknown;
+                            regs[lp->rt2] = Unknown;
+                        } else if ((w & 0x3e400000u) == 0x28400000u) { // other integer pair loads
+                            regs[w & 31u] = regs[(w >> 10) & 31u] = Unknown;
+                        } else if ((w & 0x1c000000u) == 0x10000000u || (w & 0x0e000000u) == 0x0a000000u
+                                   || (w & 0x3f000000u) == 0x18000000u
+                                   || ((w & 0x3e000000u) == 0x38000000u && (w & 0x00c00000u))) {
+                            regs[w & 31u] = Unknown; // arithmetic or another integer load
+                        }
+                        regs[31] = Unknown;
+                    }
+                    return false;
+                };
+                if (candOff >= 8 && candOff != out.worldClockRegistryValuesOff) {
+                    auto const tables = img.resolvePrimaryVtable("18WorldClockRegistry");
+                    if (tables.size() == 1u) {
+                        auto const& slots = tables.front().slots;
+                        for (size_t slot = 0; slot < 2u && slot < slots.size(); ++slot) {
+                            if (destroysKeys(destroysKeys, slots[slot], true)) {
+                                out.worldClockRegistryKeysOff = candOff;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

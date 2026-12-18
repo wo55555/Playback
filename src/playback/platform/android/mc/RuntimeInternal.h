@@ -99,8 +99,8 @@ using ScreenViewRenderFn       = void (*)(void* screen, void* uiRenderContext);
 using ParticleEngineTickFn     = void (*)(void* engine, float deltaSeconds, bool paused);
 using LrcRenderSkyFn           = void (*)(void*, void*, void*, void*);
 using LrcRenderCloudsFn        = void (*)(void*);
-using SceneClearPassCreateFn =
-    void* (*)(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+// Forward x0..x5 for both AArch64 layouts; the five-argument create ignores x5.
+using SceneClearPassCreateFn = void* (*)(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
 using BgfxGlSubmitFn                   = void (*)(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
 using BgfxGlContextResizeFn            = void (*)(void*, uint32_t, uint32_t, uint32_t);
 using McUpdateGraphicsFn               = void (*)(void* mg, void const* ci, void const* timer);
@@ -816,13 +816,7 @@ void screenViewRenderDetour(void* screen, void* uiRenderContext);
 
 void particleEngineTickDetour(void* engine, float deltaSeconds, bool paused);
 
-void* sceneClearPassCreateDetour(
-    void*       graph,
-    void const* name,
-    void*       resource,
-    void*       colorClear,
-    void*       depthStencilClear
-);
+void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
 
 void lrcRenderSkyDetour(void* arg0, void* arg1, void* arg2, void* arg3);
 

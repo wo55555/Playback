@@ -201,13 +201,14 @@ bool AndroidGameAnchors::hasPersistentItemHooks() const noexcept {
 
 bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
     return mcpeFound && mgGameRendererOff >= 0 && gameRendererRenderCurrentFrameVa != 0
-        && gameRendererSetLowFreqUIRenderVa != 0 && gameRendererLowFreqUIRenderOff >= 0 && ciSetThrottlingSlot >= 0
+        && gameRendererLowFreqUIRenderOff >= 0 && ciSetThrottlingSlot >= 0
         && ciSetThrottlingVa != 0 && ciThrottlingEnabledOff >= 0 && ciThrottlingTickFreqOff >= 0
         && ciThrottlingRenderFreqOff >= 0;
 }
 
 bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
-    return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0 && bgfxSetViewClearVa != 0
+    return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0
+        && (sceneClearPassNameArgIndex == 1 || sceneClearPassNameArgIndex == 3)
         && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
 }
 
@@ -237,12 +238,12 @@ bool AndroidGameAnchors::hasFullFmodExportHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::hasEntityRenderHooks() const noexcept {
-    return mcpeFound && actorRenderDispatcherRender6Va != 0 && actorRenderDispatcherRender5Va != 0
-        && actorRenderDispatcherRender3Va != 0 && actorGetSpatialNetworkDataVa != 0 && actorSpatialNetworkDataOff >= 0;
+    return mcpeFound && actorRenderDispatcherRender6Va != 0 && actorRenderDispatcherRender3Va != 0
+        && actorSpatialNetworkDataOff >= 0;
 }
 
 bool AndroidGameAnchors::hasSubChunkDirectHooks() const noexcept {
-    return mcpeFound && subChunkStateGetVa != 0 && subChunkStateSetVa != 0 && subChunkResetLightsVa != 0
+    return mcpeFound && subChunkStateOff >= 0 && subChunkResetLightsVa != 0
         && subChunkResetVa != 0 && subChunkSetBlocksToUniformVa != 0 && levelChunkDeserializeSubChunkVa != 0
         && levelChunkDeserializeBiomesVa != 0 && levelChunkDeserializeBorderBlocksVa != 0
         && levelChunkGetSubChunkVa != 0 && subChunkStride > 0;

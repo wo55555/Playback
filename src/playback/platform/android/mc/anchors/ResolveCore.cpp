@@ -34,6 +34,73 @@ namespace {
     return false;
 }
 
+// Older _clientUpdate bodies materialize 1/60.f before advancing two adjacent timer pointers.
+[[nodiscard]] uintptr_t findClientUpdateTimer(ResolveContext const& ctx) {
+    auto const&            img = ctx.img;
+    std::vector<uintptr_t> tables;
+    for (auto const& [va, name] : img.findRodataCstrSubstr("MinecraftGame13_clientUpdate")) {
+        RodataExactCache const cache{{name, {va}}};
+        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) tables.push_back(vt.vtable);
+    }
+    if (tables.empty()) return 0;
+
+    std::set<uintptr_t> functions;
+    for (auto const& [table, pcs] : img.findAdrpAddXrefsBatch(tables, 32u)) {
+        for (auto pc : pcs) functions.insert(img.funcBounds(pc).first);
+    }
+    std::set<uintptr_t> targets;
+    for (auto fn : functions) {
+        if (!ctx.concreteEntry(fn)) continue;
+        auto const [size, ins, count] = img.getFuncInsns(fn, 8192u);
+        if (!ins) continue;
+        auto timerArg = [&](size_t call) -> std::optional<MemOp> {
+            size_t const start = call > 12u ? call - 12u : 0u;
+            for (size_t k = call; k-- > start;) {
+                auto const ld = decLdrXUimm(ins[k]);
+                if (ld && ld->rt == 0 && ld->rn >= 19 && ld->rn <= 29 && ld->off >= 0x100) return ld;
+                if (writesTimerGPReg32(ins[k], 0) || isTimerControlFlowInsn(ins[k])) break;
+            }
+            return std::nullopt;
+        };
+        for (size_t i = 0; i < count; ++i) {
+            auto const lo = decMovzW(ins[i]);
+            if (!lo || lo->imm16 != 0x8889u || lo->rd == 31) continue;
+            // MOVK Wn, #0x3c88, LSL #16. FMOV Sd, Wn transfers these bits unchanged.
+            uint32_t const hi = 0x72A00000u | (0x3C88u << 5) | lo->rd;
+            size_t         j  = i + 1u;
+            for (; j < count && ins[j] != hi; ++j) {
+                if (writesTimerGPReg32(ins[j], lo->rd) || isTimerControlFlowInsn(ins[j])) break;
+            }
+            if (j == count || ins[j] != hi) continue;
+
+            uintptr_t            firstTarget = 0;
+            std::optional<MemOp> firstArg;
+            size_t const         end = std::min(count, j + 48u);
+            for (++j; j < end; ++j) {
+                auto const br = decBBl(ins[j], fn + j * 4u);
+                if (!br) {
+                    if (decBrBlr(ins[j]) || ins[j] == kInsnRet) break;
+                    continue;
+                }
+                if (!br->isBl) break;
+                auto const arg = timerArg(j);
+                if (!arg) break;
+                auto const target = img.resolveVeneer(br->target);
+                if (!img.isText(target) || img.isPltStub(target)) break;
+                if (firstArg) {
+                    if (target == firstTarget && arg->rn == firstArg->rn && arg->off == firstArg->off + 8) {
+                        targets.insert(target);
+                    }
+                    break;
+                }
+                firstTarget = target;
+                firstArg    = arg;
+            }
+        }
+    }
+    return targets.size() == 1u ? *targets.begin() : 0;
+}
+
 void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors& out) {
     if (out.timerAdvanceTimeVa == 0) return;
     // funcBounds can close early on an inner ret, so scan a fixed window and stop at a new prologue.
@@ -1104,10 +1171,9 @@ void resolveCoreAnchors(ResolveContext& ctx) {
                 out.notes.push_back("Timer::advanceTime: not found in CI::update or frame update");
             }
         }
-        if (out.timerAdvanceTimeVa != 0) {
-            extractTimerAdvanceTimeOffsets(img, out);
-        }
     }
+    if (out.timerAdvanceTimeVa == 0) out.timerAdvanceTimeVa = findClientUpdateTimer(ctx);
+    if (out.timerAdvanceTimeVa != 0) extractTimerAdvanceTimeOffsets(img, out);
 
     // A5) ClientInstance::getLocalPlayer (via FP11LocalPlayerv lambda operator())
     {

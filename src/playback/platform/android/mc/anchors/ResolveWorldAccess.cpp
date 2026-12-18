@@ -853,7 +853,7 @@ struct RegistryCall {
     int32_t   packet; // x1 relative to incoming packet (x2)
 };
 
-std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn) {
+std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn, uintptr_t indirectLookup = 0) {
     std::vector<RegistryCall> calls;
     if (!ctx.concreteEntry(fn)) return calls;
     auto const [size, p, n] = ctx.img.getFuncInsns(fn, 8192);
@@ -862,7 +862,12 @@ std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn)
     for (size_t i = 0; i < n; ++i) {
         if (auto b = decBBl(p[i], fn + 4 * i); b && b->isBl) {
             auto const target = ctx.img.resolveVeneer(b->target);
-            if (ctx.concreteEntry(target)) calls.push_back({target, self.off[0], packet.off[1]});
+            auto receiver = self.off[0];
+            // Only the fallback factory may obtain its manager through a virtual call.
+            if (indirectLookup && target == indirectLookup && i >= 2 && arm64decode::blrReg(p[i - 2])) {
+                if (auto add = decAddXUimm(p[i - 1]); add && !add->rn && !add->rd) receiver = add->imm;
+            }
+            if (ctx.concreteEntry(target)) calls.push_back({target, receiver, packet.off[1]});
         }
         self.step(p[i]);
         packet.step(p[i]);
@@ -1094,6 +1099,109 @@ void resolveHeightRange(ResolveContext& ctx, std::vector<uintptr_t> const& refs)
             }
         }
     }
+    if (matches.size() == 1) {
+        out.dimensionHeightRangeOff = *matches.begin();
+        return;
+    }
+
+    // Fallback: locate OverworldDimension ctor via vtable xref -> Dimension::Dimension,
+    // and extract the 32-bit height range store from DimensionArguments into Dimension.
+    uintptr_t dimVt = out.vtableDimension;
+    if (!dimVt) {
+        auto const dts = img.resolvePrimaryVtable("9Dimension");
+        if (dts.size() == 1) dimVt = dts.front().vtable;
+    }
+    auto const owts = img.resolvePrimaryVtable("18OverworldDimension");
+    if (!dimVt || owts.size() != 1) return;
+    auto const owVt = owts.front().vtable;
+    auto xrefs = img.findAdrpAddXrefsBatch({owVt}, 32);
+
+    auto storesVtable = [&](uintptr_t fn, uintptr_t vt) {
+        auto const [sz, p, n] = img.getFuncInsns(fn, 128);
+        for (size_t i = 0; i < n; ++i) {
+            if (auto const ap = decAdrp(p[i], fn + i * 4)) {
+                for (size_t j = i + 1; j <= i + 4 && j < n; ++j) {
+                    if (auto const ad = decAddXUimm(p[j]);
+                        ad && ad->rn == ap->rd && ap->page + static_cast<uintptr_t>(ad->imm) == vt) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    std::set<uintptr_t> dimCtors;
+    for (auto pc : xrefs[owVt]) {
+        auto const fn = img.funcBounds(pc).first;
+        if (!ctx.concreteEntry(fn)) continue;
+        auto const [sz, p, n] = img.getFuncInsns(fn);
+        size_t const end = std::min(n, static_cast<size_t>((pc - fn) / 4));
+        for (size_t i = 0; i < end; ++i) {
+            if (auto const b = decBBl(p[i], fn + i * 4); b && b->isBl) {
+                auto const target = img.resolveVeneer(b->target);
+                if (ctx.concreteEntry(target) && storesVtable(target, dimVt)) dimCtors.insert(target);
+            }
+        }
+    }
+    if (dimCtors.size() != 1) return;
+
+    auto const ctor = *dimCtors.begin();
+    auto const [sz, p, n] = img.getFuncInsns(ctor, 256);
+    ArgumentOffsets self(0), arg1(1);
+    std::array<bool, 32> fromArg1{};
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        uint32_t const w = p[i];
+        bool updatedFromArg1 = false;
+        if (auto const lw = decLdrWUimm(w); lw && lw->rt != 31 && arg1.off[lw->rn] >= 0) {
+            fromArg1[lw->rt] = true;
+            updatedFromArg1 = true;
+        } else if ((w & 0xffc00000u) == 0xb9000000u) { // str w?, [xBase, #imm]
+            uint8_t const rt = w & 31u, rn = (w >> 5) & 31u;
+            int32_t const imm = static_cast<int32_t>(((w >> 10) & 0xfffu) * 4);
+            if (rt != 31 && fromArg1[rt] && self.off[rn] >= 0) {
+                int32_t const eff = self.off[rn] + imm;
+                if (eff >= 0x60 && eff <= 0x140 && eff % 4 == 0) matches.insert(eff);
+            }
+        } else if ((w & 0xffe00c00u) == 0xb8000000u) { // stur w?, [xBase, #simm9]
+            uint8_t const rt = w & 31u, rn = (w >> 5) & 31u;
+            int32_t const simm = static_cast<int32_t>(signExt((w >> 12) & 0x1ffu, 9));
+            if (rt != 31 && fromArg1[rt] && self.off[rn] >= 0) {
+                int32_t const eff = self.off[rn] + simm;
+                if (eff >= 0x60 && eff <= 0x140 && eff % 4 == 0) matches.insert(eff);
+            }
+        }
+        // Track pre-indexed 64-bit str (e.g. str xzr, [x22, #0xd0]!) on self aliases.
+        if ((w & 0xffc00c00u) == 0xf8000c00u) {
+            uint8_t const rn = (w >> 5) & 31u;
+            int32_t const base = self.off[rn];
+            int32_t const simm = static_cast<int32_t>(signExt((w >> 12) & 0x1ffu, 9));
+            self.step(w);
+            arg1.step(w);
+            if (base >= 0 && base + simm >= 0) self.off[rn] = base + simm;
+            fromArg1[31] = false;
+            continue;
+        }
+        if (updatedFromArg1) {
+            // Keep fromArg1[lw->rt] = true for subsequent instructions.
+        } else if (arm64decode::isBl(w) || decBrBlr(w)) {
+            fromArg1.fill(false);
+        } else if (auto mv = decMovWReg(w); mv && mv->dst != 31) {
+            fromArg1[mv->dst] = fromArg1[mv->src];
+        } else if ((w & 0x0e000000u) != 0x0e000000u && (w & 0x1c000000u) != 0x14000000u) {
+            uint8_t const rd = w & 31u;
+            if ((w & 0x3a000000u) == 0x28000000u) {
+                if ((w & 0x04400000u) == 0x00400000u) fromArg1[rd] = fromArg1[(w >> 10) & 31u] = false;
+            } else if ((w & 0x0a000000u) == 0x08000000u) {
+                if (!(w & 0x04000000u) && (w & 0x00c00000u)) fromArg1[rd] = false;
+            } else {
+                fromArg1[rd] = false;
+            }
+        }
+        fromArg1[31] = false;
+        self.step(w);
+        arg1.step(w);
+    }
     if (matches.size() == 1) out.dimensionHeightRangeOff = *matches.begin();
 }
 
@@ -1130,8 +1238,6 @@ void resolveDimensionRegistrationFromStrings(
             if (call.target == lookup && call.self > 0 && call.self % 8 == 0) factories.emplace(fn, call.self);
         }
     }
-    if (factories.empty()) return;
-
     std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t, int32_t>> matches;
     auto inspect = [&](uintptr_t registration, std::vector<RegistryCall> const& calls) {
         for (size_t i = 0; i < calls.size(); ++i) {
@@ -1145,13 +1251,45 @@ void resolveDimensionRegistrationFromStrings(
             }
         }
     };
-    for (auto entry : registrations) {
+    auto inspectEntry = [&](uintptr_t entry) {
         auto const& calls = callsFor(entry);
         inspect(entry, calls);
         // Some builds retain a separate helper below the public entry point.
         for (auto nested : calls) {
             if (nested.self == 0 && !roots.count(nested.target) && nested.target != entry)
                 inspect(entry, callsFor(nested.target));
+        }
+    };
+    if (!factories.empty()) {
+        for (auto entry : registrations) inspectEntry(entry);
+    }
+    if (matches.empty() && out.dimensionManagerDefGroupOff < 0 && lookup) {
+        auto callers = img.findBranchCallersBatch({lookup});
+        factoryCandidates.clear();
+        for (auto const& hit : callers[lookup]) {
+            if (!hit.isBl) continue;
+            auto const fn = img.funcBounds(hit.pc).first;
+            if (fn != out.cnhHandleDimensionDataPacketVa && ctx.concreteEntry(fn)) factoryCandidates.insert(fn);
+        }
+        factories.clear();
+        std::vector<uintptr_t> targets;
+        for (auto fn : factoryCandidates) {
+            for (auto call : registryCalls(ctx, fn, lookup)) {
+                if (call.target != lookup || call.self <= 0 || call.self % 8) continue;
+                if (factories.emplace(fn, call.self).second) targets.push_back(fn);
+            }
+        }
+        if (targets.empty()) return;
+        for (auto entry : registrations) inspectEntry(entry);
+        // Without a pack diagnostic, require the same insert/lookup pair in a direct caller.
+        if (matches.empty()) {
+            for (auto const& [factory, hits] : img.findBranchCallersBatch(targets)) {
+                for (auto const& hit : hits) {
+                    if (!hit.isBl) continue;
+                    auto const fn = img.funcBounds(hit.pc).first;
+                    if (fn != factory && fn != out.cnhHandleDimensionDataPacketVa) inspect(fn, callsFor(fn));
+                }
+            }
         }
     }
     if (matches.size() == 1) {
@@ -1288,7 +1426,7 @@ void resolveWeatherFog(ResolveContext& ctx, uintptr_t ctor) {
         return;
     }
     // The independently identified Weather constructor can coalesce adjacent zero fields.
-    auto const [size, p, n] = img.getFuncInsns(ctor, 64);
+    auto const [size, p, n] = img.getFuncInsns(ctor, 180);
     ArgumentOffsets self(0);
     std::set<int> zero;
     std::array<bool, 32> zeroVector{};
@@ -1299,7 +1437,7 @@ void resolveWeatherFog(ResolveContext& ctx, uintptr_t ctor) {
             for (int j = 0; j < bytes; j += 4) zero.insert(self.off[rn] + off + j);
         };
         if ((w & 0x0e000000u) == 0x0e000000u || (w & 0x0e400000u) == 0x0c400000u)
-            zeroVector[w & 31u] = (w & 0xffffffe0u) == 0x4f00e400u; // movi vN.16b,#0
+            zeroVector[w & 31u] = (w & 0xdfffffe0u) == 0x4f00e400u; // movi vN.16b,#0 / vN.2d,#0
         if ((w & 0xffc00000u) == 0xad000000u) { // stp Qt,Qt2,[Xn,#imm]
             int const off = static_cast<int>(signExt((w >> 15) & 127u, 7)) * 16;
             if (zeroVector[w & 31u]) mark((w >> 5) & 31u, off, 16);
@@ -1358,9 +1496,34 @@ void resolveDimensionRegistration(
     // The lambda's type name survives builds that omit the pack diagnostic.
     auto const& img = ctx.img;
     std::vector<uintptr_t> tables;
-    for (auto const& [va, name] : img.findRodataCstrSubstr("_registerCustomDimensionWithFactory")) {
+    auto const subHits = img.findRodataCstrSubstr("_registerCustomDimensionWithFactory");
+    for (auto const& [va, name] : subHits) {
         RodataExactCache const cache{{name, {va}}};
         for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) tables.push_back(vt.vtable);
+    }
+    if (tables.empty()) {
+        // Some builds pack non-zero bytes (e.g. 0xffff) immediately before the ZTS name,
+        // causing findRodataCstrSubstr's C-string boundary check to skip it.
+        constexpr std::string_view kPrefix = "NSt6__ndk110__function6__funcIZN16DimensionManager";
+        for (auto const& r : img.roRanges) {
+            auto const* base = reinterpret_cast<char const*>(r.start);
+            size_t const len = static_cast<size_t>(r.end - r.start);
+            std::string_view const sv(base, len);
+            size_t pos = 0;
+            while ((pos = sv.find(kPrefix, pos)) != std::string_view::npos) {
+                size_t end = pos + kPrefix.size();
+                while (end < len && end - pos < 512 && base[end] != '\0') ++end;
+                if (end < len && base[end] == '\0') {
+                    std::string const name(base + pos, end - pos);
+                    if (name.find("_registerCustomDimensionWithFactory") != std::string::npos) {
+                        RodataExactCache const cache{{name, {r.start + pos}}};
+                        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false))
+                            tables.push_back(vt.vtable);
+                    }
+                }
+                pos += kPrefix.size();
+            }
+        }
     }
     if (tables.empty()) return;
     std::map<uintptr_t, int> factories;
@@ -1381,12 +1544,13 @@ void resolveDimensionRegistration(
         for (auto call : registryCalls(ctx, factory))
             if (call.target == lookup && call.self > 0) groups.insert(call.self);
     }
-    auto collectInserts = [&](uintptr_t codeFn, size_t maxInsns,
-                              std::vector<uintptr_t>* selfHelpers) -> std::pair<bool, std::set<std::pair<int32_t, uintptr_t>>> {
+    auto collectInserts = [&](uintptr_t codeFn, size_t maxInsns, unsigned initSelfReg,
+                              std::vector<uintptr_t>* selfHelpers) -> std::pair<bool, std::set<std::tuple<int32_t, uintptr_t, bool>>> {
         auto const [size, p, n] = img.getFuncInsns(codeFn, 8192);
         size_t const limit = std::min(n, maxInsns);
-        ArgumentOffsets self(0);
-        std::set<std::pair<int32_t, uintptr_t>> inserts;
+        ArgumentOffsets self(initSelfReg);
+        std::set<std::tuple<int32_t, uintptr_t, bool>> inserts;
+        bool blockSetsX2 = false;
         for (size_t i = 0; i < limit; ++i) {
             if (selfHelpers) {
                 if (auto b = decBBl(p[i], codeFn + i * 4); b && b->isBl && self.off[0] == 0) {
@@ -1399,19 +1563,27 @@ void resolveDimensionRegistration(
             bool const member = add && add->rd == 0 && self.off[add->rn] == 0;
             self.step(p[i]);
             int32_t const off = self.off[0];
-            if (!member || off < 0x10 || off > 0x80 || off % 8 || off == factoryOff
-                || (!groups.empty() && !groups.count(off))) continue;
-            auto args = self;
-            for (size_t j = i + 1; j < limit && j <= i + 8 && args.off[0] == off; ++j) {
-                if (auto b = decBBl(p[j], codeFn + j * 4)) {
-                    if (!b->isBl) break;
-                    auto const target = img.resolveVeneer(b->target);
-                    if (target != factory && target != lookup && img.isText(target) && !img.isPltStub(target))
-                        inserts.emplace(off, target);
-                    break;
+            if (member && off >= 0x10 && off <= 0x80 && off % 8 == 0 && off != factoryOff
+                && (groups.empty() || groups.count(off))) {
+                auto args = self;
+                bool setsX2 = blockSetsX2;
+                for (size_t j = i + 1; j < limit && j <= i + 8 && args.off[0] == off; ++j) {
+                    if (auto b = decBBl(p[j], codeFn + j * 4)) {
+                        if (!b->isBl) break;
+                        auto const target = img.resolveVeneer(b->target);
+                        if (target != factory && target != lookup && img.isText(target) && !img.isPltStub(target))
+                            inserts.emplace(off, target, setsX2);
+                        break;
+                    }
+                    if (p[j] == kInsnRet || decBrBlr(p[j])) break;
+                    if ((p[j] & 31u) == 2 && (p[j] & 0x1c000000u) != 0x14000000u) setsX2 = true;
+                    args.step(p[j]);
                 }
-                if (p[j] == kInsnRet || decBrBlr(p[j])) break;
-                args.step(p[j]);
+            }
+            if ((p[i] & 0x1c000000u) == 0x14000000u || decBrBlr(p[i]) || p[i] == kInsnRet) {
+                blockSetsX2 = false;
+            } else if ((p[i] & 31u) == 2) {
+                blockSetsX2 = true;
             }
         }
         return {self.off[0] == 0, std::move(inserts)};
@@ -1426,17 +1598,32 @@ void resolveDimensionRegistration(
         auto const [size, p, n] = img.getFuncInsns(fn, 8192);
         auto const end = (hit.pc - fn) / 4;
         if (end >= n) continue;
+        unsigned selfReg = 0;
+        {
+            ArgumentOffsets s0(0), s1(1);
+            for (size_t i = 0; i < end; ++i) {
+                s0.step(p[i]);
+                s1.step(p[i]);
+            }
+            if (s0.off[0] == 0) selfReg = 0;
+            else if (s1.off[0] == 0) selfReg = 1;
+            else continue;
+        }
         std::vector<uintptr_t> selfHelpers;
-        auto [atSelf, inserts] = collectInserts(fn, end, &selfHelpers);
+        auto [atSelf, inserts] = collectInserts(fn, end, selfReg, &selfHelpers);
         if (!atSelf) continue;
         if (inserts.empty()) {
             for (auto helper : selfHelpers) {
                 auto const [hSz, hP, hN] = img.getFuncInsns(helper, 8192);
-                auto [hOk, hInserts] = collectInserts(helper, hN, nullptr);
+                auto [hOk, hInserts] = collectInserts(helper, hN, 0, nullptr);
                 inserts.insert(hInserts.begin(), hInserts.end());
             }
         }
-        for (auto [off, insert] : inserts) matches.emplace(fn, off, insert);
+        bool hasX2Insert = false;
+        for (auto const& [off, insert, isX2] : inserts) hasX2Insert |= isX2;
+        for (auto const& [off, insert, isX2] : inserts) {
+            if (!hasX2Insert || isX2) matches.emplace(fn, off, insert);
+        }
     }
     if (matches.size() != 1) return;
     std::tie(out.dimensionManagerRegisterVa, out.dimensionManagerDefGroupOff, out.dimensionDefGroupInsertVa) =
@@ -1995,23 +2182,49 @@ void resolveBlockEntity(
     std::vector<uintptr_t> const& slots,
     std::vector<uintptr_t> const& callbacks
 ) {
-    if (callbacks.size() != 1) return;
-    auto const calls = directCalls(img, callbacks.front());
-    if (calls.empty()) return;
-    // The direct implementation and the virtual override can be distinct functions.
-    auto const                direct = directCalls(img, calls.front(), true);
-    std::set<uintptr_t> const signature(direct.begin(), direct.end());
-    std::vector<int>          matches;
+    if (callbacks.size() == 1) {
+        auto const calls = directCalls(img, callbacks.front());
+        if (!calls.empty()) {
+            // The direct implementation and the virtual override can be distinct functions.
+            auto const                direct = directCalls(img, calls.front(), true);
+            std::set<uintptr_t> const signature(direct.begin(), direct.end());
+            std::vector<int>          matches;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                auto const fn = img.resolveVeneer(slots[i]);
+                if (!img.isText(fn)) continue;
+                std::set<uintptr_t> shared;
+                for (auto target : directCalls(img, fn, true)) {
+                    if (signature.count(target) && !img.isPltStub(target)) shared.insert(target);
+                }
+                if (fn == calls.front() || shared.size() >= 2) {
+                    matches.push_back(static_cast<int>(i));
+                }
+            }
+            if (matches.size() == 1) {
+                out.blockSourceGetBlockEntitySlot = matches.front();
+                out.blockSourceGetBlockEntityVa   = slots[matches.front()];
+                return;
+            }
+        }
+    }
+
+    // Fallback: BlockSource::getBlockEntity calls getChunk via blr, masks x/z with #0xf twice,
+    // and dereferences [x0, #0x18] on the returned entry.
+    std::vector<int> matches;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto const fn = img.resolveVeneer(slots[i]);
         if (!img.isText(fn)) continue;
-        std::set<uintptr_t> shared;
-        for (auto target : directCalls(img, fn, true)) {
-            if (signature.count(target) && !img.isPltStub(target)) shared.insert(target);
+        auto const [sz, ins, n] = img.getFuncInsns(fn, 64);
+        if (sz > 256 || n < 12) continue;
+        bool hasBlr = false, hasLdr18 = false;
+        unsigned and0xf = 0;
+        for (size_t j = 0; j < n; ++j) {
+            uint32_t const w = ins[j];
+            if (auto b = decBrBlr(w); b && b->isBlr) hasBlr = true;
+            if ((w & 0xfffffc00u) == 0x12000c00u) ++and0xf; // and w?, w?, #0xf
+            if (w == 0xf9400c00u) hasLdr18 = true;          // ldr x0, [x0, #0x18]
         }
-        if (fn == calls.front() || shared.size() >= 2) {
-            matches.push_back(static_cast<int>(i));
-        }
+        if (hasBlr && and0xf == 2 && hasLdr18) matches.push_back(static_cast<int>(i));
     }
     if (matches.size() == 1) {
         out.blockSourceGetBlockEntitySlot = matches.front();
@@ -2033,13 +2246,15 @@ void resolveBlockClip(
         auto const start = img.funcBounds(pc).first;
         for (auto off : img.extractBlrVoffs(start, (pc - start) / 4)) commandSlots.insert(off / 8);
     }
-    if (commandSlots.empty() || callbacks.empty()) return;
     std::set<uintptr_t> picks;
     for (auto callback : callbacks) {
         for (auto fn : directCalls(img, callback, true)) picks.insert(fn);
     }
     // When the callback is constructed inline, its vptr store is inside _pick itself.
     for (auto pc : callbackRefs) picks.insert(img.funcBounds(pc).first);
+    std::map<uintptr_t, std::set<std::pair<int, int>>> clipSites;
+    std::map<std::tuple<uintptr_t, int, int>, std::set<uintptr_t>> releaseSites;
+    std::map<int, std::set<uintptr_t>> actors;
     std::set<std::tuple<uintptr_t, int, int32_t, int, int, uintptr_t>> matches;
     for (auto fn : picks) {
         auto const [sz, ins, n] = img.getFuncInsns(fn);
@@ -2064,20 +2279,13 @@ void resolveBlockClip(
             int const clip = *nested.begin();
             if (clip == params || static_cast<size_t>(clip) >= blocks.size() || !img.isText(blocks[clip])) continue;
 
-            auto const actor                = img.resolveVeneer(call->target);
+            auto const actor = img.resolveVeneer(call->target);
+            clipSites[actor].emplace(params, clip);
             auto const [bytes, body, count] = img.getFuncInsns(actor, 96);
             std::set<int> tails;
             for (size_t k = 0; k < count; ++k) {
                 if (auto b = decBrBlr(body[k]); b && !b->isBlr) tails.insert(virtualSlot(body, k));
             }
-            if (tails.size() != 1 || !commandSlots.count(*tails.begin())) continue;
-            int const dim = *tails.begin();
-            if (static_cast<size_t>(dim) >= dims.size()) continue;
-            auto const [getter, len] = img.getInsns(dims[dim], 2);
-            if (len != 2 || getter[1] != kInsnRet) continue;
-            auto const ld = decLdrXUimm(getter[0]);
-            if (!ld || ld->rt || ld->rn || !ld->off) continue;
-
             // The moved and temporary HitResult both release a nullable control block in x0.
             std::unordered_map<uintptr_t, unsigned> releases;
             for (size_t k = j + 1; k + 1 < n && k <= j + 64; ++k) {
@@ -2085,22 +2293,255 @@ void resolveBlockClip(
                 auto const cbz = decCbzX(ins[k], fn + k * 4);
                 auto const bl  = decBBl(ins[k + 1], fn + (k + 1) * 4);
                 if (!cbz || cbz->reg || cbz->target <= fn + (k + 1) * 4 || !bl || !bl->isBl) continue;
-                if (img.isText(bl->target) && ++releases[bl->target] >= 2) {
-                    matches.emplace(actor, dim, ld->off, params, clip, bl->target);
-                }
+                if (!img.isText(bl->target)) continue;
+                releaseSites[{actor, params, clip}].insert(bl->target);
+                ++releases[bl->target];
+            }
+            if (tails.size() != 1 || !commandSlots.count(*tails.begin())) continue;
+            int const dim = *tails.begin();
+            if (static_cast<size_t>(dim) >= dims.size()) continue;
+            // Preserve the command + _pick tail evidence even for an inlined Actor::getDimension.
+            actors[dim].insert(actor);
+            if (callbacks.empty()) continue;
+            auto const [getter, len] = img.getInsns(dims[dim], 2);
+            if (len != 2 || getter[1] != kInsnRet) continue;
+            auto const ld = decLdrXUimm(getter[0]);
+            if (!ld || ld->rt || ld->rn || !ld->off) continue;
+            for (auto [target, times] : releases) {
+                if (times >= 2) matches.emplace(actor, dim, ld->off, params, clip, target);
             }
         }
     }
-    if (matches.size() != 1) return;
-    auto const [actor, dim, off, params, clip, release] = *matches.begin();
-    out.actorGetDimensionBlockSourceVa                  = actor;
-    out.dimGetBlockSourceSlot                           = dim;
-    out.dimGetBlockSourceVa                             = dims[dim];
-    out.dimBlockSourceOff                               = off;
-    out.blockSourceClipParamsSlot                       = params;
-    out.blockSourceClipSlot                             = clip;
-    out.blockSourceClipVa                               = blocks[clip];
-    out.hitResultWeakRefReleaseVa                       = release;
+    if (matches.size() == 1) {
+        auto const [actor, dim, off, params, clip, release] = *matches.begin();
+        out.actorGetDimensionBlockSourceVa                  = actor;
+        out.dimGetBlockSourceSlot                           = dim;
+        out.dimGetBlockSourceVa                             = dims[dim];
+        out.dimBlockSourceOff                               = off;
+        out.blockSourceClipParamsSlot                       = params;
+        out.blockSourceClipSlot                             = clip;
+        out.blockSourceClipVa                               = blocks[clip];
+        out.hitResultWeakRefReleaseVa                       = release;
+    }
+    if (out.dimGetBlockSourceSlot >= 0) return;
+
+    // Identify the Dimension getter independently of HitResult destruction.
+    std::map<int, int32_t> getters;
+    std::vector<uintptr_t> targets;
+    for (size_t slot = 0; slot < dims.size(); ++slot) {
+        if (!img.isText(dims[slot])) continue;
+        auto const [p, n] = img.getInsns(dims[slot], 2);
+        if (n != 2 || p[1] != kInsnRet) continue;
+        auto const ld = decLdrXUimm(p[0]);
+        if (!ld || ld->rn || ld->rt || ld->off < 0x40 || ld->off >= 0x400) continue;
+        getters.emplace(static_cast<int>(slot), ld->off);
+        targets.push_back(dims[slot]);
+    }
+    if (getters.empty()) return;
+    auto consumesSource = [&](uintptr_t pc, bool anchored) {
+        auto const [size, p, n] = img.getFuncInsns(pc, 16);
+        ArgumentOffsets source(0);
+        for (size_t i = 0; i < n; ++i) {
+            if (auto b = decBBl(p[i], pc + 4 * i)) {
+                auto const target = img.resolveVeneer(b->target);
+                return !source.off[0] && target && (target == out.blockSourceSetBlockVa
+                    || target == out.blockSourceGetBlockEntityVa || target == out.blockSourceClipVa);
+            }
+            if (p[i] == kInsnRet || decBrBlr(p[i])) break;
+            if (auto ld = decLdrXUimm(p[i]); ld && !ld->off && !source.off[ld->rn]) {
+                int const off = dispatchOffset(p, n, i);
+                if (off < 0) {
+                    source.step(p[i]);
+                    continue;
+                }
+                int const slot = off / 8;
+                return static_cast<size_t>(slot) < blocks.size() && img.isText(blocks[slot])
+                    && (anchored || slot == out.blockSourceSetBlockSlot || slot == out.blockSourceGetBlockEntitySlot
+                        || slot == out.blockSourceClipSlot);
+            }
+            source.step(p[i]);
+        }
+        return false;
+    };
+    std::set<int> proven;
+    for (auto const& [slot, candidates] : actors) {
+        if (getters.count(slot)) proven.insert(slot);
+    }
+    for (auto const& [target, hits] : img.findBranchCallersBatch(targets)) {
+        for (auto const& hit : hits) {
+            if (!hit.isBl) continue;
+            for (auto [slot, off] : getters) {
+                if (dims[slot] == target && consumesSource(hit.pc + 4, commandSlots.count(slot))) proven.insert(slot);
+            }
+        }
+    }
+    std::set<uintptr_t> callers = picks, wrappers;
+    for (auto pc : commandRefs) callers.insert(img.funcBounds(pc).first);
+    for (auto const& [actor, sites] : clipSites) wrappers.insert(actor);
+    for (auto fn : callers) {
+        auto const [size, p, n] = img.getFuncInsns(fn);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            auto const next = fn + (i + 1) * 4;
+            if (auto br = decBrBlr(p[i]); br && br->isBlr) {
+                int const slot = virtualSlot(p, i);
+                if (getters.count(slot) && consumesSource(next, commandSlots.count(slot))) proven.insert(slot);
+            } else if (auto b = decBBl(p[i], next - 4); b && b->isBl && consumesSource(next, false)) {
+                wrappers.insert(img.resolveVeneer(b->target));
+            }
+        }
+    }
+
+    if (proven.size() > 1) return;
+    auto const commitGetter = [&](int slot) {
+        out.dimGetBlockSourceSlot = slot;
+        out.dimGetBlockSourceVa   = dims[slot];
+        out.dimBlockSourceOff     = getters.at(slot);
+    };
+    if (!proven.empty()) commitGetter(*proven.begin());
+
+    // A small Actor wrapper returns the getter result, or loads its field inline.
+    // dimensionTypeGetterVa returns an integer ID, not a Dimension pointer.
+    for (auto actor : wrappers) {
+        if (!img.isText(actor) || img.isPltStub(actor)) continue;
+        if (std::find(targets.begin(), targets.end(), actor) != targets.end()) continue;
+        auto const [size, p, n] = img.getFuncInsns(actor, 96);
+        if (size / 4 > n) continue;
+        ArgumentOffsets self(0);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            auto const call = decBBl(p[i], actor + i * 4);
+            bool const onActor = self.off[0] == 0;
+            self.step(p[i]);
+            if (!onActor || (!arm64decode::blrReg(p[i]) && (!call || !call->isBl))) continue;
+            if (call && img.resolveVeneer(call->target) == out.dimensionTypeGetterVa) continue;
+            ArgumentOffsets dimension(0);
+            for (size_t j = i + 1; j < n; ++j) {
+                auto const b = decBBl(p[j], actor + j * 4);
+                auto const br = decBrBlr(p[j]);
+                auto const ld = decLdrXUimm(p[j]);
+                bool const field = ld && !ld->rt && !dimension.off[ld->rn] && ld->off >= 0x40;
+                if (p[j] == kInsnRet) break;
+                if (!b && !br && !field) {
+                    dimension.step(p[j]);
+                    continue;
+                }
+                if (!field && dimension.off[0]) break;
+                bool returns = (br && !br->isBlr) || (b && !b->isBl);
+                ArgumentOffsets result(0);
+                for (size_t k = j + 1; !returns && k < n; ++k) {
+                    if (p[k] == kInsnRet) {
+                        returns = !result.off[0];
+                        break;
+                    }
+                    if (decBrBlr(p[k]) || decBBl(p[k], actor + k * 4)) break;
+                    result.step(p[k]);
+                }
+                if (returns) {
+                    for (auto [slot, off] : getters) {
+                        if (out.dimGetBlockSourceSlot >= 0 && slot != out.dimGetBlockSourceSlot) continue;
+                        if ((field && ld->off == off) || (br && virtualSlot(p, j) == slot)
+                            || (b && img.resolveVeneer(b->target) == dims[slot])) {
+                            actors[slot].insert(actor);
+                            proven.insert(slot);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (proven.size() > 1) return;
+    if (proven.size() != 1 || actors[*proven.begin()].size() != 1
+        || clipSites[*actors[*proven.begin()].begin()].size() != 1) {
+        // Fallback when Actor::getDimensionBlockSourceConst is inlined inside _pick:
+        // match `blr <dimGetBlockSourceSlot>` -> `ldr x?, [x0]; ... blr <clipParamsSlot>` -> `cbz x0; bl <release>`.
+        std::set<std::tuple<int, int32_t, int, int, uintptr_t>> inlinedMatches;
+        for (auto fn : picks) {
+            auto const [sz, ins, n] = img.getFuncInsns(fn);
+            for (size_t i = 0; i + 2 < n; ++i) {
+                auto const dbr = decBrBlr(ins[i]);
+                if (!dbr || !dbr->isBlr) continue;
+                int const dimSlot = virtualSlot(ins, i);
+                if (!getters.count(dimSlot)) continue;
+                if (proven.size() == 1 && dimSlot != *proven.begin()) continue;
+                auto const vt = decLdrXUimm(ins[i + 1]);
+                if (!vt || vt->rn || vt->off) continue;
+                size_t j = i + 2;
+                while (j < n && j <= i + 16 && !decBrBlr(ins[j]) && !arm64decode::isBl(ins[j])) ++j;
+                if (j >= n || j > i + 16) continue;
+                auto const cbr = decBrBlr(ins[j]);
+                if (!cbr || !cbr->isBlr) continue;
+                int const params = virtualSlot(ins, j);
+                if (params < 0 || static_cast<size_t>(params) >= blocks.size()) continue;
+                auto const [wrapperSize, wrapper, words] = img.getFuncInsns(blocks[params], 64);
+                std::set<int> nested;
+                for (size_t k = 0; k < words; ++k) {
+                    if (auto b = decBrBlr(wrapper[k]); b && b->isBlr) nested.insert(virtualSlot(wrapper, k));
+                }
+                if (nested.size() != 1 || *nested.begin() < 0) continue;
+                int const clip = *nested.begin();
+                if (clip == params || static_cast<size_t>(clip) >= blocks.size() || !img.isText(blocks[clip])) continue;
+
+                std::unordered_map<uintptr_t, unsigned> releases;
+                for (size_t k = j + 1; k + 1 < n && k <= j + 64; ++k) {
+                    if (decBrBlr(ins[k])) break;
+                    auto const cbz = decCbzX(ins[k], fn + k * 4);
+                    auto const bl  = decBBl(ins[k + 1], fn + (k + 1) * 4);
+                    if (!cbz || cbz->reg || cbz->target <= fn + (k + 1) * 4 || !bl || !bl->isBl) continue;
+                    auto const rel = img.resolveVeneer(bl->target);
+                    if (img.isText(rel) && !img.isPltStub(rel)) ++releases[rel];
+                }
+                for (auto [target, times] : releases) {
+                    if (times >= 2) inlinedMatches.emplace(dimSlot, getters.at(dimSlot), params, clip, target);
+                }
+            }
+        }
+        if (inlinedMatches.size() != 1) return;
+        auto const [dimSlot, dimOff, params, clip, release] = *inlinedMatches.begin();
+        out.dimGetBlockSourceSlot     = dimSlot;
+        out.dimGetBlockSourceVa       = dims[dimSlot];
+        out.dimBlockSourceOff         = dimOff;
+        out.blockSourceClipParamsSlot = params;
+        out.blockSourceClipSlot       = clip;
+        out.blockSourceClipVa         = blocks[clip];
+        out.hitResultWeakRefReleaseVa = release;
+
+        // Locate Actor::getDimensionBlockSourceConst as the unique small Actor function tail-calling dimSlot.
+        uintptr_t actorBase = out.actorSetArmorVa;
+        if (!actorBase) {
+            auto const ats = img.resolvePrimaryVtable("5Actor");
+            if (ats.size() == 1 && !ats.front().slots.empty()) actorBase = img.resolveVeneer(ats.front().slots[0]);
+        }
+        if (actorBase) {
+            uintptr_t const lo = actorBase > 0x40000 ? actorBase - 0x40000 : img.textRange.start;
+            uintptr_t const hi = std::min(img.textRange.end, actorBase + 0x40000);
+            std::vector<uintptr_t> actorCands;
+            auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), lo);
+            for (; it != img.ehStarts.end() && *it < hi; ++it) {
+                auto const [bsz, bp, bn] = img.getFuncInsns(*it, 48);
+                if (bsz > 48 * 4 || bn < 8) continue;
+                for (size_t k = 0; k < bn; ++k) {
+                    if (auto const b = decBrBlr(bp[k]); b && !b->isBlr && virtualSlot(bp, k) == dimSlot) {
+                        actorCands.push_back(*it);
+                        break;
+                    }
+                }
+            }
+            if (actorCands.size() == 1) out.actorGetDimensionBlockSourceVa = actorCands.front();
+        }
+        return;
+    }
+    int const slot = *proven.begin();
+    if (out.dimGetBlockSourceSlot < 0) commitGetter(slot);
+    if (actors[slot].size() != 1) return;
+    auto const actor = *actors[slot].begin();
+    out.actorGetDimensionBlockSourceVa = actor;
+    if (clipSites[actor].size() != 1) return;
+    auto const [params, clip] = *clipSites[actor].begin();
+    out.blockSourceClipParamsSlot = params;
+    out.blockSourceClipSlot = clip;
+    out.blockSourceClipVa = blocks[clip];
+    auto const& releases = releaseSites[{actor, params, clip}];
+    if (releases.size() == 1) out.hitResultWeakRefReleaseVa = *releases.begin();
 }
 
 void resolveWorldAccessAnchors(ResolveContext& ctx) {
@@ -2146,26 +2587,44 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
         }
     }
 
+    auto const weatherTables = img.resolvePrimaryVtable("7Weather");
+    uintptr_t const weatherVt = (weatherTables.size() == 1u) ? weatherTables.front().vtable : 0u;
+
     // Fused single-pass parallel .text scan for B0w (Weather ctor + apply), B0d (DimensionTypeComponent),
     // B6b (ParticleSystemEngine::tick), and B6c (SubChunk state getter/setter).
-    // The Weather constructor is the one short function that zeroes two of its own fields and
-    // reloads [this,#0x58] (its Level*) before returning. The Dimension constructor is its only
-    // caller, and the weather pointer is the `str` written right after that call.
+    // The Weather constructor initializes the Weather vtable, zeroes/initializes its weather float
+    // fields, and reloads its owning Level/Dimension pointer before returning. The Dimension
+    // constructor is its only caller, and the weather pointer is the `str` written right after.
     auto const isWeatherCtor = [&](uintptr_t fn) -> bool {
-        auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
-        if (ins == nullptr || cnt < 48u || cnt > 64u || sz > 64u * 4u) return false;
-        bool     reloadsLevel = false;
+        auto const [sz, ins, cnt] = img.getFuncInsns(fn, 180u);
+        if (ins == nullptr || cnt < 32u || cnt > 180u || sz > 180u * 4u) return false;
+        bool     hasWeatherVt = (weatherVt == 0u);
+        bool     reloadsPtr   = false;
         unsigned zeroed       = 0;
+        unsigned floatStores  = 0;
         bool     returned     = false;
         for (size_t j = 0; j < cnt; ++j) {
             if (ins[j] == kInsnRet) {
-                returned = j >= 40u;
+                returned = j >= 32u;
                 break;
             }
-            if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off == 0x58) reloadsLevel = true;
+            if (!hasWeatherVt && j + 1u < cnt) {
+                if (auto const ap = decAdrp(ins[j], fn + j * 4u)) {
+                    for (size_t k = j + 1u; k <= j + 4u && k < cnt; ++k) {
+                        if (auto const ad = decAddXUimm(ins[k]); ad && ad->rn == ap->rd
+                            && ap->page + static_cast<uintptr_t>(ad->imm) == weatherVt) {
+                            hasWeatherVt = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off >= 0x40) reloadsPtr = true;
             if (auto const st = decStrWUimm(ins[j]); st && st->rt == 31) ++zeroed;
+            if ((ins[j] & 0xFFC003E0u) == 0xAD000000u) ++zeroed; // stp qN, qM, [xR, #imm]
+            if (auto const sf = decStrSUimm(ins[j]); sf && sf->off >= 0x20) ++floatStores;
         }
-        return returned && reloadsLevel && zeroed >= 2u;
+        return returned && hasWeatherVt && reloadsPtr && zeroed >= 1u && floatStores >= 2u;
     };
 
     // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
@@ -2228,7 +2687,8 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                         int64_t const   disp = signExt(w & 0x03FFFFFFu, 26) * 4;
                         uintptr_t const target =
                             static_cast<uintptr_t>(static_cast<int64_t>(img.textRange.start + i * 4u) + disp);
-                        if (img.isText(target) && img.funcSize(target) == 58u * 4u) {
+                        size_t const fsz = img.funcSize(target);
+                        if (img.isText(target) && fsz >= 32u * 4u && fsz <= 180u * 4u) {
                             auto [it, inserted] = weatherCtorCache.emplace(target, false);
                             if (inserted) {
                                 it->second = isWeatherCtor(target);
@@ -2238,10 +2698,16 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                             }
                         }
                     }
-                    if (w == 0x712EE91Fu && i + 48u < n) {
+                    if (w == 0x712EE91Fu && i + 20u < n) {
+                        uintptr_t const siteVa     = img.textRange.start + i * 4u;
+                        auto const [fnSt, fnEn]    = img.funcBounds(siteVa);
+                        size_t jEnd                = std::min(i + 96u, n);
+                        if (fnEn > siteVa && fnEn <= img.textRange.end) {
+                            jEnd = std::min(jEnd, static_cast<size_t>((fnEn - img.textRange.start) / 4u));
+                        }
                         std::vector<int32_t> floatOffs;
                         std::vector<int32_t> zeroOffs;
-                        for (size_t j = i; j < i + 96u && j < n; ++j) {
+                        for (size_t j = i; j < jEnd; ++j) {
                             if (auto const st = decStrSUimm(words[j]);
                                 st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
                                 floatOffs.push_back(st->off);
@@ -2250,7 +2716,6 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                                 st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
                                 zeroOffs.push_back(st->off);
                             }
-                            if (words[j] == kInsnRet && j > i + 40u) break;
                         }
                         std::sort(floatOffs.begin(), floatOffs.end());
                         floatOffs.erase(std::unique(floatOffs.begin(), floatOffs.end()), floatOffs.end());
@@ -2648,12 +3113,10 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
         auto const                    reject        = [&](std::string why) {
             out.notes.push_back("DimensionTypeComponent getter: " + std::move(why));
         };
-        if (hits.size() != 1u) {
-            reject("expected exactly 1 pattern hit, got " + std::to_string(hits.size()));
-        } else if (hits[0] < img.textRange.start + 8u || ((hits[0] - 8u) & 3u) != 0u) {
-            reject("pattern hit is not 8 bytes into an aligned function");
-        } else {
-            uintptr_t const fn    = hits[0] - 8u;
+        std::vector<uintptr_t> valid;
+        for (uintptr_t hit : hits) {
+            if (hit < img.textRange.start + 8u || ((hit - 8u) & 3u) != 0u) continue;
+            uintptr_t const fn    = hit - 8u;
             auto const [ins, cnt] = img.getInsns(fn, 1u);
             // paciasp, or stp x29, x30, [sp, #-16]! (0xA9BF7BFD) — both open the 1.26.60.4 prologue.
             auto const stp        = (cnt == 1u) ? decStpXPreIndex(ins[0]) : std::nullopt;
@@ -2663,8 +3126,8 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
             bool indexed = false;
             bool rets    = false;
             if (prologueOk) {
-                // The indexed load sits at +0xbc and ret further on (pattern ends at +20).
-                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 48u);
+                // The indexed load sits at +0xbc..+0xd0 and ret further on (pattern ends at +20).
+                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 64u);
                 for (size_t j = 0; body && j < bodyCnt; ++j) {
                     if (body[j] == kLdrW0Indexed) indexed = true;
                     if (body[j] == kInsnRet) {
@@ -2674,13 +3137,15 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                 }
             }
             size_t const fsz = img.funcSize(fn);
-            if (!prologueOk || !indexed || !rets) {
-                reject("hit failed prologue / indexed-load / ret validation");
-            } else if (fsz != 0 && (fsz < 0x80u || fsz > 0x140u)) {
-                reject("function size 0x" + std::to_string(fsz) + " outside ~0xcc window");
-            } else {
-                out.dimensionTypeGetterVa = fn;
-            }
+            if (!prologueOk || !indexed || !rets) continue;
+            if (fsz != 0 && (fsz < 0x80u || fsz > 0x140u)) continue;
+            valid.push_back(fn);
+        }
+        if (valid.size() != 1u) {
+            reject("expected 1 valid candidate from " + std::to_string(hits.size()) + " pattern hits, got "
+                   + std::to_string(valid.size()));
+        } else {
+            out.dimensionTypeGetterVa = valid[0];
         }
     }
 }

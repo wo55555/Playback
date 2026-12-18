@@ -285,7 +285,8 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
                                mEntityRender6Hooked,
                                "ActorRenderDispatcher::render6"
                         );
-    bool const render5Ok = mEntityRender5Hooked.load(std::memory_order_acquire)
+    bool const render5Ok = anchorsCopy.actorRenderDispatcherRender5Va == 0
+                        || mEntityRender5Hooked.load(std::memory_order_acquire)
                         || installDetour(
                                anchorsCopy.actorRenderDispatcherRender5Va,
                                anchorsCopy,
@@ -335,7 +336,9 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
 
 bool AndroidGameRuntime::isEntityRenderHooksInstalled() const noexcept {
     return !mStopping.load(std::memory_order_acquire) && mEntityRenderHooked.load(std::memory_order_acquire)
-        && mEntityRender3Hooked.load(std::memory_order_acquire) && mEntityRender5Hooked.load(std::memory_order_acquire)
+        && mEntityRender3Hooked.load(std::memory_order_acquire)
+        && (mDetourAnchors.actorRenderDispatcherRender5Va == 0
+            || mEntityRender5Hooked.load(std::memory_order_acquire))
         && mEntityRender6Hooked.load(std::memory_order_acquire);
 }
 
@@ -425,12 +428,21 @@ void* AndroidGameRuntime::getActorSpatialNetworkData(void const* actor) const no
         return nullptr;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
-    if (!isCodePtrInImage(a.actorGetSpatialNetworkDataVa, a)) {
-        return nullptr;
+    if (isCodePtrInImage(a.actorGetSpatialNetworkDataVa, a)) {
+        void* const data =
+            reinterpret_cast<ActorGetSpatialNetworkDataFn>(mc::stripTag(a.actorGetSpatialNetworkDataVa))(actor);
+        return isSanePtr(data) ? data : nullptr;
     }
-    void* const data =
-        reinterpret_cast<ActorGetSpatialNetworkDataFn>(mc::stripTag(a.actorGetSpatialNetworkDataVa))(actor);
-    return isSanePtr(data) ? data : nullptr;
+    if (a.actorSpatialNetworkDataOff >= 0) {
+        void*           data = nullptr;
+        uintptr_t const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor))
+                             + static_cast<uintptr_t>(a.actorSpatialNetworkDataOff);
+        if (!readProcessMemory(addr, sizeof(data), &data)) {
+            return nullptr;
+        }
+        return isSanePtr(data) ? data : nullptr;
+    }
+    return nullptr;
 }
 
 bool AndroidGameRuntime::isSpectatorPlayer(uintptr_t actorAddr) const noexcept {

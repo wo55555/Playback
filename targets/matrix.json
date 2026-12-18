@@ -174,20 +174,6 @@
       "ci_runner": "ubuntu-latest",
       "profile": "src/playback/profiles/targets/android_arm64_2660.h",
       "tier": "experimental"
-    },
-    {
-      "id": "android-arm64-26.70",
-      "os": "android",
-      "arch": "arm64",
-      "platform": "android-arm64",
-      "mc_version": "26.70",
-      "mc_code": 2670,
-      "packaging": "preloader-universal",
-      "asset_name": "playback-android-0.5.0-arm64-v8a.levipack",
-      "toolchain": "ndk",
-      "ci_runner": "ubuntu-latest",
-      "profile": "src/playback/profiles/targets/android_arm64_2670.h",
-      "tier": "experimental"
     }
   ]
 }

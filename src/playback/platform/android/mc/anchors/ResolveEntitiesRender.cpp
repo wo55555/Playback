@@ -938,6 +938,38 @@ void resolveHands(ResolveContext& ctx, Addresses const& slots, Addresses const& 
     }
     if (levels.empty() && ctx.concreteEntry(ctx.igpsRenderLevelVa)
         && (!out.inGamePlayScreenRenderVa || calls.count(ctx.igpsRenderLevelVa))) levels.insert(ctx.igpsRenderLevelVa);
+    auto const scanHandGuard = [&](uintptr_t candFn, size_t i, uint32_t const* p, size_t n, size_t size,
+                                   auto&& onMatch) {
+        auto const w = p[i];
+        auto const tb = decTbzBit0W(w, candFn + i * 4, false);
+        if (!tb || tb->reg || !i || !arm64decode::isBl(p[i - 1])) return;
+        auto const skip = tb->target;
+        if (skip <= candFn + i * 4 || skip > candFn + size || skip - (candFn + i * 4) > 0x80) return;
+        auto const guard = renderCall(img, candFn, p, i - 1);
+        if (!guard) return;
+        auto const end = std::min(n, size_t((skip - candFn) / 4));
+        for (size_t j = i + 1; j < end; ++j) {
+            auto const wrapper = renderCall(img, candFn, p, j);
+            if (!wrapper) continue;
+            std::set<uintptr_t> methods, preferred;
+            collectHandRenderers(ctx, wrapper, methods, preferred);
+            if (!methods.empty() || !preferred.empty()) onMatch(guard, wrapper, methods, preferred);
+        }
+    };
+    if (levels.empty() && !slots.empty()) {
+        for (auto slotFn : slots) {
+            if (!ctx.concreteEntry(slotFn) || img.funcSize(slotFn) < 0x400) continue;
+            if (out.inGamePlayScreenRenderVa && !calls.count(slotFn)) continue;
+            auto const [size, p, n] = img.getFuncInsns(slotFn, 4096);
+            bool found = false;
+            for (size_t i = 1; i < n && !found; ++i) {
+                scanHandGuard(slotFn, i, p, n, size, [&](uintptr_t, uintptr_t, auto const&, auto const& preferred) {
+                    if (!preferred.empty()) found = true;
+                });
+            }
+            if (found) levels.insert(slotFn);
+        }
+    }
     if (levels.size() != 1) return;
     auto const fn = *levels.begin();
     out.inGamePlayScreenRenderLevelVa = fn;
@@ -972,6 +1004,18 @@ void resolveHands(ResolveContext& ctx, Addresses const& slots, Addresses const& 
                         guardedHands.emplace(guard, wrapper, method);
                 }
             }
+        }
+    }
+    if (hands.empty() && preferredHands.empty() && guardedHands.empty()) {
+        for (size_t i = 1; i < n; ++i) {
+            scanHandGuard(fn, i, p, n, size,
+                          [&](uintptr_t guard, uintptr_t wrapper, auto const& methods, auto const& preferred) {
+                              for (auto method : methods) hands.emplace(guard, wrapper, method);
+                              for (auto method : preferred) {
+                                  preferredHands.emplace(guard, wrapper, method);
+                                  guardedHands.emplace(guard, wrapper, method);
+                              }
+                          });
         }
     }
     if (!guardedHands.empty()) hands = std::move(guardedHands);
@@ -1269,6 +1313,40 @@ void resolveObserverSkin(ResolveContext& ctx, Addresses const& refs, uintptr_t h
     if (candidates.empty()) candidates = std::move(nearby);
     if (candidates.size() > 1)
         std::erase_if(candidates, [&](auto const& candidate) { return !calls.count(std::get<0>(candidate)); });
+    if (candidates.empty()) {
+        std::set<std::pair<uintptr_t, int32_t>> inlined;
+        for (auto pc : refs) {
+            auto const fn = img.funcBounds(pc).first;
+            if (!ctx.concreteEntry(fn)) continue;
+            auto const [size, p, n] = img.getFuncInsns(fn, 48);
+            bool sawArgLdp = false;
+            int32_t skinOff = -1;
+            uint32_t skinReg = 31;
+            bool sawSwap = false;
+            for (size_t i = 0; i < n; ++i) {
+                if (p[i] == kInsnRet) break;
+                if (auto ldp = decLdpXSigned(p[i]); ldp && ldp->rn == 1 && ldp->off == 0) sawArgLdp = true;
+                if (auto ld = decLdrXUimm(p[i]); ld && ld->rn == 0 && ld->rt < 31 && ld->off >= 0x500 && ld->off <= 0x1200) {
+                    skinOff = ld->off;
+                    skinReg = ld->rt;
+                }
+                if (skinReg < 31 && (p[i] & 0xffe00000u) == 0xa9000000u) {
+                    uint32_t const rn = (p[i] >> 5) & 31u;
+                    uint32_t const imm7 = (p[i] >> 15) & 0x7fu;
+                    if (rn == skinReg && imm7 == 0) {
+                        sawSwap = true;
+                        break;
+                    }
+                }
+            }
+            if (sawArgLdp && sawSwap && skinOff >= 0x500) inlined.emplace(fn, skinOff);
+        }
+        if (inlined.size() == 1) {
+            out.playerUpdateSkinVa = inlined.begin()->first;
+            out.playerSkinOff = inlined.begin()->second;
+            return;
+        }
+    }
     if (candidates.size() != 1) return;
     auto const [update, getter, off] = *candidates.begin();
     if (!calls.count(update)) {
@@ -1353,8 +1431,12 @@ void collectInventory(ResolveContext const& ctx, uintptr_t handler, Addresses co
     auto const [size, p, n] = img.getFuncInsns(handler);
     for (size_t i = 0; i < n; ++i) {
         auto const getter = renderCall(img, handler, p, i);
-        if (!getter) continue;
-        auto const supplies = pointerGetter(img, getter);
+        int32_t supplies = -1;
+        if (getter) {
+            supplies = pointerGetter(img, getter);
+        } else if (auto const ld = decLdrXUimm(p[i]); ld && !ld->rt && ld->off >= 0x300 && ld->off <= 0x900) {
+            supplies = ld->off;
+        }
         if (supplies < 0x300 || supplies > 0x900) continue;
         for (size_t j = i + 1; j < std::min(n, i + 16); ++j) {
             if (decBrBlr(p[j])) break;
@@ -1480,25 +1562,6 @@ void resolveInventory(ResolveContext& ctx, uintptr_t handler, Addresses const& s
             reg = ld->rn;
         }
     }
-    // With direct calls there is no BLR slot to recover. Check the Inventory ABI pair together.
-    if (getters.empty() && slots.size() > 13 && slots[8] != slots[13] && ctx.concreteEntry(slots[8])
-        && ctx.concreteEntry(slots[13]) && inventorySetter(img, slots[13])) {
-        auto const [getterSize, body, length] = img.getFuncInsns(slots[8], 128);
-        bool reference = false;
-        for (size_t i = 0; i < length; ++i) {
-            auto const w = body[i];
-            if (arm64decode::isBl(w) || decBrBlr(w) || (decLdrWUimm(w) && !(w & 31u))) reference = false;
-            if (!(w & 31u) && (decLdrXUimm(w) || decMovXReg(w) || decAddXUimm(w)
-                || (w & 0xff200000u) == 0x8b000000u)) reference = true;
-            if (w == kInsnRet && reference) {
-                out.inventoryGetItemSlot = 8;
-                out.inventorySetItemSlot = 13;
-                return;
-            }
-        }
-    }
-    if (getters.size() != 1) return;
-    out.inventoryGetItemSlot = *getters.begin();
     // Only a verified forwarding overload may supply forceBalance to a setter that reads w3.
     auto const forwardsWithW3 = [&](int setSlot) {
         if (!ctx.concreteEntry(slots[setSlot - 1])) return false;
@@ -1521,6 +1584,32 @@ void resolveInventory(ResolveContext& ctx, uintptr_t handler, Addresses const& s
         }
         return false;
     };
+    // With direct calls there is no BLR slot to recover. Check the Inventory ABI pair together.
+    if (getters.empty() && slots.size() > 13 && ctx.concreteEntry(slots[8])) {
+        auto const [getterSize, body, length] = img.getFuncInsns(slots[8], 128);
+        bool reference = false;
+        for (size_t i = 0; i < length; ++i) {
+            auto const w = body[i];
+            if (arm64decode::isBl(w) || decBrBlr(w) || (decLdrWUimm(w) && !(w & 31u))) reference = false;
+            if (!(w & 31u) && (decLdrXUimm(w) || decMovXReg(w) || decAddXUimm(w)
+                || (w & 0xff200000u) == 0x8b000000u)) reference = true;
+            if (w == kInsnRet && reference) {
+                for (int setSlot : {13, 14}) {
+                    if (size_t(setSlot) >= slots.size() || slots[8] == slots[setSlot]
+                        || !ctx.concreteEntry(slots[setSlot])) continue;
+                    bool const forwarded = forwardsWithW3(setSlot);
+                    if (inventorySetter(img, slots[setSlot], forwarded)) {
+                        out.inventoryGetItemSlot = 8;
+                        out.inventorySetItemSlot = forwarded ? setSlot - 1 : setSlot;
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (getters.size() != 1) return;
+    out.inventoryGetItemSlot = *getters.begin();
     for (int slot = std::max(10, out.inventoryGetItemSlot + 1); slot <= 18 && size_t(slot) < slots.size(); ++slot) {
         if (!ctx.concreteEntry(slots[slot])) continue;
         bool const forwarded = forwardsWithW3(slot);
@@ -1546,7 +1635,7 @@ bool gameTypeGetter(ResolveContext const& ctx, uintptr_t fn) {
     bool hash = false;
     for (size_t j = 0; j < count; ++j) {
         if (loadsHash(code, count, j, 0x88d3eddfu)) hash = true;
-        if (code[j] != 0x7100141fu) continue; // cmp w0,#5
+        if ((code[j] & 0xfffffc1fu) != 0x7100141fu) continue; // cmp wN,#5
         if (hash) return true;
         // An outlined component lookup returns the game type directly in w0.
         if (!j || !arm64decode::isBl(code[j - 1])) continue;
@@ -1559,7 +1648,8 @@ bool gameTypeGetter(ResolveContext const& ctx, uintptr_t fn) {
     return false;
 }
 
-void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std::pair<int, uintptr_t>>& matches) {
+void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std::pair<int, uintptr_t>>& matches,
+                      std::set<uintptr_t>& outDirectGetters) {
     auto const& img = ctx.img;
     auto const& player = ctx.getSlots("Player");
     auto const [size, p, n] = img.getFuncInsns(handler);
@@ -1609,6 +1699,7 @@ void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std
         setters.insert(slot);
         for (auto getter : directGetters) matches.emplace(slot, getter);
     }
+    outDirectGetters.insert(directGetters.begin(), directGetters.end());
     for (int slot : setters) {
         auto const setter = player[slot];
         uintptr_t const radius = slot == 211 ? 0x40000 : 0x2000;
@@ -1622,11 +1713,13 @@ void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std
 
 void resolveGameType(ResolveContext& ctx, uintptr_t handler) {
     std::set<std::pair<int, uintptr_t>> matches;
-    collectGameTypes(ctx, handler, matches);
+    std::set<uintptr_t> directGetters;
+    collectGameTypes(ctx, handler, matches, directGetters);
     if (matches.empty()) {
-        for (auto helper : observerHelpers(ctx, handler)) collectGameTypes(ctx, helper, matches);
+        for (auto helper : observerHelpers(ctx, handler)) collectGameTypes(ctx, helper, matches, directGetters);
     }
     if (matches.size() == 1) std::tie(ctx.out.playerSetGameTypeSlot, ctx.out.playerGetGameTypeVa) = *matches.begin();
+    else if (matches.empty() && directGetters.size() == 1) ctx.out.playerGetGameTypeVa = *directGetters.begin();
 }
 
 constexpr uint32_t componentHash(std::string_view name) {
@@ -1731,6 +1824,86 @@ void resolveItemInUse(ResolveContext& ctx) {
             *layouts.begin();
 }
 
+int32_t extractLrMemberOff(RuntimeImage const& img, uintptr_t getter) {
+    if (!img.isText(getter) || img.isPltStub(getter)) return -1;
+    auto const [bytes, p, n] = img.getFuncInsns(getter, 40);
+    if (!n || bytes != n * 4 || n > 40) return -1;
+    std::array<bool, 32> isSelf{};
+    isSelf[0] = true;
+    std::set<int32_t> offs;
+    for (size_t i = 0; i < n; ++i) {
+        auto const w = p[i];
+        if (auto const ld = decLdrXUimm(w)) {
+            if (ld->rn < 31 && isSelf[ld->rn] && ld->off >= 0x200 && ld->off <= 0x600) offs.insert(ld->off);
+            if (ld->rt < 31) isSelf[ld->rt] = false;
+        } else if (auto const ad = decAddXUimm(w)) {
+            if (ad->rn < 31 && isSelf[ad->rn] && ad->imm >= 0x200 && ad->imm <= 0x600) offs.insert(ad->imm);
+            if (ad->rd < 31) isSelf[ad->rd] = false;
+        } else if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31) isSelf[mv->dst] = mv->src < 31 ? isSelf[mv->src] : false;
+        } else if (arm64decode::isBl(w) || decBrBlr(w)) {
+            return -1;
+        } else {
+            for (uint32_t reg = 0; reg < 31; ++reg) {
+                if (isSelf[reg] && overwritesReg(w, reg)) isSelf[reg] = false;
+            }
+        }
+        if (w == kInsnRet) break;
+    }
+    return offs.size() == 1 ? *offs.begin() : -1;
+}
+
+int32_t resolveLrOffFromClear(RuntimeImage const& img, uintptr_t clearVa) {
+    if (!img.isText(clearVa) || img.isPltStub(clearVa)) return -1;
+    auto const callers = img.findBranchCallersBatch({clearVa});
+    std::vector<uintptr_t> callPcs, veneers;
+    if (auto it = callers.find(clearVa); it != callers.end()) {
+        for (auto const& hit : it->second) {
+            if (hit.isBl) callPcs.push_back(hit.pc);
+            else if (img.resolveVeneer(hit.pc) == clearVa) veneers.push_back(hit.pc);
+        }
+    }
+    if (!veneers.empty()) {
+        for (auto const& [vPc, vHits] : img.findBranchCallersBatch(veneers)) {
+            (void)vPc;
+            for (auto const& hit : vHits) {
+                if (hit.isBl) callPcs.push_back(hit.pc);
+            }
+        }
+    }
+    std::set<int32_t> offs;
+    for (uintptr_t callPc : callPcs) {
+        auto const fnStart = img.funcBounds(callPc).first;
+        if (!img.isText(fnStart) || callPc <= fnStart) continue;
+        uint32_t curReg = 0;
+        size_t const maxBack = std::min<size_t>(8u, static_cast<size_t>((callPc - fnStart) / 4u));
+        for (size_t k = 1u; k <= maxBack; ++k) {
+            uintptr_t const pc = callPc - k * 4u;
+            auto const [wPtr, wCnt] = img.getInsns(pc, 1u);
+            if (wCnt != 1u) break;
+            uint32_t const w = wPtr[0];
+            if (curReg == 0u) {
+                if (auto const mv = decMovXReg(w); mv && mv->dst == 0u && mv->src >= 19u && mv->src <= 28u) {
+                    curReg = mv->src;
+                    continue;
+                }
+                if (auto const b = decBBl(w, pc); b && b->isBl) {
+                    auto const off = extractLrMemberOff(img, img.resolveCallTarget(b->target));
+                    if (off >= 0) offs.insert(off);
+                    break;
+                }
+            }
+            if (auto const ld = decLdrXUimm(w);
+                ld && ld->rt == curReg && ld->rn >= 19u && ld->rn <= 28u && ld->off >= 0x200 && ld->off <= 0x600) {
+                offs.insert(ld->off);
+                break;
+            }
+            if (decBBl(w, pc) || decBrBlr(w)) break;
+        }
+    }
+    return offs.size() == 1 ? *offs.begin() : -1;
+}
+
 void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
     uintptr_t const render = out.lrcRenderVa;
     if (!img.isText(render)) return;
@@ -1791,6 +1964,7 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
         std::set<uintptr_t> system;
         std::set<uintptr_t> renderCalls;
         std::set<uintptr_t> tails;
+        std::vector<std::pair<uintptr_t, int32_t>> memberOffCalls;
     };
     auto inspect = [&](uintptr_t op) {
         Calls result;
@@ -1799,6 +1973,8 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
         enum RegKind { Unknown, Self, CaptureCam, CaptureCtx, RetVal, MemberPtr, CamFieldAddr };
         std::array<bool, 32>    sysReg{};
         std::array<RegKind, 32> kind{};
+        std::array<int32_t, 32> memberOff{};
+        memberOff.fill(-1);
         kind[0] = Self;
         for (size_t i = 0; i < n; ++i) {
             auto const w = p[i];
@@ -1806,6 +1982,10 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
                 if (out.lrParticleSystemEngineOff >= 0 && ld->off == out.lrParticleSystemEngineOff) sysReg[ld->rt] = true;
                 else if (sysReg[ld->rt]) sysReg[ld->rt] = false;
                 if (ld->rt < 31) {
+                    memberOff[ld->rt] = (ld->rn < 31 && kind[ld->rn] == MemberPtr
+                                         && ld->off >= 0x200 && ld->off <= 0x600)
+                                          ? ld->off
+                                          : -1;
                     if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 8) kind[ld->rt] = CaptureCam;
                     else if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 0x10) kind[ld->rt] = CaptureCtx;
                     else if (ld->rn < 31 && (kind[ld->rn] == CaptureCam || kind[ld->rn] == MemberPtr))
@@ -1814,7 +1994,10 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
                 }
             } else if (auto ld = decLdpXSigned(w)) {
                 for (uint32_t rt : {ld->rt1, ld->rt2}) {
-                    if (rt < 31) sysReg[rt] = false;
+                    if (rt < 31) {
+                        sysReg[rt] = false;
+                        memberOff[rt] = -1;
+                    }
                 }
                 if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 8) {
                     if (ld->rt1 < 31) kind[ld->rt1] = CaptureCam;
@@ -1829,19 +2012,25 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
             } else if (auto ad = decAddXUimm(w)) {
                 if (ad->rd < 31) {
                     sysReg[ad->rd] = false;
+                    memberOff[ad->rd] = -1;
                     kind[ad->rd]   = (ad->rn < 31 && kind[ad->rn] == CaptureCam) ? CamFieldAddr : Unknown;
                 }
             } else if (auto mv = decMovXReg(w)) {
                 if (mv->dst != 31) {
                     sysReg[mv->dst] = sysReg[mv->src];
+                    memberOff[mv->dst] = (mv->src < 31) ? memberOff[mv->src] : -1;
                     kind[mv->dst]   = (mv->src < 31) ? kind[mv->src] : Unknown;
                 }
             } else if (auto b = decBBl(w, op + i * 4)) {
                 auto const target = img.resolveCallTarget(b->target);
                 if (b->isBl) {
+                    int32_t retOff = -1;
                     if (executable(target)) {
                         result.direct.push_back(target);
                         if (sysReg[0] && kind[1] == CaptureCtx) result.system.insert(target);
+                        if (memberOff[0] >= 0 && kind[1] == CaptureCtx)
+                            result.memberOffCalls.emplace_back(target, memberOff[0]);
+                        if (kind[0] == MemberPtr) retOff = extractLrMemberOff(img, target);
                         if ((kind[0] == RetVal || kind[0] == MemberPtr) && kind[1] == CaptureCtx
                             && kind[2] == CamFieldAddr) {
                             result.renderCalls.insert(target);
@@ -1849,17 +2038,21 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
                     }
                     std::fill_n(sysReg.begin(), 19, false);
                     std::fill_n(kind.begin(), 19, Unknown);
+                    std::fill_n(memberOff.begin(), 19, -1);
                     kind[0] = RetVal;
+                    memberOff[0] = retOff;
                 } else if ((b->target < op || b->target >= op + bytes) && executable(target) && target != op) {
                     result.tails.insert(target);
                 }
             } else if (auto const rbr = decBrBlr(w); rbr && rbr->isBlr) {
                 std::fill_n(sysReg.begin(), 19, false);
                 std::fill_n(kind.begin(), 19, Unknown);
+                std::fill_n(memberOff.begin(), 19, -1);
                 kind[0] = RetVal;
             } else {
                 for (uint32_t reg = 0; reg < 31; ++reg) {
                     if (sysReg[reg] && overwritesReg(w, reg)) sysReg[reg] = false;
+                    if (memberOff[reg] >= 0 && overwritesReg(w, reg)) memberOff[reg] = -1;
                     if (kind[reg] != Unknown && overwritesReg(w, reg)) kind[reg] = Unknown;
                 }
             }
@@ -1881,6 +2074,24 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
         if (candidates.size() == 1) out.particleSystemEngineRenderVa = *candidates.begin();
     }
     if (out.particleSystemEngineRenderVa == out.particleEngineRenderVa) out.particleSystemEngineRenderVa = 0;
+    auto collectOff = [](auto const& calls, uintptr_t targetVa) -> int32_t {
+        std::set<int32_t> offs;
+        for (auto const& [t, off] : calls.memberOffCalls) {
+            if (t == targetVa && off >= 0) offs.insert(off);
+        }
+        return offs.size() == 1 ? *offs.begin() : -1;
+    };
+    if (out.lrParticleEngineOff < 0) {
+        int32_t off = collectOff(legacy, out.particleEngineRenderVa);
+        if (off < 0) off = collectOff(modern, out.particleEngineRenderVa);
+        if (off < 0) off = resolveLrOffFromClear(img, out.particleEngineClearVa);
+        if (off >= 0) out.lrParticleEngineOff = off;
+    }
+    if (out.lrParticleSystemEngineOff < 0) {
+        int32_t off = collectOff(modern, out.particleSystemEngineRenderVa);
+        if (off < 0) off = resolveLrOffFromClear(img, out.particleSystemEngineClearVa);
+        if (off >= 0) out.lrParticleSystemEngineOff = off;
+    }
 
     // Identify the later custom pass by its call graph, independent of feature ID and lambda numbering.
     std::set<uintptr_t> custom;
@@ -2006,23 +2217,31 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
             uintptr_t const nearLo = (render6 > 0x40000u) ? (render6 - 0x40000u) : img.textRange.start;
             uintptr_t const nearHi = render6 + 0x40000u;
             scanRender6Callers(nearLo, nearHi);
-            if (bCallers.empty() || blCallers.empty()) {
-                bCallers.clear();
+            if (bCallers.empty()) {
+                std::set<uintptr_t> savedBl = std::move(blCallers);
                 blCallers.clear();
                 scanRender6Callers(img.textRange.start, img.textRange.end);
-            }
-            if (bCallers.size() == 1u) {
-                out.actorRenderDispatcherRender5Va = *bCallers.begin();
-            } else {
-                out.notes.push_back(
-                    "ActorRenderDispatcher::render5: expected 1 B caller, got " + std::to_string(bCallers.size())
-                );
+                if (!savedBl.empty()) {
+                    blCallers = std::move(savedBl);
+                }
+            } else if (blCallers.empty()) {
+                std::set<uintptr_t> savedB = std::move(bCallers);
+                bCallers.clear();
+                scanRender6Callers(img.textRange.start, img.textRange.end);
+                bCallers = std::move(savedB);
             }
             if (blCallers.size() == 1u) {
                 out.actorRenderDispatcherRender3Va = *blCallers.begin();
             } else {
                 out.notes.push_back(
                     "ActorRenderDispatcher::render3: expected 1 BL caller, got " + std::to_string(blCallers.size())
+                );
+            }
+            if (bCallers.size() == 1u) {
+                out.actorRenderDispatcherRender5Va = *bCallers.begin();
+            } else {
+                out.notes.push_back(
+                    "ActorRenderDispatcher::render5: expected 1 B caller, got " + std::to_string(bCallers.size())
                 );
             }
         } else {
@@ -2032,7 +2251,7 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
         }
 
         if (cnhHandleAddItemActorVa != 0) {
-            auto const [hSz, hIns, hCnt] = img.getFuncInsns(cnhHandleAddItemActorVa, 512u);
+            auto const [hSz, hIns, hCnt] = img.getFuncInsns(cnhHandleAddItemActorVa, 1024u);
             (void)hSz;
             std::set<std::pair<uintptr_t, int32_t>> spatialCands;
             for (size_t i = 0u; hIns && i < hCnt; ++i) {
@@ -2053,6 +2272,23 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
                 out.actorGetSpatialNetworkDataVa = spatialCands.begin()->first;
                 out.actorSpatialNetworkDataOff   = spatialCands.begin()->second;
             } else {
+                if (spatialCands.empty() && hIns && hCnt > 0u) {
+                    std::set<int32_t> inlineOffs;
+                    for (size_t i = 0u; i + 4u < hCnt; ++i) {
+                        auto const ld = decLdrXUimm(hIns[i]);
+                        if (!ld || ld->rt == 31u || ld->rn == 31u || ld->off < 0x100 || ld->off > 0x200) continue;
+                        for (size_t j = i + 1u; j < hCnt && j <= i + 6u; ++j) {
+                            auto const st = decStrXUimm(hIns[j]);
+                            if (st && st->rn == ld->rt && st->off == 0x30) {
+                                inlineOffs.insert(ld->off);
+                                break;
+                            }
+                        }
+                    }
+                    if (inlineOffs.size() == 1u) {
+                        out.actorSpatialNetworkDataOff = *inlineOffs.begin();
+                    }
+                }
                 out.notes.push_back(
                     "Actor::getSpatialNetworkData: expected 1 candidate, got " + std::to_string(spatialCands.size())
                 );

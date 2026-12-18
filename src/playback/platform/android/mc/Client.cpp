@@ -561,14 +561,8 @@ void particleRenderDetour(
     if (orig) orig(x0, x1, x2, x3, x4, x5, x6, x7, d0, d1, d2, d3, d4, d5, d6, d7);
 }
 
-void* sceneClearPassCreateDetour(
-    void*       graph,
-    void const* name,
-    void*       resource,
-    void*       colorClear,
-    void*       depthStencilClear
-) {
-    return AndroidGameRuntime::instance().onSceneClearPassCreate(graph, name, resource, colorClear, depthStencilClear);
+void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5) {
+    return AndroidGameRuntime::instance().onSceneClearPassCreate(a0, a1, a2, a3, a4, a5);
 }
 
 void lrcRenderSkyDetour(void* arg0, void* arg1, void* arg2, void* arg3) {
@@ -3303,17 +3297,33 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
         }
     }
 
+    bool const canGr = isSanePtr(gr) && a.gameRendererLowFreqUIRenderOff >= 0;
+    auto const setLowFreqUI = [&](uint8_t value, uint8_t* previous) {
+        if (!canGr) return false;
+        if (isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
+            if (previous) *previous = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
+            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(mc::stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+                gr,
+                value != 0
+            );
+        } else {
+            auto* const field = reinterpret_cast<std::byte*>(gr) + a.gameRendererLowFreqUIRenderOff;
+            uint8_t current{};
+            if (!readProcessMemory(mc::stripTag(field), sizeof(current), &current)) return false;
+            if (previous) *previous = current;
+            *field = std::byte{value};
+        }
+        return true;
+    };
+
     if (disable) {
         bool const canCi = isCodePtrInImage(a.ciSetThrottlingVa, a) && a.ciThrottlingEnabledOff >= 0
                         && a.ciThrottlingTickFreqOff >= 0 && a.ciThrottlingRenderFreqOff >= 0;
-        bool const canGr = isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)
-                        && a.gameRendererLowFreqUIRenderOff >= 0;
         if (!canCi && !canGr) {
             return;
         }
 
         SavedExportThrottling saved{};
-        saved.saved = true;
         if (canCi) {
             saved.ciSaved      = true;
             saved.ciEnabled    = readField<uint8_t>(ci, a.ciThrottlingEnabledOff);
@@ -3321,14 +3331,9 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
             saved.ciRenderFreq = readField<float>(ci, a.ciThrottlingRenderFreqOff);
             reinterpret_cast<CiSetThrottlingFn>(mc::stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
         }
-        if (canGr) {
-            saved.grSaved     = true;
-            saved.grLowFreqUI = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
-            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(mc::stripTag(a.gameRendererSetLowFreqUIRenderVa))(
-                gr,
-                false
-            );
-        }
+        saved.grSaved = setLowFreqUI(0, &saved.grLowFreqUI);
+        if (saved.grSaved) saved.grPtr = gr;
+        saved.saved   = saved.ciSaved || saved.grSaved;
         mSavedExportThrottling = saved;
         return;
     }
@@ -3343,12 +3348,9 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
         );
         saved.ciSaved = false;
     }
-    if (saved.grSaved && isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
-        reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(mc::stripTag(a.gameRendererSetLowFreqUIRenderVa))(
-            gr,
-            saved.grLowFreqUI != 0
-        );
+    if (saved.grSaved && canGr && (gr != saved.grPtr || setLowFreqUI(saved.grLowFreqUI, nullptr))) {
         saved.grSaved = false;
+        saved.grPtr   = nullptr;
     }
     saved.saved = saved.ciSaved || saved.grSaved;
 }

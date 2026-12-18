@@ -509,8 +509,7 @@ public:
     );
     void onScreenViewRender(void* screen, void* uiRenderContext);
     void onParticleEngineTick(void* engine, float deltaSeconds, bool paused);
-    void*
-    onSceneClearPassCreate(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+    void* onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
     void      onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3);
     void      onLrcRenderClouds(void* closure);
     void      onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
@@ -916,6 +915,7 @@ private:
         int32_t ciTickFreq{0};
         float   ciRenderFreq{0.0f};
         bool    grSaved{false};
+        void*   grPtr{nullptr};
         uint8_t grLowFreqUI{0};
     };
 

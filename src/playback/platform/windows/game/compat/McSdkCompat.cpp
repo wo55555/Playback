@@ -1,4 +1,4 @@
-// Unified Minecraft SDK compatibility layer across 26.10..26.70+.
+// Unified Minecraft SDK compatibility layer across 26.10..26.60+.
 // Uses compile-time SDK capability detection (`requires` / `__has_include`) and `profiles::kActiveProfile`
 // bindings instead of per-version source variants.
 
@@ -1261,7 +1261,6 @@ void lockReplayWorldGameRules(GameRules& gameRules) {
             }
         }
     } else if constexpr (profiles::kActiveProfile.quirks.useVtablePacketReadCapture) {
-        // TODO(android-26.70): resolve GameRules::_setGameRule via TargetProfile once Android symbols are populated.
         auto& rulesVec = *gameRules.mGameRules;
         for (auto const index :
              {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {

@@ -587,7 +587,8 @@ namespace {
     X(bgfxRenderFrameFlagsOff)                                                                                         \
     X(bgfxGlBackBufferFboOff)                                                                                          \
     X(bgfxGlMsaaBackBufferFboOff)                                                                                      \
-    X(bgfxRenderFrameHeightOff)
+    X(bgfxRenderFrameHeightOff)                                                                                        \
+    X(sceneClearPassNameArgIndex)
 
 // Share the optional world fields across anchor counts, JSON sections and the text summary.
 #define PLAYBACK_WORLD_VAS(X)                                                                                          \
@@ -1108,7 +1109,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"bgfxRenderFrameFlagsOff\": " << formatSignedHex(bgfxRenderFrameFlagsOff) << ",\n";
     os << "    \"bgfxGlBackBufferFboOff\": " << formatSignedHex(bgfxGlBackBufferFboOff) << ",\n";
     os << "    \"bgfxGlMsaaBackBufferFboOff\": " << formatSignedHex(bgfxGlMsaaBackBufferFboOff) << ",\n";
-    os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << "\n";
+    os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << ",\n";
+    os << "    \"sceneClearPassNameArgIndex\": " << sceneClearPassNameArgIndex << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"ciGetCurrentSceneStack\": " << formatRvaHex(ciGetCurrentSceneStackVa, loadBias) << ",\n";
