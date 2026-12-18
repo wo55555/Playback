@@ -1,10 +1,10 @@
 #pragma once
 
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplaySession.h"
-#include "playback/state/editing/models/MathTypes.h"
 
 #include <cstdint>
 #include <functional>
@@ -46,8 +46,7 @@ public:
 
     using PreSampledPreview = playback::core::replay::PreSampledPreview;
     using CameraRayClipFn =
-        std::function<state::editing::model::
-                          Vec3(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target)>;
+        std::function<core::model::Vec3(core::model::Vec3 const& anchor, core::model::Vec3 const& target)>;
 
     void reset() noexcept;
 
@@ -125,18 +124,18 @@ private:
     bool                        mFollowThirdPerson{false};
     std::string                 mUserSubjectChoice;
     // An engaged empty string explicitly selects the recorder.
-    std::optional<std::string>  mShotSubjectOverride;
-    std::optional<int64_t>      mResolvedSubjectId;
-    std::optional<float>        mLastAnchorFov;
-    state::editing::model::Vec3 mOrbitOffset{};
-    float                       mOrbitDist{4.0f};
-    float                       mOrbitYaw{0.0f};
-    float                       mOrbitPitch{15.0f};
-    bool                        mOrbitInitialized{false};
-    bool                        mWasApplyingOverride{false};
-    uint32_t                    mPendingNativeSyncFrames{0};
-    bool                        mPendingNativeSyncPushed{false};
-    std::optional<bool>         mAppliedThirdPerson;
+    std::optional<std::string> mShotSubjectOverride;
+    std::optional<int64_t>     mResolvedSubjectId;
+    std::optional<float>       mLastAnchorFov;
+    core::model::Vec3          mOrbitOffset{};
+    float                      mOrbitDist{4.0f};
+    float                      mOrbitYaw{0.0f};
+    float                      mOrbitPitch{15.0f};
+    bool                       mOrbitInitialized{false};
+    bool                       mWasApplyingOverride{false};
+    uint32_t                   mPendingNativeSyncFrames{0};
+    bool                       mPendingNativeSyncPushed{false};
+    std::optional<bool>        mAppliedThirdPerson;
 };
 
 } // namespace playback::core::replay

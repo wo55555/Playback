@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/state/editing/models/SceneVisibility.h"
+#include "playback/core/model/SceneVisibility.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -133,17 +133,17 @@ public:
     using SubjectIdResolver = std::function<std::optional<int64_t>(std::string_view)>;
 
     [[nodiscard]] std::optional<EntityVisibilityState> computeUpdate(
-        state::editing::model::SceneVisibility const& visibility,
-        uint64_t                                      bindingRevision,
-        SubjectIdResolver const&                      resolveSubject
+        core::model::SceneVisibility const& visibility,
+        uint64_t                            bindingRevision,
+        SubjectIdResolver const&            resolveSubject
     );
 
     void invalidate() noexcept;
 
 private:
-    std::optional<state::editing::model::SceneVisibility> mVisibility;
-    std::optional<EntityVisibilityState>                  mPushed;
-    uint64_t                                              mBindingRevision{};
+    std::optional<core::model::SceneVisibility> mVisibility;
+    std::optional<EntityVisibilityState>        mPushed;
+    uint64_t                                    mBindingRevision{};
 };
 
 } // namespace playback::core::replay

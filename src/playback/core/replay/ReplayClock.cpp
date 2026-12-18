@@ -111,9 +111,9 @@ void ReplayClock::setClipSpeedScale(float scale) noexcept {
     mClipSpeedScale = std::clamp(scale, 0.01f, 32.0f);
 }
 
-void ReplayClock::setFreezeTrack(state::editing::model::FreezeTrack const& track) { mFreezeTrack = track; }
+void ReplayClock::setFreezeTrack(core::model::FreezeTrack const& track) { mFreezeTrack = track; }
 
-state::editing::model::FreezeTrack const& ReplayClock::freezeTrack() const noexcept { return mFreezeTrack; }
+core::model::FreezeTrack const& ReplayClock::freezeTrack() const noexcept { return mFreezeTrack; }
 
 int ReplayClock::worldTargetTickForPlayhead(int playheadTick) const noexcept {
     int const clamped = std::clamp(playheadTick, 0, mTotalTicks);

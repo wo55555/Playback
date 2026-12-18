@@ -3,6 +3,9 @@
 #include "playback/CompatApi.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -1403,8 +1406,8 @@ void GameRuntimeReplayBackend::onPlaybackSpeedChanged(float speed) {
 }
 
 void GameRuntimeReplayBackend::onExportCompatCameraChanged(
-    state::editing::model::CameraKeyframeMode mode,
-    std::optional<std::string_view>           subject
+    core::model::CameraKeyframeMode mode,
+    std::optional<std::string_view> subject
 ) {
     if (mNativePorts.observerCamera) mNativePorts.observerCamera->onExportCompatCameraChanged(mode, subject);
 }
@@ -1438,10 +1441,8 @@ void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const
     mRuntime.applyCameraOverride(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
 }
 
-state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
-    state::editing::model::Vec3 const& anchor,
-    state::editing::model::Vec3 const& target
-) const {
+core::model::Vec3
+GameRuntimeReplayBackend::clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const {
     if (mNativePorts.observerCamera) return mNativePorts.observerCamera->clipCameraRay(anchor, target);
     if (!mRuntime.capabilities().blockRaycast || !hasJoinedReplayWorld() || !mRuntime.isInWorld()
         || mDimensionCoordinator.isPending())
@@ -1759,8 +1760,8 @@ bool GameRuntimeReplayBackend::closeScreenPreview() {
 }
 
 void GameRuntimeReplayBackend::applyEntityVisibility(
-    state::editing::model::SceneVisibility const& visibility,
-    uint64_t                                      subjectGeneration
+    core::model::SceneVisibility const& visibility,
+    uint64_t                            subjectGeneration
 ) {
     if (auto const update = mEntityVisibility.computeUpdate(
             visibility,

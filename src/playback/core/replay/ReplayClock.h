@@ -1,8 +1,8 @@
 #pragma once
 
+#include "playback/core/model/FreezeTrack.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/state/editing/models/Track.h"
 
 #include <optional>
 
@@ -52,9 +52,9 @@ public:
     void                setPlaybackSpeed(float speed) noexcept;
     void                setClipSpeedScale(float scale) noexcept;
 
-    void setFreezeTrack(state::editing::model::FreezeTrack const& track);
-    [[nodiscard]] state::editing::model::FreezeTrack const& freezeTrack() const noexcept;
-    [[nodiscard]] int                                       worldTargetTickForPlayhead(int playheadTick) const noexcept;
+    void                                          setFreezeTrack(core::model::FreezeTrack const& track);
+    [[nodiscard]] core::model::FreezeTrack const& freezeTrack() const noexcept;
+    [[nodiscard]] int                             worldTargetTickForPlayhead(int playheadTick) const noexcept;
 
     // Export timelines sample the landed playhead and skip freeze tracks, matching ReplaySession.
     void setExportTimelineActive(bool active) noexcept;
@@ -84,16 +84,16 @@ private:
     [[nodiscard]] FrameSimulation
     simulateFrameAdvance(float dtSeconds, int maxStepsPerFrame, int worldBudget) const noexcept;
 
-    int                                mTotalTicks{0};
-    int                                mCurrentTick{0};
-    int                                mAppliedTick{0};
-    float                              mTickAccumulator{0.0f};
-    float                              mPreviewPartialTick{0.0f};
-    float                              mPlaybackSpeed{1.0f};
-    float                              mClipSpeedScale{1.0f};
-    bool                               mPaused{false};
-    bool                               mExportTimelineActive{false};
-    state::editing::model::FreezeTrack mFreezeTrack{};
+    int                      mTotalTicks{0};
+    int                      mCurrentTick{0};
+    int                      mAppliedTick{0};
+    float                    mTickAccumulator{0.0f};
+    float                    mPreviewPartialTick{0.0f};
+    float                    mPlaybackSpeed{1.0f};
+    float                    mClipSpeedScale{1.0f};
+    bool                     mPaused{false};
+    bool                     mExportTimelineActive{false};
+    core::model::FreezeTrack mFreezeTrack{};
 };
 
 } // namespace playback::core::replay

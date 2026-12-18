@@ -23,9 +23,9 @@ resolveKey(std::string_view key, EntityVisibilityDiff::SubjectIdResolver const& 
 } // namespace
 
 std::optional<EntityVisibilityState> EntityVisibilityDiff::computeUpdate(
-    state::editing::model::SceneVisibility const& visibility,
-    uint64_t                                      bindingRevision,
-    SubjectIdResolver const&                      resolveSubject
+    core::model::SceneVisibility const& visibility,
+    uint64_t                            bindingRevision,
+    SubjectIdResolver const&            resolveSubject
 ) {
     if (mPushed && mVisibility && *mVisibility == visibility && mBindingRevision == bindingRevision) {
         return std::nullopt;

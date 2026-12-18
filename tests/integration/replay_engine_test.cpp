@@ -4,6 +4,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/model/SceneVisibility.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingEngine.h"
@@ -48,6 +49,7 @@ using core::format::PersistentItemUpdateEntry;
 using core::format::PlaybackSnapshotContext;
 using core::format::SerializedPacket;
 namespace PacketIds = core::protocol::PacketIds;
+using core::model::SceneVisibility;
 using core::recording::RecordingEngine;
 using core::replay::isReplayWorldId;
 using core::replay::ReplayEngine;
@@ -72,7 +74,6 @@ using ports::ReplayLocalViewSample;
 using ports::ReplayMemorySoundEvent;
 using ports::ReplayModRecordEvent;
 using ports::ReplayWorldState;
-using state::editing::model::SceneVisibility;
 using testing::ScopedTempDir;
 using testing::fakes::FakeGameRuntime;
 using testing::fakes::FakePlatformHost;

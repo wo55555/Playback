@@ -1,5 +1,7 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraRenderState.h"
@@ -34,18 +36,16 @@ public:
     void pinCameraForRender(keyframe::CameraRenderState const& pose) override;
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     void setPerspective(Perspective perspective) override;
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
+    [[nodiscard]] core::model::Vec3
+         clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
     void setSolidSky(bool enabled, uint32_t color) override;
     void setHideParticles(bool hidden) override;
     void setCameraRoll(float degrees) override;
     void publishCompatSnapshot(integration::CompatSessionSnapshot const& snapshot) const override;
     void applyLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override;
     void onPlaybackSpeedChanged(float speed) override;
-    void onExportCompatCameraChanged(
-        state::editing::model::CameraKeyframeMode mode,
-        std::optional<std::string_view>           subject
-    ) override;
+    void
+    onExportCompatCameraChanged(core::model::CameraKeyframeMode mode, std::optional<std::string_view> subject) override;
     void tickWeatherRendererIfNeeded() override;
 
     void               invalidateObserverServerSync() noexcept override;

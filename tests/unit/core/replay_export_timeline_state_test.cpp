@@ -1,7 +1,12 @@
 #include "playback/core/replay/ReplayExportTimelineState.h"
 
 #include <limits>
+#include <optional>
+#include <string>
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/keyframe/CameraRenderState.h"
+#include "playback/ports/IReplaySession.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -322,7 +327,7 @@ TEST(ReplayExportTimelineStateTest, EndResetsTimelineShotAndViewpoint) {
     ReplayExportTimelineState state;
     EXPECT_TRUE(state.begin(5, settled()));
     state.setCameraViewpoint(viewpoint());
-    EXPECT_TRUE(state.setCompatCamera(state::editing::model::CameraKeyframeMode::ThirdPerson, std::string{"mob"}));
+    EXPECT_TRUE(state.setCompatCamera(core::model::CameraKeyframeMode::ThirdPerson, std::string{"mob"}));
 
     state.end();
     EXPECT_EQ(state.phase(), Phase::Inactive);
@@ -330,7 +335,7 @@ TEST(ReplayExportTimelineStateTest, EndResetsTimelineShotAndViewpoint) {
     EXPECT_FALSE(state.forceSnapshot());
     EXPECT_FALSE(state.seekRequested());
     EXPECT_FALSE(state.cameraViewpoint().has_value());
-    EXPECT_EQ(state.shotMode(), state::editing::model::CameraKeyframeMode::Interpolated);
+    EXPECT_EQ(state.shotMode(), core::model::CameraKeyframeMode::Interpolated);
     EXPECT_FALSE(state.shotSubject().has_value());
 
     EXPECT_TRUE(state.begin(1, settled()));
@@ -381,18 +386,18 @@ TEST(ReplayExportTimelineStateTest, ViewpointSanitizerDropsNonFiniteAndOutOfRang
 
 TEST(ReplayExportTimelineStateTest, CompatCameraReportsChangeOnly) {
     ReplayExportTimelineState state;
-    EXPECT_EQ(state.shotMode(), state::editing::model::CameraKeyframeMode::Interpolated);
+    EXPECT_EQ(state.shotMode(), core::model::CameraKeyframeMode::Interpolated);
     EXPECT_FALSE(state.shotSubject().has_value());
 
-    EXPECT_FALSE(state.setCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt));
+    EXPECT_FALSE(state.setCompatCamera(core::model::CameraKeyframeMode::Interpolated, std::nullopt));
 
-    EXPECT_TRUE(state.setCompatCamera(state::editing::model::CameraKeyframeMode::FirstPerson, std::string{"hero"}));
-    EXPECT_EQ(state.shotMode(), state::editing::model::CameraKeyframeMode::FirstPerson);
+    EXPECT_TRUE(state.setCompatCamera(core::model::CameraKeyframeMode::FirstPerson, std::string{"hero"}));
+    EXPECT_EQ(state.shotMode(), core::model::CameraKeyframeMode::FirstPerson);
     ASSERT_TRUE(state.shotSubject().has_value());
     EXPECT_EQ(*state.shotSubject(), "hero");
 
-    EXPECT_FALSE(state.setCompatCamera(state::editing::model::CameraKeyframeMode::FirstPerson, std::string{"hero"}));
-    EXPECT_TRUE(state.setCompatCamera(state::editing::model::CameraKeyframeMode::FirstPerson, std::nullopt));
+    EXPECT_FALSE(state.setCompatCamera(core::model::CameraKeyframeMode::FirstPerson, std::string{"hero"}));
+    EXPECT_TRUE(state.setCompatCamera(core::model::CameraKeyframeMode::FirstPerson, std::nullopt));
     EXPECT_FALSE(state.shotSubject().has_value());
 }
 

@@ -3,6 +3,7 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
@@ -821,7 +822,7 @@ TEST(GameRuntimeReplaySupportTest, SeekDrainSurvivesBulkAndSnapshotUntilDispatch
 }
 
 TEST(GameRuntimeReplaySupportTest, RaycastRequiresJoinedStableWorldAndNondegenerateRay) {
-    using state::editing::model::Vec3;
+    using core::model::Vec3;
     RuntimeReplay h;
     Vec3 const    anchor{1, 2, 3}, target{7, 8, 9};
     int           calls     = 0;

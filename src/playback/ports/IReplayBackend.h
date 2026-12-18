@@ -4,14 +4,14 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplaySession.h"
-#include "playback/state/editing/models/CameraKeyframe.h"
-#include "playback/state/editing/models/MathTypes.h"
-#include "playback/state/editing/models/SceneVisibility.h"
 
 #include <chrono>
 #include <cstdint>
@@ -179,14 +179,13 @@ public:
     virtual void onModData(ReplayModRecordEvent const& event)                           = 0;
     virtual void setObserverPose(keyframe::CameraRenderState const& pose)               = 0;
     [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const = 0;
-    [[nodiscard]] virtual state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;
-    virtual void setTimeOfDayOverride(std::optional<double> ticks)                                            = 0;
-    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode)                                     = 0;
-    virtual void setSolidSky(bool enabled, uint32_t color)                                                    = 0;
-    virtual void
-    applyEntityVisibility(state::editing::model::SceneVisibility const& visibility, uint64_t subjectGeneration) = 0;
-    virtual void clearEntityVisibility()                                                                        = 0;
+    [[nodiscard]] virtual core::model::Vec3
+                 clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const             = 0;
+    virtual void setTimeOfDayOverride(std::optional<double> ticks)                                                 = 0;
+    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode)                                          = 0;
+    virtual void setSolidSky(bool enabled, uint32_t color)                                                         = 0;
+    virtual void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration) = 0;
+    virtual void clearEntityVisibility()                                                                           = 0;
     // Forgets the last visibility push so the next apply resolves and pushes again.
     virtual void invalidateEntityVisibility() noexcept                                 = 0;
     virtual void setFollowingRecorder(bool /*following*/, bool /*firstPerson*/ = true) = 0;
@@ -219,10 +218,8 @@ public:
     virtual void               onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot)    = 0;
     virtual void               onSeekFinished(int landedTick, bool resumeAfterSeek)                    = 0;
     virtual void               onExportInitFinished()                                                  = 0;
-    virtual void               onExportCompatCameraChanged(
-                      state::editing::model::CameraKeyframeMode mode,
-                      std::optional<std::string_view>           subject
-                  ) = 0;
+    virtual void
+    onExportCompatCameraChanged(core::model::CameraKeyframeMode mode, std::optional<std::string_view> subject) = 0;
 
     // Client-tick loop & async injection
     [[nodiscard]] virtual bool beginClientTick()               = 0;

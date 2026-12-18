@@ -2,6 +2,7 @@
 
 #include "CameraKeyframe.h"
 #include "MathTypes.h"
+#include "playback/core/model/FreezeTrack.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,30 +37,11 @@ struct SpeedTrack {
     return std::clamp(speed, MinSpeedKeyframeValue, MaxSpeedKeyframeValue);
 }
 
-inline constexpr int MinFreezeDelayTicks = 0;
-inline constexpr int MaxFreezeDelayTicks = 10;
-
-struct FreezeKeyframe {
-    bool frozen{true};
-    int  frozenDelay{0};
-
-    bool operator==(FreezeKeyframe const&) const = default;
-};
-
-struct FreezeTrack {
-    bool                          present{false};
-    bool                          enabled{true};
-    bool                          locked{false};
-    std::map<int, FreezeKeyframe> keysByTick;
-
-    bool operator==(FreezeTrack const&) const = default;
-
-    [[nodiscard]] bool isVisible() const noexcept { return present || !keysByTick.empty(); }
-};
-
-[[nodiscard]] inline int clampFreezeDelayTicks(int delayTicks) noexcept {
-    return std::clamp(delayTicks, MinFreezeDelayTicks, MaxFreezeDelayTicks);
-}
+using playback::core::model::clampFreezeDelayTicks;
+using playback::core::model::FreezeKeyframe;
+using playback::core::model::FreezeTrack;
+using playback::core::model::MaxFreezeDelayTicks;
+using playback::core::model::MinFreezeDelayTicks;
 
 inline constexpr int    MinTimelapseOutputTicks = 0;
 inline constexpr int    MaxTimelapseOutputTicks = 20 * 60 * 60 * 24;

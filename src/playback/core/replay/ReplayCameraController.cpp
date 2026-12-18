@@ -1,11 +1,11 @@
 #include "playback/core/replay/ReplayCameraController.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/model/CameraKeyframeMode.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
-#include "playback/state/editing/models/CameraKeyframe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +22,7 @@ float anchorFov(float fov, float fallback) noexcept {
 }
 
 keyframe::CameraRenderState clipCameraPose(
-    state::editing::model::Vec3 const&             anchor,
+    core::model::Vec3 const&                       anchor,
     keyframe::CameraRenderState                    pose,
     ReplayCameraController::CameraRayClipFn const& clipRayFn
 ) noexcept {
@@ -383,7 +383,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                         cameraToApply = eval->state;
                     }
                 } else {
-                    thirdPersonFlag = (shot.mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
+                    thirdPersonFlag = (shot.mode == core::model::CameraKeyframeMode::ThirdPerson);
                     if (sampleEntityFn) {
                         if (auto const eye = sampleEntityFn(*camSampleTime, shot.subject)) {
                             if (thirdPersonFlag) {

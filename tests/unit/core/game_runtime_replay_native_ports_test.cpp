@@ -1,4 +1,6 @@
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/integration/CompatClock.h"
@@ -20,10 +22,10 @@ namespace playback::testing {
 namespace {
 
 namespace packets = core::protocol::PacketIds;
+using core::model::CameraKeyframeMode;
+using core::model::Vec3;
 using core::replay::ChunkColumnKey;
 using keyframe::CameraRenderState;
-using state::editing::model::CameraKeyframeMode;
-using state::editing::model::Vec3;
 using Path = std::filesystem::path;
 
 struct FakeNativeWorldLaunch final : ports::INativeWorldLaunch {

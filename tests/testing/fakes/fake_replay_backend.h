@@ -1,5 +1,8 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/ports/IReplayBackend.h"
 
 #include <chrono>
@@ -56,14 +59,14 @@ public:
     void onModData(ports::ReplayModRecordEvent const&) override {}
     void setObserverPose(keyframe::CameraRenderState const&) override {}
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override { return std::nullopt; }
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const&, state::editing::model::Vec3 const& target) const override {
+    [[nodiscard]] core::model::Vec3
+    clipCameraRay(core::model::Vec3 const&, core::model::Vec3 const& target) const override {
         return target;
     }
     void setTimeOfDayOverride(std::optional<double>) override {}
     void setWeatherOverride(core::replay::ReplayWeatherMode) override {}
     void setSolidSky(bool, uint32_t) override {}
-    void applyEntityVisibility(state::editing::model::SceneVisibility const&, uint64_t) override {}
+    void applyEntityVisibility(core::model::SceneVisibility const&, uint64_t) override {}
     void clearEntityVisibility() override {}
     void invalidateEntityVisibility() noexcept override {}
     void setFollowingRecorder(bool, bool = true) override {}
@@ -102,8 +105,7 @@ public:
     void               onSeekRequested(int, bool, bool) override {}
     void               onSeekFinished(int, bool) override {}
     void               onExportInitFinished() override {}
-    void
-    onExportCompatCameraChanged(state::editing::model::CameraKeyframeMode, std::optional<std::string_view>) override {}
+    void onExportCompatCameraChanged(core::model::CameraKeyframeMode, std::optional<std::string_view>) override {}
 
     [[nodiscard]] bool beginClientTick() override { return true; }
     void               endClientTick(bool) override {}

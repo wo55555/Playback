@@ -24,6 +24,8 @@ FORBIDDEN_CORE_INCLUDES = re.compile(
     re.IGNORECASE,
 )
 
+FORBIDDEN_CORE_REPLAY_STATE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]playback[/\\]state[/\\]', re.IGNORECASE)
+
 FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
     (
         re.compile(r'\bPLAYBACK_STRATEGY_'),
@@ -828,6 +830,8 @@ def _scan_shared_purity(
         if export:
             export_guard = cleaned.count('\n', 0, export.start()) + 1
     for lineno, line in enumerate(lines, 1):
+        if rel.startswith('src/playback/core/replay/') and FORBIDDEN_CORE_REPLAY_STATE_INCLUDE.search(line):
+            errors.append(f'[core-state-dep] {rel}:{lineno}: forbidden include: {line.strip()}')
         if _forbidden_shared_include(line, rel, unit_pending):
             errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
         if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):

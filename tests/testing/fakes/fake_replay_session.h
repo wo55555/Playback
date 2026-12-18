@@ -1,5 +1,9 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/FreezeTrack.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/ports/IReplaySession.h"
 
 #include <filesystem>
@@ -57,7 +61,7 @@ public:
     void                           setClipSpeedScale(float) noexcept override {}
     [[nodiscard]] std::vector<int> getDimensionTransitionTicks() const override { return dimensionTransitions; }
 
-    void setPreviewFreezeTrack(state::editing::model::FreezeTrack const&) override {}
+    void setPreviewFreezeTrack(core::model::FreezeTrack const&) override {}
     [[nodiscard]] std::optional<core::replay::ReplaySampleTime> getEntityRenderSampleTime() const noexcept override {
         return std::nullopt;
     }
@@ -69,8 +73,8 @@ public:
         lastAnchorChoice = choice;
         return anchor;
     }
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const&, state::editing::model::Vec3 const& target) const override {
+    [[nodiscard]] core::model::Vec3
+    clipCameraRay(core::model::Vec3 const&, core::model::Vec3 const& target) const override {
         ++clipCalls;
         return target;
     }
@@ -109,7 +113,7 @@ public:
     void setWeatherOverride(core::replay::ReplayWeatherMode) noexcept override {}
     void enforceReplayWorldTime(std::optional<float> = std::nullopt) override {}
     void setSolidSky(bool, uint32_t) noexcept override {}
-    void applyEntityVisibility(state::editing::model::SceneVisibility const&, uint64_t) override {}
+    void applyEntityVisibility(core::model::SceneVisibility const&, uint64_t) override {}
     void clearEntityVisibility() override {}
     void invalidateEntityVisibility() noexcept override {}
 
@@ -145,7 +149,7 @@ public:
         ++setViewpointCalls;
     }
     void updateExportObserver(keyframe::CameraRenderState const&) override { ++observerUpdates; }
-    void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) override {}
+    void setExportCompatCamera(core::model::CameraKeyframeMode, std::optional<std::string>) override {}
 
     [[nodiscard]] bool beginExportTimeline(int tick) override {
         ++beginTimelineCalls;

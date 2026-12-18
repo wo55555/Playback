@@ -1,8 +1,8 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IReplaySession.h"
-#include "playback/state/editing/models/CameraKeyframe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,13 +55,13 @@ public:
     using Settle    = ReplayExportTimelineSettle;
     using Viewpoint = keyframe::CameraRenderState;
 
-    [[nodiscard]] Phase                           phase() const noexcept { return mPhase; }
-    [[nodiscard]] int                             targetTick() const noexcept { return mTargetTick; }
-    [[nodiscard]] bool                            forceSnapshot() const noexcept { return mForceSnapshot; }
-    [[nodiscard]] bool                            seekRequested() const noexcept { return mSeekRequested; }
-    [[nodiscard]] std::optional<Viewpoint> const& cameraViewpoint() const noexcept { return mCameraViewpoint; }
-    [[nodiscard]] state::editing::model::CameraKeyframeMode shotMode() const noexcept { return mShotMode; }
-    [[nodiscard]] std::optional<std::string> const&         shotSubject() const noexcept { return mShotSubject; }
+    [[nodiscard]] Phase                             phase() const noexcept { return mPhase; }
+    [[nodiscard]] int                               targetTick() const noexcept { return mTargetTick; }
+    [[nodiscard]] bool                              forceSnapshot() const noexcept { return mForceSnapshot; }
+    [[nodiscard]] bool                              seekRequested() const noexcept { return mSeekRequested; }
+    [[nodiscard]] std::optional<Viewpoint> const&   cameraViewpoint() const noexcept { return mCameraViewpoint; }
+    [[nodiscard]] core::model::CameraKeyframeMode   shotMode() const noexcept { return mShotMode; }
+    [[nodiscard]] std::optional<std::string> const& shotSubject() const noexcept { return mShotSubject; }
 
     // Rejected while inactive, failed, or already exporting. Clamps startTick into [0, totalTicks].
     [[nodiscard]] bool begin(int startTick, Settle const& guard);
@@ -83,21 +83,20 @@ public:
     void setCameraViewpoint(std::optional<Viewpoint> viewpoint) noexcept;
 
     // Returns true only when the mode or subject actually changed.
-    [[nodiscard]] bool
-    setCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject);
+    [[nodiscard]] bool setCompatCamera(core::model::CameraKeyframeMode mode, std::optional<std::string> subject);
 
 private:
     [[nodiscard]] static int clampTick(int tick, int totalTicks) noexcept {
         return std::clamp(tick, 0, std::max(totalTicks, 0));
     }
 
-    Phase                                     mPhase{Phase::Inactive};
-    int                                       mTargetTick{-1};
-    bool                                      mForceSnapshot{false};
-    bool                                      mSeekRequested{false};
-    std::optional<Viewpoint>                  mCameraViewpoint;
-    state::editing::model::CameraKeyframeMode mShotMode{state::editing::model::CameraKeyframeMode::Interpolated};
-    std::optional<std::string>                mShotSubject;
+    Phase                           mPhase{Phase::Inactive};
+    int                             mTargetTick{-1};
+    bool                            mForceSnapshot{false};
+    bool                            mSeekRequested{false};
+    std::optional<Viewpoint>        mCameraViewpoint;
+    core::model::CameraKeyframeMode mShotMode{core::model::CameraKeyframeMode::Interpolated};
+    std::optional<std::string>      mShotSubject;
 };
 
 } // namespace playback::core::replay

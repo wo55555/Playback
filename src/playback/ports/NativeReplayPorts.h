@@ -1,5 +1,7 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/TerrainChunkInjectionPlan.h"
 #include "playback/ports/IReplayBackend.h"
@@ -132,8 +134,8 @@ public:
     virtual void                      invalidateObserverServerSync() noexcept                             = 0;
     [[nodiscard]] virtual bool        hasPendingObserverServerSync() const noexcept                       = 0;
     virtual void                      setPerspective(Perspective perspective)                             = 0;
-    [[nodiscard]] virtual state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;
+    [[nodiscard]] virtual core::model::Vec3
+                 clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const        = 0;
     virtual void setSolidSky(bool enabled, uint32_t color)                                                    = 0;
     virtual void setHideParticles(bool hidden)                                                                = 0;
     virtual void setCameraRoll(float degrees)                                                                 = 0;
@@ -141,10 +143,8 @@ public:
 
     virtual void applyLocalCameraOffset(ReplayCameraOffsetEvent const& event) = 0;
     virtual void onPlaybackSpeedChanged(float speed)                          = 0;
-    virtual void onExportCompatCameraChanged(
-        state::editing::model::CameraKeyframeMode mode,
-        std::optional<std::string_view>           subject
-    )                                          = 0;
+    virtual void
+    onExportCompatCameraChanged(core::model::CameraKeyframeMode mode, std::optional<std::string_view> subject) = 0;
     virtual void tickWeatherRendererIfNeeded() = 0;
 };
 

@@ -1,5 +1,9 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/FreezeTrack.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/IReplaySession.h"
 
@@ -70,13 +74,13 @@ public:
     [[nodiscard]] std::vector<int> getDimensionTransitionTicks() const override;
 
     // Camera / subject / spatial
-    void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track) override;
+    void setPreviewFreezeTrack(core::model::FreezeTrack const& track) override;
     [[nodiscard]] std::optional<core::replay::ReplaySampleTime> getEntityRenderSampleTime() const noexcept override;
     [[nodiscard]] std::optional<core::replay::ReplaySampleTime> getCameraRenderSampleTime() const noexcept override;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, std::string const& choice) const override;
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
+    [[nodiscard]] core::model::Vec3
+    clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
     void                                      setShotSubject(std::optional<std::string> subject) override;
     [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
     void                                      publishCompatSnapshot() const override;
@@ -103,10 +107,7 @@ public:
     void setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept override;
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
     void setSolidSky(bool enabled, uint32_t color) noexcept override;
-    void applyEntityVisibility(
-        state::editing::model::SceneVisibility const& visibility,
-        uint64_t                                      subjectGeneration
-    ) override;
+    void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration) override;
     void clearEntityVisibility() override;
     void invalidateEntityVisibility() noexcept override;
 
@@ -135,8 +136,7 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept override;
     void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState> viewpoint) noexcept override;
     void updateExportObserver(keyframe::CameraRenderState const& viewpoint) override;
-    void
-    setExportCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject) override;
+    void setExportCompatCamera(core::model::CameraKeyframeMode mode, std::optional<std::string> subject) override;
     [[nodiscard]] bool                         beginExportTimeline(int startTick) override;
     [[nodiscard]] bool                         beginExportCutSeek(int targetTick, bool forceSnapshot = true) override;
     [[nodiscard]] ports::ReplayExportTickState prepareExportTick(int targetTick) override;
@@ -209,9 +209,8 @@ public:
     void               setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const&) override;
     void               updateObserverPreview() override;
     [[nodiscard]] std::optional<std::array<int, 3>>
-    pickBlock(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float) const override;
-    [[nodiscard]] uint64_t
-    requestBlockPick(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float) override;
+                           pickBlock(core::model::Vec3 const&, core::model::Vec3 const&, float) const override;
+    [[nodiscard]] uint64_t requestBlockPick(core::model::Vec3 const&, core::model::Vec3 const&, float) override;
     [[nodiscard]] ports::BlockPickResult pollBlockPickPort(uint64_t) const override;
 
 private:

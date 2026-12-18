@@ -120,7 +120,7 @@ void ReplayExportTimelineState::end() noexcept {
     mForceSnapshot = false;
     mPhase         = Phase::Inactive;
     mCameraViewpoint.reset();
-    mShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+    mShotMode = core::model::CameraKeyframeMode::Interpolated;
     mShotSubject.reset();
 }
 
@@ -135,8 +135,8 @@ void ReplayExportTimelineState::setCameraViewpoint(std::optional<Viewpoint> view
 }
 
 bool ReplayExportTimelineState::setCompatCamera(
-    state::editing::model::CameraKeyframeMode mode,
-    std::optional<std::string>                subject
+    core::model::CameraKeyframeMode mode,
+    std::optional<std::string>      subject
 ) {
     if (mShotMode == mode && mShotSubject == subject) return false;
     mShotMode    = mode;

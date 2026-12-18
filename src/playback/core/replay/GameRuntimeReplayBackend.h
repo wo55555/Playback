@@ -1,5 +1,8 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayDimensionCoordinator.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
@@ -116,10 +119,8 @@ public:
     void onLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override;
     void onPlaybackSpeedChanged(float speed) override;
     void publishCompatSnapshot() const override;
-    void onExportCompatCameraChanged(
-        state::editing::model::CameraKeyframeMode mode,
-        std::optional<std::string_view>           subject
-    ) override;
+    void
+    onExportCompatCameraChanged(core::model::CameraKeyframeMode mode, std::optional<std::string_view> subject) override;
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override;
     void               onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
     void               onModData(ports::ReplayModRecordEvent const& event) override;
@@ -160,8 +161,8 @@ public:
 
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
+    [[nodiscard]] core::model::Vec3
+    clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
 
     // Export timeline
     [[nodiscard]] bool isReplaySettled() const override;
@@ -169,10 +170,7 @@ public:
     void               onExportTimeline(bool active) override;
     void               onExportInitFinished() override;
 
-    void applyEntityVisibility(
-        state::editing::model::SceneVisibility const& visibility,
-        uint64_t                                      subjectGeneration
-    ) override;
+    void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration) override;
     void clearEntityVisibility() override;
     void invalidateEntityVisibility() noexcept override;
 

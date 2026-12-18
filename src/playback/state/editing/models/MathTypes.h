@@ -1,12 +1,12 @@
 ﻿#pragma once
 
+#include "playback/core/model/Vec3.h"
+
 #include <cstdint>
 
 namespace playback::state::editing::model {
 
-struct Vec3 {
-    float x{}, y{}, z{};
-};
+using playback::core::model::Vec3;
 
 struct Vec2 {
     float x{}, y{};

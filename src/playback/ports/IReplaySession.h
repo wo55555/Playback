@@ -1,13 +1,14 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/model/FreezeTrack.h"
+#include "playback/core/model/SceneVisibility.h"
+#include "playback/core/model/Vec3.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/state/editing/models/MathTypes.h"
-#include "playback/state/editing/models/SceneVisibility.h"
-#include "playback/state/editing/models/Track.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -63,11 +64,11 @@ struct ReplayEntityInfo {
 };
 
 struct OrbitCameraSnapshot {
-    state::editing::model::Vec3 offset{};
-    float                       distance{4.0f};
-    float                       yaw{0.0f};
-    float                       pitch{15.0f};
-    float                       fov{70.0f};
+    core::model::Vec3 offset{};
+    float             distance{4.0f};
+    float             yaw{0.0f};
+    float             pitch{15.0f};
+    float             fov{70.0f};
 };
 
 struct CapturedCameraPose {
@@ -101,18 +102,18 @@ public:
     [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
 
     // Lifecycle
-    [[nodiscard]] virtual bool start(std::filesystem::path const& filePath) = 0;
-    virtual void               requestStop()                                = 0;
+    [[nodiscard]] virtual bool                  start(std::filesystem::path const& filePath)           = 0;
+    virtual void                                requestStop()                                          = 0;
     [[nodiscard]] virtual bool                  requestReloadCurrentReplay(int restoreTick)            = 0;
-    [[nodiscard]] virtual bool                  isActive() const noexcept             = 0;
-    [[nodiscard]] virtual bool                  hasJoinedReplayWorld() const noexcept = 0;
-    [[nodiscard]] virtual bool                  isReplayWorldReady() const            = 0;
+    [[nodiscard]] virtual bool                  isActive() const noexcept                              = 0;
+    [[nodiscard]] virtual bool                  hasJoinedReplayWorld() const noexcept                  = 0;
+    [[nodiscard]] virtual bool                  isReplayWorldReady() const                             = 0;
     [[nodiscard]] virtual bool                  hasPendingReload() const noexcept                      = 0;
     [[nodiscard]] virtual std::filesystem::path getReplayFilePath() const                              = 0;
     [[nodiscard]] virtual bool                  replayHasServerResourcePacks() const noexcept          = 0;
     [[nodiscard]] virtual bool                  loadedWithServerResourcePacksDisabled() const noexcept = 0;
-    [[nodiscard]] virtual std::string           recordedGameVersion() const                   = 0;
-    [[nodiscard]] virtual core::format::ReplayCompatibilityReport compatibilityReport() const = 0;
+    [[nodiscard]] virtual std::string           recordedGameVersion() const                            = 0;
+    [[nodiscard]] virtual core::format::ReplayCompatibilityReport compatibilityReport() const          = 0;
 
     // Playback clock & speed
     [[nodiscard]] virtual bool             isPaused() const                        = 0;
@@ -130,46 +131,45 @@ public:
     [[nodiscard]] virtual std::vector<int> getDimensionTransitionTicks() const     = 0;
 
     // Camera / subject / spatial
-    virtual void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track)                            = 0;
+    virtual void setPreviewFreezeTrack(core::model::FreezeTrack const& track)                                      = 0;
     [[nodiscard]] virtual std::optional<core::replay::ReplaySampleTime> getEntityRenderSampleTime() const noexcept = 0;
     [[nodiscard]] virtual std::optional<core::replay::ReplaySampleTime> getCameraRenderSampleTime() const noexcept = 0;
     [[nodiscard]] virtual std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, std::string const& choice) const = 0;
-    [[nodiscard]] virtual state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;
+    [[nodiscard]] virtual core::model::Vec3
+    clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const = 0;
     // Pins `subject` (empty is the recorder) for a person camera track; nullopt hands the subject back.
     virtual void setShotSubject(std::optional<std::string> subject) = 0;
     // Pulls an eye pose back behind the subject like vanilla F5.
     [[nodiscard]] virtual keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const = 0;
     // Republishes the session snapshot other mods read.
     virtual void                                            publishCompatSnapshot() const                   = 0;
-    [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                = 0;
-    [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const           = 0;
-    [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const            = 0;
-    virtual void                                            setReplaySubjectChoice(std::string choice) = 0;
+    [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                     = 0;
+    [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const                = 0;
+    [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const                 = 0;
+    virtual void                                            setReplaySubjectChoice(std::string choice)      = 0;
     [[nodiscard]] virtual std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const = 0;
-    [[nodiscard]] virtual bool isFollowingRecordedPlayer() const noexcept                                    = 0;
-    virtual void               setFollowRecordedPlayer(bool follow)                                          = 0;
-    [[nodiscard]] virtual bool isFollowThirdPerson() const noexcept                                          = 0;
-    virtual void               setFollowThirdPerson(bool thirdPerson)                                        = 0;
-    virtual void               adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) = 0;
-    virtual void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch)    = 0;
-    virtual void resetThirdPersonOrbit()                                                                     = 0;
-    virtual void requestParkObserver(keyframe::CameraRenderState const& pose)                                = 0;
-    virtual void requestTeleportToRecordedPlayer()                                                           = 0;
-    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                                = 0;
-    [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                               = 0;
-    [[nodiscard]] virtual uint64_t                      entityBindingRevision() const                        = 0;
+    [[nodiscard]] virtual bool                   isFollowingRecordedPlayer() const noexcept                 = 0;
+    virtual void                                 setFollowRecordedPlayer(bool follow)                       = 0;
+    [[nodiscard]] virtual bool                   isFollowThirdPerson() const noexcept                       = 0;
+    virtual void                                 setFollowThirdPerson(bool thirdPerson)                     = 0;
+    virtual void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance)              = 0;
+    virtual void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch)   = 0;
+    virtual void resetThirdPersonOrbit()                                                                    = 0;
+    virtual void requestParkObserver(keyframe::CameraRenderState const& pose)                               = 0;
+    virtual void requestTeleportToRecordedPlayer()                                                          = 0;
+    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                               = 0;
+    [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                              = 0;
+    [[nodiscard]] virtual uint64_t                      entityBindingRevision() const                       = 0;
 
     // World environment & entity visibility
-    virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept                      = 0;
-    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept               = 0;
-    virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) = 0;
-    virtual void setSolidSky(bool enabled, uint32_t color) noexcept                              = 0;
-    virtual void
-    applyEntityVisibility(state::editing::model::SceneVisibility const& visibility, uint64_t subjectGeneration) = 0;
-    virtual void clearEntityVisibility()                                                                        = 0;
-    virtual void invalidateEntityVisibility() noexcept                                                          = 0;
+    virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept                                        = 0;
+    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept                                 = 0;
+    virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt)                   = 0;
+    virtual void setSolidSky(bool enabled, uint32_t color) noexcept                                                = 0;
+    virtual void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration) = 0;
+    virtual void clearEntityVisibility()                                                                           = 0;
+    virtual void invalidateEntityVisibility() noexcept                                                             = 0;
 
     // Export pipeline
     [[nodiscard]] virtual bool                    isExportAvailable() const                                     = 0;
@@ -192,18 +192,18 @@ public:
     virtual void               tickExport()                                                  = 0;
 
     // Export timeline
-    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept  = 0;
-    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept   = 0;
-    virtual void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept                = 0;
-    virtual void updateExportObserver(keyframe::CameraRenderState const&)                                     = 0;
-    virtual void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) = 0;
-    [[nodiscard]] virtual bool                  beginExportTimeline(int)                                      = 0;
-    [[nodiscard]] virtual bool                  beginExportCutSeek(int, bool forceSnapshot = true)            = 0;
-    [[nodiscard]] virtual ReplayExportTickState prepareExportTick(int)                                        = 0;
-    [[nodiscard]] virtual bool                  finishExportTimelineInitialization()                          = 0;
-    virtual void                                endExportTimeline()                                           = 0;
-    [[nodiscard]] virtual bool                  isDimensionTransitionPending() const noexcept                 = 0;
-    [[nodiscard]] virtual bool                  isReadyForExport() const                                      = 0;
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept      = 0;
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept       = 0;
+    virtual void               setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept      = 0;
+    virtual void               updateExportObserver(keyframe::CameraRenderState const&)                           = 0;
+    virtual void               setExportCompatCamera(core::model::CameraKeyframeMode, std::optional<std::string>) = 0;
+    [[nodiscard]] virtual bool beginExportTimeline(int)                                                           = 0;
+    [[nodiscard]] virtual bool beginExportCutSeek(int, bool forceSnapshot = true)                                 = 0;
+    [[nodiscard]] virtual ReplayExportTickState prepareExportTick(int)                                            = 0;
+    [[nodiscard]] virtual bool                  finishExportTimelineInitialization()                              = 0;
+    virtual void                                endExportTimeline()                                               = 0;
+    [[nodiscard]] virtual bool                  isDimensionTransitionPending() const noexcept                     = 0;
+    [[nodiscard]] virtual bool                  isReadyForExport() const                                          = 0;
 
     // Preview audio & layout hook
     virtual void                setPreviewClipMuted(bool muted) noexcept = 0;
