@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "game_domains": {
+    "audio": {
+      "header": "src/playback/game/Audio.h",
+      "windows_impl": "src/playback/platform/windows/mc/Audio.cpp",
+      "android_impl": "src/playback/platform/android/mc/Audio.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Preview output uses each platform's native audio API. Both platforms capture the audio mix offline and disable native spatial audio."
+    },
+    "client": {
+      "header": "src/playback/game/Client.h",
+      "windows_impl": "src/playback/platform/windows/mc/Client.cpp",
+      "android_impl": "src/playback/platform/android/mc/Client.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Windows resolves profile symbols and Android resolves runtime anchors. Both must report hook readiness before enabling capture or replay."
+    },
+    "render": {
+      "header": "src/playback/game/Render.h",
+      "windows_impl": "src/playback/platform/windows/mc/Render.cpp",
+      "android_impl": "src/playback/platform/android/mc/Render.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Platform-specific rendering and encoding pipelines preserve requested frame indices and presentation timestamps."
+    },
+    "system": {
+      "header": "src/playback/game/System.h",
+      "windows_impl": "src/playback/platform/windows/mc/System.cpp",
+      "android_impl": "src/playback/platform/android/mc/System.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows."
+    },
+    "view": {
+      "header": "src/playback/game/View.h",
+      "windows_impl": "src/playback/platform/windows/mc/View.cpp",
+      "android_impl": "src/playback/platform/android/mc/View.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Each host routes its own input events and restores presentation state when overrides end."
+    },
+    "world": {
+      "header": "src/playback/game/World.h",
+      "windows_impl": "src/playback/platform/windows/mc/World.cpp",
+      "android_impl": "src/playback/platform/android/mc/World.cpp",
+      "parity_status": "full_parity",
+      "platform_notes": "Android version boundaries apply to native entry points only. Both hosts must enforce world guards and report snapshot failures."
+    }
+  },
+  "capabilities": {
+    "recording": {
+      "windows_evidence": ["src/playback/platform/windows/recording/WindowsNetworkHooks.cpp", "src/playback/platform/windows/mc/Client.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Packets.cpp", "src/playback/platform/android/mc/Client.cpp"],
+      "status": "full_parity"
+    },
+    "replay_isolation": {
+      "windows_evidence": ["src/playback/platform/windows/mc/Client.cpp", "src/playback/platform/windows/runtime/ClientTickHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Client.cpp", "src/playback/platform/android/mc/Packets.cpp"],
+      "status": "full_parity"
+    },
+    "live_world_snapshots": {
+      "windows_evidence": ["src/playback/platform/windows/mc/World.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/World.cpp", "src/playback/platform/android/mc/WorldSnapshot.cpp"],
+      "status": "full_parity",
+      "version_boundaries": ["hasChunkSerializationAnchors", "hasDimensionManagerAnchors"]
+    },
+    "followed_hud_and_hands": {
+      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayHudHooks.cpp", "src/playback/platform/windows/visuals/ReplayFirstPersonHandHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/View.cpp", "src/playback/platform/android/mc/Entities.cpp"],
+      "status": "full_parity"
+    },
+    "entity_visibility_filtering": {
+      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayEntityVisibility.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Entities.cpp"],
+      "status": "full_parity"
+    },
+    "solid_sky_override": {
+      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayWorldEnvHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Env.cpp"],
+      "status": "full_parity"
+    },
+    "particle_render_and_clear": {
+      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayEntityVisibility.cpp", "src/playback/platform/windows/mc/View.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Entities.cpp", "src/playback/platform/android/mc/View.cpp"],
+      "status": "full_parity"
+    },
+    "fmod_nrt_audio_export": {
+      "windows_evidence": ["src/playback/platform/windows/audio/WindowsAudioHooks.cpp", "src/playback/platform/windows/mc/Audio.cpp"],
+      "android_evidence": ["src/playback/platform/android/audio/AndroidAudioHooks.cpp", "src/playback/platform/android/mc/Audio.cpp"],
+      "status": "full_parity"
+    },
+    "memory_sound_recording": {
+      "windows_evidence": ["src/playback/platform/windows/audio/MemorySoundHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/AndroidRuntimeBootstrap.cpp", "src/playback/platform/android/mc/Audio.cpp"],
+      "status": "full_parity"
+    },
+    "export_frame_control": {
+      "windows_evidence": ["src/playback/platform/windows/mc/Render.cpp", "src/playback/platform/windows/hooks/OfflineRenderClockHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Render.cpp"],
+      "status": "full_parity"
+    },
+    "resource_pack_loading": {
+      "windows_evidence": ["src/playback/platform/windows/mc/System.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/System.cpp"],
+      "status": "full_parity"
+    },
+    "screen_preview_capture": {
+      "windows_evidence": ["src/playback/platform/windows/mc/View.cpp", "src/playback/platform/windows/mc/Render.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/View.cpp", "src/playback/platform/android/mc/Render.cpp"],
+      "status": "full_parity"
+    }
+  },
+  "android_anchor_policy": {
+    "supported_version_lines": ["1.26.10", "1.26.20", "1.26.30", "1.26.40", "1.26.50", "1.26.60"],
+    "required_all_versions": [
+      "hasAllPacketLayouts",
+      "hasRemapAllPacketLayouts",
+      "hasResourcePackRepoHooks",
+      "hasParticleRenderHooks",
+      "hasParticleClearHooks",
+      "hasEntityRenderHooks",
+      "hasSolidSkyHooks",
+      "hasRenderChunkHooks",
+      "hasExportFrameHooks",
+      "hasFrameAlphaAnchors",
+      "hasFmodNrtHooks",
+      "hasFullFmodExportHooks",
+      "hasScreenPreviewHooks",
+      "hasLocalDimensionHooks",
+      "hasWeatherFogAnchors",
+      "hasDimensionProfileAnchors",
+      "hasBlockRaycastHooks",
+      "hasPersistentBlockHooks",
+      "hasChunkSourceAnchors",
+      "hasChunkDirtyAnchors",
+      "hasSubChunkRequestAnchors",
+      "hasSubChunkDirectHooks",
+      "hasPersistentNbtExtractAnchors",
+      "hasFirstPersonHandsAnchors",
+      "hasObserverSkinHudAnchors"
+    ],
+    "version_boundaries": [
+      {
+        "predicate": "hasChunkSerializationAnchors",
+        "required_from": "1.26.40",
+        "reason": "SubChunk::serialize and LevelChunk::serializeBiomes are LTO-inlined into NetworkChunkPublisher::_sendQueuedChunk lambdas on 1.26.10-1.26.33"
+      },
+      {
+        "predicate": "hasDimensionManagerAnchors",
+        "required_from": "1.26.20",
+        "reason": "DimensionManager::mDimensionFactory and _registerCustomDimensionWithFactory do not exist in 1.26.10-1.26.13"
+      }
+    ]
+  },
+  "min_public_game_functions": 81,
+  "real_backend_tests": ["tests/unit/platform/android_anchors_and_policy_test.cpp"]
+}

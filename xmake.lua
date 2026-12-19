@@ -1,7 +1,5 @@
 add_rules("mode.debug", "mode.release")
 
-add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
-
 -- Load targets/matrix.json as the Single Source of Truth in script scope.
 local function load_matrix(io, os, path, json)
     local matrix_path = path.join(os.projectdir(), "targets", "matrix.json")
@@ -50,6 +48,37 @@ local function load_sources(os, path, json)
     end
     return sources
 end
+
+local function register_anchor_verify()
+    target("android_anchor_verify")
+        set_default(false)
+        set_kind("binary")
+        set_languages("c++20")
+        if is_plat("windows") then
+            add_cxflags("/utf-8", {tools = {"cl", "clang_cl"}})
+        end
+        add_includedirs("include", "src")
+        add_defines("PLAYBACK_OFFLINE_ELF_LOADER")
+        add_files("tools/android_anchor_verify/main.cpp")
+        on_load(function (target)
+            import("core.base.json")
+            local sources = load_sources(os, path, json)
+            for _, file in ipairs(sources.mod.android) do
+                if file:find("src/playback/platform/android/mc/anchors/", 1, true) == 1 then
+                    target:add("files", file)
+                end
+            end
+        end)
+    target_end()
+end
+
+-- Host-only builds do not need a game profile or its packages.
+if is_plat("linux") or os.getenv("PLAYBACK_ANCHOR_VERIFY_ONLY") == "1" then
+    register_anchor_verify()
+    return
+end
+
+add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
 local function add_source_list(target, list)
     for _, f in ipairs(list or {}) do
@@ -803,3 +832,5 @@ target("ui-preview")
         copy_ffmpeg_dlls_to_target(target, os, path, project)
     end)
 end
+
+register_anchor_verify()

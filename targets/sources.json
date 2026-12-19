@@ -336,6 +336,18 @@
     ],
     "unit_shared_sources": [
       "src/playback/platform/android/mc/AndroidCapabilityProbe.cpp",
+      "src/playback/platform/android/mc/anchors/AnchorReport.cpp",
+      "src/playback/platform/android/mc/anchors/Arm64Decode.cpp",
+      "src/playback/platform/android/mc/anchors/PacketAnchors.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveCore.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveEntitiesRender.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveGraphics.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveIndex.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveNetwork.cpp",
+      "src/playback/platform/android/mc/anchors/ResolvePacks.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveUiAudio.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveWorldAccess.cpp",
+      "src/playback/platform/android/mc/anchors/ResolveWorldChunks.cpp",
       "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     ],
     "unit": [
@@ -412,6 +424,7 @@
       "tests/unit/keyframe/keyframe_evaluators_test.cpp",
       "tests/unit/keyframe/third_person_pull_back_test.cpp",
       "tests/unit/media/av_support_test.cpp",
+      "tests/unit/platform/android_anchors_and_policy_test.cpp",
       "tests/unit/state/editing_commands_test.cpp",
       "tests/unit/state/editor_view_model_test.cpp",
       "tests/unit/state/recording_view_model_test.cpp",
@@ -442,6 +455,9 @@
       "tests/platform/windows/windows_wave_out_audio_output_test.cpp"
     ],
     "android_unit": [
+      "src/playback/platform/android/mc/anchors/AndroidGameAnchors.cpp",
+      "src/playback/platform/android/mc/anchors/ElfImage.cpp",
+      "src/playback/platform/android/mc/anchors/RuntimeImage.cpp",
       "tests/platform/android/android_game_anchors_hud_container_test.cpp",
       "tests/platform/android/android_game_anchors_offline_time_test.cpp",
       "tests/platform/android/android_game_anchors_weather_test.cpp",

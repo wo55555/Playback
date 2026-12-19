@@ -16,11 +16,6 @@ SRC_PLAYBACK_DIR = ROOT / "src" / "playback"
 PROFILES_DIR = SRC_PLAYBACK_DIR / "profiles"
 PROFILE_TARGETS_DIR = PROFILES_DIR / "targets"
 GAME_SYMBOL_KEYS_PATH = PROFILES_DIR / "GameSymbolKeys.h"
-SYMBOL_HEADERS = {
-    GAME_SYMBOL_KEYS_PATH,
-    SRC_PLAYBACK_DIR / "game/sym/GameSymbols.h",
-    SRC_PLAYBACK_DIR / "platform/windows/game/sym/GameSymbols.h",
-}
 MATRIX_JSON_PATH = ROOT / "targets" / "matrix.json"
 
 CPP_COMMENT_OR_STR_RE = re.compile(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/)', re.DOTALL)
@@ -28,13 +23,24 @@ LUA_COMMENT_OR_STR_RE = re.compile(
     r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|--\[\[.*?\]\]|--[^\n]*)',
     re.DOTALL,
 )
-KEY_DECL_RE = re.compile(r'inline\s+constexpr\s+std::string_view\s+([A-Za-z_]\w*)\s*=\s*"([^"]+)"\s*;')
+KEY_DECL_RE = re.compile(r'inline\s+constexpr\s+std::string_view\s+([A-Za-z_]\w*)\s*=\s*"([^"]*)"\s*;')
 OPTIONAL_KEYS_BLOCK_RE = re.compile(r'\bkOptionalKeys\s*\{([^}]*)\}', re.DOTALL)
 NAMESPACE_ALIAS_RE = re.compile(r'\bnamespace\s+\w+\s*=\s*[^;]+;')
 PROFILE_SYM_RE = re.compile(
     r'(?:\b(?:playback::game::sym::keys|game::sym::keys|playback::game::sig::keys|game::sig::keys|sym|sig|keys))::([A-Za-z_]\w*)'
 )
 CALLSITE_KEY_RE = re.compile(r'\bkeys::([A-Za-z_]\w*)')
+BINDING_ARRAY_RE = re.compile(
+    r'\barray\s*<\s*(Symbol|Signature|Field)Binding\s*,\s*(\d+)\s*>\s*(\w+)\s*'
+    r'(?:=\s*)?\{\s*\{(.*?)\}\s*\}\s*;', re.DOTALL
+)
+UINT_RE = re.compile(r'(0[xX][0-9a-fA-F]+|0|[1-9][0-9]*)(?:[uU](?:ll|LL|l|L)?|(?:ll|LL|l|L)[uU]?)?')
+ZERO_ALLOWED_FIELDS = {"android.mc.timer_inlined"}
+
+
+def _blank_string(value: str) -> bool:
+    # Treat adjacent C++ literals as one string, including escaped whitespace.
+    return not re.sub(r'\\[tnrvf0]|["\s]', '', value)
 
 
 def strip_cpp_comments(text: str) -> str:
@@ -70,6 +76,9 @@ def parse_game_symbols(
 
     for match in KEY_DECL_RE.finditer(cleaned):
         name, literal = match.group(1), match.group(2)
+        if _blank_string(literal):
+            errors.append(f"[check_symbols] {path.name}: empty symbol string for '{name}'")
+            continue
         if name in name_to_lit:
             errors.append(f"[check_symbols] {path.name}: duplicate key name '{name}'")
         if literal in lit_to_name:
@@ -92,17 +101,22 @@ def parse_game_symbols(
 def parse_profile_bindings(
     profile_path: pathlib.Path,
     name_to_lit: dict[str, str],
+    *,
+    active_os: str | None = None,
 ) -> tuple[set[str], list[str]]:
     errors: list[str] = []
     rel = profile_path.relative_to(ROOT).as_posix() if profile_path.is_relative_to(ROOT) else str(profile_path)
     if not profile_path.is_file():
         return set(), [f"[check_symbols] profile file not found: {rel}"]
 
-    cleaned = strip_cpp_comments(profile_path.read_text(encoding="utf-8"))
+    raw = profile_path.read_text(encoding="utf-8")
+    if active_os and re.search(r'\bTODO\s*\(', raw):
+        errors.append(f"[check_symbols] {rel}: TODO( placeholder in active profile")
+    cleaned = strip_cpp_comments(raw)
     cleaned = NAMESPACE_ALIAS_RE.sub("", cleaned)
 
     bound_names: set[str] = set()
-    for lineno, line in enumerate(cleaned.splitlines(), 1):
+    for lineno, line in enumerate(CPP_COMMENT_OR_STR_RE.sub('""', cleaned).splitlines(), 1):
         for match in PROFILE_SYM_RE.finditer(line):
             name = match.group(1)
             if name not in name_to_lit:
@@ -113,48 +127,234 @@ def parse_profile_bindings(
                 continue
             bound_names.add(name)
 
+    platform = active_os
+    if profile_path.match('android_arm64_*.h'):
+        platform = 'android'
+    elif profile_path.match('win_x64_*.h'):
+        platform = 'windows'
+    if platform:
+        validated, binding_errors = _validate_arrays(profile_path.name, cleaned, platform)
+        errors.extend(binding_errors)
+        if platform == "android":
+            return validated, errors
+        if platform == "windows":
+            # A key mentioned outside a binding initializer cannot satisfy a callsite.
+            bound_names.intersection_update(validated)
     return bound_names, errors
 
 
-def check_static_symbols() -> list[str]:
-    name_to_lit, _, _, errors = parse_game_symbols()
-    if not name_to_lit and errors:
-        return errors
+def _valid_rva(value: str) -> bool:
+    number = UINT_RE.fullmatch(value.strip())
+    return bool(number and 0 < int(number[1], 0) < 1 << 64)
+
+
+def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[str], list[str]]:
+    errors: list[str] = []
+    keys: set[str] = set()
+    android = platform == "android"
+    arrays = list(BINDING_ARRAY_RE.finditer(cleaned))
+    if not android:
+        for name, value in re.findall(r'\b(\w+Rva)\s*=\s*([^;]*);', cleaned):
+            if not _valid_rva(value):
+                errors.append(f"[check_symbols] {filename}: invalid RVA for {name}: {value!r}")
+        declared = re.findall(r'\barray\s*<\s*(?:Symbol|Signature)Binding\b', cleaned)
+        if len(declared) != sum(array[1] != "Field" for array in arrays):
+            errors.append(f"[check_symbols] {filename}: malformed symbol/signature binding array")
+    for array in arrays:
+        kind, count, name, body = array.groups()
+        if android and (kind != "Field" or name != "kFields"):
+            continue
+        if not android and kind == "Field":
+            continue
+        prefix = f"[check_symbols] {filename}: {name}"
+        # Parse the entire initializer, including malformed entries and implicit empty slots.
+        entries = re.findall(r'\{([^{}]*)\}', body)
+        if len(entries) != int(count) or not re.fullmatch(r'\s*(?:\{[^{}]*\}\s*,\s*)*(?:\{[^{}]*\}\s*)?', body):
+            errors.append(f"{prefix}: malformed initializer or incorrect binding count (expected {count})")
+        for entry in entries:
+            key, _, value = entry.partition(',')
+            value = value.strip().removesuffix(',').strip()
+            if android:
+                field = re.fullmatch(r'"(android\.[^"\\\s]+)"', key.strip())
+                if not field or not field[1].strip():
+                    errors.append(f"{prefix}: empty or invalid field key: {key!r}")
+                    continue
+                key = field[1].strip()
+                if key in keys:
+                    errors.append(f"{prefix}: duplicate field key '{key}'")
+                keys.add(key)
+                offset = UINT_RE.fullmatch(value)
+                if not offset or int(offset[1], 0) >= 1 << 64:
+                    errors.append(f"{prefix}: invalid integer offset for '{key}': {value!r}")
+                elif int(offset[1], 0) == 0 and key not in ZERO_ALLOWED_FIELDS:
+                    errors.append(f"{prefix}: zero offset for '{key}'")
+                continue
+
+            symbol = PROFILE_SYM_RE.fullmatch(key.strip().removeprefix('::'))
+            if not symbol:
+                errors.append(f"{prefix}: empty or invalid binding key: {key!r}")
+                continue
+            keys.add(symbol[1])
+            if kind == "Signature":
+                pattern = ''.join(re.findall(r'"([^"\n]*)"', value))
+                if (not re.fullmatch(r'(?:"[^"\n]*"\s*)+', value)
+                        or not re.fullmatch(r'(?:[0-9A-Fa-f]{2}|\?\??)(?: +(?:[0-9A-Fa-f]{2}|\?\??))*', pattern)
+                        or sum('?' not in token for token in pattern.split()) < 4):
+                    errors.append(f"{prefix}: empty or malformed signature for '{symbol[1]}'")
+            else:
+                # SymbolBinding uses a module and RVA, with an optional export name.
+                parts = [part.strip() for part in value.split(',')]
+                if len(parts) < 2 or any(_blank_string(part) for part in parts):
+                    errors.append(f"{prefix}: empty symbol binding for '{symbol[1]}'")
+                elif not _valid_rva(parts[1]):
+                    errors.append(f"{prefix}: invalid RVA for '{symbol[1]}': {parts[1]!r}")
+    if not keys:
+        errors.append(f"[check_symbols] {filename}: no valid {'kFields' if android else 'symbol/signature'} bindings")
+    return keys, errors
+
+
+def _conditional_callsites(source: str) -> set[int]:
+    # Match balanced probe conditions and braced arms, including nested requires expressions.
+    pairs: dict[int, int] = {}
+    stacks: dict[str, list[int]] = {'(': [], '{': []}
+    for token in re.finditer(r'[(){}]', source):
+        char = token[0]
+        if char in stacks:
+            stacks[char].append(token.start())
+        elif stack := stacks['(' if char == ')' else '{']:
+            pairs[stack.pop()] = token.start()
+
+    guarded: set[int] = set()
+    probes: set[str] = set()
+    for probe in re.finditer(r'\bif\s+constexpr\s*\(', source):
+        end = pairs.get(probe.end() - 1)
+        if end is None:
+            continue
+        probes.update(m[1] for m in CALLSITE_KEY_RE.finditer(source, probe.start(), end))
+        for arm in (r'\s*\{', r'\s*else\s*\{'):
+            start = re.compile(arm).match(source, end + 1)
+            if not start or start.end() - 1 not in pairs:
+                break
+            end = pairs[start.end() - 1]
+        guarded.update(m.start() for m in CALLSITE_KEY_RE.finditer(source, probe.start(), end))
+
+    # ContainerHook uses type selection. Hook identifiers and the chunk helper
+    # are defined out of line and instantiated only by their matching probe.
+    for probe in re.finditer(r'std::conditional_t\s*<\s*profiles::kActiveProfile\.hasSymbol\([^)]*\)', source):
+        for key in CALLSITE_KEY_RE.finditer(source, probe.start(), probe.end()):
+            probes.add(key[1])
+            guarded.add(key.start())
+    for helper in re.finditer(r'\b(identifier|getRenderChunkInstancedAtSharedBySig)\s*\([^()]*\)\s*(?:noexcept\s*)?\{', source):
+        for key in CALLSITE_KEY_RE.finditer(source, helper.end(), pairs.get(helper.end() - 1, helper.end())):
+            if key[1] in probes:
+                guarded.add(key.start())
+    return guarded
+
+
+def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
+    name_to_lit, _, optional_names, errors = parse_game_symbols()
+    if not name_to_lit:
+        return errors or [f"[check_symbols] no symbol keys parsed from {GAME_SYMBOL_KEYS_PATH.name}"]
+    if not MATRIX_JSON_PATH.is_file():
+        return [f"[check_symbols] missing {MATRIX_JSON_PATH}"]
+    targets = json.loads(MATRIX_JSON_PATH.read_text(encoding="utf-8")).get("targets", [])
+    registered = {ROOT / t["profile"] for t in targets if t.get("profile")}
+    active: dict[pathlib.Path, str] = {}
+    for target in targets:
+        platform = target.get("os")
+        # The matrix currently lists Android profiles as experimental.
+        if target.get("tier") != "active" and not (
+            platform == "android" and target.get("tier") == "experimental"
+        ):
+            continue
+        path = ROOT / (target.get("profile") or "")
+        prefix = {"windows": "win_x64_", "android": "android_arm64_"}.get(platform)
+        if not prefix or path.parent != PROFILE_TARGETS_DIR or not path.match(f"{prefix}*.h"):
+            errors.append(f"[check_symbols] {target.get('id')}: missing or invalid active profile: {path}")
+            continue
+        if path in active:
+            errors.append(f"[check_symbols] duplicate active profile: {path.name}")
+        active[path] = platform
+    if not active:
+        errors.append("[check_symbols] no active profiles in targets/matrix.json")
 
     referenced_keys: set[str] = set()
+    unconditional: set[str] = set()
 
-    # 1. Check every profile target header under src/playback/profiles/targets/
-    if PROFILE_TARGETS_DIR.is_dir():
-        for profile_path in sorted(PROFILE_TARGETS_DIR.glob("*.h")):
-            bound_names, prof_errors = parse_profile_bindings(profile_path, name_to_lit)
-            errors.extend(prof_errors)
-            referenced_keys.update(bound_names)
-
-    # 2. Scan callsites under src/playback/ (excluding symbol headers and profiles/)
+    # Profile bindings do not count as source callsites.
     if SRC_PLAYBACK_DIR.is_dir():
         for file_path in sorted(SRC_PLAYBACK_DIR.rglob("*")):
-            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            if file_path.suffix not in (".h", ".hpp", ".cpp", ".cc", ".cxx", ".inl"):
                 continue
-            if file_path in SYMBOL_HEADERS or file_path.is_relative_to(PROFILES_DIR):
+            if file_path.is_relative_to(PROFILES_DIR) or file_path.is_relative_to(SRC_PLAYBACK_DIR / "platform/android"):
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
-            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            for lineno, line in enumerate(cleaned.splitlines(), 1):
-                for match in CALLSITE_KEY_RE.finditer(line):
-                    key_name = match.group(1)
-                    if key_name not in name_to_lit:
-                        errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol/signature key 'keys::{key_name}'")
-                    else:
-                        referenced_keys.add(key_name)
+            cleaned = CPP_COMMENT_OR_STR_RE.sub(lambda m: "\n" * m[0].count("\n"), file_path.read_text(encoding="utf-8"))
+            if not CALLSITE_KEY_RE.search(cleaned):
+                continue
+            guarded = _conditional_callsites(cleaned)
+            for match in CALLSITE_KEY_RE.finditer(cleaned):
+                key_name = match[1]
+                if key_name not in name_to_lit:
+                    lineno = cleaned.count('\n', 0, match.start()) + 1
+                    errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol/signature key 'keys::{key_name}'")
+                else:
+                    referenced_keys.add(key_name)
+                    if match.start() not in guarded:
+                        unconditional.add(key_name)
 
-    # 3. Dead key check
-    for dead_key in sorted(set(name_to_lit.keys()) - referenced_keys):
+    required = set(name_to_lit) - optional_names
+    # The nine required SDK fallbacks must each exist somewhere. SDK versions
+    # instantiate different branches, so --build-dir / --all-builds --require-all
+    # check the surviving references in each target's .obj files. A single
+    # unconditional use makes a key mandatory on every active Windows target.
+    windows_bindings: set[str] = set()
+    android_fields: dict[pathlib.Path, set[str]] = {}
+    headers = set(PROFILE_TARGETS_DIR.glob("*.h"))
+    for path in sorted(headers - registered):
+        errors.append(f"[check_symbols] orphan profile {path.name}: not registered in targets/matrix.json")
+    for path in sorted(headers.union(active)):
+        platform = active.get(path)
+        bound, profile_errors = parse_profile_bindings(path, name_to_lit, active_os=platform)
+        if platform == "windows":
+            windows_bindings.update(bound)
+            for key in sorted(unconditional - bound):
+                profile_errors.append(f"[check_symbols] {path.name}: missing unconditional key '{key}'")
+        if path.match('android_arm64_*.h'):
+            android_fields[path] = bound
+        errors.extend(profile_errors)
+        if platform and not profile_errors and summaries is not None:
+            summaries.append(f"[check_symbols] {path.name}: OK")
+
+    referenced_android_fields: set[str] = set()
+    for scan_dir in (SRC_PLAYBACK_DIR / "platform" / "android", PROFILES_DIR):
+        if scan_dir.is_dir():
+            for file_path in sorted(scan_dir.rglob("*")):
+                if file_path.is_file() and file_path.suffix in (".h", ".hpp", ".cpp", ".cc"):
+                    content = file_path.read_text(encoding="utf-8", errors="ignore")
+                    referenced_android_fields.update(re.findall(r'"(android\.[A-Za-z0-9_]+)"', content))
+
+    canonical = set().union(*android_fields.values()) | referenced_android_fields
+    for path, fields in android_fields.items():
+        if len(fields) < 24:
+            errors.append(f"[check_symbols] {path.name}: expected at least 24 kFields, found {len(fields)}")
+        for field in sorted(canonical - fields):
+            errors.append(f"[check_symbols] {path.name}: missing required field '{field}'")
+
+    missing = sorted(required - windows_bindings)
+    if missing:
+        errors.append(f"[check_symbols] required keys unbound in all active Windows profiles: {', '.join(missing)}")
+    for dead_key in sorted(required - referenced_keys):
         errors.append(
             f'[check_symbols] {GAME_SYMBOL_KEYS_PATH.name}: dead key \'{dead_key}\' ("{name_to_lit[dead_key]}") '
             f"is not referenced anywhere in src/playback/"
         )
 
     return errors
+
+
+def check_static_symbols() -> list[str]:
+    return check_all_profiles()
 
 
 def _find_playback_obj_dir(build_dir: pathlib.Path) -> pathlib.Path | None:
@@ -247,7 +447,7 @@ def resolve_build_root(cli_build_root: str | None = None) -> pathlib.Path:
     return DEFAULT_BUILD_ROOT
 
 
-def check_all_builds(build_root: pathlib.Path | None = None) -> tuple[list[str], list[str]]:
+def check_all_builds(build_root: pathlib.Path | None = None, *, require_all: bool = False) -> tuple[list[str], list[str]]:
     if not MATRIX_JSON_PATH.is_file():
         return [f"[check_symbols] missing {MATRIX_JSON_PATH}"], []
 
@@ -270,6 +470,8 @@ def check_all_builds(build_root: pathlib.Path | None = None) -> tuple[list[str],
             continue
         build_dir = resolved_root / f"pb-arch-unified-{ver}"
         if not build_dir.exists():
+            if require_all:
+                errors.append(f"[check_symbols] {target.get('id')}: missing build directory {build_dir}")
             continue
         checked += 1
         errs, summary = check_build_dir(build_dir, ROOT / profile_rel)
@@ -314,17 +516,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Check <build-root>\\pb-arch-unified-<mc_version> for all active targets in targets/matrix.json when present.",
     )
+    parser.add_argument("--all-profiles", action="store_true", help="Validate and list all active profiles.")
+    parser.add_argument("--require-all", action="store_true", help="Require builds for every active Windows target.")
     args = parser.parse_args(argv)
+    if args.require_all and not args.all_builds:
+        parser.error("--require-all requires --all-builds.")
 
     if bool(args.build_dir) != bool(args.profile):
         parser.error("--build-dir and --profile must be provided together.")
 
-    run_static = args.static or (not args.build_dir and not args.all_builds)
+    run_static = args.static or args.all_profiles or (not args.build_dir and not args.all_builds)
     errors: list[str] = []
     summaries: list[str] = []
 
     if run_static:
-        static_errors = check_static_symbols()
+        static_errors = check_all_profiles(summaries=summaries) if args.all_profiles else check_static_symbols()
         errors.extend(static_errors)
         if not static_errors:
             summaries.append("[check_symbols] static checks: OK")
@@ -339,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
             summaries.append(summary)
 
     if args.all_builds:
-        all_errors, all_summaries = check_all_builds(resolve_build_root(args.build_root))
+        all_errors, all_summaries = check_all_builds(resolve_build_root(args.build_root), require_all=args.require_all)
         errors.extend(all_errors)
         summaries.extend(all_summaries)
 

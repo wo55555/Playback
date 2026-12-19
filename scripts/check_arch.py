@@ -258,6 +258,294 @@ def check_game_headers() -> list[str]:
     return errors
 
 
+PARITY_CAPABILITIES = {
+    'recording', 'replay_isolation', 'live_world_snapshots', 'followed_hud_and_hands',
+    'entity_visibility_filtering', 'solid_sky_override', 'particle_render_and_clear',
+    'fmod_nrt_audio_export', 'memory_sound_recording', 'export_frame_control',
+    'resource_pack_loading', 'screen_preview_capture',
+}
+# The offline test includes these providers on Windows; Android links them directly.
+ANCHOR_TEST = 'tests/unit/platform/android_anchors_and_policy_test.cpp'
+ANCHOR_PROVIDERS = {
+    f'src/playback/platform/android/mc/anchors/{name}.cpp'
+    for name in ('RuntimeImage', 'ElfImage', 'AndroidGameAnchors')
+}
+ANCHOR_TEST_INCLUDES = {f'#include "{path[4:]}"' for path in ANCHOR_PROVIDERS} | {
+    '#include "playback/platform/android/mc/AndroidCapabilityProbe.h"',
+    '#include "playback/platform/android/runtime/AndroidGameAnchors.h"',
+}
+ANDROID_STUB_MARKER = re.compile(
+    r'\bTODO\s*\(\s*android-|\b(?:not[ _-]*(?:yet[ _-]*)?implemented|unimplemented|stubbed)\b|'
+    r'(?://\s*|/\*+\s*|"|\b(?:android|temporary|todo:?)[ _-]+)(?:stub|placeholder)\b|'
+    r'\b(?-i:STUB|PLACEHOLDER)\b|\b(?:stub|placeholder)\s*:',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _strip_disabled_blocks(text: str) -> str:
+    """Discard literal-zero branches while retaining possible macro-dependent paths."""
+    output = []
+    # Each frame tracks parent activity and whether another branch can run.
+    stack = []
+    active = True
+    for line in text.splitlines(keepends=True):
+        directive = re.match(r'\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)', line)
+        if not directive:
+            if active:
+                output.append(line)
+            continue
+        kind, expr = directive.groups()
+        if kind in ('if', 'ifdef', 'ifndef'):
+            stack.append((active, active))
+        elif not stack:
+            raise ValueError(f'unmatched #{kind}')
+        if kind == 'endif':
+            active, _ = stack.pop()
+        else:
+            parent, available = stack[-1]
+            condition = re.sub(r'\s+', '', expr) if kind in ('if', 'elif') else ''
+            active = available and condition not in ('0', '(0)')
+            if kind == 'else' or condition in ('1', '(1)'):
+                stack[-1] = (parent, False)
+    if stack:
+        raise ValueError('unterminated conditional directive')
+    return ''.join(output)
+
+
+def _game_signatures(text: str, *, definitions: bool) -> set[str]:
+    """Scan namespace-level signatures in the game API's value-type C++ subset."""
+    text = CPP_COMMENT_OR_STR_RE.sub(' ', text.replace('\\\n', ''))
+    text = _strip_disabled_blocks(text)
+    text = re.sub(r"(?m)^[ \t]*#.*|'(?:\\.|[^'\\\n])'|\[\[.*?\]\]", ' ', text)
+    text = re.sub(r'\bstd::(?=u?int\d+_t\b)|\bcore::model::(?=Vec3\b)', '', text)
+    signatures = set()
+    # None denotes a non-public scope (class, anonymous namespace, function body, etc.).
+    scopes = ['']
+    start = 0
+    for token in re.finditer(r'[{};]', text):
+        delimiter = token[0]
+        head = text[start:token.start()].strip()
+        start = token.end()
+        if delimiter == '}':
+            if len(scopes) > 1:
+                scopes.pop()
+            continue
+        scope = scopes[-1]
+        if delimiter == '{':
+            ns = re.fullmatch(r'namespace\s+([\w:]+)', head)
+            scopes.append(scope + ns[1] + '::' if ns and scope is not None else None)
+        if scope is None or definitions != (delimiter == '{') or '(' not in head:
+            continue
+        if re.match(r'(?:static|using|typedef)\b', head):
+            continue
+        match = re.fullmatch(r'([^()=]+?)[\s*&]([\w:]+)\s*\((.*)\)\s*(?:noexcept\s*)?(?:try)?', head, re.S)
+        if not match:
+            if not definitions and scope.startswith('playback::game::'):
+                raise ValueError(f'unsupported game declaration: {head}')
+            continue
+        name = scope + match[2]
+        if not name.startswith('playback::game::'):
+            continue
+        result = re.sub(r'\s+|\b(?:inline|extern)\b', '', head[:match.start(2)])
+        # Strip optional argument names, keeping nested callback and template types intact.
+        args = []
+        depth = begin = 0
+        for i, char in enumerate(match[3] + ','):
+            if char in '(<[':
+                depth += 1
+            elif char in ')>]':
+                depth -= 1
+            elif char == ',' and not depth:
+                arg = match[3][begin:i].split('=', 1)[0].strip()
+                arg = re.sub(r'(?<=[\s*&>])(?!const\b|volatile\b)[A-Za-z_]\w*$', '', arg)
+                args.append(re.sub(r'\s+', '', arg))
+                begin = i + 1
+        signatures.add(f"{result} {name}({','.join(args)})")
+    return signatures
+
+
+def _unique_contract_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate JSON key: {key}')
+        result[key] = value
+    return result
+
+
+def _contract_object(value, label: str, keys: set[str]) -> dict:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ValueError(f'{label} requires keys {sorted(keys)}')
+    return value
+
+
+def _contract_strings(value, label: str) -> set[str]:
+    if (not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value)
+            or len(set(value)) != len(value)):
+        raise ValueError(f'{label} requires a non-empty list of unique strings')
+    return set(value)
+
+
+def _check_anchor_policy(policy: dict) -> set[str]:
+    _contract_object(policy, 'android_anchor_policy', {'supported_version_lines', 'required_all_versions', 'version_boundaries'})
+    lines = _contract_strings(policy['supported_version_lines'], 'supported_version_lines')
+    matrix = json.loads((ROOT / 'targets/matrix.json').read_text(encoding='utf-8'))
+    # Experimental Android packages are shipped and must be covered too.
+    expected = {f"1.{t.get('mc_version')}" for t in matrix['targets'] if isinstance(t, dict)
+                and t.get('os') == 'android' and t.get('tier') in ('active', 'experimental')}
+    if lines != expected or any(not re.fullmatch(r'1\.\d+\.\d+', line) for line in lines):
+        raise ValueError(f'supported_version_lines: missing {sorted(expected - lines)}, stale {sorted(lines - expected)}')
+
+    required = _contract_strings(policy['required_all_versions'], 'required_all_versions')
+    if len(required) < 25:
+        raise ValueError('incomplete required_all_versions predicate list')
+    boundaries = policy['version_boundaries']
+    if not isinstance(boundaries, list) or not boundaries:
+        raise ValueError('version_boundaries requires a non-empty list')
+    conditional = set()
+    for entry in boundaries:
+        _contract_object(entry, 'version boundary', {'predicate', 'required_from', 'reason'})
+        if not all(isinstance(v, str) and v.strip() for v in entry.values()):
+            raise ValueError(f'invalid version boundary: {entry}')
+        name = entry['predicate']
+        if name in required or name in conditional or entry['required_from'] not in lines:
+            raise ValueError(f'duplicate predicate or unsupported version boundary: {entry}')
+        conditional.add(name)
+    runtime = ROOT / 'src/playback/platform/android/runtime'
+    known = set()
+    for header in ('AndroidGameAnchors.h', 'AndroidPacketAnchors.h'):
+        source = strip_cpp_comments((runtime / header).read_text(encoding='utf-8'))
+        known.update(re.findall(r'\bbool\s+(has\w+)\s*\(\s*\)\s*const\b', source))
+    unknown = (required | conditional) - known
+    if unknown:
+        raise ValueError(f'unknown Android anchor predicates: {sorted(unknown)}')
+    return conditional
+
+
+def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[str]:
+    errors = []
+    if groups is None:
+        groups, errors = _load_source_manifest()
+    try:
+        contract = json.loads((ROOT / 'targets/parity_contract.json').read_text(encoding='utf-8'),
+                              object_pairs_hook=_unique_contract_keys)
+        _contract_object(contract, 'contract', {'schema_version', 'game_domains', 'capabilities',
+                                                 'android_anchor_policy', 'real_backend_tests', 'min_public_game_functions'})
+        minimum = contract['min_public_game_functions']
+        if type(minimum) is not int or minimum < 1:
+            raise ValueError('min_public_game_functions must be a positive integer')
+        public_game_funcs = set()
+        if type(contract['schema_version']) is not int or contract['schema_version'] != 1:
+            raise ValueError('expected schema_version 1')
+        conditional = _check_anchor_policy(contract['android_anchor_policy'])
+        platforms = ('windows', 'android')
+        domains = _contract_object(contract['game_domains'], 'game_domains', {h[:-2].lower() for h in GAME_HEADERS})
+        for name, domain in domains.items():
+            _contract_object(domain, name, {'header', 'windows_impl', 'android_impl', 'parity_status', 'platform_notes'})
+            if (domain['parity_status'] != 'full_parity' or not isinstance(domain['platform_notes'], str)
+                    or not domain['platform_notes'].strip()):
+                raise ValueError(f'{name} requires full_parity and platform_notes')
+            header = f'src/playback/game/{name.title()}.h'
+            if domain['header'] != header or not (ROOT / header).is_file():
+                raise ValueError(f'{name} requires header {header}')
+            declared = _game_signatures((ROOT / header).read_text(encoding='utf-8-sig'), definitions=False)
+            if not declared:
+                raise ValueError(f'no game API declarations in {header}')
+            public_game_funcs.update(declared)
+            for platform in platforms:
+                impl = f'src/playback/platform/{platform}/mc/{name.title()}.cpp'
+                if domain[f'{platform}_impl'] != impl or impl not in groups.get(f'mod.{platform}', []):
+                    raise ValueError(f'{name} requires registered implementation {impl}')
+                defined = _game_signatures((ROOT / impl).read_text(encoding='utf-8-sig'), definitions=True)
+                for signature in sorted(declared - defined):
+                    errors.append(f'[parity-contract] {impl}: missing definition of {signature}')
+
+        if len(public_game_funcs) < minimum:
+            errors.append(f'[parity-contract] found {len(public_game_funcs)} public game functions; minimum is {minimum}')
+
+        for path in sorted((ROOT / 'src/playback/platform/android/mc').rglob('*')):
+            if path.suffix.lower() not in CPP_FILES or not path.is_file():
+                continue
+            text = path.read_text(encoding='utf-8-sig')
+            for marker in ANDROID_STUB_MARKER.finditer(text):
+                line = text.count('\n', 0, marker.start()) + 1
+                errors.append(f'[parity-contract] {path.relative_to(ROOT)}:{line}: stub marker {marker[0].strip()!r}')
+
+        capabilities = _contract_object(contract['capabilities'], 'capabilities', PARITY_CAPABILITIES)
+        for name, capability in capabilities.items():
+            keys = {'windows_evidence', 'android_evidence', 'status'}
+            if name == 'live_world_snapshots':
+                keys.add('version_boundaries')
+            _contract_object(capability, name, keys)
+            if capability['status'] != 'full_parity':
+                raise ValueError(f'{name} requires full_parity')
+            if 'version_boundaries' in keys and _contract_strings(capability['version_boundaries'], name) != conditional:
+                raise ValueError(f'{name} version boundaries must match android_anchor_policy')
+            for platform in platforms:
+                key = f'{platform}_evidence'
+                for rel in _contract_strings(capability[key], f'{name}.{key}'):
+                    if (not rel.startswith(f'src/playback/platform/{platform}/') or '\\' in rel or '\0' in rel
+                            or '..' in rel.split('/') or not (ROOT / rel).is_file()
+                            or not (ROOT / rel).resolve().is_relative_to(ROOT)):
+                        errors.append(f'[parity-contract] {name}.{key}: missing or invalid path {rel!r}')
+
+        registered = {p for key in TEST_GROUPS if key != 'tests.support' for p in groups.get(key, [])
+                      if p.startswith('tests/') and p.endswith('_test.cpp')}
+        tests = _contract_strings(contract['real_backend_tests'], 'real_backend_tests')
+        if ANCHOR_TEST not in tests:
+            raise ValueError(f'real_backend_tests must include {ANCHOR_TEST}')
+        for rel in tests:
+            if rel not in registered or not (ROOT / rel).is_file():
+                errors.append(f'[parity-contract] real_backend_tests: missing or unregistered in targets/sources.json: {rel}')
+                continue
+            source = (ROOT / rel).read_text(encoding='utf-8-sig').replace('\\\n', '')
+            source = _strip_disabled_blocks(strip_cpp_comments(source))
+            includes = re.findall(r'(?m)^\s*#\s*include\s*[<"]([^>"\n]+)[>"]', source)
+            headers = [path.replace('\\', '/') for path in includes]
+            if any(path.split('/')[-1] == 'FakeGame.h' for path in headers):
+                errors.append(f'[parity-contract] {rel}: must not include FakeGame.h')
+            if not any(path.startswith('playback/platform/') and path.endswith(('.h', '.hpp')) for path in headers):
+                errors.append(f'[parity-contract] {rel}: missing platform header')
+            code = re.sub(r'(?m)^\s*#.*', '', CPP_COMMENT_OR_STR_RE.sub(' ', source))
+            test_matches = list(re.finditer(r'\b(?:TEST_CASE|PB_TEST|TEST)\s*\(', code))
+            if not test_matches:
+                errors.append(f'[parity-contract] {rel}: missing test case')
+            else:
+                for match in test_matches:
+                    idx = match.end() - 1
+                    paren_depth = 0
+                    while idx < len(code):
+                        if code[idx] == '(':
+                            paren_depth += 1
+                        elif code[idx] == ')':
+                            paren_depth -= 1
+                            if paren_depth == 0:
+                                idx += 1
+                                break
+                        idx += 1
+                    while idx < len(code) and code[idx].isspace():
+                        idx += 1
+                    if idx >= len(code) or code[idx] != '{':
+                        errors.append(f'[parity-contract] {rel}: test case missing body')
+                        continue
+                    brace_depth = 0
+                    body_start = idx + 1
+                    while idx < len(code):
+                        if code[idx] == '{':
+                            brace_depth += 1
+                        elif code[idx] == '}':
+                            brace_depth -= 1
+                            if brace_depth == 0:
+                                break
+                        idx += 1
+                    body = code[body_start:idx]
+                    if not re.search(r'\b(?:CHECK|REQUIRE|EXPECT_\w+|ASSERT_\w+|expect[A-Z]\w*|verify[A-Z]\w*|check[A-Z]\w*)\s*\(', body):
+                        errors.append(f'[parity-contract] {rel}: test case missing assertion')
+    except (OSError, ValueError) as exc:
+        errors.append(f'[parity-contract] targets/parity_contract.json: {exc}')
+    return errors
+
+
 def _matches_ll_line(constraint: object, target: dict) -> bool:
     match = isinstance(constraint, str) and LL_VERSION_CONSTRAINT_RE.fullmatch(constraint)
     if not match:
@@ -768,6 +1056,8 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
         owners: dict[str, str] = {}
         for key in keys:
             for rel in groups[key]:
+                if key == 'tests.android_unit' and rel in ANCHOR_PROVIDERS and rel in groups.get('mod.android', []):
+                    continue  # Production providers already have a source owner.
                 if rel in owners:
                     errors.append(f'[source-manifest] {rel} provided by both {owners[rel]} and {key}')
                 owners[rel] = key
@@ -785,6 +1075,7 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
                 errors.append(f'[source-manifest] {key} must not provide {rel}')
 
     pending = list(groups.get('tests.unit_shared_sources', []))
+    pending.extend(ANCHOR_PROVIDERS.intersection(groups.get('tests.android_unit', [])))
     visited: set[str] = set()
     while pending:
         rel = pending.pop()
@@ -884,6 +1175,8 @@ def _scan_shared_purity(
         if export:
             export_guard = cleaned.count('\n', 0, export.start()) + 1
     for lineno, line in enumerate(lines, 1):
+        if rel == ANCHOR_TEST and line.strip() in ANCHOR_TEST_INCLUDES:
+            continue
         if rel.startswith('src/playback/core/replay/') and FORBIDDEN_CORE_REPLAY_STATE_INCLUDE.search(line):
             errors.append(f'[core-state-dep] {rel}:{lineno}: forbidden include: {line.strip()}')
         if _forbidden_shared_include(line, rel, unit_pending) and not _native_file_include(rel, line):
@@ -891,6 +1184,9 @@ def _scan_shared_purity(
         if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
             # Keep the existing compiler-specific file open, warning pragmas and test paths local.
             following = lines[lineno].strip() if lineno < len(lines) else ''
+            if (rel == ANCHOR_TEST and line.strip() == '#ifdef _WIN32'
+                    and following == '#define PLAYBACK_OFFLINE_ELF_LOADER'):
+                continue
             if rel == FILE_PUBLICATION_IMPL and (
                 (line.strip() == '#ifdef _WIN32' and following == '#ifndef NOMINMAX')
                 or (line.strip() == '#if defined(_WIN32)' and following.startswith('bool renameNoReplace('))
@@ -1042,6 +1338,8 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
     for key, prefix in (('tests.windows_integration', 'tests/platform/windows/'),
                         ('tests.android_unit', 'tests/platform/android/')):
         for rel in groups.get(key, []):
+            if key == 'tests.android_unit' and rel in ANCHOR_PROVIDERS:
+                continue
             if not rel.startswith(prefix):
                 errors.append(f'[test-arch] {key} must reside under {prefix}: {rel}')
 
@@ -1062,6 +1360,8 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
             if rel_dir == 'tests/fakes':
                 errors.extend(_scan_shared_purity(rel))
             for lineno, line in enumerate(_cpp_directive_text(file_path).splitlines(), 1):
+                if rel == ANCHOR_TEST and line.strip() in ANCHOR_TEST_INCLUDES:
+                    continue
                 match = forbidden_cross_platform_include.search(line)
                 if match:
                     errors.append(
@@ -1223,6 +1523,7 @@ def main() -> int:
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
+    errors.extend(check_parity_contract(groups))
     errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())
     errors.extend(check_no_raw_signatures())

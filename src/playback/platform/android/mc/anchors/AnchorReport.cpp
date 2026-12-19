@@ -91,7 +91,14 @@ namespace {
             out += "\\t";
             break;
         default:
-            out.push_back(ch);
+            if (auto const byte = static_cast<unsigned char>(ch); byte < 0x20u) {
+                constexpr char hex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(hex[byte >> 4]);
+                out.push_back(hex[byte & 0x0fu]);
+            } else {
+                out.push_back(ch);
+            }
             break;
         }
     }
