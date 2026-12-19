@@ -72,7 +72,8 @@ struct Reader {
     }
     bool heightMap(bool legacy) {
         uint8_t type{};
-        if (!byte(type) || type > 3) return false;
+        // 0=NoData, 1=HasData, 2=AllTooHigh, 3=AllTooLow, 4=AllCopied
+        if (!byte(type) || type > 4) return false;
         if (legacy) return type != 1 || skip(256);
         bool present{};
         if (!flag(present)) return false;

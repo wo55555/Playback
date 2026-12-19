@@ -3,6 +3,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
@@ -954,6 +955,34 @@ TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
     std::string_view const         subView(subPkt);
     EXPECT_FALSE(parseSubChunkPacketEntries(subView.substr(0, subView.size() - 1u), badOut));
     EXPECT_TRUE(badOut.empty());
+}
+
+TEST(SubChunkCodecTest, AllCopiedRenderHeightMapRoundTripsWithoutRowsAndRejectsTypeFive) {
+    for (bool legacy : {false, true}) {
+        SubChunkPacket packet;
+        packet.legacy = legacy;
+        auto& entry = packet.entries.emplace_back();
+        entry.result = 1;
+        entry.payload = "x";
+        entry.renderHeightMap.type = 4;
+        auto wire = encodeSubChunkPacket(packet).payload;
+        // Cereal follows the render type with absent rows and an absent blob ID.
+        ASSERT_TRUE(wire.ends_with(legacy ? std::string_view("\x04", 1) : std::string_view("\x04\0\0", 3)));
+        auto const decoded = parseSubChunkPacket(wire);
+        ASSERT_TRUE(decoded.has_value());
+        ASSERT_EQ(decoded->entries.size(), 1u);
+        EXPECT_EQ(decoded->entries.front().renderHeightMap.type, 4u);
+        EXPECT_TRUE(decoded->entries.front().renderHeightMap.bytes.empty());
+        EXPECT_EQ(encodeSubChunkPacket(*decoded).payload, wire);
+        replay::ChunkInjectionQueue queue;
+        EXPECT_TRUE(queue.enqueue(0, {{PacketIds::SubChunkPacket, wire}}, false));
+
+        wire[wire.size() - (legacy ? 1 : 3)] = 5;
+        EXPECT_FALSE(parseSubChunkPacket(wire).has_value());
+        EXPECT_FALSE(queue.enqueue(0, {{PacketIds::SubChunkPacket, wire}}, false));
+        entry.renderHeightMap.type = 5;
+        EXPECT_TRUE(encodeSubChunkPacket(packet).payload.empty());
+    }
 }
 
 TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {

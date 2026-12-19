@@ -115,6 +115,7 @@ struct Context {
     std::atomic_uint64_t                                 sequence{1}, revision{}, clientTick{};
     Ticket                                               ticket() { return {generation, sequence.fetch_add(1)}; }
     std::mutex                                           mutex, preferences, audioMutex;
+    std::string                                          lastCapabilitiesLogKey;
     std::shared_ptr<CallbackFence>                       fence{std::make_shared<CallbackFence>()};
     std::shared_ptr<Events>                              events;
     WorldObservations                                    observed;
@@ -163,6 +164,7 @@ Result<T> onGameThread(Context& c, char const* name, std::optional<WorldGuard> g
     return fn(rt);
 }
 std::filesystem::path modDirectory();
+void                  setModDirectory(std::filesystem::path path);
 void                  publishLevel(void*, void*, uint64_t);
 bool                  audioCaptureAvailable();
 bool                  memoryAudioAvailable();

@@ -867,31 +867,35 @@ void AndroidGameRuntime::onLrcRenderClouds(void* closure) {
     if (orig) orig(closure);
 }
 
-void AndroidGameRuntime::clearReplayParticlesOnGameThread() noexcept {
+bool AndroidGameRuntime::clearReplayParticlesOnGameThread() noexcept {
     if (mStopping.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
     void* const ci = mClientInstance.load(std::memory_order_acquire);
     if (!isSanePtr(ci)) {
-        return;
+        return false;
     }
     AndroidGameAnchors const& a  = mDetourAnchors;
     void* const               lr = getLevelRendererPtr(ci, a);
     if (!isSanePtr(lr)) {
-        return;
+        return false;
     }
+    bool cleared = false;
     if (a.lrParticleEngineOff >= 0 && isCodePtrInImage(a.particleEngineClearVa, a)) {
         void* const pe = readField<void*>(lr, a.lrParticleEngineOff);
         if (isSanePtr(pe)) {
             reinterpret_cast<ParticleClearFn>(mc::stripTag(a.particleEngineClearVa))(pe);
+            cleared = true;
         }
     }
     if (a.lrParticleSystemEngineOff >= 0 && isCodePtrInImage(a.particleSystemEngineClearVa, a)) {
         void* const pse = readField<void*>(lr, a.lrParticleSystemEngineOff);
         if (isSanePtr(pse)) {
             reinterpret_cast<ParticleClearFn>(mc::stripTag(a.particleSystemEngineClearVa))(pse);
+            cleared = true;
         }
     }
+    return cleared;
 }
 
 } // namespace playback::platform::android

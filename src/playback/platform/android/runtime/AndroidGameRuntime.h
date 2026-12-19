@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
@@ -38,6 +39,10 @@
 #include <vector>
 
 namespace playback::platform::android {
+
+// Player state vectors use eye height; teleport requests and observer samples use feet.
+[[nodiscard]] constexpr float playerFeetToEyeY(float feetY) noexcept { return feetY + core::camera::kPlayerEyeHeight; }
+[[nodiscard]] constexpr float playerEyeToFeetY(float eyeY) noexcept { return eyeY - core::camera::kPlayerEyeHeight; }
 
 using AndroidLivePose = game::PlayerPose;
 
@@ -266,6 +271,15 @@ public:
     [[nodiscard]] uint64_t updateTickCount() const noexcept { return mUpdateTicks.load(std::memory_order_acquire); }
     [[nodiscard]] std::filesystem::path worldsRootPath() const;
     [[nodiscard]] AndroidLivePose       readLivePose() const noexcept;
+    void cacheObserverEyePose(game::Vec3 eye, float yaw, float pitch) noexcept {
+        std::lock_guard lock(mPoseMutex);
+        mLivePose.x     = eye.x;
+        mLivePose.y     = eye.y;
+        mLivePose.z     = eye.z;
+        mLivePose.yaw   = yaw;
+        mLivePose.pitch = pitch;
+        mLivePose.valid = mLivePose.hasPosition = mLivePose.hasRotation = true;
+    }
     [[nodiscard]] uint64_t              worldSessionId() const noexcept;
     [[nodiscard]] ActiveWorldIdentity   activeWorldIdentity() const;
     [[nodiscard]] LocalIdentitySnapshot readLocalIdentity() const;
@@ -387,7 +401,7 @@ public:
     [[nodiscard]] bool isExportRenderSizeActive() const noexcept;
     [[nodiscard]] bool hasPendingExportViewportRestore() const noexcept;
 
-    void                   clearReplayParticlesOnGameThread() noexcept;
+    bool                   clearReplayParticlesOnGameThread() noexcept;
     bool                   setRenderChunkHooksEnabled(bool enable);
     [[nodiscard]] bool     isRenderChunkHooksInstalled() const noexcept;
     [[nodiscard]] uint64_t renderChunkRebuildCount() const noexcept;

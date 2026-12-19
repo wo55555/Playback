@@ -430,7 +430,8 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         contract = json.loads((ROOT / 'targets/parity_contract.json').read_text(encoding='utf-8'),
                               object_pairs_hook=_unique_contract_keys)
         _contract_object(contract, 'contract', {'schema_version', 'game_domains', 'capabilities',
-                                                 'android_anchor_policy', 'real_backend_tests', 'min_public_game_functions'})
+                                                 'android_anchor_policy', 'real_backend_tests',
+                                                 'min_public_game_functions', 'platform_optional_features'})
         minimum = contract['min_public_game_functions']
         if type(minimum) is not int or minimum < 1:
             raise ValueError('min_public_game_functions must be a positive integer')
@@ -462,6 +463,21 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
 
         if len(public_game_funcs) < minimum:
             errors.append(f'[parity-contract] found {len(public_game_funcs)} public game functions; minimum is {minimum}')
+
+        optional_features = contract['platform_optional_features']
+        if not isinstance(optional_features, dict) or not optional_features:
+            raise ValueError('platform_optional_features must be a non-empty object')
+        for feat_name, feat in optional_features.items():
+            if not isinstance(feat_name, str) or not feat_name.strip():
+                raise ValueError('platform_optional_features keys must be non-empty strings')
+            _contract_object(feat, f'platform_optional_features.{feat_name}',
+                             {'platforms', 'preconditions', 'reason', 'expected_behavior'})
+            feat_platforms = _contract_strings(feat['platforms'], f'platform_optional_features.{feat_name}.platforms')
+            if any(p not in platforms for p in feat_platforms):
+                raise ValueError(f'platform_optional_features.{feat_name}.platforms contains unknown platform')
+            for field in ('preconditions', 'reason', 'expected_behavior'):
+                if not isinstance(feat[field], str) or not feat[field].strip():
+                    raise ValueError(f'platform_optional_features.{feat_name}.{field} must be a non-empty string')
 
         for path in sorted((ROOT / 'src/playback/platform/android/mc').rglob('*')):
             if path.suffix.lower() not in CPP_FILES or not path.is_file():

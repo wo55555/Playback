@@ -66,8 +66,10 @@ inline void* readPtrAt(void const* base, size_t off) noexcept {
 
 [[nodiscard]] inline bool isControlBlockAlive(void const* ctrl) noexcept {
     if (ctrl == nullptr) return true;
+    void const* const alivePtr = readPtrAt(ctrl, 0x08u);
+    if (alivePtr == nullptr) return false;
     uint8_t flags = 0;
-    std::memcpy(&flags, static_cast<uint8_t const*>(ctrl) + 0x08u, sizeof(flags));
+    std::memcpy(&flags, alivePtr, sizeof(flags));
     return (flags & 1u) != 0u;
 }
 

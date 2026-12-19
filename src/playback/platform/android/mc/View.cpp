@@ -313,12 +313,20 @@ struct Perspective {
     }
 };
 
-void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a) {
+void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a, char const** error = nullptr) {
+    auto fail = [error](char const* reason) -> void* {
+        if (error) *error = reason;
+        return nullptr;
+    };
     auto ci = c.clientInstance.load();
-    if (!isSanePtr(ci) || guard.sessionId != c.levelSession.load()) return nullptr;
+    if (!isSanePtr(ci)) return fail("Invalid ClientInstance");
+    if (guard.sessionId != c.levelSession.load()) return fail("Published level session changed");
     auto get = resolveInstanceVtableFn(ci, matches(ci, a.vtableClientInstance) ? a.ciGetLevelSlot : -1, a.ciGetLevelVa, a);
-    auto level = get ? reinterpret_cast<CiPtrFn>(get)(ci) : nullptr;
-    return isSanePtr(level) && level == c.level.load() ? level : nullptr;
+    if (!get) return fail("ClientInstance::getLevel unavailable");
+    auto level = reinterpret_cast<CiPtrFn>(get)(ci);
+    if (!isSanePtr(level)) return fail("ClientInstance::getLevel returned invalid level");
+    if (level != c.level.load()) return fail("ClientInstance level differs from published level");
+    return level;
 }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -613,30 +621,105 @@ void environmentVisuals(EnvironmentState const& e) {
     visuals::setReplayWorldEnvActive(needsBaseline(e) || e.solidSkyColor || e.disableFog || e.partialTickOverride);
 }
 
+// AndroidWeatherPin exposes only a bool. Inspect its registry invariants only on failure, without retrying the write.
+char const* clockFailure(void* level, Anchors const& a) {
+    auto manager = readField<void*>(level, a.levelTimeManagerOff);
+    if (!isSanePtr(manager)) return "Invalid client time manager";
+    if (a.tickTimeManagerClockCtrlOff >= 0
+        && !isControlBlockAlive(readField<void*>(manager, a.tickTimeManagerClockCtrlOff)))
+        return "Expired clock registry control block";
+    auto registry = readField<void*>(manager, a.tickTimeManagerClockRegistryOff);
+    if (!isSanePtr(registry)) return "Invalid client clock registry";
+    struct Span { uintptr_t begin, end; };
+    auto keys = readField<Span>(registry, a.worldClockRegistryKeysOff);
+    if (!keys.begin || !keys.end) return "Null clock keys span";
+    if (keys.end <= keys.begin) return "Empty or reversed clock keys span";
+    if ((keys.end - keys.begin) % 8) return "Misaligned clock keys span";
+    auto count = (keys.end - keys.begin) / 8;
+    if (count > 4096) return "Clock key count exceeds limit";
+    auto values = readField<Span>(registry, a.worldClockRegistryValuesOff);
+    if (!values.begin || !values.end) return "Null clock values span";
+    if (values.end <= values.begin) return "Empty or reversed clock values span";
+    if ((values.end - values.begin) % 16) return "Misaligned clock values span";
+    if ((values.end - values.begin) / 16 < count) return "Fewer clock values than keys";
+    auto keyAt = [&](uintptr_t i) { return readField<uint64_t>(reinterpret_cast<void*>(keys.begin + i * 8), 0); };
+    uintptr_t lo = 0, hi = count;
+    while (lo < hi) {
+        auto mid = lo + (hi - lo) / 2;
+        if (keyAt(mid) < platform::android::kOverworldClockHash) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == count || keyAt(lo) != platform::android::kOverworldClockHash) return "Overworld clock key missing";
+    auto entry = reinterpret_cast<void*>(values.begin + lo * 16);
+    if (!isControlBlockAlive(readField<void*>(entry, 0))) return "Expired Overworld clock control block";
+    if (!readField<void*>(entry, 8)) return "Null Overworld clock";
+    return "Clock registry changed during failed write";
+}
+
 // Apply and restore inline so a queued override cannot outlive its baseline.
-bool writeEnvironment(Context& c, WorldGuard guard, EnvironmentState const& e, WorldSample const& baseline) {
+char const* writeEnvironment(Context& c, WorldGuard guard, EnvironmentState const& e, WorldSample const& baseline) {
     auto& rt = runtime();
-    if (!rt.isOnGameThread() || !rt.isInWorld() || guard != currentGuard(c) || rt.isDimensionTransitionScreenVisible())
-        return false;
+    if (!rt.isOnGameThread()) return "Game thread required";
+    if (!rt.isInWorld()) return "No active world";
+    if (guard != currentGuard(c)) return "World guard changed";
+    if (rt.isDimensionTransitionScreenVisible()) return "Dimension transition screen visible";
     auto const& a = rt.anchors();
-    auto level = presentationLevel(c, guard, a);
-    if (!level || !a.hasWorldTimeHooks() || !platform::android::timeManagerReady(level, a.levelTimeManagerOff)
-        || a.weatherRainTargetOff < 0 || a.weatherLightningTargetOff < 0) return false;
-    auto setTime = resolveInstanceVtableFn(level, matches(level, a.vtableLevel) ? a.levelSetTimeSlot : -1, a.levelSetTimeVa, a);
-    auto weather = liveWeather(level, guard.dimensionId, a);
-    if (!setTime || !weather) return false;
-    auto stop = isCodePtrInImage(a.worldClockSetStoppedVa, a)
-                  ? reinterpret_cast<platform::android::SetWorldClockStoppedFn>(mc::stripTag(a.worldClockSetStoppedVa))
-                  : nullptr;
-    if (!platform::android::setDaylightCycleStoppedInLevel(
-            level, a.levelTimeManagerOff, a.tickTimeManagerClockCtrlOff, a.tickTimeManagerClockRegistryOff,
-            a.worldClockRegistryKeysOff, a.worldClockRegistryValuesOff, a.worldClockStoppedFlagOff, stop,
-            e.stopDaylightCycle || !baseline.daylightCycle
-        )) return false;
-    reinterpret_cast<LevelSetTimeFn>(setTime)(level, e.timeOfDay.value_or(static_cast<int32_t>(baseline.timeOfDay)));
-    writeField(weather, a.weatherRainTargetOff, e.rainLevel.value_or(baseline.rainLevel));
-    writeField(weather, a.weatherLightningTargetOff, e.lightningLevel.value_or(baseline.lightningLevel));
-    return true;
+    char const* reason{};
+    auto level = presentationLevel(c, guard, a, &reason);
+    if (!level) return reason;
+
+    // Include outgoing overrides for restoration. Sampling a baseline does not imply ownership of every field.
+    auto const& old = c.presentation.environment;
+    bool const rain = e.rainLevel || old.rainLevel || e.lockWeather || old.lockWeather;
+    bool const lightning = e.lightningLevel || old.lightningLevel || e.lockWeather || old.lockWeather;
+    bool const time = e.timeOfDay || old.timeOfDay;
+    bool const cycle = e.stopDaylightCycle || old.stopDaylightCycle;
+    void* weather{};
+    if (rain || lightning) {
+        if (rain && a.weatherRainTargetOff < 0) return "Rain target offset unresolved";
+        if (lightning && a.weatherLightningTargetOff < 0) return "Lightning target offset unresolved";
+        if (a.dimensionWeatherOff < 0) return "Dimension weather offset unresolved";
+        auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+            resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+        );
+        if (!lookup) return "ClientLevel::getDimension unavailable";
+        auto dim = lookup(level, guard.dimensionId);
+        if (!isSanePtr(dim.ptr)) return "Invalid environment dimension";
+        weather = readField<void*>(dim.ptr, a.dimensionWeatherOff);
+        if (!isSanePtr(weather)) return "Invalid dimension weather";
+    }
+    if (time || cycle) {
+        if (a.levelTimeManagerOff < 0) return "Level time manager offset unresolved";
+        if (!platform::android::timeManagerReady(level, a.levelTimeManagerOff)) return "Null level time manager";
+    }
+    LevelSetTimeFn setTime{};
+    if (time) {
+        if (!a.mcpeFound) return "Game image unavailable";
+        if (a.levelSetTimeSlot < 0 || a.levelSetTimeSlot >= a.levelSlotCount) return "Invalid Level::setTime slot";
+        if (!a.levelSetTimeVa) return "Level::setTime address unresolved";
+        setTime = reinterpret_cast<LevelSetTimeFn>(resolveInstanceVtableFn(
+            level, matches(level, a.vtableLevel) ? a.levelSetTimeSlot : -1, a.levelSetTimeVa, a
+        ));
+        if (!setTime) return "Level::setTime unavailable";
+    }
+    if (cycle) {
+        auto stop = isCodePtrInImage(a.worldClockSetStoppedVa, a)
+                      ? reinterpret_cast<platform::android::SetWorldClockStoppedFn>(mc::stripTag(a.worldClockSetStoppedVa))
+                      : nullptr;
+        if (!stop && a.worldClockStoppedFlagOff < 0) return "WorldClock setter and stopped flag unavailable";
+        if (a.tickTimeManagerClockRegistryOff < 0) return "Clock registry offset unresolved";
+        if (a.worldClockRegistryKeysOff < 0) return "Clock registry keys offset unresolved";
+        if (a.worldClockRegistryValuesOff < 0) return "Clock registry values offset unresolved";
+        if (!platform::android::setDaylightCycleStoppedInLevel(
+                level, a.levelTimeManagerOff, a.tickTimeManagerClockCtrlOff, a.tickTimeManagerClockRegistryOff,
+                a.worldClockRegistryKeysOff, a.worldClockRegistryValuesOff, a.worldClockStoppedFlagOff, stop,
+                e.stopDaylightCycle || !baseline.daylightCycle
+            )) return clockFailure(level, a);
+    }
+    if (setTime) setTime(level, e.timeOfDay.value_or(static_cast<int32_t>(baseline.timeOfDay)));
+    if (rain) writeField(weather, a.weatherRainTargetOff, e.rainLevel.value_or(baseline.rainLevel));
+    if (lightning) writeField(weather, a.weatherLightningTargetOff, e.lightningLevel.value_or(baseline.lightningLevel));
+    return nullptr;
 }
 // Multiple detach callers can join the same restoration, including later game-tick retries.
 struct RestoreFence {
@@ -718,8 +801,10 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
     }
     environmentVisuals({});
     if (sameSession && c.baseline) {
-        if (writeEnvironment(c, guard, {}, *c.baseline)) c.baseline.reset();
-        else pending = true;
+        if (auto reason = writeEnvironment(c, guard, {}, *c.baseline)) {
+            __android_log_write(ANDROID_LOG_WARN, "Playback", reason);
+            pending = true;
+        } else c.baseline.reset();
     }
     // All unresolved receivers share one budget for this restoration.
     if (pending && sameSession && !presentationHooks.closing && rt.isInWorld() && ++saved.restoreAttempts < 3) {
@@ -817,7 +902,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         } else if (!scene.hiddenEntities.empty()) return unavailable("entityVisibility", "Unresolved scene entity IDs");
         auto baseline = c.baseline;
         if (needsBaseline(e) && !baseline) {
-            if (!rt.isWorldEnvHooked()) return unavailable("environment");
+            if (!rt.isWorldEnvHooked()) return unavailable("environment", "Time and rain hooks inactive");
             auto sample = world::sampleWorld(c, g);
             if (auto error = errorOf(sample)) return *error;
             baseline = std::get<WorldSample>(sample);
@@ -876,10 +961,11 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         rt.setEntityVisibility(std::move(visibility));
         rt.setForceHideHud(v.hideHud || c.baselineHud);
         if (c.presentation.environment.timeOfDay && !e.timeOfDay) visuals::setReplayWorldEnvActive(false);
-        if (baseline && !writeEnvironment(c, g, e, *baseline)) {
+        if (auto reason = baseline ? writeEnvironment(c, g, e, *baseline) : nullptr) {
+            copy.environment = c.presentation.environment;
             c.presentation = std::move(copy);
             restorePresentation(c);
-            return unavailable("environment");
+            return unavailable("environment", reason);
         }
         environmentVisuals(e);
         c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
@@ -942,17 +1028,18 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
         if (!isSanePtr(player)) return unavailable("setObserverFeet");
         if (!actorComponent(player, a.actorStateVectorOff) || !actorComponent(player, a.actorRotationOff))
             return unavailable("setObserverFeet");
-        Vec3Data pos{feet.x, feet.y, feet.z};
+        Vec3Data eyePos{feet.x, platform::android::playerFeetToEyeY(feet.y), feet.z};
         Vec2Data rot{pitch, yaw};
         if (isCodePtrInImage(a.actorSetPosVa, a))
-            reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &pos);
+            reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eyePos);
         if (isCodePtrInImage(a.actorSetRotVa, a))
             reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
         auto state    = actorComponent(player, a.actorStateVectorOff);
         auto rotation = actorComponent(player, a.actorRotationOff);
         if (!state || !rotation) return unavailable("setObserverFeet");
-        writeField(state, 0, pos);
+        writeField(state, 0, StateVectorData{eyePos, eyePos, {}});
         writeField(rotation, 0, rot);
+        rt.cacheObserverEyePose({eyePos.x, eyePos.y, eyePos.z}, yaw, pitch);
         return okStatus();
     });
 }
@@ -1040,8 +1127,9 @@ Status setInputAuthority(Context& c, InputAuthorityState const& state) {
     });
 }
 Status clearParticles(Context& c, WorldGuard g) {
-    return onGameThread(c, "clearParticles", g, [](Runtime& rt) {
-        rt.clearReplayParticlesOnGameThread();
+    return onGameThread(c, "clearParticles", g, [](Runtime& rt) -> Status {
+        if (!rt.clearReplayParticlesOnGameThread())
+            return unavailable("clearParticles", "Level renderer or particle clear unavailable");
         return okStatus();
     });
 }

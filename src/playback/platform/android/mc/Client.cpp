@@ -4231,7 +4231,31 @@ CapabilitySnapshot capabilities(Context& c) {
     auto input        = measureCapabilities(c, mc::RefreshReason::Manual);
     input.revision    = ++c.revision;
     input.gameVersion = system::gameVersion(c);
-    return mc::evaluateAndroidCapabilities(input).snapshot;
+    auto const report = mc::evaluateAndroidCapabilities(input);
+    auto key = report.snapshot.gameVersion + '\0' + report.majorLine + '\0' + report.buildIdHex + '\0'
+             + std::to_string(report.availableCount()) + '\0' + std::to_string(report.unavailableCount());
+    for (auto const& entry : report.entries) {
+        if (!entry.state.available) key += '\0' + entry.primitive + '\0' + entry.state.reason;
+    }
+    bool changed;
+    {
+        std::lock_guard lock(c.mutex);
+        changed = c.lastCapabilitiesLogKey != key;
+        if (changed) c.lastCapabilitiesLogKey = std::move(key);
+    }
+    if (changed) {
+        const auto formatted = mc::formatAndroidStartupReport(report);
+        std::size_t pos      = 0;
+        while (pos < formatted.size()) {
+            const auto next = formatted.find('\n', pos);
+            const auto end  = next == std::string::npos ? formatted.size() : next;
+            if (end > pos) {
+                playback::log::info(c, "{}", std::string_view(formatted).substr(pos, end - pos));
+            }
+            pos = next == std::string::npos ? formatted.size() : next + 1;
+        }
+    }
+    return report.snapshot;
 }
 SessionState sessionState(Context& ctx) {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)

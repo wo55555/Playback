@@ -25,7 +25,27 @@ void     destroyContext(Context* c) {
     (void)system::unmountResourcePacks(*c);
     if (c != &activeContext()) delete c;
 }
+namespace {
+struct ModDirectoryState {
+    std::mutex            mutex;
+    std::filesystem::path path;
+};
+ModDirectoryState& modDirectoryState() {
+    static auto* state = new ModDirectoryState;
+    return *state;
+}
+} // namespace
+void setModDirectory(std::filesystem::path path) {
+    auto& state = modDirectoryState();
+    std::lock_guard lock(state.mutex);
+    state.path = std::move(path);
+}
 std::filesystem::path modDirectory() {
+    {
+        auto& state = modDirectoryState();
+        std::lock_guard lock(state.mutex);
+        if (!state.path.empty()) return state.path;
+    }
     Dl_info info{};
     if (!dladdr(reinterpret_cast<void*>(&modDirectory), &info) || !info.dli_fname) return {};
     auto path = std::filesystem::path(info.dli_fname).parent_path();

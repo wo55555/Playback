@@ -65,7 +65,7 @@ def load_policy(path):
     if len(required) < 10:
         raise ValueError("invalid required_all_versions")
     boundaries = {}
-    if not isinstance(policy["version_boundaries"], list):
+    if not isinstance(policy["version_boundaries"], list) or not policy["version_boundaries"]:
         raise ValueError("invalid version_boundaries")
     for rule in policy["version_boundaries"]:
         if not isinstance(rule, dict):
@@ -125,7 +125,7 @@ def verify(exe, binary, policy):
         if result.returncode:
             detail = result.stderr.decode(errors="replace").strip()
             row["failures"].append(f"verifier exited {result.returncode}: {detail}".rstrip(": "))
-        data = json.loads(result.stdout)
+        data = load_json_strict(result.stdout.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
         failures, bad = evaluate(data, version_key(version), policy)

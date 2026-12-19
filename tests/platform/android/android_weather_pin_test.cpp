@@ -271,10 +271,21 @@ TEST(AndroidWeatherPinTest, MissingGetterIsANoOp) {
 }
 
 struct ControlBlockMemory {
-    alignas(8) std::array<uint8_t, 0x10> bytes{};
+    alignas(8) std::array<uint8_t, 0x18> bytes{};
+    alignas(8) uint8_t flags = 0;
 
-    void setAlive(bool alive) { bytes[0x08] = alive ? 1u : 0u; }
+    void setAlive(bool alive) {
+        flags = alive ? 1u : 0u;
+        void* const alivePtr = &flags;
+        std::memcpy(bytes.data() + 0x08u, &alivePtr, sizeof(alivePtr));
+    }
 };
+
+TEST(AndroidWeatherPinTest, NullWrapperSkipsCheckButNullAlivePointerFails) {
+    ControlBlockMemory ctrl;
+    EXPECT_TRUE(detail::isControlBlockAlive(nullptr));
+    EXPECT_FALSE(detail::isControlBlockAlive(ctrl.bytes.data()));
+}
 
 struct WorldClockMemory {
     alignas(8) std::array<uint8_t, 0x40> bytes{};

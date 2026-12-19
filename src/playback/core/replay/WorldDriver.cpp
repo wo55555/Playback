@@ -314,25 +314,36 @@ ChunkDispatchHooks WorldDriver::chunkHooks(game::WorldGuard guard) {
         return true;
     };
     hooks.dispatchPacket = [this, guard, current](uint16_t id, std::string_view bytes) {
-        return current() && id == protocol::PacketIds::FullChunkData
-            && game::isOk(game::world::applyLevelChunk(mContext, guard, bytes));
+        if (!current() || id != protocol::PacketIds::FullChunkData) return false;
+        auto status = game::world::applyLevelChunk(mContext, guard, bytes);
+        if (!game::isOk(status)) report(status);
+        return game::isOk(status);
     };
     hooks.applySubChunk = [this, guard, current](std::string_view bytes) {
-        return current() && game::isOk(game::world::applySubChunk(mContext, guard, bytes));
+        if (!current()) return false;
+        auto status = game::world::applySubChunk(mContext, guard, bytes);
+        if (!game::isOk(status)) report(status);
+        return game::isOk(status);
     };
     hooks.notifySubChunkLoaded = [this, guard, current](int32_t dim, int32_t x, int32_t z, int8_t y) {
-        return current() && dim == guard.dimensionId
-            && game::isOk(game::world::notifySubChunkLoaded(mContext, guard, {x, z}, y));
+        if (!current() || dim != guard.dimensionId) return false;
+        auto status = game::world::notifySubChunkLoaded(mContext, guard, {x, z}, y);
+        if (!game::isOk(status)) report(status);
+        return game::isOk(status);
     };
     hooks.markChunkDirty = [this, guard, current](int32_t dim, int32_t x, int32_t z) {
         game::ColumnKey key{x, z};
-        if (!current() || dim != guard.dimensionId || !game::isOk(game::world::markChunkDirty(mContext, guard, key))
-            || !current())
+        if (!current() || dim != guard.dimensionId) return false;
+        auto dirtyStatus = game::world::markChunkDirty(mContext, guard, key);
+        if (!game::isOk(dirtyStatus)) {
+            report(dirtyStatus);
             return false;
+        }
+        if (!current()) return false;
         auto pin = mPins.extract(key);
         if (pin.empty()) return false;
         auto status = game::world::releaseColumn(mContext, pin.mapped());
-        report(status);
+        if (!game::isOk(status)) report(status);
         return game::isOk(status);
     };
     return hooks;
@@ -804,10 +815,15 @@ void WorldDriver::setAudioListenerSample(AudioListenerSample const& sample) {
         std::lock_guard lock(mAudioListenerMutex);
         mAudioListenerSample = sample;
     }
-    if (capabilities().supportsMemoryAudio)
-        report(
-            game::audio::setListener(mContext, {sample.x, sample.y, sample.z, sample.valid, sample.followingRecorder})
-        );
+    auto const result = game::audio::setListener(
+        mContext, {sample.x, sample.y, sample.z, sample.valid, sample.followingRecorder}
+    );
+    if (game::isOk(result)) return;
+
+    // Startup capabilities already report listener unavailability. Always report cleanup failures.
+    auto const* err = game::errorOf(result);
+    if (sample.valid && err && err->code == game::ErrorCode::Unavailable) return;
+    report(result);
 }
 
 bool WorldDriver::shouldDispatchMemorySounds() const noexcept {

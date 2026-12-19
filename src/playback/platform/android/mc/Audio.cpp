@@ -3,6 +3,7 @@
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/audio/AndroidFmodGainStage.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/utils/Log.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,8 +36,8 @@ struct Capture {
     uint64_t                          generation{};
     bool                              attached{}, submitted{}, draining{};
     std::atomic_bool                  stopping{}, released{}, overflow{};
-    std::atomic_uint64_t              head{}, tail{};
-    std::array<Block, 64>             queue;
+    std::atomic_uint64_t              head{}, tail{}, droppedBlocks{};
+    std::array<Block, 256>            queue;
     uint32_t                          rate{};
     AudioReceipt                      receipt;
     std::function<void(AudioChunk)>   chunk;
@@ -76,9 +77,13 @@ read(FMOD_DSP_STATE* state, float* input, float* output, unsigned frames, int ch
     if (session.stopping.load()) return FMOD_OK;
     auto  index = session.head.load(std::memory_order_relaxed);
     auto& block = session.queue[index % session.queue.size()];
-    if (index - session.tail.load(std::memory_order_acquire) >= session.queue.size() || count > block.data.size()) {
+    if (count > block.data.size()) {
         session.overflow.store(true);
         session.stopping.store(true);
+        return FMOD_OK;
+    }
+    if (index - session.tail.load(std::memory_order_acquire) >= session.queue.size()) {
+        session.droppedBlocks.fetch_add(1, std::memory_order_relaxed);
         return FMOD_OK;
     }
     using namespace std::chrono;
@@ -328,6 +333,8 @@ Status drainReceipts(Context& c) {
         s->receipt.error   = failure(ErrorCode::Evicted, "startCapture", "PCM buffer or consumer failed");
     }
     lock.unlock();
+    if (auto dropped = s->droppedBlocks.load(std::memory_order_relaxed))
+        playback::log::debug(c, "Audio capture dropped {} blocks due to render backpressure", dropped);
     if (s->done) try {
             s->done(std::move(s->receipt));
         } catch (...) {}

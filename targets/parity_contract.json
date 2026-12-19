@@ -150,5 +150,31 @@
     ]
   },
   "min_public_game_functions": 81,
+  "platform_optional_features": {
+    "desktop": {
+      "platforms": ["windows"],
+      "preconditions": "Interactive desktop session with a shell window.",
+      "reason": "Windows runs in a desktop windowing environment, whereas Android runs inside an app sandbox without a desktop shell.",
+      "expected_behavior": "Windows sets hasDesktopWindow, supportsFilePicker, and supportsRevealPath when a desktop shell is present; Android sets hasDesktopWindow to false and uses an in-app picker."
+    },
+    "subprocess": {
+      "platforms": ["windows"],
+      "preconditions": "Process mitigation policy allows child process creation.",
+      "reason": "Windows desktop permits spawning external helper processes when not restricted, whereas the Android app sandbox forbids external subprocesses.",
+      "expected_behavior": "Windows enables supportsExternalProcess when child process creation is permitted; Android sets supportsExternalProcess to false."
+    },
+    "filesystem": {
+      "platforms": ["windows", "android"],
+      "preconditions": "Host OS filesystem semantics.",
+      "reason": "Windows uses a case-insensitive filesystem by default, whereas Android uses a case-sensitive POSIX filesystem.",
+      "expected_behavior": "Windows sets caseSensitiveFs to false and Android sets caseSensitiveFs to true."
+    },
+    "overlay": {
+      "platforms": ["android"],
+      "preconditions": "Touch-first mobile viewport presentation.",
+      "reason": "Android renders editor controls over the game surface using an overlay viewport, whereas Windows presents them in a desktop window.",
+      "expected_behavior": "Android sets usesOverlayViewport to true and defaults to touch input; Windows sets usesOverlayViewport to false and defaults to mouse and keyboard."
+    }
+  },
   "real_backend_tests": ["tests/unit/platform/android_anchors_and_policy_test.cpp"]
 }

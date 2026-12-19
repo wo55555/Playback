@@ -90,6 +90,7 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
     });
     mVisibility = rt.setEntityRenderHooksEnabled(true);
     (void)rt.setRenderChunkHooksEnabled(true);
+    (void)rt.setFmodNrtHooksEnabled(true);
 
     auto& context = game::activeContext();
     rt.setSeekFreezeInputProvider([&context] {

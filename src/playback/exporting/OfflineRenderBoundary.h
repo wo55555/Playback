@@ -98,7 +98,7 @@ public:
 
 private:
     [[nodiscard]] OfflineRenderStepResult
-    waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result = OfflineRenderStepResult::Waiting) noexcept;
+    waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result = OfflineRenderStepResult::Waiting);
     [[nodiscard]] int                               targetTick(ExportFramePlan const& frame) const;
     [[nodiscard]] std::optional<game::RenderSample> clockSample(ExportFramePlan const& frame) const;
     void                                            prepareExportObserver(ExportFramePlan const& frame);
@@ -175,6 +175,7 @@ private:
     std::optional<std::pair<int, int>>                   mLastSettledChunk;
     // Track preparation, chunk settling, extra renders and capture separately.
     std::chrono::steady_clock::time_point  mFrameStartedAt{};
+    std::chrono::steady_clock::time_point  mLastFrameProgressAt{}, mLastProgressLogAt{};
     std::chrono::steady_clock::time_point  mExtraRendersStartedAt{};
     std::chrono::steady_clock::time_point  mExtraRendersEndedAt{};
     uint64_t                               mPrepareMicros{};

@@ -33,9 +33,11 @@ public:
         std::lock_guard lock(mLifecycle);
         if (mPhase != Phase::Idle) return false;
         try {
+            auto root = std::filesystem::path(ctx.modRootPath());
+            playback::game::setModDirectory(root);
+            if (root.empty()) return false;
             mBootstrap.configure(ctx.javaVm());
             prefetchAndroidGameAnchorsAsync();
-            auto root = std::filesystem::path(ctx.modRootPath());
             auto result = i18n::loadDirectory(root / "lang", game::system::activeLocale(mContext));
             if (!result.ok) log::warn(mContext, "Android i18n: {}", result.error);
             return true;
@@ -143,6 +145,10 @@ private:
         if (!lock) return;
         try {
             if (mPhase == Phase::Starting) {
+                {
+                    std::lock_guard contextLock(mContext.mutex);
+                    mContext.lastCapabilitiesLogKey.clear();
+                }
                 auto status = mPlayback.start();
                 if (auto* error = game::errorOf(status)) {
                     mPhase = Phase::Stopping;

@@ -9,8 +9,10 @@
 #include "playback/game/View.h"
 #include "playback/game/World.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace playback::core::replay {
@@ -177,6 +179,21 @@ void WorldDriver::syncObserver() {
         [observer = mObserver, pending = mServerMove, plan = *plan](game::Status result) {
             if (observer->isCurrent(plan.generation)) observer->complete(plan.generation, game::isOk(result));
             pending->store(false);
+            if (auto error = game::errorOf(result); error && error->code != game::ErrorCode::Cancelled) {
+                using Clock = std::chrono::steady_clock;
+                static thread_local Clock::time_point nextWarning{};
+                auto const now = Clock::now();
+                if (now < nextWarning) return;
+                nextWarning = now + std::chrono::seconds{5};
+                playback::log::warn(
+                    game::activeContext(),
+                    "setServerObserverFeet failed: generation={} code={} primitive={} reason={}",
+                    plan.generation,
+                    static_cast<int>(error->code),
+                    error->primitive,
+                    error->reason
+                );
+            }
         }
     );
     if (auto failure = game::errorOf(ticket)) {
@@ -256,6 +273,10 @@ void WorldDriver::applyEntityVisibility(model::SceneVisibility const& visibility
 }
 void WorldDriver::clearEntityVisibility() {
     invalidateEntityVisibility();
+    // The editor requests a clear every idle frame, even before a replay has opened.
+    if (!mLiveSession && !mModSessionActive && !mStreamer.hasActiveStream() && activeGuard() == game::WorldGuard{}
+        && mPresentation.visibility.hiddenRuntimeIds.empty() && mPresentation.visibility.scene == model::SceneVisibility{})
+        return;
     auto next             = mPresentation;
     next.visibility.scene = {};
     next.visibility.hiddenRuntimeIds.clear();

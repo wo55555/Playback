@@ -803,22 +803,36 @@ bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDime
     auto const& a       = mDetourAnchors;
     auto const& request = task.request;
     auto const  target  = request.targetDimensionId;
-    if (task.fromDim < 0 || target < 0 || request.cancellation.isCancelled() || mStopping.load()) return false;
+    auto const fail = [&](char const* step) {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: executeDimensionTeleport failed ({}) generation={} fromDim={} target={}",
+            step,
+            request.generation,
+            task.fromDim,
+            target
+        );
+        return false;
+    };
+    if (request.cancellation.isCancelled() || mStopping.load()) return false;
+    if (task.fromDim < 0) return fail("invalid fromDim");
+    if (target < 0) return fail("invalid target");
     auto const getDimension = resolveInstanceVtableFn(
         serverLevel,
         a.serverLevelGetOrCreateDimensionSlot,
         a.serverLevelGetOrCreateDimensionVa,
         a
     );
-    if (!getDimension) return false;
+    if (!getDimension) return fail("resolve getOrCreateDimension");
     // Discard the WeakRef without releasing its control block, as in pinWeatherOnGameThread.
     WeakRefSret const dimRef = reinterpret_cast<GetDimensionFn>(getDimension)(serverLevel, target);
-    if (!isSanePtr(dimRef.ptr)) return false;
+    if (!isSanePtr(dimRef.ptr)) return fail("invalid dimension pointer");
     using GetPlayerFn    = void* (*)(void*, uint64_t const*);
     auto const getPlayer = resolveInstanceVtableFn(serverLevel, a.serverLevelGetPlayerByUuidSlot, 0, a);
-    if (!getPlayer) return false;
+    if (!getPlayer) return fail("resolve getPlayerByUuid");
     void* const serverPlayer = reinterpret_cast<GetPlayerFn>(getPlayer)(serverLevel, task.uuid.data());
-    if (!isSanePtr(serverPlayer) || request.cancellation.isCancelled() || mStopping.load()) return false;
+    if (request.cancellation.isCancelled() || mStopping.load()) return false;
+    if (!isSanePtr(serverPlayer)) return fail("invalid server player pointer");
 
     struct Position {
         float x, y, z;
@@ -828,7 +842,7 @@ bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDime
     if (request.relocateWithinDimension && task.fromDim == target) {
         using TeleportFn    = void (*)(void*, Position const*, bool, int32_t, int32_t, bool);
         auto const teleport = resolveInstanceVtableFn(serverPlayer, a.actorTeleportToSlot, 0, a);
-        if (!teleport) return false;
+        if (!teleport) return fail("resolve teleportTo");
         reinterpret_cast<TeleportFn>(teleport)(serverPlayer, &toPos, true, 0, 1, false);
     } else {
         struct RawChangeDimensionRequest {
@@ -841,7 +855,7 @@ bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDime
         static_assert(sizeof(RawChangeDimensionRequest) == 0x30);
         using ChangeFn    = void (*)(void*, void*, RawChangeDimensionRequest*);
         auto const change = resolveInstanceVtableFn(serverLevel, a.levelRequestPlayerChangeDimensionSlot, 0, a);
-        if (!change) return false;
+        if (!change) return fail("resolve requestPlayerChangeDimension");
         RawChangeDimensionRequest req{0, task.fromDim, target, toPos, toPos, 0, 0, 0, nullptr};
         reinterpret_cast<ChangeFn>(change)(serverLevel, serverPlayer, &req);
     }
@@ -1979,7 +1993,7 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view data) {
             if (auto err = errorOf(pin)) return *err;
             pins.emplace(key, std::get<Pin>(pin));
         }
-        if (pins.empty()) return invalid("applySubChunk");
+        if (pins.empty()) return okStatus();
         return applied(rt.injectPacketOnGameThread(ids::SubChunkPacket, data), "applySubChunk");
     });
 }
@@ -2011,7 +2025,7 @@ Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
         sample.lightningLevel = readField<float>(weather, a.weatherLightningTargetOff);
         if (!std::isfinite(sample.rainLevel) || !std::isfinite(sample.lightningLevel)) return failed("sampleWorld");
         auto pose = rt.readLivePose();
-        if (pose.hasPosition) sample.observerFeet = Vec3{pose.x, pose.y, pose.z};
+        if (pose.hasPosition) sample.observerFeet = Vec3{pose.x, platform::android::playerEyeToFeetY(pose.y), pose.z};
         std::lock_guard lock(c.mutex);
         if (c.observed.session != g.sessionId || !c.observed.time) return unavailable("sampleWorld", "No observed world time");
         sample.timeOfDay = *c.observed.time;

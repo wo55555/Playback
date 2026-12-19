@@ -26,6 +26,7 @@
 #include <mutex>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -207,16 +208,57 @@ struct ExportSession::AudioJob {
     core::exporting::ExportAudioLedger ledger;
     audio::exportcap::WavWriter        wav;
     bool                               failed{};
+    bool                               wavFinalizeOk{}, ticketMatch{};
+    uint32_t                           observedSampleRate{};
+    uint16_t                           observedChannels{};
+    uint32_t                           phase{};
+    std::array<float, 8>               lastFrame{};
+
+    static constexpr auto outputRate = audio::exportcap::WavWriter::SampleRate;
+
+    void resample(game::AudioChunk& chunk, bool newFormat) {
+        auto const  rate     = chunk.format.sampleRate;
+        auto const  channels = chunk.format.channels;
+        auto const& input    = chunk.interleavedPcm;
+        auto const  frames   = input.size() / channels;
+        std::vector<float> output;
+        output.reserve(((frames * outputRate + rate - 1) / rate) * channels);
+
+        // Each input interval spans outputRate ticks. Keep the next output position exact across blocks.
+        float const* previous = newFormat ? input.data() : lastFrame.data();
+        if (newFormat) phase = outputRate;
+        for (size_t i = 0; i < frames; ++i) {
+            auto const* current = input.data() + i * channels;
+            while (phase <= outputRate) {
+                float const fraction = static_cast<float>(phase) / outputRate;
+                for (size_t ch = 0; ch < channels; ++ch)
+                    output.push_back(std::lerp(previous[ch], current[ch], fraction));
+                phase += rate;
+            }
+            phase -= outputRate;
+            previous = current;
+        }
+        std::copy_n(previous, channels, lastFrame.begin());
+        chunk.interleavedPcm    = std::move(output);
+        chunk.format.sampleRate = outputRate;
+    }
 
     void enqueue(game::AudioChunk chunk) {
         std::lock_guard lock(mutex);
-        auto const      channels = chunk.format.channels;
-        if (!channels || channels > 8 || chunk.format.sampleRate != audio::exportcap::WavWriter::SampleRate
-            || chunk.interleavedPcm.size() % channels != 0) {
-            invalid = true;
-            return;
+        if (invalid) return;
+        auto const rate     = chunk.format.sampleRate;
+        auto const channels = chunk.format.channels;
+        invalid = !channels || channels > lastFrame.size() || rate < 22050 || rate > 192000
+               || chunk.interleavedPcm.size() % channels != 0;
+        if (!invalid && chunk.interleavedPcm.empty()) return;
+        bool const newFormat = rate != observedSampleRate || channels != observedChannels;
+        observedSampleRate   = rate;
+        observedChannels     = channels;
+        if (invalid) return;
+        if (rate != outputRate) {
+            resample(chunk, newFormat);
+            if (chunk.interleavedPcm.empty()) return;
         }
-        if (chunk.interleavedPcm.empty()) return;
         queuedFrames += chunk.interleavedPcm.size() / channels;
         chunks.emplace_back(std::move(chunk));
         // Warmup and pauses can outlast the mixer queue. Retain only recent audio.
@@ -493,8 +535,28 @@ bool ExportSession::finalizeAudio() {
 
     // finish() has already disarmed capture. Validate this job's result before mixing any external tracks.
     if (mGameAudioCaptureRequested) {
-        if (!mJob || mJob->failed || !mJob->receipt || mJob->receipt->outcome != game::TaskOutcome::Executed
-            || mJob->receipt->error.code != game::ErrorCode::None || !mJob->receipt->framesDelivered) {
+        auto const* receipt = mJob && mJob->receipt ? &*mJob->receipt : nullptr;
+        if (!mJob || mJob->failed || !receipt || receipt->outcome != game::TaskOutcome::Executed
+            || receipt->error.code != game::ErrorCode::None || !receipt->framesDelivered) {
+            log::warn(
+                mContext,
+                "Game audio capture failed: hasJob={}, failed={}, invalid={}, observedRate={}, observedChannels={}, "
+                "hasReceipt={}, outcome={}, errorCode={}, errorReason={}, framesDelivered={}, queuedFrames={}, "
+                "wavFinalizeOk={}, ticketMatch={}",
+                bool(mJob),
+                mJob && mJob->failed,
+                mJob && mJob->invalid,
+                mJob ? mJob->observedSampleRate : 0,
+                mJob ? mJob->observedChannels : 0,
+                receipt != nullptr,
+                receipt ? static_cast<int>(receipt->outcome) : -1,
+                receipt ? static_cast<int>(receipt->error.code) : -1,
+                receipt ? receipt->error.reason : "-",
+                receipt ? receipt->framesDelivered : 0,
+                mJob ? mJob->queuedFrames : 0,
+                mJob && mJob->wavFinalizeOk,
+                mJob && mJob->ticketMatch
+            );
             failExport(ExportError::CaptureUnavailable, "Game audio capture failed or produced no audio");
             return false;
         }
@@ -1050,8 +1112,9 @@ game::Status ExportSession::pollCleanup() {
         if (!game::isOk(stop)) return stop;
         auto drain = game::audio::drainReceipts(mContext);
         if (!game::isOk(drain)) return drain;
-        if (!mJob->wav.finalize() || !mJob->receipt || mJob->receipt->ticket != *mAudio || mJob->invalid)
-            mJob->failed = true;
+        mJob->wavFinalizeOk = mJob->wav.finalize();
+        mJob->ticketMatch   = mJob->receipt && mJob->receipt->ticket == *mAudio;
+        if (!mJob->wavFinalizeOk || !mJob->ticketMatch || mJob->invalid) mJob->failed = true;
         mAudio.reset();
     }
     return binding;

@@ -274,6 +274,43 @@ TEST(ExportPipelineTest, InvalidAudioCannotBeHiddenByAnExternalMix) {
     }
 }
 
+TEST(ExportPipelineTest, Resamples44100StereoAcrossChunksTo48000Wav) {
+    PipelineFixture f;
+    f.ready();
+    f.settings.audio       = true;
+    f.settings.audioStereo = true;
+    f.start();
+    auto emit = [&](size_t frames, float value) {
+        game::AudioChunk chunk;
+        chunk.format = {44100, 2};
+        for (size_t i = 0; i < frames; ++i) {
+            chunk.interleavedPcm.push_back(value);
+            chunk.interleavedPcm.push_back(-value);
+        }
+        game::fake::emitAudioChunk(f.ctx, std::move(chunk));
+    };
+    emit(1000, 0.0f);
+    emit(1205, 0.5f);
+    f.pump(ExportState::Completed);
+
+    std::ifstream wav(f.dir.child("frames.audio.wav"), std::ios::binary);
+    uint16_t channels{};
+    uint32_t rate{};
+    wav.seekg(22);
+    ASSERT_TRUE(wav.read(reinterpret_cast<char*>(&channels), sizeof(channels)));
+    ASSERT_TRUE(wav.read(reinterpret_cast<char*>(&rate), sizeof(rate)));
+    ASSERT_EQ(channels, 2u);
+    ASSERT_EQ(rate, 48000u);
+    // Output frame 1088 lands at input frame 999.6, straddling the two chunks.
+    float samples[4]{};
+    wav.seekg(44 + 1088 * 2 * sizeof(float));
+    ASSERT_TRUE(wav.read(reinterpret_cast<char*>(samples), sizeof(samples)));
+    EXPECT_NEAR(samples[0], 0.3f, 1e-6f);
+    EXPECT_NEAR(samples[1], -0.3f, 1e-6f);
+    EXPECT_EQ(samples[2], 0.5f);
+    EXPECT_EQ(samples[3], -0.5f);
+}
+
 TEST(ExportPipelineTest, SidecarMatchesLedgerAfterCaptureOrMixAndSurvivesReset) {
     for (bool gameAudio : {false, true}) {
         for (bool external : {false, true}) {

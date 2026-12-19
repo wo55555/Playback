@@ -75,7 +75,7 @@ struct Reader {
         return skip(n);
     }
     bool heightMap(SubChunkHeightMap& map, bool legacy, bool observed) {
-        if (!byte(map.type) || map.type > 3) return false;
+        if (!byte(map.type) || map.type > 4) return false;
         if (legacy) {
             if (map.type != 1) return true;
             if (bytes.size() < 256) return false;
@@ -445,7 +445,7 @@ format::SerializedPacket encodeSubChunkPacket(SubChunkPacket const& p) {
         } else if (e.payload && !e.payload->empty()) return {};
         for (auto map : {&e.heightMap, &e.renderHeightMap}) {
             bool const present = !map->bytes.empty();
-            if (map->type > 3 || (present && map->bytes.size() != 256) || (p.legacy && present != (map->type == 1)))
+            if (map->type > 4 || (present && map->bytes.size() != 256) || (p.legacy && present != (map->type == 1)))
                 return {};
             b.push_back(static_cast<char>(map->type));
             if (p.legacy) b.append(map->bytes);

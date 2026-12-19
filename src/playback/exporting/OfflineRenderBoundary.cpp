@@ -226,6 +226,7 @@ bool OfflineRenderBoundary::open(
     mExtraRendersComplete  = false;
     setExportChunkFadeSkip(true);
     snapExportChunkFade();
+    mLastFrameProgressAt = mLastProgressLogAt = now();
     mWarmupStartedAt               = {};
     mWarmupLastLoggedAt            = {};
     mReplayTickRequestedAt         = {};
@@ -279,6 +280,7 @@ void OfflineRenderBoundary::close() {
     mCaptureWaitsMissed     = 0;
     mProfiledFrames         = 0;
     mFrameStartedAt         = {};
+    mLastFrameProgressAt = mLastProgressLogAt = {};
     mExtraRendersStartedAt  = {};
     mExtraRendersEndedAt    = {};
     setExportChunkFadeSkip(false);
@@ -360,9 +362,10 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
             return OfflineRenderStepResult::Failed;
         }
         mCompletedFrameTicket.reset();
+        mLastFrameProgressAt = mLastProgressLogAt = now();
         mLastWaitReason = OfflineRenderWaitReason::None;
         if (mFrameStartedAt != std::chrono::steady_clock::time_point{}) {
-            auto const now = this->now();
+            auto const now = mLastFrameProgressAt;
             auto const begin =
                 mExtraRendersStartedAt == std::chrono::steady_clock::time_point{} ? now : mExtraRendersStartedAt;
             auto const end =
@@ -848,8 +851,34 @@ void OfflineRenderBoundary::updateExportCameraAt(
 }
 
 OfflineRenderStepResult
-OfflineRenderBoundary::waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result) noexcept {
+OfflineRenderBoundary::waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result) {
     mLastWaitReason = reason;
+    constexpr auto interval = std::chrono::seconds{5};
+    auto const     current  = now();
+    if (current - mLastFrameProgressAt >= interval && current - mLastProgressLogAt >= interval) {
+        mLastProgressLogAt = current;
+        log::warn(
+            mContext,
+            "Offline export stalled: state={} waitReason={} frameIndex={} targetTick={} appliedTick={} "
+            "timelineInit={} gateActive={} warmupRem={} warmupStable={} chunkSettleDone={} sceneReady={} "
+            "armedCapture={} stepActive={} observerPending={} settled={}",
+            static_cast<int>(mState),
+            static_cast<int>(reason),
+            mPendingFrame ? static_cast<int64_t>(mPendingFrame->ticket.frameIndex) : -1,
+            mPendingFrame ? targetTick(*mPendingFrame) : -1,
+            mReplay.appliedTick(),
+            mTimelineInitialized,
+            mGate.isActive(),
+            mWarmupFramesRemaining,
+            mWarmupStableFrames,
+            mChunkSettleComplete,
+            mSceneReady,
+            mArmedCapture.has_value(),
+            mStep.has_value(),
+            mReplay.observerSyncPending(),
+            mReplay.isReadyForExport()
+        );
+    }
     return result;
 }
 

@@ -1,7 +1,9 @@
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "testing/test_framework.h"
 
+#include <cmath>
 #include <iterator>
 #include <string>
 
@@ -209,6 +211,16 @@ void checkBlocked(const Input& input, const char* reason) {
     EXPECT_EQ(report.availableCount(), 0U);
     EXPECT_EQ(report.unavailableCount(), std::size(kCases));
     for (const auto& entry : report.entries) EXPECT_EQ(entry.state.reason, reason);
+}
+
+TEST(AndroidObserverPoseTest, FeetRoundTripThroughPlayerEyeHeight) {
+    auto check = [](float feet, float expectedEye) {
+        float const eye = playerFeetToEyeY(feet);
+        EXPECT_LT(std::abs(eye - expectedEye), 1e-5f);
+        EXPECT_LT(std::abs(playerEyeToFeetY(eye) - feet), 1e-5f);
+    };
+    check(64.0f, 65.62f);
+    check(66.0f, 67.62f);
 }
 
 TEST(AndroidCapabilityProbeTest, DefaultAndGlobalFailuresFollowPriority) {
