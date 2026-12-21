@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,11 +31,16 @@ struct ActorSpawnIds {
 
 [[nodiscard]] bool parsePlayerListEntries(std::string_view payload, std::vector<PlayerListEntrySummary>& out) noexcept;
 
+using NativeLocalPlayerRemapFn = std::function<LocalPlayerRemapResult(
+    uint16_t, std::string_view, LocalPlayerRemapSpec const&, std::optional<uint32_t>
+)>;
+
 [[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
-    uint16_t                    packetId,
-    std::string_view            payload,
-    LocalPlayerRemapSpec const& spec,
-    std::optional<uint32_t>     serializationMode = std::nullopt
+    uint16_t                        packetId,
+    std::string_view                payload,
+    LocalPlayerRemapSpec const&     spec,
+    std::optional<uint32_t>         serializationMode = std::nullopt,
+    NativeLocalPlayerRemapFn const& nativeRemap = {}
 );
 
 [[nodiscard]] PacketTransformResult

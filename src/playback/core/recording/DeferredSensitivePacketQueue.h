@@ -38,11 +38,13 @@ public:
         std::string&                       payload,
         std::optional<uint32_t>            serializationMode,
         protocol::LocalPlayerRemapSpec const& spec,
-        std::optional<int32_t>             stagedDimensionId = std::nullopt
+        std::optional<int32_t>                    stagedDimensionId = std::nullopt,
+        protocol::NativeLocalPlayerRemapFn const& nativeRemap = {}
     );
     void drainResolved(
         protocol::LocalPlayerRemapSpec const&           spec,
-        std::vector<core::format::SerializedPacket>& outReady
+        std::vector<core::format::SerializedPacket>& outReady,
+        protocol::NativeLocalPlayerRemapFn const&    nativeRemap = {}
     );
     void        promoteStagedDimension(int32_t confirmedDimensionId);
     std::size_t discardStagedDimension(std::optional<int32_t> onlyDimensionId = std::nullopt);

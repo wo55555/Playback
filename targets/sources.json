@@ -246,6 +246,7 @@
       "src/playback/platform/windows/hooks/SeekFreezeHooks.cpp",
       "src/playback/platform/windows/mc/Audio.cpp",
       "src/playback/platform/windows/mc/Client.cpp",
+      "src/playback/platform/windows/mc/Packets.cpp",
       "src/playback/platform/windows/mc/Render.cpp",
       "src/playback/platform/windows/mc/System.cpp",
       "src/playback/platform/windows/mc/View.cpp",

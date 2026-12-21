@@ -318,376 +318,142 @@ bool parsePlayerListEntries(std::string_view payload, std::vector<PlayerListEntr
 
 namespace {
 namespace Packets = core::protocol::PacketIds;
-using core::recording::kLocalPlayerRemapPackets;
-using core::recording::matchesLocalPlayerIdentity;
-using core::recording::remapRuntimeIdIfMatches;
-using core::recording::remapUniqueIdIfMatches;
-using core::recording::remapUuidIfMatches;
 
-enum class Wire {
-    StartGame,
-    Unique,
-    Runtime,
-    Skin,
-    Player,
-    Links,
-    Pair,
-    List,
-    Trade,
-    Score,
-    Identity,
-    Emote,
-    Items,
-    Animation
-};
-struct Dispatch {
-    uint16_t id;
-    Wire     wire;
-};
-constexpr Dispatch kDispatch[]{
-    {Packets::StartGame,                         Wire::StartGame},
-    {Packets::AddPlayer,                         Wire::Player   },
-    {Packets::AddActor,                          Wire::Links    },
-    {Packets::RemoveActor,                       Wire::Unique   },
-    {Packets::TakeItemActor,                     Wire::Items    },
-    {Packets::ActorEvent,                        Wire::Runtime  },
-    {Packets::MobEffect,                         Wire::Runtime  },
-    {Packets::UpdateAttributes,                  Wire::Runtime  },
-    {Packets::PlayerEquipment,                   Wire::Runtime  },
-    {Packets::MobArmorEquipment,                 Wire::Runtime  },
-    {Packets::PlayerAction,                      Wire::Runtime  },
-    {Packets::SetActorData,                      Wire::Runtime  },
-    {Packets::SetActorMotion,                    Wire::Runtime  },
-    {Packets::SetActorLink,                      Wire::Pair     },
-    {Packets::Animate,                           Wire::Runtime  },
-    {Packets::Respawn,                           Wire::Runtime  },
-    {Packets::PlayerList,                        Wire::List     },
-    {Packets::BossEvent,                         Wire::Unique   },
-    {Packets::UpdateTrade,                       Wire::Trade    },
-    {Packets::PlayerSkin,                        Wire::Skin     },
-    {Packets::SetScore,                          Wire::Score    },
-    {Packets::SetScoreboardIdentity,             Wire::Identity },
-    {Packets::SpawnParticleEffect,               Wire::Unique   },
-    {Packets::LevelSoundEvent,                   Wire::Unique   },
-    {Packets::Emote,                             Wire::Emote    },
-    {Packets::UpdatePlayerGameType,              Wire::Unique   },
-    {Packets::EmoteList,                         Wire::Runtime  },
-    {Packets::MotionPredictionHints,             Wire::Runtime  },
-    {Packets::TriggerAnimation,                  Wire::Animation},
-    {Packets::UpdateAbilitiesPacket,             Wire::Unique   },
-    {Packets::MovementEffect,                    Wire::Runtime  },
-    {Packets::PlayerUpdateEntityOverridesPacket, Wire::Unique   },
-    {Packets::PlayerLocation,                    Wire::Unique   },
-};
-static_assert(std::size(kDispatch) == 33 && std::size(kDispatch) == kLocalPlayerRemapPackets.size());
-static_assert([] {
-    for (std::size_t i = 0; i < std::size(kDispatch); ++i) {
-        if (kDispatch[i].id != kLocalPlayerRemapPackets[i].packetId) return false;
-    }
-    return true;
-}());
-
-// Copy untouched ranges verbatim, starting only at the first match.
+// Only consume fields through the last identity. Copy intervening bytes and the suffix verbatim.
 struct RemapWire {
-    ByteBuffer                  in;
+    std::string_view            remaining;
     LocalPlayerRemapSpec const& spec;
     ByteBuffer                  out{};
-    std::size_t                 copied{};
-    bool                        hasRemoveWithoutUuid{false};
+    std::string_view            pending{remaining};
 
-    void replace(std::size_t start) {
-        out.write(in.view().data() + copied, start - copied);
-        copied = in.mReadPointer;
+    void replace(std::string_view start) {
+        out.write(pending.data(), pending.size() - start.size());
+        pending = remaining;
+    }
+
+    bool skip(std::size_t length) {
+        if (length > remaining.size()) return false;
+        remaining.remove_prefix(length);
+        return true;
+    }
+
+    std::optional<uint32_t> var32() {
+        auto value = readVarUInt(remaining);
+        if (!value || *value > UINT32_MAX) return {};
+        return static_cast<uint32_t>(*value);
+    }
+
+    bool skipString() {
+        auto length = var32();
+        return length && skip(*length);
     }
 
     bool unique() {
-        auto const start = in.mReadPointer;
-        auto       id    = in.getVarInt64();
+        auto const start = remaining;
+        auto const raw   = readVarUInt(remaining);
+        if (!raw) return false;
+        auto id = static_cast<int64_t>(*raw >> 1) ^ -static_cast<int64_t>(*raw & 1);
+        if (recording::remapUniqueIdIfMatches(id, spec)) {
+            replace(start);
+            out.writeVarInt64(id);
+        }
+        return true;
+    }
+
+    bool runtime() {
+        auto const start = remaining;
+        auto       id    = readVarUInt(remaining);
         if (!id) return false;
-        if (remapUniqueIdIfMatches(id.value(), spec)) {
+        if (recording::remapRuntimeIdIfMatches(*id, spec)) {
             replace(start);
-            out.writeVarInt64(id.value());
+            out.writeUnsignedVarInt64(*id);
         }
         return true;
     }
 
-    bool runtime(bool emote = false) {
-        auto const start = in.mReadPointer;
-        auto       id    = in.getUnsignedVarInt64();
-        if (!id) return false;
-        if (remapRuntimeIdIfMatches(id.value(), spec)) {
+    bool abilities() {
+        auto const start = remaining;
+        auto const raw   = ByteBuffer(remaining).getUnsignedInt64();
+        if (!raw) return false;
+        remaining.remove_prefix(8);
+        auto id = static_cast<int64_t>(raw.value());
+        if (recording::remapUniqueIdIfMatches(id, spec)) {
             replace(start);
-            out.writeUnsignedVarInt64(id.value());
-            if (emote) return privacy(true);
+            out.writeUnsignedInt64(static_cast<uint64_t>(id));
         }
         return true;
     }
 
-    bool privacy(bool local) {
-        auto const start = in.mReadPointer;
-        if (!in.getString(32768) || !in.getString(32768)) return false;
-        if (local) {
+    bool emote() {
+        if (!runtime() || !skipString() || !var32()) return false;
+        auto const start = remaining;
+        if (!skipString() || !skipString() || remaining.empty()) return false; // flags
+        if (!out.mBuffer.empty()) {
             replace(start);
-            out.writeString("");
-            out.writeString("");
+            out.writeString(""); // XUID
+            out.writeString(""); // platform ID
         }
         return true;
     }
 
-    bool repeated(auto field) {
-        auto const count = in.getUnsignedVarInt();
-        if (!count) return false;
-        for (uint32_t i = 0; i < count.value(); ++i) {
-            if (!field()) return false;
+    bool animation() {
+        if (!skipString() || !skipString() || !skipString() || !skip(4) || !skipString() || !skip(4)) return false;
+        auto const count = var32();
+        if (!count || *count > remaining.size()) return false;
+        for (uint32_t i = 0; i < *count; ++i) {
+            if (!runtime()) return false;
         }
         return true;
     }
 
-    bool links() {
-        return repeated([&] { return unique() && unique(); });
-    }
-
-    bool player() {
-        auto const uid = in.getVarInt64();
-        auto const rid = in.getUnsignedVarInt64();
-        Uuid       uuid{};
-        if (!uid || !rid || !readBytes(in, uuid.data(), uuid.size())) return false;
-        bool const local = matchesLocalPlayerIdentity(uid.value(), rid.value(), uuid, spec);
-        if (local) {
-            replace(0);
-            out.writeVarInt64(spec.targetUniqueId);
-            out.writeUnsignedVarInt64(spec.targetRuntimeId);
-            out.write(spec.targetUuid.data(), spec.targetUuid.size());
+    bool decode(uint16_t packetId) {
+        switch (packetId) {
+        case Packets::RemoveActor: return unique();
+        case Packets::TakeItemActor: return runtime() && runtime();
+        case Packets::SetActorLink: return unique() && unique();
+        case Packets::Respawn: return skip(12 + 1) && runtime();
+        case Packets::UpdateTrade: return skip(2) && var32() && var32() && unique() && unique();
+        case Packets::SpawnParticleEffect: return skip(1) && unique();
+        case Packets::Emote: return emote();
+        case Packets::UpdatePlayerGameType: return var32() && unique();
+        case Packets::TriggerAnimation: return animation();
+        case Packets::UpdateAbilitiesPacket: return abilities();
+        case Packets::MobEffect:
+        case Packets::UpdateAttributes:
+        case Packets::PlayerAction:
+        case Packets::SetActorData:
+        case Packets::SetActorMotion:
+        case Packets::EmoteList:
+        case Packets::MotionPredictionHints:
+        case Packets::MovementEffect: return runtime();
+        default: return false;
         }
-        return links() && privacy(local);
-    }
-
-    bool trade() {
-        if (!in.getByte() || !in.getByte() || !in.getVarInt() || !in.getVarInt()) return false;
-        return unique() && unique();
-    }
-
-    bool listEntry() {
-        auto const variant = in.getByte();
-        auto const action  = in.getByte();
-        if (!variant || !action || action.value() > 1 || variant.value() != 1 - action.value()) return false;
-        auto const start = in.mReadPointer;
-        Uuid       uuid{};
-        if (!readBytes(in, uuid.data(), uuid.size())) return false;
-        if (action.value() == 1) {
-            if (!spec.sourceUuid.has_value()) {
-                hasRemoveWithoutUuid = true;
-            } else if (remapUuidIfMatches(uuid, spec)) {
-                replace(start);
-                out.write(uuid.data(), uuid.size());
-            }
-            return true;
-        }
-        auto const uid = in.getVarInt64();
-        if (!uid) return false;
-        bool const local = matchesLocalPlayerIdentity(uid.value(), std::nullopt, uuid, spec);
-        if (local) {
-            replace(start);
-            out.write(spec.targetUuid.data(), spec.targetUuid.size());
-            out.writeVarInt64(spec.targetUniqueId);
-        }
-        return in.getString(256) && privacy(local);
-    }
-
-    bool decode(Wire wire) {
-        switch (wire) {
-        case Wire::StartGame:
-            return unique() && runtime();
-        case Wire::Unique:
-            return unique();
-        case Wire::Runtime:
-            return runtime();
-        case Wire::Player:
-            return player();
-        case Wire::Links:
-            return links();
-        case Wire::Pair:
-            return unique() && unique();
-        case Wire::List:
-            return repeated([&] { return listEntry(); });
-        case Wire::Trade:
-            return trade();
-        case Wire::Score:
-            return repeated([&] {
-                auto const type = in.getByte();
-                if (!type) return false;
-                if (type.value() == 3) return static_cast<bool>(in.getString(256));
-                return (type.value() == 1 || type.value() == 2) && unique();
-            });
-        case Wire::Identity: {
-            auto const action = in.getByte();
-            if (!action) return false;
-            if (action.value() == 1) return true;
-            return action.value() == 0 && repeated([&] { return in.getVarInt64() && unique(); });
-        }
-        case Wire::Emote:
-            return runtime(true);
-        case Wire::Items:
-            return runtime() && runtime();
-        case Wire::Animation:
-            return repeated([&] { return runtime(); });
-        case Wire::Skin:
-            return false;
-        }
-        return false;
     }
 };
-
-std::optional<LocalPlayerRemapResult>
-tryRemapMinimalAddPlayer(std::string_view payload, LocalPlayerRemapSpec const& spec) {
-    RemapWire rewrite{ByteBuffer(payload), spec};
-    auto&     buf = rewrite.in;
-    Uuid      uuid{};
-    if (!readBytes(buf, uuid.data(), uuid.size())) return std::nullopt;
-    auto const name    = buf.getString(256);
-    auto const runtime = buf.getUnsignedVarInt64();
-    if (!name || !runtime || !buf.getString(256)) return std::nullopt;
-
-    auto const poseStart = buf.mReadPointer;
-    float      ignored{};
-    for (int i = 0; i < 9; ++i) {
-        if (!readFloat(buf, ignored)) return std::nullopt;
-    }
-    if (!buf.getUnsignedInt64() || !buf.getVarInt()) return std::nullopt;
-    for (int i = 0; i < 3; ++i) {
-        auto const count = buf.getUnsignedVarInt();
-        if (!count || count.value() != 0) return std::nullopt;
-    }
-    auto const uniqueStart = buf.mReadPointer;
-    auto const unique      = buf.getUnsignedInt64();
-    if (!unique) return std::nullopt;
-    bool const local = matchesLocalPlayerIdentity(static_cast<int64_t>(unique.value()), runtime.value(), uuid, spec);
-    if (local) {
-        rewrite.out.write(spec.targetUuid.data(), spec.targetUuid.size());
-        rewrite.out.writeString(name.value());
-        rewrite.out.writeUnsignedVarInt64(spec.targetRuntimeId);
-        rewrite.out.writeString("");
-        rewrite.copied = poseStart;
-        rewrite.replace(uniqueStart);
-        rewrite.out.writeUnsignedInt64(static_cast<uint64_t>(spec.targetUniqueId));
-    }
-
-    if (!buf.getByte() || !buf.getByte()) return std::nullopt;
-    bool const layers = rewrite.repeated([&] {
-        return buf.getByte() && buf.getByte() && buf.getUnsignedInt() && buf.getUnsignedInt() && readFloat(buf, ignored)
-            && readFloat(buf, ignored) && readFloat(buf, ignored);
-    });
-    bool       passenger{};
-    if (!layers || !rewrite.links() || !readFlag(buf, passenger)) return std::nullopt;
-    auto const deviceStart = buf.mReadPointer;
-    if (!buf.getString(256)) return std::nullopt;
-    auto const platform = buf.getUnsignedInt();
-    if (!platform || buf.mReadPointer != payload.size()) return std::nullopt;
-    if (!local) return LocalPlayerRemapResult{LocalPlayerRemapStatus::NotMatched, {}};
-
-    rewrite.replace(deviceStart);
-    rewrite.out.writeString("");
-    rewrite.out.writeUnsignedInt(platform.value());
-    return LocalPlayerRemapResult{LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
-}
 } // namespace
 
 LocalPlayerRemapResult remapLocalPlayerPacket(
-    uint16_t                    packetId,
-    std::string_view            payload,
-    LocalPlayerRemapSpec const& spec,
-    std::optional<uint32_t>     serializationMode
+    uint16_t                        packetId,
+    std::string_view                payload,
+    LocalPlayerRemapSpec const&     spec,
+    std::optional<uint32_t>         serializationMode,
+    NativeLocalPlayerRemapFn const& nativeRemap
 ) {
-    auto const precondition = core::recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
-    if (precondition != LocalPlayerRemapStatus::NotMatched) {
-        return {precondition, {}};
-    }
-    if (serializationMode.has_value() && *serializationMode != 0u) {
-        return {LocalPlayerRemapStatus::Unsupported, {}};
-    }
-    if (payload.empty()) {
-        return {LocalPlayerRemapStatus::Failed, {}};
-    }
-    auto const* desc = core::recording::findLocalPlayerRemapDescriptor(packetId);
-    auto const  wire = kDispatch[desc - core::recording::kLocalPlayerRemapPackets.data()].wire;
-
-    if (wire == Wire::Skin) {
-        if (payload.size() < 17) return {LocalPlayerRemapStatus::Failed, {}};
-        Uuid uuid{};
-        std::memcpy(uuid.data(), payload.data(), uuid.size());
-        if (!core::recording::remapUuidIfMatches(uuid, spec)) return {LocalPlayerRemapStatus::NotMatched, {}};
-        std::string out(payload);
-        std::memcpy(out.data(), uuid.data(), uuid.size());
-        return {LocalPlayerRemapStatus::Remapped, std::move(out)};
+    using Status = LocalPlayerRemapStatus;
+    auto const precondition = recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+    if (precondition != Status::NotMatched) return {precondition, {}};
+    if (serializationMode.value_or(0) != 0) return {Status::Unsupported, {}};
+    if (payload.empty()) return {Status::Failed, {}};
+    if (recording::isNativeLocalPlayerRemapPacket(packetId)) {
+        if (!nativeRemap) return {Status::Unsupported, {}};
+        return nativeRemap(packetId, payload, spec, serializationMode);
     }
 
-    RemapWire  rewrite{ByteBuffer(payload), spec};
-    bool const decoded = rewrite.decode(wire);
-    if (wire == Wire::Player && (!decoded || rewrite.in.mReadPointer != payload.size())) {
-        if (auto result = tryRemapMinimalAddPlayer(payload, spec)) return std::move(*result);
-        return {LocalPlayerRemapStatus::Failed, {}};
-    }
-    if (wire == Wire::List) {
-        // decode() treats byte 0 as count, so a legacy flat Add ([0][1][uuid]...) looks like
-        // count == 0 with unread trailing bytes. Require a complete read before the Cereal path.
-        if (decoded && rewrite.in.mReadPointer == payload.size()) {
-            if (rewrite.copied) {
-                rewrite.out.write(payload.data() + rewrite.copied, payload.size() - rewrite.copied);
-                return {LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
-            }
-            if (rewrite.hasRemoveWithoutUuid) {
-                return {LocalPlayerRemapStatus::SourceUnresolved, {}};
-            }
-            return {LocalPlayerRemapStatus::NotMatched, {}};
-        }
-        // Flat Add carries a variable-length skin following the player header.
-        if (auto const add = firstAdd(payload)) {
-            if (!core::recording::matchesLocalPlayerIdentity(
-                    add->entry.uniqueId,
-                    std::nullopt,
-                    add->entry.uuid,
-                    spec
-                )) {
-                return {LocalPlayerRemapStatus::NotMatched, {}};
-            }
-            ByteBuffer buf;
-            buf.write(payload.data(), add->uuidStart);
-            buf.write(spec.targetUuid.data(), spec.targetUuid.size());
-            buf.writeVarInt64(spec.targetUniqueId);
-            buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
-            return {LocalPlayerRemapStatus::Remapped, std::move(buf.mBuffer)};
-        }
-        // Flat Remove: [1][count][16B uuid * count]
-        if (payload.front() == 1 && payload.size() > 1 && payload[1] != 0) {
-            ByteBuffer buf(payload);
-            ++buf.mReadPointer;
-            auto const count = buf.getUnsignedVarInt();
-            if (count && count.value() && payload.size() - buf.mReadPointer == count.value() * 16ull) {
-                if (!spec.sourceUuid.has_value()) {
-                    return {LocalPlayerRemapStatus::SourceUnresolved, {}};
-                }
-                std::string out(payload);
-                bool        matched = false;
-                for (uint32_t i = 0; i < count.value(); ++i) {
-                    std::size_t const off = buf.mReadPointer + static_cast<std::size_t>(i) * 16u;
-                    Uuid              uuid{};
-                    std::memcpy(uuid.data(), out.data() + off, uuid.size());
-                    if (core::recording::remapUuidIfMatches(uuid, spec)) {
-                        std::memcpy(out.data() + off, uuid.data(), uuid.size());
-                        matched = true;
-                    }
-                }
-                if (matched) return {LocalPlayerRemapStatus::Remapped, std::move(out)};
-                return {LocalPlayerRemapStatus::NotMatched, {}};
-            }
-        }
-        return {LocalPlayerRemapStatus::Failed, {}};
-    }
-
-    if (!decoded) return {LocalPlayerRemapStatus::Failed, {}};
-    if (!rewrite.copied) return {LocalPlayerRemapStatus::NotMatched, {}};
-    rewrite.out.write(payload.data() + rewrite.copied, payload.size() - rewrite.copied);
-    return {LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
+    RemapWire rewrite{payload, spec};
+    if (!rewrite.decode(packetId)) return {Status::Failed, {}};
+    if (rewrite.out.mBuffer.empty()) return {Status::NotMatched, {}};
+    rewrite.out.write(rewrite.pending.data(), rewrite.pending.size());
+    return {Status::Remapped, std::move(rewrite.out.mBuffer)};
 }
 
 PacketTransformResult

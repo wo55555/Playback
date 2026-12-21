@@ -5,7 +5,12 @@
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/game/Client.h"
 #include "playback/platform/android/mc/Context.h"
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
+#endif
 #include "playback/utils/Log.h"
 
 #include <algorithm>
@@ -707,3 +712,50 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
 }
 
 } // namespace playback::platform::android
+
+namespace playback::platform::android::mc::detail {
+
+game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
+    game::Context&,
+    uint16_t                          packetId,
+    std::string_view                  payload,
+    game::LocalPlayerRemapSpec const& gameSpec,
+    std::optional<uint32_t>           serializationMode
+) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (core::recording::isNativeLocalPlayerRemapPacket(packetId)) {
+        core::protocol::LocalPlayerRemapSpec const spec{
+            gameSpec.sourceUniqueId,
+            gameSpec.sourceRuntimeId,
+            gameSpec.sourceUuid,
+            gameSpec.targetUniqueId,
+            gameSpec.targetRuntimeId,
+            gameSpec.targetUuid,
+        };
+        auto result = platform::android::AndroidNativePacketCodec{}.remapLocalPlayerPacket(
+            packetId, payload, spec, serializationMode
+        );
+        auto toGameStatus = [](core::protocol::LocalPlayerRemapStatus s) {
+            using S = core::protocol::LocalPlayerRemapStatus;
+            switch (s) {
+            case S::NotApplicable: return game::LocalPlayerRemapStatus::NotApplicable;
+            case S::SourceUnresolved: return game::LocalPlayerRemapStatus::SourceUnresolved;
+            case S::NotMatched: return game::LocalPlayerRemapStatus::NotMatched;
+            case S::Remapped: return game::LocalPlayerRemapStatus::Remapped;
+            case S::Unsupported: return game::LocalPlayerRemapStatus::Unsupported;
+            case S::Failed: return game::LocalPlayerRemapStatus::Failed;
+            }
+            return game::LocalPlayerRemapStatus::Failed;
+        };
+        return {toGameStatus(result.status), std::move(result.payload)};
+    }
+#else
+    (void)packetId;
+    (void)payload;
+    (void)gameSpec;
+    (void)serializationMode;
+#endif
+    return {game::LocalPlayerRemapStatus::Unsupported, {}};
+}
+
+} // namespace playback::platform::android::mc::detail

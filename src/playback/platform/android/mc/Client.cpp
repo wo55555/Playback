@@ -4305,6 +4305,28 @@ SessionState sessionState(Context& ctx) {
 } // namespace client
 } // namespace playback::game
 
+namespace playback::platform::android::mc::detail {
+game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
+    game::Context&                    ctx,
+    uint16_t                          packetId,
+    std::string_view                  payload,
+    game::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>           serializationMode
+);
+} // namespace playback::platform::android::mc::detail
+
+namespace playback::game::client {
+LocalPlayerRemapResult remapLocalPlayerPacket(
+    Context&                    ctx,
+    std::uint16_t               packetId,
+    std::string_view            payload,
+    LocalPlayerRemapSpec const& spec,
+    std::optional<std::uint32_t> serializationMode
+) {
+    return platform::android::mc::detail::remapNativeLocalPlayerPacket(ctx, packetId, payload, spec, serializationMode);
+}
+} // namespace playback::game::client
+
 namespace playback::platform::android::mc {
 template <class F, class T>
 static bool deliver(game::Context& c, F game::Events::* member, T const& value) {

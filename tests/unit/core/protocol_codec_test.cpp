@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -348,6 +349,8 @@ TEST(PacketCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
 }
 
 TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
     std::string const skinTail{"\xde\xad\xbe\xef\x00\x01\x02\x03trailing_skin_blob", 26};
 
     auto verifyPlayerListAddAndRemap = [&](bool cerealFormat, uint32_t count) {
@@ -379,7 +382,13 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
             .targetUniqueId = kRecordedPlayerUniqueId,
             .targetUuid     = kSyntheticRecordedPlayerUuid,
         };
-        auto const remapped = remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), matchSpec);
+        auto const remapped = remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), matchSpec, {}, native);
+        if (count > 1) {
+            // The fixture contains only the first header. Do not rewrite an incomplete roster.
+            EXPECT_EQ(remapped.status, LocalPlayerRemapStatus::Unsupported);
+            EXPECT_TRUE(remapped.payload.empty());
+            return;
+        }
         ASSERT_EQ(remapped.status, LocalPlayerRemapStatus::Remapped);
         ASSERT_TRUE(remapped.remapped());
         EXPECT_FALSE(remapped.failed());
@@ -400,7 +409,7 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
             .targetUniqueId = kRecordedPlayerUniqueId,
             .targetUuid     = kSyntheticRecordedPlayerUuid,
         };
-        auto const mismatched = remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), mismatchSpec);
+        auto const mismatched = remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), mismatchSpec, {}, native);
         EXPECT_EQ(mismatched.status, LocalPlayerRemapStatus::NotMatched);
         EXPECT_FALSE(mismatched.remapped());
         EXPECT_FALSE(mismatched.failed());
@@ -422,6 +431,8 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
 }
 
 TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
     std::string const tail{"\xaa\xbb\xcc\xdd", 4};
 
     // PlayerSkin: 16B UUID + 1B trusted + tail
@@ -434,7 +445,7 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         .sourceUuid = kAliceUuid,
         .targetUuid = kSyntheticRecordedPlayerUuid,
     };
-    auto const remappedSkin = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uuidSpec);
+    auto const remappedSkin = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uuidSpec, {}, native);
     ASSERT_EQ(remappedSkin.status, LocalPlayerRemapStatus::Remapped);
     ASSERT_EQ(remappedSkin.payload.size(), skinBuf.view().size());
     EXPECT_EQ(
@@ -455,7 +466,7 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         .sourceUuid = kSyntheticRecordedPlayerUuid,
         .targetUuid = kAliceUuid,
     };
-    auto const skinMismatch = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec);
+    auto const skinMismatch = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec, {}, native);
     EXPECT_EQ(skinMismatch.status, LocalPlayerRemapStatus::NotMatched);
 
     // setPlayerSkinTrusted toggles flag and reports Unchanged / Invalid / Unsupported appropriately.
@@ -476,22 +487,28 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
     );
     EXPECT_EQ(setPlayerSkinTrusted(skinBuf.view(), true, 1u).status, PacketTransformStatus::Unsupported);
 
-    // UniqueId packet (RemoveActor): VarInt64 + tail
+    // RemoveActor consists solely of the signed unique ID.
     ByteBuffer removeBuf;
     removeBuf.writeVarInt64(1001);
-    removeBuf.write(tail.data(), tail.size());
     auto const remappedRemove = remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uniqueOnlySpec);
     ASSERT_EQ(remappedRemove.status, LocalPlayerRemapStatus::Remapped);
     ByteBuffer checkRemove(remappedRemove.payload);
     EXPECT_EQ(checkRemove.getVarInt64().value(), kRecordedPlayerUniqueId);
-    EXPECT_EQ(remappedRemove.payload.substr(checkRemove.mReadPointer), tail);
+    EXPECT_EQ(checkRemove.mReadPointer, remappedRemove.payload.size());
     auto const removeMismatch = remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uuidSpec);
     EXPECT_EQ(removeMismatch.status, LocalPlayerRemapStatus::SourceUnresolved);
 
-    // RuntimeId packet (PlayerAction): UnsignedVarInt64 + tail
+    // PlayerAction: runtime ID, action, two block positions and face.
     ByteBuffer actionBuf;
     actionBuf.writeUnsignedVarInt64(2002);
-    actionBuf.write(tail.data(), tail.size());
+    auto const actionOffset = actionBuf.view().size();
+    actionBuf.writeVarInt(0);
+    for (int x : {-1, -2}) {
+        actionBuf.writeVarInt(x);
+        actionBuf.writeUnsignedVarInt(64);
+        actionBuf.writeVarInt(5);
+    }
+    actionBuf.writeVarInt(1);
     LocalPlayerRemapSpec const runtimeSpec{
         .sourceRuntimeId = uint64_t{2002},
         .targetRuntimeId = kRecordedPlayerRuntimeId,
@@ -500,7 +517,7 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
     ASSERT_EQ(remappedAction.status, LocalPlayerRemapStatus::Remapped);
     ByteBuffer checkAction(remappedAction.payload);
     EXPECT_EQ(checkAction.getUnsignedVarInt64().value(), kRecordedPlayerRuntimeId);
-    EXPECT_EQ(remappedAction.payload.substr(checkAction.mReadPointer), tail);
+    EXPECT_EQ(remappedAction.payload.substr(checkAction.mReadPointer), actionBuf.view().substr(actionOffset));
     auto const actionMismatch = remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), uniqueOnlySpec);
     EXPECT_EQ(actionMismatch.status, LocalPlayerRemapStatus::SourceUnresolved);
 
@@ -508,25 +525,21 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
     auto const emptyRemove = remapLocalPlayerPacket(PacketIds::RemoveActor, {}, uniqueOnlySpec);
     EXPECT_EQ(emptyRemove.status, LocalPlayerRemapStatus::Failed);
     EXPECT_TRUE(emptyRemove.failed());
-    auto const shortSkin = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view().substr(0, 16), uuidSpec);
+    auto const shortSkin = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view().substr(0, 16), uuidSpec, {}, native);
     EXPECT_EQ(shortSkin.status, LocalPlayerRemapStatus::Failed);
     auto const truncatedAction =
         remapLocalPlayerPacket(PacketIds::PlayerAction, std::string_view{"\x80", 1}, runtimeSpec);
     EXPECT_EQ(truncatedAction.status, LocalPlayerRemapStatus::Failed);
     auto const badList =
-        remapLocalPlayerPacket(PacketIds::PlayerList, std::string_view{"\x01\x02", 2}, uniqueOnlySpec);
+        remapLocalPlayerPacket(PacketIds::PlayerList, std::string_view{"\x01\x02", 2}, uniqueOnlySpec, {}, native);
     EXPECT_EQ(badList.status, LocalPlayerRemapStatus::Failed);
 
-    // SetScoreboardIdentity: Remove (action == 1) is NotMatched; invalid or empty action is Failed.
-    auto const identityRemove =
-        remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x01", 1}, uniqueOnlySpec);
-    EXPECT_EQ(identityRemove.status, LocalPlayerRemapStatus::NotMatched);
-    auto const identityBad =
-        remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x02", 1}, uniqueOnlySpec);
-    EXPECT_EQ(identityBad.status, LocalPlayerRemapStatus::Failed);
-    auto const identityTruncated =
-        remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x00", 1}, uniqueOnlySpec);
-    EXPECT_EQ(identityTruncated.status, LocalPlayerRemapStatus::Failed);
+    // Even recognizable scoreboard actions require the native codec.
+    for (char action : {0, 1, 2}) {
+        auto result = remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string(1, action), uniqueOnlySpec);
+        EXPECT_EQ(result.status, LocalPlayerRemapStatus::Unsupported);
+        EXPECT_TRUE(result.payload.empty());
+    }
 
     // setPlayerListSkinsTrusted toggles trusted flag byte after entry name and is idempotent.
     ByteBuffer plTrustBuf;
@@ -1477,7 +1490,10 @@ TEST(PacketCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     tradeBuf.writeVarInt64(-4200000001LL);
     tradeBuf.writeVarInt64(-1000000007LL);
     std::size_t const tradeHeaderSize = static_cast<std::size_t>(tradeBuf.getWritePointer());
-    tradeBuf.write("\x0a\x00\x00\xde\xad\xbe\xef", 7u);
+    tradeBuf.writeString("Trader");
+    tradeBuf.writeBool(true);
+    tradeBuf.writeBool(false);
+    tradeBuf.write("\x0a\x00\x00", 3u);
 
     auto const parsedTrade = parseUpdateTradeHeader(tradeBuf.view());
     ASSERT_TRUE(parsedTrade.has_value());
@@ -1755,6 +1771,8 @@ TEST(ReplayScreenPreviewStateTest, TracksScreenPreviewIntervalsAndPoppableScreen
 }
 
 TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAction) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
     LocalPlayerRemapSpec const spec{
         .sourceUniqueId  = int64_t{1001},
         .sourceRuntimeId = uint64_t{2002},
@@ -1774,7 +1792,7 @@ TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAc
     startGame.writeFloat(-2.0f);
     startGame.writeFloat(0.0f);
     startGame.writeFloat(90.0f);
-    auto const remappedStart = remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), spec);
+    auto const remappedStart = remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), spec, {}, native);
     ASSERT_EQ(remappedStart.status, LocalPlayerRemapStatus::Remapped);
     auto const parsedStart = parseStartGameIdentity(remappedStart.payload);
     ASSERT_TRUE(parsedStart.has_value());
@@ -1789,6 +1807,9 @@ TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAc
     tradeBuf.writeVarInt(2);
     tradeBuf.writeVarInt64(999);
     tradeBuf.writeVarInt64(1001);
+    tradeBuf.writeString("Trader");
+    tradeBuf.writeBool(true);
+    tradeBuf.writeBool(false);
     tradeBuf.write("\x0a\x00\x00", 3u);
     auto const remappedTrade = remapLocalPlayerPacket(PacketIds::UpdateTrade, tradeBuf.view(), spec);
     ASSERT_EQ(remappedTrade.status, LocalPlayerRemapStatus::Remapped);
@@ -1826,7 +1847,7 @@ TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAc
     EXPECT_EQ(sentinel[0].uniqueId, 123);
     EXPECT_EQ(sentinel[0].name, "Sentinel");
     EXPECT_EQ(
-        remapLocalPlayerPacket(PacketIds::PlayerList, badPlayerList.view(), spec).status,
+        remapLocalPlayerPacket(PacketIds::PlayerList, badPlayerList.view(), spec, {}, native).status,
         LocalPlayerRemapStatus::Failed
     );
     EXPECT_EQ(

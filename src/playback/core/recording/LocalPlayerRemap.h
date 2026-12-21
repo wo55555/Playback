@@ -31,6 +31,7 @@ struct LocalPlayerRemapDescriptor {
     LocalPlayerRemapKind kind{LocalPlayerRemapKind::RuntimeId};
     uint8_t              identityMask{kIdentityNone};
     bool                 scrubsPrivacyStrings{false};
+    bool                 requiresNativeCodec{false};
 };
 
 // Authoritative policy table for all 33 clientbound packets that carry local-player identity.
@@ -43,18 +44,21 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId | kIdentityRuntimeId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::AddPlayer,
             "AddPlayer",
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId | kIdentityRuntimeId | kIdentityUuid,
             true,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::AddActor,
             "AddActor",
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::RemoveActor,
             "RemoveActor",
@@ -73,6 +77,7 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::RuntimeId,
             kIdentityRuntimeId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::MobEffect,
             "MobEffect",
@@ -91,12 +96,14 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::RuntimeId,
             kIdentityRuntimeId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::MobArmorEquipment,
             "MobArmorEquipment",
             LocalPlayerRemapKind::RuntimeId,
             kIdentityRuntimeId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::PlayerAction,
             "PlayerAction",
@@ -127,6 +134,7 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::RuntimeId,
             kIdentityRuntimeId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::Respawn,
             "Respawn",
@@ -139,12 +147,14 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId | kIdentityUuid,
             true,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::BossEvent,
             "BossEvent",
             LocalPlayerRemapKind::UniqueId,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::UpdateTrade,
             "UpdateTrade",
@@ -157,18 +167,21 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::Uuid,
             kIdentityUuid,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::SetScore,
             "SetScore",
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::SetScoreboardIdentity,
             "SetScoreboardIdentity",
             LocalPlayerRemapKind::Composite,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::SpawnParticleEffect,
             "SpawnParticleEffect",
@@ -181,6 +194,7 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::UniqueId,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::Emote,
             "Emote",
@@ -229,12 +243,14 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
             LocalPlayerRemapKind::UniqueId,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, {
             core::protocol::PacketIds::PlayerLocation,
             "PlayerLocation",
             LocalPlayerRemapKind::UniqueId,
             kIdentityUniqueId,
             false,
+            true, // requiresNativeCodec
         }, }
 };
 
@@ -259,6 +275,8 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
 [[nodiscard]] constexpr bool isLocalPlayerRemapPacket(uint16_t packetId) noexcept {
     return findLocalPlayerRemapDescriptor(packetId) != nullptr;
 }
+
+[[nodiscard]] bool isNativeLocalPlayerRemapPacket(uint16_t packetId) noexcept;
 
 [[nodiscard]] bool canRemapLocalPlayerPacket(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 

@@ -250,7 +250,8 @@ PassiveWorldCache::buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 1
 PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     std::optional<protocol::LocalPlayerRemapSpec> remapSpecOverride,
     std::optional<int32_t>                     targetDimensionId,
-    std::optional<std::array<uint8_t, 16>>     targetUuid
+    std::optional<std::array<uint8_t, 16>>       targetUuid,
+    protocol::NativeLocalPlayerRemapFn const&    nativeRemap
 ) const {
     PassiveWorldSnapshot snapshot;
     snapshot.configurationPackets = mConfigStore.packets();
@@ -282,7 +283,7 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
         for (auto const& pkt : packets) {
             using Status = protocol::LocalPlayerRemapStatus;
             auto remap =
-                protocol::remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
+                protocol::remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode, nativeRemap);
             switch (remap.status) {
             case Status::Remapped:
                 snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});

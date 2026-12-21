@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -10,9 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::core::recording {
@@ -102,24 +103,6 @@ buildPlayerSkinPayload(std::array<uint8_t, 16> const& uuid, bool trusted, std::s
     return std::move(buf.mBuffer);
 }
 
-[[nodiscard]] std::string buildUniqueIdPayload(int64_t uniqueId, std::string_view tail) {
-    ByteBuffer buf;
-    buf.writeVarInt64(uniqueId);
-    if (!tail.empty()) {
-        buf.write(tail.data(), tail.size());
-    }
-    return std::move(buf.mBuffer);
-}
-
-[[nodiscard]] std::string buildRuntimeIdPayload(uint64_t runtimeId, std::string_view tail) {
-    ByteBuffer buf;
-    buf.writeUnsignedVarInt64(runtimeId);
-    if (!tail.empty()) {
-        buf.write(tail.data(), tail.size());
-    }
-    return std::move(buf.mBuffer);
-}
-
 namespace P                                    = protocol::PacketIds;
 using Uuid                                     = std::array<uint8_t, 16>;
 constexpr auto                        kTargetU = protocol::kRecordedPlayerUniqueId;
@@ -127,117 +110,151 @@ constexpr auto                        kTargetR = protocol::kRecordedPlayerRuntim
 constexpr auto                        kTargetG = protocol::kSyntheticRecordedPlayerUuid;
 constexpr protocol::LocalPlayerRemapSpec kSpec{42, 7, kLocalUuid, kTargetU, kTargetR, kTargetG};
 
-void writePrivacy(ByteBuffer& buf, bool scrubbed) {
-    buf.writeString(scrubbed ? "" : "xuid");
-    buf.writeString(scrubbed ? "" : "platform");
+void writeVec3(ByteBuffer& buf) {
+    buf.writeFloat(1.25f);
+    buf.writeFloat(64.0f);
+    buf.writeFloat(-2.5f);
 }
 
-std::string addPlayer(int64_t uid, uint64_t rid, Uuid const& uuid, int64_t link, bool scrubbed) {
+std::string actorLink(int64_t ridden, int64_t rider) {
     ByteBuffer buf;
-    buf.writeVarInt64(uid);
-    buf.writeUnsignedVarInt64(rid);
-    buf.write(uuid.data(), uuid.size());
-    buf.writeUnsignedVarInt(1);
-    buf.writeVarInt64(99);
-    buf.writeVarInt64(link);
-    writePrivacy(buf, scrubbed);
+    buf.writeVarInt64(ridden);
+    buf.writeVarInt64(rider);
+    buf.writeByte(1);
+    buf.writeBool(true);
+    buf.writeBool(false);
+    buf.writeFloat(0.25f);
     return std::move(buf.mBuffer);
 }
 
-std::string mixedList(int64_t uid, Uuid const& uuid, bool scrubbed) {
+std::string trade(int64_t entity, int64_t player) {
     ByteBuffer buf;
-    buf.writeUnsignedVarInt(4);
-    auto add = [&](Uuid const& id, int64_t unique, std::string_view name, bool clear) {
-        buf.writeByte(1);
-        buf.writeByte(0);
-        buf.write(id.data(), id.size());
-        buf.writeVarInt64(unique);
-        buf.writeString(name);
-        writePrivacy(buf, clear);
-    };
-    add(kOtherUuid, 99, "Other", false);
-    add(uuid, uid, "Local", scrubbed);
-    for (auto const& id : {uuid, kOtherUuid}) {
-        buf.writeByte(0);
-        buf.writeByte(1);
-        buf.write(id.data(), id.size());
-    }
+    buf.writeByte(3);
+    buf.writeByte(15);
+    buf.writeVarInt(-1);
+    buf.writeVarInt(2);
+    buf.writeVarInt64(entity);
+    buf.writeVarInt64(player);
+    buf.writeString("Trader");
+    buf.writeBool(true);
+    buf.writeBool(false);
+    buf.write("\x0a\x00\x00", 3); // empty network NBT compound
     return std::move(buf.mBuffer);
 }
 
-std::string fixture(uint16_t id, bool mapped) {
+std::string wireFixture(uint16_t id, bool mapped) {
     auto const  uid  = mapped ? kTargetU : int64_t{42};
     auto const  rid  = mapped ? kTargetR : uint64_t{7};
-    auto const& uuid = mapped ? kTargetG : kLocalUuid;
     ByteBuffer  buf;
     switch (id) {
-    case P::StartGame:
-        return buildStartGamePayload(uid, rid);
-    case P::AddPlayer:
-        return addPlayer(uid, rid, uuid, uid, mapped);
-    case P::PlayerList:
-        return mixedList(uid, uuid, mapped);
-    case P::UpdateTrade:
-        buf.writeByte(3u);
-        buf.writeByte(15u);
-        buf.writeVarInt(-1);
-        buf.writeVarInt(2);
-        buf.writeVarInt64(99);
+    case P::RemoveActor:
         buf.writeVarInt64(uid);
         break;
-    case P::PlayerSkin:
-        return buildPlayerSkinPayload(uuid, false, "skin");
-    case P::AddActor:
-        buf.writeUnsignedVarInt(2);
-        buf.writeVarInt64(uid);
-        buf.writeVarInt64(99);
-        buf.writeVarInt64(99);
-        buf.writeVarInt64(uid);
+    case P::MobEffect:
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeByte(1);
+        buf.writeVarInt(3);
+        buf.writeVarInt(2);
+        buf.writeBool(true);
+        buf.writeVarInt(300);
+        buf.writeUnsignedVarInt64(400);
+        buf.writeBool(false);
+        break;
+    case P::UpdateAttributes:
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeUnsignedVarInt(0);
+        buf.writeUnsignedVarInt64(400);
+        break;
+    case P::PlayerAction:
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeVarInt(0);
+        for (int x : {1, 2}) {
+            buf.writeVarInt(x);
+            buf.writeUnsignedVarInt(64);
+            buf.writeVarInt(-5);
+        }
+        buf.writeVarInt(1);
+        break;
+    case P::SetActorData:
+        buf.writeUnsignedVarInt64(rid);
+        for (int i = 0; i < 3; ++i) buf.writeUnsignedVarInt(0); // metadata, int and float properties
+        buf.writeUnsignedVarInt64(400);
+        break;
+    case P::SetActorMotion:
+        buf.writeUnsignedVarInt64(rid);
+        writeVec3(buf);
+        buf.writeUnsignedVarInt64(400);
         break;
     case P::SetActorLink:
-        buf.writeVarInt64(uid);
-        buf.writeVarInt64(uid);
-        break;
-    case P::SetScore:
-        buf.writeUnsignedVarInt(4);
+        return actorLink(99, uid);
+    case P::Respawn:
+        writeVec3(buf);
         buf.writeByte(1);
-        buf.writeVarInt64(uid);
-        buf.writeByte(3);
-        buf.writeString("42");
+        buf.writeUnsignedVarInt64(rid);
+        break;
+    case P::UpdateTrade:
+        return trade(99, uid);
+    case P::SpawnParticleEffect:
         buf.writeByte(2);
         buf.writeVarInt64(uid);
-        buf.writeByte(1);
-        buf.writeVarInt64(99);
+        writeVec3(buf);
+        buf.writeString("minecraft:basic_flame_particle");
+        buf.writeBool(false);
         break;
-    case P::SetScoreboardIdentity:
-        buf.writeByte(0);
-        buf.writeUnsignedVarInt(2);
-        buf.writeVarInt64(42);
-        buf.writeVarInt64(99);
-        buf.writeVarInt64(11);
+    case P::UpdatePlayerGameType:
+        buf.writeVarInt(1);
         buf.writeVarInt64(uid);
+        buf.writeUnsignedVarInt64(400);
+        break;
+    case P::UpdateAbilitiesPacket:
+        buf.writeUnsignedInt64(static_cast<uint64_t>(uid));
+        buf.writeByte(1);
+        buf.writeByte(0);
+        buf.writeByte(0); // no layers
         break;
     case P::Emote:
         buf.writeUnsignedVarInt64(rid);
-        writePrivacy(buf, mapped);
+        buf.writeString("01234567-89ab-cdef-0123-456789abcdef");
+        buf.writeUnsignedVarInt(200);
+        buf.writeString(mapped ? "" : "123456789");
+        buf.writeString(mapped ? "" : "platform");
+        buf.writeByte(1);
+        break;
+    case P::EmoteList:
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeUnsignedVarInt(1);
+        buf.write(kOtherUuid.data(), kOtherUuid.size());
+        break;
+    case P::MotionPredictionHints:
+        buf.writeUnsignedVarInt64(rid);
+        writeVec3(buf);
+        buf.writeBool(true);
+        break;
+    case P::MovementEffect:
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeUnsignedVarInt(0);
+        buf.writeUnsignedVarInt(20);
+        buf.writeUnsignedVarInt64(400);
         break;
     case P::TakeItemActor:
         buf.writeUnsignedVarInt64(88);
         buf.writeUnsignedVarInt64(rid);
         break;
     case P::TriggerAnimation:
+        buf.writeString("animation.player.attack.rotations");
+        buf.writeString("default");
+        buf.writeString("query.is_on_ground");
+        buf.writeUnsignedInt(0x01020304);
+        buf.writeString("controller.animation.player.root");
+        buf.writeFloat(0.25f);
         buf.writeUnsignedVarInt(4);
         buf.writeUnsignedVarInt64(88);
         buf.writeUnsignedVarInt64(rid);
         buf.writeUnsignedVarInt64(66);
         buf.writeUnsignedVarInt64(rid);
         break;
-    default:
-        return findLocalPlayerRemapDescriptor(id)->kind == LocalPlayerRemapKind::UniqueId
-                 ? buildUniqueIdPayload(uid, "tail")
-                 : buildRuntimeIdPayload(rid, "tail");
+    default: return {};
     }
-    buf.writeString("tail");
     return std::move(buf.mBuffer);
 }
 
@@ -247,15 +264,27 @@ void expectRemap(uint16_t id, std::string const& input, std::string const& expec
     EXPECT_EQ(result.payload, expected);
 }
 
-TEST(LocalPlayerRemapParityTest, EveryPacketMatchesOrReturnsNullWithoutReencoding) {
+TEST(LocalPlayerRemapParityTest, All18WirePacketsRemapOnlyIdentityAndLocalEmotePrivacy) {
     auto                  miss  = kSpec;
     miss.sourceUniqueId         = 1234;
     miss.sourceRuntimeId        = 5678;
     miss.sourceUuid             = Uuid{};
+    std::size_t count = 0;
+    int nativeCalls = 0;
+    protocol::NativeLocalPlayerRemapFn native = [&](auto, auto, auto const&, auto) {
+        ++nativeCalls;
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Unsupported, {}};
+    };
     for (auto const& entry : kLocalPlayerRemapPackets) {
+        if (entry.requiresNativeCodec) continue;
+        ++count;
         auto const id    = entry.packetId;
-        auto const input = fixture(id, false);
-        expectRemap(id, input, fixture(id, true));
+        auto const input = wireFixture(id, false);
+        ASSERT_FALSE(input.empty());
+        expectRemap(id, input, wireFixture(id, true));
+        auto const withAdapter = protocol::remapLocalPlayerPacket(id, input, kSpec, {}, native);
+        EXPECT_TRUE(withAdapter.remapped());
+        EXPECT_EQ(withAdapter.payload, wireFixture(id, true));
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, miss).status, protocol::LocalPlayerRemapStatus::NotMatched);
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, {}).status, protocol::LocalPlayerRemapStatus::SourceUnresolved);
         EXPECT_EQ(
@@ -263,6 +292,8 @@ TEST(LocalPlayerRemapParityTest, EveryPacketMatchesOrReturnsNullWithoutReencodin
             protocol::LocalPlayerRemapStatus::Unsupported
         );
     }
+    EXPECT_EQ(count, 18u);
+    EXPECT_EQ(nativeCalls, 0);
     EXPECT_EQ(
         protocol::remapLocalPlayerPacket(P::SetTime, "payload", kSpec).status,
         protocol::LocalPlayerRemapStatus::NotApplicable
@@ -273,44 +304,169 @@ TEST(LocalPlayerRemapParityTest, EveryPacketMatchesOrReturnsNullWithoutReencodin
     );
 }
 
-TEST(LocalPlayerRemapParityTest, AddPlayerCouplesAnyBodyMatchButIsolatesLinks) {
-    auto const            expected = addPlayer(kTargetU, kTargetR, kTargetG, 99, true);
-    expectRemap(P::AddPlayer, addPlayer(42, 88, kOtherUuid, 99, false), expected);
-    expectRemap(P::AddPlayer, addPlayer(99, 7, kOtherUuid, 99, false), expected);
-    expectRemap(P::AddPlayer, addPlayer(99, 88, kLocalUuid, 99, false), expected);
-    expectRemap(P::AddPlayer, addPlayer(99, 88, kOtherUuid, 42, false), addPlayer(99, 88, kOtherUuid, kTargetU, false));
+std::string linkedActor(int64_t rider) {
+    ByteBuffer buf;
+    buf.writeVarInt64(-3001);
+    buf.writeUnsignedVarInt64(6001);
+    buf.writeString("minecraft:pig");
+    writeVec3(buf);
+    for (int i = 0; i < 7; ++i) buf.writeFloat(0); // velocity, rotation, head and body yaw
+    for (int i = 0; i < 4; ++i) buf.writeUnsignedVarInt(0); // attributes, metadata, int/float properties
+    buf.writeUnsignedVarInt(1);
+    return buf.mBuffer + actorLink(-3001, rider);
 }
 
-TEST(LocalPlayerRemapParityTest, PlayerListPreservesOtherEntriesAndScrubsOnlyLocalAdd) {
-    expectRemap(P::PlayerList, mixedList(99, kLocalUuid, false), mixedList(kTargetU, kTargetG, true));
+std::string nativeFixture(uint16_t id) {
+    ByteBuffer buf;
+    switch (id) {
+    case P::StartGame: return buildStartGamePayload(42, 7);
+    case P::AddPlayer:
+        return protocol::encodeMinimalAddPlayer({.uuid = kLocalUuid, .runtimeId = 7, .uniqueId = 42});
+    case P::AddActor: return linkedActor(42);
+    case P::PlayerList: return buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
+    case P::PlayerSkin: return buildPlayerSkinPayload(kLocalUuid, false, "skin");
+    case P::LevelSoundEvent:
+        buf.writeUnsignedVarInt(1);
+        writeVec3(buf);
+        buf.writeVarInt(-1);
+        buf.writeString("minecraft:player");
+        buf.writeBool(false);
+        buf.writeBool(false);
+        buf.writeUnsignedInt64(42);
+        break;
+    case P::BossEvent:
+        buf.writeVarInt64(99);
+        buf.writeUnsignedVarInt(1); // register player
+        buf.writeVarInt64(42);
+        break;
+    case P::SetScore:
+    case P::SetScoreboardIdentity:
+        buf.writeByte(0);
+        buf.writeUnsignedVarInt(1);
+        buf.writeVarInt64(99);
+        if (id == P::SetScore) {
+            buf.writeString("kills");
+            buf.writeUnsignedInt(10);
+            buf.writeByte(1); // player
+        }
+        buf.writeVarInt64(42);
+        break;
+    case P::PlayerLocation:
+        buf.writeUnsignedInt(0);
+        buf.writeVarInt64(42);
+        writeVec3(buf);
+        break;
+    case P::ActorEvent:
+        buf.writeUnsignedVarInt64(7);
+        buf.writeByte(1);
+        buf.writeVarInt(0);
+        break;
+    case P::Animate:
+        buf.writeByte(1);
+        buf.writeUnsignedVarInt64(7);
+        buf.writeFloat(0);
+        buf.writeBool(false);
+        break;
+    case P::PlayerEquipment:
+    case P::MobArmorEquipment:
+        buf.writeUnsignedVarInt64(7);
+        for (int i = 0; i < (id == P::PlayerEquipment ? 1 : 5); ++i) buf.writeUnsignedInt64(0);
+        if (id == P::PlayerEquipment) buf.write("\0\0\0", 3);
+        break;
+    case P::PlayerUpdateEntityOverridesPacket:
+        buf.writeVarInt64(42);
+        buf.writeUnsignedVarInt(0);
+        buf.writeByte(0);
+        break;
+    default: return {};
+    }
+    return std::move(buf.mBuffer);
 }
 
-TEST(LocalPlayerRemapParityTest, ScoresRemapPlayerAndEntityButPreserveFakeAndRemove) {
-    for (auto id : {P::SetScore, P::SetScoreboardIdentity}) expectRemap(id, fixture(id, false), fixture(id, true));
-    ByteBuffer remove;
-    remove.writeByte(1);
-    remove.writeUnsignedVarInt(1);
-    remove.writeVarInt64(42);
-    EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::SetScoreboardIdentity, remove.view(), kSpec).status,
-        protocol::LocalPlayerRemapStatus::NotMatched
-    );
+TEST(LocalPlayerRemapParityTest, All15NativePacketsRequireAdapterAndForwardOriginalBytes) {
+    using Status = protocol::LocalPlayerRemapStatus;
+    constexpr std::array<uint16_t, 15> ids{
+        P::StartGame, P::AddPlayer, P::AddActor, P::ActorEvent, P::PlayerEquipment, P::MobArmorEquipment,
+        P::Animate, P::PlayerList, P::BossEvent, P::PlayerSkin, P::SetScore, P::SetScoreboardIdentity,
+        P::LevelSoundEvent, P::PlayerUpdateEntityOverridesPacket, P::PlayerLocation
+    };
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
+    for (auto id : ids) {
+        ASSERT_TRUE(isNativeLocalPlayerRemapPacket(id));
+        auto const input = nativeFixture(id);
+        ASSERT_FALSE(input.empty());
+        if (id == P::AddActor) {
+            auto const header = protocol::parseAddActorHeader(input);
+            ASSERT_TRUE(header.has_value());
+            EXPECT_EQ(header->uniqueId, -3001);
+            EXPECT_EQ(header->runtimeId, 6001u);
+        }
+        auto const absent = protocol::remapLocalPlayerPacket(id, input, kSpec);
+        EXPECT_EQ(absent.status, Status::Unsupported);
+        EXPECT_TRUE(absent.payload.empty());
+
+        int calls = 0;
+        auto const expected = id == P::AddActor ? linkedActor(kTargetU) : std::string("native result");
+        game::fake::RecordingInputs inputs;
+        inputs.nativeRemap = [&](auto packetId, auto bytes, auto const& spec, auto mode) {
+            ++calls;
+            EXPECT_EQ(packetId, id);
+            EXPECT_EQ(bytes, input);
+            EXPECT_EQ(spec.sourceUniqueId, kSpec.sourceUniqueId);
+            EXPECT_EQ(spec.sourceRuntimeId, kSpec.sourceRuntimeId);
+            EXPECT_EQ(spec.sourceUuid, kSpec.sourceUuid);
+            EXPECT_EQ(spec.targetUniqueId, kSpec.targetUniqueId);
+            EXPECT_EQ(spec.targetRuntimeId, kSpec.targetRuntimeId);
+            EXPECT_EQ(spec.targetUuid, kSpec.targetUuid);
+            EXPECT_EQ(mode, std::optional<uint32_t>{0});
+            return protocol::LocalPlayerRemapResult{Status::Remapped, expected};
+        };
+        game::fake::setRecordingInputs(ctx, std::move(inputs));
+        auto const result = protocol::remapLocalPlayerPacket(id, input, kSpec, 0u, native);
+        EXPECT_EQ(result.status, Status::Remapped);
+        EXPECT_EQ(result.payload, expected);
+        EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, {}, 0u, native).status, Status::SourceUnresolved);
+        EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, kSpec, 1u, native).status, Status::Unsupported);
+        EXPECT_EQ(protocol::remapLocalPlayerPacket(id, {}, kSpec, 0u, native).status, Status::Failed);
+        EXPECT_EQ(calls, 1);
+    }
+}
+
+TEST(LocalPlayerRemapParityTest, MinimalAddPlayerCouplesAnyBodyMatchAndPreservesRemoteActors) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
+    auto player = [](int64_t uid, uint64_t rid, Uuid uuid) {
+        return protocol::encodeMinimalAddPlayer({.uuid = uuid, .runtimeId = rid, .uniqueId = uid});
+    };
+    for (auto const& input : {player(42, 88, kOtherUuid), player(99, 7, kOtherUuid), player(99, 88, kLocalUuid)}) {
+        auto const result = protocol::remapLocalPlayerPacket(P::AddPlayer, input, kSpec, {}, native);
+        ASSERT_TRUE(result.remapped());
+        EXPECT_EQ(result.payload, player(kTargetU, kTargetR, kTargetG));
+    }
+    auto const remote = player(99, 88, kOtherUuid);
+    EXPECT_EQ(protocol::remapLocalPlayerPacket(P::AddPlayer, remote, kSpec, {}, native).status,
+              protocol::LocalPlayerRemapStatus::NotMatched);
 }
 
 TEST(LocalPlayerRemapParityTest, LinksRemapBothEndpointsIndependently) {
-    expectRemap(P::AddActor, fixture(P::AddActor, false), fixture(P::AddActor, true));
-    auto const other    = buildUniqueIdPayload(99, "");
-    auto const local    = buildUniqueIdPayload(42, "");
-    auto const recorded = buildUniqueIdPayload(kTargetU, "");
-    expectRemap(P::SetActorLink, local + other, recorded + other);
-    expectRemap(P::SetActorLink, other + local, other + recorded);
+    expectRemap(P::SetActorLink, actorLink(42, -99), actorLink(kTargetU, -99));
+    expectRemap(P::SetActorLink, actorLink(-99, 42), actorLink(-99, kTargetU));
+    expectRemap(P::SetActorLink, actorLink(42, 42), actorLink(kTargetU, kTargetU));
 }
 
-TEST(LocalPlayerRemapParityTest, RuntimeListsItemsAndEmotePrivacy) {
-    for (auto id : {P::Emote, P::TakeItemActor, P::TriggerAnimation})
-        expectRemap(id, fixture(id, false), fixture(id, true));
-    auto const actor = buildRuntimeIdPayload(88, "");
-    expectRemap(P::TakeItemActor, buildRuntimeIdPayload(7, actor), buildRuntimeIdPayload(kTargetR, actor));
+TEST(LocalPlayerRemapParityTest, TakeItemFirstIdAndTruncatedWireFields) {
+    ByteBuffer expected;
+    expected.writeUnsignedVarInt64(kTargetR);
+    expected.writeUnsignedVarInt64(88);
+    expectRemap(P::TakeItemActor, "\x07\x58", expected.mBuffer);
+    for (auto id : {P::Emote, P::TakeItemActor, P::TriggerAnimation, P::Respawn}) {
+        auto input = wireFixture(id, false);
+        input.pop_back();
+        auto const result = protocol::remapLocalPlayerPacket(id, input, kSpec);
+        EXPECT_EQ(result.status, protocol::LocalPlayerRemapStatus::Failed);
+        EXPECT_TRUE(result.payload.empty());
+    }
 }
 
 TEST(LocalPlayerRemapTableTest, ConstexprTableHas33StrictlyAscendingUniqueEntries) {
@@ -470,6 +626,8 @@ TEST(LocalPlayerRemapHelpersTest, RemapIdentityHelpersAndPrivacyScrubbing) {
 }
 
 TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheRemapsSnapshotAndRetainsOriginals) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
     PassiveWorldCache     cache;
 
     std::string const sgPayload     = buildStartGamePayload(42, 7);
@@ -482,30 +640,29 @@ TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheRemapsSnapshotAndRetainsO
     cache.observePacket(protocol::PacketIds::PlayerList, otherPlOrig);
     cache.observePacket(protocol::PacketIds::PlayerSkin, localSkinOrig);
     cache.observePacket(protocol::PacketIds::PlayerSkin, otherSkinOrig);
-    auto const unresolved = cache.collectSnapshot();
+    auto const unresolved = cache.collectSnapshot({}, {}, {}, native);
     EXPECT_TRUE(unresolved.snapshotGamePackets.empty());
     EXPECT_EQ(unresolved.droppedUnresolvedSnapshotPackets, 4u);
     cache.observePacket(protocol::PacketIds::StartGame, sgPayload);
 
-    auto const localPl   = protocol::remapLocalPlayerPacket(P::PlayerList, localPlOrig, kSpec);
-    auto const localSkin = protocol::remapLocalPlayerPacket(P::PlayerSkin, localSkinOrig, kSpec);
-    ASSERT_EQ(localPl.status, protocol::LocalPlayerRemapStatus::Remapped);
-    ASSERT_EQ(localSkin.status, protocol::LocalPlayerRemapStatus::Remapped);
+    auto const absent = cache.collectSnapshot();
+    EXPECT_TRUE(absent.snapshotGamePackets.empty());
+    EXPECT_EQ(absent.droppedFailedSnapshotPackets, 4u);
 
-    PassiveWorldSnapshot const snap1 = cache.collectSnapshot();
+    PassiveWorldSnapshot const snap1 = cache.collectSnapshot({}, {}, {}, native);
     EXPECT_EQ(snap1.droppedUnresolvedSnapshotPackets, 0u);
     ASSERT_EQ(snap1.snapshotGamePackets.size(), 4u);
     EXPECT_EQ(snap1.snapshotGamePackets[0].packetId, protocol::PacketIds::PlayerList);
-    EXPECT_EQ(snap1.snapshotGamePackets[0].payload, localPl.payload);
+    EXPECT_EQ(snap1.snapshotGamePackets[0].payload, buildPlayerListAddPayload(kTargetG, kTargetU, "Local", "pl_tail"));
     EXPECT_EQ(snap1.snapshotGamePackets[1].packetId, protocol::PacketIds::PlayerList);
     EXPECT_EQ(snap1.snapshotGamePackets[1].payload, otherPlOrig);
     EXPECT_EQ(snap1.snapshotGamePackets[2].packetId, protocol::PacketIds::PlayerSkin);
-    EXPECT_EQ(snap1.snapshotGamePackets[2].payload, localSkin.payload);
+    EXPECT_EQ(snap1.snapshotGamePackets[2].payload, buildPlayerSkinPayload(kTargetG, false, "skin_tail"));
     EXPECT_EQ(snap1.snapshotGamePackets[3].packetId, protocol::PacketIds::PlayerSkin);
     EXPECT_EQ(snap1.snapshotGamePackets[3].payload, otherSkinOrig);
 
     // Collecting again produces identical output, proving cached packets remain un-remapped.
-    PassiveWorldSnapshot const snap2 = cache.collectSnapshot();
+    PassiveWorldSnapshot const snap2 = cache.collectSnapshot({}, {}, {}, native);
     ASSERT_EQ(snap2.snapshotGamePackets.size(), 4u);
     for (std::size_t i = 0; i < snap1.snapshotGamePackets.size(); ++i) {
         EXPECT_EQ(snap2.snapshotGamePackets[i].packetId, snap1.snapshotGamePackets[i].packetId);
@@ -527,45 +684,42 @@ TEST(LocalPlayerRemapIntegrationTest, SetPlayerSkinTrustedRoundTrip) {
 }
 
 TEST(LocalPlayerRemapIntegrationTest, RejectsCorruptedSensitivePacketsInCodecAndSnapshot) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
 
     std::string const badList("\x01\x01\x00\x10\x11\x12\x13", 7);
-    ByteBuffer        addBuf;
-    addBuf.writeVarInt64(42);
-    addBuf.writeUnsignedVarInt64(7);
-    addBuf.write("\x10\x11\x12\x13", 4);
-    std::string const badAddPlayer = std::move(addBuf.mBuffer);
+    std::string const badAddPlayer = protocol::encodeMinimalAddPlayer({}).substr(0, 12);
     ByteBuffer        emoteBuf;
     emoteBuf.writeUnsignedVarInt64(7);
     std::string const badEmote = std::move(emoteBuf.mBuffer);
     std::string const badSkin(8, '\x10');
 
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::PlayerList, badList, kSpec).status,
+        protocol::remapLocalPlayerPacket(P::PlayerList, badList, kSpec, {}, native).status,
         protocol::LocalPlayerRemapStatus::Failed
     );
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::AddPlayer, badAddPlayer, kSpec).status,
+        protocol::remapLocalPlayerPacket(P::AddPlayer, badAddPlayer, kSpec, {}, native).status,
         protocol::LocalPlayerRemapStatus::Failed
     );
     EXPECT_EQ(protocol::remapLocalPlayerPacket(P::Emote, badEmote, kSpec).status, protocol::LocalPlayerRemapStatus::Failed);
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::PlayerSkin, badSkin, kSpec).status,
+        protocol::remapLocalPlayerPacket(P::PlayerSkin, badSkin, kSpec, {}, native).status,
         protocol::LocalPlayerRemapStatus::Failed
     );
 
     auto const validList = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
-    auto const mapped    = protocol::remapLocalPlayerPacket(P::PlayerList, validList, kSpec);
-    ASSERT_EQ(mapped.status, protocol::LocalPlayerRemapStatus::Remapped);
 
     PassiveWorldCache cache;
     cache.observePacket(P::StartGame, buildStartGamePayload(42, 7));
     cache.observePacket(P::PlayerList, validList);
     cache.observePacket(P::PlayerList, badList);
     cache.observePacket(P::PlayerSkin, badSkin);
-    PassiveWorldSnapshot const snap = cache.collectSnapshot();
+    PassiveWorldSnapshot const snap = cache.collectSnapshot({}, {}, {}, native);
+    EXPECT_EQ(snap.droppedFailedSnapshotPackets, 2u);
     ASSERT_EQ(snap.snapshotGamePackets.size(), 1u);
     EXPECT_EQ(snap.snapshotGamePackets[0].packetId, P::PlayerList);
-    EXPECT_EQ(snap.snapshotGamePackets[0].payload, mapped.payload);
+    EXPECT_EQ(snap.snapshotGamePackets[0].payload, buildPlayerListAddPayload(kTargetG, kTargetU, "Local", ""));
 }
 
 TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
@@ -587,31 +741,27 @@ TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
 TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassification) {
 
     // StartGame remaps uniqueId and runtimeId independently or together.
-    expectRemap(P::StartGame, buildStartGamePayload(42, 7), buildStartGamePayload(kTargetU, kTargetR));
-    expectRemap(P::StartGame, buildStartGamePayload(42, 99), buildStartGamePayload(kTargetU, 99));
-    expectRemap(P::StartGame, buildStartGamePayload(99, 7), buildStartGamePayload(99, kTargetR));
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
+    auto checkStart = [&](int64_t uid, uint64_t rid, int64_t targetUid, uint64_t targetRid) {
+        auto result = protocol::remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(uid, rid), kSpec, {}, native);
+        ASSERT_TRUE(result.remapped());
+        EXPECT_EQ(result.payload, buildStartGamePayload(targetUid, targetRid));
+    };
+    checkStart(42, 7, kTargetU, kTargetR);
+    checkStart(42, 99, kTargetU, 99);
+    checkStart(99, 7, 99, kTargetR);
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(99, 88), kSpec).status,
+        protocol::remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(99, 88), kSpec, {}, native).status,
         protocol::LocalPlayerRemapStatus::NotMatched
     );
 
     // UpdateTrade remaps entityUniqueId and lastTradingPlayer independently.
-    auto makeTrade = [](int64_t entityId, int64_t lastPlayer) {
-        ByteBuffer buf;
-        buf.writeByte(3u);
-        buf.writeByte(15u);
-        buf.writeVarInt(-1);
-        buf.writeVarInt(2);
-        buf.writeVarInt64(entityId);
-        buf.writeVarInt64(lastPlayer);
-        buf.writeString("nbt_tail");
-        return std::move(buf.mBuffer);
-    };
-    expectRemap(P::UpdateTrade, makeTrade(42, 99), makeTrade(kTargetU, 99));
-    expectRemap(P::UpdateTrade, makeTrade(99, 42), makeTrade(99, kTargetU));
-    expectRemap(P::UpdateTrade, makeTrade(42, 42), makeTrade(kTargetU, kTargetU));
+    expectRemap(P::UpdateTrade, trade(42, 99), trade(kTargetU, 99));
+    expectRemap(P::UpdateTrade, trade(99, 42), trade(99, kTargetU));
+    expectRemap(P::UpdateTrade, trade(42, 42), trade(kTargetU, kTargetU));
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::UpdateTrade, makeTrade(99, 88), kSpec).status,
+        protocol::remapLocalPlayerPacket(P::UpdateTrade, trade(99, 88), kSpec).status,
         protocol::LocalPlayerRemapStatus::NotMatched
     );
 
@@ -622,7 +772,7 @@ TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassifica
         protocol::LocalPlayerRemapStatus::SourceUnresolved
     );
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::UpdateTrade, makeTrade(42, 99), uuidOnly).status,
+        protocol::remapLocalPlayerPacket(P::UpdateTrade, trade(42, 99), uuidOnly).status,
         protocol::LocalPlayerRemapStatus::SourceUnresolved
     );
     EXPECT_EQ(
@@ -630,7 +780,7 @@ TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassifica
         protocol::LocalPlayerRemapStatus::Unsupported
     );
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::UpdateTrade, makeTrade(42, 99), kSpec, 1u).status,
+        protocol::remapLocalPlayerPacket(P::UpdateTrade, trade(42, 99), kSpec, 1u).status,
         protocol::LocalPlayerRemapStatus::Unsupported
     );
     EXPECT_EQ(
@@ -640,6 +790,8 @@ TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassifica
 }
 
 TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUuidIsSourceUnresolved) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
 
     // Unknown action/variant tag fails remap, fails skin trust with Invalid, and preserves caller out on parse.
     ByteBuffer unknownCereal;
@@ -655,7 +807,7 @@ TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUui
 
     for (std::string_view const badPayload : {unknownCereal.view(), unknownFlat.view()}) {
         EXPECT_EQ(
-            protocol::remapLocalPlayerPacket(P::PlayerList, badPayload, kSpec).status,
+            protocol::remapLocalPlayerPacket(P::PlayerList, badPayload, kSpec, {}, native).status,
             protocol::LocalPlayerRemapStatus::Failed
         );
         EXPECT_EQ(protocol::setPlayerListSkinsTrusted(badPayload, true).status, protocol::PacketTransformStatus::Invalid);
@@ -677,7 +829,7 @@ TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUui
     cerealRemove.writeByte(1u);
     cerealRemove.write(kLocalUuid.data(), kLocalUuid.size());
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::PlayerList, cerealRemove.view(), uniqueOnly).status,
+        protocol::remapLocalPlayerPacket(P::PlayerList, cerealRemove.view(), uniqueOnly, {}, native).status,
         protocol::LocalPlayerRemapStatus::SourceUnresolved
     );
 
@@ -686,7 +838,7 @@ TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUui
     flatRemove.writeUnsignedVarInt(1u);
     flatRemove.write(kLocalUuid.data(), kLocalUuid.size());
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::PlayerList, flatRemove.view(), uniqueOnly).status,
+        protocol::remapLocalPlayerPacket(P::PlayerList, flatRemove.view(), uniqueOnly, {}, native).status,
         protocol::LocalPlayerRemapStatus::SourceUnresolved
     );
 }

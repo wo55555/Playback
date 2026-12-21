@@ -2,6 +2,8 @@
 
 #include "playback/game/Audio.h"
 #include "playback/game/Client.h"
+#include "playback/game/Client.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/game/Render.h"
 #include "playback/game/View.h"
 #include "playback/game/World.h"
@@ -43,7 +45,9 @@ struct RecordingInputs {
     std::map<std::pair<std::uint16_t, std::string>, PersistentUpdates> updatesByPacket;
     std::optional<PlayerPose> playerPose;
     std::vector<ResourcePackEntry> packs;
+    core::protocol::NativeLocalPlayerRemapFn nativeRemap;
 };
+core::protocol::NativeLocalPlayerRemapFn nativeRemap(Context&);
 struct RecordingState {
     PacketCaptureMode mode{PacketCaptureMode::Off};
     bool packetCaptureEnabled{}, paused{}, replayIsolation{};

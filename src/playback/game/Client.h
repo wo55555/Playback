@@ -58,6 +58,26 @@ struct SimulationMode {
     float timeScale{1.f};
     std::optional<std::uint64_t> grantTick;
 };
+enum class LocalPlayerRemapStatus : std::uint8_t {
+    NotApplicable,
+    SourceUnresolved,
+    NotMatched,
+    Remapped,
+    Unsupported,
+    Failed,
+};
+struct LocalPlayerRemapSpec {
+    std::optional<std::int64_t>  sourceUniqueId;
+    std::optional<std::uint64_t> sourceRuntimeId;
+    std::optional<UuidBytes>     sourceUuid;
+    std::int64_t                 targetUniqueId{};
+    std::uint64_t                targetRuntimeId{};
+    UuidBytes                    targetUuid{};
+};
+struct LocalPlayerRemapResult {
+    LocalPlayerRemapStatus status{LocalPlayerRemapStatus::NotMatched};
+    std::string            payload;
+};
 namespace client {
 [[nodiscard]] Status installEvents(Context&, Events);
 [[nodiscard]] Status uninstallEvents(Context&);
@@ -67,5 +87,13 @@ namespace client {
                                               std::function<void(TaskOutcome)> completion);
 [[nodiscard]] CapabilitySnapshot capabilities(Context&);
 [[nodiscard]] SessionState sessionState(Context&);
+// Core checks identity availability, serialization mode and payload before dispatch.
+[[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
+    Context&                     ctx,
+    std::uint16_t                packetId,
+    std::string_view             payload,
+    LocalPlayerRemapSpec const&  spec,
+    std::optional<std::uint32_t> serializationMode = std::nullopt
+);
 }
 }

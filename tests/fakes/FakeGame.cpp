@@ -1,4 +1,5 @@
 #include "FakeGame.h"
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/ui/HostUi.h"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <new>
@@ -304,6 +306,106 @@ Result<Ticket> postToGameThread(Context& c, WorldGuard g, std::function<void()> 
 }
 CapabilitySnapshot capabilities(Context& c) { Lock lock(c.mutex); return c.caps; }
 SessionState sessionState(Context& c) { Lock lock(c.mutex); return c.session; }
+
+LocalPlayerRemapResult remapLocalPlayerPacket(
+    Context& c, std::uint16_t id, std::string_view payload, LocalPlayerRemapSpec const& spec,
+    std::optional<std::uint32_t> mode
+) {
+    namespace P = core::protocol::PacketIds;
+    using Status = LocalPlayerRemapStatus;
+    auto toGameStatus = [](core::protocol::LocalPlayerRemapStatus s) {
+        using S = core::protocol::LocalPlayerRemapStatus;
+        switch (s) {
+        case S::NotApplicable: return Status::NotApplicable;
+        case S::SourceUnresolved: return Status::SourceUnresolved;
+        case S::NotMatched: return Status::NotMatched;
+        case S::Remapped: return Status::Remapped;
+        case S::Unsupported: return Status::Unsupported;
+        case S::Failed: return Status::Failed;
+        }
+        return Status::Failed;
+    };
+    Lock lock(c.mutex);
+    auto handler = c.inputs.nativeRemap;
+    lock.unlock(); // A test handler may call back into the context.
+    if (handler) {
+        core::protocol::LocalPlayerRemapSpec const protoSpec{
+            spec.sourceUniqueId,
+            spec.sourceRuntimeId,
+            spec.sourceUuid,
+            spec.targetUniqueId,
+            spec.targetRuntimeId,
+            spec.targetUuid,
+        };
+        auto result = handler(id, payload, protoSpec, mode);
+        return {toGameStatus(result.status), std::move(result.payload)};
+    }
+
+    // Only the recording fixtures below are supported. Complex native packets require a handler.
+    core::format::ByteBuffer in(payload), out;
+    if (id == P::PlayerSkin) {
+        if (payload.size() <= 16) return {Status::Failed, {}};
+        if (!spec.sourceUuid) return {Status::SourceUnresolved, {}};
+        if (std::memcmp(payload.data(), spec.sourceUuid->data(), 16) != 0) return {Status::NotMatched, {}};
+        out.write(spec.targetUuid.data(), 16);
+        in.mReadPointer = 16;
+    } else if (id == P::PlayerList) {
+        std::vector<core::protocol::PlayerListEntrySummary> entries;
+        if (!core::protocol::parsePlayerListEntries(payload, entries)) return {Status::Failed, {}};
+        if (entries.size() != 1) return {Status::Unsupported, {}};
+        auto const& entry = entries.front();
+        if (entry.isRemove && !spec.sourceUuid) return {Status::SourceUnresolved, {}};
+        if (entry.uuid != spec.sourceUuid && (entry.isRemove || entry.uniqueId != spec.sourceUniqueId))
+            return {Status::NotMatched, {}};
+        bool const flat = entry.isRemove ? payload.size() == 18 : payload.front() == 0;
+        if (flat) ++in.mReadPointer;
+        auto count = in.getUnsignedVarInt();
+        if (!count || count.value() != 1) return {Status::Unsupported, {}};
+        if (!flat) in.mReadPointer += 2;
+        out.write(payload.data(), in.mReadPointer);
+        out.write(spec.targetUuid.data(), 16);
+        in.mReadPointer += 16;
+        if (!entry.isRemove) {
+            if (!in.getVarInt64()) return {Status::Failed, {}};
+            out.writeVarInt64(spec.targetUniqueId);
+        }
+    } else if (id == P::StartGame) {
+        auto start = core::protocol::parseStartGameIdentity(payload);
+        if (!start || !in.getVarInt64() || !in.getUnsignedVarInt64()) return {Status::Failed, {}};
+        bool const unique = start->entityUniqueId == spec.sourceUniqueId;
+        bool const runtime = start->runtimeId == spec.sourceRuntimeId;
+        if (!unique && !runtime) return {Status::NotMatched, {}};
+        out.writeVarInt64(unique ? spec.targetUniqueId : start->entityUniqueId);
+        out.writeUnsignedVarInt64(runtime ? spec.targetRuntimeId : start->runtimeId);
+    } else if (id == P::AddPlayer) {
+        auto header = core::protocol::parseAddPlayerHeader(payload);
+        if (!header) return {Status::Failed, {}};
+        // WorldCapture uses encodeMinimalAddPlayer for remote actors with no links.
+        in.mReadPointer = 16;
+        if (!in.getString(256) || !in.getUnsignedVarInt64() || !in.getString(256)) return {Status::Failed, {}};
+        in.mReadPointer += 9 * sizeof(float) + 8; // pose, velocity and empty held item
+        auto type = in.getVarInt();
+        if (!type) return {Status::Failed, {}};
+        in.mReadPointer += 3; // empty metadata and property lists
+        auto unique = in.getUnsignedInt64();
+        if (!unique) return {Status::Failed, {}};
+        core::protocol::MinimalAddPlayerSpec player{
+            header->uuid, header->name, header->runtimeId, static_cast<int64_t>(unique.value()),
+            header->x, header->y, header->z, header->pitch, header->yaw, header->headYaw, type.value()
+        };
+        if (core::protocol::encodeMinimalAddPlayer(player) != payload) return {Status::Unsupported, {}};
+        if (player.uuid != spec.sourceUuid && player.runtimeId != spec.sourceRuntimeId && player.uniqueId != spec.sourceUniqueId)
+            return {Status::NotMatched, {}};
+        player.uuid = spec.targetUuid;
+        player.runtimeId = spec.targetRuntimeId;
+        player.uniqueId = spec.targetUniqueId;
+        return {Status::Remapped, core::protocol::encodeMinimalAddPlayer(player)};
+    } else {
+        return {Status::Unsupported, {}};
+    }
+    out.mBuffer.append(payload.substr(in.mReadPointer));
+    return {Status::Remapped, std::move(out.mBuffer)};
+}
 } // namespace client
 
 namespace world {
@@ -859,6 +961,32 @@ Status releaseAudioResources(Context& c) {
 } // namespace audio
 
 namespace fake {
+core::protocol::NativeLocalPlayerRemapFn nativeRemap(Context& ctx) {
+    return [&ctx](auto id, auto payload, auto const& spec, auto mode) -> core::protocol::LocalPlayerRemapResult {
+        LocalPlayerRemapSpec const gameSpec{
+            spec.sourceUniqueId,
+            spec.sourceRuntimeId,
+            spec.sourceUuid,
+            spec.targetUniqueId,
+            spec.targetRuntimeId,
+            spec.targetUuid,
+        };
+        auto result = client::remapLocalPlayerPacket(ctx, id, payload, gameSpec, mode);
+        auto toProtocolStatus = [](LocalPlayerRemapStatus s) {
+            using S = LocalPlayerRemapStatus;
+            switch (s) {
+            case S::NotApplicable: return core::protocol::LocalPlayerRemapStatus::NotApplicable;
+            case S::SourceUnresolved: return core::protocol::LocalPlayerRemapStatus::SourceUnresolved;
+            case S::NotMatched: return core::protocol::LocalPlayerRemapStatus::NotMatched;
+            case S::Remapped: return core::protocol::LocalPlayerRemapStatus::Remapped;
+            case S::Unsupported: return core::protocol::LocalPlayerRemapStatus::Unsupported;
+            case S::Failed: return core::protocol::LocalPlayerRemapStatus::Failed;
+            }
+            return core::protocol::LocalPlayerRemapStatus::Failed;
+        };
+        return {toProtocolStatus(result.status), std::move(result.payload)};
+    };
+}
 ScopedFakeContext::ScopedFakeContext() {
     if (!ctx) throw std::bad_alloc();
 }

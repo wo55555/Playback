@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -631,6 +632,35 @@ TEST(DeferredSensitivePacketQueueTest, PassesUnrelatedAndRemotePacketsAndDropsFa
     EXPECT_EQ(queue.pendingCount(), 0u);
 }
 
+TEST(DeferredSensitivePacketQueueTest, NativeAdapterHandlesImmediateAndDeferredPlayerList) {
+    game::fake::ScopedFakeContext ctx;
+    auto const native = game::fake::nativeRemap(ctx);
+    DeferredSensitivePacketQueue queue;
+    using Decision = SensitivePacketDecision;
+    auto const id = protocol::PacketIds::PlayerList;
+    std::array<uint8_t, 16> const source{0x11}, target{0xaa};
+    protocol::LocalPlayerRemapSpec spec{
+        .sourceUniqueId = 42, .sourceUuid = source, .targetUniqueId = -999, .targetUuid = target
+    };
+    auto const original = buildPlayerListAddPayload(source, 42, "Local");
+    auto const expected = buildPlayerListAddPayload(target, -999, "Local");
+    auto payload = original;
+    EXPECT_EQ(queue.processIncoming(id, payload, {}, spec), Decision::Drop);
+    EXPECT_EQ(queue.stats().droppedFailedCount, 1u);
+    EXPECT_EQ(payload, original);
+    EXPECT_EQ(queue.processIncoming(id, payload, {}, spec, {}, native), Decision::Remapped);
+    EXPECT_EQ(payload, expected);
+    payload = original;
+    ASSERT_EQ(queue.processIncoming(id, payload, 0u, {}, {}, native), Decision::Deferred);
+    std::vector<format::SerializedPacket> ready;
+    queue.drainResolved(spec, ready, native);
+    ASSERT_EQ(ready.size(), 1u);
+    EXPECT_EQ(ready.front().packetId, id);
+    EXPECT_EQ(ready.front().payload, expected);
+    EXPECT_EQ(queue.stats().flushedRemappedCount, 1u);
+    EXPECT_EQ(queue.pendingBytes(), 0u);
+}
+
 TEST(DeferredSensitivePacketQueueTest, PacketLimitEvictsOldestAndDrainsResolvedInOrder) {
     DeferredSensitivePacketQueue queue(2);
     auto const                   id = protocol::PacketIds::RemoveActor;
@@ -662,12 +692,12 @@ TEST(DeferredSensitivePacketQueueTest, ByteLimitEvictsOldestAndRejectsOversizedP
     auto const                   enqueue = [&](std::string payload) {
         return queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {});
     };
-    EXPECT_EQ(enqueue("ab"), SensitivePacketDecision::Deferred);
-    EXPECT_EQ(enqueue("cd"), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(enqueue(protocol::encodeRemoveActor(100)), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(enqueue(protocol::encodeRemoveActor(200)), SensitivePacketDecision::Deferred);
     EXPECT_EQ(queue.pendingBytes(), 4u);
-    EXPECT_EQ(enqueue("xyz"), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(enqueue(protocol::encodeRemoveActor(10000)), SensitivePacketDecision::Deferred);
     EXPECT_EQ(queue.stats().droppedOverflowCount, 2u);
-    EXPECT_EQ(enqueue("large"), SensitivePacketDecision::Drop);
+    EXPECT_EQ(enqueue(protocol::encodeRemoveActor(1LL << 28)), SensitivePacketDecision::Drop);
     EXPECT_EQ(queue.stats().droppedOverflowCount, 3u);
     EXPECT_EQ(queue.pendingBytes(), 3u);
     EXPECT_EQ(queue.dropAllUnresolved(), 1u);

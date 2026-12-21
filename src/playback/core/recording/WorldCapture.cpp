@@ -8,6 +8,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/game/Client.h"
 #include "playback/game/Render.h"
 #include "playback/game/System.h"
 #include "playback/game/View.h"
@@ -177,10 +178,40 @@ columnCallbacks(game::Context& ctx, game::WorldGuard guard, bool persistent, Cap
     return cb;
 }
 
-bool remap(format::SerializedPacket& packet, Spec const& spec, CaptureError& error) {
-    auto result = protocol::remapLocalPlayerPacket(packet.packetId, packet.payload, spec);
-    if (result.failed() || result.sourceUnresolved()) {
-        error.fail("Actor packet remap failed");
+protocol::NativeLocalPlayerRemapFn nativeRemap(game::Context& ctx) {
+    return [&ctx](auto id, auto payload, auto const& spec, auto mode) -> protocol::LocalPlayerRemapResult {
+        game::LocalPlayerRemapSpec const gameSpec{
+            spec.sourceUniqueId,
+            spec.sourceRuntimeId,
+            spec.sourceUuid,
+            spec.targetUniqueId,
+            spec.targetRuntimeId,
+            spec.targetUuid,
+        };
+        auto result = game::client::remapLocalPlayerPacket(ctx, id, payload, gameSpec, mode);
+        auto toProtocolStatus = [](game::LocalPlayerRemapStatus s) {
+            using S = game::LocalPlayerRemapStatus;
+            switch (s) {
+            case S::NotApplicable: return protocol::LocalPlayerRemapStatus::NotApplicable;
+            case S::SourceUnresolved: return protocol::LocalPlayerRemapStatus::SourceUnresolved;
+            case S::NotMatched: return protocol::LocalPlayerRemapStatus::NotMatched;
+            case S::Remapped: return protocol::LocalPlayerRemapStatus::Remapped;
+            case S::Unsupported: return protocol::LocalPlayerRemapStatus::Unsupported;
+            case S::Failed: return protocol::LocalPlayerRemapStatus::Failed;
+            }
+            return protocol::LocalPlayerRemapStatus::Failed;
+        };
+        return {toProtocolStatus(result.status), std::move(result.payload)};
+    };
+}
+
+bool remapActorPacket(game::Context& ctx, format::SerializedPacket& packet, Spec const& spec, CaptureError& error) {
+    auto result = protocol::remapLocalPlayerPacket(packet.packetId, packet.payload, spec, std::nullopt, nativeRemap(ctx));
+    if (result.failed() || result.sourceUnresolved() || result.unsupported()) {
+        auto const* status = result.sourceUnresolved() ? "SourceUnresolved" : result.unsupported() ? "Unsupported" : "Failed";
+        auto message = "Actor packet remap failed: packetId=" + std::to_string(packet.packetId) + " status=" + status;
+        game::system::log(ctx, game::LogLevel::Warn, message);
+        error.fail(std::move(message));
         return false;
     }
     if (result.remapped()) packet.payload = std::move(result.payload);
@@ -204,7 +235,7 @@ readActors(game::Context& ctx, game::WorldGuard guard, Spec const& spec, ActorKe
         if (!actor || actor->uniqueId != key.uniqueId || actor->runtimeId != key.runtimeId
             || actor->dimensionId != guard.dimensionId)
             continue;
-        if (actor->spawnPacket && !remap(*actor->spawnPacket, spec, error)) break;
+        if (actor->spawnPacket && !remapActorPacket(ctx, *actor->spawnPacket, spec, error)) break;
         actors.push_back(std::move(*actor));
     }
     return actors;
@@ -466,7 +497,7 @@ bool WorldCapture::filterObservedPacket(
         }
     }
     auto& queue = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
-    switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim)) {
+    switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim, nativeRemap(mContext))) {
     case SensitivePacketDecision::PassThrough:
     case SensitivePacketDecision::Remapped: {
         mEntities.observePacket(packetId, payload, mCurrentDimensionId, spec, stagedDim);
@@ -834,7 +865,7 @@ protocol::LocalPlayerRemapSpec WorldCapture::flushDeferredTerrainBeforeTick(
     }
     std::erase_if(mReconstructedTerrain, [this](auto const& entry) { return entry.first != mStagedDimensionId; });
     auto const spec = buildLocalPlayerRemapSpecLocked(state);
-    mDeferredSensitivePackets.drainResolved(spec, packets);
+    mDeferredSensitivePackets.drainResolved(spec, packets, nativeRemap(mContext));
     return spec;
 }
 
@@ -915,7 +946,9 @@ WorldCapture::makeSnapshotRequest(game::SessionState const& state, bool finishNo
     syncWorldSessionLocked(guard);
     request.session   = mActiveSessionIdentity;
     request.remapSpec = buildLocalPlayerRemapSpecLocked(state);
-    auto seed         = mPassiveCache.collectSnapshot(request.remapSpec, guard.dimensionId, activeTargetUuidLocked());
+    auto seed = mPassiveCache.collectSnapshot(
+        request.remapSpec, guard.dimensionId, activeTargetUuidLocked(), nativeRemap(mContext)
+    );
     mSnapshotDroppedUnresolved   += seed.droppedUnresolvedSnapshotPackets;
     mSnapshotDroppedFailed       += seed.droppedFailedSnapshotPackets;
     request.configurationPackets  = std::move(seed.configurationPackets);
@@ -1010,7 +1043,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         }
         std::string payload;
         if (actor->spawnPacket && actor->spawnPacket->packetId == ids::AddPlayer) {
-            if (!remap(*actor->spawnPacket, spec, error)) return {};
+            if (!remapActorPacket(ctx, *actor->spawnPacket, spec, error)) return {};
             payload = std::move(actor->spawnPacket->payload);
         } else {
             protocol::MinimalAddPlayerSpec local;
@@ -1034,7 +1067,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         }
         inventory = error.read(game::world::readInventoryAndHud(ctx, guard, {actor->uniqueId, actor->runtimeId}));
         for (auto& packet : inventory)
-            if (!remap(packet, spec, error)) return {};
+            if (!remapActorPacket(ctx, packet, spec, error)) return {};
         return payload;
     };
     result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);

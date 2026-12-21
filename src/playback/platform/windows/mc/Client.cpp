@@ -436,3 +436,25 @@ SessionState sessionState(Context& c) {
 }
 } // namespace client
 } // namespace playback::game
+
+namespace playback::platform::windows::mc::detail {
+game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
+    game::Context&                    ctx,
+    uint16_t                          packetId,
+    std::string_view                  payload,
+    game::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>           serializationMode
+);
+} // namespace playback::platform::windows::mc::detail
+
+namespace playback::game::client {
+LocalPlayerRemapResult remapLocalPlayerPacket(
+    Context&                    ctx,
+    std::uint16_t               packetId,
+    std::string_view            payload,
+    LocalPlayerRemapSpec const& spec,
+    std::optional<std::uint32_t> serializationMode
+) {
+    return platform::windows::mc::detail::remapNativeLocalPlayerPacket(ctx, packetId, payload, spec, serializationMode);
+}
+} // namespace playback::game::client

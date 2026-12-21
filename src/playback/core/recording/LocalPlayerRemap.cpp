@@ -31,6 +31,11 @@ static_assert(
 
 } // namespace
 
+bool isNativeLocalPlayerRemapPacket(uint16_t packetId) noexcept {
+    auto const* desc = findLocalPlayerRemapDescriptor(packetId);
+    return desc && desc->requiresNativeCodec;
+}
+
 bool canRemapLocalPlayerPacket(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     LocalPlayerRemapDescriptor const* desc = findLocalPlayerRemapDescriptor(packetId);
     if (desc == nullptr) {

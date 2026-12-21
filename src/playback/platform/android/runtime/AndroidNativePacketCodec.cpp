@@ -318,6 +318,9 @@ core::protocol::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlaye
     if (isUnsupportedSerializationMode(serializationMode)) {
         return {core::protocol::LocalPlayerRemapStatus::Unsupported, {}};
     }
+    if (!Runtime::instance().isPacketCodecReady()) {
+        return {core::protocol::LocalPlayerRemapStatus::Unsupported, {}};
+    }
     if (!hasRemapLayout(packetId, Runtime::instance().anchors().packets)) {
         return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
     }
