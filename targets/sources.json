@@ -163,6 +163,16 @@
     "src/playback/visuals/ReplayThumbnail.cpp",
     "src/playback/visuals/ReplayWorldEnvCore.cpp"
   ],
+  "core_platform": {
+    "windows": [
+      "src/playback/platform/windows/io/FilePublicationWindows.cpp",
+      "src/playback/platform/windows/utils/TimeUtilsWindows.cpp"
+    ],
+    "android": [
+      "src/playback/platform/android/io/FilePublicationAndroid.cpp",
+      "src/playback/platform/android/utils/TimeUtilsAndroid.cpp"
+    ]
+  },
   "ui": [
     "src/playback/FeatureHost.cpp",
     "src/playback/Playback.cpp",

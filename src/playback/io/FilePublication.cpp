@@ -1,21 +1,9 @@
 #include "playback/io/FilePublication.h"
 
 #include <atomic>
-#include <cstdint>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <fcntl.h>
-#include <io.h>
-#include <windows.h>
-#elif defined(__ANDROID__) || defined(__unix__)
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <fstream>
 
@@ -81,129 +69,21 @@ bool copyFileExclusive(
 
 } // namespace
 
-#if defined(_WIN32)
+namespace detail {
+
+bool renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
+std::FILE* openExclusiveBinaryFile(std::filesystem::path const& path, std::error_code& ec) noexcept;
+
+} // namespace detail
+
 bool renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept {
-    if (MoveFileExW(src.c_str(), dst.c_str(), 0) != 0) {
-        ec.clear();
-        return true;
-    }
-    DWORD const err = GetLastError();
-    if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
-        ec = std::make_error_code(std::errc::file_exists);
-    } else {
-        ec = std::error_code(static_cast<int>(err), std::system_category());
-    }
-    return false;
+    return detail::renameNoReplace(src, dst, ec);
 }
 
 std::FILE* openExclusiveBinaryFile(std::filesystem::path const& path, std::error_code& ec) noexcept {
-    HANDLE const handle = CreateFileW(
-        path.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr
-    );
-    if (handle == INVALID_HANDLE_VALUE) {
-        DWORD const err = GetLastError();
-        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
-            ec = std::make_error_code(std::errc::file_exists);
-        } else {
-            ec = std::error_code(static_cast<int>(err), std::system_category());
-        }
-        return nullptr;
-    }
-
-    int const fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY);
-    if (fd == -1) {
-        int const crtErr = errno;
-        CloseHandle(handle);
-        ec = crtErr != 0 ? std::error_code(crtErr, std::generic_category()) : std::make_error_code(std::errc::io_error);
-        return nullptr;
-    }
-
-    std::FILE* const file = _fdopen(fd, "w+b");
-    if (!file) {
-        int const crtErr = errno;
-        _close(fd);
-        ec = crtErr != 0 ? std::error_code(crtErr, std::generic_category()) : std::make_error_code(std::errc::io_error);
-        return nullptr;
-    }
-
-    ec.clear();
-    return file;
+    return detail::openExclusiveBinaryFile(path, ec);
 }
 
-#elif defined(__ANDROID__) || defined(__unix__)
-#ifndef RENAME_NOREPLACE
-#define RENAME_NOREPLACE (1U << 0)
-#endif
-
-bool renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept {
-#ifdef SYS_renameat2
-    if (::syscall(SYS_renameat2, AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(), RENAME_NOREPLACE) == 0) {
-        ec.clear();
-        return true;
-    }
-    int const err = errno;
-    if (err == EEXIST) {
-        ec = std::make_error_code(std::errc::file_exists);
-    } else if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
-        ec = std::make_error_code(std::errc::function_not_supported);
-    } else {
-        ec = std::error_code(err, std::generic_category());
-    }
-    return false;
-#else
-    (void)src;
-    (void)dst;
-    ec = std::make_error_code(std::errc::function_not_supported);
-    return false;
-#endif
-}
-
-std::FILE* openExclusiveBinaryFile(std::filesystem::path const& path, std::error_code& ec) noexcept {
-    int const fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        ec = std::error_code(errno, std::generic_category());
-        return nullptr;
-    }
-    std::FILE* const file = ::fdopen(fd, "w+b");
-    if (!file) {
-        int const err = errno;
-        ::close(fd);
-        ec = err != 0 ? std::error_code(err, std::generic_category()) : std::make_error_code(std::errc::io_error);
-        return nullptr;
-    }
-    ec.clear();
-    return file;
-}
-
-#else
-bool renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept {
-    (void)src;
-    (void)dst;
-    ec = std::make_error_code(std::errc::function_not_supported);
-    return false;
-}
-
-std::FILE* openExclusiveBinaryFile(std::filesystem::path const& path, std::error_code& ec) noexcept {
-    ec.clear();
-    try {
-        auto* file = std::fopen(path.string().c_str(), "w+bx");
-        if (!file) ec = std::error_code(errno, std::generic_category());
-        return file;
-    } catch (std::system_error const& error) {
-        ec = error.code();
-    } catch (...) {
-        ec = std::make_error_code(std::errc::io_error);
-    }
-    return nullptr;
-}
-
-#endif
 bool publishFileNoReplace(
     std::filesystem::path const& src,
     std::filesystem::path const& dst,

@@ -21,7 +21,8 @@ end
 local function load_sources(os, path, json)
     local sources_path = path.join(os.projectdir(), "targets", "sources.json")
     local sources = json.loadfile(sources_path)
-    if type(sources) ~= "table" or not sources.schema or type(sources.mod) ~= "table" or type(sources.tests) ~= "table" then
+    if type(sources) ~= "table" or not sources.schema or type(sources.core_platform) ~= "table"
+        or type(sources.mod) ~= "table" or type(sources.tests) ~= "table" then
         os.raise("Missing or malformed Playback source manifest: " .. sources_path)
     end
     local function check_list(name, list)
@@ -36,6 +37,9 @@ local function load_sources(os, path, json)
     end
     for _, name in ipairs({"core", "ui", "editor_ui", "ui_gallery"}) do
         check_list(name, sources[name])
+    end
+    for _, name in ipairs({"windows", "android"}) do
+        check_list("core_platform." .. name, sources.core_platform[name])
     end
     for _, name in ipairs({"shared", "windows", "android"}) do
         check_list("mod." .. name, sources.mod[name])
@@ -530,7 +534,7 @@ local function copy_ffmpeg_dlls_to_target(target, os, path, project)
     end
 end
 
--- Pure C++20 domain core + active target profile: zero mc/, ll/, Win32, DX, or ImGui dependencies.
+-- Shared domain core and the active platform's file and time implementations.
 target("playback_core")
     set_kind("static")
     apply_common_target_flags()
@@ -551,8 +555,10 @@ target("playback_core")
         add_source_list(target, sources.core)
         apply_matrix_defines(target, active_target)
         if active_target.os == "android" then
+            add_source_list(target, sources.core_platform.android)
             add_android_ffmpeg(target, os, path, config)
-        else
+        elseif active_target.os == "windows" then
+            add_source_list(target, sources.core_platform.windows)
             add_core_header_deps(target, project)
         end
     end)

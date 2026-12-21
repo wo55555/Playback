@@ -10,12 +10,14 @@ import pathlib
 import re
 import sys
 from collections import defaultdict
+from typing import NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_PLAYBACK_DIR = ROOT / "src" / "playback"
 PROFILES_DIR = SRC_PLAYBACK_DIR / "profiles"
 PROFILE_TARGETS_DIR = PROFILES_DIR / "targets"
 GAME_SYMBOL_KEYS_PATH = PROFILES_DIR / "GameSymbolKeys.h"
+SYMBOL_CONTRACTS_PATH = PROFILES_DIR / "SymbolContracts.h"
 MATRIX_JSON_PATH = ROOT / "targets" / "matrix.json"
 
 CPP_COMMENT_OR_STR_RE = re.compile(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/)', re.DOTALL)
@@ -102,11 +104,96 @@ def parse_game_symbols(
     return name_to_lit, lit_to_name, optional_names, errors
 
 
+class LogicalContract(NamedTuple):
+    logical: str
+    scope: str
+    required: bool
+    win_key: str
+    android_key: str
+
+
+def parse_symbol_contracts(path: pathlib.Path) -> tuple[list[LogicalContract], list[str]]:
+    prefix = f"[check_symbols] {path.name}"
+    if not path.is_file():
+        return [], [f"{prefix}: missing contract header"]
+    text = strip_cpp_comments(path.read_text(encoding="utf-8"))
+    block = re.search(r'array\s*<\s*LogicalContract\s*,\s*(\d+)\s*>\s*kLogicalContracts\s*'
+                      r'(?:=\s*)?\{\s*\{(.*?)\}\s*\}\s*;', text, re.S)
+    if not block:
+        return [], [f"{prefix}: missing or malformed kLogicalContracts"]
+
+    declarations = strip_cpp_comments(GAME_SYMBOL_KEYS_PATH.read_text(encoding="utf-8"))
+    qualified = {}
+    for namespace, body in re.findall(r'namespace\s+playback::game::(sym|sig)\s*\{\s*namespace\s+keys\s*\{([^}]*)', declarations):
+        for name, literal in KEY_DECL_RE.findall(body):
+            qualified[f"{namespace}::keys::{name}"] = literal
+    optional = parse_game_symbols()[2]
+    literal = r'"[^"\\]*"'
+    win = rf'(?:{literal}|\{{\}}|(?:(?:playback::)?game::)?(?:sym|sig)::keys::\w+)'
+    entry = re.compile(
+        rf'(?:detail::windowsContract\(\s*({win})\s*,\s*{literal}\s*\)'
+        rf'|detail::androidContract\(\s*({literal})\s*,\s*({literal})\s*,\s*{literal}\s*\)'
+        rf'|\{{\s*({literal})\s*,\s*ContractScope::(\w+)\s*,\s*(true|false)\s*,\s*'
+        rf'({win})\s*,\s*({literal}|\{{\}})\s*,\s*{literal}\s*\}})\s*(?:,|$)\s*'
+    )
+    contracts = []
+    errors = []
+    body = block[2].strip()
+    while body:
+        match = entry.match(body)
+        if not match:
+            errors.append(f"{prefix}: malformed contract near {body[:80]!r}")
+            break
+        body = body[match.end():]
+        helper, aid, akey, logical, scope, required, wkey, android = match.groups()
+        if aid:
+            contracts.append(LogicalContract(aid[1:-1], 'AndroidOnly', True, '', akey[1:-1]))
+            continue
+        ref = (helper or wkey).removeprefix('playback::').removeprefix('game::')
+        if ref.startswith(('"', '{')):
+            key = ref[1:-1]
+        elif ref in qualified:
+            key = qualified[ref]
+        else:
+            errors.append(f"{prefix}: unknown Windows key '{ref}'")
+            continue
+        if helper:
+            contracts.append(LogicalContract(key[3:], 'WindowsOnly', ref.split('::')[-1] not in optional, key, ''))
+        else:
+            contracts.append(LogicalContract(logical[1:-1], scope, required == 'true', key, android[1:-1]))
+    if not contracts or len(contracts) != int(block[1]):
+        errors.append(f"{prefix}: empty or incorrect kLogicalContracts count ({len(contracts)}/{block[1]})")
+    return contracts, errors
+
+
+def _validate_contracts(contracts: list[LogicalContract], windows: set[str], android: set[str]) -> list[str]:
+    prefix = f"[check_symbols] {SYMBOL_CONTRACTS_PATH.name}"
+    scopes = {'Shared': (True, True), 'WindowsOnly': (True, False), 'AndroidOnly': (False, True)}
+    errors = []
+    seen = set()
+    for c in contracts:
+        if not c.logical.strip() or c.logical in seen:
+            errors.append(f"{prefix}: empty or duplicate logical ID '{c.logical}'")
+        seen.add(c.logical)
+        if scopes.get(c.scope) != (bool(c.win_key), bool(c.android_key)):
+            errors.append(f"{prefix}: {c.logical}: keys inconsistent with scope {c.scope}")
+        # This optional hook binds directly, outside the profile key registry.
+        direct = LogicalContract('client.update', 'Shared', False, 'ClientInstance::$update', 'android.slot.ci_update')
+        if c.win_key and c.win_key not in windows and c != direct:
+            errors.append(f"{prefix}: {c.logical}: unknown Windows key '{c.win_key}'")
+    for key in sorted(windows - {c.win_key for c in contracts}):
+        errors.append(f"{prefix}: missing Windows contract for '{key}'")
+    for key in sorted(android - {c.android_key for c in contracts}):
+        errors.append(f"{prefix}: missing Android contract for '{key}'")
+    return errors
+
+
 def parse_profile_bindings(
     profile_path: pathlib.Path,
     name_to_lit: dict[str, str],
     *,
     active_os: str | None = None,
+    signatures: dict[str, str] | None = None,
 ) -> tuple[set[str], list[str]]:
     errors: list[str] = []
     rel = profile_path.relative_to(ROOT).as_posix() if profile_path.is_relative_to(ROOT) else str(profile_path)
@@ -137,7 +224,7 @@ def parse_profile_bindings(
     elif profile_path.match('win_x64_*.h'):
         platform = 'windows'
     if platform:
-        validated, binding_errors = _validate_arrays(profile_path.name, cleaned, platform)
+        validated, binding_errors = _validate_arrays(profile_path.name, cleaned, platform, signatures)
         errors.extend(binding_errors)
         if platform == "android":
             return validated, errors
@@ -152,9 +239,11 @@ def _valid_rva(value: str) -> bool:
     return bool(number and 0 < int(number[1], 0) < 1 << 64)
 
 
-def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[str], list[str]]:
+def _validate_arrays(filename: str, cleaned: str, platform: str,
+                     signatures: dict[str, str] | None = None) -> tuple[set[str], list[str]]:
     errors: list[str] = []
     keys: set[str] = set()
+    patterns: dict[str, str] = {}
     android = platform == "android"
     if android:
         code = CPP_COMMENT_OR_STR_RE.sub('""', cleaned)
@@ -168,6 +257,7 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
             errors.append(f"[check_symbols] {filename}: require one offline_baseline::kOfflineBaselineFields definition only")
             return keys, errors
         arrays = [("Field", None, "kOfflineBaselineFields", baseline[1])]
+        arrays.extend(m.groups() for m in BINDING_ARRAY_RE.finditer(cleaned) if m[1] != 'Field')
     else:
         arrays = [match.groups() for match in BINDING_ARRAY_RE.finditer(cleaned)]
         for name, value in re.findall(r'\b(\w+Rva)\s*=\s*([^;]*);', cleaned):
@@ -198,6 +288,10 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
                 if key in keys:
                     errors.append(f"{prefix}: duplicate field key '{key}'")
                 keys.add(key)
+                if kind != 'Field':
+                    if _blank_string(value):
+                        errors.append(f"{prefix}: empty binding for '{key}'")
+                    continue
                 offset = UINT_RE.fullmatch(value)
                 if not offset or int(offset[1], 0) >= (1 << 64) - 1:
                     errors.append(f"{prefix}: invalid integer offset for '{key}': {value!r}")
@@ -209,6 +303,8 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
             if not symbol:
                 errors.append(f"{prefix}: empty or invalid binding key: {key!r}")
                 continue
+            if symbol[1] in keys:
+                errors.append(f"{prefix}: duplicate binding key '{symbol[1]}'")
             keys.add(symbol[1])
             if kind == "Signature":
                 pattern = ''.join(re.findall(r'"([^"\n]*)"', value))
@@ -216,6 +312,13 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
                         or not re.fullmatch(r'(?:[0-9A-Fa-f]{2}|\?\??)(?: +(?:[0-9A-Fa-f]{2}|\?\??))*', pattern)
                         or sum('?' not in token for token in pattern.split()) < 4):
                     errors.append(f"{prefix}: empty or malformed signature for '{symbol[1]}'")
+                    continue
+                normalized = ' '.join('??' if t.startswith('?') else t.upper() for t in pattern.split())
+                previous = patterns.setdefault(normalized, symbol[1])
+                if previous != symbol[1]:
+                    errors.append(f"{prefix}: duplicate byte pattern for '{previous}' and '{symbol[1]}'")
+                if signatures is not None and name == 'kSignatures':
+                    signatures[symbol[1]] = normalized
             else:
                 # SymbolBinding uses a module and RVA, with an optional export name.
                 parts = [part.strip() for part in value.split(',')]
@@ -349,7 +452,13 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
                     content = file_path.read_text(encoding="utf-8", errors="ignore")
                     referenced_android_fields.update(re.findall(r'"(android\.[A-Za-z0-9_]+)"', content))
 
+    contracts, contract_errors = parse_symbol_contracts(SYMBOL_CONTRACTS_PATH)
+    errors.extend(contract_errors)
     canonical = set().union(*android_fields.values()) | referenced_android_fields
+    errors.extend(_validate_contracts(contracts, set(name_to_lit.values()), canonical))
+    canonical.update(c.android_key for c in contracts if c.android_key)
+    if not android_fields:
+        errors.append('[check_symbols] no Android profiles for contract validation')
     for path, fields in android_fields.items():
         if len(fields) < 24:
             errors.append(f"[check_symbols] {path.name}: expected at least 24 offline baseline fields, found {len(fields)}")
@@ -445,6 +554,48 @@ def check_build_dir(build_dir: pathlib.Path, profile_path: pathlib.Path) -> tupl
     return [], summary
 
 
+def _signature_offsets(data: bytes, pattern: str) -> list[int]:
+    expression = b''.join(b'.' if token == '??' else re.escape(bytes.fromhex(token))
+                          for token in pattern.split())
+    matcher = re.compile(expression, re.DOTALL)
+    offsets = []
+    start = 0
+    while match := matcher.search(data, start):
+        offsets.append(match.start())
+        start = match.start() + 1  # Include overlapping matches.
+    return offsets
+
+
+def check_binary(binary: pathlib.Path, profile: pathlib.Path) -> tuple[list[str], list[str]]:
+    if not profile.match('win_x64_*.h'):
+        return ['[check_symbols] --binary requires a win_x64_*.h profile'], []
+    names, _, optional, errors = parse_game_symbols()
+    signatures: dict[str, str] = {}
+    _, profile_errors = parse_profile_bindings(profile, names, signatures=signatures)
+    errors.extend(profile_errors)
+    if not signatures:
+        errors.append(f'[check_symbols] {profile.name}: no kSignatures to verify')
+    if errors:
+        return errors, []
+    try:
+        data = binary.read_bytes()
+    except OSError as exc:
+        return [f'[check_symbols] {binary}: {exc}'], []
+    summaries = []
+    for key, pattern in signatures.items():
+        offsets = _signature_offsets(data, pattern)
+        if len(offsets) != 1:
+            positions = ', '.join(hex(offset) for offset in offsets)
+            message = f'[check_symbols] {profile.name}: {key}: {len(offsets)} matches, file offsets: [{positions}]'
+            if key in optional:
+                summaries.append(f'{message} (optional)')
+            else:
+                errors.append(message)
+    if not errors:
+        summaries.append(f'[check_symbols] {profile.name}: binary checks: OK ({len(signatures)} scanned)')
+    return errors, summaries
+
+
 def _resolve_profile_path(raw: str) -> pathlib.Path:
     p = pathlib.Path(raw)
     if p.is_absolute():
@@ -505,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--static",
         action="store_true",
-        help="Run static symbol/signature/profile/callsite checks (default if no build flags are given).",
+        help="Run static symbol/signature/profile/callsite checks (default when no scan is requested).",
     )
     parser.add_argument(
         "--build-dir",
@@ -515,8 +666,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--profile",
         type=str,
-        help="Profile header path (relative to repo root or absolute) corresponding to --build-dir.",
+        help="Profile header path (relative to repo root or absolute) for --build-dir or --binary.",
     )
+    parser.add_argument('--binary', type=pathlib.Path, help='Verify signature uniqueness in a Windows binary.')
     parser.add_argument(
         "--build-root",
         type=str,
@@ -537,10 +689,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_all and not args.all_builds:
         parser.error("--require-all requires --all-builds.")
 
-    if bool(args.build_dir) != bool(args.profile):
-        parser.error("--build-dir and --profile must be provided together.")
+    if bool(args.build_dir or args.binary) != bool(args.profile):
+        parser.error("Pair --profile with --build-dir or --binary.")
 
-    run_static = args.static or args.all_profiles or (not args.build_dir and not args.all_builds)
+    run_static = args.static or args.all_profiles or not (args.build_dir or args.all_builds or args.binary)
     errors: list[str] = []
     summaries: list[str] = []
 
@@ -549,6 +701,11 @@ def main(argv: list[str] | None = None) -> int:
         errors.extend(static_errors)
         if not static_errors:
             summaries.append("[check_symbols] static checks: OK")
+
+    if args.binary:
+        binary_errors, binary_summaries = check_binary(args.binary, _resolve_profile_path(args.profile))
+        errors.extend(binary_errors)
+        summaries.extend(binary_summaries)
 
     if args.build_dir:
         build_errors, summary = check_build_dir(

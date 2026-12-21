@@ -33,6 +33,9 @@ jobs:
       - name: Architecture checks
         run: python3 scripts/check_arch.py
 
+      - name: Symbol contract & profile checks
+        run: python3 scripts/check_symbols.py --static
+
       - id: plan
         shell: python
         env:

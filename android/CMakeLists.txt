@@ -386,8 +386,9 @@ function(_pb_read_manifest_sources OUT_VAR JSON_CONTENT)
 endfunction()
 
 _pb_read_manifest_sources(PLAYBACK_CORE_SOURCES "${playback_sources}" core)
+_pb_read_manifest_sources(PLAYBACK_CORE_ANDROID_SOURCES "${playback_sources}" core_platform android)
 
-add_library(playback_core STATIC ${PLAYBACK_CORE_SOURCES})
+add_library(playback_core STATIC ${PLAYBACK_CORE_SOURCES} ${PLAYBACK_CORE_ANDROID_SOURCES})
 set_target_properties(playback_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(playback_core PUBLIC
     "${PLAYBACK_ROOT}/include"

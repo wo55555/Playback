@@ -86,7 +86,8 @@ FORBIDDEN_SHARED_PLATFORM_MACRO = re.compile(
 )
 CPP_IMPLEMENTATIONS = {'.cpp', '.cc', '.cxx', '.c++', '.C', '.cppm', '.ixx'}
 CPP_FILES = CPP_IMPLEMENTATIONS | {'.h', '.hh', '.hpp', '.hxx', '.inl', '.ipp', '.inc', '.tpp', '.tcc', '.c'}
-SOURCE_GROUPS = ('core', 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android', 'ui_gallery')
+CORE_PLATFORM_GROUPS = {'core_platform.windows': 'windows', 'core_platform.android': 'android'}
+SOURCE_GROUPS = ('core', *CORE_PLATFORM_GROUPS, 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android', 'ui_gallery')
 TEST_GROUPS = ('tests.support', 'tests.unit', 'tests.integration', 'tests.windows_integration', 'tests.android_unit')
 LL_VERSION_CONSTRAINT_RE = re.compile(
     r'^(?:(?P<wildcard>\d+\.\d+)\.\*|>=(?P<lower>\d+\.\d+)\.\d+\s+<(?P<upper>\d+\.\d+\.\d+))$'
@@ -135,18 +136,10 @@ def _load_source_manifest() -> tuple[dict[str, list[str]], list[str]]:
     return groups, errors
 
 
-# Only the no-replace rename and exclusive-create implementation needs native file APIs.
-FILE_PUBLICATION_IMPL = 'src/playback/io/FilePublication.cpp'
-
-
-def _native_file_include(rel: str, line: str) -> bool:
-    return rel == FILE_PUBLICATION_IMPL and line.strip() == '#include <windows.h>'
-
-
 def _scan_core_purity_file(file_path: pathlib.Path, rel: str, errors: list[str]) -> None:
     cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
     for lineno, line in enumerate(cleaned.splitlines(), 1):
-        if FORBIDDEN_CORE_INCLUDES.search(line) and not _native_file_include(rel, line):
+        if FORBIDDEN_CORE_INCLUDES.search(line):
             errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
 
 
@@ -978,14 +971,14 @@ def _check_xmake_mod_wiring(text: str) -> list[str]:
         errors.append('[build-parity] xmake.lua: hardcoded os.projectdir()/bin packaging')
 
     required = {
-        'playback_core': ('core',),
+        'playback_core': ('core', *CORE_PLATFORM_GROUPS),
         'playback_ui': ('ui',),
         'playback': ('editor_ui', 'mod.shared', 'mod.android', 'mod.windows'),
         'playback_unit_tests': ('tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.android_unit'),
         'playback_integration_tests': ('tests.support', 'tests.integration', 'tests.windows_integration'),
         'ui-preview': ('editor_ui', 'ui_gallery'),
     }
-    platforms = {'mod.android': 'android', 'mod.windows': 'windows',
+    platforms = {**CORE_PLATFORM_GROUPS, 'mod.android': 'android', 'mod.windows': 'windows',
                  'tests.android_unit': 'android', 'tests.windows_integration': 'windows'}
     # Count only direct additions in the consuming target's load callback.
     for name, keys in required.items():
@@ -1013,12 +1006,13 @@ def _check_xmake_mod_wiring(text: str) -> list[str]:
 
 def _check_android_mod_wiring(text: str) -> list[str]:
     errors: list[str] = []
-    if re.search(r'''\bmod["']?(?:\s+|\.)["']?windows\b''', text, re.IGNORECASE):
-        errors.append('[build-parity] android/CMakeLists.txt must not reference mod.windows')
+    for group in ('mod', 'core_platform'):
+        if re.search(rf'''\b{group}["']?(?:\s+|\.)["']?windows\b''', text, re.IGNORECASE):
+            errors.append(f'[build-parity] android/CMakeLists.txt must not reference {group}.windows')
 
     # Follow manifest variables through set(...) into each consuming target.
     required = {
-        'playback_core': ('add_library', 'STATIC', {'core'}),
+        'playback_core': ('add_library', 'STATIC', {'core', 'core_platform.android'}),
         'playback_ui': ('add_library', 'STATIC', {'ui'}),
         'playback_android': ('add_library', 'SHARED', {'mod.shared', 'mod.android', 'editor_ui'}),
         'playback_android_unit_tests': ('add_executable', '', {
@@ -1084,6 +1078,10 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
 
     windows = 'src/playback/platform/windows/'
     android = 'src/playback/platform/android/'
+    for key, platform in CORE_PLATFORM_GROUPS.items():
+        for rel in groups.get(key, []):
+            if not rel.startswith(f'src/playback/platform/{platform}/'):
+                errors.append(f'[source-manifest] {key} must not provide {rel}')
     for key in ('core', 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android'):
         forbidden = {'mod.windows': (android,), 'mod.android': (windows,)}.get(key, (windows, android))
         for rel in groups.get(key, []):
@@ -1195,20 +1193,13 @@ def _scan_shared_purity(
             continue
         if rel.startswith('src/playback/core/replay/') and FORBIDDEN_CORE_REPLAY_STATE_INCLUDE.search(line):
             errors.append(f'[core-state-dep] {rel}:{lineno}: forbidden include: {line.strip()}')
-        if _forbidden_shared_include(line, rel, unit_pending) and not _native_file_include(rel, line):
+        if _forbidden_shared_include(line, rel, unit_pending):
             errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
         if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
             # Keep the existing compiler-specific file open, warning pragmas and test paths local.
             following = lines[lineno].strip() if lineno < len(lines) else ''
             if (rel == ANCHOR_TEST and line.strip() == '#ifdef _WIN32'
                     and following == '#define PLAYBACK_OFFLINE_ELF_LOADER'):
-                continue
-            if rel == FILE_PUBLICATION_IMPL and (
-                (line.strip() == '#ifdef _WIN32' and following == '#ifndef NOMINMAX')
-                or (line.strip() == '#if defined(_WIN32)' and following.startswith('bool renameNoReplace('))
-                or (line.strip() == '#elif defined(__ANDROID__) || defined(__unix__)'
-                    and following in ('#include <fcntl.h>', '#ifndef RENAME_NOREPLACE'))
-            ):
                 continue
             if (rel == 'src/playback/exporting/ExportNaming.cpp' and line.strip() == '#if defined(_MSC_VER)'
                     and following == 'std::FILE* file = nullptr;' and lineno + 1 < len(lines)
@@ -1226,7 +1217,7 @@ def _scan_shared_purity(
 
 def check_shared_layer_purity() -> list[str]:
     errors: list[str] = []
-    portability_headers = {'src/playback/utils/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
+    portability_headers = {'src/playback/utils/AbiCompat.h'}
     for directory in ('src/playback', 'include/playback'):
         for path in sorted((ROOT / directory).rglob('*')):
             if path.suffix.lower() not in CPP_FILES or not path.is_file():
