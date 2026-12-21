@@ -461,6 +461,27 @@ struct DetourDepthGuard {
     return true;
 }
 
+inline bool hasInlineSubChunkLayout(AndroidGameAnchors const& a) noexcept {
+    return a.levelChunkSubChunksOff >= 0 && a.subChunkStride > 0 && a.dimensionHeightRangeOff >= 0;
+}
+
+inline bool subChunkAccessReady(AndroidGameAnchors const& a) noexcept {
+    return a.hasLevelChunkGetSubChunkAnchor()
+        && (a.levelChunkGetSubChunkVa ? isCodePtrInImage(a.levelChunkGetSubChunkVa, a) : hasInlineSubChunkLayout(a))
+        && a.hasSubChunkPlaceHolderAnchor()
+        && (isCodePtrInImage(a.subChunkIsPlaceHolderVa, a)
+            || (a.subChunkBlocksOff >= 0 && isCodePtrInImage(a.placeholderBlockLookupVa, a)
+                && isSaneAddr(a.placeholderBlockRegVa) && isSaneAddr(a.placeholderBlockNameVa)));
+}
+
+inline bool subChunkSerializationReady(AndroidGameAnchors const& a) noexcept {
+    // All supported builds expose the direct serializer. Never call a layer callback as SubChunk::serialize.
+    return a.hasSubChunkSerializeAnchor() && isCodePtrInImage(a.subChunkSerializeVa, a)
+        && a.hasPopulateHeightMapAnchor()
+        && (isCodePtrInImage(a.levelChunkPopulateHeightMapVa, a)
+            || (a.levelChunkHeightMapOff >= 0 && hasInlineSubChunkLayout(a)));
+}
+
 struct McStringByteInput {
     void*       vptr;
     uint64_t    cursor;
@@ -510,6 +531,26 @@ template <typename T>
     T val{};
     std::memcpy(&val, static_cast<uint8_t const*>(base) + offset, sizeof(T));
     return val;
+}
+
+struct InlineSubChunk {
+    uint8_t* ptr{};
+    int32_t  index{};
+};
+
+inline InlineSubChunk inlineSubChunk(void* level, int16_t absY, AndroidGameAnchors const& a) noexcept {
+    if (!hasInlineSubChunkLayout(a)) return {};
+    auto* dim = readField<void*>(level, 0x30);
+    if (!isSanePtr(dim)) return {};
+    auto const minY   = readField<int16_t>(dim, a.dimensionHeightRangeOff);
+    auto const relIdx = static_cast<int32_t>(absY) - (static_cast<int32_t>(minY) >> 4);
+    auto*      begin  = readField<uint8_t*>(level, a.levelChunkSubChunksOff);
+    auto*      end    = readField<uint8_t*>(level, a.levelChunkSubChunksOff + 8);
+    if (!isSanePtr(begin) || !isSanePtr(end) || end < begin) return {};
+    auto const stride = static_cast<size_t>(a.subChunkStride);
+    auto const count  = static_cast<size_t>(end - begin) / stride;
+    if (relIdx < 0 || static_cast<size_t>(relIdx) >= count) return {};
+    return {begin + static_cast<size_t>(relIdx) * stride, relIdx};
 }
 
 template <typename T>

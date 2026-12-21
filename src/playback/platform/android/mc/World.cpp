@@ -1292,7 +1292,7 @@ bool persistentChunkCodecReady(AndroidGameRuntime const& rt) {
 }
 bool persistentChunksBound(AndroidGameRuntime const& rt) {
     auto const& a = rt.anchors();
-    return a.hasChunkSerializationAnchors() && detail::isCodePtrInImage(a.subChunkSerializeVa, a)
+    return a.hasChunkSerializationAnchors() && detail::subChunkSerializationReady(a)
         && game::columnStateReady(rt) && rt.hasWorldSnapshotBinding() && persistentChunkCodecReady(rt);
 }
 bool persistentBlockExtractionReady(AndroidGameRuntime const& rt) {
@@ -1316,7 +1316,7 @@ bool columnStateReady(Runtime const& rt) {
     auto const& a = rt.anchors();
     return a.levelChunkLoadStateOff > 0 && (a.levelChunkStateLoadedVal == 11 || a.levelChunkStateLoadedVal == 13)
         && rt.hasChunkSourceBinding() && rt.hasDimensionProfileBinding()
-        && isCodePtrInImage(a.levelChunkGetSubChunkVa, a) && isCodePtrInImage(a.subChunkIsPlaceHolderVa, a);
+        && subChunkAccessReady(a);
 }
 bool itemRegistryReady(Runtime const& rt) {
     using namespace platform::android::detail;
@@ -1406,10 +1406,9 @@ Result<ColumnState> inspect(WorldGuard g, Pin const& pin) {
     bool degraded{};
     auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
     if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
-    auto placeholder = reinterpret_cast<SubChunkBoolFn>(mc::stripTag(a.subChunkIsPlaceHolderVa));
     for (int y = low / 16; y < high / 16; ++y) {
         auto sub = runtime().getLevelChunkSubChunk(ptr, static_cast<int16_t>(y));
-        if (sub && !placeholder(sub)) return ColumnState{true, false, {}};
+        if (sub && !runtime().isSubChunkPlaceHolder(sub)) return ColumnState{true, false, {}};
     }
     return ColumnState{true, true, {}};
 }

@@ -622,9 +622,13 @@ namespace {
     X(dimensionManagerRegisterVa)                                                                                      \
     X(dimensionManagerRegisterFactoryVa)                                                                               \
     X(subChunkSerializeVa)                                                                                             \
+    X(subChunkNetworkBlockWriteCbVa)                                                                                   \
     X(vtableVarIntDataOutput)                                                                                          \
     X(subChunkDeserializeVa)                                                                                           \
     X(subChunkIsPlaceHolderVa)                                                                                         \
+    X(placeholderBlockLookupVa)                                                                                        \
+    X(placeholderBlockRegVa)                                                                                           \
+    X(placeholderBlockNameVa)                                                                                          \
     X(subChunkIsUniformVa)                                                                                             \
     X(levelChunkSerializeBiomesVa)                                                                                     \
     X(levelChunkSerializeBorderBlocksVa)                                                                               \
@@ -691,6 +695,7 @@ namespace {
     X(subChunkBlocksOff)                                                                                               \
     X(subChunkStateOff)                                                                                                \
     X(subChunkAbsoluteIndexOff)                                                                                        \
+    X(levelChunkHeightMapOff)                                                                                          \
     X(levelDimensionMgrPtrOff)                                                                                         \
     X(levelDimensionMgrSubOff)                                                                                         \
     X(dimensionManagerFactoryOff)                                                                                      \
@@ -870,6 +875,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"bgfxOffscreenExportReady\": " << (bgfxOffscreenExportReady() ? "true" : "false") << ",\n";
     os << "  \"exportViewportReady\": " << (exportViewportReady() ? "true" : "false") << ",\n";
     os << "  \"mgSetUiSizeTakesScale\": " << (mgSetUiSizeTakesScale ? "true" : "false") << ",\n";
+    os << "  \"levelChunkSerializeBiomesIsClosure\": " << (levelChunkSerializeBiomesIsClosure ? "true" : "false")
+       << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -1349,6 +1356,7 @@ std::string AndroidGameAnchors::summaryString() const {
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
+    os << " levelChunkSerializeBiomesIsClosure=" << (levelChunkSerializeBiomesIsClosure ? 1 : 0);
     os << " itemInUseTypeHash=0x" << std::hex << itemInUseTypeHash << std::dec;
     PLAYBACK_WORLD_SHORT_SLOTS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_FULL_SLOTS(PLAYBACK_TEXT_INT)

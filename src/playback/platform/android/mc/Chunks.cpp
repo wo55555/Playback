@@ -526,12 +526,38 @@ void* AndroidGameRuntime::getLevelChunkSubChunk(void* levelChunk, int16_t absY) 
         return nullptr;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
-    if (!isCodePtrInImage(a.levelChunkGetSubChunkVa, a)) {
-        return nullptr;
+    if (isCodePtrInImage(a.levelChunkGetSubChunkVa, a)) {
+        void* const sc =
+            reinterpret_cast<LevelChunkGetSubChunkFn>(mc::stripTag(a.levelChunkGetSubChunkVa))(levelChunk, absY);
+        return isSanePtr(sc) ? sc : nullptr;
     }
-    void* const sc =
-        reinterpret_cast<LevelChunkGetSubChunkFn>(mc::stripTag(a.levelChunkGetSubChunkVa))(levelChunk, absY);
-    return isSanePtr(sc) ? sc : nullptr;
+    return a.levelChunkGetSubChunkVa == 0 ? inlineSubChunk(levelChunk, absY, a).ptr : nullptr;
+}
+
+bool AndroidGameRuntime::isSubChunkPlaceHolder(void* subChunk) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(subChunk)) return true;
+    auto const& a = mDetourAnchors;
+    if (isCodePtrInImage(a.subChunkIsPlaceHolderVa, a))
+        return reinterpret_cast<SubChunkBoolFn>(mc::stripTag(a.subChunkIsPlaceHolderVa))(subChunk);
+    if (!isCodePtrInImage(a.placeholderBlockLookupVa, a) || !isSaneAddr(a.placeholderBlockRegVa)
+        || !isSaneAddr(a.placeholderBlockNameVa) || a.subChunkBlocksOff < 0)
+        return true;
+    using PlaceholderLookupFn = void const* (*)(void const*, void const*, uint8_t);
+    using LayerIsUniformFn    = bool (*)(void*, void const*);
+    auto const* blk = reinterpret_cast<PlaceholderLookupFn>(mc::stripTag(a.placeholderBlockLookupVa))(
+        reinterpret_cast<void const*>(a.placeholderBlockRegVa),
+        reinterpret_cast<void const*>(a.placeholderBlockNameVa),
+        1u
+    );
+    if (!isSanePtr(blk)) return true;
+    auto* layer0 = readField<void*>(subChunk, a.subChunkBlocksOff);
+    auto* layer1 = readField<void*>(subChunk, a.subChunkBlocksOff + 8);
+    if (!isSanePtr(layer0)) return true;
+    auto fn0 = reinterpret_cast<LayerIsUniformFn>(resolveInstanceVtableFn(layer0, 2, 0, a));
+    if (!fn0 || !fn0(layer0, blk)) return false;
+    if (!isSanePtr(layer1)) return true;
+    auto fn1 = reinterpret_cast<LayerIsUniformFn>(resolveInstanceVtableFn(layer1, 2, 0, a));
+    return fn1 && fn1(layer1, blk);
 }
 
 uintptr_t AndroidGameRuntime::levelChunkDeserializeSubChunkFn() const noexcept {

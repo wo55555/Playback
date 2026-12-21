@@ -662,18 +662,24 @@ struct AndroidGameAnchors {
 
     // Live SubChunk and LevelChunk serialization (optional)
     uintptr_t subChunkSerializeVa                        = 0;
+    uintptr_t subChunkNetworkBlockWriteCbVa              = 0;
     uintptr_t vtableVarIntDataOutput                     = 0;
     uintptr_t subChunkDeserializeVa                      = 0;
     uintptr_t subChunkIsPlaceHolderVa                    = 0;
+    uintptr_t placeholderBlockLookupVa                   = 0;
+    uintptr_t placeholderBlockRegVa                      = 0;
+    uintptr_t placeholderBlockNameVa                     = 0;
     uintptr_t subChunkIsUniformVa                        = 0;
     int32_t   subChunkBlocksOff                          = -1;
     int32_t   subChunkStateOff                           = -1;
     int32_t   subChunkAbsoluteIndexOff                   = -1;
     uintptr_t levelChunkSerializeBiomesVa                = 0;
+    bool      levelChunkSerializeBiomesIsClosure         = false;
     uintptr_t levelChunkSerializeBorderBlocksVa          = 0;
     uintptr_t levelChunkSerializeBlockEntitiesVa         = 0;
     uintptr_t levelChunkSerializeSubChunkBlockEntitiesVa = 0;
     uintptr_t levelChunkPopulateHeightMapVa              = 0;
+    int32_t   levelChunkHeightMapOff                     = -1;
 
     // ResourcePackRepository anchors (A5.6, optional)
     int       mgGetResourcePackRepoSlot         = -1;
@@ -801,14 +807,29 @@ struct AndroidGameAnchors {
         return itemInUseTypeHash != 0 && itemInUsePayloadOff >= 0 && itemInUseStride > 0 && itemInUseItemOff >= 0
             && itemInUseDurationOff >= 0;
     }
+    [[nodiscard]] bool hasSubChunkSerializeAnchor() const noexcept {
+        return subChunkSerializeVa != 0
+            || (subChunkBlocksOff >= 0 && subChunkAbsoluteIndexOff >= 0 && subChunkNetworkBlockWriteCbVa != 0);
+    }
+    [[nodiscard]] bool hasSubChunkPlaceHolderAnchor() const noexcept {
+        return subChunkIsPlaceHolderVa != 0
+            || (subChunkBlocksOff >= 0 && placeholderBlockLookupVa != 0 && placeholderBlockRegVa != 0
+                && placeholderBlockNameVa != 0);
+    }
+    [[nodiscard]] bool hasLevelChunkGetSubChunkAnchor() const noexcept {
+        return levelChunkGetSubChunkVa != 0 || (levelChunkSubChunksOff >= 0 && subChunkStride > 0);
+    }
+    [[nodiscard]] bool hasPopulateHeightMapAnchor() const noexcept {
+        return levelChunkPopulateHeightMapVa != 0 || levelChunkHeightMapOff >= 0;
+    }
     [[nodiscard]] const char* chunkSerializationError() const noexcept {
-        if (!subChunkSerializeVa) return "subChunkSerialize unresolved";
-        if (!subChunkIsPlaceHolderVa) return "subChunkIsPlaceHolder unresolved";
-        if (!levelChunkGetSubChunkVa) return "levelChunkGetSubChunk unresolved";
+        if (!hasSubChunkSerializeAnchor()) return "subChunkSerialize unresolved";
+        if (!hasSubChunkPlaceHolderAnchor()) return "subChunkIsPlaceHolder unresolved";
+        if (!hasLevelChunkGetSubChunkAnchor()) return "levelChunkGetSubChunk unresolved";
         if (!levelChunkSerializeBiomesVa) return "levelChunkSerializeBiomes unresolved";
         if (!levelChunkSerializeBorderBlocksVa) return "levelChunkSerializeBorderBlocks unresolved";
         if (!levelChunkSerializeBlockEntitiesVa) return "levelChunkSerializeBlockEntities unresolved";
-        if (!levelChunkPopulateHeightMapVa) return "levelChunkPopulateHeightMap unresolved";
+        if (!hasPopulateHeightMapAnchor()) return "levelChunkPopulateHeightMap unresolved";
         if (!vtableVarIntDataOutput) return "VarIntDataOutput vtable unresolved";
         return nullptr;
     }

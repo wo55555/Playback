@@ -207,6 +207,14 @@ constexpr Requirement serialization[] = {
     VA(levelChunkPopulateHeightMapVa),
     VA(vtableVarIntDataOutput)
 };
+constexpr Requirement inlinePlaceholder[] = {
+    VA(placeholderBlockLookupVa), VA(placeholderBlockRegVa), VA(placeholderBlockNameVa), SLOT(subChunkBlocksOff)
+};
+constexpr Requirement inlineSerializer[] = {
+    VA(subChunkNetworkBlockWriteCbVa), SLOT(subChunkBlocksOff), SLOT(subChunkAbsoluteIndexOff)
+};
+constexpr Requirement inlineLookup[] = {SLOT(levelChunkSubChunksOff), REQUIRED(subChunkStride, 1)};
+constexpr Requirement inlineHeightMap[] = {SLOT(levelChunkHeightMapOff)};
 constexpr Requirement dimensions[] = {
     SLOT(levelDimensionMgrPtrOff),
     SLOT(levelDimensionMgrSubOff),
@@ -452,6 +460,44 @@ Anchors policyAnchors() {
     a.levelRuntimeActorMgrOff = a.levelRuntimeActorListOff = a.actorIsAliveSlot = 0;
     a.actorRemovedOff = a.actorTryCreateAddActorPacketSlot = 0;
     return a;
+}
+
+TEST(AndroidAnchorsTest, LegacyChunkSnapshotRequiresEveryInlineComponent) {
+    checkEachRequired(inlinePlaceholder, &Anchors::hasSubChunkPlaceHolderAnchor);
+    checkEachRequired(inlineSerializer, &Anchors::hasSubChunkSerializeAnchor);
+    checkEachRequired(inlineLookup, &Anchors::hasLevelChunkGetSubChunkAnchor);
+    checkEachRequired(inlineHeightMap, &Anchors::hasPopulateHeightMapAnchor);
+
+    auto a = policyAnchors();
+    a.subChunkSerializeVa = a.subChunkIsPlaceHolderVa = 0;
+    a.levelChunkGetSubChunkVa = a.levelChunkPopulateHeightMapVa = 0;
+    a.levelChunkSerializeBiomesIsClosure = true;
+    auto add = [&](auto const& group) {
+        for (auto const& field : group) field.set(a, true);
+    };
+    add(inlinePlaceholder);
+    add(inlineSerializer);
+    add(inlineLookup);
+    add(inlineHeightMap);
+    ASSERT_TRUE(a.hasChunkSerializationAnchors());
+    ASSERT_FALSE(a.worldSnapshotAnchorError());
+    auto dropEach = [&](auto const& group) {
+        for (auto const& field : group) {
+            field.set(a, false);
+            EXPECT_FALSE(a.hasChunkSerializationAnchors()) << field.name;
+            field.set(a, true);
+        }
+    };
+    dropEach(inlinePlaceholder);
+    dropEach(inlineSerializer);
+    dropEach(inlineLookup);
+    dropEach(inlineHeightMap);
+    a.subChunkStride = 0;
+    EXPECT_FALSE(a.hasLevelChunkGetSubChunkAnchor());
+    a.subChunkStride = 1;
+    a.dimensionHeightRangeOff = -1;
+    EXPECT_FALSE(a.hasDimensionProfileAnchors());
+    EXPECT_TRUE(a.worldSnapshotAnchorError() != nullptr);
 }
 
 // Feed the production probe the same predicate results as the client, keeping

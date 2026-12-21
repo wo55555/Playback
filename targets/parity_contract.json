@@ -59,7 +59,7 @@
       "windows_evidence": ["src/playback/platform/windows/mc/World.cpp"],
       "android_evidence": ["src/playback/platform/android/mc/World.cpp", "src/playback/platform/android/mc/WorldSnapshot.cpp"],
       "status": "full_parity",
-      "version_boundaries": ["hasChunkSerializationAnchors", "hasDimensionManagerAnchors"]
+      "version_boundaries": ["hasDimensionManagerAnchors"]
     },
     "followed_hud_and_hands": {
       "windows_evidence": ["src/playback/platform/windows/visuals/ReplayHudHooks.cpp", "src/playback/platform/windows/visuals/ReplayFirstPersonHandHooks.cpp"],
@@ -129,6 +129,7 @@
       "hasBlockRaycastHooks",
       "hasPersistentBlockHooks",
       "hasChunkSourceAnchors",
+      "hasChunkSerializationAnchors",
       "hasChunkDirtyAnchors",
       "hasSubChunkRequestAnchors",
       "hasSubChunkDirectHooks",
@@ -137,11 +138,6 @@
       "hasObserverSkinHudAnchors"
     ],
     "version_boundaries": [
-      {
-        "predicate": "hasChunkSerializationAnchors",
-        "required_from": "1.26.40",
-        "reason": "SubChunk::serialize and LevelChunk::serializeBiomes are LTO-inlined into NetworkChunkPublisher::_sendQueuedChunk lambdas on 1.26.10-1.26.33"
-      },
       {
         "predicate": "hasDimensionManagerAnchors",
         "required_from": "1.26.20",

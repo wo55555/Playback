@@ -79,6 +79,23 @@ def load_policy(path):
 
 def find_exe():
     name = "android_anchor_verify" + (".exe" if os.name == "nt" else "")
+    xmake_dir = ROOT / ".xmake"
+    configured = []
+    if xmake_dir.is_dir():
+        for conf in xmake_dir.rglob("xmake.conf"):
+            try:
+                text = conf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for match in re.finditer(r'\bbuilddir\s*=\s*(?:\[\[(.*?)\]\]|"([^"]*)")', text):
+                raw = match.group(1) if match.group(1) is not None else match.group(2).replace("\\\\", "\\")
+                path = Path(raw)
+                if not path.is_absolute():
+                    path = ROOT / path
+                if path.is_dir():
+                    configured.extend(p for p in path.rglob(name) if p.is_file())
+    if configured:
+        return max(configured, key=lambda p: p.stat().st_mtime_ns)
     candidates = [p for p in (ROOT / "build").rglob(name) if p.is_file()]
     if os.name == "nt":
         candidates.extend(p for p in Path(r"E:\build").glob(f"{ROOT.name}/**/{name}") if p.is_file())

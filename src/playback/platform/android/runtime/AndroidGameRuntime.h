@@ -443,6 +443,7 @@ public:
         bool        resetSkyLight
     ) const noexcept;
     [[nodiscard]] void*     getLevelChunkSubChunk(void* levelChunk, int16_t absY) const noexcept;
+    [[nodiscard]] bool      isSubChunkPlaceHolder(void* subChunk) const noexcept;
     [[nodiscard]] uintptr_t levelChunkDeserializeSubChunkFn() const noexcept;
     [[nodiscard]] uintptr_t levelChunkDeserializeBiomesFn() const noexcept;
     [[nodiscard]] uintptr_t levelChunkDeserializeBorderBlocksFn() const noexcept;

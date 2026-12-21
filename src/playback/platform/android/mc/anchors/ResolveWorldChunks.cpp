@@ -883,6 +883,43 @@ void resolveSubChunkLayout(ResolveContext& ctx) {
             self.step(w);
         }
     }
+    if (out.levelChunkSubChunksOff < 0 && out.subChunkStride <= 0 && out.levelChunkDeserializeSubChunkVa != 0) {
+        auto const [size, ins, count] = ctx.img.getFuncInsns(out.levelChunkDeserializeSubChunkVa);
+        (void)size;
+        ChunkAliases                            self(0);
+        std::array<int32_t, 32>                 fields{};
+        std::array<int32_t, 32>                 strides{};
+        std::set<std::pair<int32_t, int32_t>>   pairs;
+        for (size_t i = 0; ins && i < count; ++i) {
+            auto const w = ins[i];
+            if (auto mz = decMovzW(w & 0x7FFFFFFFu); mz && mz->rd < 31u) {
+                strides[mz->rd] = (mz->imm16 >= 0x38 && mz->imm16 <= 0x90 && (mz->imm16 % 8) == 0)
+                                    ? static_cast<int32_t>(mz->imm16)
+                                    : 0;
+            }
+            if (auto ld = decLdrXUimm(w)) fields[ld->rt] = self.regs[ld->rn] ? ld->off : 0;
+            if (auto ld = decLdpXSigned(w)) fields[ld->rt1] = self.regs[ld->rn] ? ld->off : 0;
+            if (auto mv = decMovXReg(w)) {
+                fields[mv->dst]  = fields[mv->src];
+                strides[mv->dst] = strides[mv->src];
+            }
+            if (arm64decode::isBl(w) || arm64decode::blrReg(w)) {
+                std::fill_n(fields.begin(), 19, 0);
+                std::fill_n(strides.begin(), 19, 0);
+            }
+            if ((w & 0xFF608000u) == 0x9B200000u || (w & 0xFFE08000u) == 0x9B000000u) {
+                int32_t const s1  = strides[(w >> 5) & 31u];
+                int32_t const s2  = strides[(w >> 16) & 31u];
+                int32_t const st  = s2 > 0 ? s2 : s1;
+                auto const    off = fields[(w >> 10) & 31u];
+                if (st > 0 && off >= 0x100 && off <= 0x300) pairs.emplace(off, st);
+            }
+            self.step(w);
+        }
+        if (pairs.size() == 1u) {
+            std::tie(out.levelChunkSubChunksOff, out.subChunkStride) = *pairs.begin();
+        }
+    }
 }
 
 struct ChunkFeatures {
@@ -1033,6 +1070,225 @@ void resolveInlinedSubChunkState(ResolveContext& ctx) {
     }
 }
 
+std::optional<std::pair<uint8_t, uintptr_t>> decAdr(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0x9F000000u) != 0x10000000u) return std::nullopt;
+    uint32_t const immlo = (w >> 29) & 3u;
+    uint32_t const immhi = (w >> 5) & 0x7FFFFu;
+    int64_t const  imm   = signExt((immhi << 2) | immlo, 21);
+    return std::pair{static_cast<uint8_t>(w & 31u), static_cast<uintptr_t>(static_cast<int64_t>(pc) + imm)};
+}
+
+void collectSubChunkNetworkBlockWriteCbs(RuntimeImage const& img, uintptr_t fn, std::set<uintptr_t>& outCbs) {
+    auto const [size, ins, count] = img.getFuncInsns(fn, 2048u);
+    (void)size;
+    if (!ins) return;
+    std::array<uintptr_t, 32> page{};
+    std::array<bool, 32>      hasPage{};
+    std::array<uintptr_t, 32> addr{};
+    std::array<bool, 32>      hasAddr{};
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+        if (auto ad = decAdr(w, pc); ad && ad->first < 31u) {
+            addr[ad->first]    = ad->second;
+            hasAddr[ad->first] = true;
+            hasPage[ad->first] = false;
+            continue;
+        }
+        if (auto ap = decAdrp(w, pc); ap && ap->rd < 31u) {
+            page[ap->rd]    = ap->page;
+            hasPage[ap->rd] = true;
+            hasAddr[ap->rd] = false;
+            continue;
+        }
+        if (auto add = decAddXUimm(w); add && add->rd < 31u) {
+            if (add->rn < 31u && hasPage[add->rn]) {
+                addr[add->rd]    = page[add->rn] + static_cast<uintptr_t>(add->imm);
+                hasAddr[add->rd] = true;
+            } else {
+                hasAddr[add->rd] = false;
+            }
+            hasPage[add->rd] = false;
+            continue;
+        }
+        if (auto mv = decMovXReg(w); mv && mv->dst < 31u) {
+            addr[mv->dst]    = addr[mv->src];
+            hasAddr[mv->dst] = hasAddr[mv->src];
+            page[mv->dst]    = page[mv->src];
+            hasPage[mv->dst] = hasPage[mv->src];
+            continue;
+        }
+        if (arm64decode::isBl(w) || arm64decode::blrReg(w)) {
+            std::fill_n(hasPage.begin(), 19, false);
+            std::fill_n(hasAddr.begin(), 19, false);
+            continue;
+        }
+        // orr w1, wRn, w0, lsl #1 (network storage header: (bitsPerBlock << 1) | 1)
+        if ((w & 0xFFFFFC1Fu) == 0x2A000401u) {
+            bool hasWriteCall = false;
+            for (size_t k = i + 1u; k < count && k <= i + 16u; ++k) {
+                int const slot = virtualSlot(ins, k);
+                if (slot >= 0 && (slot * 8 == 0x80 || slot * 8 == 0x88)) {
+                    hasWriteCall = true;
+                    break;
+                }
+            }
+            if (hasWriteCall) {
+                size_t const lo = i > 16u ? i - 16u : 0u;
+                for (size_t k = i; k-- > lo;) {
+                    uint32_t const wk = ins[k];
+                    uint8_t        rt = 31u;
+                    if ((wk & 0xFFC003E0u) == 0xA90003E0u) { // stp Xt1, Xt2, [sp, #imm]
+                        rt = static_cast<uint8_t>(wk & 31u);
+                    } else if (auto st = decStrXUimm(wk); st && st->rn == 31u) {
+                        rt = st->rt;
+                    }
+                    if (rt < 31u && hasAddr[rt]) {
+                        uintptr_t const cb = img.resolveVeneer(addr[rt]);
+                        if (img.isText(cb) && !img.isPltStub(cb)) {
+                            outCbs.insert(cb);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (decLdrXUimm(w) || decLdrWUimm(w) || decLdrbUimm(w) || decMovzW(w)) {
+            uint8_t const rd = static_cast<uint8_t>(w & 31u);
+            if (rd < 31u) hasPage[rd] = hasAddr[rd] = false;
+        } else if (auto ldp = decLdpXSigned(w)) {
+            if (ldp->rt1 < 31u) hasPage[ldp->rt1] = hasAddr[ldp->rt1] = false;
+            if (ldp->rt2 < 31u) hasPage[ldp->rt2] = hasAddr[ldp->rt2] = false;
+        }
+    }
+}
+
+void resolveInlinedPlaceholderBlock(ResolveContext& ctx) {
+    auto&       out = ctx.out;
+    auto const& img = ctx.img;
+    if (out.subChunkIsPlaceHolderVa != 0 || !out.levelChunkDeserializeSubChunkVa) return;
+    auto const [size, ins, count] = img.getFuncInsns(out.levelChunkDeserializeSubChunkVa, 1024u);
+    (void)size;
+    if (!ins) return;
+
+    std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t, int32_t>> cands;
+    std::array<uintptr_t, 32>                                      page{};
+    std::array<bool, 32>                                           hasPage{};
+    std::array<uintptr_t, 32>                                      addr{};
+    std::array<bool, 32>                                           hasAddr{};
+    bool                                                           w2IsOne = false;
+
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = out.levelChunkDeserializeSubChunkVa + i * 4u;
+        if (auto ap = decAdrp(w, pc); ap && ap->rd < 31u) {
+            page[ap->rd]    = ap->page;
+            hasPage[ap->rd] = true;
+            hasAddr[ap->rd] = false;
+            if (ap->rd == 2u) w2IsOne = false;
+            continue;
+        }
+        if (auto add = decAddXUimm(w); add && add->rd < 31u) {
+            if (add->rn < 31u && hasPage[add->rn]) {
+                addr[add->rd]    = page[add->rn] + static_cast<uintptr_t>(add->imm);
+                hasAddr[add->rd] = true;
+            } else {
+                hasAddr[add->rd] = false;
+            }
+            hasPage[add->rd] = false;
+            if (add->rd == 2u) w2IsOne = false;
+            continue;
+        }
+        if (w == 0x52800022u) { // mov w2, #1
+            w2IsOne    = true;
+            hasPage[2] = hasAddr[2] = false;
+            continue;
+        }
+        if (auto br = decBBl(w, pc); br && br->isBl) {
+            uintptr_t const target = img.resolveVeneer(br->target);
+            if (w2IsOne && hasAddr[0] && hasAddr[1] && ctx.concreteEntry(target)
+                && img.isReadableAddr(addr[0], sizeof(uintptr_t)) && !img.isText(addr[0])
+                && img.isReadableAddr(addr[1], sizeof(uintptr_t)) && !img.isText(addr[1])) {
+                std::array<int32_t, 32> layerOff{};
+                std::set<int32_t>       layerOffs;
+                int                     vt10Calls = 0;
+                for (size_t k = i + 1u; k < count && k <= i + 24u && vt10Calls < 2; ++k) {
+                    uint32_t const wk = ins[k];
+                    if (arm64decode::isBl(wk) || wk == kInsnRet) break;
+                    if (auto mv = decMovXReg(wk); mv && mv->dst < 31u) {
+                        layerOff[mv->dst] = layerOff[mv->src];
+                        continue;
+                    }
+                    if (auto ld = decLdrXUimm(wk); ld && ld->rt < 31u) {
+                        int32_t const objOff = ld->rn < 31u ? layerOff[ld->rn] : 0;
+                        if (ld->off == 0 && objOff > 0) {
+                            // Verify ldr Xfn, [Xvt, #0x10] followed by blr Xfn.
+                            bool matchedVt10 = false;
+                            for (size_t m = k + 1u; m < count && m <= k + 4u; ++m) {
+                                auto const ldFn = decLdrXUimm(ins[m]);
+                                if (!ldFn || ldFn->rn != ld->rt || ldFn->off != 0x10) continue;
+                                for (size_t n = m + 1u; n < count && n <= m + 2u; ++n) {
+                                    auto const call = decBrBlr(ins[n]);
+                                    if (call && call->isBlr && call->rn == ldFn->rt) {
+                                        matchedVt10 = true;
+                                        break;
+                                    }
+                                }
+                                if (matchedVt10) break;
+                            }
+                            if (matchedVt10) {
+                                layerOffs.insert(objOff);
+                                ++vt10Calls;
+                            }
+                        }
+                        if (ld->rn != 29u && ld->rn != 31u && ld->off >= 0x20 && ld->off <= 0x58) {
+                            layerOff[ld->rt] = ld->off;
+                        } else {
+                            layerOff[ld->rt] = 0;
+                        }
+                        continue;
+                    }
+                    if (arm64decode::blrReg(wk)) {
+                        std::fill_n(layerOff.begin(), 19, 0);
+                    }
+                }
+                if (vt10Calls == 2 && layerOffs.size() == 2u) {
+                    int32_t const lo = *layerOffs.begin();
+                    int32_t const hi = *std::next(layerOffs.begin());
+                    if (hi == lo + 8) cands.emplace(target, addr[0], addr[1], lo);
+                }
+            }
+            std::fill_n(hasPage.begin(), 19, false);
+            std::fill_n(hasAddr.begin(), 19, false);
+            w2IsOne = false;
+            continue;
+        }
+        if (arm64decode::blrReg(w)) {
+            std::fill_n(hasPage.begin(), 19, false);
+            std::fill_n(hasAddr.begin(), 19, false);
+            w2IsOne = false;
+        } else if (auto mv = decMovXReg(w); mv && mv->dst < 31u) {
+            addr[mv->dst]    = addr[mv->src];
+            hasAddr[mv->dst] = hasAddr[mv->src];
+            page[mv->dst]    = page[mv->src];
+            hasPage[mv->dst] = hasPage[mv->src];
+            if (mv->dst == 2u) w2IsOne = false;
+        } else if (decLdrXUimm(w) || decLdrWUimm(w) || decLdrbUimm(w) || decMovzW(w)) {
+            uint8_t const rd = static_cast<uint8_t>(w & 31u);
+            if (rd < 31u) {
+                hasPage[rd] = hasAddr[rd] = false;
+                if (rd == 2u) w2IsOne = false;
+            }
+        }
+    }
+    if (cands.size() == 1u) {
+        int32_t blocksOff = -1;
+        std::tie(out.placeholderBlockLookupVa, out.placeholderBlockRegVa, out.placeholderBlockNameVa, blocksOff) =
+            *cands.begin();
+        if (out.subChunkBlocksOff < 0) out.subChunkBlocksOff = blocksOff;
+    }
+}
+
 void resolveSubChunkCodec(ResolveContext& ctx) {
     auto&       out = ctx.out;
     auto const& img = ctx.img;
@@ -1064,6 +1320,8 @@ void resolveSubChunkCodec(ResolveContext& ctx) {
             if (f.size <= 0xc0u && f.calls.count(0x10) && f.pointers.count(out.subChunkBlocksOff))
                 out.subChunkIsUniformVa = next;
         }
+    } else {
+        resolveInlinedPlaceholderBlock(ctx);
     }
     for (auto [reader, off] : readers) {
         for (auto end = reader; end >= img.textRange.start + 4u;) {
@@ -1099,6 +1357,11 @@ void resolveSubChunkCodec(ResolveContext& ctx) {
         }
     } else if (readers.size() == 1u) {
         std::tie(out.subChunkDeserializeVa, out.subChunkAbsoluteIndexOff) = *readers.begin();
+    }
+    if (out.subChunkSerializeVa != 0) {
+        std::set<uintptr_t> netCbs;
+        collectSubChunkNetworkBlockWriteCbs(img, out.subChunkSerializeVa, netCbs);
+        if (netCbs.size() == 1u) out.subChunkNetworkBlockWriteCbVa = *netCbs.begin();
     }
 }
 
@@ -1214,6 +1477,59 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
         out.levelChunkBlockEntitiesOff = listHead - 0x18;
         auto const next                = img.funcBounds(out.levelChunkSerializeBlockEntitiesVa).second;
         if (ctx.concreteEntry(next) && features(next).calls.count(0x18)) otherCalls.insert(next);
+    } else if (sequences.empty()) {
+        // Pre-1.26.40 builds inline LevelChunk::serializeBiomes into the NetworkChunkPublisher lambda
+        // closure ($_1) and call serializeBorderBlocks -> serializeBlockEntities directly in _sendQueuedChunk.
+        std::set<uintptr_t>                                   biomesClosures;
+        std::set<std::tuple<uintptr_t, uintptr_t, int32_t>>   borderEntityPairs;
+        for (auto fn : publishers) {
+            if (!ctx.concreteEntry(fn)) continue;
+            auto const& f = features(fn);
+            if (f.size >= 0x80u && f.size <= 0x300u && !f.version9 && f.biomeSize && f.limit255 && f.calls.count(0x30)
+                && (f.calls.count(0x80) || f.calls.count(0x88))) {
+                auto const [csz, cins, ccnt] = img.getFuncInsns(fn, 256u);
+                (void)csz;
+                bool loadsCapture = false;
+                bool tailWrite50  = false;
+                for (size_t i = 0; cins && i < ccnt; ++i) {
+                    if (auto ld = decLdrXUimm(cins[i]); ld && ld->rn == 0u && ld->off == 8) loadsCapture = true;
+                    if (auto br = decBrBlr(cins[i]); br && !br->isBlr && virtualSlot(cins, i) * 8 == 0x50)
+                        tailWrite50 = true;
+                }
+                if (loadsCapture && tailWrite50) biomesClosures.insert(fn);
+            }
+            auto const calls = chunkCalls(img, fn);
+            for (size_t j = 0; j + 1u < calls.size(); ++j) {
+                auto const& border = features(calls[j].target);
+                if (!border.calls.count(0x30) || !border.limit256) continue;
+                auto const [ins, count] = img.getInsns(calls[j].pc + 4u, 3u);
+                bool testsResult        = false;
+                for (size_t n = 0; n < count; ++n) {
+                    if ((ins[n] & 0x7EF8001Fu) == 0x36000000u || (ins[n] & 0x7E00001Fu) == 0x34000000u)
+                        testsResult = true;
+                }
+                if (!testsResult) continue;
+                for (size_t k = j + 1u; k <= j + 4u && k < calls.size(); ++k) {
+                    if (calls[k].pc - calls[j].pc > 0x240u) break;
+                    auto const& entities = features(calls[k].target);
+                    if (!entities.calls.count(0x18)) continue;
+                    for (auto head : entities.listHeads) {
+                        borderEntityPairs.emplace(calls[j].target, calls[k].target, head);
+                    }
+                }
+            }
+        }
+        if (biomesClosures.size() == 1u) {
+            out.levelChunkSerializeBiomesVa        = *biomesClosures.begin();
+            out.levelChunkSerializeBiomesIsClosure = true;
+        }
+        if (borderEntityPairs.size() == 1u) {
+            std::tie(out.levelChunkSerializeBorderBlocksVa, out.levelChunkSerializeBlockEntitiesVa, listHead) =
+                *borderEntityPairs.begin();
+            out.levelChunkBlockEntitiesOff = listHead - 0x18;
+            auto const next                = img.funcBounds(out.levelChunkSerializeBlockEntitiesVa).second;
+            if (ctx.concreteEntry(next) && features(next).calls.count(0x18)) otherCalls.insert(next);
+        }
     }
     auto const matchesPopulate = [&](ChunkFeatures const& f) {
         return f.pointers.count(0x30) && f.pointers.count(out.levelChunkSubChunksOff)
@@ -1237,6 +1553,61 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
     }
     if (partial.size() == 1u) out.levelChunkSerializeSubChunkBlockEntitiesVa = *partial.begin();
     if (populate.size() == 1u) out.levelChunkPopulateHeightMapVa = *populate.begin();
+    if (out.levelChunkPopulateHeightMapVa == 0 && out.levelChunkSerializeSubChunkBlockEntitiesVa != 0) {
+        std::set<uintptr_t> partialCallers;
+        for (auto const& [target, hits] : img.findBranchCallersBatch({out.levelChunkSerializeSubChunkBlockEntitiesVa})) {
+            (void)target;
+            for (auto const& hit : hits) {
+                if (!hit.isBl) continue;
+                uintptr_t const cfn = img.funcBounds(hit.pc).first;
+                if (ctx.concreteEntry(cfn)) partialCallers.insert(cfn);
+            }
+        }
+        std::set<int32_t> heightMapOffs;
+        for (auto cfn : partialCallers) {
+            auto const [csz, cins, ccnt] = img.getFuncInsns(cfn, 4096u);
+            (void)csz;
+            for (size_t i = 0; cins && i < ccnt; ++i) {
+                uint32_t const w = cins[i];
+                // Second plane heightmap load: ldrh wt, [xBase, #0x200]
+                if ((w & 0xFFC00000u) != 0x79400000u || ((w >> 10) & 0xFFFu) * 2u != 0x200u) continue;
+                bool hasSxth = false;
+                bool hasCmpF = false;
+                for (size_t k = i + 1u; k < ccnt && k <= i + 6u; ++k) {
+                    if ((cins[k] & 0xFFFFFC00u) == 0x13003C00u) hasSxth = true;
+                    // Compare full imm12 (Arm64Decode::decCmpWImm masks out imm12 with 0xFFC0001F).
+                    if ((cins[k] & 0xFFFFFC1Fu) == (0x7100001Fu | (0xFu << 10))) hasCmpF = true;
+                }
+                if (!hasSxth || !hasCmpF) continue;
+                uint8_t      cur = static_cast<uint8_t>((w >> 5) & 31u);
+                size_t const lo  = i > 48u ? i - 48u : 0u;
+                for (size_t k = i; k-- > lo;) {
+                    uint32_t const wk = cins[k];
+                    if (arm64decode::isBl(wk) || arm64decode::blrReg(wk) || wk == kInsnRet) break;
+                    if (auto mv = decMovXReg(wk); mv && mv->dst == cur) {
+                        cur = mv->src;
+                        continue;
+                    }
+                    if (auto add = decAddXUimm(wk); add && add->rd == cur) {
+                        if (add->rn == cur) continue;
+                        if (add->rn != 29u && add->rn != 31u && add->imm >= 0x400 && add->imm <= 0x1800
+                            && (add->imm & 1) == 0) {
+                            heightMapOffs.insert(add->imm);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (heightMapOffs.size() == 1u) out.levelChunkHeightMapOff = *heightMapOffs.begin();
+    }
+    if (out.subChunkNetworkBlockWriteCbVa == 0) {
+        std::set<uintptr_t> netCbs;
+        for (auto fn : publishers) {
+            if (ctx.concreteEntry(fn) && features(fn).version9) collectSubChunkNetworkBlockWriteCbs(img, fn, netCbs);
+        }
+        if (netCbs.size() == 1u) out.subChunkNetworkBlockWriteCbVa = *netCbs.begin();
+    }
 }
 
 } // namespace

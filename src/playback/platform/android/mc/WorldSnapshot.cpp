@@ -37,6 +37,34 @@ snapshotChunk(void* ci, AndroidGameAnchors const& a, int32_t dim, int32_t x, int
     return fetch ? fetch(source, &pos) : AndroidGameRuntime::RawSharedPtr{};
 }
 
+void populateInlineHeightMaps(
+    void* level, int16_t absY, AndroidGameAnchors const& a, core::protocol::SubChunkEntryData& entry
+) {
+    auto const sub = inlineSubChunk(level, absY, a);
+    if (!sub.ptr || a.levelChunkHeightMapOff < 0) return;
+    auto const base = static_cast<uint16_t>(sub.index << 4);
+    auto const* mainSrc = reinterpret_cast<uint16_t const*>(static_cast<uint8_t const*>(level) + a.levelChunkHeightMapOff);
+    using Heights = std::array<int8_t, 256>;
+    auto convert = [base](uint16_t const* src, Heights& bytes) -> uint8_t {
+        bool allAbove = true, allBelow = true;
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            auto const h = static_cast<int16_t>(static_cast<uint16_t>(src[i] - base));
+            allAbove     = allAbove && h > 15;
+            allBelow     = allBelow && h < 0;
+            bytes[i]     = static_cast<int8_t>(std::clamp<int>(h, -1, 16));
+        }
+        return allAbove ? 2 : (allBelow ? 3 : 1);
+    };
+    Heights main{}, render{};
+    entry.heightMapType       = convert(mainSrc, main);
+    entry.renderHeightMapType = convert(mainSrc + 256, render);
+    if (entry.heightMapType == 1) entry.heightMapData.emplace(main);
+    if (entry.renderHeightMapType == 1) {
+        if (render == main) entry.renderHeightMapType = 4;
+        else entry.renderHeightMapData.emplace(render);
+    }
+}
+
 struct SnapshotOutput {
     McBinaryStream     stream{};
     McVarIntDataOutput output;
@@ -73,10 +101,17 @@ std::optional<game::Packet> AndroidGameRuntime::serializeLiveLevelChunkPacket(in
         || !isCodePtrInImage(a.levelChunkSerializeBorderBlocksVa, a))
         return {};
     SnapshotOutput out(a, mcDeleteFn());
-    reinterpret_cast<LevelChunkSerializeBiomesFn>(mc::stripTag(a.levelChunkSerializeBiomesVa))(
-        chunk.sp.ptr,
-        &out.output
-    );
+    auto serializeBiomes = reinterpret_cast<LevelChunkSerializeBiomesFn>(mc::stripTag(a.levelChunkSerializeBiomesVa));
+    if (a.levelChunkSerializeBiomesIsClosure) {
+        // The pre-1.26.40 closure reads the captured LevelChunk* at +8.
+        struct BiomesClosure {
+            void* vptr;
+            void* chunk;
+        } closure{nullptr, chunk.sp.ptr};
+        serializeBiomes(&closure, &out.output);
+    } else {
+        serializeBiomes(chunk.sp.ptr, &out.output);
+    }
     bool borders =
         reinterpret_cast<LevelChunkSerializeBorderBlocksFn>(mc::stripTag(a.levelChunkSerializeBorderBlocksVa))(
             chunk.sp.ptr,
@@ -112,9 +147,7 @@ std::optional<game::Packet> AndroidGameRuntime::serializeLiveLevelChunkPacket(in
 std::vector<game::Packet> AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t z) const {
     if (!isOnGameThread() || !hasWorldSnapshotBinding() || !mcDeleteFn()) return {};
     auto const& a = mDetourAnchors;
-    if (!isCodePtrInImage(a.subChunkIsPlaceHolderVa, a) || !isCodePtrInImage(a.subChunkSerializeVa, a)
-        || !isCodePtrInImage(a.levelChunkPopulateHeightMapVa, a) || !isCodePtrInImage(a.levelChunkGetSubChunkVa, a))
-        return {};
+    if (!subChunkAccessReady(a) || !subChunkSerializationReady(a)) return {};
     ScopedMcSharedPtr chunk(snapshotChunk(mClientInstance.load(), a, dim, x, z));
     auto*             level = chunk.sp.ptr;
     if (!isSanePtr(level)) return {};
@@ -132,7 +165,7 @@ std::vector<game::Packet> AndroidGameRuntime::serializeLiveSubChunkPackets(int32
     for (int32_t y = first; y < end; ++y) {
         auto  absY = static_cast<int16_t>(y);
         auto* sub  = getLevelChunkSubChunk(level, absY);
-        if (!sub || reinterpret_cast<SubChunkBoolFn>(mc::stripTag(a.subChunkIsPlaceHolderVa))(sub)) continue;
+        if (!sub || isSubChunkPlaceHolder(sub)) continue;
         SnapshotOutput out(a, mcDeleteFn());
         reinterpret_cast<SubChunkSerializeFn>(mc::stripTag(a.subChunkSerializeVa))(sub, &out.output, true);
         if (serializeEntities) {
@@ -150,6 +183,10 @@ std::vector<game::Packet> AndroidGameRuntime::serializeLiveSubChunkPackets(int32
         entry.result             = core::protocol::kSubChunkResultSuccess;
         entry.serializedSubChunk = out.take();
         if (entry.serializedSubChunk->empty()) return {};
+        if (!isCodePtrInImage(a.levelChunkPopulateHeightMapVa, a)) {
+            populateInlineHeightMaps(level, absY, a, entry);
+            continue;
+        }
         SubChunkHeightMapBuffer maps{};
         reinterpret_cast<LevelChunkPopulateHeightMapFn>(mc::stripTag(a.levelChunkPopulateHeightMapVa))(
             level,
