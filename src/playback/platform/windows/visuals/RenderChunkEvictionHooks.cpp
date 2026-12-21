@@ -244,6 +244,8 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, bool, A3
     static auto identifier() { return &GeomT::endRebuild; }
 
     void detour(A0 builder, A1 bufferResourceService, bool isBuilding, A3 renderMetadata, bool useSplitStream) {
+        auto lease = renderChunkEvictionGroup().tryEnter();
+        if (!lease) return this->origin(builder, bufferResourceService, isBuilding, renderMetadata, useSplitStream);
         bool const  active       = isReplayWorldEnvActive();
         bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
         float const preReadyTime = this->mReadyTime;
@@ -270,6 +272,12 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, bool, bo
         A4   renderMetadata,
         bool useSplitStream
     ) {
+        auto lease = renderChunkEvictionGroup().tryEnter();
+        if (!lease) {
+            return this->origin(
+                builder, bufferResourceService, isBuilding, alreadyHadGeometry, renderMetadata, useSplitStream
+            );
+        }
         bool const  active       = isReplayWorldEnvActive();
         bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
         float const preReadyTime = this->mReadyTime;
@@ -298,6 +306,18 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, A2, bool
         A5   renderMetadata,
         bool useSplitStream
     ) {
+        auto lease = renderChunkEvictionGroup().tryEnter();
+        if (!lease) {
+            return this->origin(
+                builder,
+                bufferResourceService,
+                streamPlanRegistry,
+                isBuilding,
+                alreadyHadGeometry,
+                renderMetadata,
+                useSplitStream
+            );
+        }
         bool const  active       = isReplayWorldEnvActive();
         bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
         float const preReadyTime = this->mReadyTime;
@@ -322,6 +342,8 @@ struct RenderChunkInstancedPromoteSigHook
     }
 
     static bool detour(void* instanced) {
+        auto lease = renderChunkEvictionGroup().tryEnter();
+        if (!lease) return RenderChunkInstancedPromoteSigHook::origin(instanced);
         bool const promoted = RenderChunkInstancedPromoteSigHook::origin(instanced);
         gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
         if (isReplayWorldEnvActive()) {
@@ -337,6 +359,8 @@ struct RenderChunkInstancedPromoteDirectHook
     static auto identifier() { return &InstT::promoteSortedGeometry; }
 
     void detour() {
+        auto lease = renderChunkEvictionGroup().tryEnter();
+        if (!lease) return this->origin();
         this->origin();
         gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
         if (isReplayWorldEnvActive()) {

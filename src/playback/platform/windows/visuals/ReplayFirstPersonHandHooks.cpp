@@ -72,6 +72,8 @@ namespace playback::visuals {
 
 namespace {
 
+game::HookGroup& handHooks();
+
 constexpr int64_t MaxCatchUpTicks = 8;
 
 thread_local int gPassDepth = 0;
@@ -350,6 +352,8 @@ private:
 };
 
 LL_TYPE_INSTANCE_HOOK(HandGameTypeHook, ll::memory::HookPriority::High, Player, &Player::getPlayerGameType, GameType) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin();
     if (gPassDepth > 0 && isLocalPlayer()) {
         auto* subject = subjectPlayer();
         if (subject && subject != this) {
@@ -489,6 +493,8 @@ LL_TYPE_INSTANCE_HOOK(
     ScreenContext& screenContext,
     Player&        player
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(screenContext, player);
     auto* subject = player.isLocalPlayer() ? subjectPlayer() : nullptr;
     if (!subject) {
         origin(screenContext, player);
@@ -618,7 +624,10 @@ struct HandShowHook
 : game::MemberHookBase<HandShowHook<ScreenT>, ScreenT, ll::memory::HookPriority::High, bool() const> {
     static auto identifier() { return &ScreenT::_showHand; }
 
-    bool detour() const { return this->origin() || hasSubjectPlayer(); }
+    bool detour() const {
+        auto lease = handHooks().tryEnter();
+        return this->origin() || (lease && hasSubjectPlayer());
+    }
 };
 
 template <typename T = ItemInHandRenderer>
@@ -630,6 +639,8 @@ struct HandRenderFirstPersonLegacyHook : game::MemberHookBase<
     static auto identifier() { return &T::renderFirstPerson; }
 
     void detour(BaseActorRenderContext& context, ItemContextFlags itemFlags) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, itemFlags);
         withRenderFirstPerson(*this, context, false, [&] { this->origin(context, itemFlags); });
     }
 };
@@ -643,6 +654,8 @@ struct HandRenderFirstPersonModernHook : game::MemberHookBase<
     static auto identifier() { return &T::renderFirstPerson; }
 
     void detour(BaseActorRenderContext& context, Matrix const& prevProj, ItemContextFlags itemFlags) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, prevProj, itemFlags);
         withRenderFirstPerson(*this, context, true, [&] { this->origin(context, prevProj, itemFlags); });
     }
 };
@@ -653,6 +666,8 @@ struct HandHandsHook
     static auto identifier() { return &T::_renderFirstPersonHandsAndAttachables; }
 
     void detour(BaseActorRenderContext& context, Player& player) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player);
         auto& target = handPlayer(player);
         withObserverHandRenderer(context, target, [&] { this->origin(context, target); });
     }
@@ -668,6 +683,8 @@ struct HandMainHandHook : game::MemberHookBase<
 
     void
     detour(BaseActorRenderContext& context, Player& player, float inverseArmHeight, float attackValue, float unknown) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player, inverseArmHeight, attackValue, unknown);
         this->origin(context, handPlayer(player), inverseArmHeight, attackValue, unknown);
     }
 };
@@ -681,6 +698,8 @@ struct HandOffhandHook : game::MemberHookBase<
     static auto identifier() { return &T::_renderItemInOffhand; }
 
     void detour(BaseActorRenderContext& context, Player& player, float a, float b, float c) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player, a, b, c);
         this->origin(context, handPlayer(player), a, b, c);
     }
 };
@@ -690,7 +709,11 @@ struct HandShouldRenderOffhandHook
 : game::MemberHookBase<HandShouldRenderOffhandHook<T>, T, ll::memory::HookPriority::High, bool(Player&) const> {
     static auto identifier() { return &T::_shouldRenderOffhandItem; }
 
-    bool detour(Player& player) const { return this->origin(handPlayer(player)); }
+    bool detour(Player& player) const {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(player);
+        return this->origin(handPlayer(player));
+    }
 };
 
 template <typename T = ItemInHandRenderer>
@@ -702,6 +725,8 @@ struct HandMainhandItemHook : game::MemberHookBase<
     static auto identifier() { return &T::renderMainhandItem; }
 
     void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player, itemFlags);
         this->origin(context, handPlayer(player), itemFlags);
     }
 };
@@ -715,6 +740,8 @@ struct HandOffhandItemLegacyHook : game::MemberHookBase<
     static auto identifier() { return &T::renderOffhandItem; }
 
     void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player, itemFlags);
         this->origin(context, handPlayer(player), itemFlags);
     }
 };
@@ -728,6 +755,8 @@ struct HandOffhandItemModernHook : game::MemberHookBase<
     static auto identifier() { return &T::renderOffhandItem; }
 
     void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(context, player, itemFlags);
         auto& target = handPlayer(player);
         withObserverHandRenderer(context, target, [&] { this->origin(context, target, itemFlags); });
     }
@@ -743,6 +772,8 @@ LL_TYPE_INSTANCE_HOOK(
     Player&                 player,
     bool                    inOffhand
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(context, player, inOffhand);
     origin(context, handPlayer(player), inOffhand);
 }
 
@@ -802,6 +833,8 @@ LL_TYPE_INSTANCE_HOOK(
     ::Matrix& view,
     float     alpha
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(view, alpha);
     auto* subject = isReplaySubjectViewDriven() ? subjectPlayer() : nullptr;
     auto  client  = subject ? playback::game::clientInstance() : nullptr;
     auto* local   = client ? client->getLocalPlayer() : nullptr;
@@ -843,6 +876,8 @@ LL_TYPE_INSTANCE_HOOK(
     LevelRenderer& levelRenderer,
     Actor&         cameraEntity
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(screenContext, levelRenderer, cameraEntity);
     ScopedOverlayCameraTarget guard;
     origin(screenContext, levelRenderer, cameraEntity);
 }
@@ -855,6 +890,8 @@ LL_TYPE_INSTANCE_HOOK(
     bool,
     LevelRenderer& levelRenderer
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(levelRenderer);
     ScopedOverlayCameraTarget guard;
     return origin(levelRenderer);
 }
@@ -868,6 +905,8 @@ LL_TYPE_INSTANCE_HOOK(
     &ClientInstance::$getCameraTargetActor,
     Actor*
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin();
     auto* actor = origin();
     if (!actor || !actor->isPlayer() || !static_cast<Player*>(actor)->isLocalPlayer()) return actor;
     auto* subject = subjectPlayer();
@@ -901,6 +940,8 @@ LL_TYPE_INSTANCE_HOOK(
     UIControl&                owner,
     int                       pass
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(renderContext, client, owner, pass);
     // The fill uses the vignette control size.
     auto const  size              = owner.mSize.get();
     float const w                 = size.x;
@@ -939,11 +980,15 @@ LL_TYPE_STATIC_HOOK(
     void,
     IClientInstance& client
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(client);
     if (isReplayFirstPersonHandsInstalled() && isReplaySubjectFollowed()) return;
     origin(client);
 }
 
 LL_TYPE_INSTANCE_HOOK(PlayerIsScopingHook, ll::memory::HookPriority::High, Player, &Player::isScoping, bool) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin();
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
     auto* subject = subjectPlayer();
@@ -1009,7 +1054,8 @@ LL_TYPE_INSTANCE_HOOK(
     &VanillaCameraAPI::$tryGetPortalData,
     std::optional<IVanillaCameraAPI::PortalData>
 ) {
-    if (!isReplayFirstPersonHandsInstalled()) return origin();
+    auto lease = handHooks().tryEnter();
+    if (!lease || !isReplayFirstPersonHandsInstalled()) return origin();
     auto       data   = origin();
     auto const sample = sampleReplaySubjectNausea();
     if (!sample) {
@@ -1084,6 +1130,8 @@ LL_TYPE_STATIC_HOOK(
     Actor const& actor,
     float        alpha
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(actor, alpha);
     if (gOverlaySample && &actor == gOverlayLocal) {
         if (auto* subject = subjectPlayer()) return origin(*subject, alpha);
     }
@@ -1104,6 +1152,8 @@ struct ScopedOverlaySample {
 
 // The flame quads call Actor::isOnFire on the camera actor. The observer is never burning; the subject is.
 LL_TYPE_INSTANCE_HOOK(OverlayOnFireHook, ll::memory::HookPriority::High, Actor, &Actor::$isOnFire, bool) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin();
     if (gOverlaySample && this == gOverlayLocal) {
         if (auto* subject = subjectPlayer(); subject && static_cast<Actor*>(subject) != this)
             return game::compat::isActorOnFire(*subject);
@@ -1121,6 +1171,8 @@ LL_TYPE_INSTANCE_HOOK(
     ScreenContext& screenContext,
     LevelRenderer& levelRenderer
 ) {
+    auto lease = handHooks().tryEnter();
+    if (!lease) return origin(screenContext, levelRenderer);
     bool const firstPerson = (isReplaySubjectFollowed() || isReplaySubjectHiddenFor(SubjectHideReason::Export))
                           && !isReplaySubjectThirdPerson();
     auto* subject = firstPerson && isReplayFirstPersonHandsInstalled() ? replayHiddenActorInScope() : nullptr;
@@ -1158,10 +1210,8 @@ bool isReplayNauseaDistortionActive() {
 
 namespace {
 
-bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
-    static std::mutex      mutex;
-    static uint8_t         owners = 0;
-    static game::HookGroup hooks  = [] {
+game::HookGroup& handHooks() {
+    static game::HookGroup hooks = [] {
         std::vector<game::HookSlot> slots{
             game::makeHookSlot<HandGameTypeHook>("gameType"),
             game::makeHookSlot<HandItemInHandHook>("itemInHand"),
@@ -1197,6 +1247,13 @@ bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
         }
         return game::HookGroup{std::move(slots)};
     }();
+    return hooks;
+}
+
+bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
+    static std::mutex mutex;
+    static uint8_t    owners = 0;
+    auto&             hooks  = handHooks();
 
     std::lock_guard lock(mutex);
     if (!enable) {

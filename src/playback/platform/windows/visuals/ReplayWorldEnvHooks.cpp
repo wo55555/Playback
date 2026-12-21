@@ -43,6 +43,9 @@ namespace playback::visuals {
 
 namespace {
 
+game::HookGroup& envHooks();
+game::HookGroup& solidSkyHooks();
+
 namespace weather_helpers_fallback {
 
 template <typename... Args>
@@ -146,6 +149,8 @@ LL_TYPE_INSTANCE_HOOK(
     int   time,
     float a
 ) {
+    auto lease = envHooks().tryEnter();
+    if (!lease) return origin(time, a);
     int   whole = time;
     float frac  = a;
     if (resolveReplayTimeOfDay(whole, frac)) {
@@ -160,8 +165,9 @@ struct WeatherTickHook : game::MemberHookBase<WeatherTickHook<T>, T, ll::memory:
     static auto identifier() { return &T::tick; }
 
     void detour() {
+        auto lease = envHooks().tryEnter();
         this->origin();
-        if (!isReplayWorldEnvActive()) return;
+        if (!lease || !isReplayWorldEnvActive()) return;
         auto const mode = activeWeatherMode();
         if (mode == ReplayWeatherMode::Recorded) return;
         pinWeatherLevels(*this, mode);
@@ -174,8 +180,9 @@ struct DimensionTickHook : game::MemberHookBase<DimensionTickHook<T>, T, ll::mem
     static auto identifier() { return &T::$tick; }
 
     void detour() {
+        auto lease = envHooks().tryEnter();
         this->origin();
-        if (!isReplayWorldEnvActive()) return;
+        if (!lease || !isReplayWorldEnvActive()) return;
         auto const mode = activeWeatherMode();
         if (mode == ReplayWeatherMode::Recorded) return;
         if (!this->mHasWeather || this->mWeather.get() == nullptr) return;
@@ -190,6 +197,8 @@ struct WeatherRainLevelHook
     static auto identifier() { return &T::getRainLevel; }
 
     float detour(float a) const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin(a);
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
                 return levels->rain;
@@ -205,6 +214,8 @@ struct WeatherLightningLevelHook
     static auto identifier() { return &T::getLightningLevel; }
 
     float detour(float a) const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin(a);
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
                 return levels->lightning;
@@ -220,6 +231,8 @@ struct WeatherIsRainingHook
     static auto identifier() { return &T::isRaining; }
 
     bool detour() const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin();
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
                 return levels->isRaining;
@@ -235,6 +248,8 @@ struct WeatherIsLightningHook
     static auto identifier() { return &T::isLightning; }
 
     bool detour() const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin();
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
                 return levels->isLightning;
@@ -253,6 +268,8 @@ struct BiomeCanHaveSnowfallHook : game::MemberHookBase<
     static auto identifier() { return &T::canHaveSnowfall; }
 
     bool detour(::BlockSource const& region, ::BlockPos const& pos) const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin(region, pos);
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode());
                 levels && levels->forceSnow) {
@@ -271,6 +288,8 @@ struct WeatherShouldSnowHook : game::StaticHookBase<
     static auto identifier() { return weather_helpers_probe::resolveShouldSnowFn<RegionT, PosT>(); }
 
     static bool detour(RegionT& region, PosT const& pos) {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return WeatherShouldSnowHook::origin(region, pos);
         if (isReplayWorldEnvActive()) {
             if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode());
                 levels && levels->forceSnow) {
@@ -291,6 +310,8 @@ struct LevelRendererCameraDoRainUpdateHook : game::MemberHookBase<
     static auto identifier() { return &T::doRainUpdate; }
 
     ::LevelRendererCamera::RainState detour() {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin();
         return runRainUpdateWithOverride(*this, [&] { return this->origin(); });
     }
 };
@@ -304,6 +325,8 @@ struct LevelRendererCameraCalcRainStateHook : game::MemberHookBase<
     static auto identifier() { return &T::calcRainState; }
 
     ::LevelRendererCamera::RainState detour(::Vec3 const& rainPos) const {
+        auto lease = envHooks().tryEnter();
+        if (!lease) return this->origin(rainPos);
         return runRainUpdateWithOverride(*this, [&] { return this->origin(rainPos); });
     }
 };
@@ -316,6 +339,8 @@ LL_STATIC_HOOK(
     ::BlockSource&    region,
     ::BlockPos const& pos
 ) {
+    auto lease = envHooks().tryEnter();
+    if (!lease) return origin(region, pos);
     if (isReplayWorldEnvActive() && activeWeatherMode() == ReplayWeatherMode::Snow) {
         if (auto* chunk = region.getChunkAt(pos)) {
             return resolveTopRainBlockPos(region, *chunk, pos);
@@ -332,7 +357,8 @@ LL_TYPE_INSTANCE_HOOK(
     ::Biome const&,
     ::BlockPos const& pos
 ) {
-    if (!isInTickRain()) [[likely]]
+    auto lease = envHooks().tryEnter();
+    if (!lease || !isInTickRain()) [[likely]]
         return origin(pos);
     auto const& biome = origin(pos);
     if (!biome.mRain) {
@@ -352,7 +378,8 @@ LL_TYPE_INSTANCE_HOOK(
     ::BlockSource const& region,
     ::BlockPos const&    pos
 ) {
-    if (!isInTickRain()) [[likely]]
+    auto lease = envHooks().tryEnter();
+    if (!lease || !isInTickRain()) [[likely]]
         return origin(region, pos);
     auto const mode = activeWeatherMode();
     if (mode == ReplayWeatherMode::Snow) return 0.0f;
@@ -368,7 +395,8 @@ LL_TYPE_INSTANCE_HOOK(
     &LevelRendererPlayer::$tickRain,
     void
 ) {
-    if (!isReplayWorldEnvActive()) {
+    auto lease = envHooks().tryEnter();
+    if (!lease || !isReplayWorldEnvActive()) {
         origin();
         return;
     }
@@ -538,7 +566,8 @@ struct SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag> : game::MemberHookBa
     static auto identifier() { return Tag::fnPtr(); }
 
     void detour(Args... args) {
-        if (isReplaySolidSkyApplied()) return;
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && isReplaySolidSkyApplied()) return;
         this->origin(std::forward<Args>(args)...);
     }
 };
@@ -553,7 +582,8 @@ struct SolidSkySkipHook<CamT, void (CamT::*)(Args...) const, Tag>
     static auto identifier() { return Tag::fnPtr(); }
 
     void detour(Args... args) const {
-        if (isReplaySolidSkyApplied()) return;
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && isReplaySolidSkyApplied()) return;
         this->origin(std::forward<Args>(args)...);
     }
 };
@@ -565,7 +595,8 @@ struct SolidSkySkipHook<CamT, void (*)(Args...), Tag>
     static auto identifier() { return Tag::fnPtr(); }
 
     static void detour(Args... args) {
-        if (isReplaySolidSkyApplied()) return;
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && isReplaySolidSkyApplied()) return;
         SolidSkySkipHook::origin(std::forward<Args>(args)...);
     }
 };
@@ -632,7 +663,8 @@ struct ReplaySceneClearPassHook : game::StaticHookBase<
         void*              arg6,
         void*              arg7
     ) {
-        if (clearColor != nullptr && name != nullptr && isReplaySolidSkyApplied()
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && clearColor != nullptr && name != nullptr && isReplaySolidSkyApplied()
             && *name == "[ClearColorDepth][Scene]") {
             clearColor[0] = solidSkyClearRgba();
         }
@@ -650,7 +682,8 @@ struct ReplaySceneClearPassFiveArgHook : game::StaticHookBase<
 
     static void*
     detour(void* graph, std::string const* name, void* resource, void* colorClear, void* depthStencilClear) {
-        if (colorClear != nullptr && name != nullptr && isReplaySolidSkyApplied()
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && colorClear != nullptr && name != nullptr && isReplaySolidSkyApplied()
             && *name == "[ClearColorDepth][Scene]") {
             *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(colorClear) + 8) = solidSkyClearRgba();
         }
@@ -668,7 +701,8 @@ struct ReplayRenderCloudsSigHook : game::StaticHookBase<
     }
 
     static void detour(void* self, void* arg1, void* arg2, void* arg3, void* arg4, void* arg5, float arg6) {
-        if (isReplaySolidSkyApplied()) {
+        auto lease = solidSkyHooks().tryEnter();
+        if (lease && isReplaySolidSkyApplied()) {
             return;
         }
         ReplayRenderCloudsSigHook::origin(self, arg1, arg2, arg3, arg4, arg5, arg6);
@@ -724,6 +758,8 @@ LL_TYPE_INSTANCE_HOOK(
     ::ScreenContext&    screenContext,
     ::SubClientId       clientSubId
 ) {
+    auto lease = envHooks().tryEnter();
+    if (!lease) return origin(renderObject, screenContext, clientSubId);
     bool const        active = isReplayWorldEnvActive();
     ReplayWeatherMode mode   = ReplayWeatherMode::Recorded;
     if (active) {
@@ -753,6 +789,8 @@ LL_TYPE_INSTANCE_HOOK(
     ::ScreenContext& screenContext,
     ::SubClientId    clientSubId
 ) {
+    auto lease = envHooks().tryEnter();
+    if (!lease) return origin(screenContext, clientSubId);
     bool const        active = isReplayWorldEnvActive();
     ReplayWeatherMode mode   = ReplayWeatherMode::Recorded;
     if (active) {
@@ -772,10 +810,7 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #endif
 
-} // namespace
-
-bool hookReplayWorldEnv(bool enable) {
-    static std::mutex      mutex;
+game::HookGroup& envHooks() {
     static game::HookGroup hooks = [] {
         std::vector<game::HookSlot> slots;
         slots.push_back(game::makeHookSlot<DimensionGetTimeOfDayHook>("Dimension::$getTimeOfDay"));
@@ -816,12 +851,26 @@ bool hookReplayWorldEnv(bool enable) {
         return game::HookGroup{std::move(slots)};
     }();
 
-    static bool            solidSkySlotsAvailable = false;
-    static game::HookGroup solidSkyHooks          = [&] {
+    return hooks;
+}
+
+game::HookGroup& solidSkyHooks() {
+    static game::HookGroup hooks = [] {
         std::vector<game::HookSlot> slots;
-        solidSkySlotsAvailable = appendSolidSkyHookSlots(slots);
+        if (!appendSolidSkyHookSlots(slots)) return game::HookGroup{};
         return game::HookGroup{std::move(slots)};
     }();
+    return hooks;
+}
+
+} // namespace
+
+game::HookGroup& renderChunkEvictionGroup() { return envHooks(); }
+
+bool hookReplayWorldEnv(bool enable) {
+    static std::mutex mutex;
+    auto& hooks = envHooks();
+    auto& skyHooks = solidSkyHooks();
 
     std::lock_guard lock(mutex);
     if (enable) {
@@ -829,8 +878,7 @@ bool hookReplayWorldEnv(bool enable) {
             setReplaySolidSkyHooksReady(false);
             return false;
         }
-        bool const skyReady =
-            solidSkySlotsAvailable && solidSkyHooks.install("Replay solid sky") && solidSkyHooks.allInstalled();
+        bool const skyReady = !skyHooks.empty() && skyHooks.install("Replay solid sky") && skyHooks.allInstalled();
         setReplaySolidSkyHooksReady(skyReady);
         return true;
     }
@@ -838,7 +886,7 @@ bool hookReplayWorldEnv(bool enable) {
     // Invalidate before the first removal. Each group retains only slots whose unhook failed for a later retry.
     setReplaySolidSkyHooksReady(false);
     setReplayWorldEnvActive(false);
-    bool const skyRemoved   = solidSkyHooks.uninstall();
+    bool const skyRemoved   = skyHooks.uninstall();
     bool const worldRemoved = hooks.uninstall();
     return skyRemoved && worldRemoved;
 }

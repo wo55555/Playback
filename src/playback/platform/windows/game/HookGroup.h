@@ -37,7 +37,8 @@ public:
     explicit HookGroup(std::vector<HookSlot> slots) : mSlots(std::move(slots)) {}
 
     // Factory return only: move before publishing the group to callbacks.
-    HookGroup(HookGroup&& other) noexcept : mSlots(std::move(other.mSlots)), mStopping(other.mStopping.load()) {}
+    HookGroup(HookGroup&& other) noexcept
+    : mSlots(std::move(other.mSlots)), mCleanupPending(other.mCleanupPending), mStopping(other.mStopping.load()) {}
 
     struct CallLease {
         CallLease(CallLease const&) = delete;
@@ -124,6 +125,10 @@ public:
 private:
     bool installSlots(char const* logPrefix, bool rollback) {
         std::lock_guard lifecycle(mLifecycle);
+        if (mCleanupPending || mActiveCalls.load(std::memory_order_acquire) != 0) {
+            playback::log::warn(game::activeContext(), "{}: cannot install while cleanup or callbacks are pending", logPrefix);
+            return false;
+        }
         mStopping.store(false, std::memory_order_release);
         bool allOk = true;
         for (auto& slot : mSlots) {
@@ -159,13 +164,15 @@ private:
         }
         bool const drained = waitForActiveCalls(timeout);
         if (!drained) playback::log::warn(game::activeContext(), "Timed out draining hook callbacks");
-        return allOk && drained;
+        mCleanupPending = !allOk || !drained;
+        return !mCleanupPending;
     }
 
     // Writers take both locks. Callbacks may query state, but must not mutate the group.
     std::mutex mLifecycle;
     mutable std::mutex mMutex;
     std::vector<HookSlot> mSlots;
+    bool mCleanupPending{}; // Protected by mLifecycle; only a successful uninstall clears it.
     std::atomic<bool> mStopping{false};
     std::atomic<std::uint32_t> mActiveCalls{0};
 };

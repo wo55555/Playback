@@ -72,11 +72,32 @@ TEST(HookGroupTest, HeldLeaseTimesOutUntilReleasedAndReinstallReopensAdmission) 
         auto lease = group.tryEnter();
         ASSERT_TRUE(lease);
         EXPECT_FALSE(group.uninstall(milliseconds{1}));
+        EXPECT_FALSE(group.install("test"));
+        EXPECT_FALSE(group.installAll("test"));
         EXPECT_FALSE(group.tryEnter());
         EXPECT_FALSE(group.anyInstalled());
     }
+    EXPECT_FALSE(group.install("test"));
+    EXPECT_FALSE(group.tryEnter());
     ASSERT_TRUE(group.uninstall(milliseconds{0}));
     ASSERT_TRUE(group.installAll("test"));
+    EXPECT_TRUE(group.tryEnter());
+    EXPECT_TRUE(group.uninstall());
+}
+
+TEST(HookGroupTest, FailedUnhookRequiresSuccessfulCleanupBeforeReinstall) {
+    static thread_local bool canRemove;
+    canRemove = false;
+    HookGroup group{{"slot", [] { return true; }, [] { return canRemove; }}};
+    ASSERT_TRUE(group.install("test"));
+    EXPECT_FALSE(group.uninstall());
+    EXPECT_TRUE(group.anyInstalled());
+    EXPECT_FALSE(group.install("test"));
+    EXPECT_FALSE(group.installAll("test"));
+    EXPECT_FALSE(group.tryEnter());
+    canRemove = true;
+    ASSERT_TRUE(group.uninstall());
+    ASSERT_TRUE(group.install("test"));
     EXPECT_TRUE(group.tryEnter());
     EXPECT_TRUE(group.uninstall());
 }

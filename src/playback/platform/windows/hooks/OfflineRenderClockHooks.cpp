@@ -44,6 +44,8 @@ namespace playback::exporting {
 
 namespace {
 
+game::HookGroup& clockHooks();
+
 struct ActiveRenderSample {
     OfflineRenderClockToken token;
     uint64_t                renderSerial{};
@@ -216,7 +218,8 @@ LL_TYPE_INSTANCE_HOOK(
     Bedrock::NotNullNonOwnerPtr<IClientInstance> const& client,
     Timer const&                                        timer
 ) {
-    if (!isOfflineRenderClockInstalled()) return origin(client, timer);
+    auto lease = clockHooks().tryEnter();
+    if (!lease || !isOfflineRenderClockInstalled()) return origin(client, timer);
     gSimTimer.store(&timer, std::memory_order_release);
 
     auto sample = acquireClockSampleForRender();
@@ -298,8 +301,9 @@ struct OfflineReplayTickGrantHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::advanceTime; }
 
     void detour(float preferredFrameStep, bool forceOnlySingleTick) {
+        auto lease = clockHooks().tryEnter();
         this->origin(preferredFrameStep, forceOnlySingleTick);
-        onTimerAfterAdvanceTime(*this);
+        if (lease) onTimerAfterAdvanceTime(*this);
     }
 };
 
@@ -330,6 +334,8 @@ LL_TYPE_INSTANCE_HOOK(
     void,
     float partialTick
 ) {
+    auto lease = clockHooks().tryEnter();
+    if (!lease) return origin(partialTick);
     auto* const sample = gRenderSample ? &*gRenderSample : nullptr;
     if (!sample || !sample->token || !isOfflineRenderClockInstalled()) {
         origin(partialTick);
@@ -344,10 +350,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(partialTick);
 }
 
-} // namespace
-
-bool hookOfflineRenderClock(bool enable) {
-    static std::mutex      mutex;
+game::HookGroup& clockHooks() {
     static game::HookGroup hooks = [] {
         game::HookGroup group;
         group.add<OfflineRenderClockUpdateGraphicsHook>("MinecraftGame::updateGraphics");
@@ -355,6 +358,14 @@ bool hookOfflineRenderClock(bool enable) {
         addTimerAdvanceTimeHook(group);
         return group;
     }();
+    return hooks;
+}
+
+} // namespace
+
+bool hookOfflineRenderClock(bool enable) {
+    static std::mutex mutex;
+    auto& hooks = clockHooks();
     std::lock_guard lock(mutex);
 
     auto removeAll = [&] {

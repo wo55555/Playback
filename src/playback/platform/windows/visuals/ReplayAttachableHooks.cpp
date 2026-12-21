@@ -289,6 +289,8 @@ void onSetupAttachable(RenderParams& renderParams, Actor& actor, AttachableSlotI
     }
 }
 
+game::HookGroup& attachableHooks();
+
 template <typename T = DataDrivenModel>
 struct AttachableFiveArgHook : game::MemberHookBase<
                                    AttachableFiveArgHook<T>,
@@ -306,7 +308,8 @@ struct AttachableFiveArgHook : game::MemberHookBase<
         Actor&                     actor,
         bool                       isFirstPerson
     ) {
-        onSetupAttachable(renderParams, actor, attachableSlotIndex);
+        auto lease = attachableHooks().tryEnter();
+        if (lease) onSetupAttachable(renderParams, actor, attachableSlotIndex);
         this->origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson);
     }
 };
@@ -328,17 +331,16 @@ struct AttachableSixArgHook
         bool                       isFirstPerson,
         bool                       runParentSetup
     ) {
-        if (runParentSetup) {
+        auto lease = attachableHooks().tryEnter();
+        if (lease && runParentSetup) {
             onSetupAttachable(renderParams, actor, attachableSlotIndex);
         }
         this->origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
     }
 };
 
-bool updateReplayAttachables(bool enable, uint8_t ownerMask) {
-    static bool            installed = false;
-    static uint8_t         owners    = 0;
-    static game::HookGroup hooks     = [] {
+game::HookGroup& attachableHooks() {
+    static game::HookGroup hooks = [] {
         std::vector<game::HookSlot> slots;
         if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)) {
             slots.push_back(game::makeHookSlot<AttachableFiveArgHook<>>("DataDrivenModel::setupAttachableNoChecks"));
@@ -347,6 +349,13 @@ bool updateReplayAttachables(bool enable, uint8_t ownerMask) {
         }
         return game::HookGroup(std::move(slots));
     }();
+    return hooks;
+}
+
+bool updateReplayAttachables(bool enable, uint8_t ownerMask) {
+    static bool    installed = false;
+    static uint8_t owners    = 0;
+    auto&          hooks     = attachableHooks();
 
     if (enable) owners |= ownerMask;
     else owners &= static_cast<uint8_t>(~ownerMask);
