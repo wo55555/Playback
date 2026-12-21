@@ -496,7 +496,8 @@ bool WorldCapture::filterObservedPacket(
             stagedDim.reset();
         }
     }
-    auto& queue = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
+    auto&      queue       = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
+    auto const beforeStats = queue.stats();
     switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim, nativeRemap(mContext))) {
     case SensitivePacketDecision::PassThrough:
     case SensitivePacketDecision::Remapped: {
@@ -522,13 +523,21 @@ bool WorldCapture::filterObservedPacket(
     }
     case SensitivePacketDecision::Deferred:
         return false;
-    case SensitivePacketDecision::Drop:
+    case SensitivePacketDecision::Drop: {
+        auto const afterStats = queue.stats();
         game::system::log(
             mContext,
             game::LogLevel::Warn,
-            "Dropping packet during recording because local player remap failed or deferred queue overflowed"
+            "Dropping packet during recording: packetId=" + std::to_string(packetId)
+                + " droppedFailed=" + std::to_string(afterStats.droppedFailedCount - beforeStats.droppedFailedCount)
+                + " droppedOverflow="
+                + std::to_string(afterStats.droppedOverflowCount - beforeStats.droppedOverflowCount)
+                + " hasUnique=" + (spec.sourceUniqueId.has_value() ? "true" : "false")
+                + " hasRuntime=" + (spec.sourceRuntimeId.has_value() ? "true" : "false")
+                + " hasUuid=" + (spec.sourceUuid.has_value() ? "true" : "false")
         );
         return false;
+    }
     }
     return false;
 }

@@ -442,7 +442,7 @@ LocalPlayerRemapResult remapLocalPlayerPacket(
     using Status = LocalPlayerRemapStatus;
     auto const precondition = recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
     if (precondition != Status::NotMatched) return {precondition, {}};
-    if (serializationMode.value_or(0) != 0) return {Status::Unsupported, {}};
+    if (!isSupportedSerializationMode(serializationMode)) return {Status::Unsupported, {}};
     if (payload.empty()) return {Status::Failed, {}};
     if (recording::isNativeLocalPlayerRemapPacket(packetId)) {
         if (!nativeRemap) return {Status::Unsupported, {}};
@@ -458,7 +458,7 @@ LocalPlayerRemapResult remapLocalPlayerPacket(
 
 PacketTransformResult
 setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode) {
-    if (serializationMode.has_value() && *serializationMode != 0u) {
+    if (!isSupportedSerializationMode(serializationMode)) {
         return {PacketTransformStatus::Unsupported, {}};
     }
     if (payload.size() < 17) return {PacketTransformStatus::Invalid, {}};
@@ -473,7 +473,7 @@ setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint3
 
 PacketTransformResult
 setPlayerListSkinsTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode) {
-    if (serializationMode.has_value() && *serializationMode != 0u) {
+    if (!isSupportedSerializationMode(serializationMode)) {
         return {PacketTransformStatus::Unsupported, {}};
     }
     auto const add = firstAdd(payload);

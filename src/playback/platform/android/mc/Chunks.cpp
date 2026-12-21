@@ -554,10 +554,12 @@ bool AndroidGameRuntime::isSubChunkPlaceHolder(void* subChunk) const noexcept {
     auto* layer1 = readField<void*>(subChunk, a.subChunkBlocksOff + 8);
     if (!isSanePtr(layer0)) return true;
     auto fn0 = reinterpret_cast<LayerIsUniformFn>(resolveInstanceVtableFn(layer0, 2, 0, a));
-    if (!fn0 || !fn0(layer0, blk)) return false;
+    if (!fn0) return true;
+    if (!fn0(layer0, blk)) return false;
     if (!isSanePtr(layer1)) return true;
     auto fn1 = reinterpret_cast<LayerIsUniformFn>(resolveInstanceVtableFn(layer1, 2, 0, a));
-    return fn1 && fn1(layer1, blk);
+    if (!fn1) return true;
+    return fn1(layer1, blk);
 }
 
 uintptr_t AndroidGameRuntime::levelChunkDeserializeSubChunkFn() const noexcept {

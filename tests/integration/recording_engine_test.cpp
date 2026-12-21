@@ -1265,14 +1265,17 @@ TEST(RecorderTest, UnresolvedIdentityDefersSensitivePacketsAndDropsUnresolvedOnC
         engine.capture().clearPassiveCache();
         auto const local  = core::protocol::encodeRemoveActor(42);
         auto const remote = core::protocol::encodeRemoveActor(99);
-        runtime.packet(PacketIds::PlayerSkin, skin(source, "before"));
+        runtime.packet(PacketIds::PlayerSkin, skin(source, "before"), std::nullopt);
         runtime.packet(PacketIds::RemoveActor, local);
         runtime.packet(PacketIds::RemoveActor, remote);
         runtime.tick();
         EXPECT_EQ(engine.capture().sensitivePacketStats().deferredCount, 3u);
         if (resolve) {
             emitLocalIdentity(runtime, source);
-            runtime.packet(PacketIds::PlayerSkin, skin(source, "after"));
+            runtime.packet(PacketIds::PlayerSkin, skin(source, "manual"), 0u);
+            runtime.packet(PacketIds::PlayerSkin, skin(source, "cereal"), 5u);
+            runtime.packet(PacketIds::PlayerSkin, skin(source, "invalid-6"), 6u);
+            runtime.packet(PacketIds::PlayerSkin, skin(source, "invalid-99"), 99u);
             runtime.tick();
             auto const stats = engine.capture().sensitivePacketStats();
             EXPECT_GE(stats.flushedRemappedCount, 2u);
@@ -1303,10 +1306,11 @@ TEST(RecorderTest, UnresolvedIdentityDefersSensitivePacketsAndDropsUnresolvedOnC
             });
         };
         EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "before")), 1);
-        EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "after")), 1);
+        EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "manual")), 1);
+        EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "cereal")), 1);
         EXPECT_EQ(count(PacketIds::RemoveActor, remapped), 1);
         EXPECT_EQ(count(PacketIds::RemoveActor, remote), 1);
-        EXPECT_EQ(chunk.payloads(PacketIds::PlayerSkin).size(), 2u);
+        EXPECT_EQ(chunk.payloads(PacketIds::PlayerSkin).size(), 3u);
         EXPECT_EQ(chunk.payloads(PacketIds::RemoveActor).size(), 2u);
     }
 }

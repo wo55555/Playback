@@ -2069,11 +2069,15 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     bool const prevInWorld  = mInWorld.load(std::memory_order_relaxed);
     bool const prevInServer = mInServer.load(std::memory_order_relaxed);
 
-    bool inGame = false;
-    if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
+    // Use localPlayer presence rather than ciIsInGameVa (isInWorldAndNotShowingAnyMenuScreens),
+    // which returns false whenever a menu screen such as pause_screen is open and would falsely trigger world exit.
+    void* localPlayer = nullptr;
+    if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
+        localPlayer = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
+    }
+    bool inGame = isSanePtr(localPlayer);
+    if (!isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors) && isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
         inGame = reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci);
-    } else if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci));
     }
     mInWorld.store(inGame, std::memory_order_release);
     if (prevInWorld && !inGame) {

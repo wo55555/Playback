@@ -21,6 +21,8 @@ namespace {
 
 using core::format::ByteBuffer;
 
+constexpr std::optional<uint32_t> kSupportedModes[]{std::nullopt, 0u, 1u, 2u, 3u, 4u, 5u};
+
 constexpr std::array<uint8_t, 16> kLocalUuid{
     0x10,
     0x11,
@@ -282,15 +284,18 @@ TEST(LocalPlayerRemapParityTest, All18WirePacketsRemapOnlyIdentityAndLocalEmoteP
         auto const input = wireFixture(id, false);
         ASSERT_FALSE(input.empty());
         expectRemap(id, input, wireFixture(id, true));
-        auto const withAdapter = protocol::remapLocalPlayerPacket(id, input, kSpec, {}, native);
-        EXPECT_TRUE(withAdapter.remapped());
-        EXPECT_EQ(withAdapter.payload, wireFixture(id, true));
+        for (auto mode : kSupportedModes) {
+            auto const withAdapter = protocol::remapLocalPlayerPacket(id, input, kSpec, mode, native);
+            EXPECT_TRUE(withAdapter.remapped());
+            EXPECT_EQ(withAdapter.payload, wireFixture(id, true));
+        }
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, miss).status, protocol::LocalPlayerRemapStatus::NotMatched);
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, {}).status, protocol::LocalPlayerRemapStatus::SourceUnresolved);
-        EXPECT_EQ(
-            protocol::remapLocalPlayerPacket(id, input, kSpec, 1u).status,
-            protocol::LocalPlayerRemapStatus::Unsupported
-        );
+        for (auto mode : {6u, 99u}) {
+            auto const result = protocol::remapLocalPlayerPacket(id, input, kSpec, mode, native);
+            EXPECT_EQ(result.status, protocol::LocalPlayerRemapStatus::Unsupported);
+            EXPECT_TRUE(result.payload.empty());
+        }
     }
     EXPECT_EQ(count, 18u);
     EXPECT_EQ(nativeCalls, 0);
@@ -406,11 +411,11 @@ TEST(LocalPlayerRemapParityTest, All15NativePacketsRequireAdapterAndForwardOrigi
         EXPECT_EQ(absent.status, Status::Unsupported);
         EXPECT_TRUE(absent.payload.empty());
 
-        int calls = 0;
+        std::vector<std::optional<uint32_t>> calls;
         auto const expected = id == P::AddActor ? linkedActor(kTargetU) : std::string("native result");
         game::fake::RecordingInputs inputs;
         inputs.nativeRemap = [&](auto packetId, auto bytes, auto const& spec, auto mode) {
-            ++calls;
+            calls.push_back(mode);
             EXPECT_EQ(packetId, id);
             EXPECT_EQ(bytes, input);
             EXPECT_EQ(spec.sourceUniqueId, kSpec.sourceUniqueId);
@@ -419,17 +424,20 @@ TEST(LocalPlayerRemapParityTest, All15NativePacketsRequireAdapterAndForwardOrigi
             EXPECT_EQ(spec.targetUniqueId, kSpec.targetUniqueId);
             EXPECT_EQ(spec.targetRuntimeId, kSpec.targetRuntimeId);
             EXPECT_EQ(spec.targetUuid, kSpec.targetUuid);
-            EXPECT_EQ(mode, std::optional<uint32_t>{0});
             return protocol::LocalPlayerRemapResult{Status::Remapped, expected};
         };
         game::fake::setRecordingInputs(ctx, std::move(inputs));
-        auto const result = protocol::remapLocalPlayerPacket(id, input, kSpec, 0u, native);
-        EXPECT_EQ(result.status, Status::Remapped);
-        EXPECT_EQ(result.payload, expected);
+        for (auto mode : kSupportedModes) {
+            auto const result = protocol::remapLocalPlayerPacket(id, input, kSpec, mode, native);
+            EXPECT_EQ(result.status, Status::Remapped);
+            EXPECT_EQ(result.payload, expected);
+        }
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, {}, 0u, native).status, Status::SourceUnresolved);
-        EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, kSpec, 1u, native).status, Status::Unsupported);
+        for (auto mode : {6u, 99u}) {
+            EXPECT_EQ(protocol::remapLocalPlayerPacket(id, input, kSpec, mode, native).status, Status::Unsupported);
+        }
         EXPECT_EQ(protocol::remapLocalPlayerPacket(id, {}, kSpec, 0u, native).status, Status::Failed);
-        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(calls, std::vector<std::optional<uint32_t>>(std::begin(kSupportedModes), std::end(kSupportedModes)));
     }
 }
 
@@ -776,11 +784,11 @@ TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassifica
         protocol::LocalPlayerRemapStatus::SourceUnresolved
     );
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(42, 7), kSpec, 1u).status,
+        protocol::remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(42, 7), kSpec, 6u, native).status,
         protocol::LocalPlayerRemapStatus::Unsupported
     );
     EXPECT_EQ(
-        protocol::remapLocalPlayerPacket(P::UpdateTrade, trade(42, 99), kSpec, 1u).status,
+        protocol::remapLocalPlayerPacket(P::UpdateTrade, trade(42, 99), kSpec, 99u).status,
         protocol::LocalPlayerRemapStatus::Unsupported
     );
     EXPECT_EQ(

@@ -1,6 +1,7 @@
 #include "playback/core/replay/ChunkInjectionQueue.h"
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 
 #include <algorithm>
@@ -160,7 +161,8 @@ std::string buildSubChunkWirePacket(SubChunkPayload const& p, SubChunkWireLayout
 
 bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
     auto const& data = packet.data;
-    if (data.serializationMode || data.payload.empty() || data.payload.size() > kPacketLimit) return false;
+    if (!protocol::isSupportedSerializationMode(data.serializationMode) || data.payload.empty()
+        || data.payload.size() > kPacketLimit) return false;
     if (data.packetId == Id::FullChunkData) {
         ChunkColumnKey pos{};
         if (!readLevel({data.payload}, dim, pos)) return false;

@@ -340,20 +340,14 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
         return;
     }
 
-    bool inGame = false;
-    if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
-        inGame = reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci);
-    } else if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci));
-    }
-    if (!inGame) {
-        resetTurnTrackingState();
-        return;
-    }
-
     void* lp = nullptr;
     if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
         lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
+    } else if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
+        if (!reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci)) {
+            resetTurnTrackingState();
+            return;
+        }
     }
     if (!isSanePtr(lp)) {
         resetTurnTrackingState();

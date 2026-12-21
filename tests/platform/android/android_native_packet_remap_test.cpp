@@ -1654,7 +1654,7 @@ TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
     }
 }
 
-TEST(AndroidNativePacketRemapTest, NonZeroSerializationModeReturnsUnsupportedWithoutDowngrade) {
+TEST(AndroidNativePacketRemapTest, OutOfRangeSerializationModeReturnsUnsupportedWithoutDowngrade) {
     core::format::ByteBuffer removeBuf;
     removeBuf.writeVarInt64(kSourceUniqueId);
 
@@ -1671,45 +1671,44 @@ TEST(AndroidNativePacketRemapTest, NonZeroSerializationModeReturnsUnsupportedWit
     listBuf.writeString("SourcePlayer");
     listBuf.writeByte(0u);
 
-    // Baseline default/zero mode performs the expected remap and skin trust transforms.
-    for (std::optional<uint32_t> const zeroMode : {std::optional<uint32_t>{}, std::optional<uint32_t>{0u}}) {
+    constexpr std::optional<uint32_t> supportedModes[]{std::nullopt, 0u, 1u, 2u, 3u, 4u, 5u};
+    for (auto mode : supportedModes) {
         EXPECT_EQ(
-            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, zeroMode)
+            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, mode)
                 .status,
             LocalPlayerRemapStatus::Remapped
         );
         EXPECT_EQ(
-            core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, zeroMode).status,
+            core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, mode).status,
             PacketTransformStatus::Changed
         );
         EXPECT_EQ(
-            core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, zeroMode).status,
+            core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, mode).status,
             PacketTransformStatus::Changed
         );
     }
 
-    // Explicit non-zero serializationMode (1u, 2u) must fail closed as Unsupported without silent downgrade.
-    for (uint32_t const nonZeroMode : {1u, 2u}) {
+    for (auto mode : {6u, 99u}) {
         auto const remapRemove =
-            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, nonZeroMode);
+            core::protocol::remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, mode);
         EXPECT_EQ(remapRemove.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapRemove.payload.empty());
 
         auto const remapSkin =
-            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), kDefaultSpec, nonZeroMode);
+            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), kDefaultSpec, mode);
         EXPECT_EQ(remapSkin.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapSkin.payload.empty());
 
         auto const remapList =
-            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, nonZeroMode);
+            core::protocol::remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, mode);
         EXPECT_EQ(remapList.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapList.payload.empty());
 
-        auto const skinTrust = core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, nonZeroMode);
+        auto const skinTrust = core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, mode);
         EXPECT_EQ(skinTrust.status, PacketTransformStatus::Unsupported);
         EXPECT_TRUE(skinTrust.payload.empty());
 
-        auto const listSkinTrust = core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, nonZeroMode);
+        auto const listSkinTrust = core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, mode);
         EXPECT_EQ(listSkinTrust.status, PacketTransformStatus::Unsupported);
         EXPECT_TRUE(listSkinTrust.payload.empty());
     }

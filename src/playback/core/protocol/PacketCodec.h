@@ -16,6 +16,14 @@
 
 namespace playback::core::protocol {
 
+// Bedrock SerializationMode: 0=ManualOnly, 1..4=SideBySide*, 5=CerealOnly.
+// All 0..5 serialize to the standard Bedrock BinaryStream wire format; values > 5 fail closed.
+constexpr uint32_t kMaxSupportedSerializationMode = 5u;
+
+[[nodiscard]] constexpr bool isSupportedSerializationMode(std::optional<uint32_t> mode) noexcept {
+    return !mode.has_value() || *mode <= kMaxSupportedSerializationMode;
+}
+
 struct ActorSpawnIds {
     int64_t  uniqueId{0};
     uint64_t runtimeId{0};

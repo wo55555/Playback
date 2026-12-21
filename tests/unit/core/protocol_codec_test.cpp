@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +31,8 @@ using playback::core::format::ByteBuffer;
 using playback::packet::describePacketLifecycle;
 using playback::packet::PacketLifecycle;
 using playback::packet::packetLifecycleName;
+
+constexpr std::optional<uint32_t> kSupportedModes[]{std::nullopt, 0u, 1u, 2u, 3u, 4u, 5u};
 
 constexpr std::array<uint8_t, 16> kAliceUuid{
     0x10,
@@ -485,7 +488,6 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         setPlayerSkinTrusted(skinBuf.view().substr(0, 16), true).status,
         PacketTransformStatus::Invalid
     );
-    EXPECT_EQ(setPlayerSkinTrusted(skinBuf.view(), true, 1u).status, PacketTransformStatus::Unsupported);
 
     // RemoveActor consists solely of the signed unique ID.
     ByteBuffer removeBuf;
@@ -577,10 +579,18 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         setPlayerListSkinsTrusted(plTrustBuf.view().substr(0, trustOffset), true).status,
         PacketTransformStatus::Invalid
     );
-    EXPECT_EQ(
-        setPlayerListSkinsTrusted(plTrustBuf.view(), true, 1u).status,
-        PacketTransformStatus::Unsupported
-    );
+    for (auto mode : kSupportedModes) {
+        auto const skin = setPlayerSkinTrusted(skinBuf.view(), true, mode);
+        auto const list = setPlayerListSkinsTrusted(plTrustBuf.view(), true, mode);
+        EXPECT_EQ(skin.status, PacketTransformStatus::Changed);
+        EXPECT_EQ(skin.payload, trustedSkin.payload);
+        EXPECT_EQ(list.status, PacketTransformStatus::Changed);
+        EXPECT_EQ(list.payload, trustedList.payload);
+    }
+    for (auto mode : {6u, 99u}) {
+        EXPECT_EQ(setPlayerSkinTrusted(skinBuf.view(), true, mode).status, PacketTransformStatus::Unsupported);
+        EXPECT_EQ(setPlayerListSkinsTrusted(plTrustBuf.view(), true, mode).status, PacketTransformStatus::Unsupported);
+    }
 }
 
 TEST(PacketCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {
@@ -987,8 +997,14 @@ TEST(SubChunkCodecTest, AllCopiedRenderHeightMapRoundTripsWithoutRowsAndRejectsT
         EXPECT_EQ(decoded->entries.front().renderHeightMap.type, 4u);
         EXPECT_TRUE(decoded->entries.front().renderHeightMap.bytes.empty());
         EXPECT_EQ(encodeSubChunkPacket(*decoded).payload, wire);
+        for (auto mode : kSupportedModes) {
+            replay::ChunkInjectionQueue queue;
+            EXPECT_TRUE(queue.enqueue(0, {{PacketIds::SubChunkPacket, wire, mode}}, false));
+        }
         replay::ChunkInjectionQueue queue;
-        EXPECT_TRUE(queue.enqueue(0, {{PacketIds::SubChunkPacket, wire}}, false));
+        for (auto mode : {6u, 99u}) {
+            EXPECT_FALSE(queue.enqueue(0, {{PacketIds::SubChunkPacket, wire, mode}}, false));
+        }
 
         wire[wire.size() - (legacy ? 1 : 3)] = 5;
         EXPECT_FALSE(parseSubChunkPacket(wire).has_value());
@@ -1827,10 +1843,17 @@ TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAc
         remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), LocalPlayerRemapSpec{}).status,
         LocalPlayerRemapStatus::SourceUnresolved
     );
-    EXPECT_EQ(
-        remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), spec, 1u).status,
-        LocalPlayerRemapStatus::Unsupported
-    );
+    for (auto mode : kSupportedModes) {
+        auto const result = remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), spec, mode, native);
+        EXPECT_EQ(result.status, LocalPlayerRemapStatus::Remapped);
+        EXPECT_EQ(result.payload, remappedStart.payload);
+    }
+    for (auto mode : {6u, 99u}) {
+        EXPECT_EQ(
+            remapLocalPlayerPacket(PacketIds::StartGame, startGame.view(), spec, mode, native).status,
+            LocalPlayerRemapStatus::Unsupported
+        );
+    }
 
     // Unknown PlayerList action/variant tag fails and preserves caller output vector (commit-on-success)
     ByteBuffer badPlayerList;

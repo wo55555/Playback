@@ -1,10 +1,12 @@
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
+#include "playback/utils/Log.h"
 
 #include <cmath>
 #include <cstring>
@@ -24,7 +26,7 @@ constexpr size_t maxString = 16 * 1024 * 1024;
 struct InvalidPacket {};
 
 constexpr bool isUnsupportedSerializationMode(std::optional<uint32_t> mode) noexcept {
-    return mode.has_value() && *mode != 0;
+    return !core::protocol::isSupportedSerializationMode(mode);
 }
 
 // Top-level fields rely on the resolved packet layout. Vector elements additionally have a known extent.
@@ -322,6 +324,11 @@ core::protocol::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlaye
         return {core::protocol::LocalPlayerRemapStatus::Unsupported, {}};
     }
     if (!hasRemapLayout(packetId, Runtime::instance().anchors().packets)) {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidNativePacketCodec::remapPacket failed: packetId={} stage=no_layout",
+            packetId
+        );
         return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
     }
     ScopedNativePacket p(packetId, payload);
@@ -335,16 +342,38 @@ core::protocol::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlaye
         return {core::protocol::LocalPlayerRemapStatus::NotMatched, {}};
     case core::protocol::LocalPlayerRemapStatus::Remapped: {
         auto result = p.write();
-        if (result.empty()) return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
+        if (result.empty()) {
+            playback::log::warn(
+                game::activeContext(),
+                "AndroidNativePacketCodec::remapPacket failed: packetId={} stage=write_empty",
+                packetId
+            );
+            return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
+        }
         return {core::protocol::LocalPlayerRemapStatus::Remapped, std::move(result)};
     }
     case core::protocol::LocalPlayerRemapStatus::Unsupported:
         return {core::protocol::LocalPlayerRemapStatus::Unsupported, {}};
     case core::protocol::LocalPlayerRemapStatus::Failed:
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidNativePacketCodec::remapPacket failed: packetId={} stage=in_place_failed",
+            packetId
+        );
         return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
     }
+    playback::log::warn(
+        game::activeContext(),
+        "AndroidNativePacketCodec::remapPacket failed: packetId={} stage=in_place_failed",
+        packetId
+    );
     return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
 } catch (...) {
+    playback::log::warn(
+        game::activeContext(),
+        "AndroidNativePacketCodec::remapPacket failed: packetId={} stage=exception",
+        packetId
+    );
     return {core::protocol::LocalPlayerRemapStatus::Failed, {}};
 }
 

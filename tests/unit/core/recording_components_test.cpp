@@ -626,8 +626,11 @@ TEST(DeferredSensitivePacketQueueTest, PassesUnrelatedAndRemotePacketsAndDropsFa
     std::string malformed;
     EXPECT_EQ(queue.processIncoming(id, malformed, {}, spec), Decision::Drop);
     EXPECT_EQ(queue.stats().droppedFailedCount, 1u);
+    auto cerealLocal = protocol::encodeRemoveActor(42);
+    EXPECT_EQ(queue.processIncoming(id, cerealLocal, 5u, spec), Decision::Remapped);
+    EXPECT_EQ(cerealLocal, protocol::encodeRemoveActor(7));
     auto local = protocol::encodeRemoveActor(42);
-    EXPECT_EQ(queue.processIncoming(id, local, 1u, spec), Decision::Drop);
+    EXPECT_EQ(queue.processIncoming(id, local, 6u, spec), Decision::Drop);
     EXPECT_EQ(queue.stats().droppedFailedCount, 2u);
     EXPECT_EQ(queue.pendingCount(), 0u);
 }

@@ -1,6 +1,7 @@
 #if defined(_WIN32)
 
 #include "playback/game/Client.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 
 #include "mc/deps/core/utility/BinaryStream.h"
@@ -236,7 +237,9 @@ game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
     };
     if (!recording::isNativeLocalPlayerRemapPacket(packetId))
         return {game::LocalPlayerRemapStatus::Unsupported, {}};
-    if (serializationMode.value_or(0) != 0) return {game::LocalPlayerRemapStatus::Unsupported, {}};
+    if (!core::protocol::isSupportedSerializationMode(serializationMode)) {
+        return {game::LocalPlayerRemapStatus::Unsupported, {}};
+    }
     if (payload.empty()) return {game::LocalPlayerRemapStatus::Failed, {}};
     auto const precondition = recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
     if (precondition != Status::NotMatched) return {toGameStatus(precondition), {}};

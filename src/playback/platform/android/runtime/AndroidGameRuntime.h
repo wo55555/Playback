@@ -255,6 +255,9 @@ public:
     void setWorldExitCallback(WorldExitCallback cb);
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
+    [[nodiscard]] bool isReplayIsolationActive() const noexcept {
+        return mReplayIsolationActive.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] AndroidRuntimeStatus      status() const;
     [[nodiscard]] AndroidGameAnchors const& anchors() const noexcept;
