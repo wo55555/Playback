@@ -86,7 +86,7 @@ void AndroidGameRuntime::publishPacket(
     auto const guard = game::currentGuard(game::activeContext());
     cb({
         .guard             = guard,
-        .connectionId      = guard.sessionId,
+        .connectionId      = ensureConnectionId(),
         .packetId          = id,
         .direction         = direction,
         .payload           = payload,

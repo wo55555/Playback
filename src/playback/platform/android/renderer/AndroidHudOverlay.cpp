@@ -6,13 +6,17 @@
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/RecordingViewModel.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/foundation/Context.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include "imgui.h"
@@ -20,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -87,6 +92,7 @@ void drawFloatingGlassPill(
         .inWorld       = inWorld,
         .recording     = recording,
         .recordedTicks = recordedTicks,
+        .measuredWidthPx = pill.renderedWidth,
     };
     core::ui::FloatingPillLayout const layout = core::ui::solveFloatingPillLayout(input, pill);
     if (!layout.visible) {
@@ -99,11 +105,14 @@ void drawFloatingGlassPill(
     // Context-aware default placement when not manually dragged:
     // - On menus: top-center (symmetric above the title logo, clear of top-right Social button).
     // - In-world: top-right (clear sky, keeping Minecraft's top-center Emote/Chat/Pause buttons unblocked).
-    ImGui::SetNextWindowPos(
-        ImVec2(layout.anchorX, layout.anchorY),
-        layout.shouldAutoAnchor ? ImGuiCond_Always : ImGuiCond_FirstUseEver,
-        ImVec2(layout.pivotX, layout.pivotY)
-    );
+    // ImGui applies auto-resize during Begin, before we can read the new width.
+    // Keep its right pivot fixed through that frame, including delayed expansion.
+    if (layout.shouldAutoAnchor || (inWorld && !pill.userMoved && !ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+        float const x = layout.anchorX + (inWorld ? (1.0f - layout.pivotX) * input.measuredWidthPx : 0.0f);
+        ImGui::SetNextWindowPos(
+            ImVec2(x, layout.anchorY), ImGuiCond_Always, ImVec2(inWorld ? 1.0f : layout.pivotX, layout.pivotY)
+        );
+    }
 
     auto const& themeColors = playback::ui::ctx().theme.colors;
     float const pulse =
@@ -269,7 +278,7 @@ void drawFloatingGlassPill(
             ImGui::SetWindowPos(winPos, ImGuiCond_Always);
         }
         bool const userDragging = !layout.shouldAutoAnchor && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-        core::ui::registerFloatingPillPosition(pill, clamped.x, clamped.y, userDragging, layout.dragSlopPx);
+        core::ui::registerFloatingPillPosition(pill, clamped.x, clamped.y, userDragging, layout.dragSlopPx, winSize.x);
     }
     ImGui::End();
 
@@ -380,7 +389,16 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
             } else if (action == Action::Toggle) {
                 if (recorder.isActive()) (void)recorder.togglePause();
                 else if (recorder.hasPendingRecording()) binding->recordingVm.openDialog(Dialog::SaveName);
-                else (void)recorder.startRecording();
+                else {
+                    std::string error;
+                    if (!recorder.startRecording(&error)) {
+                        playback::log::warn(context, "Android record start failed: {}", error);
+                        filePickerOverlay().showToast(
+                            error.empty() ? localizedHudLabel("android.hud.recordStartFailed", "Failed to start recording")
+                                          : error
+                        );
+                    }
+                }
             } else if (action == Action::Finish && recorder.isActive() && recorder.finishToPending()) {
                 binding->recordingVm.openDialog(Dialog::SaveName);
             } else if (action == Action::Cancel && recorder.isActive()) {
@@ -402,8 +420,24 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         context.seekPending = snap.seekPending;
     }
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
-    frame.showPill = !blocked && !snap.browser.visible && !editorVisible && !session.loadingScreenVisible
-                  && !binding->recordingVm.isDialogVisible() && !recorder.isThumbnailPending();
+    static bool const packPresent = [] {
+        auto const root = game::modDirectory();
+        std::error_code ec;
+        return !root.empty() && std::filesystem::is_regular_file(
+            root / "resources/minecraft_resource_packs/playback-ui/manifest.json", ec
+        );
+    }();
+    auto& runtime = AndroidGameRuntime::instance();
+    frame.showPill = core::ui::fallbackPillAllowed({
+        .nativeUiAvailable     = packPresent && runtime.isNativeUiHooked(),
+        .recordControlsEnabled = runtime.isRecordControlsEnabled(),
+        .blocked               = blocked,
+        .browserOpen           = snap.browser.visible,
+        .editorOpen            = editorVisible,
+        .loadingScreenVisible  = session.loadingScreenVisible,
+        .dialogVisible         = binding->recordingVm.isDialogVisible(),
+        .thumbnailPending      = recorder.isThumbnailPending(),
+    });
     using Element = visuals::HudElement;
     frame.native = core::ui::buildRecordingHudSnapshot({
         .replayOrExportActive = blocked,

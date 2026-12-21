@@ -152,7 +152,15 @@ void registerPauseControls(PauseScreenController& ctrl) {
             if (!host->pause()) return ::ui::ViewRequest::ConsumeEvent;
             break;
         default:
-            if (!(host->isPaused() ? host->resume() : host->startRecording())) return ::ui::ViewRequest::ConsumeEvent;
+            if (host->isPaused()) {
+                if (!host->resume()) return ::ui::ViewRequest::ConsumeEvent;
+            } else {
+                std::string error;
+                if (!host->startRecording(&error)) {
+                    playback::log::warn(game::activeContext(), "Failed to start recording: {}", error);
+                    return ::ui::ViewRequest::ConsumeEvent;
+                }
+            }
             break;
         }
         return closePauseScreen(*controller);

@@ -1685,6 +1685,15 @@ bool AndroidGameRuntime::isInServer() const noexcept { return mInServer.load(std
 
 uint64_t AndroidGameRuntime::worldSessionId() const noexcept { return mWorldSessionId.load(std::memory_order_acquire); }
 
+uint64_t AndroidGameRuntime::ensureConnectionId() noexcept {
+    auto id = connectionId();
+    while (!id) {
+        auto const next = mConnectionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (next && mConnectionId.compare_exchange_strong(id, next, std::memory_order_acq_rel)) return next;
+    }
+    return id;
+}
+
 auto AndroidGameRuntime::activeWorldIdentity() const
     -> decltype(std::declval<AndroidGameRuntime const&>().activeWorldIdentity()) {
     std::lock_guard lock(mDimensionMutex);
@@ -2108,6 +2117,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         std::lock_guard lock(mTickDedupMutex);
         if (mStopping.load(std::memory_order_acquire)) return ret;
         if (active && (!wasActive || worldSessionId() == 0)) {
+            (void)ensureConnectionId();
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
         }
@@ -2118,6 +2128,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if ((prevInWorld && !inGame) || endSession) clearDimensionRuntime(endSession);
     if (presentationHooks.restorePending) game::restorePresentation(game::activeContext());
     if (endSession) {
+        mConnectionId.store(0, std::memory_order_release);
         {
             std::lock_guard lock(mMemorySoundRecordMutex);
             mPendingMemorySounds.clear();
@@ -2396,8 +2407,8 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
                         }
                         if (toggleCb) {
                             toggleCb();
+                            leavePauseScreen(ctrl);
                         }
-                        leavePauseScreen(ctrl);
                         return 0x10u;
                     }
                     if (btnHash == fnv1a32("button.playback_record_finish")) {
@@ -4276,7 +4287,7 @@ SessionState sessionState(Context& ctx) {
     state.screenName             = rt.currentTopScreen();
     state.screenOpen             = !state.screenName.empty() && state.screenName != "hud_screen";
     state.localViewSampleRate    = rt.localViewSampleRate();
-    state.connectionId           = sessionId;
+    state.connectionId           = rt.connectionId();
     state.loadingScreenVisible   = dimension.loadingScreenVisible;
     state.waitingForDimensionAck = dimension.waitingForAck;
     state.playerAvailable        = dimension.playerAvailable;

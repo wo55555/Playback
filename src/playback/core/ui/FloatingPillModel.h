@@ -7,6 +7,19 @@
 
 namespace playback::core::ui {
 
+struct FallbackPillPolicyInput {
+    bool nativeUiAvailable{};
+    bool recordControlsEnabled{true};
+    bool blocked{};
+    bool browserOpen{};
+    bool editorOpen{};
+    bool loadingScreenVisible{};
+    bool dialogVisible{};
+    bool thumbnailPending{};
+};
+
+[[nodiscard]] bool fallbackPillAllowed(FallbackPillPolicyInput const& input) noexcept;
+
 struct FloatingPillState {
     bool  collapsed{false};
     bool  userMoved{false};
@@ -18,6 +31,8 @@ struct FloatingPillState {
     int   lastSurfaceH{0};
     float customPosX{0.0f};
     float customPosY{0.0f};
+    float lastMeasuredWidth{0.0f}; // Width used for the last automatic placement.
+    float renderedWidth{0.0f};     // Width reported by the renderer for the next solve.
 };
 
 struct FloatingPillInput {
@@ -28,6 +43,7 @@ struct FloatingPillInput {
     bool           inWorld{false};
     bool           recording{false};
     int            recordedTicks{0};
+    float          measuredWidthPx{0.0f};
 };
 
 struct FloatingPillLayout {
@@ -57,7 +73,8 @@ void registerFloatingPillPosition(
     float              x,
     float              y,
     bool               userDragging,
-    float              dragSlopPx
+    float              dragSlopPx,
+    float              measuredWidthPx = 0.0f
 ) noexcept;
 
 [[nodiscard]] std::string formatFloatingPillDuration(int recordedTicks);

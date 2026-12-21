@@ -29,6 +29,11 @@ namespace {
 
 } // namespace
 
+bool fallbackPillAllowed(FallbackPillPolicyInput const& input) noexcept {
+    return !input.nativeUiAvailable && input.recordControlsEnabled && !input.blocked && !input.browserOpen
+        && !input.editorOpen && !input.loadingScreenVisible && !input.dialogVisible && !input.thumbnailPending;
+}
+
 FloatingPillLayout solveFloatingPillLayout(FloatingPillInput const& input, FloatingPillState& state) noexcept {
     FloatingPillLayout out{};
     if (input.surfaceW <= 0 || input.surfaceH <= 0) {
@@ -49,7 +54,9 @@ FloatingPillLayout solveFloatingPillLayout(FloatingPillInput const& input, Float
     out.shouldAutoAnchor = !state.userMoved
                         && (!state.hasAutoAnchor || state.lastInWorld != input.inWorld
                             || state.lastCollapsed != state.collapsed || state.lastRecording != input.recording
-                            || state.lastSurfaceW != input.surfaceW || state.lastSurfaceH != input.surfaceH);
+                            || state.lastSurfaceW != input.surfaceW || state.lastSurfaceH != input.surfaceH
+                            || (input.measuredWidthPx > 0.0f
+                                && std::abs(input.measuredWidthPx - state.lastMeasuredWidth) > 0.5f));
 
     if (input.inWorld) {
         out.anchorX = static_cast<float>(input.surfaceW) - input.safeArea.right - 12.0f * dp;
@@ -64,7 +71,14 @@ FloatingPillLayout solveFloatingPillLayout(FloatingPillInput const& input, Float
         out.pivotY  = 0.0f;
     }
 
+    if (!state.userMoved && input.inWorld && input.measuredWidthPx > 0.0f) {
+        float const width = input.measuredWidthPx;
+        out.anchorX = clampFloatingPillRect(out.anchorX - width, out.anchorY, width, 0.0f, input).x;
+        out.pivotX  = 0.0f;
+    }
+
     if (out.shouldAutoAnchor) {
+        state.lastMeasuredWidth = input.measuredWidthPx;
         state.hasAutoAnchor = true;
         state.lastInWorld   = input.inWorld;
         state.lastCollapsed = state.collapsed;
@@ -91,7 +105,8 @@ void registerFloatingPillPosition(
     float              x,
     float              y,
     bool               userDragging,
-    float              dragSlopPx
+    float              dragSlopPx,
+    float              measuredWidthPx
 ) noexcept {
     if (userDragging && state.hasAutoAnchor) {
         float const delta = std::abs(x - state.customPosX) + std::abs(y - state.customPosY);
@@ -101,6 +116,7 @@ void registerFloatingPillPosition(
     }
     state.customPosX = x;
     state.customPosY = y;
+    state.renderedWidth = measuredWidthPx;
 }
 
 std::string formatFloatingPillDuration(int recordedTicks) { return formatRecordedDuration(recordedTicks); }

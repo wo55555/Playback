@@ -281,6 +281,8 @@ public:
         mLivePose.valid = mLivePose.hasPosition = mLivePose.hasRotation = true;
     }
     [[nodiscard]] uint64_t              worldSessionId() const noexcept;
+    [[nodiscard]] uint64_t              connectionId() const noexcept { return mConnectionId.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t              ensureConnectionId() noexcept;
     [[nodiscard]] ActiveWorldIdentity   activeWorldIdentity() const;
     [[nodiscard]] LocalIdentitySnapshot readLocalIdentity() const;
     [[nodiscard]] bool                  isClientTickReady() const noexcept;
@@ -752,6 +754,8 @@ private:
     std::atomic<uint64_t>                   mLaunchGeneration{0};
     std::atomic<uint64_t>                   mWorldSessionId{0};
     std::atomic<uint64_t>                   mWorldSessionCounter{0};
+    std::atomic<uint64_t>                   mConnectionId{0};
+    std::atomic<uint64_t>                   mConnectionCounter{0};
     std::atomic<void*>                      mClientLevel{nullptr};
     std::atomic<void*>                      mServerLevelAtomic{nullptr};
     std::mutex                              mTickDedupMutex;

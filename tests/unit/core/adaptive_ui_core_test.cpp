@@ -537,6 +537,40 @@ TEST(AdaptiveUiCoreTest, BlendsColorsAndResolvesThemeSpecDimensionsAndShapes) {
     EXPECT_NEAR(expanded.w, 48.0f, 1e-2f);
 }
 
+TEST(AdaptiveUiCoreTest, FallbackPillRequiresMissingNativeUiAndUnobstructedControls) {
+    EXPECT_TRUE(fallbackPillAllowed({.nativeUiAvailable = false}));
+    EXPECT_FALSE(fallbackPillAllowed({.nativeUiAvailable = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.recordControlsEnabled = false}));
+    EXPECT_FALSE(fallbackPillAllowed({.blocked = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.browserOpen = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.editorOpen = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.loadingScreenVisible = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.dialogVisible = true}));
+    EXPECT_FALSE(fallbackPillAllowed({.thumbnailPending = true}));
+}
+
+TEST(AdaptiveUiCoreTest, ReanchorsTopRightPillWhenMeasuredWidthGrows) {
+    FloatingPillState state{};
+    FloatingPillInput input{.surfaceW = 1280, .surfaceH = 720, .dpiScale = 2.0f, .inWorld = true, .measuredWidthPx = 96.0f};
+    input.safeArea.right = 16.0f;
+    auto const narrow = solveFloatingPillLayout(input, state);
+    EXPECT_FALSE(solveFloatingPillLayout(input, state).shouldAutoAnchor);
+
+    registerFloatingPillPosition(state, narrow.anchorX, narrow.anchorY, false, narrow.dragSlopPx, 480.0f);
+    input.measuredWidthPx = state.renderedWidth;
+    auto const wide = solveFloatingPillLayout(input, state);
+    EXPECT_TRUE(wide.shouldAutoAnchor);
+    EXPECT_EQ(wide.pivotX, 0.0f);
+    EXPECT_LT(wide.anchorX, narrow.anchorX);
+    EXPECT_LE(wide.anchorX + input.measuredWidthPx, input.surfaceW - input.safeArea.right - 12.0f * input.dpiScale);
+    EXPECT_FALSE(solveFloatingPillLayout(input, state).shouldAutoAnchor);
+    input.measuredWidthPx += 0.5f;
+    EXPECT_FALSE(solveFloatingPillLayout(input, state).shouldAutoAnchor);
+    state.userMoved = true;
+    input.measuredWidthPx += 100.0f;
+    EXPECT_FALSE(solveFloatingPillLayout(input, state).shouldAutoAnchor);
+}
+
 TEST(AdaptiveUiCoreTest, SolvesFloatingPillLayoutAndFormatsDuration) {
     FloatingPillInput pillIn{};
     FloatingPillState pillState{};
