@@ -17,11 +17,13 @@
 #include "unit/fakes/fake_world_environment.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -174,22 +176,35 @@ TEST(GameRuntimeReplaySupportTest, ClientTickRetriesInitialSnapshotAndPendingSee
         session.screenName = std::move(name);
         game::fake::setSessionState(h.ctx, session);
     };
+    // Launch settles on real elapsed time; only client ticks retry mutations and advance a budgeted seek.
+    auto driveUntil = [&](auto done) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            driveUpdate(engine);
+            if (engine.isReplayWorldReady()) driveTick(engine);
+            if (!engine.isActive()) return false;
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
     screen("inventory_screen");
-    makeReadyReplayWorld(engine);
-    EXPECT_TRUE(engine.isWaitingForScreenClose());
+    makeReadyReplayWorld(h.ctx);
+    engine.onSessionChanged(game::client::sessionState(h.ctx));
+    ASSERT_TRUE(driveUntil([&] { return engine.isWaitingForScreenClose(); })) << "Initial snapshot did not wait";
     EXPECT_TRUE(game::fake::traceSentPackets(h.ctx).empty());
     screen({});
-    driveTick(engine);
-    EXPECT_FALSE(engine.isWaitingForScreenClose());
+    ASSERT_TRUE(driveUntil([&] { return !engine.isWaitingForScreenClose(); })) << "Initial snapshot did not resume";
     screen("trade_screen");
     auto const applied = engine.appliedTick();
     engine.requestSeek(5);
-    for (int i = 0; i < 8 && !engine.isWaitingForScreenClose(); ++i) driveTick(engine);
-    EXPECT_TRUE(engine.isWaitingForScreenClose());
-    EXPECT_TRUE(engine.isSeekPending());
+    ASSERT_TRUE(driveUntil([&] { return engine.isWaitingForScreenClose() || !engine.isSeekPending(); }));
+    ASSERT_TRUE(engine.isWaitingForScreenClose());
+    ASSERT_TRUE(engine.isSeekPending());
+    EXPECT_EQ(engine.seekFinishCount(), 0u);
     EXPECT_EQ(engine.appliedTick(), applied);
     screen({});
-    for (int i = 0; i < 8 && engine.isSeekPending(); ++i) driveTick(engine);
+    ASSERT_TRUE(driveUntil([&] { return !engine.isSeekPending(); })) << "Seek did not resume after screen close";
     EXPECT_FALSE(engine.isWaitingForScreenClose());
     EXPECT_FALSE(engine.isSeekPending());
     EXPECT_EQ(engine.appliedTick(), 5);

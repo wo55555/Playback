@@ -3,6 +3,7 @@
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
 #include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
@@ -28,8 +29,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -62,6 +65,17 @@ inline constexpr bool kHasTypedInstancedFields = requires(InstT const& inst) {
     inst.mNextRenderChunkGeometry;
 };
 
+// Legacy chunk headers omit the fields. Borrow only the stored pointer while
+// the renderer holds the owner; never load or modify the control block.
+template <class T, std::size_t Offset>
+[[nodiscard]] T* borrowChunkTarget(void const* owner) noexcept {
+    static_assert(sizeof(std::shared_ptr<T>) == 2 * sizeof(T*));
+    static_assert(alignof(std::shared_ptr<T>) == alignof(T*) && Offset % alignof(T*) == 0);
+    T* target{};
+    if (owner) std::memcpy(&target, static_cast<std::byte const*>(owner) + Offset, sizeof(target));
+    return target;
+}
+
 template <typename InstT = ::RenderChunkInstanced>
 void clearInstancedMeshData(InstT* instanced) {
     if (instanced == nullptr) return;
@@ -77,16 +91,15 @@ void clearInstancedMeshData(InstT* instanced) {
             return fn;
         }();
         auto* const bytes     = reinterpret_cast<std::uint8_t*>(instanced);
-        auto const  resetGeom = [](void* geometry) {
-            if (geometry != nullptr) static_cast<::RenderChunkGeometry*>(geometry)->reset();
+        auto const  resetGeom = [](::RenderChunkGeometry* geometry) {
+            if (geometry) geometry->reset();
         };
-        if (auto* const shared = *reinterpret_cast<std::uint8_t**>(bytes + 0x10); shared != nullptr) {
-            resetGeom(*reinterpret_cast<void**>(shared + 0x28));
-        }
-        resetGeom(*reinterpret_cast<void**>(bytes + 0x20));
+        auto* shared = borrowChunkTarget<::RenderChunkShared, 0x10>(instanced);
+        resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x28>(shared));
+        resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x20>(instanced));
         bytes[8] &= static_cast<std::uint8_t>(~0x10u);
-        resetGeom(*reinterpret_cast<void**>(bytes + 0x58));
-        resetGeom(*reinterpret_cast<void**>(bytes + 0x68));
+        resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x58>(instanced));
+        resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x68>(instanced));
         if (resetIndices != nullptr) {
             resetIndices(bytes + 0x30);
             resetIndices(bytes + 0x78);
@@ -103,35 +116,36 @@ void clearInstancedMeshData(InstT* instanced) {
     }
 }
 
-template <typename InstT = ::RenderChunkInstanced>
+template <typename InstT, typename CameraT>
 [[nodiscard]] std::shared_ptr<InstT>
-getRenderChunkInstancedAtSharedBySig(::LevelRendererCamera const& camera, ::SubChunkPos const& scPos) {
-    using GetRenderChunkInstancedAtSharedFn =
-        std::shared_ptr<InstT>* (*)(::LevelRendererCamera const*, std::shared_ptr<InstT>*, ::SubChunkPos const&);
+getRenderChunkInstancedAtSharedBySig(CameraT const& camera, ::SubChunkPos const& scPos) {
+    using Owner = std::shared_ptr<InstT>;
+    if constexpr (requires { &CameraT::getRenderChunkInstancedAtShared; }) {
+        using Getter = Owner (CameraT::*)(::SubChunkPos const&) const;
+        static_assert(std::is_same_v<decltype(&CameraT::getRenderChunkInstancedAtShared), Getter>);
+    }
+    static_assert(sizeof(Owner) == 16 && alignof(Owner) == 8 && std::is_nothrow_move_constructible_v<Owner>);
+    using GetRenderChunkInstancedAtSharedFn = void* (*)(CameraT const*, void*, ::SubChunkPos const&);
     static GetRenderChunkInstancedAtSharedFn const fn = reinterpret_cast<GetRenderChunkInstancedAtSharedFn>(
         game::sig::resolveSignature(game::sig::keys::RenderChunkGetInstancedAtShared)
     );
     if (fn == nullptr) return {};
-    alignas(std::shared_ptr<InstT>) std::byte storage[sizeof(std::shared_ptr<InstT>)];
-    auto*                                     rawOut = reinterpret_cast<std::shared_ptr<InstT>*>(storage);
-    fn(&camera, rawOut, scPos);
-    auto*                  constructed = std::launder(rawOut);
-    std::shared_ptr<InstT> instanced   = std::move(*constructed);
+    // The member sret slot follows this. Keep the returned strong reference
+    // alive through eviction and release it through the original control block.
+    alignas(Owner) std::byte storage[sizeof(Owner)];
+    fn(&camera, storage, scPos);
+    auto* constructed = std::launder(reinterpret_cast<Owner*>(storage));
+    Owner instanced   = std::move(*constructed);
     std::destroy_at(constructed);
     return instanced;
 }
 
 [[maybe_unused]] bool evictStaleInstancedIfSharedEmptyRaw(void* instanced) {
     if (instanced == nullptr) return false;
-    auto const* const     bytes           = static_cast<std::uint8_t const*>(instanced);
-    constexpr std::size_t kInstGeomOffset = 0x20;
-    auto const* const     shared          = *reinterpret_cast<void* const*>(bytes + 0x10);
-    auto const* const     instGeom = *reinterpret_cast<::RenderChunkGeometry const* const*>(bytes + kInstGeomOffset);
+    auto const* shared   = borrowChunkTarget<::RenderChunkShared, 0x10>(instanced);
+    auto const* instGeom = borrowChunkTarget<::RenderChunkGeometry, 0x20>(instanced);
     if (instGeom == nullptr) return false;
-    auto const* const sharedGeom =
-        shared != nullptr
-            ? *reinterpret_cast<::RenderChunkGeometry const* const*>(static_cast<std::uint8_t const*>(shared) + 0x28)
-            : nullptr;
+    auto const* sharedGeom = borrowChunkTarget<::RenderChunkGeometry, 0x28>(shared);
     if (sharedGeom == nullptr || !hasRenderableMesh(*sharedGeom)) {
         if (instGeom != sharedGeom || !isGeometryEmpty(*instGeom)) {
             clearInstancedMeshData(static_cast<::RenderChunkInstanced*>(instanced));
@@ -188,9 +202,8 @@ void evictEmptySubChunkInstances(::BlockPos const& worldPos) {
                     clearInstancedMeshData(inst);
                 }
             } else {
-                auto const* bytes    = reinterpret_cast<std::uint8_t const*>(inst);
-                auto const* instGeom = *reinterpret_cast<::RenderChunkGeometry const* const*>(bytes + 0x20);
-                auto const* nextGeom = *reinterpret_cast<::RenderChunkGeometry const* const*>(bytes + 0x68);
+                auto const* instGeom = borrowChunkTarget<::RenderChunkGeometry, 0x20>(inst);
+                auto const* nextGeom = borrowChunkTarget<::RenderChunkGeometry, 0x68>(inst);
                 if ((instGeom != nullptr && !isGeometryEmpty(*instGeom))
                     || (nextGeom != nullptr && !isGeometryEmpty(*nextGeom))) {
                     clearInstancedMeshData(inst);
@@ -383,12 +396,11 @@ bool visibilityBuilding(SharedT const& chunk) noexcept {
 }
 
 template <typename SharedT>
-auto const& currentGeometry(SharedT const& chunk) noexcept {
+::RenderChunkGeometry* currentGeometry(SharedT const& chunk) noexcept {
     if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
-        return chunk.mCurrentRenderChunkGeometry;
+        return chunk.mCurrentRenderChunkGeometry.get();
     } else {
-        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
-        return *reinterpret_cast<std::shared_ptr<::RenderChunkGeometry> const*>(bytes + 0x28);
+        return borrowChunkTarget<::RenderChunkGeometry, 0x28>(&chunk);
     }
 }
 
@@ -397,8 +409,7 @@ bool hasBuildingGeometry(SharedT const& chunk) noexcept {
     if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
         return chunk.mBuildingRenderChunkGeometry != nullptr;
     } else {
-        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
-        return *reinterpret_cast<std::shared_ptr<::RenderChunkGeometry> const*>(bytes + 0x40) != nullptr;
+        return borrowChunkTarget<::RenderChunkGeometry, 0x40>(&chunk) != nullptr;
     }
 }
 
@@ -418,7 +429,7 @@ void snapLoadedRenderChunkFade(::IClientInstance* client, int dimensionId) noexc
     for (auto const& [_, weak] : *coordinator->mRenderChunkSharedMap) {
         auto chunk = weak.lock();
         if (!chunk || chunkBuilding(*chunk)) continue;
-        auto const& geometry = currentGeometry(*chunk);
+        auto* geometry = currentGeometry(*chunk);
         if (geometry && isBuilt(*geometry) && geometry->mReadyTime > 0.0f) {
             geometry->mReadyTime = std::max(0.001f, geometry->mReadyTime - 60.0f);
         }
@@ -445,7 +456,7 @@ ExportRenderChunkSettleSnapshot sampleExportRenderChunkSettle(::IClientInstance*
         auto chunk = weak.lock();
         if (!chunk) continue;
         if (chunkBuilding(*chunk) || hasBuildingGeometry(*chunk) || visibilityBuilding(*chunk)) ++snap.inFlight;
-        auto const& geometry = currentGeometry(*chunk);
+        auto const* geometry = currentGeometry(*chunk);
         if (geometry && isBuilt(*geometry)) ++snap.builtChunks;
     }
     return snap;

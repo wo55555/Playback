@@ -13,6 +13,7 @@
 #include "mc/world/phys/HitResultType.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SubChunkCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
@@ -38,9 +39,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -134,6 +137,8 @@ using game::compat::dimensionIdValue;
 using game::compat::makeDimensionType;
 constexpr int32_t kFirstCustomDimensionId = 1000;
 
+// Older headers expose an empty name store. Keep the legacy layout confined to
+// those stubs; a new, nonempty SDK layout must provide its own typed access.
 struct DimensionIdTypeHash {
     size_t operator()(DimensionIdType const& id) const noexcept { return static_cast<size_t>(dimensionIdValue(id)); }
 };
@@ -141,15 +146,8 @@ struct DimensionIdTypeHash {
 struct DimensionBidirectionalMapLayout {
     std::unordered_map<std::string, DimensionIdType>                      mRight;
     std::unordered_map<DimensionIdType, std::string, DimensionIdTypeHash> mLeft;
-
-    [[nodiscard]] bool contains(std::string const& name) const { return mRight.contains(name); }
-    [[nodiscard]] bool contains(DimensionIdType const& id) const { return mLeft.contains(id); }
-
-    void emplace(std::string const& name, DimensionIdType const& id) {
-        mRight.emplace(name, id);
-        mLeft.emplace(id, name);
-    }
 };
+static_assert(sizeof(DimensionBidirectionalMapLayout) == 128 && alignof(DimensionBidirectionalMapLayout) == 8);
 
 struct DimensionNameIdStoreLayout {
     DimensionIdType                 mFirstCustomId;
@@ -186,6 +184,9 @@ template <typename Store>
         static_assert(sizeof(Store) == sizeof(DimensionNameIdStoreLayout));
         return rawStore;
     } else {
+        static_assert(std::is_empty_v<Store>);
+        if (reinterpret_cast<std::uintptr_t>(rawStore) % alignof(DimensionNameIdStoreLayout) != 0)
+            return static_cast<DimensionNameIdStoreLayout*>(nullptr);
         return reinterpret_cast<DimensionNameIdStoreLayout*>(rawStore);
     }
 }
@@ -279,15 +280,20 @@ std::string encodePersistentColumnFromPackets(
         persistentSub.heightMapType =
             (rawType >= 0 && rawType <= 3) ? static_cast<int8_t>(rawType) : static_cast<int8_t>(0);
         if (persistentSub.heightMapType == 1) {
+            auto copyHeightMap = [&](auto const& map) {
+                auto const bytes = std::as_bytes(std::span{map});
+                static_assert(decltype(bytes)::extent == 256);
+                persistentSub.heightMapBytes.assign(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+            };
             [&](auto const& hmValue) {
                 if constexpr (requires { hmValue.has_value(); }) {
                     if (hmValue.has_value()) {
-                        persistentSub.heightMapBytes.assign(reinterpret_cast<char const*>(hmValue->data()), 256);
+                        copyHeightMap(*hmValue);
                     } else {
                         persistentSub.heightMapType = 0;
                     }
                 } else {
-                    persistentSub.heightMapBytes.assign(reinterpret_cast<char const*>(hmValue.data()), 256);
+                    copyHeightMap(hmValue);
                 }
             }(*hm.mSubchunkHeightMap);
         }
@@ -1030,12 +1036,15 @@ Status writeDimension(Manager& mgr, DimensionProfile const& p, bool registration
             defs.emplace(p.name, std::move(def));
         }
         if (!registration || (n != names.mRight.end() && i != names.mLeft.end())) return okStatus();
-        names.emplace(p.name, id);
+        bool addedName = false;
+        bool addedId   = false;
         try {
+            addedName = names.mRight.emplace(p.name, id).second;
+            addedId   = names.mLeft.emplace(id, p.name).second;
             mgr._registerCustomDimensionWithFactory(p.name, makeDimensionType(p.dimensionId));
         } catch (...) {
-            names.mRight.erase(p.name);
-            names.mLeft.erase(id);
+            if (addedName) names.mRight.erase(p.name);
+            if (addedId) names.mLeft.erase(id);
             return failed(__func__);
         }
         if (dimensionIdValue(store->mNextCustomId) <= p.dimensionId && p.dimensionId < dimensionIdValue(store->mMaxId))

@@ -20,6 +20,7 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/RenderCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/game/compat/SubChunkCompat.h"
@@ -141,9 +142,11 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -437,7 +440,8 @@ struct PacketReadVtableCapture {
         PacketReadFn const original = readers().findOriginal(*reinterpret_cast<void** const*>(packet));
         auto const         begin    = stream.mReadPointer;
         typename PacketReadSret::ReturnStorage result = callOriginal(original, stream, reflectionCtx);
-        if (auto const fn = callback().load(std::memory_order_acquire)) {
+        if (auto const fn = callback().load(std::memory_order_acquire);
+            fn && stream.mView.data() && begin <= stream.mReadPointer && stream.mReadPointer <= stream.mView.size()) {
             fn(packet, stream.mView.data() + begin, stream.mReadPointer - begin, static_cast<bool>(result));
         }
         return result;
@@ -520,7 +524,8 @@ struct PlaybackPacketReadHook
         auto const begin  = stream.mReadPointer;
         auto       result = this->origin(stream, reflectionCtx, subId);
         std::shared_lock lock(gPacketReadMutex);
-        if (gPacketReadCallbacks.onPacketRead) {
+        if (gPacketReadCallbacks.onPacketRead && stream.mView.data() && begin <= stream.mReadPointer
+            && stream.mReadPointer <= stream.mView.size()) {
             gPacketReadCallbacks.onPacketRead(
                 this,
                 stream.mView.data() + begin,
@@ -791,6 +796,43 @@ injectBlockVisualComponentsWithContext(std::vector<BlockVisualInjectItem> const&
 }
 
 // --- GameRules ---
+
+// The address-bound setter has the same declaration as the imported setter.
+// On x64 its trivial value occupies one register; the packet owner is constructed
+// in a hidden return slot immediately after this. Never copy its control state.
+using RuleValue = std::variant<cereal::NullType, bool, int, float>;
+using RulePacket = std::unique_ptr<GameRulesChangedPacket>;
+using RuleSetter = RulePacket (GameRules::*)(
+    GameRule*, RuleValue, GameRule::Type, bool, bool*, bool*, GameRule::ValidationError*
+);
+static_assert(std::is_same_v<decltype(&GameRules::_setGameRule), RuleSetter>);
+static_assert(std::is_trivially_copyable_v<RuleValue> && sizeof(RuleValue) == 8 && alignof(RuleValue) == 4);
+static_assert(sizeof(RulePacket) == 8 && alignof(RulePacket) == 8);
+static_assert(std::has_virtual_destructor_v<::Packet>);
+
+struct alignas(RuleValue) NativeRuleValue {
+    std::byte bytes[sizeof(RuleValue)];
+};
+static_assert(sizeof(NativeRuleValue) == sizeof(RuleValue));
+
+using NativeRuleSetter = void* (*)(
+    GameRules*, void*, GameRule*, NativeRuleValue, GameRule::Type, bool, bool*, bool*, GameRule::ValidationError*
+);
+
+void disableResolvedRule(NativeRuleSetter setter, GameRules& rules, GameRule& rule) {
+    if (!setter) {
+        rule.mValue = false;
+        return;
+    }
+    RuleValue const value{false};
+    NativeRuleValue native;
+    std::memcpy(native.bytes, &value, sizeof(value));
+    alignas(RulePacket) std::byte result[sizeof(RulePacket)];
+    setter(&rules, result, &rule, native, GameRule::Type::Bool, false, nullptr, nullptr, nullptr);
+    // returnPacket=false normally yields an empty owner. End its lifetime even
+    // if the game supplies a packet; its virtual destructor owns deallocation.
+    std::destroy_at(std::launder(reinterpret_cast<RulePacket*>(result)));
+}
 
 template <class GameRulesT>
 void lockReplayWorldGameRulesDirect(GameRulesT& gameRules) {
@@ -1238,26 +1280,12 @@ BlockVisualInjectCounts injectBlockVisualComponents(std::vector<BlockVisualInjec
 
 void lockReplayWorldGameRules(GameRules& gameRules) {
     if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::GameRulesSetGameRule)) {
-        auto&             rulesVec = *gameRules.mGameRules;
-        static auto const setGameRuleFn =
-            game::sym::resolveMember<std::unique_ptr<GameRulesChangedPacket> (GameRules::*)(
-                GameRule*,
-                std::variant<cereal::NullType, bool, int, float>,
-                GameRule::Type,
-                bool,
-                bool*,
-                bool*,
-                GameRule::ValidationError*
-            )>(game::sym::keys::GameRulesSetGameRule);
+        static auto const setter = game::sym::resolveFunction<NativeRuleSetter>(game::sym::keys::GameRulesSetGameRule);
+        auto& rulesVec = *gameRules.mGameRules;
         for (auto const index :
              {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
             if (auto const idx = static_cast<std::size_t>(index); idx < rulesVec.size()) {
-                if (setGameRuleFn) {
-                    (gameRules
-                     .*setGameRuleFn)(&rulesVec[idx], false, GameRule::Type::Bool, false, nullptr, nullptr, nullptr);
-                } else {
-                    rulesVec[idx].mValue = false;
-                }
+                disableResolvedRule(setter, gameRules, rulesVec[idx]);
             }
         }
     } else if constexpr (profiles::kActiveProfile.quirks.useVtablePacketReadCapture) {

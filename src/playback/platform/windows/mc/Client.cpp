@@ -20,6 +20,7 @@
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"

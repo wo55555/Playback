@@ -453,6 +453,7 @@
     ],
     "windows_integration": [
       "tests/platform/windows/downsample_shader_test.cpp",
+      "tests/platform/windows/hook_group_test.cpp",
       "tests/platform/windows/windows_wave_out_audio_output_test.cpp"
     ],
     "android_unit": [

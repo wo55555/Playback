@@ -397,7 +397,7 @@ concept HasParticleSystemRender = requires {
     requires kIsVoidFnPtr<decltype(&SystemEngineT::render)>;
 };
 
-// HookGroup discards unhook results. Keep failed removals marked installed so teardown can retry them.
+// Failed removals stay marked installed so teardown can retry them.
 struct VisibilityHookSlot {
     char const* name;
     bool (*setEnabled)(bool);

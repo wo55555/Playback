@@ -16,7 +16,7 @@ public:
 private:
     AndroidActivityLifecycleHook mActivity;
     bool mCache{}, mPreview{}, mRuntime{}, mAudio{}, mCapture{};
-    bool mEnvironment{}, mVisibility{}, mFreeze{}, mBound{}, mDrained{};
+    bool mEnvironment{}, mVisibility{}, mRenderChunk{}, mFmodNrt{}, mFreeze{}, mBound{}, mDrained{};
 };
 
 } // namespace playback::platform::android

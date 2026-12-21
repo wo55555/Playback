@@ -81,7 +81,7 @@ public:
     }
 
     bool enable() try {
-        if (mApp.isRunning()) return true;
+        if (mApp.isRunning() && !mDisabling) return true;
         if (mInstalled && !disable()) return false;
         mContext.owner = std::this_thread::get_id();
         mContext.renderer = &graphics::gImGuiRenderer;
@@ -91,7 +91,7 @@ public:
             playback::runtime::command::registerRecordCommand(mConfig.command.record);
             mCommands = true;
         }
-        if (!installHooks()) return rollback();
+        if (!installHooks()) return false;
         auto status = mApp.start();
         if (auto* error = game::errorOf(status)) {
             log::error(mContext, "Playback start failed at {}: {}", error->primitive, error->reason);
@@ -112,21 +112,25 @@ public:
 
     bool disable() {
         if (!mInstalled) return true;
+        if (!mContext.onOwner()) return false;
+        mDisabling = true;
         exporting::stopEncoderDetection();
         graphics::setReplayMouseInputActive(false);
+        // Detach and drain before client updates can drive destruction of runtime owners.
+        if (!mHooksRemoved && !removeHooks()) return false;
+        mHooksRemoved = true;
         (void)mApp.requestStop();
-        if (!mContext.onOwner()) return false;
-        if (mContext.editorContext) mc::unbindEditor(mContext);
-        // Leave the client update hook installed while callbacks or server work are outstanding.
+        // With client updates detached, each disable retry pumps outstanding work.
         if (mApp.isStopping()) {
             game::native::pump(mContext);
             if (!mc::advanceShutdown()) return false;
         }
-        if (!removeHooks()) return false;
         exporting::shutdownEncoderDetection();
         mContext.renderer = nullptr;
         mContext.networkHandler = nullptr;
         mContext.screenModel.reset();
+        mHooksRemoved = false;
+        mDisabling = false;
         mInstalled = false;
         return true;
     }
@@ -144,7 +148,7 @@ private:
             || !graphics::hookRendererInit(true) || !graphics::hookD3D12(true) || !graphics::hookReplayMouse(true)
             || !screen::hookMainMenu(true) || !visuals::tryHookReplayEntityVisibility(true)) {
             log::error(mContext, "Unable to install required Windows hooks");
-            return false;
+            return rollback();
         }
         screen::setRecordingIndicatorPosition(mConfig.record.indicatorPosition);
         screen::hookRecordControls(true);
@@ -176,8 +180,8 @@ private:
         ok &= visuals::tryHookReplayEntityVisibility(false);
         ok &= screen::hookMainMenu(false);
         ok &= graphics::hookReplayMouse(false);
-        ok &= graphics::hookRendererInit(false);
         ok &= graphics::hookD3D12(false);
+        ok &= graphics::hookRendererInit(false);
         ok &= recording::hookNetwork(false);
         ok &= playback::runtime::hookClientTick(false);
         if (!ok) log::error(mContext, "Windows hooks still active; refusing unload");
@@ -187,7 +191,7 @@ private:
     game::Context& mContext = game::activeContext();
     Playback& mApp = mc::activePlayback();
     configuration::Config mConfig;
-    bool mInstalled{}, mCommands{};
+    bool mInstalled{}, mCommands{}, mDisabling{}, mHooksRemoved{};
 };
 
 std::optional<std::string> modVersion() {

@@ -89,8 +89,8 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
         return visuals::areReplaySolidSkyHooksReady() && game::runtime().isSolidSkyHooked();
     });
     mVisibility = rt.setEntityRenderHooksEnabled(true);
-    (void)rt.setRenderChunkHooksEnabled(true);
-    (void)rt.setFmodNrtHooksEnabled(true);
+    mRenderChunk = rt.setRenderChunkHooksEnabled(true);
+    mFmodNrt = rt.setFmodNrtHooksEnabled(true);
 
     auto& context = game::activeContext();
     rt.setSeekFreezeInputProvider([&context] {
@@ -137,10 +137,10 @@ bool AndroidRuntimeBootstrap::shutdown() {
     overlay.setFrameRenderCallback({});
     if (mActivity.hasRetainedState() && (!mActivity.uninstall() || mActivity.hasRetainedState())) return false;
     if (mBound) {
-        rt.setClientUpdateCallback({});
         rt.setTickCallback({});
-        rt.setPacketRecordCallback({});
+        rt.setClientUpdateCallback({});
         rt.setMemorySoundRecordCallback({});
+        rt.setPacketRecordCallback({});
         rt.setNativeUiCallbacks({});
         {
             std::lock_guard lock(game::activeContext().mutex);
@@ -158,6 +158,10 @@ bool AndroidRuntimeBootstrap::shutdown() {
     mFreeze = false;
     rt.setSeekFreezeInputProvider({});
     overlay.setSeekFreezeCaptureArmed(false);
+    if (mFmodNrt && !rt.setFmodNrtHooksEnabled(false)) return false;
+    mFmodNrt = false;
+    if (mRenderChunk && !rt.setRenderChunkHooksEnabled(false)) return false;
+    mRenderChunk = false;
     if (mVisibility && !rt.setEntityRenderHooksEnabled(false)) return false;
     mVisibility = false;
     if (mEnvironment) {

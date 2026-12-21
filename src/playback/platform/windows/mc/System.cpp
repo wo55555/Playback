@@ -14,6 +14,7 @@
 #include "mc/resources/RepositorySources.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/resources/ResourcePackRepository.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/PackCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include <Windows.h>

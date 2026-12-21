@@ -31,6 +31,7 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
