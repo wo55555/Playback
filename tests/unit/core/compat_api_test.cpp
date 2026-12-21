@@ -1,5 +1,6 @@
 #include "playback/CompatApi.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/profiles/SymbolContracts.h"
 
 #include <array>
 #include <cstdint>
@@ -258,3 +259,70 @@ TEST(CompatApiTest, ResolvesCompatCameraPriorityOrder) {
 
 } // namespace
 } // namespace playback::integration
+
+namespace playback::profiles {
+namespace {
+
+TEST(SymbolContractsTest, ResolvesOnlyApplicableKeys) {
+    constexpr auto win = TargetAbi::WinX64;
+    constexpr auto arm = TargetAbi::AndroidArm64;
+    EXPECT_TRUE(resolve("client.update", win) == "ClientInstance::$update");
+    EXPECT_TRUE(resolve("client.update", arm) == "android.slot.ci_update");
+    EXPECT_TRUE(resolve("sub_chunk.reset", win) == game::sig::keys::SubChunkReset);
+    EXPECT_FALSE(resolve("sub_chunk.reset", arm).has_value());
+    EXPECT_FALSE(resolve("level.tick", win).has_value());
+    EXPECT_TRUE(resolve("level.tick", arm) == "android.slot.level_tick");
+    for (auto abi : {win, arm}) {
+        EXPECT_FALSE(resolve("unknown", abi).has_value());
+        EXPECT_FALSE(findLogicalForKey("", abi).has_value());
+        EXPECT_FALSE(findLogicalForKey("unknown", abi).has_value());
+    }
+}
+
+TEST(SymbolContractsTest, RoundTripsEveryPlatformKey) {
+    for (auto const& c : kLogicalContracts) {
+        for (auto abi : {TargetAbi::WinX64, TargetAbi::AndroidArm64}) {
+            auto const key = abi == TargetAbi::WinX64 ? c.winKey : c.androidKey;
+            EXPECT_EQ(contractAppliesTo(c, abi), !key.empty());
+            if (key.empty()) {
+                EXPECT_FALSE(resolve(c.logical, abi).has_value());
+                continue;
+            }
+            EXPECT_TRUE(resolve(c.logical, abi) == key);
+            EXPECT_TRUE(findLogicalForKey(key, abi) == c.logical);
+        }
+    }
+}
+
+TEST(SymbolContractsTest, ReportsMissingRequiredSymbolsAndSignatures) {
+    for (auto abi : {TargetAbi::WinX64, TargetAbi::AndroidArm64}) {
+        std::vector<SymbolBinding>    symbols;
+        std::vector<SignatureBinding> signatures;
+        for (auto const& c : kLogicalContracts) {
+            if (!c.required || !contractAppliesTo(c, abi)) continue;
+            auto const key = abi == TargetAbi::WinX64 ? c.winKey : c.androidKey;
+            if (symbols.size() == signatures.size()) symbols.push_back({key});
+            else signatures.push_back({key, "01"});
+        }
+        ASSERT_FALSE(symbols.empty());
+        ASSERT_FALSE(signatures.empty());
+        TargetProfile profile{};
+        profile.symbols    = symbols;
+        profile.signatures = signatures;
+        EXPECT_TRUE(missingRequiredContracts(profile, abi).empty());
+
+        profile.symbols = profile.symbols.subspan(1);
+        auto missing    = missingRequiredContracts(profile, abi);
+        ASSERT_EQ(missing.size(), 1u);
+        EXPECT_TRUE(findLogicalForKey(symbols.front().key, abi) == missing.front());
+
+        profile.symbols    = symbols;
+        profile.signatures = profile.signatures.subspan(1);
+        missing            = missingRequiredContracts(profile, abi);
+        ASSERT_EQ(missing.size(), 1u);
+        EXPECT_TRUE(findLogicalForKey(signatures.front().key, abi) == missing.front());
+    }
+}
+
+} // namespace
+} // namespace playback::profiles

@@ -21,6 +21,8 @@ namespace fake = game::fake;
 using game::ErrorCode;
 using game::PacketCaptureMode;
 using game::TaskOutcome;
+using playback::FeatureHost;
+using playback::FeatureStatus;
 using playback::LifecycleState;
 using playback::Playback;
 using Trace = std::vector<std::string>;
@@ -75,12 +77,82 @@ struct Host {
     }
 };
 
+TEST(FeatureHostTest, FormatsSingleLineReportsForEveryCapability) {
+    game::CapabilitySnapshot caps;
+    caps.packetCapture.available = true;
+    caps.packetCapture.reason = " \tready\r\n  for capture \t";
+    caps.nativeSpatialAudio.reason = " \n";
+    auto const reports = FeatureHost::evaluate(caps);
+    ASSERT_EQ(reports.size(), 40u);
+    EXPECT_EQ(FeatureHost::formatLine(reports.front()),
+              "feature=client_tick status=failed reason=required_capability_unavailable detail=unspecified");
+    EXPECT_EQ(FeatureHost::formatLine(reports[1]), "feature=packet_capture status=enabled reason=ok detail=ready for capture");
+    EXPECT_EQ(reports[1].detail, "ready for capture");
+    EXPECT_EQ(FeatureHost::formatLine({"audio_capture", FeatureStatus::Skipped, " not\t ready ", "a\r\nb"}),
+              "feature=audio_capture status=skipped reason=not_ready detail=a b");
+    for (auto const& report : reports) {
+        EXPECT_EQ(std::ranges::count(reports, report.id, &playback::FeatureReport::id), 1);
+        if (report.id == "native_spatial_audio") {
+            EXPECT_EQ(FeatureHost::formatLine(report),
+                      "feature=native_spatial_audio status=skipped reason=optional_capability_unavailable detail=unspecified");
+        } else if (report.id != "packet_capture") {
+            EXPECT_EQ(report.status, FeatureStatus::Failed);
+        }
+    }
+    EXPECT_EQ(std::ranges::count(reports, FeatureStatus::Skipped, &playback::FeatureReport::status), 1);
+}
+
+TEST(FeatureHostTest, LogsOnlyChangedReportsUntilReset) {
+    Host host;
+    FeatureHost features;
+    auto caps = game::client::capabilities(host.ctx);
+    auto const first = features.reconcile(host.ctx, caps);
+    ASSERT_EQ(first.size(), 40u);
+    EXPECT_EQ(first, features.reports());
+    Trace expected;
+    for (auto const& report : first) {
+        EXPECT_EQ(report.status, FeatureStatus::Enabled);
+        EXPECT_EQ(report.detail, "none");
+        expected.push_back(FeatureHost::formatLine(report));
+    }
+    EXPECT_EQ(fake::logMessages(host.ctx), expected);
+    EXPECT_TRUE(features.reconcile(host.ctx, caps).empty());
+    ++caps.revision;
+    EXPECT_TRUE(features.reconcile(host.ctx, caps).empty());
+    EXPECT_EQ(fake::logMessages(host.ctx), expected);
+    caps.packetCapture.available = false;
+    caps.packetCapture.reason = "missing\nsource";
+    auto changed = features.reconcile(host.ctx, caps);
+    ASSERT_EQ(changed.size(), 1u);
+    EXPECT_EQ(changed.front().id, "packet_capture");
+    EXPECT_EQ(changed.front().status, FeatureStatus::Failed);
+    EXPECT_FALSE(features.isEnabled("packet_capture"));
+    EXPECT_FALSE(features.find("unknown").has_value());
+    expected.push_back("feature=packet_capture status=failed reason=required_capability_unavailable detail=missing source");
+    caps.packetCapture.reason = "missing source";
+    EXPECT_TRUE(features.reconcile(host.ctx, caps).empty());
+    caps.packetCapture.reason = "unavailable";
+    changed = features.reconcile(host.ctx, caps);
+    ASSERT_EQ(changed.size(), 1u);
+    EXPECT_EQ(features.find("packet_capture"), std::optional{changed.front()});
+    expected.push_back("feature=packet_capture status=failed reason=required_capability_unavailable detail=unavailable");
+    EXPECT_EQ(fake::logMessages(host.ctx), expected);
+    features.reset();
+    EXPECT_TRUE(features.reports().empty());
+    EXPECT_EQ(features.reconcile(host.ctx, caps), FeatureHost::evaluate(caps));
+    EXPECT_EQ(fake::logMessages(host.ctx).size(), expected.size() + first.size());
+}
+
 TEST(PlaybackLifecycleTest, RepeatedStartStopAndIdempotentStop) {
     Host host;
     host.expectSettled();
     EXPECT_FALSE(host.app.requestStop());
     for (std::uint64_t cycle = 1; cycle <= 2; ++cycle) {
         ASSERT_TRUE(game::isOk(host.app.start()));
+        EXPECT_EQ(host.app.featureHost().reports(), FeatureHost::evaluate(game::client::capabilities(host.ctx)));
+        EXPECT_TRUE(host.app.featureHost().isEnabled("packet_capture"));
+        EXPECT_EQ(std::ranges::count(fake::logMessages(host.ctx), "feature=packet_capture status=enabled reason=ok detail=none"),
+                  static_cast<std::ptrdiff_t>(cycle));
         EXPECT_TRUE(host.app.isRunning());
         EXPECT_EQ(host.app.generation(), cycle);
         EXPECT_EQ(codeOf(host.app.start()), ErrorCode::Busy);
@@ -100,6 +172,7 @@ TEST(PlaybackLifecycleTest, RepeatedStartStopAndIdempotentStop) {
         EXPECT_EQ(std::ranges::count(trace, "tick"), 1);
         EXPECT_EQ(std::ranges::count(trace, "packet"), 1);
         host.finishStop();
+        EXPECT_TRUE(host.app.featureHost().reports().empty());
         fake::clearTrace(host.ctx);
         EXPECT_TRUE(game::isOk(host.app.stop()));
         fake::emitClientTick(host.ctx, {});
@@ -181,9 +254,11 @@ TEST(PlaybackLifecycleTest, CapabilitiesGateCaptureAndLiveReplayUntilRestored) {
         EXPECT_FALSE(binding->replayer.isActive());
     }
     fake::emitCapabilitiesChanged(host.ctx, available);
+    EXPECT_TRUE(host.app.featureHost().isEnabled("packet_capture"));
     fake::emitClientUpdate(host.ctx, {});
     EXPECT_EQ(host.mode(), PacketCaptureMode::Passive);
     fake::emitCapabilitiesChanged(host.ctx, disabled);
+    EXPECT_FALSE(host.app.featureHost().isEnabled("packet_capture"));
     fake::emitClientUpdate(host.ctx, {});
     EXPECT_EQ(host.mode(), PacketCaptureMode::Off);
     fake::emitCapabilitiesChanged(host.ctx, available);

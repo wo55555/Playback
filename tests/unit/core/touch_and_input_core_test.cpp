@@ -15,6 +15,7 @@
 #include <glm/vec4.hpp>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -34,7 +35,7 @@ namespace {
 using playback::i18n::literals::operator""_tr;
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2610_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile = playback::profiles::kActiveProfile;
+namespace a2610 = playback::profiles::detail;
 #else
 namespace android_2610_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -44,12 +45,11 @@ using ::playback::profiles::TargetProfile;
 namespace android_2610_test {
 #include "playback/profiles/targets/android_arm64_2610.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile =
-    android_2610_test::playback::profiles::detail::kTargetProfile;
+namespace a2610 = android_2610_test::playback::profiles::detail;
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2620_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile = playback::profiles::kActiveProfile;
+namespace a2620 = playback::profiles::detail;
 #else
 namespace android_2620_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -59,12 +59,11 @@ using ::playback::profiles::TargetProfile;
 namespace android_2620_test {
 #include "playback/profiles/targets/android_arm64_2620.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile =
-    android_2620_test::playback::profiles::detail::kTargetProfile;
+namespace a2620 = android_2620_test::playback::profiles::detail;
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2630_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile = playback::profiles::kActiveProfile;
+namespace a2630 = playback::profiles::detail;
 #else
 namespace android_2630_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -74,12 +73,11 @@ using ::playback::profiles::TargetProfile;
 namespace android_2630_test {
 #include "playback/profiles/targets/android_arm64_2630.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile =
-    android_2630_test::playback::profiles::detail::kTargetProfile;
+namespace a2630 = android_2630_test::playback::profiles::detail;
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2640_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile = playback::profiles::kActiveProfile;
+namespace a2640 = playback::profiles::detail;
 #else
 namespace android_2640_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -89,12 +87,11 @@ using ::playback::profiles::TargetProfile;
 namespace android_2640_test {
 #include "playback/profiles/targets/android_arm64_2640.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile =
-    android_2640_test::playback::profiles::detail::kTargetProfile;
+namespace a2640 = android_2640_test::playback::profiles::detail;
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2650_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile = playback::profiles::kActiveProfile;
+namespace a2650 = playback::profiles::detail;
 #else
 namespace android_2650_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -104,12 +101,11 @@ using ::playback::profiles::TargetProfile;
 namespace android_2650_test {
 #include "playback/profiles/targets/android_arm64_2650.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile =
-    android_2650_test::playback::profiles::detail::kTargetProfile;
+namespace a2650 = android_2650_test::playback::profiles::detail;
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2660_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile = playback::profiles::kActiveProfile;
+namespace a2660 = playback::profiles::detail;
 #else
 namespace android_2660_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
@@ -119,9 +115,38 @@ using ::playback::profiles::TargetProfile;
 namespace android_2660_test {
 #include "playback/profiles/targets/android_arm64_2660.h"
 }
-inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile =
-    android_2660_test::playback::profiles::detail::kTargetProfile;
+namespace a2660 = android_2660_test::playback::profiles::detail;
 #endif
+
+struct AndroidProfileFixture {
+    playback::profiles::TargetProfile const&          runtime;
+    std::span<playback::profiles::FieldBinding const> baseline;
+};
+
+constexpr AndroidProfileFixture kAndroid2610Profile{
+    a2610::kTargetProfile,
+    a2610::offline_baseline::kOfflineBaselineFields
+};
+constexpr AndroidProfileFixture kAndroid2620Profile{
+    a2620::kTargetProfile,
+    a2620::offline_baseline::kOfflineBaselineFields
+};
+constexpr AndroidProfileFixture kAndroid2630Profile{
+    a2630::kTargetProfile,
+    a2630::offline_baseline::kOfflineBaselineFields
+};
+constexpr AndroidProfileFixture kAndroid2640Profile{
+    a2640::kTargetProfile,
+    a2640::offline_baseline::kOfflineBaselineFields
+};
+constexpr AndroidProfileFixture kAndroid2650Profile{
+    a2650::kTargetProfile,
+    a2650::offline_baseline::kOfflineBaselineFields
+};
+constexpr AndroidProfileFixture kAndroid2660Profile{
+    a2660::kTargetProfile,
+    a2660::offline_baseline::kOfflineBaselineFields
+};
 
 struct AndroidProfileExpectation {
     std::string_view targetId;
@@ -154,25 +179,24 @@ struct AndroidProfileExpectation {
     std::size_t      slotSceneStackTopScreen;
 };
 
-[[nodiscard]] constexpr bool checkField(
-    playback::profiles::TargetProfile const& profile,
-    std::string_view                         key,
-    std::size_t                              expectedOffset
-) noexcept {
-    auto const* binding = profile.findField(key);
-    return binding != nullptr && binding->offset == expectedOffset;
+[[nodiscard]] constexpr bool
+checkField(AndroidProfileFixture const& profile, std::string_view key, std::size_t expectedOffset) noexcept {
+    for (auto const& binding : profile.baseline) {
+        if (binding.key == key) return binding.offset == expectedOffset;
+    }
+    return false;
 }
 
-[[nodiscard]] constexpr bool verifyAndroidProfile(
-    playback::profiles::TargetProfile const& profile,
-    AndroidProfileExpectation const&         expected
-) noexcept {
-    return profile.targetId == expected.targetId && profile.osName == "android" && profile.archName == "arm64"
-        && profile.mcVersion == expected.mcVersion && profile.mcCode == expected.mcCode
-        && profile.fmodLibraryName == "libfmod.so"
-        && profile.fingerprint.expectedBuildLabel == expected.expectedBuildLabel
-        && profile.fingerprint.elfBuildIdHex.empty() && profile.symbols.empty() && profile.signatures.empty()
-        && profile.fields.size() == 24 && checkField(profile, "android.ci.m_minecraft_game", expected.ciMinecraftGame)
+[[nodiscard]] constexpr bool
+verifyAndroidProfile(AndroidProfileFixture const& profile, AndroidProfileExpectation const& expected) noexcept {
+    auto const& runtime = profile.runtime;
+    return runtime.targetId == expected.targetId && runtime.osName == "android" && runtime.archName == "arm64"
+        && runtime.mcVersion == expected.mcVersion && runtime.mcCode == expected.mcCode
+        && runtime.fmodLibraryName == "libfmod.so"
+        && runtime.fingerprint.expectedBuildLabel == expected.expectedBuildLabel
+        && runtime.fingerprint.elfBuildIdHex.empty() && runtime.symbols.empty() && runtime.signatures.empty()
+        && runtime.fields.empty() && profile.baseline.size() == 24
+        && checkField(profile, "android.ci.m_minecraft_game", expected.ciMinecraftGame)
         && checkField(profile, "android.ci.m_minecraft", expected.ciMinecraft)
         && checkField(profile, "android.ci.m_level_renderer", expected.ciLevelRenderer)
         && checkField(profile, "android.ci.m_camera_entity", expected.ciCameraEntity)

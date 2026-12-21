@@ -11,10 +11,13 @@
 
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/profiles/ActiveProfile.h"
+#include "playback/profiles/ProfileBase.h"
 #include "testing/test_framework.h"
 
 #include <algorithm>
 #include <initializer_list>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -24,6 +27,34 @@ namespace {
 using Anchors = AndroidGameAnchors;
 using Input   = mc::AndroidStartupProbeInput;
 using Field   = game::CapabilityState game::CapabilitySnapshot::*;
+
+#ifndef PLAYBACK_PROFILE_ANDROID_ARM64_2660_INCLUDED
+// Isolate the fixture from the active profile's detail namespace.
+namespace fixture::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace fixture::playback::profiles
+namespace fixture {
+#include "playback/profiles/targets/android_arm64_2660.h"
+}
+namespace androidProfile = fixture::playback::profiles::detail;
+#else
+namespace androidProfile = ::playback::profiles::detail;
+#endif
+
+TEST(AndroidAnchorsTest, OfflineBaselineFieldsAreUnavailableAtRuntime) {
+    auto const& profile = androidProfile::kTargetProfile;
+    auto const& fields  = androidProfile::offline_baseline::kOfflineBaselineFields;
+    EXPECT_TRUE(profile.fields.empty());
+    ASSERT_GT(std::size(fields), 0u);
+    for (auto const& field : fields) {
+        EXPECT_FALSE(field.key.empty());
+        EXPECT_NE(field.offset, profiles::FieldBinding{}.offset) << field.key;
+        if (field.key != "android.mc.timer_inlined") EXPECT_GT(field.offset, 0u) << field.key;
+        EXPECT_EQ(profile.findField(field.key), nullptr) << field.key;
+    }
+}
 
 TEST(AndroidAnchorsTest, EmptyImageResolvesNothing) {
     Anchors const a;

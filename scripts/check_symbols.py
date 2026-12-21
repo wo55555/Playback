@@ -34,6 +34,10 @@ BINDING_ARRAY_RE = re.compile(
     r'\barray\s*<\s*(Symbol|Signature|Field)Binding\s*,\s*(\d+)\s*>\s*(\w+)\s*'
     r'(?:=\s*)?\{\s*\{(.*?)\}\s*\}\s*;', re.DOTALL
 )
+ANDROID_BASELINE_RE = re.compile(
+    r'\bnamespace\s+offline_baseline\s*\{\s*inline\s+constexpr\s+FieldBinding\s+'
+    r'kOfflineBaselineFields\s*\[\s*\]\s*=\s*\{([^;]*)\}\s*;\s*\}'
+)
 UINT_RE = re.compile(r'(0[xX][0-9a-fA-F]+|0|[1-9][0-9]*)(?:[uU](?:ll|LL|l|L)?|(?:ll|LL|l|L)[uU]?)?')
 ZERO_ALLOWED_FIELDS = {"android.mc.timer_inlined"}
 
@@ -152,25 +156,36 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
     errors: list[str] = []
     keys: set[str] = set()
     android = platform == "android"
-    arrays = list(BINDING_ARRAY_RE.finditer(cleaned))
-    if not android:
+    if android:
+        code = CPP_COMMENT_OR_STR_RE.sub('""', cleaned)
+        if re.search(r'\bkFields\b', code):
+            errors.append(f"[check_symbols] {filename}: runtime kFields is forbidden")
+        if (len(re.findall(r'\bfields\b', code)) != 1
+                or not re.search(r'\bprofile\s*\.\s*fields\s*=\s*\{\s*\}\s*;', code)):
+            errors.append(f"[check_symbols] {filename}: require exactly one profile.fields = {{}};")
+        baseline = ANDROID_BASELINE_RE.search(cleaned)
+        if not baseline or len(re.findall(r'\bkOfflineBaselineFields\b', code)) != 1:
+            errors.append(f"[check_symbols] {filename}: require one offline_baseline::kOfflineBaselineFields definition only")
+            return keys, errors
+        arrays = [("Field", None, "kOfflineBaselineFields", baseline[1])]
+    else:
+        arrays = [match.groups() for match in BINDING_ARRAY_RE.finditer(cleaned)]
         for name, value in re.findall(r'\b(\w+Rva)\s*=\s*([^;]*);', cleaned):
             if not _valid_rva(value):
                 errors.append(f"[check_symbols] {filename}: invalid RVA for {name}: {value!r}")
         declared = re.findall(r'\barray\s*<\s*(?:Symbol|Signature)Binding\b', cleaned)
-        if len(declared) != sum(array[1] != "Field" for array in arrays):
+        if len(declared) != sum(array[0] != "Field" for array in arrays):
             errors.append(f"[check_symbols] {filename}: malformed symbol/signature binding array")
-    for array in arrays:
-        kind, count, name, body = array.groups()
-        if android and (kind != "Field" or name != "kFields"):
-            continue
+    for kind, count, name, body in arrays:
         if not android and kind == "Field":
             continue
         prefix = f"[check_symbols] {filename}: {name}"
         # Parse the entire initializer, including malformed entries and implicit empty slots.
         entries = re.findall(r'\{([^{}]*)\}', body)
-        if len(entries) != int(count) or not re.fullmatch(r'\s*(?:\{[^{}]*\}\s*,\s*)*(?:\{[^{}]*\}\s*)?', body):
-            errors.append(f"{prefix}: malformed initializer or incorrect binding count (expected {count})")
+        if (count is not None and len(entries) != int(count)) or not re.fullmatch(
+            r'\s*(?:\{[^{}]*\}\s*,\s*)*(?:\{[^{}]*\}\s*)?', body
+        ):
+            errors.append(f"{prefix}: malformed initializer or incorrect binding count")
         for entry in entries:
             key, _, value = entry.partition(',')
             value = value.strip().removesuffix(',').strip()
@@ -184,7 +199,7 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
                     errors.append(f"{prefix}: duplicate field key '{key}'")
                 keys.add(key)
                 offset = UINT_RE.fullmatch(value)
-                if not offset or int(offset[1], 0) >= 1 << 64:
+                if not offset or int(offset[1], 0) >= (1 << 64) - 1:
                     errors.append(f"{prefix}: invalid integer offset for '{key}': {value!r}")
                 elif int(offset[1], 0) == 0 and key not in ZERO_ALLOWED_FIELDS:
                     errors.append(f"{prefix}: zero offset for '{key}'")
@@ -209,7 +224,7 @@ def _validate_arrays(filename: str, cleaned: str, platform: str) -> tuple[set[st
                 elif not _valid_rva(parts[1]):
                     errors.append(f"{prefix}: invalid RVA for '{symbol[1]}': {parts[1]!r}")
     if not keys:
-        errors.append(f"[check_symbols] {filename}: no valid {'kFields' if android else 'symbol/signature'} bindings")
+        errors.append(f"[check_symbols] {filename}: no valid {'kOfflineBaselineFields' if android else 'symbol/signature'} bindings")
     return keys, errors
 
 
@@ -337,7 +352,7 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
     canonical = set().union(*android_fields.values()) | referenced_android_fields
     for path, fields in android_fields.items():
         if len(fields) < 24:
-            errors.append(f"[check_symbols] {path.name}: expected at least 24 kFields, found {len(fields)}")
+            errors.append(f"[check_symbols] {path.name}: expected at least 24 offline baseline fields, found {len(fields)}")
         for field in sorted(canonical - fields):
             errors.append(f"[check_symbols] {path.name}: missing required field '{field}'")
 

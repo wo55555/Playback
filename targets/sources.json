@@ -164,6 +164,7 @@
     "src/playback/visuals/ReplayWorldEnvCore.cpp"
   ],
   "ui": [
+    "src/playback/FeatureHost.cpp",
     "src/playback/Playback.cpp",
     "src/playback/editor/EditorRuntimeHost.cpp",
     "src/playback/editor/input/KeyMap.cpp",

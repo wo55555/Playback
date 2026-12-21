@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/FeatureHost.h"
 #include "playback/game/Client.h"
 #include "playback/game/Render.h"
 
@@ -43,6 +44,8 @@ public:
     Playback& operator=(Playback const&) = delete;
 
     [[nodiscard]] game::Status start();
+    // Game owner only: capability updates and shutdown invalidate report references.
+    [[nodiscard]] FeatureHost const& featureHost() const noexcept { return mFeatureHost; }
     // Game owner only: bind after start succeeds and release all borrows before stop().
     [[nodiscard]] std::optional<LiveEditorBinding> editorBinding() noexcept;
     [[nodiscard]] bool requestStop() noexcept;
@@ -68,6 +71,7 @@ private:
     void destroyOwners() noexcept;
 
     game::Context& mContext;
+    FeatureHost mFeatureHost;
     mutable std::mutex mMutex;
     LifecycleState mState{LifecycleState::Stopped};
     std::uint64_t mGeneration{};

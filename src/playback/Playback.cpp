@@ -34,6 +34,7 @@ void Playback::destroyOwners() noexcept {
     mExport.reset();
     mReplayer.reset();
     mRecorder.reset();
+    mFeatureHost.reset();
 }
 
 LifecycleState Playback::state() const noexcept {
@@ -162,6 +163,7 @@ void Playback::onSessionChanged(game::SessionState const& session) {
     mReplayer->onSessionChanged(session);
 }
 void Playback::onCapabilitiesChanged(game::CapabilitySnapshot const& caps) {
+    mFeatureHost.reconcile(mContext, caps);
     mCaptureAvailable = caps.packetCapture.available;
     mEditor->onCapabilitiesChanged(caps);
 }
