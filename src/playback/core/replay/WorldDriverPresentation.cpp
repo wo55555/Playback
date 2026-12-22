@@ -63,7 +63,17 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
     if (guard == game::WorldGuard{} || guard != activeGuard())
         return game::makeError(game::ErrorCode::StaleSession, {}, "applyPresentation", "Replay guard expired");
     auto status = game::view::applyPresentation(mContext, guard, value);
-    if (game::isOk(status)) mPresentation = value;
+    if (game::isOk(status)) {
+        if (value.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) {
+            mObserver->invalidate();
+            mPendingServerTarget.reset();
+            // An in-flight callback must only release its old session's slot.
+            if (mServerMove->load()) mServerMove = std::make_shared<std::atomic_bool>(false);
+        }
+        mPresentation = value;
+        // A clear is a one-shot request, even when later updates copy this presentation.
+        mPresentation.camera.clearMode = game::ClearCameraMode::ParkAtPose;
+    }
     return status;
 }
 
@@ -84,15 +94,15 @@ bool WorldDriver::commit(game::Presentation next) {
     return game::isOk(status);
 }
 
-bool WorldDriver::clearCameraOverride() {
+bool WorldDriver::clearCameraOverride(game::ClearCameraMode mode) {
     auto next = mPresentation;
     if (next.camera.mode == game::CameraMode::Override && !next.observer.followActive && !mSeekDrainActive
         && shouldFreezeLevel()) {
         next.environment.partialTickOverride.reset();
     }
-    next.camera = {};
+    next.camera = {.mode = game::CameraMode::NativeFree, .pose = std::nullopt, .clearMode = mode};
     if (!commit(std::move(next))) return false;
-    if (!mObserver->hasPending()) mObserver->invalidate();
+    if (mode != game::ClearCameraMode::RestoreAndCancel && !mObserver->hasPending()) mObserver->invalidate();
     return true;
 }
 void WorldDriver::setThirdPerson(bool enabled) {
@@ -141,7 +151,8 @@ void WorldDriver::onExportCompatCameraChanged(model::CameraKeyframeMode mode, st
     publishCompatSnapshot();
 }
 
-bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force) {
+bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force, bool* overrideCommitted) {
+    if (overrideCommitted) *overrideCommitted = false;
     if (shouldInterruptCurrentTick()) return false;
 
     auto const             bits = game::client::capabilityBits(mContext);
@@ -159,7 +170,9 @@ bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool 
                      : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
                                                                              : game::CameraMode::Override;
     bool const firstPose = !mPresentation.camera.pose;
-    return commit(std::move(next)) && syncObserver(force || firstPose);
+    bool const committed = commit(std::move(next));
+    if (overrideCommitted) *overrideCommitted = committed;
+    return committed && syncObserver(force || firstPose);
 }
 
 bool WorldDriver::syncObserver(bool force) {

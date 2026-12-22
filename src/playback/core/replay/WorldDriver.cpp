@@ -155,7 +155,13 @@ void WorldDriver::releaseSession() {
     mExportInitializing   = false;
     mExportTimelineActive = false;
     mSync.setSimulationMode({});
-    mObserver->invalidate();
+    if ((!mPresentation.camera.pose && !observerPending())
+        || !clearCameraOverride(game::ClearCameraMode::RestoreAndCancel)) {
+        // Session release is terminal even if the native guard has already expired.
+        mObserver->invalidate();
+        mPendingServerTarget.reset();
+        if (mServerMove->load()) mServerMove = std::make_shared<std::atomic_bool>(false);
+    }
     mObserverGuard = {};
 
     if (mScreenPreviewState.active()) closeScreenPreview();
@@ -235,13 +241,8 @@ void WorldDriver::onWorldReady() { publishCompatSnapshot(); }
 
 void WorldDriver::resetDimensionState() {
     mEntityPoseStore->clear();
-    mObserver->invalidate();
     resetNativeFollowPresentation();
     if (capabilities().supportsScreenPreview) closeScreenPreview();
-    auto next   = mPresentation;
-    next.camera = {};
-    next.visibility.hiddenRuntimeIds.clear();
-    commit(std::move(next));
     discardQueuedDispatches();
     mStreamer.resetDimensionScopedState(0);
     invalidateEntityVisibility();
@@ -251,6 +252,13 @@ void WorldDriver::resetDimensionState() {
 WorldSync::DimensionEnsureOutcome
 WorldDriver::ensureDimension(int32_t dimensionId, std::optional<LivePoseSample> pose) {
     return mSync.ensureDimension(dimensionId, pose, WorldSync::Clock::now(), false, [this] {
+        // The source guard still owns the observer here. Abort dispatch on a failed clear.
+        if (!clearCameraOverride(game::ClearCameraMode::RestoreAndCancel)) return false;
+        if (!mPresentation.visibility.hiddenRuntimeIds.empty()) {
+            auto next = mPresentation;
+            next.visibility.hiddenRuntimeIds.clear();
+            if (!commit(std::move(next))) return false;
+        }
         resetDimensionState();
         return true;
     });

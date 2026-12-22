@@ -15,6 +15,7 @@
 #include "playback/game/Client.h"
 #include "playback/game/View.h"
 #include "playback/game/World.h"
+#include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
@@ -384,7 +385,11 @@ public:
     deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot, std::function<void(bool ok)> onDone = {});
 
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
-    void clearCameraOverride(game::Context* context = nullptr);
+    void clearCameraOverride(
+        game::Context*        context        = nullptr,
+        game::ClearCameraMode mode           = game::ClearCameraMode::RestoreAndCancel,
+        bool                  cancelObserver = true
+    );
 
     [[nodiscard]] bool                                       setCameraRenderEnabled(bool enable);
     [[nodiscard]] bool                                       isCameraRenderInstalled() const noexcept;

@@ -5,6 +5,7 @@
 #include "playback/core/model/FreezeTrack.h"
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/model/Vec3.h"
+#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/LegacyReplayTypes.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -78,6 +79,7 @@ public:
     void                                 onClientUpdate(game::ClientUpdateSample const& sample);
     void                                 onSessionChanged(game::SessionState const& session);
     void                                 evaluateCameraPresentation();
+    void                                 noteUserCameraTakeover() noexcept;
     [[nodiscard]] ObserverRenderSnapshot observerRenderSnapshot() const;
     [[nodiscard]] uint64_t               seekFinishCount() const noexcept;
     void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
@@ -241,7 +243,8 @@ private:
     [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> parkPausedPreviewLocked();
     void presentPausedPreview(keyframe::CameraRenderState const& pose, float frozenPartial);
-    void clearCameraOverrideOwned();
+    [[nodiscard]] game::ClearCameraMode takeCameraClearModeLocked(CameraClearContext context) noexcept;
+    void clearCameraOverrideOwned(CameraClearContext context);
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
     exportTimelineSettleLocked(ReplayWorldState const& world, bool injectionPending) const;
@@ -330,6 +333,7 @@ private:
     // A completed seek can revisit the same preview pose after native free flight.
     std::atomic<uint64_t> mSeekFinishCount{0};
     std::atomic<bool>     mActive{false};
+    std::atomic<bool>     mUserCameraTakeoverPending{false};
     std::atomic<bool>     mLiveSessionAtomic{false};
     std::atomic<bool>     mLiveWorldExitPending{false};
     std::atomic<bool>     mSeekPending{false};

@@ -1,5 +1,6 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -429,6 +430,90 @@ TEST_F(WorldDriverTest, LocalObserverMovesWhileOlderServerMoveIsPending) {
     EXPECT_FLOAT_EQ(latest->position.x, 42.0f);
     EXPECT_FLOAT_EQ(latest->yaw, 60.0f);
     EXPECT_FALSE(driver.observerPending());
+}
+
+TEST(CameraClearPolicyTest, TeardownTakesPriorityOverLiveInput) {
+    using Clear = game::ClearCameraMode;
+    EXPECT_EQ(resolveCameraClearMode({}), Clear::ParkAtPose);
+    EXPECT_EQ(resolveCameraClearMode({.userTakeoverActive = true}), Clear::PreserveLiveUserInput);
+    EXPECT_EQ(resolveCameraClearMode({.teardownOrReset = true}), Clear::RestoreAndCancel);
+    EXPECT_EQ(resolveCameraClearMode({.userTakeoverActive = true, .teardownOrReset = true}), Clear::RestoreAndCancel);
+}
+
+TEST_F(WorldDriverTest, ParkAndTakeoverKeepPendingServerMoveThroughHudUpdate) {
+    using Clear = game::ClearCameraMode;
+    join();
+    float x = 2.0f;
+    for (auto mode : {Clear::ParkAtPose, Clear::PreserveLiveUserInput}) {
+        ASSERT_TRUE(driver.setObserverPose({x, 3, 4, 30, 20, 0, 60}, true));
+        ASSERT_TRUE(driver.observerPending());
+        ASSERT_TRUE(driver.clearCameraOverride(mode));
+        auto const cleared = fake::replayState(ctx);
+        EXPECT_EQ(cleared.view.camera.mode, game::CameraMode::NativeFree);
+        EXPECT_FALSE(cleared.view.camera.pose);
+        EXPECT_EQ(cleared.view.camera.clearMode, mode);
+        EXPECT_EQ(cleared.lastClearCameraMode, mode);
+        EXPECT_TRUE(driver.observerPending());
+
+        driver.setHudHidden(!cleared.view.visibility.hideHud);
+        auto const hud = fake::replayState(ctx);
+        EXPECT_NE(hud.view.visibility.hideHud, cleared.view.visibility.hideHud);
+        EXPECT_EQ(hud.view.camera.clearMode, Clear::ParkAtPose);
+        EXPECT_TRUE(driver.observerPending());
+        ASSERT_TRUE(fake::runNextTask(ctx));
+        auto const server = fake::replayState(ctx).serverObserver;
+        ASSERT_TRUE(server);
+        EXPECT_FLOAT_EQ(server->position.x, x);
+        EXPECT_FALSE(driver.observerPending());
+        x += 40.0f;
+    }
+}
+
+TEST_F(WorldDriverTest, FailedRestoreKeepsObserverPendingUntilSuccessfulRetry) {
+    using Clear = game::ClearCameraMode;
+    join();
+    ASSERT_TRUE(driver.setObserverPose({2, 3, 4, 30, 20, 0, 60}, true));
+    ASSERT_TRUE(driver.observerPending());
+
+    fake::failNextCall(ctx, "applyPresentation");
+    ASSERT_FALSE(driver.clearCameraOverride(Clear::RestoreAndCancel));
+    EXPECT_TRUE(driver.observerPending());
+    EXPECT_TRUE(fake::activeCameraOverride(ctx));
+
+    ASSERT_TRUE(driver.clearCameraOverride(Clear::RestoreAndCancel));
+    EXPECT_EQ(fake::replayState(ctx).lastClearCameraMode, Clear::RestoreAndCancel);
+    EXPECT_FALSE(driver.observerPending());
+    EXPECT_FALSE(fake::runNextTask(ctx));
+    EXPECT_FALSE(fake::replayState(ctx).serverObserver);
+}
+
+TEST_F(WorldDriverTest, RestoreCancelsQueuedAndDeferredObserverMovesOnlyOnce) {
+    using Clear = game::ClearCameraMode;
+    join();
+    ASSERT_TRUE(driver.setObserverPose({2, 3, 4, 30, 20, 0, 60}, true));
+    ASSERT_TRUE(driver.setObserverPose({42, 3, 4, 60, 10, 0, 60}, true));
+    ASSERT_TRUE(driver.observerPending());
+    bool ran = false;
+    auto const task = game::client::postToGameThread(ctx, driver.sync().activeGuard(), [&] { ran = true; }, {});
+    ASSERT_FALSE(game::errorOf(task));
+    ASSERT_TRUE(driver.clearCameraOverride(Clear::RestoreAndCancel));
+    auto const cleared = fake::replayState(ctx);
+    EXPECT_EQ(cleared.view.camera.mode, game::CameraMode::NativeFree);
+    EXPECT_EQ(cleared.view.camera.clearMode, Clear::RestoreAndCancel);
+    EXPECT_EQ(cleared.lastClearCameraMode, Clear::RestoreAndCancel);
+    EXPECT_FALSE(driver.observerPending());
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    EXPECT_TRUE(ran);
+    EXPECT_FALSE(fake::runNextTask(ctx));
+
+    driver.setHudHidden(!cleared.view.visibility.hideHud);
+    auto const hud = fake::replayState(ctx);
+    EXPECT_NE(hud.view.visibility.hideHud, cleared.view.visibility.hideHud);
+    EXPECT_EQ(hud.view.camera.clearMode, Clear::ParkAtPose);
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    EXPECT_FALSE(fake::runNextTask(ctx));
+    EXPECT_FALSE(fake::replayState(ctx).serverObserver);
 }
 
 TEST_F(WorldDriverTest, ClearingOverridePreservesLatestServerObserverAndRetriesEviction) {

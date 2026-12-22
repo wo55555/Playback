@@ -899,6 +899,24 @@ def check_platform_isolation() -> list[str]:
     return errors
 
 
+def check_mc_editor_input_isolation() -> list[str]:
+    errors: list[str] = []
+    include = re.compile(r'^[ \t]*#\s*include\s*[<"](?:[^>"\n]*/)?editor/input/', re.MULTILINE)
+    reference = re.compile(r'\beditor\s*::\s*input\b')
+    for platform in ('windows', 'android'):
+        for path in sorted((ROOT / 'src/playback/platform' / platform / 'mc').rglob('*')):
+            if path.suffix not in ('.h', '.hpp', '.cpp') or not path.is_file():
+                continue
+            text = _cpp_directive_text(path)
+            code = CPP_COMMENT_OR_STR_RE.sub(lambda m: ' ' + '\n' * m[0].count('\n'), text)
+            for pattern, source in ((include, text.replace('\\', '/')), (reference, code)):
+                for match in pattern.finditer(source):
+                    line = source.count('\n', 0, match.start()) + 1
+                    rel = path.relative_to(ROOT).as_posix()
+                    errors.append(f'[mc-editor-input] {rel}:{line}: mc must not depend on editor input')
+    return errors
+
+
 def check_editor_d3d_isolation() -> list[str]:
     errors: list[str] = []
     for rel_dir in ("src/playback/editor", "src/playback/exporting", "src/playback/platform/android"):
@@ -1640,6 +1658,7 @@ def main() -> int:
     errors.extend(check_ui_layer_isolation())
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
+    errors.extend(check_mc_editor_input_isolation())
     errors.extend(check_no_common_directories())
     errors.extend(check_shared_layer_purity())
     errors.extend(check_no_legacy_ui_tokens())

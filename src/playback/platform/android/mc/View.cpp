@@ -746,52 +746,77 @@ struct RestoreFence {
     std::mutex              mutex;
     std::condition_variable done;
     uint64_t                completed{};
+    bool                    detachCancel{};
 };
-// clearCameraOverride calls cancelObserverTeleport synchronously before any camera work.
-// Consume the exemption immediately so reentrant target changes still cancel stale requests.
-thread_local Context* visualReleaseContext = nullptr;
 
-void releaseCamera(Context& c, Runtime& rt, bool cancelObserverServer) {
-    if (!cancelObserverServer) visualReleaseContext = &c;
-    rt.clearCameraOverride(&c);
-    visualReleaseContext = nullptr;
+RestoreFence& restoreFence() {
+    static auto* fence = new RestoreFence;
+    return *fence;
 }
 
-void restorePresentationImpl(Context& c, bool cancelObserverServer, bool dimensionChangeOnly = false) {
+// Under the fence mutex, enum order gives cancellation priority over preservation and parking.
+bool deferRestoreLocked(Context& c, ClearCameraMode mode) {
+    c.restorePendingMode = std::max(c.restorePendingMode, mode);
+    return !presentationHooks.restorePending.exchange(true);
+}
+
+void releaseCamera(Context& c, Runtime& rt, ClearCameraMode mode, bool cancelObserver) {
+    rt.clearCameraOverride(&c, mode, cancelObserver);
+}
+
+void restorePresentationImpl(
+    Context& c, ClearCameraMode mode, bool dimensionChangeOnly = false, bool* cancelOnSuccess = nullptr
+) {
     auto& rt = runtime();
-    static auto* fence = new RestoreFence;
+    auto& fence = restoreFence();
     if (!rt.isOnGameThread() && &c == &activeContext()) {
         using namespace std::chrono;
         auto const deadline = steady_clock::now() + milliseconds(500);
-        std::unique_lock lock(fence->mutex);
+        std::unique_lock lock(fence.mutex);
         if (!presentationHooks.active || rt.isStopping()) {
             lock.unlock();
-            if (cancelObserverServer) cancelObserverTeleport(c);
+            if (mode == ClearCameraMode::RestoreAndCancel) cancelObserverTeleport(c);
             return;
         }
-        auto const completed = fence->completed;
-        if (!presentationHooks.restorePending.exchange(true)) {
+        auto const completed = fence.completed;
+        if (mode == ClearCameraMode::RestoreAndCancel) fence.detachCancel = true;
+        if (deferRestoreLocked(c, mode)) {
             lock.unlock();
-            rt.enqueueGameThreadCallback([] {
-                if (presentationHooks.restorePending) restorePresentation(activeContext());
-            });
+            rt.enqueueGameThreadCallback([] { retryPendingPresentation(activeContext()); });
             lock.lock();
         }
-        while (completed == fence->completed && !rt.isStopping() && steady_clock::now() < deadline) {
-            fence->done.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(10)));
+        while (completed == fence.completed && !rt.isStopping() && steady_clock::now() < deadline) {
+            fence.done.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(10)));
         }
         return;
     }
+    auto mergePendingMode = [&] {
+        std::lock_guard lock(fence.mutex);
+        mode = std::max(mode, c.restorePendingMode);
+    };
     auto finish = [&] {
+        if (mode == ClearCameraMode::RestoreAndCancel) {
+            if (cancelOnSuccess) *cancelOnSuccess = true;
+            else cancelObserverTeleport(c);
+        }
         if (&c != &activeContext()) return;
-        std::lock_guard lock(fence->mutex);
+        std::unique_lock lock(fence.mutex);
+        // A joined detach owns its cancellation even if the enclosing apply later fails.
+        if (fence.detachCancel && (cancelOnSuccess || mode != ClearCameraMode::RestoreAndCancel)) {
+            lock.unlock();
+            cancelObserverTeleport(c);
+            lock.lock();
+            if (cancelOnSuccess) *cancelOnSuccess = false;
+        }
+        fence.detachCancel = false;
+        c.restorePendingMode = ClearCameraMode::ParkAtPose;
         presentationHooks.restorePending = false;
         presentationHooks.active = false;
-        ++fence->completed;
-        fence->done.notify_all();
+        ++fence.completed;
+        fence.done.notify_all();
     };
     if (!c.presentationGuard) {
-        if (cancelObserverServer) cancelObserverTeleport(c);
+        mergePendingMode();
         return finish();
     }
     auto guard = *c.presentationGuard;
@@ -820,7 +845,8 @@ void restorePresentationImpl(Context& c, bool cancelObserverServer, bool dimensi
             else if (saved.weather) applyFog(weather, false, a);
         }
     }
-    releaseCamera(c, rt, cancelObserverServer);
+    mergePendingMode();
+    releaseCamera(c, rt, mode, /*cancelObserver=*/false);
     rt.clearEntityVisibility();
     visuals::setHudHiddenForExport(false);
     rt.setForceHideHud(c.baselineHud);
@@ -844,7 +870,8 @@ void restorePresentationImpl(Context& c, bool cancelObserverServer, bool dimensi
     }
     // All unresolved receivers share one budget for this restoration.
     if (pending && sameSession && !presentationHooks.closing && rt.isInWorld() && ++saved.restoreAttempts < 3) {
-        presentationHooks.restorePending = true;
+        std::lock_guard lock(fence.mutex);
+        deferRestoreLocked(c, mode);
         return;
     }
     if (pending || saved.player || saved.weather || c.baseline)
@@ -858,10 +885,6 @@ void restorePresentationImpl(Context& c, bool cancelObserverServer, bool dimensi
 } // namespace
 
 void cancelObserverTeleport(Context& c) {
-    if (visualReleaseContext == &c) {
-        visualReleaseContext = nullptr;
-        return;
-    }
     std::shared_ptr<std::atomic_bool> cancel;
     std::function<void(Status)>       done;
     {
@@ -874,11 +897,17 @@ void cancelObserverTeleport(Context& c) {
 }
 
 void restorePresentation(Context& c, bool dimensionChangeOnly) {
-    restorePresentationImpl(c, true, dimensionChangeOnly);
+    restorePresentationImpl(c, ClearCameraMode::RestoreAndCancel, dimensionChangeOnly);
+}
+
+void retryPendingPresentation(Context& c) {
+    // A retry contributes no new request; mergePendingMode picks up the retained mode.
+    if (presentationHooks.restorePending) restorePresentationImpl(c, ClearCameraMode::ParkAtPose);
 }
 
 namespace view {
 Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
+    if (p.camera.clearMode > ClearCameraMode::RestoreAndCancel) return invalid(__func__);
     return onGameThread(c, "applyPresentation", g, [&](Runtime& rt) -> Status {
         auto const& camera = p.camera;
         auto const& o      = p.observer;
@@ -887,14 +916,21 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         auto const& scene  = v.scene;
         auto const& a      = rt.anchors();
         if (presentationHooks.closing) return unavailable("applyPresentation", "Runtime shutting down");
-        if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g)) {
-            restorePresentation(c);
+        bool const nativeFree = camera.mode == CameraMode::NativeFree;
+        // A completed restore can still be followed by a failed presentation write.
+        bool cancelOnSuccess = nativeFree && camera.clearMode == ClearCameraMode::RestoreAndCancel;
+        auto restoreForApply = [&](ClearCameraMode mode) {
+            restorePresentationImpl(c, mode, false, &cancelOnSuccess);
+        };
+        bool const guardChanged = c.presentationGuard && *c.presentationGuard != g;
+        if (presentationHooks.restorePending || guardChanged) {
+            if (guardChanged) restoreForApply(ClearCameraMode::RestoreAndCancel);
+            else restoreForApply(nativeFree ? camera.clearMode : ClearCameraMode::ParkAtPose);
             if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g))
                 return unavailable("applyPresentation", "Presentation restore pending");
         }
-        bool const nativeFree = camera.mode == CameraMode::NativeFree;
         if (!nativeFree && !camera.pose) {
-            releaseCamera(c, rt, true);
+            releaseCamera(c, rt, ClearCameraMode::RestoreAndCancel, /*cancelObserver=*/false);
             return invalid("camera.pose");
         }
         if (!nativeFree) {
@@ -938,11 +974,17 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (nativeFree && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
             && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
             && !v.pauseParticleAging && !handPass) {
-            if (!c.presentationGuard) releaseCamera(c, rt, false);
-            else restorePresentationImpl(c, false);
-            if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
+            if (!c.presentationGuard) {
+                releaseCamera(c, rt, camera.clearMode, /*cancelObserver=*/true);
+                if (cancelOnSuccess && camera.clearMode != ClearCameraMode::RestoreAndCancel) cancelObserverTeleport(c);
+            } else {
+                restorePresentationImpl(c, camera.clearMode);
+                if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
+            }
             return okStatus();
         }
+        bool const restoreBaseline = nativeFree && camera.clearMode == ClearCameraMode::RestoreAndCancel
+                                  && c.presentationGuard.has_value();
         core::replay::EntityVisibilityState visibility{
             {},
             scene.hidePlayers,
@@ -963,9 +1005,15 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
                 if (std::ranges::binary_search(v.hiddenRuntimeIds, key.runtimeId))
                     visibility.hiddenUniqueIds.insert(key.uniqueId);
         } else if (!scene.hiddenEntities.empty()) return unavailable("entityVisibility", "Unresolved scene entity IDs");
+        if (needsBaseline(e) && (restoreBaseline || !c.baseline) && !rt.isWorldEnvHooked())
+            return unavailable("environment", "Time and rain hooks inactive");
+        if (restoreBaseline) {
+            restoreForApply(camera.clearMode);
+            if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
+        }
+        // Sample the restored world, never the outgoing environment override.
         auto baseline = c.baseline;
         if (needsBaseline(e) && !baseline) {
-            if (!rt.isWorldEnvHooked()) return unavailable("environment", "Time and rain hooks inactive");
             auto sample = world::sampleWorld(c, g);
             if (auto error = errorOf(sample)) return *error;
             baseline = std::get<WorldSample>(sample);
@@ -982,7 +1030,10 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         auto weather = e.disableFog || saved.weather ? liveWeather(c.level.load(), g.dimensionId, a) : nullptr;
         saved.discardReplacedWeather(weather);
         if ((e.disableFog || saved.weather) && (!weather || !std::isfinite(readField<float>(weather, a.weatherFogLevelOff)))) {
-            if (!e.disableFog && saved.weather) presentationHooks.restorePending = true;
+            if (!e.disableFog && saved.weather) {
+                std::lock_guard lock(restoreFence().mutex);
+                deferRestoreLocked(c, nativeFree ? camera.clearMode : ClearCameraMode::RestoreAndCancel);
+            }
             return unavailable("disableFog");
         }
         Perspective perspective;
@@ -1003,12 +1054,12 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (!mirrorObserver(c, o, a)) {
             if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
             // A despawn or failed subject switch must not leave the previous player's HUD active.
-            if (saved.player) restorePresentation(c);
+            if (saved.player) restoreForApply(ClearCameraMode::RestoreAndCancel);
             else if (firstApply) c.presentationGuard.reset();
             return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
         }
         if (nativeFree) {
-            releaseCamera(c, rt, false);
+            if (!restoreBaseline) releaseCamera(c, rt, camera.clearMode, /*cancelObserver=*/false);
             copy.camera.pose.reset();
         } else {
             auto& pose = *camera.pose;
@@ -1030,12 +1081,13 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (auto reason = baseline ? writeEnvironment(c, g, e, *baseline) : nullptr) {
             copy.environment = c.presentation.environment;
             c.presentation = std::move(copy);
-            restorePresentation(c);
+            restoreForApply(ClearCameraMode::RestoreAndCancel);
             return unavailable("environment", reason);
         }
         environmentVisuals(e);
         c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
         c.presentation = std::move(copy);
+        if (cancelOnSuccess) cancelObserverTeleport(c);
         return okStatus();
     });
 }

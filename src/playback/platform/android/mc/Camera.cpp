@@ -6,7 +6,6 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/replay/ReplaySampleTime.h"
-#include "playback/editor/input/EditorInput.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/utils/Log.h"
@@ -414,7 +413,7 @@ std::optional<game::Vec3> AndroidGameRuntime::clipCameraRay(game::Vec3 anchor, g
 
 void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov) {
     if (!active) {
-        clearCameraOverride();
+        clearCameraOverride(nullptr, game::ClearCameraMode::RestoreAndCancel);
         return;
     }
     auto const sanitized = core::camera::sanitizeCameraOverridePose(x, y, z, yaw, pitch, fov);
@@ -435,33 +434,38 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
     mCameraOverrideActive.store(true, std::memory_order_release);
 }
 
-void AndroidGameRuntime::clearCameraOverride(game::Context* context) {
-    game::cancelObserverTeleport(context ? *context : game::activeContext());
+void AndroidGameRuntime::clearCameraOverride(game::Context* context, game::ClearCameraMode mode, bool cancelObserver) {
+    if (cancelObserver && mode == game::ClearCameraMode::RestoreAndCancel)
+        game::cancelObserverTeleport(context ? *context : game::activeContext());
     presentationHooks.roll = 0.f;
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     CameraOverrideState ov{};
     {
         std::lock_guard lock(mOverrideMutex);
-        ov                     = mCameraOverride;
-        mCameraOverride.active = false;
+        ov              = mCameraOverride;
+        mCameraOverride = {};
     }
     if (!ov.active || !isOnGameThread() || isStopping() || !isInWorld()) return;
-    auto* const    ci = mClientInstance.load(std::memory_order_acquire);
-    Vec3Data const eye{ov.x, ov.y, ov.z};
-    bool const scoped = observerRenderScoped();
-    if (!scoped && observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) return;
-    if (editor::input::isGameTouchActive()) {
-        if (scoped) {
-            // Let the render scope restore the player's saved live pose.
-            resetTurnTrackingState();
-        } else if (!resetMovementCorrection()) {
-            if (auto const components = observerComponents(ci, mDetourAnchors, true))
-                stopObserverInterpolation(components->player, mDetourAnchors);
-            resetTurnTrackingState();
-        }
+    auto* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (mode == game::ClearCameraMode::RestoreAndCancel) {
+        if (auto const components = observerComponents(ci, mDetourAnchors, true))
+            stopObserverInterpolation(components->player, mDetourAnchors);
+        resetTurnTrackingState();
         return;
     }
+    bool const scoped = observerRenderScoped();
+    if (mode == game::ClearCameraMode::PreserveLiveUserInput) {
+        // The render scope restores the saved live pose. Leave movement history intact either way.
+        if (!scoped) {
+            if (auto const components = observerComponents(ci, mDetourAnchors, true))
+                stopObserverInterpolation(components->player, mDetourAnchors);
+        }
+        resetTurnTrackingState();
+        return;
+    }
+    Vec3Data const eye{ov.x, ov.y, ov.z};
+    if (!scoped && observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) return;
     if (parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) markLivePosePendingNativeRefresh();
     if (!resetMovementCorrection()) resetTurnTrackingState();
 }

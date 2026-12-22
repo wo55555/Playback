@@ -1425,7 +1425,7 @@ bool AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mPendingSubChunkRequestsMutex);
         mPendingSubChunkRequests.clear();
     }
-    clearCameraOverride();
+    clearCameraOverride(nullptr, game::ClearCameraMode::RestoreAndCancel);
     {
         std::lock_guard lock(mRayMutex);
         mPendingRay.reset();

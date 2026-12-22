@@ -231,6 +231,7 @@ void EditorController::tick(bool hudVisible) {
             bool const pause = action.type == EditorActionType::SetPaused ? action.value : (!paused || resumePending);
             if (pause) {
                 mResumePlaybackAfterSeek = false;
+                if (!paused && action.preserveLiveCameraInput) session.noteUserCameraTakeover();
                 if (!paused || resumePending) (void)session.setPaused(true);
             } else if (paused && seeking) {
                 mResumePlaybackAfterSeek = true;

@@ -77,12 +77,21 @@ void ReplayCameraController::reset() noexcept {
 }
 
 void ReplayCameraController::confirmOverrideCleared() noexcept {
-    mPendingClearOverride = false;
-    mWasApplyingOverride  = false;
+    mPendingClearOverride.reset();
+    mWasApplyingOverride = false;
 }
 
-void ReplayCameraController::notifyOverrideClearFailed() noexcept {
-    mPendingClearOverride = true;
+game::ClearCameraMode ReplayCameraController::mergedClearMode(game::ClearCameraMode requested) const noexcept {
+    using Mode = game::ClearCameraMode;
+    if (requested == Mode::RestoreAndCancel || mPendingClearOverride == Mode::RestoreAndCancel)
+        return Mode::RestoreAndCancel;
+    if (requested == Mode::PreserveLiveUserInput || mPendingClearOverride == Mode::PreserveLiveUserInput)
+        return Mode::PreserveLiveUserInput;
+    return Mode::ParkAtPose;
+}
+
+void ReplayCameraController::notifyOverrideClearFailed(game::ClearCameraMode mode) noexcept {
+    mPendingClearOverride = mergedClearMode(mode);
     mWasApplyingOverride  = true;
 }
 
@@ -302,7 +311,6 @@ void ReplayCameraController::adjustFreeCamera(
 }
 
 void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pose) noexcept {
-    mPendingClearOverride = false;
     mFreePose.x     = std::isfinite(pose.x) ? pose.x : mFreePose.x;
     mFreePose.y     = std::isfinite(pose.y) ? pose.y : mFreePose.y;
     mFreePose.z     = std::isfinite(pose.z) ? pose.z : mFreePose.z;
@@ -413,13 +421,18 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         mWasPaused              = false;
         mPreviewTimelineApplied = false;
         keyframe::setPreviewCameraApplied(false);
-        if (mWasApplyingOverride || mPendingClearOverride) {
-            out.clearOverride = true;
-            confirmOverrideCleared();
-        }
+        out.clearOverride    = mWasApplyingOverride || mPendingClearOverride.has_value();
+        mWasApplyingOverride = mPendingClearOverride.has_value();
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
         mAppliedThirdPerson.reset();
+        return out;
+    }
+
+    // A new pose must not supersede an unacknowledged clear when the world becomes ready again.
+    if (mPendingClearOverride) {
+        out.clearOverride         = true;
+        out.preserveLiveUserInput = mPendingClearOverride == game::ClearCameraMode::PreserveLiveUserInput;
         return out;
     }
 
@@ -580,8 +593,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         } else {
             resetPreviewPark();
             mPendingNativeSyncPushed = false;
-            if (mWasApplyingOverride || mPendingClearOverride) {
-                out.clearOverride = true;
+            if (mWasApplyingOverride) {
+                out.clearOverride         = true;
+                out.preserveLiveUserInput = walkedAwayAfterArrival || rotatedAwayDuringPark;
                 confirmOverrideCleared();
             }
             if (nativePose && livePose.valid) {
@@ -603,8 +617,6 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         out.fov                  = cameraToApply.fov;
         mWasApplyingOverride     = true;
     }
-
-    if (out.applyOverride) mPendingClearOverride = false;
 
     // During playback the renderer owns the last displayed pose. The tick snapshot is the fallback.
     if (!mPreviewTimelineApplied) {

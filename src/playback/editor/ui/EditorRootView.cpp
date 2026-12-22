@@ -322,7 +322,7 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
             pauseForTouchTakeover                    = true;
         }
     } else if (captured && !wasCaptured && !exportActive && previewCameraActive) {
-        ctx.submitAction({state::EditorActionType::TogglePause});
+        ctx.submitAction({.type = state::EditorActionType::TogglePause, .preserveLiveCameraInput = true});
     }
 
     ScopedTimelineActionHandler timelineHandlerScope(vm, [this, &ctx](state::editor::TimelineIntent const& intent) {
@@ -526,8 +526,9 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     // Submit last so a transport button or shortcut in this frame cannot undo the takeover.
     if (pauseForTouchTakeover) {
         state::EditorAction action{};
-        action.type  = state::EditorActionType::SetPaused;
-        action.value = true;
+        action.type                    = state::EditorActionType::SetPaused;
+        action.value                   = true;
+        action.preserveLiveCameraInput = true;
         ctx.submitAction(std::move(action));
     }
 }

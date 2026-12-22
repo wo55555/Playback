@@ -36,6 +36,7 @@ struct Task {
     WorldGuard guard;
     std::function<void()> run;
     std::function<void(TaskOutcome)> done;
+    bool serverObserver{};
 };
 template<class Request, class Receipt> struct Pending {
     Ticket ticket;
@@ -731,10 +732,28 @@ Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
 namespace view {
 Status applyPresentation(Context& c, WorldGuard g, Presentation const& presentation) {
     Lock lock(c.mutex);
-    if (auto e = c.check(__func__, presentation.camera.pose ? &c.caps.observerPose : nullptr, g)) return *e;
+    auto const& cam = presentation.camera;
+    if (auto e = c.check(__func__, cam.pose ? &c.caps.observerPose : nullptr, g)) return *e;
+    if (cam.clearMode > ClearCameraMode::RestoreAndCancel)
+        return c.error(ErrorCode::InvalidArgument, __func__, "invalid camera clear mode");
     c.replay.view = presentation;
     c.session.replayPreview = presentation.visibility.screenPreview;
     c.presented = true;
+    if (cam.mode == CameraMode::NativeFree) {
+        c.replay.lastClearCameraMode = cam.clearMode;
+        c.replay.clearCameraModeHistory.push_back(cam.clearMode);
+        if (cam.clearMode == ClearCameraMode::RestoreAndCancel) {
+            // Detach all matching moves before any completion can re-enter the queue.
+            std::vector<std::function<void(TaskOutcome)>> cancelled;
+            for (auto it = c.tasks.begin(); it != c.tasks.end();) {
+                if (it->serverObserver && it->guard == g) {
+                    cancelled.push_back(std::move(it->done));
+                    it = c.tasks.erase(it);
+                } else ++it;
+            }
+            for (auto& done : cancelled) c.dispatch(lock, [&] { done(TaskOutcome::Cancelled); });
+        }
+    }
     return okStatus();
 }
 Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
@@ -786,7 +805,7 @@ Result<Ticket> setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float 
         auto code = outcome == TaskOutcome::Evicted ? ErrorCode::Evicted : ErrorCode::Cancelled;
         done(makeError(code, version, "setServerObserverFeet", "server move cancelled"));
     };
-    return enqueue(c, lock, {g, std::move(run), std::move(finish)});
+    return enqueue(c, lock, {g, std::move(run), std::move(finish), true});
 }
 Status resetMovementCorrection(Context& c, WorldGuard g) {
     Lock lock(c.mutex);

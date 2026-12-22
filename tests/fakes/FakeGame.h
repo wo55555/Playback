@@ -66,6 +66,8 @@ struct ReplayState {
     std::vector<DimensionProfile> installed, registered;
     std::map<std::uint64_t, ColumnLease> leases;
     Presentation view;
+    ClearCameraMode lastClearCameraMode{ClearCameraMode::ParkAtPose};
+    std::vector<ClearCameraMode> clearCameraModeHistory;
     std::optional<CameraPose> observer, serverObserver;
     AudioListenerData listener;
     std::map<std::uint64_t, std::vector<std::uint8_t>> memorySoundCache;

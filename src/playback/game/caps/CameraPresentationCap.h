@@ -11,10 +11,16 @@ namespace playback::game {
 using CameraPose = core::recording::CameraPose;
 using PlayerPose = core::recording::LivePoseSample;
 enum class CameraMode : std::uint8_t { NativeFree, Override, FollowThirdPerson, ExportDriven };
+enum class ClearCameraMode : std::uint8_t {
+    ParkAtPose = 0,
+    PreserveLiveUserInput,
+    RestoreAndCancel,
+};
 struct CameraState {
     CameraMode mode{CameraMode::NativeFree};
     std::optional<CameraPose> pose;
     bool thirdPerson{};
+    ClearCameraMode clearMode{ClearCameraMode::ParkAtPose};
 };
 struct ObserverState {
     std::optional<std::int64_t> subjectActorId;

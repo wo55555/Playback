@@ -1011,6 +1011,7 @@ TEST(ReplayCameraControllerTest, PreviewParkReleasesWhenUserTurnsDuringTakeover)
     f.live.yaw          = target.yaw + 18.0f;
     auto const released = f.frame();
     EXPECT_TRUE(released.clearOverride);
+    EXPECT_TRUE(released.preserveLiveUserInput);
     EXPECT_FALSE(released.applyOverride);
     EXPECT_FLOAT_EQ(f.cam.freeCamera().yaw, f.live.yaw);
     f.live.yaw += 5.0f;
@@ -4748,6 +4749,168 @@ writeMultiTickRecordedMotionArchive(std::filesystem::path const& path, std::stri
     return writer.finishAndSave(path, error);
 }
 
+TEST(CameraPresentationTest, InvalidClearModeLeavesPreviousPresentationIntact) {
+    fake::ScopedFakeContext ctx;
+    auto const guard = game::client::sessionState(ctx).guard;
+    game::Presentation view;
+    view.camera.clearMode = game::ClearCameraMode::PreserveLiveUserInput;
+    ASSERT_TRUE(game::isOk(game::view::applyPresentation(ctx, guard, view)));
+    auto const before = fake::replayState(ctx);
+    view.camera.clearMode = static_cast<game::ClearCameraMode>(3);
+    view.visibility.hideHud = !view.visibility.hideHud;
+    auto const status = game::view::applyPresentation(ctx, guard, view);
+    ASSERT_TRUE(game::errorOf(status));
+    EXPECT_EQ(game::errorOf(status)->code, game::ErrorCode::InvalidArgument);
+    auto const after = fake::replayState(ctx);
+    EXPECT_EQ(after.view.visibility.hideHud, before.view.visibility.hideHud);
+    EXPECT_EQ(after.view.camera.clearMode, before.view.camera.clearMode);
+    EXPECT_EQ(after.lastClearCameraMode, before.lastClearCameraMode);
+    EXPECT_EQ(after.clearCameraModeHistory, before.clearCameraModeHistory);
+}
+
+void prepareNativeCameraRelease(ReplaySession& session) {
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    engine.setFullscreenNativeControl(true, true);
+    makeReadyReplayWorld(engine);
+    driveTick(engine);
+    driveUpdate(engine);
+    auto const seed = fake::activeCameraOverride(ctx);
+    ASSERT_TRUE(seed);
+    fake::setClientCameraCapture(ctx, *seed);
+    ASSERT_TRUE(engine.isPaused());
+}
+
+TEST(ReplayerTest, FailedRestoreRetriesOriginalModeWhenWorldBecomesReady) {
+    ReplaySession session;
+    prepareNativeCameraRelease(session);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    auto const before = fake::replayState(ctx).clearCameraModeHistory;
+    setWorldReady(ctx, false);
+    fake::failNextCall(ctx, "applyPresentation");
+    engine.evaluateCameraPresentation();
+    ASSERT_TRUE(fake::activeCameraOverride(ctx));
+    ASSERT_EQ(fake::replayState(ctx).clearCameraModeHistory, before);
+
+    setWorldReady(ctx, true);
+    engine.evaluateCameraPresentation();
+    auto const after = fake::replayState(ctx).clearCameraModeHistory;
+    ASSERT_GT(after.size(), before.size());
+    EXPECT_EQ(after[before.size()], game::ClearCameraMode::RestoreAndCancel);
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+}
+
+TEST(ReplayerTest, FailedObserverPoseCommitPreservesArmedTakeover) {
+    ReplaySession session;
+    prepareNativeCameraRelease(session);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    engine.noteUserCameraTakeover();
+    engine.setFullscreenNativeControl(false, false);
+
+    // Reject both the follow refresh and the subsequent setObserverPose presentation.
+    auto const caps = game::client::capabilities(ctx);
+    auto limited = caps;
+    limited.observerPose.available = false;
+    fake::setCapabilities(ctx, limited);
+    fake::clearTrace(ctx);
+    engine.evaluateCameraPresentation();
+    fake::setCapabilities(ctx, caps);
+    ASSERT_GE(calls(ctx, "applyPresentation"), 2);
+    ASSERT_TRUE(fake::activeCameraOverride(ctx));
+
+    auto const before = fake::replayState(ctx).clearCameraModeHistory.size();
+    engine.setFullscreenNativeControl(true, true);
+    engine.evaluateCameraPresentation();
+    auto const after = fake::replayState(ctx).clearCameraModeHistory;
+    ASSERT_GT(after.size(), before);
+    EXPECT_EQ(after[before], game::ClearCameraMode::PreserveLiveUserInput);
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+}
+
+TEST(ReplayerTest, FailedTakeoverClearPreservesInputOnRetryAfterResume) {
+    ReplaySession session;
+    prepareNativeCameraRelease(session);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.noteUserCameraTakeover();
+    ASSERT_TRUE(engine.setPaused(true));
+    auto const before = fake::replayState(ctx).clearCameraModeHistory;
+
+    // Reject the preceding pose refresh so the one-shot failure reaches the pose-free clear.
+    auto const caps = game::client::capabilities(ctx);
+    auto limited = caps;
+    limited.observerPose.available = false;
+    fake::setCapabilities(ctx, limited);
+    fake::failNextCall(ctx, "applyPresentation");
+    engine.evaluateCameraPresentation();
+    fake::setCapabilities(ctx, caps);
+    ASSERT_TRUE(fake::activeCameraOverride(ctx));
+    ASSERT_EQ(fake::replayState(ctx).clearCameraModeHistory, before);
+
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.evaluateCameraPresentation();
+    auto const after = fake::replayState(ctx).clearCameraModeHistory;
+    ASSERT_GT(after.size(), before.size());
+    EXPECT_EQ(after[before.size()], game::ClearCameraMode::PreserveLiveUserInput);
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+}
+
+TEST(ReplayerTest, PausedTakeoverDoesNotLeakIntoUnrelatedCameraRelease) {
+    for (bool resume : {false, true}) {
+        ReplaySession session;
+        prepareNativeCameraRelease(session);
+        auto& engine = session.engine;
+        auto& ctx    = session.env.ctx;
+        if (resume) {
+            engine.noteUserCameraTakeover();
+            ASSERT_TRUE(engine.setPaused(false));
+        } else {
+            engine.evaluateCameraPresentation();
+            ASSERT_FALSE(fake::activeCameraOverride(ctx));
+            engine.noteUserCameraTakeover();
+            engine.setFullscreenNativeControl(false, false);
+            engine.evaluateCameraPresentation();
+            engine.setFullscreenNativeControl(true, true);
+        }
+        ASSERT_TRUE(fake::activeCameraOverride(ctx));
+        auto const before = fake::replayState(ctx).clearCameraModeHistory.size();
+        engine.evaluateCameraPresentation();
+        auto const after = fake::replayState(ctx).clearCameraModeHistory;
+        ASSERT_GT(after.size(), before);
+        EXPECT_EQ(after[before], game::ClearCameraMode::ParkAtPose);
+        EXPECT_FALSE(fake::activeCameraOverride(ctx));
+    }
+}
+
+TEST(ReplayerTest, PausedTakeoverPreservesInputAndStopRestoresCamera) {
+    using Clear = game::ClearCameraMode;
+    ReplaySession session;
+    prepareNativeCameraRelease(session);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    ASSERT_TRUE(engine.setPaused(false));
+    auto const before = fake::replayState(ctx).clearCameraModeHistory;
+    engine.noteUserCameraTakeover();
+    ASSERT_TRUE(engine.setPaused(true));
+    driveTick(engine);
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+    auto const paused = fake::replayState(ctx).clearCameraModeHistory;
+    EXPECT_EQ(std::ranges::count(paused, Clear::PreserveLiveUserInput),
+              std::ranges::count(before, Clear::PreserveLiveUserInput) + 1);
+    engine.noteUserCameraTakeover();
+    engine.requestStop();
+    auto const stopped = fake::replayState(ctx).clearCameraModeHistory;
+    EXPECT_GT(std::ranges::count(stopped, Clear::RestoreAndCancel), std::ranges::count(paused, Clear::RestoreAndCancel));
+    EXPECT_EQ(std::ranges::count(stopped, Clear::PreserveLiveUserInput),
+              std::ranges::count(paused, Clear::PreserveLiveUserInput));
+}
+
 TEST(ReplayerTest, NativeEditReleasesCameraAfterSyncWhilePausedAndPlaying) {
     ReplaySession session;
     auto&         engine = session.engine;
@@ -5199,7 +5362,6 @@ TEST(ReplayerTest, ClientTickMidTickInterruptAdvancesPlayheadOnlyByCommittedTick
 TEST(ReplayerTest, SeekAndAdvanceToTotalTicksWorkCleanly) {
     ReplaySession session;
     auto&         engine = session.engine;
-    auto&         ctx    = session.env.ctx;
     session.start(8, 1);
     engine.requestSeek(8);
     settleSeek(engine);

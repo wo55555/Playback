@@ -276,6 +276,7 @@ struct EditorAction {
     std::vector<std::string>                            entityKeys;
     std::optional<editing::model::SceneVisibility>      visibility;
     size_t                                   historySteps{1};
+    bool                                     preserveLiveCameraInput{false};
 };
 
 } // namespace playback::state

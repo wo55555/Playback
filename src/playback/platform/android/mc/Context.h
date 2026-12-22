@@ -142,6 +142,7 @@ struct Context {
     std::atomic_uint64_t                                 levelSession{};
     std::map<uint64_t, std::pair<ColumnLease, std::shared_ptr<void>>> leases;
     std::optional<WorldGuard>                                         presentationGuard;
+    ClearCameraMode                                                   restorePendingMode{ClearCameraMode::ParkAtPose};
     Presentation                                                      presentation;
     std::optional<WorldSample>                                        baseline;
     bool                                                              baselineHud{}, baselinePreview{};
@@ -179,5 +180,6 @@ bool                  audioCaptureAvailable();
 bool                  memoryAudioAvailable();
 bool                  spatialAudioAvailable();
 void                  restorePresentation(Context&, bool dimensionChangeOnly = false);
+void                  retryPendingPresentation(Context&);
 void                  completeNativeScene(Context&);
 } // namespace playback::game

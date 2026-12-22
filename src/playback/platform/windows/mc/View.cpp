@@ -410,7 +410,8 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
     auto const  bits   = client::capabilityBits(c);
     auto        unit   = [](std::optional<float> n) { return !n || (*n >= 0 && *n <= 1); };
     auto        sorted = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
-    if (cam.mode > CameraMode::ExportDriven || (cam.pose && !cameraValid(*cam.pose))
+    if (cam.mode > CameraMode::ExportDriven || cam.clearMode > ClearCameraMode::RestoreAndCancel
+        || (cam.pose && !cameraValid(*cam.pose))
         || ((cam.mode == CameraMode::Override || cam.mode == CameraMode::ExportDriven) && !cam.pose)
         || !sorted(v.hiddenRuntimeIds) || !sorted(v.scene.hiddenEntities)
         || (!v.hiddenRuntimeIds.empty() && !v.hiddenRuntimeIds.front()) || !unit(env.rainLevel)
@@ -424,10 +425,10 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         || (!v.firstPersonHandsVisible && !bits.has(CapBit::FirstPersonHands))
         || (cam.pose && cam.pose->roll && !bits.has(CapBit::CameraRoll)))
         return unavailable(__func__);
+    bool const restoreAndCancel = cam.clearMode == ClearCameraMode::RestoreAndCancel;
     if (empty(s)) {
-        // Clearing the last override can also produce an empty presentation during replay.
-        if (platform::windows::mc::simulationMode().joined) c.undoCamera = {};
-        restorePresentationImpl(c, false);
+        if (!restoreAndCancel) c.undoCamera = {};
+        restorePresentationImpl(c, restoreAndCancel);
         return okStatus();
     }
     auto* p       = local();
@@ -491,7 +492,12 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         else restoreWorld(c, *p);
         if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
             throw std::runtime_error("Container hook unavailable");
-        if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
+        if (cam.mode == CameraMode::NativeFree) {
+            if (restoreAndCancel) {
+                c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
+                if (c.undoCamera) std::exchange(c.undoCamera, {})();
+            } else c.undoCamera = {};
+        } else if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
         if (o.mirrorHud || o.mirrorSkin) mirror(c, *p, *static_cast<Player*>(subject), o);
         options.setPlayerViewPerspective(
             cam.thirdPerson                      ? 1

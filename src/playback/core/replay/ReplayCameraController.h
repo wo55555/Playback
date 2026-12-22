@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/model/Vec3.h"
+#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
@@ -45,6 +46,7 @@ public:
         float pitch{0.0f};
         float fov{70.0f};
         bool  clearOverride{false};
+        bool  preserveLiveUserInput{false};
         bool  setThirdPerson{false};
         bool  thirdPersonValue{false};
     };
@@ -89,7 +91,9 @@ public:
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
     void confirmOverrideCleared() noexcept;
-    void notifyOverrideClearFailed() noexcept;
+    [[nodiscard]] bool hasActiveOverride() const noexcept { return mWasApplyingOverride; }
+    [[nodiscard]] game::ClearCameraMode mergedClearMode(game::ClearCameraMode requested) const noexcept;
+    void notifyOverrideClearFailed(game::ClearCameraMode mode = game::ClearCameraMode::ParkAtPose) noexcept;
     void parkPlayingPreviewAt(keyframe::CameraRenderState const& displayedPose) noexcept;
     void parkPlayingPreviewOnPause() noexcept;
     [[nodiscard]] static uint64_t previewSeekFinishCount() noexcept;
@@ -149,7 +153,7 @@ private:
     float                      mOrbitPitch{15.0f};
     bool                       mOrbitInitialized{false};
     bool                       mWasApplyingOverride{false};
-    bool                       mPendingClearOverride{false};
+    std::optional<game::ClearCameraMode> mPendingClearOverride;
     bool                       mPreviewTimelineApplied{false};
     bool                       mWasPaused{false};
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;

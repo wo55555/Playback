@@ -316,7 +316,9 @@ bool Replayer::observerSyncPending() const noexcept { return mDriver.observerPen
 game::Presentation Replayer::presentation() const { return mDriver.presentation(); }
 
 game::Status Replayer::present(game::WorldGuard guard, game::Presentation const& value) {
-    return mDriver.present(guard, value);
+    auto status = mDriver.present(guard, value);
+    if (game::isOk(status) && value.camera.pose) mUserCameraTakeoverPending.store(false);
+    return status;
 }
 
 game::Status Replayer::setOfflineGate(bool gated, std::optional<std::uint64_t> grantTick) {
@@ -578,6 +580,7 @@ void Replayer::enterLiveSession() {
             mLastNotifiedPaused      = mClock.isPaused();
             mFullscreenNativeControl = false;
             mCamera.reset();
+            mUserCameraTakeoverPending.store(false);
             mCamera.seedFreeCamera(s0.x, s0.y, s0.z, s0.yaw, s0.pitch, s0.fov);
             mSeekPending.store(false, std::memory_order_release);
             mActive.store(true, std::memory_order_release);
@@ -782,6 +785,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         mSnapshotPrimed          = false;
         mPendingSeekTick.reset();
         mCamera.reset();
+        mUserCameraTakeoverPending.store(false);
         mCamera.seedFreeCamera(camX, camY, camZ, camYaw, camPitch, camFov);
         mSeekPending.store(false, std::memory_order_release);
         mActive.store(true, std::memory_order_release);
@@ -825,7 +829,7 @@ void Replayer::stopOwned() {
     (void)audio::preview::reset();
 
     publishCameraFeedback(mDriver, CameraMode::Interpolated, false, {});
-    clearCameraOverrideOwned();
+    clearCameraOverrideOwned({.teardownOrReset = true});
     mDriver.setThirdPerson(false);
     mDriver.setHudHidden(false);
     mDriver.requestStop();
@@ -1047,7 +1051,7 @@ bool Replayer::checkWorldLifecycleOwned(ReplayWorldState const& ws) {
             publishDispatch();
             audio::external::stopPreview();
             (void)audio::preview::reset();
-            clearCameraOverrideOwned();
+            clearCameraOverrideOwned({.teardownOrReset = true});
             mDriver.setThirdPerson(false);
             mDriver.setSimulationPaused(false);
             mDriver.setSimulationTimeScale(1.0f);
@@ -1088,13 +1092,30 @@ void Replayer::evaluateCameraPresentation() {
     evaluateCameraPresentationOwned();
 }
 
-void Replayer::clearCameraOverrideOwned() {
-    bool const cleared = mDriver.clearCameraOverride();
+void Replayer::noteUserCameraTakeover() noexcept {
+    std::lock_guard lock(mMutex);
+    if (mClock.isPaused() && !mCamera.hasActiveOverride()) return;
+    mUserCameraTakeoverPending.store(true);
+}
+
+game::ClearCameraMode Replayer::takeCameraClearModeLocked(CameraClearContext context) noexcept {
+    context.userTakeoverActive = mUserCameraTakeoverPending.exchange(false) || context.userTakeoverActive;
+    return mCamera.mergedClearMode(resolveCameraClearMode(context));
+}
+
+void Replayer::clearCameraOverrideOwned(CameraClearContext context) {
+    game::ClearCameraMode mode;
+    {
+        std::lock_guard lock(mMutex);
+        mode = takeCameraClearModeLocked(context);
+    }
+    bool const cleared = mDriver.clearCameraOverride(mode);
     std::lock_guard lock(mMutex);
     if (cleared) {
+        mCamera.confirmOverrideCleared();
         mPendingObserverPark.reset();
     } else {
-        mCamera.notifyOverrideClearFailed();
+        mCamera.notifyOverrideClearFailed(mode);
     }
 }
 
@@ -1110,7 +1131,7 @@ void Replayer::evaluateCameraPresentationOwned() {
             clear = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, {}).clearOverride;
         }
         if (clear) {
-            clearCameraOverrideOwned();
+            clearCameraOverrideOwned({.teardownOrReset = true});
             mDriver.setThirdPerson(false);
         }
         return;
@@ -1219,7 +1240,10 @@ void Replayer::evaluateCameraPresentationOwned() {
                  .observerSyncPending = observerSyncPending}
             );
             if (generation != keyframe::previewPoseGeneration()) {
-                if (camOut.clearOverride) mCamera.notifyOverrideClearFailed();
+                if (camOut.clearOverride) {
+                    auto const mode = takeCameraClearModeLocked({.userTakeoverActive = camOut.preserveLiveUserInput});
+                    mCamera.notifyOverrideClearFailed(mode);
+                }
                 keyframe::setPreviewCameraApplied(false);
                 return;
             }
@@ -1255,11 +1279,15 @@ void Replayer::evaluateCameraPresentationOwned() {
         render.thirdPerson
     );
     if (exportActive) return;
-    if (camOut.clearOverride) clearCameraOverrideOwned();
+    if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
     if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
     if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
         && render.evaluatedCamera) {
-        if (mDriver.setObserverPose(*render.evaluatedCamera, render.parkPending) && render.parkPending) {
+        // The override can be committed even if the subsequent observer move fails.
+        bool       overrideCommitted = false;
+        bool const synced = mDriver.setObserverPose(*render.evaluatedCamera, render.parkPending, &overrideCommitted);
+        if (overrideCommitted) mUserCameraTakeoverPending.store(false, std::memory_order_release);
+        if (synced && render.parkPending) {
             std::lock_guard lock(mMutex);
             if (mPendingObserverPark == render.evaluatedCamera) mPendingObserverPark.reset();
         }
@@ -1422,7 +1450,7 @@ void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float 
     next.visibility.hideSubject             = false;
     next.visibility.firstPersonHandsVisible = true;
     next.environment.partialTickOverride    = frozenPartial;
-    auto const status = mDriver.present(guard, next);
+    auto const status = present(guard, next);
     if (auto error = game::errorOf(status)) log::warn(mContext, "Failed to publish paused camera: {}", error->reason);
 }
 
@@ -2183,6 +2211,7 @@ void Replayer::clearSessionStateLocked() noexcept {
     mObserverRenderSnapshot  = {};
     mPendingObserverPark.reset();
     mCamera.reset();
+    mUserCameraTakeoverPending.store(false);
     syncAtomicsLocked();
 }
 
@@ -2214,6 +2243,7 @@ void Replayer::failReplaySession(std::string_view reason) {
 
 std::optional<bool> Replayer::takePauseNotificationLocked() noexcept {
     bool const paused = mClock.isPaused();
+    if (!paused) mUserCameraTakeoverPending.store(false);
     if (paused == mLastNotifiedPaused) return std::nullopt;
     mLastNotifiedPaused = paused;
     return paused;

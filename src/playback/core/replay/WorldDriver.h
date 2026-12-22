@@ -130,7 +130,7 @@ public:
 
     // WorldDriverPresentation.cpp: camera, follow, visibility and screen preview.
     [[nodiscard]] LivePoseSample readLivePose() const;
-    bool                         clearCameraOverride();
+    bool                         clearCameraOverride(game::ClearCameraMode mode = game::ClearCameraMode::ParkAtPose);
     void                         setThirdPerson(bool enabled);
     void                         setHudHidden(bool hidden);
     void                         syncNativeFollowPresentation(
@@ -140,7 +140,7 @@ public:
                                 bool                   thirdPerson
                             );
     void onExportCompatCameraChanged(model::CameraKeyframeMode mode, std::optional<std::string_view> subject);
-    bool setObserverPose(keyframe::CameraRenderState const& pose, bool force = false);
+    bool setObserverPose(keyframe::CameraRenderState const& pose, bool force = false, bool* overrideCommitted = nullptr);
     [[nodiscard]] std::optional<CapturedCameraPose> captureClientCamera() const;
     [[nodiscard]] model::Vec3 clipCameraRay(model::Vec3 const& anchor, model::Vec3 const& target) const;
     void                      moveExportObserver(keyframe::CameraRenderState const& pose);

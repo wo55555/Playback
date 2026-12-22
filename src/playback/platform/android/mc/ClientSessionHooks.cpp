@@ -484,7 +484,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     bool const endSession = exitedWorldOrServer || leaveFinishedEdge;
     if ((prevInWorld && !inGame) || endSession) clearDimensionRuntime(endSession);
-    if (presentationHooks.restorePending) game::restorePresentation(game::activeContext());
+    if (presentationHooks.restorePending) game::retryPendingPresentation(game::activeContext());
     if (endSession) {
         mConnectionId.store(0, std::memory_order_release);
         {
