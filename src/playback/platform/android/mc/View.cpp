@@ -1090,9 +1090,11 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
         auto const& a  = rt.anchors();
         auto        ci = activeContext().clientInstance.load();
         Vec3Data eyePos{feet.x, platform::android::playerFeetToEyeY(feet.y), feet.z};
-        if (!parkObserverPose(ci, a, eyePos, pitch, yaw)) return unavailable("setObserverFeet");
-        if (!rt.resetMovementCorrection()) return unavailable("setObserverFeet", "Cannot reset observer interpolation");
-        rt.cacheObserverEyePose({eyePos.x, eyePos.y, eyePos.z}, yaw, pitch);
+        bool const parked = parkObserverPose(ci, a, eyePos, pitch, yaw);
+        if (parked) rt.markLivePosePendingNativeRefresh();
+        bool const ok = parked && rt.resetMovementCorrection();
+        if (!parked) return unavailable("setObserverFeet");
+        if (!ok) return unavailable("setObserverFeet", "Cannot reset observer interpolation");
         return okStatus();
     });
 }

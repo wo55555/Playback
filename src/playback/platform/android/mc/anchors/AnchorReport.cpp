@@ -493,6 +493,12 @@ namespace {
     X(lrcCameraPosUpdaterSlot)                                                                                         \
     X(lrcCameraPosOff)                                                                                                 \
     X(lrcCameraTargetPosOff)                                                                                           \
+    X(lrpCameraPosOff)                                                                                                 \
+    X(lrpCameraTargetPosOff)                                                                                           \
+    X(lrpNegCameraTargetPosOff)                                                                                        \
+    X(lrpViewMatrixOff)                                                                                                \
+    X(lrpCameraForwardOff)                                                                                             \
+    X(lrpCameraUpOff)                                                                                                  \
     X(lrpPreRenderUpdateSlot)                                                                                          \
     X(lrcRenderSlot)                                                                                                   \
     X(optionsSetPlayerViewPerspectiveSlot)                                                                             \
@@ -1090,6 +1096,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
     os << "    \"lrcCameraTargetPosOff\": " << formatSignedHex(lrcCameraTargetPosOff) << ",\n";
+    os << "    \"lrpCameraPosOff\": " << formatSignedHex(lrpCameraPosOff) << ",\n";
+    os << "    \"lrpCameraTargetPosOff\": " << formatSignedHex(lrpCameraTargetPosOff) << ",\n";
+    os << "    \"lrpNegCameraTargetPosOff\": " << formatSignedHex(lrpNegCameraTargetPosOff) << ",\n";
+    os << "    \"lrpViewMatrixOff\": " << formatSignedHex(lrpViewMatrixOff) << ",\n";
+    os << "    \"lrpCameraForwardOff\": " << formatSignedHex(lrpCameraForwardOff) << ",\n";
+    os << "    \"lrpCameraUpOff\": " << formatSignedHex(lrpCameraUpOff) << ",\n";
     os << "    \"mscScreenModelOff\": " << formatSignedHex(mscScreenModelOff) << ",\n";
     os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";

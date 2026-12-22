@@ -362,6 +362,7 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
 // Client and server ticks
 
 bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
+    uint64_t const nativeUpdateSeq = mNativeUpdateSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
     DetourDepthGuard depthGuard(mActiveDetours);
     struct ClientInstanceUpdateScope {
         std::atomic<bool>& flag;
@@ -569,8 +570,13 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         pose.valid       = pose.hasPosition && pose.hasRotation;
         if (pose.hasFov) pose.fov = liveFov;
 
-        std::lock_guard poseLock(mPoseMutex);
-        mLivePose = pose;
+        if (!gActiveRenderPoseScope || gActiveRenderPoseScope->committed()) {
+            std::lock_guard poseLock(mPoseMutex);
+            if (!mLivePoseAwaitingNative || nativeUpdateSeq > mLivePoseRefreshAfterSeq) {
+                mLivePose               = pose;
+                mLivePoseAwaitingNative = false;
+            }
+        }
     } else {
         std::lock_guard poseLock(mPoseMutex);
         mLivePose = AndroidLivePose{};

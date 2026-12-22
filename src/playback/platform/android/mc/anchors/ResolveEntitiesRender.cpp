@@ -20,6 +20,33 @@ namespace playback::platform::android::anchors_detail {
 
 namespace {
 
+bool hasImm32Insn(uint32_t const* code, size_t count, uint32_t imm) noexcept {
+    if (!code || count == 0) return false;
+    uint16_t const lo = static_cast<uint16_t>(imm & 0xFFFFu);
+    uint32_t const hi = (imm >> 16) & 0xFFFFu;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = code[i];
+        // movz wD, #lo -> movk wD, #hi, lsl #16
+        if (auto const mz = decMovzW(w); mz && mz->imm16 == lo) {
+            uint32_t const movkHi = 0x72A00000u | (hi << 5) | mz->rd;
+            for (size_t j = i + 1; j < std::min(count, i + 8u); ++j) {
+                if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                if (code[j] == movkHi) return true;
+            }
+        }
+        // movz wD, #hi, lsl #16 -> movk wD, #lo
+        if ((w & 0xFFE00000u) == 0x52A00000u && ((w >> 5) & 0xFFFFu) == hi) {
+            uint8_t const  rd     = static_cast<uint8_t>(w & 0x1Fu);
+            uint32_t const movkLo = 0x72800000u | (static_cast<uint32_t>(lo) << 5) | rd;
+            for (size_t j = i + 1; j < std::min(count, i + 8u); ++j) {
+                if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                if (code[j] == movkLo) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool hasInterpolatorHash(uint32_t const* p, size_t call) {
     constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
     for (size_t i = call > 64 ? call - 64 : 0; i < call; ++i) {
@@ -453,8 +480,18 @@ void resolveActorAndCameraAnchors(ResolveContext& ctx) {
                     scCands.insert(fst);
                 }
             }
-            if (!scCands.empty()) {
-                out.lrpSetupCameraVa = *scCands.rbegin();
+            if (scCands.size() == 1u) {
+                out.lrpSetupCameraVa = *scCands.begin();
+            } else if (scCands.size() > 1u) {
+                std::set<uintptr_t> filtered;
+                for (uintptr_t cand : scCands) {
+                    auto const [fSize, fCode, fCount] = img.getFuncInsns(cand, 0x700);
+                    if (hasImm32Insn(fCode, fCount, 0x4f6047c7u)
+                        && hasImm32Insn(fCode, fCount, 0x94f91476u)) {
+                        filtered.insert(cand);
+                    }
+                }
+                out.lrpSetupCameraVa = filtered.size() == 1u ? *filtered.begin() : 0;
             }
         }
     }
@@ -1038,6 +1075,303 @@ void resolveHands(ResolveContext& ctx, Addresses const& slots, Addresses const& 
     out.itemInHandRendererRenderVa = largest.second;
 }
 
+struct LrpStoreInfo {
+    uint8_t rn      = 0;
+    int32_t off     = 0;
+    int32_t size    = 0;
+    bool    isFloat = false;
+    uint8_t rt      = 0;
+    bool    isPair{false};
+};
+
+std::optional<LrpStoreInfo> decLrpStore(uint32_t w) noexcept {
+    uint8_t const rt = static_cast<uint8_t>(w & 0x1Fu);
+    if (auto st = decStrSUimm(w)) return LrpStoreInfo{st->rn, st->off, 4, true, rt};
+    if (auto st = decStrDUimm(w)) return LrpStoreInfo{st->rn, st->off, 8, true, rt};
+    if (auto st = decStrQUimm(w)) return LrpStoreInfo{st->rn, st->off, 16, true, rt};
+    if (auto st = decSturQ(w)) return LrpStoreInfo{st->rn, st->off, 16, true, rt};
+    if ((w & 0xFFC00000u) == 0x2D000000u) { // stp s1, s2, [xn, #imm]
+        return LrpStoreInfo{static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                            static_cast<int32_t>(signExt((w >> 15) & 0x7Fu, 7) * 4), 8, true, rt, true};
+    }
+    if ((w & 0xFFC00000u) == 0x6D000000u) { // stp d1, d2, [xn, #imm]
+        return LrpStoreInfo{static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                            static_cast<int32_t>(signExt((w >> 15) & 0x7Fu, 7) * 8), 16, true, rt, true};
+    }
+    if ((w & 0xFFC00000u) == 0xAD000000u) { // stp q1, q2, [xn, #imm]
+        return LrpStoreInfo{static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                            static_cast<int32_t>(signExt((w >> 15) & 0x7Fu, 7) * 16), 32, true, rt, true};
+    }
+    if ((w & 0xFFE00C00u) == 0xBC000000u) { // stur s, [xn, #simm9]
+        return LrpStoreInfo{static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)), 4, true, rt};
+    }
+    if ((w & 0xFFE00C00u) == 0xFC000000u) { // stur d, [xn, #simm9]
+        return LrpStoreInfo{static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)), 8, true, rt};
+    }
+    if (auto st = decStrWUimm(w)) return LrpStoreInfo{st->rn, st->off, 4, false, rt};
+    if (auto st = decStrXUimm(w)) return LrpStoreInfo{st->rn, st->off, 8, false, rt};
+    if (auto st = decStpWSigned(w)) return LrpStoreInfo{st->rn, st->off, 8, false, rt, true};
+    if (auto st = decStpXSigned(w)) return LrpStoreInfo{st->rn, st->off, 16, false, rt, true};
+    return std::nullopt;
+}
+
+std::optional<LrpStoreInfo> decLrpStoreWithImm(uint32_t w, std::array<int32_t, 32> const& immRegs) noexcept {
+    if (auto st = decLrpStore(w)) return st;
+    uint8_t const rt = static_cast<uint8_t>(w & 0x1Fu);
+    uint8_t const rn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+    uint8_t const rm = static_cast<uint8_t>((w >> 16) & 0x1Fu);
+    if (rm >= 31u || immRegs[rm] < 0) return std::nullopt;
+    if ((w & 0xFFE0FC00u) == 0xFC206800u) return LrpStoreInfo{rn, immRegs[rm], 8, true, rt}; // str dRt, [xRn, xRm]
+    if ((w & 0xFFE0FC00u) == 0xBC206800u) return LrpStoreInfo{rn, immRegs[rm], 4, true, rt}; // str sRt, [xRn, xRm]
+    return std::nullopt;
+}
+
+bool isFaddInsn(uint32_t w) noexcept {
+    // scalar fadd s, s, s | vector fadd v.2s/v.4s
+    return (w & 0xFFE0FC00u) == 0x1E202800u || (w & 0xBFE0FC00u) == 0x0E20D400u;
+}
+
+void resolveLrpCameraStateOffsets(RuntimeImage const& img, AndroidGameAnchors& out) {
+    if (!out.lrpSetupCameraVa) return;
+    auto const [size, code, count] = img.getFuncInsns(out.lrpSetupCameraVa, 0x700);
+    if (!code || count == 0) return;
+
+    // Identify saved `this` (LevelRendererPlayer*) register in prologue.
+    uint8_t      lrpReg      = 32u;
+    size_t const prologueEnd = std::min(count, size_t{24u});
+    for (size_t i = 0; i < prologueEnd; ++i) {
+        if (arm64decode::isBl(code[i]) || decBrBlr(code[i]) || code[i] == kInsnRet) break;
+        if (auto mv = decMovXReg(code[i]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+            lrpReg = mv->dst;
+            break;
+        }
+    }
+    if (lrpReg >= 31u) return;
+
+    // Build per-instruction base offset and immediate constant snapshots relative to lrpReg.
+    std::vector<std::array<int32_t, 32>> baseAt(count);
+    std::vector<std::array<int32_t, 32>> immAt(count);
+    std::array<int32_t, 32>              curBase;
+    std::array<int32_t, 32>              curImm;
+    curBase.fill(-1);
+    curImm.fill(-1);
+    curBase[lrpReg] = 0;
+
+    auto invalidateReg = [&](uint8_t r) {
+        if (r < 31u && r != lrpReg) {
+            curBase[r] = -1;
+            curImm[r]  = -1;
+        }
+    };
+
+    std::set<int32_t> writtenAllSlots;   // includes integer/zero stores covering float slots
+    std::set<int32_t> writtenSingleF32;  // exact 4-byte float stores (str s / stur s)
+
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = code[i];
+        baseAt[i]        = curBase;
+        immAt[i]         = curImm;
+
+        if (auto st = decLrpStoreWithImm(w, curImm)) {
+            int32_t const base = (st->rn < 32u) ? curBase[st->rn] : -1;
+            if (base >= 0) {
+                int32_t const effOff = base + st->off;
+                if (effOff >= 0 && effOff <= 0x2000 && (effOff % 4) == 0) {
+                    for (int32_t d = 0; d < st->size; d += 4) {
+                        writtenAllSlots.insert(effOff + d);
+                    }
+                    if (st->isFloat && st->size == 4) writtenSingleF32.insert(effOff);
+                }
+            }
+            continue;
+        }
+
+        if (arm64decode::isBl(w) || decBrBlr(w)) {
+            for (uint8_t r = 0; r < 19u; ++r) invalidateReg(r);
+            continue;
+        }
+        if (auto add = decAddXUimm(w)) {
+            if (add->rd < 31u && add->rd != lrpReg) {
+                curBase[add->rd] = (add->rn < 31u && curBase[add->rn] >= 0) ? (curBase[add->rn] + add->imm) : -1;
+                curImm[add->rd]  = -1;
+            }
+            continue;
+        }
+        if (auto mv = decMovXReg(w)) {
+            if (mv->dst < 31u && mv->dst != lrpReg) {
+                curBase[mv->dst] = (mv->src < 31u) ? curBase[mv->src] : -1;
+                curImm[mv->dst]  = (mv->src < 31u) ? curImm[mv->src] : -1;
+            }
+            continue;
+        }
+        if ((w & 0xFFE00000u) == 0x52800000u || (w & 0xFFE00000u) == 0xD2800000u) {
+            uint8_t const rd = static_cast<uint8_t>(w & 0x1Fu);
+            invalidateReg(rd);
+            if (rd < 31u && rd != lrpReg) curImm[rd] = static_cast<int32_t>((w >> 5) & 0xFFFFu);
+            continue;
+        }
+        if ((w & 0x7FE00000u) == 0x72A00000u || (w & 0x7FE00000u) == 0x52A00000u) {
+            invalidateReg(static_cast<uint8_t>(w & 0x1Fu));
+            continue;
+        }
+        if (auto ld = decLdrXUimm(w)) {
+            invalidateReg(ld->rt);
+        } else if (auto ldw = decLdrWUimm(w)) {
+            invalidateReg(ldw->rt);
+        } else if (auto ldb = decLdrbUimm(w)) {
+            invalidateReg(ldb->rt);
+        } else if (auto ldp = decLdpXSigned(w)) {
+            invalidateReg(ldp->rt1);
+            invalidateReg(ldp->rt2);
+        } else if (auto adrp = decAdrp(w, out.lrpSetupCameraVa + i * 4u)) {
+            invalidateReg(adrp->rd);
+        } else if (auto mz = decMovzW(w)) {
+            invalidateReg(mz->rd);
+        }
+    }
+
+    auto findImm32Idx = [&](uint32_t imm, size_t start = 0) -> std::optional<size_t> {
+        uint16_t const lo = static_cast<uint16_t>(imm & 0xFFFFu);
+        uint32_t const hi = (imm >> 16) & 0xFFFFu;
+        for (size_t i = start; i < count; ++i) {
+            uint32_t const w = code[i];
+            if (auto const mz = decMovzW(w); mz && mz->imm16 == lo) {
+                uint32_t const movkHi = 0x72A00000u | (hi << 5) | mz->rd;
+                for (size_t j = i + 1; j < std::min(count, i + 8u); ++j) {
+                    if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                    if (code[j] == movkHi) return i;
+                }
+            }
+            if ((w & 0xFFE00000u) == 0x52A00000u && ((w >> 5) & 0xFFFFu) == hi) {
+                uint8_t const  rd     = static_cast<uint8_t>(w & 0x1Fu);
+                uint32_t const movkLo = 0x72800000u | (static_cast<uint32_t>(lo) << 5) | rd;
+                for (size_t j = i + 1; j < std::min(count, i + 8u); ++j) {
+                    if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                    if (code[j] == movkLo) return i;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    // 1. lrpCameraPosOff & lrpCameraTargetPosOff around CameraLiquidOffsetComponent (0x94f91476).
+    if (auto liquidIdx = findImm32Idx(0x94f91476u)) {
+        std::set<int32_t> camPosCandidates;
+        for (size_t i = 0; i < *liquidIdx; ++i) {
+            if (auto add = decAddXUimm(code[i]); add && add->rn == lrpReg && add->imm >= 0x500 && add->imm <= 0x800) {
+                camPosCandidates.insert(add->imm);
+            }
+        }
+        size_t const backStart = (*liquidIdx > 32u) ? (*liquidIdx - 32u) : 0u;
+        for (size_t i = *liquidIdx; i-- > backStart;) {
+            if (auto st = decLrpStoreWithImm(code[i], immAt[i]); st && st->isFloat && st->rn < 32u && baseAt[i][st->rn] >= 0) {
+                int32_t const eff = baseAt[i][st->rn] + st->off;
+                if (eff >= 0x500 && eff <= 0x800 && (st->size == 8) && writtenSingleF32.count(eff + 8)) {
+                    camPosCandidates.insert(eff);
+                }
+            }
+        }
+
+        std::set<int32_t> verifiedCamPos;
+        size_t const      fwdEnd = std::min(count, *liquidIdx + 128u);
+        for (int32_t cand : camPosCandidates) {
+            if (out.lrcCameraPosOff >= 0 && cand != out.lrcCameraPosOff) continue;
+            int32_t const targetYOff = cand + 0x0c + 4;
+            bool          sawLoad    = false;
+            bool          sawAdd     = false;
+            bool          sawStore   = false;
+            for (size_t i = *liquidIdx; i < fwdEnd; ++i) {
+                if (auto ld = decLdrSUimm(code[i]); ld && ld->rn < 32u && baseAt[i][ld->rn] >= 0
+                    && baseAt[i][ld->rn] + ld->off == targetYOff) {
+                    sawLoad = true;
+                } else if (sawLoad && isFaddInsn(code[i])) {
+                    sawAdd = true;
+                } else if (sawAdd) {
+                    if (auto st = decStrSUimm(code[i]); st && st->rn < 32u && baseAt[i][st->rn] >= 0
+                        && baseAt[i][st->rn] + st->off == targetYOff) {
+                        sawStore = true;
+                        break;
+                    }
+                }
+            }
+            if (sawLoad && sawAdd && sawStore) verifiedCamPos.insert(cand);
+        }
+
+        if (verifiedCamPos.size() == 1) {
+            out.lrpCameraPosOff       = *verifiedCamPos.begin();
+            out.lrpCameraTargetPosOff = out.lrpCameraPosOff + 0x0c;
+        }
+    }
+
+    // 2. lrpNegCameraTargetPosOff: vector fneg can precede the matching store by two matrix copies.
+    //    Verify the companion .z store at negOff + 8 and aspectRatio store at negOff - 4.
+    {
+        std::set<int32_t> negCandidates;
+        for (size_t i = 0; i < count; ++i) {
+            bool const isVecFneg = (code[i] & 0xFFFFFC00u) == 0x2EA0F800u || (code[i] & 0xFFFFFC00u) == 0x6EA0F800u;
+            bool const isScalarFneg = (code[i] & 0xFFFFFC00u) == 0x1E214000u;
+            if (!isVecFneg && !isScalarFneg) continue;
+            uint8_t const vd           = static_cast<uint8_t>(code[i] & 0x1Fu);
+            size_t const  winEnd       = std::min(count, i + (isVecFneg ? 128u : 32u));
+            int32_t const expectedSize = isVecFneg ? 8 : 4;
+            for (size_t j = i + 1; j < winEnd; ++j) {
+                if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                auto const st = decLrpStoreWithImm(code[j], immAt[j]);
+                if (!st || !st->isFloat || st->isPair || st->rt != vd || st->size != expectedSize
+                    || st->rn >= 32u || baseAt[j][st->rn] < 0) {
+                    continue;
+                }
+                int32_t const negOff = baseAt[j][st->rn] + st->off;
+                if (negOff < 0xC00 || negOff > 0x1600 || (negOff % 4) != 0) continue;
+                if (writtenAllSlots.count(negOff + 8) && writtenAllSlots.count(negOff - 4)) {
+                    negCandidates.insert(negOff);
+                }
+            }
+        }
+        if (negCandidates.size() == 1) {
+            out.lrpNegCameraTargetPosOff = *negCandidates.begin();
+        }
+    }
+
+    auto hasContiguousRun = [&](std::set<int32_t> const& slots, int32_t startOff, int32_t byteLen) {
+        for (int32_t d = 0; d < byteLen; d += 4) {
+            if (!slots.count(startOff + d)) return false;
+        }
+        return true;
+    };
+
+    // 3. lrpViewMatrixOff: unique pair of back-to-back 0x40-byte matrix stores in [0xc00, 0x1200].
+    {
+        std::set<int32_t> vmCandidates;
+        for (int32_t off = 0xC00; off <= 0x1200; off += 4) {
+            if (hasContiguousRun(writtenAllSlots, off, 0x40)
+                && hasContiguousRun(writtenAllSlots, off + 0x40, 0x40)) {
+                vmCandidates.insert(off);
+            }
+        }
+        if (vmCandidates.size() == 1) {
+            out.lrpViewMatrixOff = *vmCandidates.begin();
+        }
+    }
+
+    // 4. lrpCameraForwardOff & lrpCameraUpOff: isolated 6-float (0x18-byte) store run after matrices.
+    if (out.lrpViewMatrixOff >= 0) {
+        std::set<int32_t> fwdCandidates;
+        for (int32_t off = out.lrpViewMatrixOff + 0x80; off <= 0x1400; off += 4) {
+            if (hasContiguousRun(writtenAllSlots, off, 0x18) && !writtenAllSlots.count(off - 4)
+                && !writtenAllSlots.count(off + 0x18)) {
+                fwdCandidates.insert(off);
+            }
+        }
+        if (fwdCandidates.size() == 1) {
+            out.lrpCameraForwardOff = *fwdCandidates.begin();
+            out.lrpCameraUpOff      = out.lrpCameraForwardOff + 0x0c;
+        }
+    }
+}
+
 void resolveCameraRoll(ResolveContext& ctx) {
     auto& out = ctx.out;
     auto const& img = ctx.img;
@@ -1064,11 +1398,85 @@ void resolveCameraRoll(ResolveContext& ctx) {
         }
         if (setups.size() == 1) out.lrpSetupCameraVa = *setups.begin();
     }
-    auto const [size, p, n] = img.getFuncInsns(out.lrpSetupCameraVa, 48);
-    for (size_t i = 0; i < n; ++i) {
-        if (!arm64decode::isBl(p[i])) continue;
-        out.matrixStackGetTopVa = renderCall(img, out.lrpSetupCameraVa, p, i);
-        break;
+    constexpr uint32_t kCamAnchorImmA = 0x4f6047c7u;
+    constexpr uint32_t kCamAnchorImmB = 0x94f91476u;
+    auto isValidSetupCamera = [&](uintptr_t fnVa) -> bool {
+        if (!fnVa) return false;
+        auto const [sz, body, cnt] = img.getFuncInsns(fnVa, 0x700);
+        return body && cnt > 0 && hasImm32Insn(body, cnt, kCamAnchorImmA)
+            && hasImm32Insn(body, cnt, kCamAnchorImmB);
+    };
+    if (!isValidSetupCamera(out.lrpSetupCameraVa)) {
+        auto const range = img.textRange;
+        if (range.start && range.start < range.end) {
+            auto const [code, n] = img.getInsns(range.start, (range.end - range.start) / 4u);
+            if (code && n > 0) {
+                constexpr uint32_t  kLo   = kCamAnchorImmB & 0xFFFFu;
+                constexpr uint32_t  kHi   = (kCamAnchorImmB >> 16) & 0xFFFFu;
+                constexpr uint32_t  kMovzLo = 0x52800000u | (kLo << 5);
+                constexpr uint32_t  kMovzHi = 0x52A00000u | (kHi << 5);
+                std::set<uintptr_t> matches;
+                std::set<uintptr_t> seenFns;
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t const w = code[i];
+                    bool const lowFirst = (w & 0xFFFFFFE0u) == kMovzLo;
+                    if (!lowFirst && (w & 0xFFFFFFE0u) != kMovzHi) continue;
+                    uint8_t const  rd   = static_cast<uint8_t>(w & 0x1Fu);
+                    uint32_t const movk = (lowFirst ? (0x72A00000u | (kHi << 5)) : (0x72800000u | (kLo << 5))) | rd;
+                    bool           hit  = false;
+                    for (size_t j = i + 1; j < std::min(n, i + 8u); ++j) {
+                        if (arm64decode::isBl(code[j]) || decBrBlr(code[j])) break;
+                        if (code[j] == movk) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (!hit) continue;
+                    uintptr_t const hitVa          = range.start + i * 4u;
+                    auto const [fnVa, fnEnd]       = img.funcBounds(hitVa);
+                    if (!fnVa || fnEnd <= fnVa || !seenFns.insert(fnVa).second) continue;
+                    size_t const fnSz = fnEnd - fnVa;
+                    if (fnSz < 0x300u || fnSz > 0x1200u) continue;
+                    auto const [sz, body, cnt] = img.getFuncInsns(fnVa, 0x700u);
+                    if (body && cnt > 0 && hasImm32Insn(body, cnt, kCamAnchorImmA)
+                        && hasImm32Insn(body, cnt, kCamAnchorImmB)) {
+                        matches.insert(fnVa);
+                    }
+                }
+                if (matches.size() == 1) {
+                    out.lrpSetupCameraVa = *matches.begin();
+                } else if (matches.size() > 1) {
+                    std::set<uintptr_t> fullMatches;
+                    std::set<uintptr_t> partialMatches;
+                    for (uintptr_t cand : matches) {
+                        AndroidGameAnchors probe{};
+                        probe.lrpSetupCameraVa = cand;
+                        probe.lrcCameraPosOff  = out.lrcCameraPosOff;
+                        resolveLrpCameraStateOffsets(img, probe);
+                        if (probe.hasLrpCameraStateOffsets()) {
+                            fullMatches.insert(cand);
+                        } else if (probe.lrpViewMatrixOff >= 0 && probe.lrpCameraForwardOff >= 0) {
+                            partialMatches.insert(cand);
+                        }
+                    }
+                    if (fullMatches.size() == 1) {
+                        out.lrpSetupCameraVa = *fullMatches.begin();
+                    } else if (fullMatches.empty() && partialMatches.size() == 1) {
+                        out.lrpSetupCameraVa = *partialMatches.begin();
+                    }
+                }
+            }
+        }
+        if (!isValidSetupCamera(out.lrpSetupCameraVa)) out.lrpSetupCameraVa = 0;
+    }
+    if (out.lrpSetupCameraVa != 0) {
+        resolveLrpCameraStateOffsets(img, out);
+        auto const [size, p, n] = img.getFuncInsns(out.lrpSetupCameraVa, 48);
+        for (size_t i = 0; i < n; ++i) {
+            if (!arm64decode::isBl(p[i])) continue;
+            out.matrixStackGetTopVa = renderCall(img, out.lrpSetupCameraVa, p, i);
+            break;
+        }
     }
     auto const [sz, code, count] = img.getFuncInsns(out.lrcRenderVa, 50);
     for (size_t i = 0; i < count; ++i) {

@@ -386,7 +386,13 @@ struct AndroidGameAnchors {
     int       lrcRenderSlot    = -1;
     uintptr_t lrcRenderVa      = 0;
     uintptr_t lrpGetFovVa      = 0;
-    uintptr_t lrpSetupCameraVa = 0;
+    uintptr_t lrpSetupCameraVa         = 0;
+    int32_t   lrpCameraPosOff          = -1;
+    int32_t   lrpCameraTargetPosOff    = -1;
+    int32_t   lrpNegCameraTargetPosOff = -1;
+    int32_t   lrpViewMatrixOff         = -1;
+    int32_t   lrpCameraForwardOff      = -1;
+    int32_t   lrpCameraUpOff           = -1;
     uintptr_t lrRenderLevelVa  = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
@@ -795,6 +801,10 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasCameraRollAnchors() const noexcept {
         return lrpSetupCameraVa != 0 && matrixStackGetTopVa != 0;
+    }
+    [[nodiscard]] bool hasLrpCameraStateOffsets() const noexcept {
+        return lrpCameraPosOff >= 0 && lrpCameraTargetPosOff >= 0 && lrpNegCameraTargetPosOff >= 0
+            && lrpViewMatrixOff >= 0 && lrpCameraForwardOff >= 0 && lrpCameraUpOff >= 0;
     }
     [[nodiscard]] bool hasFirstPersonHandsAnchors() const noexcept {
         return inGamePlayScreenShouldRenderItemInHandVa != 0 || inGamePlayScreenRenderItemInHandVa != 0;

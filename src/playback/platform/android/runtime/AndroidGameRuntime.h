@@ -279,14 +279,17 @@ public:
     [[nodiscard]] uint64_t updateTickCount() const noexcept { return mUpdateTicks.load(std::memory_order_acquire); }
     [[nodiscard]] std::filesystem::path worldsRootPath() const;
     [[nodiscard]] AndroidLivePose       readLivePose() const noexcept;
-    void cacheObserverEyePose(game::Vec3 eye, float yaw, float pitch) noexcept {
+    void markLivePosePendingNativeRefresh() noexcept {
         std::lock_guard lock(mPoseMutex);
-        mLivePose.x     = eye.x;
-        mLivePose.y     = eye.y;
-        mLivePose.z     = eye.z;
-        mLivePose.yaw   = yaw;
-        mLivePose.pitch = pitch;
-        mLivePose.valid = mLivePose.hasPosition = mLivePose.hasRotation = true;
+        mLivePoseAwaitingNative  = true;
+        mLivePoseRefreshAfterSeq = mNativeUpdateSeq.load(std::memory_order_acquire);
+        mLivePose.valid          = false;
+        mLivePose.hasPosition    = false;
+        mLivePose.hasRotation    = false;
+    }
+    [[nodiscard]] static bool observerRenderScoped() noexcept { return gActiveRenderPoseScope != nullptr; }
+    static void commitObserverPark() noexcept {
+        if (gActiveRenderPoseScope) gActiveRenderPoseScope->abandonRestore();
     }
     [[nodiscard]] uint64_t              worldSessionId() const noexcept;
     [[nodiscard]] uint64_t              connectionId() const noexcept { return mConnectionId.load(std::memory_order_acquire); }
@@ -640,10 +643,17 @@ private:
         ~ScopedObserverRenderPose();
         ScopedObserverRenderPose(ScopedObserverRenderPose const&)            = delete;
         ScopedObserverRenderPose& operator=(ScopedObserverRenderPose const&) = delete;
+        void abandonRestore() noexcept {
+            for (auto* scope = this; scope; scope = scope->mPrev) scope->mCommitted = true;
+        }
+        [[nodiscard]] bool committed() const noexcept { return mCommitted; }
 
     private:
-        bool mPinned{};
+        ScopedObserverRenderPose* mPrev{};
+        bool                      mPinned{};
+        bool                      mCommitted{};
     };
+    inline static thread_local ScopedObserverRenderPose* gActiveRenderPoseScope = nullptr;
     class ScopedEntityRenderPose {
     public:
         ScopedEntityRenderPose(
@@ -842,8 +852,12 @@ private:
     std::mutex               mPendingSubChunkRequestsMutex;
     std::vector<std::string> mPendingSubChunkRequests;
 
+    std::atomic<uint64_t> mNativeUpdateSeq{0};
+
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};
+    bool               mLivePoseAwaitingNative{false};
+    uint64_t           mLivePoseRefreshAfterSeq{0};
 
     mutable std::mutex    mOverrideMutex;
     std::atomic<bool>     mCameraOverrideActive{false};
@@ -866,11 +880,6 @@ private:
     uint32_t mTurnFramesWithoutLevelTick{0};
     float    mTurnTrackTargetYaw{0.0f};
     float    mTurnTrackTargetPitch{0.0f};
-
-    // Temporary [CamDiag] rate limits. setCameraOverride may run off the game thread.
-    std::atomic<uint32_t> mCamDiagSetCalls{0};
-    std::atomic<uint32_t> mCamDiagApplyCalls{0};
-    std::atomic<uint32_t> mCamDiagLrcCalls{0};
 
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;

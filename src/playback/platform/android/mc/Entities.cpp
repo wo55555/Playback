@@ -465,8 +465,10 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     if (!motion.capture(mc::stripTag(actor), t)) return false;
     auto const previous = motion.state.value.pos;
     if (!validMotion(Vec3Data{pos.x - previous.x, pos.y - previous.y, pos.z - previous.z})) return false;
-    if (isCodePtrInImage(a.actorSetPosVa, a))
-        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos);
+    if (isCodePtrInImage(a.actorSetPosVa, a)) {
+        using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
+        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos, true);
+    }
     if (isCodePtrInImage(a.actorSetRotVa, a))
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
     motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw);
