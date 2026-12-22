@@ -155,7 +155,7 @@ InputCapabilities InputModeTracker::simulatedCapabilitiesFor(InputMode mode) noe
 }
 
 InputModeTracker& globalInputModeTracker() noexcept {
-    static InputModeTracker instance{defaultPlatformInputMode()};
+    static InputModeTracker instance;
     return instance;
 }
 

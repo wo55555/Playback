@@ -3,6 +3,7 @@
   "game_domains": {
     "audio": {
       "header": "src/playback/game/Audio.h",
+      "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Audio.cpp",
       "android_impl": "src/playback/platform/android/mc/Audio.cpp",
       "parity_status": "full_parity",
@@ -10,13 +11,15 @@
     },
     "client": {
       "header": "src/playback/game/Client.h",
+      "cap_headers": ["src/playback/game/caps/SessionCap.h", "src/playback/game/caps/PacketBridgeCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Client.cpp",
-      "android_impl": "src/playback/platform/android/mc/Client.cpp",
+      "android_impl": "src/playback/platform/android/mc/ClientGameAdapter.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Windows resolves profile symbols and Android resolves runtime anchors. Both must report hook readiness before enabling capture or replay."
     },
     "render": {
       "header": "src/playback/game/Render.h",
+      "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Render.cpp",
       "android_impl": "src/playback/platform/android/mc/Render.cpp",
       "parity_status": "full_parity",
@@ -31,6 +34,7 @@
     },
     "view": {
       "header": "src/playback/game/View.h",
+      "cap_headers": ["src/playback/game/caps/CameraPresentationCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/View.cpp",
       "android_impl": "src/playback/platform/android/mc/View.cpp",
       "parity_status": "full_parity",
@@ -38,6 +42,13 @@
     },
     "world": {
       "header": "src/playback/game/World.h",
+      "cap_headers": [
+        "src/playback/game/caps/SessionCap.h",
+        "src/playback/game/caps/PacketBridgeCap.h",
+        "src/playback/game/caps/ActorAccessCap.h",
+        "src/playback/game/caps/TerrainAccessCap.h",
+        "src/playback/game/caps/PersistentWorldCap.h"
+      ],
       "windows_impl": "src/playback/platform/windows/mc/World.cpp",
       "android_impl": "src/playback/platform/android/mc/World.cpp",
       "parity_status": "full_parity",

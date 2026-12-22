@@ -1,5 +1,6 @@
 #include "playback/core/protocol/PlayerNametagCodec.h"
 
+#include <cstddef>
 #include <limits>
 #include <string>
 
@@ -8,12 +9,15 @@
 namespace playback::core::protocol {
 namespace {
 
-using namespace std::string_literals;
+template <std::size_t N>
+std::string raw(char const (&s)[N]) {
+    return std::string(s, N - 1);
+}
 
 TEST(PlayerNametagCodecTest, NameValidityUsesByteLengthOnly) {
     std::string const limit(256, 'x');
     EXPECT_FALSE(isValidPlayerNametag({}));
-    EXPECT_TRUE(isValidPlayerNametag("a\0b"s));
+    EXPECT_TRUE(isValidPlayerNametag(raw("a\0b")));
     EXPECT_TRUE(isValidPlayerNametag(limit));
     EXPECT_FALSE(isValidPlayerNametag(limit + "x"));
     EXPECT_EQ(resolveSpawnPlayerName(limit, 42), limit);
@@ -22,7 +26,7 @@ TEST(PlayerNametagCodecTest, NameValidityUsesByteLengthOnly) {
 
     PlayerNametagInput input;
     input.candidateName = limit;
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x04\x04\x80\x02"s + limit + "\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x04\x04\x80\x02") + limit + raw("\x51\x00\x01"));
 }
 
 TEST(PlayerNametagCodecTest, MergingPreservesSignAndUnrelatedBits) {
@@ -32,7 +36,7 @@ TEST(PlayerNametagCodecTest, MergingPreservesSignAndUnrelatedBits) {
     EXPECT_EQ(mergeNametagVisibilityFlags(-1), -1);
     PlayerNametagInput input;
     input.existingLowFlags = -1;
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x00\x07\x01\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x00\x07\x01\x51\x00\x01"));
 }
 
 TEST(PlayerNametagCodecTest, SnapshotEncodesBothDataItemLayoutsInKeyOrder) {
@@ -45,23 +49,23 @@ TEST(PlayerNametagCodecTest, SnapshotEncodesBothDataItemLayoutsInKeyOrder) {
     input.airSupplyMax       = 300;
     EXPECT_EQ(
         encodePlayerNametagMetadata(input),
-        "\x05\x00\x07\x82\x80\x06\x04\x04\x02Jo\x07\x01\xfe\xff\x2a\x01\x2c\x01\x51\x00\x01"s
+        raw("\x05\x00\x07\x82\x80\x06\x04\x04\x02Jo\x07\x01\xfe\xff\x2a\x01\x2c\x01\x51\x00\x01")
     );
     input.duplicateDataItemType = true;
     EXPECT_EQ(
         encodePlayerNametagMetadata(input),
-        "\x05\x00\x07\x07\x82\x80\x06\x04\x04\x04\x02Jo"
-        "\x07\x01\x01\xfe\xff\x2a\x01\x01\x2c\x01\x51\x00\x00\x01"s
+        raw("\x05\x00\x07\x07\x82\x80\x06\x04\x04\x04\x02Jo"
+            "\x07\x01\x01\xfe\xff\x2a\x01\x01\x2c\x01\x51\x00\x00\x01")
     );
 }
 
 TEST(PlayerNametagCodecTest, SnapshotOmitsMissingFlagsAndEncodesAirIndependently) {
     PlayerNametagInput input;
     input.airSupplyMax = 0;
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x2a\x01\x00\x00\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x2a\x01\x00\x00\x51\x00\x01"));
     input.airSupplyMax.reset();
     input.airSupply = 1;
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x07\x01\x01\x00\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x07\x01\x01\x00\x51\x00\x01"));
 }
 
 TEST(PlayerNametagCodecTest, RepairPreservesFormattedOrUnreadableNameAndOmitsAir) {
@@ -74,7 +78,7 @@ TEST(PlayerNametagCodecTest, RepairPreservesFormattedOrUnreadableNameAndOmitsAir
     input.existingAlwaysShow = 1;
     for (auto state : {LiveNametagState::NonEmpty, LiveNametagState::Unreadable}) {
         input.liveNameState = state;
-        EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x00\x07\x80\x80\x06\x51\x00\x01"s);
+        EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x00\x07\x80\x80\x06\x51\x00\x01"));
     }
 }
 
@@ -84,7 +88,7 @@ TEST(PlayerNametagCodecTest, RepairWritesOnlyConfirmedEmptyNameWithValidCandidat
     input.liveNameState      = LiveNametagState::Empty;
     input.existingAlwaysShow = 1;
     input.candidateName      = "Jo";
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x02\x04\x04\x02Jo\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x02\x04\x04\x02Jo\x51\x00\x01"));
     std::string const oversized(257, 'x');
     input.candidateName = oversized;
     EXPECT_TRUE(encodePlayerNametagMetadata(input).empty());
@@ -102,7 +106,7 @@ TEST(PlayerNametagCodecTest, NameRepairRetainsVisibleFlagsAndDuplicatesEachType)
     input.duplicateDataItemType = true;
     EXPECT_EQ(
         encodePlayerNametagMetadata(input),
-        "\x03\x00\x07\x07\x82\x80\x06\x04\x04\x04\x02Jo\x51\x00\x00\x01"s
+        raw("\x03\x00\x07\x07\x82\x80\x06\x04\x04\x04\x02Jo\x51\x00\x00\x01")
     );
 }
 
@@ -118,22 +122,22 @@ TEST(PlayerNametagCodecTest, RepairSkipsAlreadyVisibleActorsAndRepairsMissingAlw
     input.existingAlwaysShow = 2;
     EXPECT_TRUE(encodePlayerNametagMetadata(input).empty());
     input.existingAlwaysShow = 0;
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x01\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x01\x51\x00\x01"));
     input.existingAlwaysShow.reset();
-    EXPECT_EQ(encodePlayerNametagMetadata(input), "\x01\x51\x00\x01"s);
+    EXPECT_EQ(encodePlayerNametagMetadata(input), raw("\x01\x51\x00\x01"));
 }
 
 TEST(PlayerNametagCodecTest, ActorDataFramesBinaryMetadataWithWideRuntimeIdAndEmptyProperties) {
     EXPECT_TRUE(buildPlayerNametagSetActorData(1, {}).empty());
     EXPECT_EQ(
-        buildPlayerNametagSetActorData(std::uint64_t{1} << 35, "\x01\x51\x00\x01"s),
-        "\x80\x80\x80\x80\x80\x01\x01\x51\x00\x01\x00\x00\x00"s
+        buildPlayerNametagSetActorData(std::uint64_t{1} << 35, raw("\x01\x51\x00\x01")),
+        raw("\x80\x80\x80\x80\x80\x01\x01\x51\x00\x01\x00\x00\x00")
     );
 }
 
 TEST(PlayerNametagCodecTest, ProbeContainsOneZeroAirSupplyInBothLayouts) {
-    EXPECT_EQ(buildDataItemTypeProbePayload(false), "\x00\x01\x07\x01\x00\x00\x00\x00\x00"s);
-    EXPECT_EQ(buildDataItemTypeProbePayload(true), "\x00\x01\x07\x01\x01\x00\x00\x00\x00\x00"s);
+    EXPECT_EQ(buildDataItemTypeProbePayload(false), raw("\x00\x01\x07\x01\x00\x00\x00\x00\x00"));
+    EXPECT_EQ(buildDataItemTypeProbePayload(true), raw("\x00\x01\x07\x01\x01\x00\x00\x00\x00\x00"));
 }
 
 } // namespace

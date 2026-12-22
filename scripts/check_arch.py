@@ -211,14 +211,33 @@ def check_no_game_variants() -> list[str]:
     return []
 
 
-GAME_HEADERS = {'Audio.h', 'Client.h', 'Render.h', 'System.h', 'View.h', 'World.h'}
+GAME_DOMAINS = {'audio', 'client', 'render', 'system', 'view', 'world'}
+GAME_HEADERS = {f'{name.title()}.h' for name in GAME_DOMAINS} | {'PlatformHost.h'}
+CAP_HEADERS = {
+    'WorldTypes.h', 'SessionCap.h', 'PacketBridgeCap.h', 'ActorAccessCap.h', 'TerrainAccessCap.h',
+    'PersistentWorldCap.h', 'CameraPresentationCap.h', 'RenderAudioCap.h',
+}
+GAME_CAP_INCLUDES = {
+    'PlatformHost.h': CAP_HEADERS - {'WorldTypes.h'},
+    'Audio.h': {'RenderAudioCap.h'},
+    'Render.h': {'RenderAudioCap.h'},
+    'Client.h': {'SessionCap.h', 'PacketBridgeCap.h'},
+    'View.h': {'CameraPresentationCap.h'},
+    'World.h': CAP_HEADERS - {'CameraPresentationCap.h', 'RenderAudioCap.h'},
+    'SessionCap.h': {'WorldTypes.h'},
+    'PacketBridgeCap.h': {'WorldTypes.h', 'SessionCap.h'},
+    'ActorAccessCap.h': {'WorldTypes.h'},
+    'TerrainAccessCap.h': {'WorldTypes.h'},
+    'PersistentWorldCap.h': {'WorldTypes.h'},
+}
 GAME_STANDARD_INCLUDE = re.compile(
     r'<(?:array|cstddef|cstdint|functional|optional|span|string|string_view|utility|variant|vector)>'
 )
 GAME_VALUE_HEADERS = {
-    'Render.h': {'"playback/core/replay/ReplaySampleTime.h"'},
-    'View.h': {'"playback/core/model/SceneVisibility.h"', '"playback/core/recording/CaptureValues.h"'},
-    'World.h': {'"playback/core/protocol/WorldConfiguration.h"', '"playback/core/recording/CaptureValues.h"'},
+    'ActorAccessCap.h': {'"playback/core/replay/EntityRenderPoseStore.h"'},
+    'RenderAudioCap.h': {'"playback/core/replay/ReplaySampleTime.h"'},
+    'CameraPresentationCap.h': {'"playback/core/model/SceneVisibility.h"', '"playback/core/recording/CaptureValues.h"'},
+    'WorldTypes.h': {'"playback/core/protocol/WorldConfiguration.h"', '"playback/core/recording/CaptureValues.h"'},
 }
 
 
@@ -227,27 +246,43 @@ def check_game_headers() -> list[str]:
     if not base.is_dir() or base.is_symlink():
         return ['[game-headers] expected directory src/playback/game/']
     errors: list[str] = []
-    found = set()
-    for path in sorted(base.iterdir()):
+    headers = []
+    for directory, expected in ((base, GAME_HEADERS | {'caps'}), (base / 'caps', CAP_HEADERS)):
+        if directory.is_symlink() or not directory.is_dir():
+            break  # Already reported while checking the parent.
+        found = set()
+        for path in sorted(directory.iterdir()):
+            is_caps = directory == base and path.name == 'caps'
+            if (path.name not in expected or path.is_symlink() or
+                    not (path.is_dir() if is_caps else path.is_file())):
+                errors.append(f'[game-headers] unexpected entry: {path.relative_to(ROOT).as_posix()}')
+                continue
+            found.add(path.name)
+            if not is_caps:
+                headers.append(path)
+        for name in sorted(expected - found):
+            errors.append(f'[game-headers] missing {directory.relative_to(ROOT).as_posix()}/{name}')
+
+    for path in headers:
         rel = path.relative_to(ROOT).as_posix()
-        if path.name not in GAME_HEADERS or path.is_symlink() or not path.is_file():
-            errors.append(f'[game-headers] unexpected entry: {rel}')
-            continue
-        found.add(path.name)
-        # Only literal includes and pragma once are needed. This also excludes conditional
-        # branches, indirect includes and dependencies from the leaf back to another header.
+        allowed = {f'"playback/game/caps/{h}"' for h in GAME_CAP_INCLUDES.get(path.name, ())}
+        required = allowed.copy() if path.parent == base else set()
+        allowed.update(GAME_VALUE_HEADERS.get(path.name, ()))
+        if path.name != 'System.h':
+            allowed.add('"playback/game/System.h"')
+            if path.parent == base:
+                allowed.add('"System.h"')
         for lineno, line in enumerate(_cpp_directive_text(path).splitlines(), 1):
             directive = re.match(r'^\s*(?:#|%:)\s*(.*?)\s*$', line)
             if not directive or re.fullmatch(r'pragma\s+once', directive[1]):
                 continue
             include = re.fullmatch(r'include\s*(.*)', directive[1])
-            if include and (GAME_STANDARD_INCLUDE.fullmatch(include[1]) or
-                            (path.name != 'System.h' and include[1] in ('"System.h"', '"playback/game/System.h"')) or
-                            include[1] in GAME_VALUE_HEADERS.get(path.name, ())):
+            if include and (GAME_STANDARD_INCLUDE.fullmatch(include[1]) or include[1] in allowed):
+                required.discard(include[1])
                 continue
             errors.append(f'[game-headers] {rel}:{lineno}: forbidden directive: {line.strip()}')
-    for name in sorted(GAME_HEADERS - found):
-        errors.append(f'[game-headers] missing src/playback/game/{name}')
+        for missing in sorted(required):
+            errors.append(f'[game-headers] {rel}: missing required include {missing}')
     return errors
 
 
@@ -305,13 +340,13 @@ def _strip_disabled_blocks(text: str) -> str:
     return ''.join(output)
 
 
-def _game_signatures(text: str, *, definitions: bool) -> set[str]:
+def _game_signatures(text: str, *, definitions: bool) -> list[str]:
     """Scan namespace-level signatures in the game API's value-type C++ subset."""
     text = CPP_COMMENT_OR_STR_RE.sub(' ', text.replace('\\\n', ''))
     text = _strip_disabled_blocks(text)
     text = re.sub(r"(?m)^[ \t]*#.*|'(?:\\.|[^'\\\n])'|\[\[.*?\]\]", ' ', text)
     text = re.sub(r'\bstd::(?=u?int\d+_t\b)|\bcore::model::(?=Vec3\b)', '', text)
-    signatures = set()
+    signatures = []
     # None denotes a non-public scope (class, anonymous namespace, function body, etc.).
     scopes = ['']
     start = 0
@@ -329,7 +364,7 @@ def _game_signatures(text: str, *, definitions: bool) -> set[str]:
             scopes.append(scope + ns[1] + '::' if ns and scope is not None else None)
         if scope is None or definitions != (delimiter == '{') or '(' not in head:
             continue
-        if re.match(r'(?:static|using|typedef)\b', head):
+        if re.match(r'(?:static|static_assert|using|typedef)\b', head):
             continue
         match = re.fullmatch(r'([^()=]+?)[\s*&]([\w:]+)\s*\((.*)\)\s*(?:noexcept\s*)?(?:try)?', head, re.S)
         if not match:
@@ -337,7 +372,7 @@ def _game_signatures(text: str, *, definitions: bool) -> set[str]:
                 raise ValueError(f'unsupported game declaration: {head}')
             continue
         name = scope + match[2]
-        if not name.startswith('playback::game::'):
+        if definitions and not name.startswith('playback::game::'):
             continue
         result = re.sub(r'\s+|\b(?:inline|extern)\b', '', head[:match.start(2)])
         # Strip optional argument names, keeping nested callback and template types intact.
@@ -353,7 +388,7 @@ def _game_signatures(text: str, *, definitions: bool) -> set[str]:
                 arg = re.sub(r'(?<=[\s*&>])(?!const\b|volatile\b)[A-Za-z_]\w*$', '', arg)
                 args.append(re.sub(r'\s+', '', arg))
                 begin = i + 1
-        signatures.add(f"{result} {name}({','.join(args)})")
+        signatures.append(f"{result} {name}({','.join(args)})")
     return signatures
 
 
@@ -433,26 +468,87 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
             raise ValueError('expected schema_version 1')
         conditional = _check_anchor_policy(contract['android_anchor_policy'])
         platforms = ('windows', 'android')
-        domains = _contract_object(contract['game_domains'], 'game_domains', {h[:-2].lower() for h in GAME_HEADERS})
+        domains = _contract_object(contract['game_domains'], 'game_domains', GAME_DOMAINS)
+        caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
+        covered_caps = set()
+        declarations = {}
+        for rel in sorted(caps | {f'src/playback/game/{h}' for h in GAME_HEADERS}):
+            path = ROOT / rel
+            if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                raise ValueError(f'missing or invalid game header {rel}')
+            declarations[rel] = set(_game_signatures(path.read_text(encoding='utf-8-sig'), definitions=False))
+
+        # Index every registered source once, keeping one path per definition occurrence.
+        definitions = {platform: {} for platform in platforms}
+        for platform in platforms:
+            for rel in sorted(set(groups.get(f'mod.{platform}', []))):
+                path = ROOT / rel
+                if not path.is_file() or path.is_symlink():
+                    raise ValueError(f'missing or invalid mod.{platform} source {rel}')
+                for signature in _game_signatures(path.read_text(encoding='utf-8-sig'), definitions=True):
+                    definitions[platform].setdefault(signature, []).append(rel)
+
         for name, domain in domains.items():
-            _contract_object(domain, name, {'header', 'windows_impl', 'android_impl', 'parity_status', 'platform_notes'})
+            keys = {'header', 'windows_impl', 'android_impl', 'parity_status', 'platform_notes'}
+            if isinstance(domain, dict) and 'cap_headers' in domain:
+                keys.add('cap_headers')
+            _contract_object(domain, name, keys)
             if (domain['parity_status'] != 'full_parity' or not isinstance(domain['platform_notes'], str)
                     or not domain['platform_notes'].strip()):
                 raise ValueError(f'{name} requires full_parity and platform_notes')
             header = f'src/playback/game/{name.title()}.h'
-            if domain['header'] != header or not (ROOT / header).is_file():
+            if domain['header'] != header:
                 raise ValueError(f'{name} requires header {header}')
-            declared = _game_signatures((ROOT / header).read_text(encoding='utf-8-sig'), definitions=False)
+            paths = domain.get('cap_headers', [])
+            selected = _contract_strings(paths, f'{name}.cap_headers') if paths != [] else set()
+            if selected - caps:
+                raise ValueError(f'{name}.cap_headers: invalid headers {sorted(selected - caps)}')
+            expected = {f'src/playback/game/caps/{h}' for h in GAME_CAP_INCLUDES.get(f'{name.title()}.h', ())
+                        if h != 'WorldTypes.h'}
+            if selected != expected:
+                raise ValueError(f'{name}.cap_headers must match umbrella capabilities: {sorted(expected)}')
+            covered_caps.update(selected)
+            namespace = f'playback::game::{name}'
+            declared = {sig for rel in selected | {header} for sig in declarations[rel]
+                        if sig.split(' ', 1)[1].split('(', 1)[0].rpartition('::')[0] == namespace}
+            if name == 'system':
+                # Context lifetime is implemented by System.cpp directly in playback::game.
+                declared.update(declarations[header] & {
+                    'Context& playback::game::activeContext()', 'Context* playback::game::createContext()',
+                    'void playback::game::destroyContext(Context*)',
+                })
             if not declared:
                 raise ValueError(f'no game API declarations in {header}')
             public_game_funcs.update(declared)
             for platform in platforms:
-                impl = f'src/playback/platform/{platform}/mc/{name.title()}.cpp'
-                if domain[f'{platform}_impl'] != impl or impl not in groups.get(f'mod.{platform}', []):
-                    raise ValueError(f'{name} requires registered implementation {impl}')
-                defined = _game_signatures((ROOT / impl).read_text(encoding='utf-8-sig'), definitions=True)
-                for signature in sorted(declared - defined):
-                    errors.append(f'[parity-contract] {impl}: missing definition of {signature}')
+                value = domain[f'{platform}_impl']
+                label = f'{name}.{platform}_impl'
+                impls = _contract_strings([value] if isinstance(value, str) else value, label)
+                platform_dir = ROOT / 'src/playback/platform' / platform
+                impl_dirs = (platform_dir / 'mc', platform_dir / 'drivers')
+                for impl in sorted(impls):
+                    path = ROOT / impl
+                    if (not impl.endswith('.cpp') or impl not in groups.get(f'mod.{platform}', [])
+                            or not path.is_file() or path.is_symlink()):
+                        raise ValueError(f'{label} requires registered implementation {impl}')
+                    resolved = path.resolve()
+                    if not any(path.is_relative_to(d) and resolved.is_relative_to(d) for d in impl_dirs):
+                        raise ValueError(f'{label} requires implementation under {platform}/mc/ or {platform}/drivers/: {impl}')
+                for signature in sorted(declared):
+                    owners = definitions[platform].get(signature, [])
+                    if len(owners) > 1:
+                        errors.append(f'[parity-contract] {label}: duplicate definition of {signature} '
+                                      f'in {", ".join(owners)}')
+                    for impl in sorted(set(owners) - impls):
+                        errors.append(f'[parity-contract] {label}: definition of {signature} in unlisted file {impl}')
+                    if impls.isdisjoint(owners):
+                        errors.append(f'[parity-contract] {label}: missing definition of {signature}')
+
+        for rel in sorted(caps - covered_caps):
+            if rel.endswith('Cap.h'):
+                errors.append(f'[parity-contract] uncovered capability header: {rel}')
+        for signature in sorted(set().union(*declarations.values()) - public_game_funcs):
+            errors.append(f'[parity-contract] unassigned game declaration: {signature}')
 
         if len(public_game_funcs) < minimum:
             errors.append(f'[parity-contract] found {len(public_game_funcs)} public game functions; minimum is {minimum}')
