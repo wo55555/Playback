@@ -8,6 +8,7 @@
 #include "playback/keyframe/ThirdPersonPullBack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -16,6 +17,8 @@ namespace playback::core::replay {
 namespace {
 
 constexpr uint32_t kMaxNativeSyncFrames = 6u;
+// A seek can start and finish between renders of the active preview timeline.
+std::atomic<uint64_t> gPreviewSeekFinishCount{};
 
 template <typename A, typename B>
 bool sameView(A const& a, B const& b) noexcept {
@@ -75,6 +78,8 @@ void ReplayCameraController::requestNativePoseSync() noexcept {
 
 void ReplayCameraController::clearPausedPreview() noexcept {
     mPausedAppliedPose.reset();
+    mPausedAppliedTickPose.reset();
+    mPausedFromPreviewLock = false;
     mPausedAppliedSeekCount = 0;
     if (mPreviewParkPending) {
         mPendingNativeSyncFrames = 0;
@@ -83,11 +88,22 @@ void ReplayCameraController::clearPausedPreview() noexcept {
     }
 }
 
+uint64_t ReplayCameraController::previewSeekFinishCount() noexcept {
+    return gPreviewSeekFinishCount.load(std::memory_order_acquire);
+}
+
 void ReplayCameraController::parkPlayingPreviewOnPause() noexcept {
     if (!mFullscreenNativeControl || !wantsPreviewTimelineSample() || !mPreviewTimelineApplied || mWasPaused) return;
     // Fall back to the last evaluated shot when no rendered sample is available.
-    parkObserver(mLastAppliedPose);
-    mPreviewParkPending = true;
+    parkPlayingPreviewAt(mLastAppliedPose);
+}
+
+void ReplayCameraController::parkPlayingPreviewAt(keyframe::CameraRenderState const& displayedPose) noexcept {
+    parkObserver(displayedPose);
+    mPausedAppliedPose     = displayedPose;
+    mPreviewParkPending    = true;
+    mWasApplyingOverride   = true;
+    mPausedFromPreviewLock = true;
 }
 
 void ReplayCameraController::seedFreeCamera(float x, float y, float z, float yaw, float pitch, float fov) noexcept {
@@ -444,10 +460,15 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
 
     bool const pausedPreview = mFullscreenNativeControl && in.isPaused && hasPreviewPose;
     if (pausedPreview) {
-        // Compare against the last sample, never the user's subsequent free flight.
-        if (!mWasPaused || !mPausedAppliedPose || in.seekFinishCount != mPausedAppliedSeekCount
-            || !posesClose(*mPausedAppliedPose, cameraToApply)) {
-            mPausedAppliedPose      = cameraToApply;
+        // The displayed frame and the paused timeline sample can be a fraction of a tick apart.
+        if (!mWasPaused && mPausedFromPreviewLock) {
+            mPausedAppliedTickPose  = cameraToApply;
+            mPausedAppliedSeekCount = in.seekFinishCount;
+        } else if (!mWasPaused || !mPausedAppliedTickPose || in.seekFinishCount != mPausedAppliedSeekCount
+                   || !posesClose(*mPausedAppliedTickPose, cameraToApply)) {
+            bool const leavingPreview = !mWasPaused && mWasApplyingOverride && mPreviewTimelineApplied;
+            mPausedAppliedPose      = leavingPreview ? mLastAppliedPose : cameraToApply;
+            mPausedAppliedTickPose  = cameraToApply;
             mPausedAppliedSeekCount = in.seekFinishCount;
             // A rendered override can echo the target before the observer has moved.
             if (!mWasApplyingOverride && livePose.valid && posesClose(livePose, cameraToApply)) {
@@ -455,15 +476,12 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 mPendingNativeSyncPushed = false;
                 mPreviewParkPending      = false;
             } else {
-                // Keep the paused timeline sample above as the edit/seek baseline. The displayed
-                // frame staged on pause can differ from it by a partial tick.
-                bool const leavingPreview = !mWasPaused && mWasApplyingOverride && mPreviewTimelineApplied;
-                auto const parkTarget     = leavingPreview ? mLastAppliedPose : cameraToApply;
-                parkObserver(parkTarget);
+                parkObserver(*mPausedAppliedPose);
                 mPreviewParkPending = true;
             }
         }
-        thirdPersonFlag = false;
+        mPausedFromPreviewLock = false;
+        thirdPersonFlag        = false;
     } else {
         clearPausedPreview();
     }
@@ -527,7 +545,14 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         mWasApplyingOverride     = true;
     }
 
-    keyframe::setLastPreviewPose(cameraToApply);
+    // During playback the renderer owns the last displayed pose. The tick snapshot is the fallback.
+    if (!mPreviewTimelineApplied) {
+        keyframe::setLastPreviewPose(cameraToApply);
+    } else if (!keyframe::wasPreviewCameraApplied()) {
+        // Discard the free-camera pose left by the previous paused frame.
+        (void)keyframe::takeLastPreviewPose();
+    }
+    gPreviewSeekFinishCount.store(in.seekFinishCount, std::memory_order_release);
     keyframe::setPreviewCameraApplied(mPreviewTimelineApplied);
 
     if (!mAppliedThirdPerson.has_value() || *mAppliedThirdPerson != thirdPersonFlag) {

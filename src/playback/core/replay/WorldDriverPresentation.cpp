@@ -68,6 +68,11 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
 }
 
 bool WorldDriver::commit(game::Presentation next) {
+    // A paused world-time refresh otherwise replaces the park fraction with the daylight fraction.
+    if (mIsPaused && !mPresentation.observer.followActive && mPresentation.camera.mode == game::CameraMode::Override
+        && mPresentation.environment.partialTickOverride && !mSeekDrainActive && shouldFreezeLevel()) {
+        next.environment.partialTickOverride = mPresentation.environment.partialTickOverride;
+    }
     auto status = present(activeGuard(), next);
     report(status);
     return game::isOk(status);

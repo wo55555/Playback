@@ -107,6 +107,12 @@ private:
     [[nodiscard]] long double
     mapSegmentSampleTick(CameraTrackSegment const& segment, long double replayTick) const noexcept;
 
+    [[nodiscard]] CameraTrackSegment const* findKeyframeSegment(
+        state::editing::model::CameraEntity const& camera,
+        long double                                tick,
+        bool                                       allowBeforeFirst
+    ) const;
+
     [[nodiscard]] std::optional<CameraRenderState> sampleKeyframes(
         state::editing::model::CameraEntity const& camera,
         long double                                tick,
@@ -138,8 +144,8 @@ public:
         return mProject.cameras;
     }
 
-    // `manualCameraId` renders, held at its nearest key, wherever no track is active. `holdOutsideTracks` then
-    // falls back to the first keyframe track, so an export always has a camera.
+    // Preview requires a free-camera interpolation interval, even for a manual camera.
+    // Export holds endpoints (including lone keys) and falls back to the first usable track.
     explicit CameraTimelineEvaluator(
         state::editing::model::EditorStateExt project,
         std::optional<std::string>            manualCameraId           = std::nullopt,

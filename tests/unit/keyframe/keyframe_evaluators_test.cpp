@@ -142,6 +142,84 @@ TEST(KeyframeTrackTest, InterpolatesSmoothHermiteAndCubicBezierWithMultiTurnAngl
     EXPECT_NEAR(bmid->distance(), 6.0f, 1e-2f);
 }
 
+EditorStateExt makeFreeCameraProject() {
+    auto  project = makeProject();
+    auto& keys    = project.cameras.front().keysByTick;
+    keys[10] = makeOrbitKey(CameraInterpolationType::Linear, {1.0f, 2.0f, 3.0f}, 0.0f, 10.0f, -5.0f, 2.0f);
+    keys[30] = makeOrbitKey(CameraInterpolationType::Linear, {9.0f, 6.0f, 7.0f}, 0.0f, 70.0f, 15.0f, 8.0f);
+    return project;
+}
+
+TEST(CameraTimelineEvaluatorTest, PreviewInterpolatesOnlyInsideInclusiveFreeCameraInterval) {
+    auto const              project = makeFreeCameraProject();
+    CameraTimelineEvaluator preview(project, std::string("camera_1"), false);
+    for (int tick : {9, 31}) {
+        EXPECT_FALSE(preview.shotAt(tick));
+        EXPECT_FALSE(preview.sample({tick, 1}));
+        EXPECT_FALSE(preview.sampleCameraById("camera_1", {tick, 1}));
+    }
+    EXPECT_FALSE(preview.sample({61, 2}));
+    EXPECT_FALSE(preview.sampleCameraById("camera_1", {61, 2}));
+    for (int tick : {10, 20, 30}) {
+        EXPECT_TRUE(preview.shotAt(tick).isEvaluatorDriven());
+        auto const pose = preview.sample({tick, 1});
+        ASSERT_TRUE(pose);
+        EXPECT_NEAR(pose->state.x, 1.0f + (tick - 10) * 0.4f, 1e-4f);
+        EXPECT_NEAR(pose->state.yaw, 10.0f + (tick - 10) * 3.0f, 1e-4f);
+    }
+}
+
+TEST(CameraTimelineEvaluatorTest, PreviewNeverLocksToASingleFreeKey) {
+    auto project = makeFreeCameraProject();
+    project.cameras.front().keysByTick.erase(30);
+    CameraTimelineEvaluator preview(project, std::string("camera_1"), false);
+    for (int tick : {9, 10, 11}) {
+        EXPECT_FALSE(preview.shotAt(tick));
+        EXPECT_FALSE(preview.sample({tick, 1}));
+        EXPECT_FALSE(preview.sampleCameraById("camera_1", {tick, 1}));
+    }
+}
+
+TEST(CameraTimelineEvaluatorTest, PreviewKeepsFreeKeysSeparatedByDimensionsOrPersonShots) {
+    auto                    project = makeFreeCameraProject();
+    CameraTimelineEvaluator split(project, std::nullopt, false, {20});
+    for (int tick : {10, 15, 25, 30}) {
+        EXPECT_FALSE(split.shotAt(tick));
+        EXPECT_FALSE(split.sample({tick, 1}));
+    }
+    project.cameras.front().keysByTick[20].mode = CameraKeyframeMode::FirstPerson;
+    CameraTimelineEvaluator mixed(project);
+    EXPECT_FALSE(mixed.shotAt(15));
+    ASSERT_TRUE(mixed.shotAt(25));
+    EXPECT_EQ(mixed.shotAt(25).mode, CameraKeyframeMode::FirstPerson);
+    EXPECT_FALSE(mixed.shotAt(30));
+}
+
+TEST(CameraTimelineEvaluatorTest, ExportHoldsEndpointPosesIncludingSingleFreeKeys) {
+    auto  project = makeFreeCameraProject();
+    auto& keys    = project.cameras.front().keysByTick;
+    for (bool single : {false, true}) {
+        if (single) keys.erase(30);
+        CameraTimelineEvaluator evaluator(project, std::nullopt, true);
+        for (int tick : {9, 20, 31}) {
+            auto const pose = evaluator.sample({tick, 1});
+            ASSERT_TRUE(pose);
+            if (!single && tick == 20) {
+                EXPECT_NEAR(pose->state.x, 5.0f, 1e-4f);
+                EXPECT_NEAR(pose->state.yaw, 40.0f, 1e-4f);
+                continue;
+            }
+            auto const& expected = single || tick < 10 ? keys.at(10) : keys.at(30);
+            EXPECT_FLOAT_EQ(pose->state.x, expected.position.x);
+            EXPECT_FLOAT_EQ(pose->state.y, expected.position.y);
+            EXPECT_FLOAT_EQ(pose->state.z, expected.position.z);
+            EXPECT_FLOAT_EQ(pose->state.yaw, expected.yaw);
+            EXPECT_FLOAT_EQ(pose->state.pitch, expected.pitch);
+            EXPECT_FLOAT_EQ(pose->state.roll, expected.roll);
+        }
+    }
+}
+
 TEST(CameraTimelineEvaluatorTest, FollowModeSuppressesActiveCameraId) {
     EditorStateExt project = makeProject(200);
     CameraKeyframe tpKey;

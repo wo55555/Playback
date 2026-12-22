@@ -123,6 +123,7 @@ private:
     std::mutex               mQueueMutex;
     std::vector<QueuedTouch> mTouchQueue;
     std::vector<QueuedTouch> mPassthroughTouchQueue;
+    std::vector<int>         mActivePassthroughPointers;
     core::ui::KeyInputRouter mKeyRouter;
     std::vector<QueuedMouse> mMouseQueue;
 

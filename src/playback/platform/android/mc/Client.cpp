@@ -3542,6 +3542,17 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         if (!existing) keyframe::setPreviewCameraApplied(static_cast<bool>(context));
         if (context) {
             auto const& pose = context->sample->state;
+            if (mCameraOverrideActive.load(std::memory_order_acquire)) {
+                auto const sanitized =
+                    core::camera::sanitizeCameraOverridePose(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
+                if (sanitized) {
+                    std::lock_guard lock(mOverrideMutex);
+                    if (mCameraOverride.active) {
+                        auto const& p = *sanitized;
+                        mCameraOverride = {true, p.x, p.y, p.z, p.yaw, p.pitch, p.fov};
+                    }
+                }
+            }
             keyframe::setLastPreviewPose(pose);
             float const previousRoll = presentationHooks.roll.exchange(pose.roll);
             {

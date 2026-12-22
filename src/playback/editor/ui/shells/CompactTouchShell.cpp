@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
@@ -279,8 +280,11 @@ bool drawGlowingPlayButton(char const* id, float diameter, bool paused, bool ena
     return enabled && clicked;
 }
 
+// A preview pause can still be queued after the initiating touch has ended.
+thread_local playback::state::editor::EditorViewModel const* pendingPreviewPause = nullptr;
+
 void applyStepTick(EditorShellPanels& panels, EditorFrameContext const& ctx, int delta, int totalTicks) {
-    if (!ctx.state.paused) {
+    if (!ctx.state.paused && pendingPreviewPause != &ctx.vm) {
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
     }
     int const cur    = panels.timeline.displayTick(ctx);
@@ -374,7 +378,8 @@ void drawTransportCluster(
     ImGui::SetCursorScreenPos({curX, clusterOrigin.y});
     std::string const playTip =
         ctx.state.paused ? "playback.refactorEditor.timeline.play"_tr() : "playback.refactorEditor.timeline.pause"_tr();
-    if (drawGlowingPlayButton("##transport-play", playDiameter, ctx.state.paused, allowInput, s, playTip.c_str())) {
+    if (drawGlowingPlayButton("##transport-play", playDiameter, ctx.state.paused, allowInput, s, playTip.c_str())
+        && pendingPreviewPause != &ctx.vm) {
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
     }
     if (outAnyActive && ImGui::IsItemActive()) {
@@ -507,24 +512,6 @@ bool drawTimelineVisibilityButton(bool hidden, float size, float s) {
     dl->AddCircleFilled({x, y}, 3.5f * s, color);
     if (hidden) dl->AddLine({x - 10 * s, y - 10 * s}, {x + 10 * s, y + 10 * s}, color, stroke);
     return clicked;
-}
-
-bool drawPreviewTouchSurface(bool swallowing) {
-    auto const* vp = ImGui::GetMainViewport();
-    ImVec2 const vpSize = vp->Size;
-    ImGui::SetNextWindowPos(vp->Pos);
-    ImGui::SetNextWindowSize(vpSize);
-    if (swallowing) ImGui::SetNextWindowFocus();
-    constexpr auto flags = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
-                         | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-    bool touched = false;
-    if (ImGui::Begin(swallowing ? "##CompactPreviewTouchSwallow" : "##CompactPreviewTouchInterrupt", nullptr, flags)) {
-        ImGui::SetCursorScreenPos(vp->Pos);
-        ImGui::InvisibleButton("##PreviewInterruptSurface", vpSize);
-        touched = ImGui::IsItemActive() || (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
-    }
-    ImGui::End();
-    return touched;
 }
 
 void drawPreviewKeyframeCircleButton(
@@ -1190,10 +1177,26 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     bool const modalOpen     = ctx.ui.activeModal != state::editor::EditorModal::None;
     bool const tickInputOpen = ctx.ui.tickInput.open;
     bool const exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
-    bool const previewHidingChrome = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
-                                  && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
-                                  && !exportActive && !playback::ui::traits().hasDesktopWindow;
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) mPreviewInterruptSwallowing = false;
+    bool const previewActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
+                            && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
+                            && !exportActive && !playback::ui::traits().hasDesktopWindow;
+    if (!previewActive || !mTouchSeqInitialized) pendingPreviewPause = nullptr;
+    uint64_t const touchSeq    = input::gameTouchDownSeq();
+    bool const     touchActive = input::isGameTouchActive();
+    if (!mTouchSeqInitialized) {
+        mLastGameTouchDownSeq = touchSeq;
+        mTouchSeqInitialized  = true;
+    }
+    bool const newGameTouch = touchSeq != mLastGameTouchDownSeq;
+    mLastGameTouchDownSeq   = touchSeq;
+    if (previewActive && pendingPreviewPause != &ctx.vm && !mPreviewTakeoverNoInputs
+        && (newGameTouch || touchActive)) {
+        ctx.submitAction({state::EditorActionType::TogglePause});
+        pendingPreviewPause      = &ctx.vm;
+        mPreviewTakeoverNoInputs = true;
+    }
+    if (!touchActive) mPreviewTakeoverNoInputs = false;
+    bool const previewHidingChrome = previewActive && pendingPreviewPause != &ctx.vm;
 
     // 1. Background full-bleed viewport.
     ImGui::SetNextWindowPos({0.0f, 0.0f});
@@ -1205,7 +1208,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                                    | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
                                    | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar
                                    | ImGuiWindowFlags_NoScrollWithMouse;
-    if (previewHidingChrome || mPreviewInterruptSwallowing) viewportFlags |= ImGuiWindowFlags_NoInputs;
+    if (previewHidingChrome || mPreviewTakeoverNoInputs) viewportFlags |= ImGuiWindowFlags_NoInputs;
     if (panels.viewport.gameTexture() == ImTextureID{}) {
         viewportFlags |= ImGuiWindowFlags_NoBackground;
     }
@@ -1250,7 +1253,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     ImGuiWindowFlags const overlayFlags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
         | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing
-        | (mPreviewInterruptSwallowing ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None);
+        | (mPreviewTakeoverNoInputs ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -1913,12 +1916,6 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     // 8. Centered single-layer menu modal.
     mMenuModal.draw(panels, ctx, &escapeConsumed);
-
-    if (previewHidingChrome && drawPreviewTouchSurface(false) && !mPreviewInterruptSwallowing && !ctx.state.paused) {
-        ctx.submitAction({state::EditorActionType::TogglePause});
-        mPreviewInterruptSwallowing = true;
-    }
-    if (mPreviewInterruptSwallowing) drawPreviewTouchSurface(true);
 
     if (escapeConsumed) {
         widgets::consumeEscape();

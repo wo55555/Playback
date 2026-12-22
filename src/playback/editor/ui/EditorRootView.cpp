@@ -11,8 +11,10 @@
 #include "playback/editor/ui/panels/InspectorCards.h"
 #include "playback/editor/ui/shells/EditorShellPanels.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
+#include "playback/ui/HostUi.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -33,6 +35,8 @@ namespace {
 
 constexpr float kExitHoldDuration      = 0.8f;
 constexpr float kExitHoldFeedbackDelay = 0.12f;
+
+thread_local EditorRootView const* gCapturedView = nullptr;
 
 [[nodiscard]] bool usesOverlayInspectorDrawer(core::ui::LayoutClass layoutClass) noexcept {
     return layoutClass == core::ui::LayoutClass::Medium || layoutClass == core::ui::LayoutClass::Compact;
@@ -109,6 +113,7 @@ private:
 void EditorRootView::initializeInput() { input::KeyMap::initialize(); }
 
 void EditorRootView::resetVisualState() {
+    if (gCapturedView == this) gCapturedView = nullptr;
     mViewportPanel.clearCameraPath();
     resetExportClock();
     mExportModeWasActive   = false;
@@ -202,6 +207,10 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     auto const& domain       = ui.domain;
     bool const  exportActive = exporting::isExportActive(domain.exportStatus.state);
 
+    bool const wasCaptured = gCapturedView == this;
+    bool const captured = domain.editorVisible && playback::ui::traits().hasDesktopWindow && input::isGameInputCaptured();
+    if (captured || wasCaptured) gCapturedView = captured ? this : nullptr;
+
     if (!domain.editorVisible && !exportActive) {
         EditorFrameContext const flushCtx{
             vm,
@@ -284,6 +293,11 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         mEditorLayoutSolution,
         currentGestureOutput(),
     };
+
+    if (captured && !wasCaptured && !exportActive && !ctx.state.paused && ctx.ui.autoPreviewEnabled
+        && !ctx.state.previewFreeView && keyframe::wasPreviewCameraApplied()) {
+        ctx.submitAction({state::EditorActionType::TogglePause});
+    }
 
     ScopedTimelineActionHandler timelineHandlerScope(vm, [this, &ctx](state::editor::TimelineIntent const& intent) {
         using Kind = state::editor::TimelineIntent::Kind;

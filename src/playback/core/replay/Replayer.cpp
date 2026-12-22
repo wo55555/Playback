@@ -1099,9 +1099,9 @@ void Replayer::evaluateCameraPresentationOwned() {
     ReplayCameraController::FrameCameraOutput camOut{};
     CameraMode                                effectiveMode = CameraMode::Interpolated;
     AudioListenerSample                       listener{livePose.x, livePose.y, livePose.z, livePose.valid};
-    auto const                                partial = previewPartialTick();
     {
         std::unique_lock lock(mMutex);
+        auto const       partial       = previewPartialTick();
         auto const       camSampleTime = ReplayPlaybackClock::cameraSample(mPreviewPlayheadTick, partial);
         auto const       entityTime    = ReplayPlaybackClock::entitySample(mClock.appliedTick(), partial);
         auto             resolveFollow = [&](std::string const& choice) {
@@ -1358,6 +1358,8 @@ bool Replayer::isPaused() const {
 }
 
 bool Replayer::setPaused(bool paused) {
+    std::optional<keyframe::CameraRenderState> displayed;
+    float               frozenPartial = 0.0f;
     std::optional<bool> pauseNotify;
     bool                isPacketReplay   = false;
     bool                fullscreenNative = false;
@@ -1376,17 +1378,21 @@ bool Replayer::setPaused(bool paused) {
         if (changed) {
             auto const now = std::chrono::steady_clock::now();
             if (paused) {
+                mClientTickClock.pause(now);
+                frozenPartial = mClientTickClock.previewPartialTick(now);
                 if (mExport.phase() == ReplayExportTimelinePhase::Inactive && mFullscreenNativeControl
                     && mCamera.wantsPreviewTimelineSample() && keyframe::wasPreviewCameraApplied()) {
-                    if (auto const displayed = keyframe::takeLastPreviewPose()) {
-                        mCamera.parkObserver(*displayed);
-                        mPendingObserverPark = displayed;
+                    displayed = keyframe::takeLastPreviewPose();
+                    if (!displayed) displayed = mObserverRenderSnapshot.evaluatedCamera;
+                    if (displayed) {
+                        mCamera.parkPlayingPreviewAt(*displayed);
+                        mPendingObserverPark                    = displayed;
+                        mObserverRenderSnapshot.evaluatedCamera = displayed;
+                        mObserverRenderSnapshot.parkPending     = true;
                     } else {
                         mCamera.parkPlayingPreviewOnPause();
-                        mPendingObserverPark = mObserverRenderSnapshot.evaluatedCamera;
                     }
                 }
-                mClientTickClock.pause(now);
             } else {
                 mPendingObserverPark.reset();
                 mClientTickClock.resume(now);
@@ -1394,6 +1400,23 @@ bool Replayer::setPaused(bool paused) {
         }
         isPacketReplay   = mPublishedSnapshot->isOpen;
         fullscreenNative = mFullscreenNativeControl;
+    }
+    if (displayed) {
+        // Publish the frame before freezing the level. The next owned tick moves the observer.
+        auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? game::client::sessionState(mContext).guard
+                                                                              : mDriver.sync().activeGuard();
+        auto       next  = mDriver.presentation();
+        auto const& p    = *displayed;
+        next.camera      = {game::CameraMode::Override,
+                            game::CameraPose{{p.x, p.y, p.z}, p.yaw, p.pitch,
+                                             mDriver.capabilities().supportsCameraRoll ? p.roll : 0.0f, p.fov, true},
+                            false};
+        next.observer                         = {};
+        next.visibility.hideSubject            = false;
+        next.visibility.firstPersonHandsVisible = true;
+        next.environment.partialTickOverride   = frozenPartial;
+        auto const status = mDriver.present(guard, next);
+        if (auto error = game::errorOf(status)) log::warn(mContext, "Failed to publish paused camera: {}", error->reason);
     }
     if (changed) {
         mDriver.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);

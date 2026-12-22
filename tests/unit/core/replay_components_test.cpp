@@ -244,6 +244,27 @@ TEST(ReplayCameraControllerTest, CapturesClippedThirdPersonPoseBeforeFirstFrame)
     expectClippedFollow(pose, followEye.yaw, followEye.pitch);
 }
 
+TEST(ReplayCameraControllerTest, PlayingPreviewRestoresNativeControlImmediatelyAfterLastKey) {
+    state::editing::model::EditorStateExt project;
+    project.totalTicks           = 10;
+    auto& track                  = project.cameras.emplace_back();
+    track.id                     = "camera";
+    track.keysByTick[0].position = {1.0f, 2.0f, 3.0f};
+    track.keysByTick[5].position = {5.0f, 6.0f, 7.0f};
+    auto const timeline = std::make_shared<keyframe::CameraTimelineEvaluator>(project, track.id);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    ReplayCameraController camera;
+    camera.setFullscreenNativeControl(true);
+    auto const last = camera.evaluateFrame(true, false, ReplaySampleTime{5, 1}, {}, {}, {});
+    EXPECT_TRUE(last.applyOverride);
+    EXPECT_FLOAT_EQ(last.x, 5.0f);
+    auto const after = camera.evaluateFrame(true, false, ReplaySampleTime{11, 2}, {}, {}, {});
+    EXPECT_TRUE(after.clearOverride);
+    EXPECT_FALSE(after.applyOverride);
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+}
+
 TEST(ReplayCameraControllerTest, ThirdPersonPreviewClipsAlongSubjectViewRay) {
     namespace model = state::editing::model;
     model::EditorStateExt project;

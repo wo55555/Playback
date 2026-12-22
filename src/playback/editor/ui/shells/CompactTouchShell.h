@@ -30,7 +30,9 @@ private:
     int                                mLastObservedTick{-1};
     float                              mSoftKeyboardHeightPx{0.0f};
     bool                               mMultiTrackOpen{false};
-    bool                               mPreviewInterruptSwallowing{false};
+    bool                               mPreviewTakeoverNoInputs{false};
+    bool                               mTouchSeqInitialized{false};
+    uint64_t                           mLastGameTouchDownSeq{0};
     bool                               mPrevTimelineExpanded{false};
     bool                               mDraggingMultiTrackHandle{false};
     float                              mMultiTrackHandleStartY{0.0f};

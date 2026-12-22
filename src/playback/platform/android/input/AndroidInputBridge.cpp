@@ -386,6 +386,11 @@ bool AndroidInputBridge::uninstall() {
 bool AndroidInputBridge::uninstallLocked() {
     mUninstallPending = true;
     mInstalled.store(false);
+    {
+        std::lock_guard lock(mQueueMutex);
+        mActivePassthroughPointers.clear();
+        playback::editor::input::setGameTouchActive(false);
+    }
     mOverlayConsumeAll.store(false, std::memory_order_release);
 
     auto&            hooks    = *mHookOwner;
@@ -790,6 +795,7 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
     }
 
     std::lock_guard lock(mQueueMutex);
+    if (!mInstalled.load()) return false;
     auto const      enqueue = [&](std::vector<QueuedTouch>& queue) {
         if (queue.size() >= kMaxQueuedTouchEvents) {
             if (maskedAction != kActionCancel) return;
@@ -799,10 +805,23 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
     };
     if (maskedAction == kActionCancel) {
         // routeTouch cleared all captures; both recognizers must see the end of the stream.
+        mActivePassthroughPointers.clear();
+        playback::editor::input::setGameTouchActive(false);
         enqueue(mTouchQueue);
         enqueue(mPassthroughTouchQueue);
+    } else if (consume) {
+        enqueue(mTouchQueue);
     } else {
-        enqueue(consume ? mTouchQueue : mPassthroughTouchQueue);
+        auto& pointers = mActivePassthroughPointers;
+        if (maskedAction == kActionDown || maskedAction == kActionPointerDown) {
+            if (std::find(pointers.begin(), pointers.end(), pointerId) == pointers.end()) pointers.push_back(pointerId);
+            playback::editor::input::setGameTouchActive(true);
+            playback::editor::input::noteGameTouchDown();
+        } else if (maskedAction == kActionUp || maskedAction == kActionPointerUp) {
+            std::erase(pointers, pointerId);
+            playback::editor::input::setGameTouchActive(!pointers.empty());
+        }
+        enqueue(mPassthroughTouchQueue);
     }
     return consume;
 }
@@ -963,6 +982,8 @@ void AndroidInputBridge::releaseAllForPause() {
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
     mPassthroughTouchQueue.clear();
+    mActivePassthroughPointers.clear();
+    playback::editor::input::setGameTouchActive(false);
     mKeyRouter.onFocusLost();
     mMouseQueue.clear();
     for (int btn = 0; btn < 3; ++btn) {

@@ -100,6 +100,40 @@ void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexce
 
 } // namespace
 
+namespace detail {
+bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
+    auto const components = observerComponents(ci, a);
+    if (!components) return false;
+    auto* const player = components->player;
+    if (isCodePtrInImage(a.lpApplyTurnDeltaVa, a)) {
+        bool simPaused = false;
+        if (a.ciMinecraftOff >= 0 && isCodePtrInImage(a.mcGetSimPausedVa, a)) {
+            auto* const simulation = readField<void*>(ci, a.ciMinecraftOff);
+            if (isSanePtr(simulation))
+                simPaused = reinterpret_cast<McBoolFn>(mc::stripTag(a.mcGetSimPausedVa))(simulation);
+        }
+        if (!simPaused) {
+            auto const  curRot = readField<ActorRotationData>(components->rotation, 0);
+            float const dYaw   = core::camera::wrapDegrees180(yaw - curRot.yaw);
+            float const dPitch = pitch - curRot.pitch;
+            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+                Vec2Data const delta{-dPitch, dYaw};
+                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(a.lpApplyTurnDeltaVa))(player, &delta);
+            }
+        }
+    }
+    Vec2Data const rot{pitch, yaw};
+    if (isCodePtrInImage(a.actorSetRotVa, a))
+        reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
+    if (isCodePtrInImage(a.actorSetPosVa, a))
+        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eye);
+    auto const current = observerComponents(ci, a);
+    if (!current || current->player != player) return false;
+    writeObserverPose(*current, eye, pitch, yaw);
+    return true;
+}
+} // namespace detail
+
 AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
     std::lock_guard lock(mPoseMutex);
     return mLivePose;
@@ -236,8 +270,19 @@ void AndroidGameRuntime::clearCameraOverride() {
     presentationHooks.roll = 0.f;
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
-    std::lock_guard lock(mOverrideMutex);
-    mCameraOverride.active = false;
+    CameraOverrideState ov{};
+    {
+        std::lock_guard lock(mOverrideMutex);
+        ov                     = mCameraOverride;
+        mCameraOverride.active = false;
+    }
+    if (!ov.active || !isOnGameThread() || isStopping() || !isInWorld()) return;
+    auto* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (parkObserverPose(ci, mDetourAnchors, {ov.x, ov.y, ov.z}, ov.pitch, ov.yaw)) {
+        cacheObserverEyePose({ov.x, ov.y, ov.z}, ov.yaw, ov.pitch);
+        if (resetMovementCorrection()) return;
+    }
+    resetTurnTrackingState();
 }
 
 bool AndroidGameRuntime::setCameraRenderEnabled(bool enable) {

@@ -87,7 +87,9 @@ public:
 
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
+    void parkPlayingPreviewAt(keyframe::CameraRenderState const& displayedPose) noexcept;
     void parkPlayingPreviewOnPause() noexcept;
+    [[nodiscard]] static uint64_t previewSeekFinishCount() noexcept;
     void teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept;
 
     [[nodiscard]] CapturedCameraPose captureClientCamera(
@@ -144,6 +146,8 @@ private:
     bool                       mPreviewTimelineApplied{false};
     bool                       mWasPaused{false};
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;
+    std::optional<keyframe::CameraRenderState> mPausedAppliedTickPose;
+    bool                       mPausedFromPreviewLock{false};
     uint64_t                   mPausedAppliedSeekCount{0};
     bool                       mPreviewParkPending{false};
     uint32_t                   mPendingNativeSyncFrames{0};

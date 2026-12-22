@@ -259,7 +259,7 @@ makeSingleEntrySubChunkPacket(int32_t x, int32_t y, int32_t z, std::string_view 
     return std::move(req.mBuffer);
 }
 
-[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator> makeSingleKeyframeTimeline() {
+[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator> makeConstantPreviewTimeline() {
     playback::state::editing::model::EditorStateExt project;
     project.totalTicks = 200;
     playback::state::editing::model::CameraEntity cameraTrack;
@@ -276,6 +276,7 @@ makeSingleEntrySubChunkPacket(int32_t x, int32_t y, int32_t z, std::string_view 
     kf.pitch    = -15.0f;
     kf.fov      = 55.0f;
     cameraTrack.keysByTick.emplace(0, kf);
+    cameraTrack.keysByTick.emplace(100, kf);
     project.cameras.push_back(std::move(cameraTrack));
     return std::make_shared<playback::keyframe::CameraTimelineEvaluator>(project, std::string("cam_1"));
 }
@@ -695,7 +696,7 @@ TEST(ReplayCameraControllerTest, SwitchesOverrideBetweenEditorAndFullscreenNativ
 TEST(ReplayCameraControllerTest, SuppressesAndReengagesPreviewTimelineInFullscreen) {
     ReplayCameraController          cam;
     LivePose const live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
-    auto const                      timeline = makeSingleKeyframeTimeline();
+    auto const                      timeline = makeConstantPreviewTimeline();
     playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
 
     ReplaySampleTime const sampleTick{20, 1};
@@ -743,7 +744,7 @@ struct PreviewCameraFrames {
     ReplayCameraController::FrameInput input{.isPaused = true};
     LivePose live{100.0f, 90.0f, -40.0f, 125.0f, -15.0f, 55.0f, true, true, true};
     ReplayCameraController::PreSampledPreview preview{};
-    std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline = makeSingleKeyframeTimeline();
+    std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline = makeConstantPreviewTimeline();
 
     PreviewCameraFrames() { cam.setFullscreenNativeControl(true, false); }
     ~PreviewCameraFrames() {
@@ -895,7 +896,7 @@ TEST(ReplayCameraControllerTest, UsesPreSampledPreviewAndReportsTimelineWant) {
     cam.setFullscreenNativeControl(true, false);
     EXPECT_TRUE(cam.wantsPreviewTimelineSample());
 
-    auto const timeline = makeSingleKeyframeTimeline();
+    auto const timeline = makeConstantPreviewTimeline();
     playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
 
     ReplaySampleTime const                          sampleTick{20, 1};
@@ -4612,7 +4613,7 @@ TEST(ReplayerTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) 
     fake::clearTrace(ctx);
     ASSERT_TRUE(engine.setPaused(false));
     engine.setFullscreenNativeControl(true, false);
-    auto const timeline = makeSingleKeyframeTimeline();
+    auto const timeline = makeConstantPreviewTimeline();
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     for (int frame = 0; frame < 2; ++frame) {
         driveTick(engine);
@@ -4658,7 +4659,7 @@ makeCustomThirdPersonAndLookAtTimeline(Replayer const& engine, int& entitySample
     state::editing::model::EditorStateExt project;
     project.totalTicks = 200;
 
-    // Checked first by shotAt(): covers ticks >= 2 with Interpolated + LookAt.
+    // Checked first by shotAt(): the look-at interval spans the clip.
     state::editing::model::CameraEntity lookAtTrack;
     lookAtTrack.id   = "cam_lookat";
     lookAtTrack.name = "LookAt";
@@ -4676,6 +4677,7 @@ makeCustomThirdPersonAndLookAtTimeline(Replayer const& engine, int& entitySample
     lookAtKf.lookAtEnabled = true;
     lookAtKf.lookAtTarget  = "";
     lookAtTrack.keysByTick.emplace(2, lookAtKf);
+    lookAtTrack.keysByTick.emplace(10, lookAtKf);
 
     // Fallback for ticks < 2: CustomThirdPerson sampling the recorded player.
     state::editing::model::CameraEntity customTpTrack;

@@ -16,6 +16,8 @@
 #include <mutex>
 
 namespace playback::platform::android::detail {
+bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept;
+
 bool shouldRenderHandsDetour(void* self) {
     auto& rt = AndroidGameRuntime::instance();
     if (presentationHooks.mHideFirstPersonHands && !rt.isStopping() && rt.isInWorld()) return false;
@@ -1044,24 +1046,8 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
         if (!positionValid(feet, yaw, pitch)) return invalid("setObserverFeet");
         auto const& a  = rt.anchors();
         auto        ci = activeContext().clientInstance.load();
-        if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a) || a.actorStateVectorOff < 0
-            || a.actorRotationOff < 0)
-            return unavailable("setObserverFeet");
-        auto player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
-        if (!isSanePtr(player)) return unavailable("setObserverFeet");
-        if (!actorComponent(player, a.actorStateVectorOff) || !actorComponent(player, a.actorRotationOff))
-            return unavailable("setObserverFeet");
         Vec3Data eyePos{feet.x, platform::android::playerFeetToEyeY(feet.y), feet.z};
-        Vec2Data rot{pitch, yaw};
-        if (isCodePtrInImage(a.actorSetPosVa, a))
-            reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eyePos);
-        if (isCodePtrInImage(a.actorSetRotVa, a))
-            reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
-        auto state    = actorComponent(player, a.actorStateVectorOff);
-        auto rotation = actorComponent(player, a.actorRotationOff);
-        if (!state || !rotation) return unavailable("setObserverFeet");
-        writeField(state, 0, StateVectorData{eyePos, eyePos, {}});
-        writeField(rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
+        if (!parkObserverPose(ci, a, eyePos, pitch, yaw)) return unavailable("setObserverFeet");
         if (!rt.resetMovementCorrection()) return unavailable("setObserverFeet", "Cannot reset observer interpolation");
         rt.cacheObserverEyePose({eyePos.x, eyePos.y, eyePos.z}, yaw, pitch);
         return okStatus();
