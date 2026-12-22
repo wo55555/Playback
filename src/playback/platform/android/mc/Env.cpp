@@ -58,16 +58,13 @@ void detail::renderLevelAlphaDetour(void* self, void* screen, void const* frame)
     if (index >= 4) return orig(self, screen, frame);
     auto const offset = a.screenContextFrameAlphaOff + 4 * index;
     float saved;
-    if (scalar) {
-        // Only the syscall probe uses an untagged address. Preserve the heap tag for field access.
-        if (!readProcessMemory(mc::stripTag(screen) + offset, sizeof(saved), &saved)) return orig(self, screen, frame);
-        saved = readField<float>(screen, offset);
-        if (!std::isfinite(saved)) return orig(self, screen, frame);
-    } else {
-        saved = isCodePtrInImage(a.screenContextGetFrameAlphaVa, a)
-                  ? reinterpret_cast<float (*)(void*)>(mc::stripTag(a.screenContextGetFrameAlphaVa))(screen)
-                  : readField<float>(screen, offset);
-    }
+    if (scalar && !readProcessMemory(mc::stripTag(screen) + offset, sizeof(saved), &saved))
+        return orig(self, screen, frame);
+    auto getter = reinterpret_cast<decltype(&frameAlphaDetour)>(loadOrigPtr(presentationHooks.alphaOriginal));
+    if (!getter && !presentationHooks.alpha.load() && isCodePtrInImage(a.screenContextGetFrameAlphaVa, a))
+        getter = reinterpret_cast<decltype(getter)>(mc::stripTag(a.screenContextGetFrameAlphaVa));
+    saved = getter ? getter(screen) : readField<float>(screen, offset);
+    if (!std::isfinite(saved)) return orig(self, screen, frame);
     auto set = [&](float value) {
         if (!scalar && isCodePtrInImage(a.screenContextSetFrameAlphaVa, a))
             reinterpret_cast<void (*)(void*, uint32_t, float)>(mc::stripTag(a.screenContextSetFrameAlphaVa))(
@@ -103,7 +100,7 @@ bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
 }
 
 void AndroidGameRuntime::setSimPaused(bool paused) {
-    enqueueGameTask([this, paused](void* ci) {
+    auto apply = [this, paused](void* ci) {
         if (!isSanePtr(ci)) return;
         AndroidGameAnchors const& a = mDetourAnchors;
         if (a.ciMinecraftOff < 0 || !isCodePtrInImage(a.mcSetSimTimePauseVa, a)) return;
@@ -112,7 +109,9 @@ void AndroidGameRuntime::setSimPaused(bool paused) {
         if (!isSanePtr(mc)) return;
 
         reinterpret_cast<McSetSimTimePauseFn>(mc::stripTag(a.mcSetSimTimePauseVa))(mc, paused);
-    });
+    };
+    if (isOnGameThread()) return apply(mClientInstance.load(std::memory_order_acquire));
+    enqueueGameTask(apply);
 }
 
 EnvironmentGuard::EnvironmentGuard(uint64_t generation, uint64_t session, std::string levelId, std::string worldName)
@@ -191,7 +190,7 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
         || !mDetourAnchors.hasLevelSimPauseHooks()) {
         return;
     }
-    enqueueGameTask([this, paused](void* ci) {
+    auto apply = [this, paused](void* ci) {
         AndroidGameAnchors const& a = mDetourAnchors;
         if (!isSanePtr(ci) || !a.hasLevelSimPauseHooks()) return;
         uintptr_t       getLevel = a.ciGetLevelVa;
@@ -215,7 +214,9 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
         if (!isCodePtrInImage(fn, a)) return;
         using LevelSetSimPausedFn = void (*)(void*, bool);
         reinterpret_cast<LevelSetSimPausedFn>(mc::stripTag(fn))(level, paused);
-    });
+    };
+    if (isOnGameThread()) return apply(mClientInstance.load(std::memory_order_acquire));
+    enqueueGameTask(apply);
 }
 
 void AndroidGameRuntime::pinWeatherAsync(

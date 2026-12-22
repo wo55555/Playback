@@ -70,6 +70,47 @@ TEST(CameraBasisMathTest, ViewMatrixRoundTripsThroughModelViewAndInverseView) {
     EXPECT_FALSE(basisFromInverseView(invalidMatrix).has_value());
 }
 
+TEST(CameraBasisMathTest, ApplyingOrientationPreservesWorldAndLocalEyePositions) {
+    auto const original = basisFromState({0.f, 0.f, 0.f, 37.f, -22.f, 19.f, 70.f});
+    auto const target   = basisFromState({0.f, 0.f, 0.f, -52.f, 18.f, 14.f, 70.f});
+    for (auto const eye : {glm::vec3{128.5f, 72.25f, -45.75f}, glm::vec3{0.f}}) {
+        auto const before   = viewMatrix(eye, original);
+        auto const expected = viewMatrix(eye, target);
+        float      matrix[16];
+        for (int i = 0; i < 16; ++i) matrix[i] = before[i / 4][i % 4];
+        ASSERT_TRUE(applyOrientationToViewMatrix(matrix, target));
+        for (int i = 0; i < 16; ++i) {
+            EXPECT_NEAR(matrix[i], expected[i / 4][i % 4], 1.e-4f);
+        }
+    }
+}
+
+TEST(CameraBasisMathTest, ApplyingOrientationRejectsInvalidInputsWithoutPartialWrites) {
+    auto basis = basisFromState({});
+    float matrix[16]{};
+    EXPECT_FALSE(applyOrientationToViewMatrix(nullptr, basis));
+    EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    matrix[0] = matrix[5] = matrix[15] = 1.f;
+    for (float scale : {0.49f, 2.01f}) {
+        matrix[10] = scale;
+        EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    }
+    matrix[10] = 1.f;
+    matrix[15] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    matrix[15] = 1.f;
+    matrix[12] = std::numeric_limits<float>::infinity();
+    EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    matrix[12] = 2.f;
+    basis.forward.z = std::numeric_limits<float>::infinity();
+    EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    basis = basisFromState({});
+    basis.right.x = (std::numeric_limits<float>::max)();
+    EXPECT_FALSE(applyOrientationToViewMatrix(matrix, basis));
+    EXPECT_FLOAT_EQ(matrix[0], 1.f);
+    EXPECT_FLOAT_EQ(matrix[12], 2.f);
+}
+
 TEST(CameraBasisMathTest, BasisFromOrientationAcceptsUnitAndUnnormalizedAndRejectsInvalid) {
     keyframe::CameraRenderState const state{0.0f, 0.0f, 0.0f, 37.0f, -22.0f, 19.0f, 70.0f};
     auto const                        expectedBasis = basisFromState(state);

@@ -13,7 +13,14 @@
 #include <memory>
 #include <mutex>
 
+namespace playback::state {
+class EditorContext;
+}
+
 namespace playback::platform::android::mc {
+// Bound once during runtime construction, before camera hooks can run.
+inline std::optional<keyframe::CameraRenderState> (*readCameraOverride)(AndroidGameRuntime const&){};
+
 [[nodiscard]] inline bool isSeekDisplayFrozen() noexcept {
     return AndroidGameRuntime::instance().isSeekDisplayFrozen();
 }
@@ -115,6 +122,7 @@ struct Context {
     std::atomic_uint64_t                                 sequence{1}, revision{}, clientTick{};
     Ticket                                               ticket() { return {generation, sequence.fetch_add(1)}; }
     std::mutex                                           mutex, preferences, audioMutex;
+    state::EditorContext*                                editorContext{};
     std::string                                          lastCapabilitiesLogKey;
     std::shared_ptr<CallbackFence>                       fence{std::make_shared<CallbackFence>()};
     std::shared_ptr<Events>                              events;

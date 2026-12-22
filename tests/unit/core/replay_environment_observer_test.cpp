@@ -3,7 +3,10 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ObserverSync.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,6 +51,109 @@ protocol::GameRuleEntry intRule(std::string name, std::uint32_t bits) {
     rule.type    = protocol::GameRuleType::Int;
     rule.intBits = bits;
     return rule;
+}
+
+TEST(SimulationModePolicyTest, RejectsInvalidScalesAndGrantsBeforeCheckingBusy) {
+    game::SimulationMode previous{};
+    previous.gateClientTicks = true;
+    previous.grantTick = 7u;
+    game::SimulationMode requested{};
+    for (float scale : {0.f, -1.f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        requested.timeScale = scale;
+        EXPECT_EQ(planSimulationModeTransition(previous, requested, {}, {}).decision, SimulationModeDecision::Invalid);
+    }
+    requested.timeScale = 1.f;
+    requested.grantTick = 0u;
+    EXPECT_EQ(planSimulationModeTransition(previous, requested, {}, {}).decision, SimulationModeDecision::Invalid);
+    requested.gateClientTicks = true;
+    EXPECT_EQ(planSimulationModeTransition(previous, requested, {}, {}, false).decision, SimulationModeDecision::Invalid);
+    EXPECT_EQ(planSimulationModeTransition(previous, requested, {}, {}).decision, SimulationModeDecision::Busy);
+    auto const accepted = planSimulationModeTransition({}, requested, {}, {});
+    EXPECT_EQ(accepted.decision, SimulationModeDecision::Accept);
+    EXPECT_TRUE(accepted.nextMode.grantTick == 0u);
+}
+
+TEST(SimulationModePolicyTest, SuppressesRepeatedGrantsAndTracksPauseChangesIndependently) {
+    game::SimulationMode previous{};
+    previous.isolated = previous.joined = previous.gateClientTicks = true;
+    auto requested = previous;
+    requested.paused = true;
+    requested.grantTick = 7u;
+    auto plan = planSimulationModeTransition(previous, requested, 7u, 6u);
+    EXPECT_EQ(plan.decision, SimulationModeDecision::Accept);
+    EXPECT_FALSE(plan.startingSession);
+    EXPECT_TRUE(plan.simPausedChanged);
+    EXPECT_FALSE(plan.levelPausedChanged);
+    EXPECT_FALSE(plan.nextMode.grantTick.has_value());
+    EXPECT_TRUE(plan.nextClaimedGrant == 7u);
+    EXPECT_TRUE(plan.nextConsumedGrant == 6u);
+
+    previous = requested;
+    requested.levelPaused = true;
+    plan = planSimulationModeTransition(previous, requested, {}, 7u);
+    EXPECT_EQ(plan.decision, SimulationModeDecision::Accept);
+    EXPECT_FALSE(plan.simPausedChanged);
+    EXPECT_TRUE(plan.levelPausedChanged);
+    EXPECT_FALSE(plan.nextMode.grantTick.has_value());
+    plan = planSimulationModeTransition(previous, requested, 5u, 6u, false);
+    EXPECT_TRUE(plan.nextMode.grantTick == 7u);
+
+    requested.grantTick.reset();
+    requested.gateClientTicks = false;
+    plan = planSimulationModeTransition(previous, requested, 7u, 6u);
+    EXPECT_EQ(plan.decision, SimulationModeDecision::Accept);
+    EXPECT_FALSE(plan.nextClaimedGrant.has_value());
+    EXPECT_FALSE(plan.nextConsumedGrant.has_value());
+}
+
+TEST(SimulationModePolicyTest, StartingSessionClearsGrantHistoryBeforeDeduplication) {
+    game::SimulationMode requested{};
+    requested.isolated = requested.joined = requested.gateClientTicks = true;
+    requested.grantTick = 8u;
+    for (bool isolated : {false, true}) {
+        game::SimulationMode previous{};
+        previous.isolated = isolated;
+        previous.joined = !isolated;
+        auto const plan = planSimulationModeTransition(previous, requested, 8u, 7u);
+        EXPECT_TRUE(plan.startingSession);
+        EXPECT_FALSE(plan.nextClaimedGrant.has_value());
+        EXPECT_FALSE(plan.nextConsumedGrant.has_value());
+        EXPECT_TRUE(plan.nextMode.grantTick == 8u);
+        EXPECT_FALSE(planSimulationModeTransition({}, previous, {}, {}).startingSession);
+    }
+}
+
+TEST(ObserverSyncTest, RotationAloneTriggersBeyondThresholdAcrossYawWrap) {
+    ObserverSync sync;
+    ObserverPose pose{};
+    pose.valid = true;
+    pose.yaw = -180.f;
+    auto const initial = sync.planSync(pose, 1, 0);
+    ASSERT_TRUE(initial.has_value());
+    ASSERT_TRUE(sync.complete(initial->generation, true));
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.yaw = 180.f;
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.yaw = 179.75f;
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.yaw = 179.5f;
+    auto const turn = sync.planSync(pose, 1, 0);
+    ASSERT_TRUE(turn.has_value());
+    EXPECT_FALSE(turn->forced);
+    ASSERT_TRUE(sync.complete(turn->generation, true));
+    pose.pitch = -0.25f;
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.pitch = -0.5f;
+    auto const tilt = sync.planSync(pose, 1, 0);
+    ASSERT_TRUE(tilt.has_value());
+    EXPECT_FALSE(tilt->forced);
+    ASSERT_TRUE(sync.complete(tilt->generation, true));
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.pitch = std::numeric_limits<float>::infinity();
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
+    pose.pitch = 0.f;
+    pose.yaw = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(sync.planSync(pose, 1, 0).has_value());
 }
 
 TEST(ReplayEnvironmentObserverTest, SetTimeUpdatesRecordedTime) {

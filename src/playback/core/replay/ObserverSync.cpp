@@ -55,10 +55,14 @@ ObserverSync::planSync(ObserverPose const& pose, uint64_t sessionId, int32_t dim
     plan.forced = force || mRetry || !mLatest || mLatest->sessionId != sessionId || mLatest->dimensionId != dimensionId
                || (mLatest->correctionResetRequired && mPending.expired());
     if (!plan.forced) {
-        double const moved = distance(mLatest->feet, plan.feet);
+        double const moved      = distance(mLatest->feet, plan.feet);
+        double const yawDelta   = std::remainder(double(plan.yaw) - mLatest->yaw, 360.0);
+        double const pitchDelta = double(plan.pitch) - mLatest->pitch;
+        constexpr double rotationThreshold = 0.25;
         plan.forced = moved >= mConfig.teleportDistance;
         if (!plan.forced && mLatest->chunkX == plan.chunkX && mLatest->chunkZ == plan.chunkZ
-            && moved <= mConfig.movementThreshold) return std::nullopt;
+            && moved <= mConfig.movementThreshold && std::abs(yawDelta) <= rotationThreshold
+            && std::abs(pitchDelta) <= rotationThreshold) return std::nullopt;
     }
     auto pending = std::make_shared<ObserverSyncPlan::Pending>();
     plan.generation = ++mGeneration;

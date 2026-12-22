@@ -252,6 +252,36 @@ struct CameraEulerAngles {
     return result;
 }
 
+[[nodiscard]] inline bool applyOrientationToViewMatrix(float* mat4ColMajor, CameraBasis const& basis) noexcept {
+    if (!mat4ColMajor || !isFiniteVec3(basis.right) || !isFiniteVec3(basis.up) || !isFiniteVec3(basis.forward)) {
+        return false;
+    }
+    auto const* m = mat4ColMajor;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i])) return false;
+    }
+
+    // Recover the eye as -R^T t. Local-space views have zero translation.
+    glm::vec3 const translation{m[12], m[13], m[14]};
+    glm::vec3       camPos{};
+    for (int col = 0; col < 3; ++col) {
+        int const       i = 4 * col;
+        glm::vec3 const axis{m[i], m[i + 1], m[i + 2]};
+        float const     lengthSquared = dotVec3(axis, axis);
+        if (lengthSquared < 0.25f || lengthSquared > 4.0f) return false;
+        camPos[col] = -dotVec3(axis, translation);
+    }
+
+    auto const next = viewMatrix(camPos, basis);
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(next[i / 4][i % 4])) return false;
+    }
+    for (int i = 0; i < 16; ++i) {
+        mat4ColMajor[i] = next[i / 4][i % 4];
+    }
+    return true;
+}
+
 struct FreeCameraPose {
     float x{0.0f};
     float y{0.0f};

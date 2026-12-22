@@ -10,6 +10,7 @@
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 
 #include <algorithm>
@@ -157,6 +158,10 @@ private:
                     log::error(mContext, "Android start failed at {}: {}", error->primitive, error->reason);
                     return;
                 }
+                if (auto binding = mPlayback.editorBinding()) {
+                    std::lock_guard contextLock(mContext.mutex);
+                    mContext.editorContext = &binding->editorContext;
+                }
                 mPhase = Phase::Running;
                 mLastSession = {};
                 mTickStartNs = 0;
@@ -185,9 +190,12 @@ private:
             updateHudOverlay(mPlayback, session);
             mLastSession = std::move(session);
             mc::dispatchClientUpdate(mContext, {now, mLastSession.guard});
+            std::lock_guard contextLock(mContext.mutex);
+            if (mContext.editorContext && mContext.simulation.joined)
+                mContext.seekPending = mContext.editorContext->snapshot().seekPending;
         } catch (...) {
             mPhase = Phase::Stopping;
-            (void)mPlayback.requestStop();
+            requestStop();
         }
     }
 
@@ -216,6 +224,15 @@ private:
         input.onUiVisibleChanged(modal || !rects.empty());
     }
 
+    void requestStop() noexcept {
+        {
+            std::lock_guard lock(mContext.mutex);
+            mContext.editorContext = nullptr;
+            mContext.seekPending.reset();
+        }
+        (void)mPlayback.requestStop();
+    }
+
     void pumpStop() {
         if (mPlayback.isSettled()) return;
         std::unique_lock lock(mRender, std::try_to_lock);
@@ -239,7 +256,7 @@ private:
     bool teardown() noexcept {
         if (mPhase == Phase::Idle) return true;
         mPhase = Phase::Stopping;
-        (void)mPlayback.requestStop();
+        requestStop();
         try {
             if (game::runtime().isOnGameThread()) pumpStop();
             if (!mPlayback.isSettled()) {

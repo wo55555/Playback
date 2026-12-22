@@ -1,6 +1,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
@@ -27,20 +28,31 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     auto original = reinterpret_cast<decltype(&setupCameraDetour)>(loadOrigPtr(presentationHooks.setupOriginal));
     if (!original) return;
     original(lrp, camera, alpha);
-    auto&       rt      = AndroidGameRuntime::instance();
+    auto& rt = AndroidGameRuntime::instance();
+    if (!isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
+    auto const ctx = keyframe::currentCameraTimelineRenderContext();
+    std::optional<keyframe::CameraRenderState> orientation;
+    if (ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state))
+        orientation = ctx->sample->state;
+    else orientation = mc::readCameraOverride(rt);
     float const degrees = presentationHooks.roll.load();
-    if (!degrees || !isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
+    if (!orientation && (!degrees || !std::isfinite(degrees))) return;
     auto const& a      = rt.anchors();
     auto        top    = reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.matrixStackGetTopVa));
     auto*       matrix = static_cast<float*>(top(camera));
     if (!isSanePtr(matrix)) return;
-    float const angle = -degrees * core::camera::kRadiansPerDegree;
-    float const c = std::cos(angle), s = std::sin(angle);
-    // Left multiply each column, including translation, by the view-space rotation.
-    for (int i = 0; i < 16; i += 4) {
-        float const x = matrix[i], y = matrix[i + 1];
-        matrix[i]     = c * x - s * y;
-        matrix[i + 1] = s * x + c * y;
+    if (orientation) {
+        auto const basis = core::camera::basisFromState(*orientation);
+        if (!core::camera::applyOrientationToViewMatrix(matrix, basis)) return;
+    } else {
+        float const angle = -degrees * core::camera::kRadiansPerDegree;
+        float const c = std::cos(angle), s = std::sin(angle);
+        // Left multiply each column, including translation, by the view-space rotation.
+        for (int i = 0; i < 16; i += 4) {
+            float const x = matrix[i], y = matrix[i + 1];
+            matrix[i]     = c * x - s * y;
+            matrix[i + 1] = s * x + c * y;
+        }
     }
     reinterpret_cast<void (*)(void*)>(mc::stripTag(a.cameraUpdateVa))(camera);
 }
@@ -86,16 +98,9 @@ bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, 
         && std::fabs(rot.prevPitch - rot.pitch) <= 0.05f;
 }
 
-void writeObserverPose(ObserverComponents const& components, Vec3Data eye, float pitch, float yaw) noexcept {
-    writeField(components.state, 0, StateVectorData{eye, eye, {}});
-    writeField(components.rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
-}
-
-void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
-    constexpr uint32_t componentId  = 0x02BC1330u;
-    constexpr int32_t  activeOffset = 36;
-    uint8_t            bytes[40]{};
-    uintptr_t          component{};
+template <size_t N>
+void* observerComponent(void* player, uint32_t componentId, uint8_t (&bytes)[N]) noexcept {
+    uintptr_t component{};
     // Capture only the final, version-checked component read, never a registry or page pointer.
     auto const reader = [&](uintptr_t address, size_t size, void* out) noexcept {
         if (!readProcessMemory(address, size, out)) return false;
@@ -111,8 +116,25 @@ void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexce
         bytes,
         sizeof(bytes)
     );
-    if (probe.stage != ProbeStage::ok || !isSaneAddr(component)) return;
-    auto* interpolator = reinterpret_cast<void*>(component);
+    if (probe.stage != ProbeStage::ok || !isSaneAddr(component)) return nullptr;
+    return reinterpret_cast<void*>(component);
+}
+
+void writeObserverPose(ObserverComponents const& components, Vec3Data eye, float pitch, float yaw) noexcept {
+    writeField(components.state, 0, StateVectorData{eye, eye, {}});
+    writeField(components.rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
+    constexpr uint32_t headRotationId = 0xbabe7211u; // ActorHeadRotationComponent
+    uint8_t bytes[2 * sizeof(float)]{};
+    if (auto* head = observerComponent(components.player, headRotationId, bytes))
+        writeField(head, 0, Vec2Data{yaw, yaw});
+}
+
+void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
+    constexpr uint32_t componentId  = 0x02BC1330u;
+    constexpr int32_t  activeOffset = 36;
+    uint8_t            bytes[40]{};
+    auto* interpolator = observerComponent(player, componentId, bytes);
+    if (!interpolator) return;
     if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
         reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
     } else if (bytes[activeOffset] == 1) {

@@ -7,11 +7,13 @@
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -791,7 +793,15 @@ AndroidGameRuntime& AndroidGameRuntime::instance() {
 
 AndroidGameRuntime::AndroidGameRuntime()
 : mHookOwner(std::make_unique<HookOwner>()),
-  mProxyRegistry(std::make_unique<ProxyRegistry>()) {}
+  mProxyRegistry(std::make_unique<ProxyRegistry>()) {
+    mc::readCameraOverride = [](AndroidGameRuntime const& rt) -> std::optional<keyframe::CameraRenderState> {
+        if (!rt.mCameraOverrideActive.load(std::memory_order_acquire)) return std::nullopt;
+        std::lock_guard lock(rt.mOverrideMutex);
+        auto const& ov = rt.mCameraOverride;
+        if (!ov.active) return std::nullopt;
+        return keyframe::CameraRenderState{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, presentationHooks.roll.load(), ov.fov};
+    };
+}
 
 AndroidGameRuntime::~AndroidGameRuntime() = default;
 
@@ -1158,7 +1168,7 @@ bool AndroidGameRuntime::initialize() {
                 hooks.renderLevel,
                 "InGamePlayScreen::_renderLevel"
             );
-        if (!hooks.renderLevel && viewAnchors.screenContextGetFrameAlphaVa)
+        if (viewAnchors.screenContextGetFrameAlphaVa)
             installDetour(
                 viewAnchors.screenContextGetFrameAlphaVa,
                 viewAnchors,
@@ -3487,10 +3497,6 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
 }
 
 namespace {
-// Published alongside seekPending under the active context mutex.
-int  previewPlayhead = -1;
-bool previewPaused   = false;
-
 struct PreviewFrameSnapshot {
     bool                 joined, exportTimeline, simPaused, levelPaused, previewPaused, seekPending;
     int                  tick;
@@ -3501,18 +3507,25 @@ struct PreviewFrameSnapshot {
 PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
     std::lock_guard lock(c.mutex);
     auto const& camera = c.presentation.camera;
-    return {
+    PreviewFrameSnapshot frame{
         c.simulation.joined,
         c.simulation.exportTimeline,
         c.simulation.paused,
         c.simulation.levelPaused,
-        previewPaused,
-        c.seekPending.value_or(true),
-        previewPlayhead,
+        false,
+        true,
+        -1,
         c.presentation.observer.followActive,
         camera.mode == game::CameraMode::Override && camera.pose.has_value(),
         c.presentation.environment.partialTickOverride
     };
+    if (frame.joined && !frame.exportTimeline && c.editorContext) {
+        auto const snap     = c.editorContext->snapshot();
+        frame.tick          = snap.previewFreeView ? -1 : snap.currentTick;
+        frame.previewPaused = snap.paused;
+        frame.seekPending   = c.seekPending.value_or(true) || snap.seekPending;
+    }
+    return frame;
 }
 
 struct ScopedFramePartial {
@@ -3536,11 +3549,6 @@ keyframe::CameraTimelineRenderContextHandle previewFrame(PreviewFrameSnapshot co
     );
 }
 } // namespace
-
-void publishPreviewPlayhead(int tick, bool paused) noexcept {
-    previewPlayhead = tick;
-    previewPaused   = paused;
-}
 
 void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partialTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
@@ -4289,33 +4297,31 @@ Status setPacketCaptureMode(Context& c, PacketCaptureMode mode) {
 }
 Status setSimulationMode(Context& c, SimulationMode const& next) {
     return onGameThread(c, "setSimulationMode", {}, [&](Runtime& rt) -> Status {
-        if (!std::isfinite(next.timeScale) || next.timeScale <= 0 || (next.grantTick && (!*next.grantTick || !next.gateClientTicks)))
-            return failure(ErrorCode::InvalidArgument, "setSimulationMode", "Invalid tick grant or scale");
-        SimulationMode previous;
+        core::replay::SimulationModeTransition plan;
+        bool wasGated;
         {
             std::lock_guard lock(c.mutex);
-            previous = c.simulation;
-            if (next.grantTick && previous.grantTick && next.grantTick != previous.grantTick)
-                return failure(ErrorCode::Busy, "setSimulationMode", "Tick grant pending");
+            wasGated = c.simulation.gateClientTicks;
+            plan = core::replay::planSimulationModeTransition(
+                c.simulation, next, c.claimedGrant, c.consumedGrant, /*allowZeroGrantTick=*/false
+            );
         }
-        bool start = next.gateClientTicks && !previous.gateClientTicks;
-        if (start && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
-        if (previous.gateClientTicks && !next.gateClientTicks) rt.endOfflineTickGate();
+        if (plan.decision == core::replay::SimulationModeDecision::Invalid)
+            return failure(ErrorCode::InvalidArgument, "setSimulationMode", "Invalid tick grant or scale");
+        if (plan.decision == core::replay::SimulationModeDecision::Busy)
+            return failure(ErrorCode::Busy, "setSimulationMode", "Tick grant pending");
+        if (next.gateClientTicks && !wasGated && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        if (wasGated && !next.gateClientTicks) rt.endOfflineTickGate();
         rt.setReplayIsolation(next.isolated, next.joined, next.suppressServerSubTick);
         rt.setSimTimeScale(next.timeScale);
-        rt.setSimPaused(next.paused);
-        rt.setLevelSimPaused(next.levelPaused);
+        if (plan.simPausedChanged || plan.startingSession) rt.setSimPaused(next.paused);
+        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession)
+            rt.setLevelSimPaused(next.levelPaused);
         std::lock_guard lock(c.mutex);
-        c.simulation = next;
-        if (!next.isolated || !next.joined) {
-            c.seekPending.reset();
-            platform::android::publishPreviewPlayhead(-1, false);
-        }
-        if (!next.gateClientTicks || start) {
-            c.claimedGrant.reset();
-            c.consumedGrant.reset();
-        }
-        if (next.grantTick == c.consumedGrant || next.grantTick == c.claimedGrant) c.simulation.grantTick.reset();
+        c.simulation    = plan.nextMode;
+        c.claimedGrant  = plan.nextClaimedGrant;
+        c.consumedGrant = plan.nextConsumedGrant;
+        if (!next.isolated || !next.joined) c.seekPending.reset();
         return okStatus();
     });
 }

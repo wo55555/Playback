@@ -34,8 +34,6 @@
 
 namespace playback::platform::android {
 
-void publishPreviewPlayhead(int tick, bool paused) noexcept;
-
 namespace {
 
 enum class Action { Browser, Editor, Toggle, Finish, Cancel };
@@ -354,12 +352,6 @@ NativeUiCallbacks makeHudCallbacks() {
 }
 
 void resetHudOverlay() {
-    auto& context = game::activeContext();
-    {
-        std::lock_guard lock(context.mutex);
-        context.seekPending.reset();
-        playback::platform::android::publishPreviewPlayhead(-1, false);
-    }
     std::lock_guard lock(hudMutex);
     pending.clear();
     published = {};
@@ -435,11 +427,6 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     else if (simulation.isolated && !simulation.joined)
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
     auto const snap = binding->editorContext.snapshot();
-    {
-        std::lock_guard lock(context.mutex);
-        context.seekPending = snap.seekPending;
-        playback::platform::android::publishPreviewPlayhead(snap.previewFreeView ? -1 : snap.currentTick, snap.paused);
-    }
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
     auto const decision = core::ui::evaluateOverlayFramePolicy({
         .allowUi             = true,

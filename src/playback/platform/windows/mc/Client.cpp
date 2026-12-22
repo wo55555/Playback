@@ -17,6 +17,7 @@
 #include "mc/world/level/storage/LevelData.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
@@ -404,18 +405,16 @@ Status setPacketCaptureMode(Context& c, PacketCaptureMode m) {
 }
 Status setSimulationMode(Context& c, SimulationMode const& mode) {
     if (!c.onOwner()) return wrongThread(__func__);
-    if (!std::isfinite(mode.timeScale) || mode.timeScale <= 0 || (!mode.gateClientTicks && mode.grantTick))
-        return invalid(__func__);
-    bool pause;
+    core::replay::SimulationModeTransition plan;
     {
         std::lock_guard l(c.mutex);
-        if (mode.grantTick && c.simulation.grantTick && mode.grantTick != c.simulation.grantTick) return busy(__func__);
-        if (!mode.gateClientTicks) c.consumedGrant.reset();
-        pause        = c.simulation.levelPaused != mode.levelPaused;
-        c.simulation = mode;
-        if (mode.grantTick == c.consumedGrant) c.simulation.grantTick.reset();
+        plan = core::replay::planSimulationModeTransition(c.simulation, mode, std::nullopt, c.consumedGrant, true);
+        if (plan.decision == core::replay::SimulationModeDecision::Invalid) return invalid(__func__);
+        if (plan.decision == core::replay::SimulationModeDecision::Busy) return busy(__func__);
+        c.simulation    = plan.nextMode;
+        c.consumedGrant = plan.nextConsumedGrant;
     }
-    if (pause)
+    if (plan.levelPausedChanged)
         if (auto* p = local()) p->getLevel().setSimPaused(mode.levelPaused);
     return okStatus();
 }
