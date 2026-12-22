@@ -232,6 +232,9 @@
       "src/playback/screen/RecordDialogs.cpp",
       "src/playback/screen/SelectReplayScreen.cpp",
       "src/playback/state/EditorController.cpp",
+      "src/playback/state/EditorControllerProject.cpp",
+      "src/playback/state/EditorControllerActions.cpp",
+      "src/playback/state/EditorControllerPublishExport.cpp",
       "src/playback/state/EditorLayoutStore.cpp",
       "src/playback/utils/ShellUtils.cpp"
     ],
