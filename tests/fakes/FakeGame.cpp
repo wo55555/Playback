@@ -585,6 +585,41 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
     if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
     return actor(c, key, detail);
 }
+Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+    if (auto e = c.check("enumerateActors", &c.caps.worldSnapshot, g)) return *e;
+    ActorCaptureBatch out;
+    std::set<std::pair<std::int64_t, std::uint64_t>> known;
+    std::set<std::int64_t>  seenUniqueIds;
+    std::set<std::uint64_t> seenRuntimeIds;
+    for (auto key : options.knownActors) known.emplace(key.uniqueId, key.runtimeId);
+    auto const exclude = options.excludeActor;
+    auto add = [&](ActorState const& a) -> std::optional<Error> {
+        if (a.dimensionId != g.dimensionId) return {};
+        if ((exclude.uniqueId || exclude.runtimeId)
+            && (a.uniqueId == exclude.uniqueId || a.runtimeId == exclude.runtimeId)) return {};
+        if (seenUniqueIds.contains(a.uniqueId) || seenRuntimeIds.contains(a.runtimeId)) return {};
+        seenUniqueIds.insert(a.uniqueId);
+        seenRuntimeIds.insert(a.runtimeId);
+        if (auto e = c.check("readActorState", &c.caps.worldSnapshot, g)) return e;
+        auto& state = out.actors.emplace_back(a);
+        if (known.contains({a.uniqueId, a.runtimeId}) || options.unknownDetail == ActorDetail::Pose)
+            state.spawnPacket.reset();
+        return {};
+    };
+    if (c.inputs.localActor) {
+        if (auto e = add(*c.inputs.localActor)) return *e;
+    }
+    for (auto const& a : c.inputs.actors) {
+        if (auto e = add(a)) return *e;
+    }
+    if (options.includeLocalActor) {
+        if (auto e = c.check("readLocalActor", &c.caps.worldSnapshot, g)) return *e;
+        out.localActor = actor(c, {c.session.localActorId, c.session.localRuntimeId}, options.localDetail);
+    }
+    return out;
+}
 Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey key) {
     Lock lock(c.mutex);
     if (auto e = c.check(__func__, &c.caps.inventoryAndHud, g)) return *e;

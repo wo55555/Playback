@@ -4,6 +4,7 @@
 #include "playback/core/format/ActionRegistry.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
@@ -27,6 +28,18 @@
 namespace playback::core::recording {
 
 namespace {
+
+// A snapshot may finish without a delta at startup, during catch-up, or on an early return.
+struct CaptureTickScope {
+    WorldCapture& capture;
+    ~CaptureTickScope() { capture.discardTickActorBatch(); }
+};
+
+bool changesPacketSession(uint16_t id) noexcept {
+    using namespace protocol::PacketIds;
+    return id == ChangeDimension || id == Respawn || id == Disconnect || id == Transfer
+        || packet::describePacketLifecycle(id).lifecycle == packet::PacketLifecycle::PreWorldHandshake;
+}
 
 [[nodiscard]] float finiteOrZero(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
@@ -300,11 +313,15 @@ void Recorder::drainIngress(std::optional<game::PacketCaptureMode> nextMode, std
         if (isRecording()) failRecordingLocked("Recording ingress exceeded 64 MiB");
         return;
     }
+    // The ingress guard and connection are checked per entry. Resample identity only at session boundaries.
+    std::optional<game::SessionState> session;
     for (auto& entry : batch) {
         if (entry.guard != mGuard || entry.connectionId != mConnectionId || entry.generation != sessionGeneration())
             continue;
-        if (auto* target = std::get_if<int32_t>(&entry.data)) notifyDimensionForSession(entry.generation, *target);
-        else if (auto* s = std::get_if<game::MemorySoundPlayRequest>(&entry.data)) {
+        if (auto* target = std::get_if<int32_t>(&entry.data)) {
+            notifyDimensionForSession(entry.generation, *target);
+            session.reset();
+        } else if (auto* s = std::get_if<game::MemorySoundPlayRequest>(&entry.data)) {
             recordSoundForSession(
                 entry.generation,
                 std::string_view(s->soundName),
@@ -324,9 +341,22 @@ void Recorder::drainIngress(std::optional<game::PacketCaptureMode> nextMode, std
                 auto dimension = mCapture.extractPacketDimension(entry.packetId, payload);
                 if (dimension && *dimension != mGuard.dimensionId) continue;
             }
-            if (entry.mode == game::PacketCaptureMode::Paused || entry.mode == game::PacketCaptureMode::Passive)
-                mCapture.onPassiveObservedPacket(entry.packetId, std::move(payload), entry.serializationMode);
-            else observePacketForSession(entry.generation, entry.packetId, std::move(payload), entry.serializationMode);
+            auto const id = entry.packetId;
+            if (!session || changesPacketSession(id)) session = game::client::sessionState(mContext);
+            if (entry.mode == game::PacketCaptureMode::Paused || entry.mode == game::PacketCaptureMode::Passive) {
+                mCapture.onPassiveObservedPacket(id, std::move(payload), entry.serializationMode, *session);
+                continue;
+            }
+            // A platform reports an empty payload when the native packet object is gone.
+            if (payload.empty()) continue;
+            std::lock_guard lock(mMutex);
+            if (!isRecordingSession(entry.generation)) continue;
+            if (id == protocol::PacketIds::ChangeDimension) {
+                if (auto targetDim = mCapture.extractPacketDimension(id, payload))
+                    beginDimensionTransitionStagingLocked(*targetDim);
+            }
+            if (!mCapture.filterObservedPacket(id, payload, entry.serializationMode, *session)) continue;
+            observePacketForSession(entry.generation, id, std::move(payload), entry.serializationMode);
         }
     }
 }
@@ -475,6 +505,7 @@ bool Recorder::startRecording(std::string* error) {
         mCapture.onRecordingStarted(state, mActiveSessionIdentity);
         transitionSessionLocked(State::Recording);
 
+        CaptureTickScope tick{mCapture};
         if (caps.passivePacketCache && tryWriteInitialSnapshotLocked() == RecordingSnapshotStatus::Failed) {
             std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
             setOptionalError(error, errText);
@@ -740,38 +771,17 @@ void Recorder::notifyDimensionForSession(uint64_t generation, int32_t targetDime
     beginDimensionTransitionStagingLocked(targetDimensionId);
 }
 
+// drainIngress holds mMutex and has already filtered and remapped the payload using its batch session.
 void Recorder::observePacketForSession(
-    uint64_t                generation,
-    uint16_t                packetId,
-    std::string             payload,
-    std::optional<uint32_t> serializationMode
+    uint64_t generation, uint16_t packetId, std::string payload, std::optional<uint32_t> /*serializationMode*/
 ) {
-    // A platform reports an empty payload when the native packet object is gone. Drop it before it is queued,
-    // counted, or given a chunk-cache index.
-    if (payload.empty()) {
-        return;
-    }
-
-    std::lock_guard lock(mMutex);
-    if (!isRecordingSession(generation)) {
-        return;
-    }
-    if (packetId == core::protocol::PacketIds::ChangeDimension) {
-        if (auto const targetDim = mCapture.extractPacketDimension(packetId, payload)) {
-            beginDimensionTransitionStagingLocked(*targetDim);
-        }
-    }
-    if (!mCapture.filterObservedPacket(packetId, payload, serializationMode)) {
-        return;
-    }
+    if (!isRecordingSession(generation)) return;
     if (mDimensionTransitionStaging.active()) {
-        auto const pktDim = mCapture.extractPacketDimension(packetId, payload);
-        if (pktDim.has_value() && *pktDim != mDimensionTransitionStaging.targetDimensionId()) {
-            mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-        } else {
+        auto const dim = mCapture.extractPacketDimension(packetId, payload);
+        if (!dim || *dim == mDimensionTransitionStaging.targetDimensionId()) {
             (void)mDimensionTransitionStaging.stagePacket(core::format::SerializedPacket{packetId, std::move(payload)});
+            return;
         }
-        return;
     }
     mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
 }
@@ -851,12 +861,12 @@ bool Recorder::isThumbnailPending() const noexcept {
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return false;
     }
-    if (!mCapture.hasThumbnailProvider()) {
-        return false;
+    if (mThumbnailCaptureRequested.load(std::memory_order_acquire)) {
+        return mRecordedTicks.load(std::memory_order_acquire)
+             < mThumbnailRequestTick.load(std::memory_order_acquire) + THUMBNAIL_SETTLE_TICKS;
     }
-    return !mThumbnailCaptureRequested.load(std::memory_order_acquire)
-        || mRecordedTicks.load(std::memory_order_acquire)
-               < mThumbnailRequestTick.load(std::memory_order_acquire) + THUMBNAIL_SETTLE_TICKS;
+    // Once requests start, the tick path checks for a late provider on each retry.
+    return mCapture.hasThumbnailProvider(mRecordedTicks.load(std::memory_order_acquire) < THUMBNAIL_CAPTURE_TICKS);
 }
 
 bool Recorder::hasPendingRecording() const noexcept { return mHasPendingRecording.load(std::memory_order_acquire); }
@@ -1398,6 +1408,7 @@ void Recorder::endTickLocked(bool close, int tickDelta) {
 
 void Recorder::advanceLogicalTicksLocked(bool close, int tickDelta) {
     if (close) {
+        CaptureTickScope tick{mCapture};
         mPendingCatchupTicks = 0;
         if (!writeInitialSnapshotIfNeededLocked() || !flushCaptureDeltaLocked(false) || !flushMemorySoundsLocked()
             || !flushModDataLocked() || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()
@@ -1411,6 +1422,7 @@ void Recorder::advanceLogicalTicksLocked(bool close, int tickDelta) {
     mPendingCatchupTicks = 0;
 
     for (int idx = 0; idx < totalTicks; ++idx) {
+        CaptureTickScope tick{mCapture};
         auto const initStatus = tryWriteInitialSnapshotLocked();
         if (initStatus == RecordingSnapshotStatus::Failed) {
             return;

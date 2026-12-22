@@ -458,6 +458,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         );
     }();
     auto& runtime = AndroidGameRuntime::instance();
+    bool const thumbnailPending = recorder.isThumbnailPending();
     frame.showPill = core::ui::fallbackPillAllowed({
         .nativeUiAvailable     = packPresent && runtime.isNativeUiHooked(),
         .recordControlsEnabled = runtime.isRecordControlsEnabled(),
@@ -466,7 +467,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .editorOpen            = editorVisible,
         .loadingScreenVisible  = session.loadingScreenVisible,
         .dialogVisible         = frame.dialogVisible,
-        .thumbnailPending      = recorder.isThumbnailPending(),
+        .thumbnailPending      = thumbnailPending,
     });
     using Element = visuals::HudElement;
     frame.native = core::ui::buildRecordingHudSnapshot({
@@ -475,7 +476,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .recordingPaused = recorder.isPaused(),
         .indicatorPos = indicatorPosition(),
         .recordedTicks = recorder.recordedTicks(),
-        .thumbnailPending = recorder.isThumbnailPending(),
+        .thumbnailPending = thumbnailPending,
         .pausedLabel = localizedHudLabel("playback.recordControls.paused", "Paused"),
         .recordingLabel = localizedHudLabel("playback.recordControls.recording", "Recording"),
         .wholeHudHidden = visuals::isWholeHudHiddenNow(),

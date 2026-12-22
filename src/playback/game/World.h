@@ -4,6 +4,10 @@
 #include "playback/core/recording/CaptureValues.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 
+#include <optional>
+#include <span>
+#include <vector>
+
 namespace playback::game {
 using Vec3 = core::model::Vec3;
 using DimensionProfile = core::protocol::DimensionProfile;
@@ -67,6 +71,24 @@ void setReplayDefaultGameType(Context&, std::int32_t gameType) noexcept;
                                                                    std::int32_t radius);
 [[nodiscard]] Result<ColumnState> readColumnState(Context&, WorldGuard, ColumnKey);
 [[nodiscard]] Result<SerializedColumn> serializeColumn(Context&, WorldGuard, ColumnKey, bool persistent);
+struct ActorCaptureOptions {
+    std::span<ActorKey const> knownActors{};
+    ActorKey                  excludeActor{};      // when non-zero (uniqueId != 0 || runtimeId != 0), omit matching actor from `actors`
+    bool                      includeLocalActor{false};
+    ActorDetail               localDetail{ActorDetail::Pose};
+    ActorDetail               unknownDetail{ActorDetail::WithSpawn};
+};
+
+struct ActorCaptureBatch {
+    std::vector<ActorState>   actors;
+    std::optional<ActorState> localActor;
+};
+
+[[nodiscard]] Result<ActorCaptureBatch> captureActorStates(
+    Context&,
+    WorldGuard,
+    ActorCaptureOptions const&
+);
 [[nodiscard]] Result<std::optional<ActorState>> readLocalActor(Context&, WorldGuard, ActorDetail);
 [[nodiscard]] Result<std::vector<ActorKey>> enumerateActors(Context&, WorldGuard);
 [[nodiscard]] Result<std::optional<ActorState>> readActorState(Context&, WorldGuard, ActorKey, ActorDetail);

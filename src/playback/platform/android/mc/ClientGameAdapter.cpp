@@ -1,5 +1,6 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
+#include "playback/audio/AudioHooks.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/SimulationModePolicy.h"
@@ -9,6 +10,7 @@
 #include "playback/utils/Log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -62,14 +65,92 @@ const char* snapshotPrerequisite(auto& rt) {
     return nullptr;
 }
 
-mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, mc::RefreshReason reason) {
+using platform::android::AndroidRuntimeStatus;
+
+AndroidRuntimeStatus capabilityStatus() {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    return runtime().status();
+#else
+    return {};
+#endif
+}
+
+// The probe uses individual hooks even when a combined readiness check stays false.
+// Share the same status snapshot with the probe and omit counters and screen names from the key.
+auto capabilityKey(Context& ctx, [[maybe_unused]] AndroidRuntimeStatus const& st) {
+    PacketCaptureMode mode;
+    {
+        std::lock_guard lock(ctx.mutex);
+        mode = ctx.mode;
+    }
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    auto const& rt    = runtime();
+    auto const& live  = activeContext();
+    auto const& hooks = platform::android::detail::presentationHooks;
+    return std::tuple{
+        currentGuard(ctx),
+        mode,
+        rt.connectionId(),
+        live.levelSession.load(),
+        live.level.load(),
+        live.clientInstance.load(),
+        live.networkHandler.load(),
+        rt.mcNewFn(),
+        rt.mcDeleteFn(),
+        // Audio bindings are installed together; the live system generation changes on release or replacement.
+        playback::audio::hooks::currentSystemSnapshot().generation,
+        std::array{
+            rt.isInitialized(),
+            rt.isStopping(),
+            st.anchorsResolved,
+            st.inWorld,
+            st.hasClient,
+            st.hasScreenModel,
+            st.updateHooked,
+            st.levelTickHooked,
+            st.serverSubTickHooked,
+            st.packetHooked,
+            st.createPacketHooked,
+            st.worldLaunchReady,
+            rt.canChangeDimension(),
+            rt.isPacketCaptureReady(),
+            rt.isPacketCodecReady(),
+            rt.isPacketReplayReady(),
+            st.resourcePackRepoReady,
+            platform::android::AndroidEglOverlay::instance().isEglReady(),
+            st.exportClockHooked,
+            rt.isMcUpdateGraphicsHooked(),
+            rt.isCameraRenderInstalled(),
+            st.solidSkyHooked,
+            st.dimensionGetTimeOfDayHooked,
+            st.lrpTickRainHooked,
+            rt.isSeekFreezeHooked(),
+            st.entityRenderHooked,
+            rt.isContainerKeepOpenInstalled(),
+            rt.isContainerKeepOpenAvailable(),
+            hooks.setup.load(),
+            hooks.hands.load(),
+            hooks.particle.load(),
+            hooks.particleRenderHooked.load(),
+            st.fmodNrtHooked,
+        },
+    };
+#else
+    return std::tuple{ctx.generation, mode};
+#endif
+}
+
+mc::AndroidStartupProbeInput measureCapabilities(
+    [[maybe_unused]] PacketCaptureMode mode,
+    [[maybe_unused]] AndroidRuntimeStatus const& st,
+    mc::RefreshReason reason
+) {
     mc::AndroidStartupProbeInput input;
     input.reason      = reason;
     input.gameVersion = Version;
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     input.preloaderBackendAvailable = true;
     const auto& rt                  = platform::android::AndroidGameRuntime::instance();
-    const auto  st                  = rt.status();
     const auto& anchors             = rt.anchors();
     input.majorLine                 = anchors.majorLine;
     input.buildIdHex                = anchors.buildIdHex;
@@ -196,11 +277,6 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
         input.observerPosePrereqError = "Observer transform unavailable";
     else if (!input.cameraPosHooked) input.observerPosePrereqError = "Camera render hooks unavailable";
     input.observerPoseBound     = input.observerPosePrereqError.empty();
-    PacketCaptureMode mode;
-    {
-        std::lock_guard lock(ctx.mutex);
-        mode = ctx.mode;
-    }
     bool const recording = mode == PacketCaptureMode::Recording || mode == PacketCaptureMode::Passive
                         || mode == PacketCaptureMode::Paused;
     if (recording) {
@@ -226,6 +302,8 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
 
 } // namespace
 namespace client {
+static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context&);
+
 Status installEvents(Context& c, Events events) {
     if (!events.tick || !events.update || !events.packet || !events.sessionChanged || !events.capabilitiesChanged
         || !events.dimensionPending || !events.localViewSample || !events.memorySound)
@@ -238,7 +316,7 @@ Status installEvents(Context& c, Events events) {
     }
     if (&c == &activeContext() && !runtime().isExportClockHooksInstalled() && runtime().isOfflineRenderClockAvailable())
         c.ownsSceneHook = runtime().setExportClockHooksEnabled(true);
-    (void)capabilities(c);
+    (void)cachedCapabilities(c);
     std::lock_guard lock(c.mutex);
     if (c.events) return failure(ErrorCode::Busy, "installEvents", "Events already installed");
     if (!c.fence->owner) {
@@ -373,11 +451,38 @@ postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::func
     });
     return id;
 }
-CapabilitySnapshot capabilities(Context& c) {
-    auto input        = measureCapabilities(c, mc::RefreshReason::Manual);
-    input.revision    = ++c.revision;
+static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c) {
+    // One runtime, one bounded slot. The context generation prevents reuse after a restart.
+    auto const st = capabilityStatus();
+    using Key = decltype(capabilityKey(c, st));
+    struct Cache {
+        std::mutex                                mutex;
+        std::optional<Key>                        inputs;
+        std::shared_ptr<CapabilitySnapshot const> snapshot;
+    };
+    static Cache cache;
+    auto const   inputs = capabilityKey(c, st);
+    {
+        std::lock_guard lock(cache.mutex);
+        if (cache.inputs == inputs) return cache.snapshot;
+    }
+
+    // No cache lock across runtime probes or callbacks.
+    auto input        = measureCapabilities(std::get<PacketCaptureMode>(inputs), st, mc::RefreshReason::Manual);
     input.gameVersion = system::gameVersion(c);
-    auto const report = mc::evaluateAndroidCapabilities(input);
+    auto report       = mc::evaluateAndroidCapabilities(input);
+    auto const stable = inputs == capabilityKey(c, capabilityStatus());
+    std::shared_ptr<CapabilitySnapshot const> snapshot;
+    {
+        std::lock_guard lock(cache.mutex);
+        if (stable && cache.inputs == inputs) return cache.snapshot;
+        report.snapshot.revision = ++c.revision;
+        snapshot = std::make_shared<CapabilitySnapshot const>(report.snapshot);
+        if (stable) {
+            cache.inputs   = inputs;
+            cache.snapshot = snapshot;
+        }
+    }
     auto key = report.snapshot.gameVersion + '\0' + report.majorLine + '\0' + report.buildIdHex + '\0'
              + std::to_string(report.availableCount()) + '\0' + std::to_string(report.unavailableCount());
     for (auto const& entry : report.entries) {
@@ -401,8 +506,9 @@ CapabilitySnapshot capabilities(Context& c) {
             pos = next == std::string::npos ? formatted.size() : next + 1;
         }
     }
-    return report.snapshot;
+    return snapshot;
 }
+CapabilitySnapshot capabilities(Context& c) { return *cachedCapabilities(c); }
 SessionState sessionState(Context& ctx) {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     const auto&  rt        = platform::android::AndroidGameRuntime::instance();
@@ -621,7 +727,7 @@ void dispatchSessionChanged(game::Context& c, game::SessionState const& state) {
     if (cancelled) try {
             cancelled(game::failure(game::ErrorCode::StaleSession, "setServerObserverFeet", "World changed"));
         } catch (...) {}
-    deliver(c, &game::Events::capabilitiesChanged, game::client::capabilities(c));
+    deliver(c, &game::Events::capabilitiesChanged, *game::client::cachedCapabilities(c));
     deliver(c, &game::Events::sessionChanged, state);
 }
 void dispatchMemorySound(game::Context& c, game::MemorySoundEvent const& event) {

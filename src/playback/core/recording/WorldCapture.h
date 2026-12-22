@@ -31,7 +31,8 @@ namespace playback::core::recording {
 
 class WorldCapture final {
 public:
-    explicit WorldCapture(game::Context& context);
+    using CapabilityReader = std::function<game::CapabilitySnapshot(game::Context&)>;
+    explicit WorldCapture(game::Context& context, CapabilityReader readCapabilities = game::client::capabilities);
 
     [[nodiscard]] RecordingCapabilities        capabilities() const noexcept;
     [[nodiscard]] static RecordingCapabilities capabilitiesFrom(game::CapabilitySnapshot const& snapshot) noexcept;
@@ -47,17 +48,29 @@ public:
         std::string             payload,
         std::optional<uint32_t> serializationMode = std::nullopt
     );
+    void onPassiveObservedPacket(
+        uint16_t                  packetId,
+        std::string               payload,
+        std::optional<uint32_t>   serializationMode,
+        game::SessionState const& state
+    );
     [[nodiscard]] bool filterObservedPacket(
         uint16_t                packetId,
         std::string&            payload,
         std::optional<uint32_t> serializationMode = std::nullopt
+    );
+    [[nodiscard]] bool filterObservedPacket(
+        uint16_t                  packetId,
+        std::string&              payload,
+        std::optional<uint32_t>   serializationMode,
+        game::SessionState const& state
     );
     [[nodiscard]] TerrainFilterStats   terrainStats() const noexcept;
     [[nodiscard]] SensitivePacketStats sensitivePacketStats() const noexcept;
     void                               clearPassiveCache();
     [[nodiscard]] bool                 hasPassiveCacheData() const noexcept;
 
-    [[nodiscard]] bool hasThumbnailProvider() const noexcept;
+    [[nodiscard]] bool hasThumbnailProvider(bool refreshIfMissing = true) const noexcept;
     bool               requestThumbnailCapture(uint64_t sessionId);
     void               cancelThumbnailCapture(uint64_t sessionId);
     [[nodiscard]] bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath);
@@ -87,9 +100,11 @@ public:
     );
     void collectPendingPacketsDelta(RecordingTickDelta& out);
     void collectTickStateDelta(RecordingTickDelta& out, LivePoseSample const* pinnedPose);
+    void discardTickActorBatch() noexcept;
     void onChunkSnapshotCommitted(WorldSnapshotStepResult const& bundle);
 
 private:
+    game::CapabilitySnapshot refreshCapabilities() const;
     void                     finishRecording(bool aborted);
     WorldSnapshotStepRequest makeSnapshotRequest(
         game::SessionState const&,
@@ -119,6 +134,7 @@ private:
         game::SessionState const&
     );
     game::Context&                               mContext;
+    CapabilityReader                             mReadCapabilities;
     SnapshotStepper                              mSnapshots;
     TerrainReconstruction                        mTerrain;
     EntityDeltaTracker                           mEntities;
@@ -127,9 +143,19 @@ private:
     std::vector<game::ResourcePackEntry>         mPacks;
     std::set<std::string>                        mAnnouncedPacks;
     std::map<int32_t, std::set<game::ColumnKey>> mObservedColumns;
-    std::set<std::pair<int64_t, uint64_t>>       mKnownActors;
+    std::vector<game::ActorKey>                  mKnownActorKeys;
+    struct TickActorBatch {
+        game::WorldGuard               guard;
+        game::world::ActorCaptureBatch batch;
+    };
+    std::optional<TickActorBatch> mTickActorBatchCache;
     std::string                                  mFailure;
     bool                                         mPersistent{};
+    struct CaptureFlags {
+        bool mCachedPersistentBlocks{}, mCachedPersistentItems{}, mCachedFrameCapture{}, mCachedWorldSnapshot{};
+    };
+    mutable std::atomic<CaptureFlags>            mCaptureFlags{};
+    std::atomic_bool                             mRecordingActive{};
     mutable std::mutex                           mMutex;
     bool                                         mRecordingFinished{false};
     RecordingSessionIdentity mActiveSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid};

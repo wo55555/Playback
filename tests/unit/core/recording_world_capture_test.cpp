@@ -238,6 +238,7 @@ TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     addColumn();
     auto bundle=capture.stepInitialSnapshot(true,true);
     ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "captureActorStates"), 1);
     ASSERT_EQ(bundle.configurationPackets.size(),1u);
     EXPECT_EQ(bundle.configurationPackets.front().payload,inputs.itemRegistry);
     auto const& data=inputs.columns.begin()->second.data;
@@ -310,8 +311,8 @@ TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) 
         fake::setSessionState(ctx,session);
         inputs.persistentUpdates.blocks={{.x=x}};
         fake::setRecordingInputs(ctx,inputs);
-        std::string payload="time";
-        ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
+        std::string payload="block";
+        ASSERT_TRUE(capture.filterObservedPacket(ids::UpdateBlock,payload));
     };
     capture.beginDimensionTransitionStaging(1);
     observe(1,1);
@@ -330,9 +331,16 @@ TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) 
 }
 
 TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToPinnedPose) {
-    start();
+    enterWorld();
+    auto caps = game::client::capabilities(*ctx);
+    caps.persistentChunks.available = false;
+    fake::setCapabilities(ctx, caps);
+    capture.onRecordingStarted(session, {17, {}});
     inputs.persistentUpdates.blocks={{.x=42}};
-    inputs.actors.push_back({.uniqueId=91,.runtimeId=191});
+    inputs.nativeRemap = [](uint16_t, std::string_view bytes, auto const&, auto) {
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Remapped, std::string(bytes)};
+    };
+    inputs.actors.push_back({.uniqueId = 91, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "spawn"}});
     game::CameraPose view{{10,72,12},45,5,0,75,true};
     inputs.camera=game::RenderedCamera{view,view};
     inputs.playerPose=game::PlayerPose{10,72,12,45,5,75,true};
@@ -341,6 +349,8 @@ TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToP
     cached[4]=cached[5]=1; // Cache flag, one 64-bit hash, empty payload.
     EXPECT_FALSE(capture.filterObservedPacket(ids::FullChunkData,cached));
     EXPECT_EQ(capture.terrainStats().deferredTerrainReconstructions,1u);
+    caps.persistentChunks.available = true;
+    fake::setCapabilities(ctx, caps);
     capture.drainTerrain();
     RecordingTickDelta delta;
     capture.flushDeferredTerrainBeforeTick(delta.packets,delta.persistentChunks);
@@ -348,8 +358,8 @@ TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToP
     ASSERT_EQ(delta.packets.size(),2u);
     EXPECT_EQ(delta.packets.front().payload,inputs.columns.begin()->second.data.level.payload);
     EXPECT_EQ(delta.persistentChunks,std::vector<std::string>{inputs.columns.begin()->second.data.persistentChunk});
-    std::string payload="time";
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
+    std::string payload="block";
+    ASSERT_TRUE(capture.filterObservedPacket(ids::UpdateBlock,payload));
     capture.collectPendingPacketsDelta(delta);
     EXPECT_EQ(delta.persistentBlockUpdates,inputs.persistentUpdates.blocks);
     capture.collectPendingPacketsDelta(delta);
@@ -367,11 +377,238 @@ TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToP
     EXPECT_FLOAT_EQ(delta.cameraSample->viewYaw,45.f);
 }
 
+TEST_F(WorldCaptureTest, TracksMovesWithoutSyntheticSpawnAndRejectsConflictingIdentities) {
+    start();
+    inputs.nativeRemap = [](uint16_t, std::string_view bytes, auto const&, auto) {
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Remapped, std::string(bytes)};
+    };
+    inputs.actors = {
+        {.uniqueId = 91, .runtimeId = 191},
+        {.uniqueId = 91, .runtimeId = 192, .spawnPacket = game::Packet{ids::AddActor, "same unique"}},
+        {.uniqueId = 92, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "same runtime"}},
+    };
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta first;
+    capture.collectTickStateDelta(first, nullptr);
+    ASSERT_TRUE(first.failure.empty()) << first.failure;
+    EXPECT_TRUE(first.packets.empty());
+    auto const actorId = &format::EntityMoveSample::actorUniqueId;
+    EXPECT_EQ(std::ranges::count(first.entityMoves, 91, actorId), 1);
+    EXPECT_EQ(std::ranges::count(first.entityMoves, 92, actorId), 0);
+
+    inputs.actors.front().position.x = 12.f;
+    inputs.actors.front().spawnPacket = game::Packet{ids::AddActor, "late spawn"};
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta next;
+    capture.collectTickStateDelta(next, nullptr);
+    ASSERT_TRUE(next.failure.empty()) << next.failure;
+    EXPECT_TRUE(next.packets.empty());
+    EXPECT_EQ(std::ranges::count(next.entityMoves, 91, actorId), 1);
+    EXPECT_EQ(std::ranges::count(next.entityMoves, 92, actorId), 0);
+
+    inputs.actors.erase(inputs.actors.begin());
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta distinct;
+    capture.collectTickStateDelta(distinct, nullptr);
+    ASSERT_TRUE(distinct.failure.empty()) << distinct.failure;
+    EXPECT_EQ(std::ranges::count(distinct.packets, "same unique", &format::SerializedPacket::payload), 1);
+    EXPECT_EQ(std::ranges::count(distinct.packets, "same runtime", &format::SerializedPacket::payload), 1);
+}
+
+TEST_F(WorldCaptureTest, CapturesOneBatchWithSpawnOnlyForNewActorsAndPoseForLocalAndKnownActors) {
+    start();
+    std::vector<std::string> remapped;
+    inputs.nativeRemap = [&](uint16_t id, std::string_view bytes, auto const&, auto) {
+        EXPECT_EQ(id, ids::AddActor);
+        remapped.emplace_back(bytes);
+        return protocol::LocalPlayerRemapResult{
+            protocol::LocalPlayerRemapStatus::Remapped, "mapped-" + std::string(bytes)
+        };
+    };
+    inputs.localActor->spawnPacket = game::Packet{ids::AddActor, "local"};
+    inputs.actors.push_back({.uniqueId = 91, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "first"}});
+    fake::setRecordingInputs(ctx, inputs);
+    fake::clearTrace(ctx);
+    RecordingTickDelta first;
+    capture.collectTickStateDelta(first, nullptr);
+    ASSERT_TRUE(first.failure.empty()) << first.failure;
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "captureActorStates"), 1);
+    ASSERT_EQ(first.packets.size(), 1u);
+    EXPECT_EQ(first.packets.front().payload, "mapped-first");
+    EXPECT_EQ(remapped, std::vector<std::string>{"first"});
+    auto const actorId = &format::EntityMoveSample::actorUniqueId;
+    EXPECT_EQ(std::ranges::count(first.entityMoves, protocol::kRecordedPlayerUniqueId, actorId), 1);
+
+    remapped.clear();
+    inputs.actors.front().position.x = 12.f;
+    inputs.actors.push_back({.uniqueId = 92, .runtimeId = 192, .spawnPacket = game::Packet{ids::AddActor, "second"}});
+    fake::setRecordingInputs(ctx, inputs);
+    fake::clearTrace(ctx);
+    RecordingTickDelta next;
+    capture.collectTickStateDelta(next, nullptr);
+    ASSERT_TRUE(next.failure.empty()) << next.failure;
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "captureActorStates"), 1);
+    ASSERT_EQ(next.packets.size(), 1u);
+    EXPECT_EQ(next.packets.front().payload, "mapped-second");
+    EXPECT_EQ(remapped, std::vector<std::string>{"second"});
+    EXPECT_EQ(std::ranges::count(next.entityMoves, 91, actorId), 1);
+}
+
+TEST_F(WorldCaptureTest, SnapshotAndDeltaShareOneActorBatchOnlyForTheCompletionTick) {
+    start();
+    int remaps = 0;
+    inputs.nativeRemap = [&](uint16_t id, std::string_view bytes, auto const&, auto) {
+        EXPECT_EQ(id, ids::AddActor);
+        ++remaps;
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Remapped, std::string(bytes) + "!"};
+    };
+    auto addActor = [&](int64_t unique, uint64_t runtime) {
+        format::ByteBuffer spawn;
+        spawn.writeVarInt64(unique);
+        spawn.writeUnsignedVarInt64(runtime);
+        inputs.actors.push_back({.uniqueId = unique, .runtimeId = runtime,
+                                 .spawnPacket = game::Packet{ids::AddActor, spawn.mBuffer}});
+        fake::setRecordingInputs(ctx, inputs);
+    };
+    auto expectOneBatch = [&] {
+        auto const trace = fake::traceSnapshot(ctx);
+        EXPECT_EQ(std::ranges::count(trace, "captureActorStates"), 1);
+        EXPECT_EQ(std::ranges::count(trace, "enumerateActors"), 1);
+    };
+    auto const packetId = &format::SerializedPacket::packetId;
+    auto const actorId  = &format::EntityMoveSample::actorUniqueId;
+    addActor(91, 191);
+    fake::clearTrace(ctx);
+    auto initial = capture.stepInitialSnapshot(true, false);
+    ASSERT_EQ(initial.status, Status::Ready) << initial.error;
+    capture.onChunkSnapshotCommitted(initial);
+    RecordingTickDelta first;
+    capture.collectTickStateDelta(first, nullptr);
+    ASSERT_TRUE(first.failure.empty()) << first.failure;
+    expectOneBatch();
+    EXPECT_EQ(remaps, 1);
+    EXPECT_EQ(std::ranges::count(initial.entityPackets, ids::AddActor, packetId), 1);
+    EXPECT_EQ(std::ranges::count(first.packets, ids::AddActor, packetId), 0);
+    EXPECT_EQ(std::ranges::count(first.entityMoves, 91, actorId), 1);
+    EXPECT_EQ(std::ranges::count(first.entityMoves, protocol::kRecordedPlayerUniqueId, actorId), 1);
+
+    addActor(92, 192);
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(capture.beginRotationSnapshot(&error)) << error;
+    auto rotation = capture.stepRotationSnapshot(true);
+    ASSERT_EQ(rotation.status, Status::Ready) << rotation.error;
+    RecordingTickDelta outgoing;
+    capture.collectTickStateDelta(outgoing, nullptr);
+    ASSERT_TRUE(outgoing.failure.empty()) << outgoing.failure;
+    expectOneBatch();
+    EXPECT_EQ(remaps, 3);
+    EXPECT_EQ(std::ranges::count(rotation.entityPackets, ids::AddActor, packetId), 2);
+    ASSERT_EQ(outgoing.packets.size(), 1u);
+    EXPECT_EQ(outgoing.packets.front().payload, inputs.actors.back().spawnPacket->payload + "!");
+
+    inputs.actors.back().position.x = 9.f;
+    fake::setRecordingInputs(ctx, inputs);
+    fake::clearTrace(ctx);
+    RecordingTickDelta next;
+    capture.collectTickStateDelta(next, nullptr);
+    expectOneBatch();
+    EXPECT_EQ(remaps, 3);
+    EXPECT_EQ(std::ranges::count(next.entityMoves, 92, actorId), 1);
+}
+
+TEST_F(WorldCaptureTest, UnconsumedSnapshotBatchExpiresAtTickEndOrGuardChange) {
+    start();
+    for (bool changeGuard : {false, true}) {
+        auto snapshot = capture.stepInitialSnapshot(true, false);
+        ASSERT_EQ(snapshot.status, Status::Ready) << snapshot.error;
+        capture.onChunkSnapshotCommitted(snapshot);
+        if (changeGuard) {
+            ++session.guard.generation;
+            fake::setSessionState(ctx, session);
+        } else {
+            capture.discardTickActorBatch();
+        }
+        inputs.localActor->position.x += 1.f;
+        fake::setRecordingInputs(ctx, inputs);
+        fake::clearTrace(ctx);
+        RecordingTickDelta delta;
+        capture.collectTickStateDelta(delta, nullptr);
+        ASSERT_TRUE(delta.failure.empty()) << delta.failure;
+        EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "captureActorStates"), 1);
+        ASSERT_EQ(delta.entityMoves.size(), 1u);
+        EXPECT_FLOAT_EQ(delta.entityMoves.front().x, inputs.localActor->position.x);
+    }
+}
+
+TEST_F(WorldCaptureTest, ConflictingUniqueOrRuntimeIdsStillNeedSpawnsWhenTheyBecomeDistinct) {
+    start();
+    inputs.nativeRemap = [](uint16_t, std::string_view bytes, auto const&, auto) {
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Remapped, std::string(bytes)};
+    };
+    inputs.actors = {
+        {.uniqueId = 91, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "first"}},
+        {.uniqueId = 91, .runtimeId = 192, .spawnPacket = game::Packet{ids::AddActor, "same unique"}},
+        {.uniqueId = 92, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "same runtime"}},
+    };
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta first;
+    capture.collectTickStateDelta(first, nullptr);
+    ASSERT_EQ(first.packets.size(), 1u);
+    EXPECT_EQ(first.packets.front().payload, "first");
+
+    inputs.actors.erase(inputs.actors.begin());
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta next;
+    capture.collectTickStateDelta(next, nullptr);
+    EXPECT_EQ(std::ranges::count(next.packets, "same unique", &format::SerializedPacket::payload), 1);
+    EXPECT_EQ(std::ranges::count(next.packets, "same runtime", &format::SerializedPacket::payload), 1);
+}
+
+TEST_F(WorldCaptureTest, OrdinaryPacketsSkipCapabilitiesAndMissingProvidersRefreshOnDemand) {
+    enterWorld();
+    auto caps = game::client::capabilities(*ctx);
+    caps.frameCapture.available = caps.persistentBlocks.available = false;
+    fake::setCapabilities(ctx, caps);
+    int reads = 0;
+    WorldCapture recording(*ctx, [&](game::Context& context) {
+        ++reads;
+        return game::client::capabilities(context);
+    });
+    recording.onRecordingStarted(session, {17, {}});
+    ASSERT_EQ(reads, 1);
+    fake::clearTrace(ctx);
+    auto time = protocol::encodeSetTime(1200);
+    ASSERT_TRUE(recording.filterObservedPacket(ids::SetTime, time));
+    EXPECT_EQ(reads, 1);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "readPersistentUpdates"), 0);
+
+    EXPECT_FALSE(recording.hasThumbnailProvider());
+    caps.frameCapture.available = true;
+    fake::setCapabilities(ctx, caps);
+    EXPECT_FALSE(recording.hasThumbnailProvider(false));
+    EXPECT_EQ(reads, 2);
+    EXPECT_TRUE(recording.hasThumbnailProvider());
+    EXPECT_EQ(reads, 3);
+    EXPECT_TRUE(recording.hasThumbnailProvider());
+    EXPECT_EQ(reads, 3);
+
+    std::string block = "block";
+    ASSERT_TRUE(recording.filterObservedPacket(ids::UpdateBlock, block));
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "readPersistentUpdates"), 0);
+    caps.persistentBlocks.available = true;
+    fake::setCapabilities(ctx, caps);
+    ASSERT_TRUE(recording.filterObservedPacket(ids::UpdateBlock, block));
+    EXPECT_EQ(reads, 5);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "readPersistentUpdates"), 1);
+    ASSERT_TRUE(recording.filterObservedPacket(ids::UpdateBlock, block));
+    EXPECT_EQ(reads, 5);
+}
+
 TEST_F(WorldCaptureTest, PreservesFirstDeltaFailureAndPropagatesSnapshotErrors) {
     start();
     fake::failNextRecordingCall(ctx,"readPersistentUpdates");
-    std::string payload="time";
-    ASSERT_TRUE(capture.filterObservedPacket(ids::SetTime,payload));
+    std::string payload="block";
+    ASSERT_TRUE(capture.filterObservedPacket(ids::UpdateBlock,payload));
     RecordingTickDelta delta;
     fake::failNextRecordingCall(ctx,"enumerateActors");
     capture.collectTickStateDelta(delta,nullptr);

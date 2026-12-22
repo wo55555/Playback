@@ -10,6 +10,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/game/System.h"
 #include "playback/utils/PathUtf8.h"
+#include "playback/platform/android/mc/ActorCapture.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
@@ -2088,6 +2089,7 @@ template <class T> bool snapshotField(void const* base, int32_t offset, T& out) 
 }
 
 void* snapshotActor(Runtime& rt, WorldGuard g, ActorKey key) {
+    if (!key.uniqueId || key.uniqueId == -1 || !key.runtimeId || key.runtimeId == UINT64_MAX) return nullptr;
     auto const& a = rt.anchors();
     auto level = liveLevel(g);
     if (!rt.isOnGameThread() || !isSanePtr(level) || !isCodePtrInImage(a.levelFetchEntityVa, a)
@@ -2104,7 +2106,99 @@ void* snapshotActor(Runtime& rt, WorldGuard g, ActorKey key) {
 
 bool syncSpawn(Context&, WorldGuard, Runtime&, void*, ActorState&);
 bool appendLiveHud(Context&, WorldGuard, Runtime&, void*, ActorState const&, std::vector<Packet>&, std::string* failStep);
+
+Status buildSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& actor, char const* operation) {
+    auto const& a = rt.anchors();
+    auto create = reinterpret_cast<ActorTryCreateAddActorPacketFn>(
+        resolveInstanceVtableFn(raw, a.actorTryCreateAddActorPacketSlot, 0, a)
+    );
+    if (create) {
+        auto packet = create(raw);
+        if (isSanePtr(packet.ptr)) {
+            auto destroy = reinterpret_cast<DeleteVoidFn>(resolveInstanceVtableFn(packet.ptr, 1, 0, a));
+            if (!destroy) return unavailable(operation, "Packet destructor unresolved");
+            std::unique_ptr<void, DeleteVoidFn> owner(packet.ptr, destroy);
+            auto id   = getPacketId(packet.ptr, a);
+            auto body = rt.writeNativePacket(packet.ptr);
+            if (id > 0 && id <= UINT16_MAX && !body.empty())
+                actor.spawnPacket = Packet{static_cast<uint16_t>(id), std::move(body)};
+        }
+    }
+    return applied(syncSpawn(c, g, rt, raw, actor), operation);
+}
 } // namespace
+
+Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) {
+    constexpr auto operation = "captureActorStates";
+    return onGameThread<ActorCaptureBatch>(c, operation, g, [&](Runtime& rt) -> Result<ActorCaptureBatch> {
+        if (!rt.hasActorEnumerationBinding()) return unavailable(operation);
+        auto* level = liveLevel(g);
+        if (!isSanePtr(level)) return unavailable(operation, "Level unavailable");
+        ActorKey local{};
+        if (options.includeLocalActor) {
+            auto const identity = rt.readLocalIdentity();
+            if (identity.worldSessionId != g.sessionId || !identity.isValid())
+                return unavailable(operation, "Untrusted identity");
+            local = {*identity.uniqueId, *identity.runtimeId};
+        }
+
+        std::unordered_set<ActorKey, mc::ActorKeyHash> known;
+        known.reserve(options.knownActors.size());
+        known.insert(options.knownActors.begin(), options.knownActors.end());
+        ActorCaptureBatch batch;
+        batch.actors.reserve(known.size());
+        auto const exclude = options.excludeActor;
+        Status     status  = okStatus();
+        auto capture = [&](void* raw, ActorState&& actor) {
+            ActorKey const key{actor.uniqueId, actor.runtimeId};
+            bool const captureLocal = options.includeLocalActor && key == local;
+            bool const excluded = (exclude.uniqueId && key.uniqueId == exclude.uniqueId)
+                               || (exclude.runtimeId && key.runtimeId == exclude.runtimeId);
+            if (excluded && !captureLocal) return true;
+
+            bool const unknown    = !excluded && !known.contains(key);
+            bool const actorSpawn = unknown && options.unknownDetail == ActorDetail::WithSpawn;
+            bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
+            // Unknown Pose queries also supply the entity picker's labels.
+            if ((unknown || localSpawn) && !mc::readActorMetadata(raw, actor)) return true;
+            if (actorSpawn || localSpawn) {
+                if (mc::stripTag(snapshotActor(rt, g, key)) != mc::stripTag(raw)) {
+                    status = failed(operation);
+                    return false;
+                }
+                status = buildSpawn(c, g, rt, raw, actor, operation);
+                if (!isOk(status)) return false;
+            }
+            if (excluded) {
+                batch.localActor = std::move(actor);
+                return true;
+            }
+            if (captureLocal) {
+                batch.localActor = actor;
+                if (!localSpawn) batch.localActor->spawnPacket.reset();
+                if (!actorSpawn) actor.spawnPacket.reset();
+            }
+            batch.actors.push_back(std::move(actor));
+            return true;
+        };
+        if (!mc::visitActorPoses(rt, level, g.dimensionId, capture)) {
+            if (auto e = errorOf(status)) return *e;
+            return failed(operation);
+        }
+        // Some runtime lists omit the local player. Resolve just that identity in the guarded level.
+        if (options.includeLocalActor && !batch.localActor) {
+            auto const sharesLocalId = [&](ActorState const& actor) {
+                return actor.uniqueId == local.uniqueId || actor.runtimeId == local.runtimeId;
+            };
+            if (std::any_of(batch.actors.begin(), batch.actors.end(), sharesLocalId)) return batch;
+            if (auto* raw = snapshotActor(rt, g, local)) {
+                auto actor = mc::readActorPose(raw, rt.anchors(), g.dimensionId, local);
+                if (actor && !capture(raw, std::move(*actor))) return std::get<Error>(status);
+            }
+        }
+        return batch;
+    });
+}
 
 Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey key, ActorDetail detail) {
     return onGameThread<std::optional<ActorState>>(
@@ -2112,34 +2206,21 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
         "readActorState",
         g,
         [&](Runtime& rt) -> Result<std::optional<ActorState>> {
-            if (!rt.hasActorEnumerationBinding()) return unavailable("readActorState");
-            for (auto& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId)) {
-                if (actor.uniqueId != key.uniqueId || actor.runtimeId != key.runtimeId) continue;
-                actor.spawnPacket.reset();
-                auto const& a     = rt.anchors();
-                if (detail == ActorDetail::WithSpawn) {
-                    auto raw = snapshotActor(rt, g, key);
-                    if (!raw) return failed("readActorState");
-                    auto create = reinterpret_cast<ActorTryCreateAddActorPacketFn>(
-                        resolveInstanceVtableFn(raw, a.actorTryCreateAddActorPacketSlot, 0, a)
-                    );
-                    if (create) {
-                        auto packet = create(raw);
-                        if (isSanePtr(packet.ptr)) {
-                            auto destroy = reinterpret_cast<DeleteVoidFn>(resolveInstanceVtableFn(packet.ptr, 1, 0, a));
-                            if (!destroy) return unavailable("readActorState", "Packet destructor unresolved");
-                            std::unique_ptr<void, DeleteVoidFn> owner(packet.ptr, destroy);
-                            auto                                id   = getPacketId(packet.ptr, a);
-                            auto                                body = rt.writeNativePacket(packet.ptr);
-                            if (id > 0 && id <= UINT16_MAX && !body.empty())
-                                actor.spawnPacket = Packet{static_cast<uint16_t>(id), std::move(body)};
-                        }
-                    }
-                    if (!syncSpawn(c, g, rt, raw, actor)) return failed("readActorState");
-                }
-                return std::optional<ActorState>{std::move(actor)};
+            auto const& a = rt.anchors();
+            if (!isSanePtr(liveLevel(g)) || !isCodePtrInImage(a.levelFetchEntityVa, a)
+                || !isCodePtrInImage(a.levelGetRuntimeEntityVa, a)
+                || a.actorIsAliveSlot < 0 || a.actorRemovedOff < 0 || a.actorStateVectorOff < 0 || a.actorRotationOff < 0
+                || (detail == ActorDetail::WithSpawn && a.actorTryCreateAddActorPacketSlot < 0))
+                return unavailable("readActorState");
+            auto* raw = snapshotActor(rt, g, key);
+            if (!raw) return std::optional<ActorState>{};
+            auto actor = mc::readActorPose(raw, a, g.dimensionId, key);
+            if (!actor || !mc::readActorMetadata(raw, *actor)) return std::optional<ActorState>{};
+            if (detail == ActorDetail::WithSpawn) {
+                auto status = buildSpawn(c, g, rt, raw, *actor, "readActorState");
+                if (auto e = errorOf(status)) return *e;
             }
-            return std::optional<ActorState>{};
+            return actor;
         }
     );
 }

@@ -181,6 +181,78 @@ TEST(WorldBoundaryTest, PacketReplayTracesOnlyAcceptedOwnedBytes) {
     EXPECT_EQ(sent.front().payload, std::string("A\0B", 3));
 }
 
+TEST(WorldBoundaryTest, ActorBatchSelectsDetailByIdentityAndCapturesExcludedLocalSeparately) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto            guard = fake::advanceWorldGuard(ctx, 1);
+    fake::RecordingInputs inputs;
+    inputs.localActor = ActorState{
+        .uniqueId = 11, .runtimeId = 81, .dimensionId = 1, .spawnPacket = Packet{1, "local"}
+    };
+    inputs.actors = {
+        {.uniqueId = 12, .runtimeId = 82, .dimensionId = 1, .spawnPacket = Packet{2, "known"}},
+        {.uniqueId = 12, .runtimeId = 83, .dimensionId = 1, .spawnPacket = Packet{2, "same unique"}},
+        {.uniqueId = 13, .runtimeId = 82, .dimensionId = 1, .spawnPacket = Packet{2, "same runtime"}},
+        {.uniqueId = 13, .runtimeId = 83, .dimensionId = 1, .spawnPacket = Packet{2, "new"}},
+        {.uniqueId = 14, .runtimeId = 84, .dimensionId = 2},
+    };
+    fake::setRecordingInputs(ctx, inputs);
+    ActorKey const known[] = {{12, 82}};
+    auto result = world::captureActorStates(
+        ctx, guard, {.knownActors = known, .excludeActor = {11, 81}, .includeLocalActor = true}
+    );
+    ASSERT_TRUE(isOk(result));
+    auto const& batch = std::get<0>(result);
+    ASSERT_EQ(batch.actors.size(), 2u);
+    EXPECT_EQ(batch.actors[0].runtimeId, 82u);
+    EXPECT_FALSE(batch.actors[0].spawnPacket.has_value());
+    EXPECT_EQ(batch.actors[1].uniqueId, 13);
+    EXPECT_EQ(batch.actors[1].runtimeId, 83u);
+    EXPECT_EQ(batch.actors[1].spawnPacket, inputs.actors[3].spawnPacket);
+    ASSERT_TRUE(batch.localActor.has_value());
+    EXPECT_EQ(batch.localActor->uniqueId, 11);
+    EXPECT_FALSE(batch.localActor->spawnPacket.has_value());
+
+    auto both = world::captureActorStates(
+        ctx,
+        guard,
+        {.includeLocalActor = true, .localDetail = ActorDetail::WithSpawn, .unknownDetail = ActorDetail::Pose}
+    );
+    ASSERT_TRUE(isOk(both));
+    auto const& all = std::get<0>(both);
+    ASSERT_EQ(all.actors.size(), 3u);
+    EXPECT_EQ(all.actors.front().uniqueId, 11);
+    EXPECT_FALSE(all.actors.front().spawnPacket.has_value());
+    ASSERT_TRUE(all.localActor.has_value());
+    EXPECT_EQ(all.localActor->spawnPacket, inputs.localActor->spawnPacket);
+
+    auto filtered = world::captureActorStates(ctx, guard, {.excludeActor = {12, 81}});
+    ASSERT_TRUE(isOk(filtered));
+    ASSERT_EQ(std::get<0>(filtered).actors.size(), 1u);
+    EXPECT_EQ(std::get<0>(filtered).actors.front().uniqueId, 13);
+    EXPECT_EQ(std::get<0>(filtered).actors.front().runtimeId, 82u);
+    EXPECT_FALSE(std::get<0>(filtered).localActor.has_value());
+}
+
+TEST(WorldBoundaryTest, ActorBatchPreservesInjectedReadFailuresInOrder) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto            guard = fake::advanceWorldGuard(ctx, 1);
+    fake::RecordingInputs inputs;
+    inputs.actors.push_back({17, 82, 1});
+    fake::setRecordingInputs(ctx, inputs);
+    char const* const reads[] = {"enumerateActors", "readActorState", "readLocalActor"};
+    for (auto name : reads) fake::failNextRecordingCall(ctx, name);
+    for (auto name : reads) {
+        auto result = world::captureActorStates(ctx, guard, {.includeLocalActor = true});
+        ASSERT_FALSE(isOk(result));
+        auto const& error = std::get<Error>(result);
+        EXPECT_EQ(error.primitive, name);
+        EXPECT_EQ(error.reason, "injected failure");
+    }
+    EXPECT_TRUE(isOk(world::captureActorStates(ctx, guard, {.includeLocalActor = true})));
+}
+
 TEST(WorldBoundaryTest, PersistentWritesAndActorMovementRequireCurrentGuard) {
     fake::ScopedFakeContext ctx;
     fake::setAllCapabilitiesAvailable(ctx, true);

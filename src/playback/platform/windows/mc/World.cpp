@@ -910,50 +910,47 @@ Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) try {
 } catch (...) {
     return failed(__func__);
 }
-Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
-    WORLD_GUARD();
-    std::vector<ActorKey>       out;
-    auto*                       p = local();
-    std::unordered_set<int64_t> seen;
-    auto                        add = [&](Actor* a) {
-        if (a && a->getDimensionId() == p->getDimensionId()) {
-            auto k = keyOf(*a);
-            if (seen.insert(k.uniqueId).second) out.push_back(k);
-        }
+namespace {
+struct ActorKeyHash {
+    size_t operator()(ActorKey key) const noexcept {
+        return static_cast<uint64_t>(key.uniqueId) ^ std::rotl(key.runtimeId, 32);
+    }
+};
+
+void visitWorldActors(LocalPlayer& p, auto&& visit) {
+    auto add = [&](Actor* a) {
+        if (a && a->getDimensionId() == p.getDimensionId()) visit(*a, keyOf(*a));
     };
-    add(p);
-    for (auto* a : p->getLevel().getRuntimeActorList()) add(a);
-    p->getLevel().forEachPlayer([&](Player& player) {
+    add(&p);
+    for (auto* a : p.getLevel().getRuntimeActorList()) add(a);
+    p.getLevel().forEachPlayer([&](Player& player) {
         add(&player);
         return true;
     });
-    return out;
 }
-Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey k, ActorDetail detail) try {
-    WORLD_GUARD();
-    auto* a = resolve(k);
-    if (!a) return std::optional<ActorState>{};
-    auto       t = readLiveActorTransform(*a);
+
+ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detail) {
+    auto       t = readLiveActorTransform(a);
     ActorState s{
         k.uniqueId,
         k.runtimeId,
         g.dimensionId,
-        a->getTypeName(),
-        a->getNameTag(),
+        a.getTypeName(),
+        a.getNameTag(),
         {t.position.x, t.position.y, t.position.z},
         t.rotation.y,
         t.rotation.x,
         t.headYaw,
-        a->isPlayer(),
-        a->isOnGround(),
+        a.isPlayer(),
+        a.isOnGround(),
         t.bodyYaw,
-        a->isAlive(),
+        a.isAlive(),
         {}
     };
     if (detail == ActorDetail::WithSpawn) {
-        auto spawn = a->tryCreateAddActorPacket();
-        if (a->isPlayer()) {
-            auto& player = static_cast<Player&>(*a);
+        auto spawn = a.tryCreateAddActorPacket();
+        if (a.isPlayer()) {
+            auto& player = static_cast<Player&>(a);
             if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
                 spawn = std::make_unique<AddPlayerPacket>(player);
             auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
@@ -963,11 +960,64 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
             ));
         }
         if (spawn) {
-            syncAddActorPacketTransform(*spawn, *a);
+            syncAddActorPacketTransform(*spawn, a);
             s.spawnPacket = encode(*spawn);
         }
     }
-    return std::optional{std::move(s)};
+    return s;
+}
+} // namespace
+Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    std::vector<ActorKey>       out;
+    std::unordered_set<int64_t> seen;
+    visitWorldActors(*local(), [&](Actor&, ActorKey k) {
+        if (seen.insert(k.uniqueId).second) out.push_back(k);
+    });
+    return out;
+}
+Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) try {
+    WORLD_GUARD();
+    ActorCaptureBatch out;
+    auto*             p       = local();
+    auto const        exclude = options.excludeActor;
+    std::unordered_set<ActorKey, ActorKeyHash> known(options.knownActors.begin(), options.knownActors.end());
+    std::unordered_set<int64_t>  seenUniqueIds;
+    std::unordered_set<uint64_t> seenRuntimeIds;
+    seenUniqueIds.reserve(known.size());
+    seenRuntimeIds.reserve(known.size());
+    out.actors.reserve(known.size());
+    visitWorldActors(*p, [&](Actor& a, ActorKey k) {
+        if (!k.uniqueId || !k.runtimeId || seenUniqueIds.contains(k.uniqueId) || seenRuntimeIds.contains(k.runtimeId))
+            return;
+        if (dimensionIdValue(a.getDimensionId()) != g.dimensionId || resolve(k) != &a) return;
+        seenUniqueIds.insert(k.uniqueId);
+        seenRuntimeIds.insert(k.runtimeId);
+        bool const captureLocal = options.includeLocalActor && &a == p;
+        if ((exclude.uniqueId || exclude.runtimeId)
+            && (k.uniqueId == exclude.uniqueId || k.runtimeId == exclude.runtimeId)) {
+            if (captureLocal) out.localActor = buildActorState(a, k, g, options.localDetail);
+            return;
+        }
+        auto const detail     = known.contains(k) ? ActorDetail::Pose : options.unknownDetail;
+        bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
+        auto       state      = buildActorState(a, k, g, localSpawn ? ActorDetail::WithSpawn : detail);
+        if (captureLocal) {
+            out.localActor = state;
+            if (options.localDetail == ActorDetail::Pose) out.localActor->spawnPacket.reset();
+            if (detail == ActorDetail::Pose) state.spawnPacket.reset();
+        }
+        out.actors.push_back(std::move(state));
+    });
+    return out;
+} catch (...) {
+    return failed(__func__);
+}
+Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey k, ActorDetail detail) try {
+    WORLD_GUARD();
+    auto* a = resolve(k);
+    if (!a) return std::optional<ActorState>{};
+    return std::optional{buildActorState(*a, k, g, detail)};
 } catch (...) {
     return failed(__func__);
 }
