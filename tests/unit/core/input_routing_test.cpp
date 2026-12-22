@@ -35,6 +35,46 @@ TEST(InputRoutingTest, GameOwnedKeyReleaseRoutesToGameEvenAfterUiOpens) {
     EXPECT_EQ(router.queuedCount(), 0u);
 }
 
+TEST(InputRoutingTest, UiCaptureSuppressesGameOwnedRepeatsButPreservesRelease) {
+    constexpr uint32_t kKeyW = 0x57u;
+    for (bool forceUi : {false, true}) {
+        KeyInputRouter  router;
+        KeyRouteContext ctx{};
+        ctx.gameInputCaptured = true;
+        EXPECT_TRUE(router.routeKey(kKeyW, true, 'w', ctx).deliverToGame);
+        EXPECT_TRUE(router.routeKey(kKeyW, true, 'w', ctx).deliverToGame);
+
+        ctx.uiVisible          = true;
+        ctx.forceUi            = forceUi;
+        ctx.uiKeyboardCaptured = !forceUi;
+        auto const repeat = router.routeKey(kKeyW, true, 'w', ctx);
+        EXPECT_FALSE(repeat.deliverToGame);
+        EXPECT_FALSE(repeat.queuedForUi);
+        EXPECT_TRUE(router.hasGamePressedKey(kKeyW));
+
+        auto const up = router.routeKey(kKeyW, false, 0u, ctx);
+        EXPECT_TRUE(up.deliverToGame);
+        EXPECT_FALSE(up.queuedForUi);
+        EXPECT_FALSE(router.hasGamePressedKey(kKeyW));
+        EXPECT_EQ(router.queuedCount(), 0u);
+    }
+}
+
+TEST(InputRoutingTest, ForcedUiOverridesGameCaptureForNewKeyDown) {
+    KeyInputRouter  router;
+    KeyRouteContext ctx{};
+    ctx.uiVisible            = true;
+    ctx.forceUi              = true;
+    ctx.gameInputCaptured    = true;
+    ctx.allowPassthroughKeys = false;
+
+    auto const down = router.routeKey('W', true, 'w', ctx);
+    EXPECT_FALSE(down.deliverToGame);
+    EXPECT_TRUE(down.queuedForUi);
+    EXPECT_FALSE(router.hasGamePressedKey('W'));
+    EXPECT_EQ(router.queuedCount(), 1u);
+}
+
 TEST(InputRoutingTest, UiOwnedKeyAndReleaseEditorKeysEmitSyntheticReleases) {
     KeyInputRouter     router;
     constexpr uint32_t kKeyA = 0x41u;
@@ -65,6 +105,35 @@ TEST(InputRoutingTest, UiOwnedKeyAndReleaseEditorKeysEmitSyntheticReleases) {
     EXPECT_EQ(nextFrame.pendingReleases[0], kKeyA);
 }
 
+TEST(InputRoutingTest, GameOwnedEscapeSuppressesRepeatAndReleasesToGameAfterUiOpens) {
+    KeyInputRouter     router;
+    constexpr uint32_t kKeyEscape = 0x1Bu;
+    KeyRouteContext    ctx{.uiVisible = false};
+
+    KeyRouteOutcome const press = router.routeKey(kKeyEscape, true, 0u, ctx);
+    EXPECT_TRUE(press.deliverToGame);
+    EXPECT_FALSE(press.queuedForUi);
+    EXPECT_TRUE(router.hasGamePressedKey(kKeyEscape));
+
+    ctx.uiVisible           = true;
+    ctx.isEditorOwnedEscape = true;
+    KeyRouteOutcome const repeat = router.routeKey(kKeyEscape, true, 0u, ctx);
+    EXPECT_FALSE(repeat.deliverToGame);
+    EXPECT_FALSE(repeat.queuedForUi);
+    EXPECT_TRUE(router.hasGamePressedKey(kKeyEscape));
+
+    KeyRouteOutcome const release = router.routeKey(kKeyEscape, false, 0u, ctx);
+    EXPECT_TRUE(release.deliverToGame);
+    EXPECT_FALSE(release.queuedForUi);
+    EXPECT_FALSE(router.hasGamePressedKey(kKeyEscape));
+    EXPECT_EQ(router.queuedCount(), 0u);
+
+    KeyRouteOutcome const freshPress = router.routeKey(kKeyEscape, true, 0u, ctx);
+    EXPECT_FALSE(freshPress.deliverToGame);
+    EXPECT_TRUE(freshPress.queuedForUi);
+    EXPECT_EQ(router.queuedCount(), 1u);
+}
+
 TEST(InputRoutingTest, EditorOwnedEscapeRoutesToUiEvenWhenGameCaptured) {
     KeyInputRouter     router;
     constexpr uint32_t kKeyEscape = 0x1Bu;
@@ -90,6 +159,43 @@ TEST(InputRoutingTest, EditorOwnedEscapeRoutesToUiEvenWhenGameCaptured) {
     EXPECT_TRUE(frame.events[0].down);
     EXPECT_EQ(frame.events[1].keyCode, kKeyEscape);
     EXPECT_FALSE(frame.events[1].down);
+}
+
+TEST(InputRoutingTest, VisibleEditorCanPassMovementKeysThroughUntilModalOpens) {
+    KeyInputRouter router;
+    KeyRouteContext ctx{.uiVisible = true, .allowPassthroughKeys = true};
+    for (uint32_t key : std::array<uint32_t, 6>{'W', 'A', 'S', 'D', ' ', 0x10u}) {
+        auto const down = router.routeKey(key, true, 0u, ctx);
+        EXPECT_TRUE(down.deliverToGame);
+        EXPECT_FALSE(down.queuedForUi);
+        ctx.allowPassthroughKeys = false;
+        EXPECT_TRUE(router.routeKey(key, false, 0u, ctx).deliverToGame);
+        auto const modalDown = router.routeKey(key, true, 0u, ctx);
+        EXPECT_FALSE(modalDown.deliverToGame);
+        EXPECT_TRUE(modalDown.queuedForUi);
+        ctx.allowPassthroughKeys = true;
+        EXPECT_TRUE(router.routeKey(key, false, 0u, ctx).queuedForUi);
+    }
+}
+
+TEST(InputRoutingTest, PassthroughPreservesEscapeBackTextAndForcedUiOwnership) {
+    KeyInputRouter router;
+    KeyRouteContext ctx{.uiVisible = true, .allowPassthroughKeys = true};
+    auto const checkUi = [&](uint32_t key) {
+        auto const down = router.routeKey(key, true, 0u, ctx);
+        EXPECT_FALSE(down.deliverToGame);
+        EXPECT_TRUE(down.queuedForUi);
+        EXPECT_TRUE(router.routeKey(key, false, 0u, ctx).queuedForUi);
+    };
+    ctx.isEditorOwnedEscape = true;
+    checkUi(0x1Bu);
+    checkUi(4u);
+    ctx.isEditorOwnedEscape = false;
+    ctx.uiKeyboardCaptured = true;
+    checkUi('W');
+    ctx.uiKeyboardCaptured = false;
+    ctx.forceUi = true;
+    checkUi('W');
 }
 
 TEST(InputRoutingTest, QueueOverflowAndFocusLossMaintainCleanState) {

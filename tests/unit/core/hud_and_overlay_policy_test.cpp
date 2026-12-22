@@ -164,6 +164,27 @@ TEST(HudAndOverlayPolicyTest, IndicatorVisibilityAndSignatureRespectPositionAndT
     EXPECT_EQ(distinctSignatures.size(), 5u);
 }
 
+TEST(HudAndOverlayPolicyTest, OverlayPolicyControlsNativeTouchMovementAndInputCapture) {
+    auto const check = [](OverlayFrameInputs inputs, bool hideMovement, bool consumeAll) {
+        auto const decision = evaluateOverlayFramePolicy(inputs);
+        EXPECT_EQ(decision.hideNativeTouchMovement, hideMovement);
+        EXPECT_EQ(decision.consumeAllInput, consumeAll);
+    };
+    check({}, false, false);
+    check({.editorVisible = true}, false, false); // Paused free camera.
+    check({.exportActive = true}, true, true);
+    check({.allowUi = false, .exportActive = true}, true, false);
+    check({.browserVisible = true}, true, true);
+    check({.recordDialogVisible = true}, true, true);
+    check({.modalOpen = true}, false, true);
+    check({.expandedSheetOpen = true, .previewCameraActive = true, .followActive = true}, false, false);
+    check({.editorVisible = true, .modalOpen = true}, true, true);
+    check({.editorVisible = true, .popupOpen = true}, true, true);
+    check({.editorVisible = true, .expandedSheetOpen = true}, true, false);
+    check({.editorVisible = true, .previewCameraActive = true}, true, false);
+    check({.editorVisible = true, .followActive = true}, true, false);
+}
+
 TEST(HudAndOverlayPolicyTest, OverlayPolicyComputesWindowsSurfaceAndForcedExportFlags) {
     OverlayFrameInputs disallowedInputs{};
     disallowedInputs.allowUi             = false;

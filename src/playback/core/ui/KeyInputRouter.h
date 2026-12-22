@@ -22,6 +22,7 @@ struct KeyRouteContext {
     bool uiKeyboardCaptured{false};
     bool forceUi{false};
     bool isEditorOwnedEscape{false};
+    bool allowPassthroughKeys{false};
 };
 
 struct KeyRouteOutcome {

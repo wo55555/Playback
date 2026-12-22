@@ -93,6 +93,7 @@ private:
     std::atomic<bool>     mInstalled{false};
     std::atomic<bool>     mCallbacksRegistered{false};
     std::atomic<bool>     mOverlayConsumeAll{false};
+    std::atomic<bool>     mUiVisible{false};
     std::atomic<float>    mCoordScaleX{1.0f};
     std::atomic<float>    mCoordScaleY{1.0f};
     std::atomic<uint64_t> mTouchEventCount{0};

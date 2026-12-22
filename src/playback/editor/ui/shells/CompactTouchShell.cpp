@@ -1418,7 +1418,10 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     // 5. Centered two-row bottom dock.
     if (!previewHidingChrome && !timelineHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen) {
-        float const dockW = std::min(648.0f * s, std::max(460.0f * s, displayW - 48.0f * s));
+        // The centered transport needs 230 units plus 122 per side for actions, padding and a gap.
+        float const dockW = playback::ui::traits().hasDesktopWindow
+                              ? std::min(648.0f * s, std::max(460.0f * s, displayW - 48.0f * s))
+                              : std::clamp(displayW - 360.0f * s, 474.0f * s, 648.0f * s);
         float const row1H = 54.0f * s;
         float const row2Y = row1H;
         float const row2H = 58.0f * s;

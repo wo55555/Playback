@@ -32,7 +32,13 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
     }
 
     if (ctx.isEditorOwnedEscape && ctx.uiVisible) {
-        mGamePressedKeys.erase(keyCode);
+        if (gameOwned) {
+            if (down) {
+                return {false, false};
+            }
+            mGamePressedKeys.erase(keyCode);
+            return {true, false};
+        }
         enqueueUiEvent(keyCode, down, unicodeChar);
         return {false, true};
     }
@@ -51,7 +57,8 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
     }
 
     if (gameOwned) {
-        return {true, false};
+        // Keep game ownership until key-up even when capture suppresses repeats.
+        return {!(ctx.forceUi || ctx.uiKeyboardCaptured), false};
     }
     if (uiOwned) {
         enqueueUiEvent(keyCode, true, unicodeChar);
@@ -63,7 +70,7 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
         return {false, true};
     }
 
-    if (!ctx.uiVisible || ctx.gameInputCaptured) {
+    if (!ctx.uiVisible || ctx.gameInputCaptured || ctx.allowPassthroughKeys) {
         if (down) {
             mGamePressedKeys.insert(keyCode);
         }

@@ -392,6 +392,7 @@ bool AndroidInputBridge::uninstallLocked() {
         playback::editor::input::setGameTouchActive(false);
     }
     mOverlayConsumeAll.store(false, std::memory_order_release);
+    mUiVisible.store(false, std::memory_order_release);
 
     auto&            hooks    = *mHookOwner;
     auto const       deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
@@ -837,22 +838,7 @@ bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar
         return false;
     }
 
-    bool const                overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
-    core::ui::KeyRouteContext ctx{};
-    ctx.forceUi             = overlayVisible;
-    ctx.isEditorOwnedEscape = (keyCode == kKeyCodeEscape || keyCode == kKeyCodeBack);
-#if defined(PLAYBACK_ANDROID_PRELOADER)
-    ctx.uiVisible          = overlayVisible || playback::editor::input::isUiVisible();
-    ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();
-    ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
-#else
-    ctx.uiVisible = overlayVisible;
-#endif
-
-    std::lock_guard                 lock(mQueueMutex);
-    core::ui::KeyRouteOutcome const outcome =
-        mKeyRouter.routeKey(static_cast<uint32_t>(keyCode), down, unicodeChar, ctx);
-    return !outcome.deliverToGame;
+    return !routeKeyEvent(static_cast<uint32_t>(keyCode), down, unicodeChar, false);
 }
 
 bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
@@ -918,12 +904,15 @@ void AndroidInputBridge::enqueueKey(int keyCode, uint32_t unicodeChar, bool down
 }
 
 bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t unicodeChar, bool forceUi) {
+    bool const                consumeAll = mOverlayConsumeAll.load(std::memory_order_acquire);
     core::ui::KeyRouteContext ctx{};
-    ctx.forceUi = forceUi;
+    ctx.forceUi              = forceUi || consumeAll;
+    ctx.allowPassthroughKeys = !consumeAll;
+    ctx.uiVisible            = consumeAll || mUiVisible.load(std::memory_order_acquire);
     ctx.isEditorOwnedEscape =
         (keyCode == static_cast<uint32_t>(kKeyCodeEscape) || keyCode == static_cast<uint32_t>(kKeyCodeBack));
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    ctx.uiVisible          = playback::editor::input::isUiVisible();
+    ctx.uiVisible          = ctx.uiVisible || playback::editor::input::isUiVisible();
     ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();
     ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
 #endif
@@ -932,6 +921,7 @@ bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t uni
 }
 
 void AndroidInputBridge::onUiVisibleChanged(bool visible) {
+    mUiVisible.store(visible, std::memory_order_release);
     if (!visible) {
         std::lock_guard lock(mQueueMutex);
         mKeyRouter.releaseEditorKeys();

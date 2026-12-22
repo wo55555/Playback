@@ -211,7 +211,7 @@ private:
         auto& picker = filePickerOverlay();
         picker.draw(width, height, scale);
         auto rects = collectOverlayHitRects();
-        bool modal = picker.isOpen() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+        bool const modal = isOverlayModalActive();
         input.setOverlayHitRects(rects, modal);
         input.onUiVisibleChanged(modal || !rects.empty());
     }

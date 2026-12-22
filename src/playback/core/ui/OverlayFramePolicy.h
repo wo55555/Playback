@@ -14,6 +14,10 @@ struct OverlayFrameInputs {
     bool followThirdPersonOrbit{false};
     bool autoPreviewEnabled{false};
     bool hideNativeMovementControls{false};
+    bool modalOpen{false};
+    bool expandedSheetOpen{false};
+    bool previewCameraActive{false};
+    bool followActive{false};
 };
 
 struct OverlayFrameDecision {
@@ -26,6 +30,7 @@ struct OverlayFrameDecision {
     bool nativeEditControl{false};
     bool suppressPreview{false};
     bool consumeAllInput{false};
+    bool hideNativeTouchMovement{false};
 };
 
 [[nodiscard]] constexpr OverlayFrameDecision evaluateOverlayFramePolicy(OverlayFrameInputs const& in) noexcept {
@@ -40,7 +45,9 @@ struct OverlayFrameDecision {
     d.nativeEditControl    = d.editorOpen && !in.exportActive && !d.browserOpen && !d.recordDialog;
     d.suppressPreview      = d.nativeEditControl && !in.autoPreviewEnabled;
     d.consumeAllInput =
-        d.browserOpen || d.recordDialog || d.exportOverlay || in.popupOpen || in.followThirdPersonOrbit;
+        d.browserOpen || d.recordDialog || d.exportOverlay || in.popupOpen || in.modalOpen || in.followThirdPersonOrbit;
+    d.hideNativeTouchMovement = in.exportActive || d.browserOpen || d.recordDialog
+        || (d.editorOpen && (in.modalOpen || in.popupOpen || in.expandedSheetOpen || in.previewCameraActive || in.followActive));
     return d;
 }
 

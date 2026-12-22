@@ -5,8 +5,10 @@
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/core/ui/FloatingPillModel.h"
+#include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
@@ -41,13 +43,19 @@ struct HudFrame {
     NativeUiSnapshot native;
     game::WorldGuard guard{};
     bool inWorld{}, showPill{}, canEdit{};
-    bool screenPreview{}, dialogVisible{};
+    bool screenPreview{}, dialogVisible{}, consumeAllInput{};
     std::string banner;
 };
 
 // Neither the native hooks nor EGL retain references to Playback's game-thread owners.
 std::mutex hudMutex;
 HudFrame published;
+// Render-only state missing from the game thread's editor snapshot. Protected by hudMutex.
+struct OverlaySurfaces {
+    bool modalOpen{};
+    bool expandedSheetOpen{};
+};
+OverlaySurfaces renderedSurfaces;
 std::vector<Action> pending;
 
 void submit(Action action) {
@@ -355,6 +363,7 @@ void resetHudOverlay() {
     std::lock_guard lock(hudMutex);
     pending.clear();
     published = {};
+    renderedSurfaces = {};
     visuals::setReplayHudContextActive(false);
 }
 
@@ -377,8 +386,10 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     visuals::setReplayHudContextActive(blocked);
 
     std::vector<Action> actions;
+    OverlaySurfaces surfaces;
     {
         std::lock_guard lock(hudMutex);
+        if (published.guard == session.guard) surfaces = renderedSurfaces;
         if (published.guard == session.guard && !blocked) actions.swap(pending);
         else pending.clear();
     }
@@ -430,6 +441,19 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         playback::platform::android::publishPreviewPlayhead(snap.previewFreeView ? -1 : snap.currentTick, snap.paused);
     }
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
+    auto const decision = core::ui::evaluateOverlayFramePolicy({
+        .allowUi             = true,
+        .transitioning       = false,
+        .browserVisible      = snap.browser.visible,
+        .editorVisible       = editorVisible,
+        .exportActive        = exportingNow,
+        .recordDialogVisible = frame.dialogVisible,
+        .modalOpen           = surfaces.modalOpen,
+        .expandedSheetOpen   = surfaces.expandedSheetOpen,
+        .previewCameraActive = !snap.paused && !snap.previewFreeView && keyframe::wasPreviewCameraApplied(),
+        .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
+    });
+    frame.consumeAllInput = decision.consumeAllInput;
     static bool const packPresent = [] {
         auto const root = game::modDirectory();
         std::error_code ec;
@@ -464,7 +488,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .titleHidden = visuals::isHudElementHiddenNow(Element::Title),
         .scoreboardHidden = visuals::isHudElementHiddenNow(Element::Scoreboard),
         .actionBarHidden = visuals::isHudElementHiddenNow(Element::ActionBar),
-        .touchMovementHidden = editorVisible || exportingNow,
+        .touchMovementHidden = decision.hideNativeTouchMovement,
     });
     std::lock_guard lock(hudMutex);
     published = std::move(frame);
@@ -499,9 +523,16 @@ void drawHudOverlay(int width, int height, float scale) {
     }
 }
 
+bool isOverlayModalActive() noexcept {
+    std::lock_guard lock(hudMutex);
+    return renderedSurfaces.modalOpen || published.consumeAllInput;
+}
+
 std::vector<core::ui::RectF> collectOverlayHitRects() {
     std::vector<core::ui::RectF> hitRects;
+    OverlaySurfaces surfaces;
     if (ImGuiContext const* g = GImGui) {
+        surfaces.modalOpen = filePickerOverlay().isOpen() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
         hitRects.reserve(static_cast<size_t>(g->Windows.Size) + 1u);
         for (ImGuiWindow const* win : g->Windows) {
             if (!win || !win->Active || win->Hidden || win->SkipItems) {
@@ -514,6 +545,8 @@ std::vector<core::ui::RectF> collectOverlayHitRects() {
                 continue;
             }
             std::string_view const name = win->Name ? std::string_view(win->Name) : std::string_view{};
+            if (name == "##CompactMenuModal" || name == "##CompactTickInputBar") surfaces.modalOpen = true;
+            if (name == "##CompactMultiTrackSheet") surfaces.expandedSheetOpen = true;
             if (name == "##CompactViewport" || name == "##CompactViewportPanel" || name == "##ViewportPanel"
                 || name == "##MaximizedViewport") {
                 continue;
@@ -525,6 +558,8 @@ std::vector<core::ui::RectF> collectOverlayHitRects() {
             hitRects.push_back(core::ui::RectF{win->Pos.x, win->Pos.y, win->Size.x, win->Size.y});
         }
     }
+    std::lock_guard lock(hudMutex);
+    renderedSurfaces = surfaces;
     return hitRects;
 }
 

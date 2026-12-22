@@ -12,6 +12,7 @@ struct NativeUiCallbacks;
 void resetHudOverlay();
 void updateHudOverlay(Playback&, game::SessionState const&);
 void drawHudOverlay(int width, int height, float scale);
+[[nodiscard]] bool isOverlayModalActive() noexcept;
 [[nodiscard]] std::vector<core::ui::RectF> collectOverlayHitRects();
 
 } // namespace playback::platform::android
