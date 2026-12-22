@@ -8,6 +8,7 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/editor/ui/panels/StatusBarText.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
@@ -648,18 +649,29 @@ void drawPreviewTimelineWell(
     }
 
     ImGui::SetCursorPos(wellLocalPos);
-    ImGui::InvisibleButton("##compact-preview-well", {wellW, wellH});
+    bool const clicked    = ImGui::InvisibleButton("##compact-preview-well", {wellW, wellH});
     bool const wellActive = allowInput && ImGui::IsItemActive();
     if (outActive && wellActive) {
         *outActive = true;
     }
 
-    if (!allowInput) {
+    auto const seekAtX = [&](float x) {
+        float const norm = std::clamp((x - trackMinX) / trackW, 0.0f, 1.0f);
+        auto const  tick = std::llround(zoomModel.normToTick(norm, totalTicksF));
+        lastObservedTick = static_cast<int>(std::clamp<int64_t>(tick, 0, totalTicks));
+        panels.timeline.seekTo(ctx, lastObservedTick);
+    };
+    float const  scrollBarBot = wellMax.y - 3.0f * s;
+    float const  scrollBarTop = scrollBarBot - 3.0f * s;
+    ImVec2 const tapPos       = io.MouseClickedPos[ImGuiMouseButton_Left];
+    bool         tapped       = false;
+    if (!allowInput || ctx.gesture.suppressSinglePointer) {
         scrubbingSlider  = false;
         panningScrollbar = false;
-    } else if (!gestureInWell && !ctx.gesture.suppressSinglePointer) {
+    } else if (!gestureInWell) {
         if (ImGui::IsItemActivated()) {
-            if (zoomModel.isZoomed() && io.MousePos.y >= (wellMax.y - 12.0f * s)) {
+            // Keep the scrollbar's touch padding below the largest outlined keyframe diamond.
+            if (zoomModel.isZoomed() && tapPos.y >= scrollBarTop - 2.0f * s) {
                 panningScrollbar      = true;
                 scrubbingSlider       = false;
                 auto const  thumb     = zoomModel.scrollbarThumb(totalTicksF);
@@ -687,7 +699,17 @@ void drawPreviewTimelineWell(
         }
 
         if (scrubbingSlider) {
-            if (wellActive && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            // Wait for the drag threshold so a tap never seeks past a key or pans at a zoomed edge.
+            float const threshold = std::max(io.MouseDragThreshold, ctx.uiMetrics.touchExtraPaddingPx);
+            float const dx        = io.MousePos.x - tapPos.x;
+            float const dy        = io.MousePos.y - tapPos.y;
+            bool const  dragged   = std::max(io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left], dx * dx + dy * dy)
+                                 >= threshold * threshold;
+            if (!wellActive || !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                if (clicked && dragged) seekAtX(io.MousePos.x);
+                tapped          = clicked && !dragged;
+                scrubbingSlider = false;
+            } else if (dragged) {
                 if (zoomModel.isZoomed()) {
                     float const edgeZone = std::min(22.0f * s, trackW * 0.14f);
                     if (io.MousePos.x < trackMinX + edgeZone) {
@@ -700,13 +722,7 @@ void drawPreviewTimelineWell(
                         zoomModel.panByNorm(+strength * 0.55f * io.DeltaTime, totalTicksF);
                     }
                 }
-                float const norm = std::clamp((io.MousePos.x - trackMinX) / trackW, 0.0f, 1.0f);
-                auto const  tick = std::llround(zoomModel.normToTick(norm, totalTicksF));
-                int const   seek = static_cast<int>(std::clamp<int64_t>(tick, 0, totalTicks));
-                panels.timeline.seekTo(ctx, seek);
-                lastObservedTick = seek;
-            } else {
-                scrubbingSlider = false;
+                seekAtX(io.MousePos.x);
             }
         }
     }
@@ -788,6 +804,9 @@ void drawPreviewTimelineWell(
         dl->AddLine({exMax, trackY - endLineHalfH}, {exMax, trackY + endLineHalfH}, exportEndCol, 1.5f * s);
     }
 
+    float const hitRadius      = ctx.uiMetrics.keyframeHitRadiusPx;
+    float       bestDistanceSq = hitRadius * hitRadius;
+    std::optional<state::editing::model::SelectedKeyframe> tappedKey;
     if (auto const& project = ctx.state.project) {
         constexpr ImU32 kPreviewKeyframeCol = IM_COL32(0x4a, 0xde, 0xb0, 0xf2);
         for (auto const& cam : project->cameras) {
@@ -798,6 +817,15 @@ void drawPreviewTimelineWell(
                 if (kx < wellMin.x - 8.0f * s || kx > wellMax.x + 8.0f * s) continue;
                 bool const   atPlayhead = (tick == currentTick);
                 float const  dR         = atPlayhead ? 5.6f * s : 4.2f * s;
+                if (tapped && kx + dR >= wellMin.x && kx - dR <= wellMax.x) {
+                    float const dx         = tapPos.x - kx;
+                    float const dy         = tapPos.y - trackY;
+                    float const distanceSq = dx * dx + dy * dy;
+                    if (distanceSq <= bestDistanceSq) {
+                        bestDistanceSq = distanceSq;
+                        tappedKey      = state::editing::model::SelectedKeyframe{cam.id, tick};
+                    }
+                }
                 ImVec2 const pts[4]{
                     {kx,      trackY - dR},
                     {kx + dR, trackY     },
@@ -816,9 +844,21 @@ void drawPreviewTimelineWell(
         }
     }
 
+    if (tappedKey) {
+        ctx.selection.select(*tappedKey);
+        if (ctx.ui.autoPreviewEnabled) {
+            state::EditorAction preview{state::EditorActionType::SetPreviewCamera};
+            preview.id = tappedKey->trackId;
+            ctx.submitAction(std::move(preview));
+        }
+        panels.timeline.seekTo(ctx, tappedKey->tick);
+        lastObservedTick = tappedKey->tick;
+        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+    } else if (tapped) {
+        seekAtX(tapPos.x);
+    }
+
     // Bottom 3*s viewport pan scrollbar when zoomed.
-    float const scrollBarBot = wellMax.y - 3.0f * s;
-    float const scrollBarTop = scrollBarBot - 3.0f * s;
     if (zoomed) {
         auto const thumb = zoomModel.scrollbarThumb(totalTicksF);
         dl->AddRectFilled(
@@ -1178,26 +1218,37 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     }
     float const s = editor::ui::resolveCompactShellScale(ctx.uiMetrics.scale, safeRect.w, safeRect.h);
 
+    // Redirect selection requests before computing input gates for the underlying timeline.
+    bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    if (ctx.ui.inspectorDrawerOpen) {
+        if (popupOpen || ctx.ui.activeModal != state::editor::EditorModal::None) {
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+        } else if (ctx.ui.inspectorPage == state::editor::InspectorPage::Selection
+                   && status_bar::countSelection(ctx.selection).keyframes > 0) {
+            mMenuModal.openKeyframeInspector(ctx);
+        } else {
+            mMenuModal.resetSubpage();
+            ctx.dispatch(state::editor::actions::OpenCompactMenu{});
+        }
+    }
+
     bool const modalOpen     = ctx.ui.activeModal != state::editor::EditorModal::None;
     bool const tickInputOpen = ctx.ui.tickInput.open;
     bool const exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
     bool const previewActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
                             && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
-                            && !exportActive && !playback::ui::traits().hasDesktopWindow;
-    if (!previewActive || !mTouchSeqInitialized || mPendingPreviewPause != &ctx.vm) {
+                            && !popupOpen && !ImGui::GetIO().WantTextInput && !exportActive
+                            && !playback::ui::traits().hasDesktopWindow;
+    // The root owns pause submission. Keep the returning controls inert through the initiating swipe.
+    if (!previewActive || mPendingPreviewPause != &ctx.vm) {
         mPendingPreviewPause = nullptr;
     }
-    uint64_t const touchSeq    = input::gameTouchDownSeq();
-    bool const     touchActive = input::isGameTouchActive();
-    if (!mTouchSeqInitialized) {
-        mLastGameTouchDownSeq = touchSeq;
-        mTouchSeqInitialized  = true;
-    }
-    bool const newGameTouch = touchSeq != mLastGameTouchDownSeq;
-    mLastGameTouchDownSeq   = touchSeq;
-    if (previewActive && !mPendingPreviewPause && !mPreviewTakeoverNoInputs
-        && (newGameTouch || touchActive)) {
-        ctx.submitAction({state::EditorActionType::TogglePause});
+    uint64_t const touchSeq     = input::gameTouchDownSeq();
+    bool const     touchActive  = input::isGameTouchActive();
+    bool const     newGameTouch = mTouchSeqInitialized ? touchSeq != mLastGameTouchDownSeq : touchActive;
+    mTouchSeqInitialized        = true;
+    mLastGameTouchDownSeq       = touchSeq;
+    if (newGameTouch && previewActive) {
         mPendingPreviewPause     = &ctx.vm;
         mPreviewTakeoverNoInputs = true;
     }
@@ -1225,16 +1276,11 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     ImGui::End();
     ImGui::PopStyleVar(3);
 
-    // 2. Mutual exclusivity & external drawer redirect.
-    if (ctx.ui.inspectorDrawerOpen) {
-        ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
-        ctx.dispatch(state::editor::actions::OpenCompactMenu{});
-    }
+    // 2. Mutual exclusivity.
     if (ctx.ui.compactTimelineExpanded != mPrevTimelineExpanded) {
         mMultiTrackOpen = ctx.ui.compactTimelineExpanded;
     }
 
-    bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     bool const timelineHidden = ctx.ui.compactTimelineHidden;
 
     if (previewHidingChrome || timelineHidden) {
@@ -1473,7 +1519,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             wellH,
             currentTick,
             totalTicks,
-            !popupOpen,
+            !popupOpen && !mPreviewTakeoverNoInputs,
             s,
             mPreviewZoom,
             mScrubbingSlider,
@@ -1755,7 +1801,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         );
         panels.timeline.draw(
             ctx,
-            !popupOpen,
+            !popupOpen && !mPreviewTakeoverNoInputs,
             TimelinePanel::DisplayOptions{.compactSheetMode = true, .hideTopToolbar = true, .hideToolStrip = true}
         );
         ImGui::EndChild();

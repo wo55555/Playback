@@ -21,6 +21,18 @@ constexpr uint32_t kMaxNativeSyncFrames = 6u;
 // A seek can start and finish between renders of the active preview timeline.
 std::atomic<uint64_t> gPreviewSeekFinishCount{};
 
+bool samePosition(LivePose const& a, ReplayCameraController::FreeCameraPose const& b) noexcept {
+    return std::fabs(a.x - b.x) <= 0.05f && std::fabs(a.y - b.y) <= 0.05f && std::fabs(a.z - b.z) <= 0.05f;
+}
+
+template <typename Pose>
+bool sameRotation(LivePose const& a, Pose const& b) noexcept {
+    auto const close = [](float delta) noexcept {
+        return std::isfinite(delta) && std::fabs(camera::wrapDegrees180(delta)) <= 0.5f;
+    };
+    return close(a.yaw - b.yaw) && close(a.pitch - b.pitch);
+}
+
 template <typename Pose>
 bool posesClose(Pose const& a, keyframe::CameraRenderState const& b) noexcept {
     return sameCameraView(a, b) && std::fabs(a.fov - b.fov) <= 0.5f;
@@ -75,9 +87,16 @@ void ReplayCameraController::notifyOverrideClearFailed() noexcept {
 }
 
 void ReplayCameraController::requestNativePoseSync() noexcept {
-    mPreviewParkPending      = false;
+    resetPreviewPark();
     mPendingNativeSyncFrames = kMaxNativeSyncFrames;
     mPendingNativeSyncPushed = false;
+}
+
+void ReplayCameraController::resetPreviewPark() noexcept {
+    mPreviewParkPending = false;
+    mParkPosArrived     = false;
+    mParkHoldFrames     = 0;
+    mParkWaitLivePose.reset();
 }
 
 void ReplayCameraController::clearPausedPreview() noexcept {
@@ -88,8 +107,8 @@ void ReplayCameraController::clearPausedPreview() noexcept {
     if (mPreviewParkPending) {
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
-        mPreviewParkPending      = false;
     }
+    resetPreviewPark();
 }
 
 uint64_t ReplayCameraController::previewSeekFinishCount() noexcept {
@@ -479,7 +498,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             if (!mWasApplyingOverride && livePose.valid && posesClose(livePose, cameraToApply)) {
                 mPendingNativeSyncFrames = 0;
                 mPendingNativeSyncPushed = false;
-                mPreviewParkPending      = false;
+                resetPreviewPark();
             } else {
                 parkObserver(*mPausedAppliedPose);
                 mPreviewParkPending = true;
@@ -496,14 +515,46 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
 
     if (nativeFreeControl) {
         // A preview can already display the park target while the player is still elsewhere.
-        bool const nativePose = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
-        bool const arrived = !in.observerSyncPending && nativePose && livePose.valid
-                          && sameCameraView(livePose, mFreePose);
+        bool const nativePose    = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
+        bool const canCompare    = !in.observerSyncPending && nativePose && livePose.valid;
+        bool const posArrived    = canCompare && samePosition(livePose, mFreePose);
+        bool const rotArrived    = canCompare && sameRotation(livePose, mFreePose);
+        bool const hadPosArrived = mParkPosArrived;
+        if (posArrived) mParkPosArrived = true;
+
+        // Position and rotation can land on different frames. Ignore drift until the position has landed.
+        bool const walkedAwayAfterArrival = mPreviewParkPending && canCompare && hadPosArrived && !posArrived;
+        // Interpolation on one axis must not hide a turn away on the other.
+        bool rotatedAwayDuringPark = false;
+        if (mPreviewParkPending && canCompare && mParkWaitLivePose.has_value()) {
+            auto const& prev = *mParkWaitLivePose;
+            bool const finiteRot = std::isfinite(livePose.yaw) && std::isfinite(livePose.pitch)
+                                && std::isfinite(prev.yaw) && std::isfinite(prev.pitch)
+                                && std::isfinite(mFreePose.yaw) && std::isfinite(mFreePose.pitch);
+            if (finiteRot) {
+                float const yawStep     = std::fabs(camera::wrapDegrees180(livePose.yaw - prev.yaw));
+                float const curYawDist  = std::fabs(camera::wrapDegrees180(livePose.yaw - mFreePose.yaw));
+                float const prevYawDist = std::fabs(camera::wrapDegrees180(prev.yaw - mFreePose.yaw));
+                bool const yawTurnedAway = yawStep > 0.5f && curYawDist > 0.5f && !(curYawDist + 0.25f < prevYawDist);
+
+                float const pitchStep     = std::fabs(livePose.pitch - prev.pitch);
+                float const curPitchDist  = std::fabs(livePose.pitch - mFreePose.pitch);
+                float const prevPitchDist = std::fabs(prev.pitch - mFreePose.pitch);
+                bool const pitchTurnedAway = pitchStep > 0.5f && curPitchDist > 0.5f
+                                          && !(curPitchDist + 0.25f < prevPitchDist);
+                rotatedAwayDuringPark = yawTurnedAway || pitchTurnedAway;
+            }
+        }
+        bool const arrived = (posArrived && rotArrived) || walkedAwayAfterArrival || rotatedAwayDuringPark;
         if (arrived && (mPreviewParkPending || mPendingNativeSyncPushed)) mPendingNativeSyncFrames = 0;
 
-        // Only a missing readout can time out a preview park. A stale pose is evidence we must keep waiting.
-        bool const holdPark = mPreviewParkPending && !arrived
+        if (mPreviewParkPending && canCompare) mParkWaitLivePose = livePose;
+        else mParkWaitLivePose.reset();
+
+        // A blocked move can leave a valid but unreachable target indefinitely.
+        bool const holdPark = mPreviewParkPending && !arrived && mParkHoldFrames < kMaxParkHoldFrames
                            && (livePose.valid || in.observerSyncPending || !mPendingNativeSyncPushed);
+        if (holdPark) ++mParkHoldFrames;
         if (mPendingNativeSyncFrames > 0 || holdPark) {
             if (mPendingNativeSyncFrames > 0) --mPendingNativeSyncFrames;
             mPendingNativeSyncPushed = true;
@@ -527,7 +578,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             mWasApplyingOverride = true;
             cameraToApply        = mLastAppliedPose;
         } else {
-            mPreviewParkPending      = false;
+            resetPreviewPark();
             mPendingNativeSyncPushed = false;
             if (mWasApplyingOverride || mPendingClearOverride) {
                 out.clearOverride = true;

@@ -6,6 +6,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/editor/input/EditorInput.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/utils/Log.h"
@@ -449,11 +450,20 @@ void AndroidGameRuntime::clearCameraOverride(game::Context* context) {
     auto* const    ci = mClientInstance.load(std::memory_order_acquire);
     Vec3Data const eye{ov.x, ov.y, ov.z};
     bool const scoped = observerRenderScoped();
-    bool const parked = !scoped && observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw);
-    bool const relocated = !parked && parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw);
-    if (relocated) markLivePosePendingNativeRefresh();
-    if (!parked && resetMovementCorrection()) return;
-    resetTurnTrackingState();
+    if (!scoped && observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) return;
+    if (editor::input::isGameTouchActive()) {
+        if (scoped) {
+            // Let the render scope restore the player's saved live pose.
+            resetTurnTrackingState();
+        } else if (!resetMovementCorrection()) {
+            if (auto const components = observerComponents(ci, mDetourAnchors, true))
+                stopObserverInterpolation(components->player, mDetourAnchors);
+            resetTurnTrackingState();
+        }
+        return;
+    }
+    if (parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) markLivePosePendingNativeRefresh();
+    if (!resetMovementCorrection()) resetTurnTrackingState();
 }
 
 bool AndroidGameRuntime::setCameraRenderEnabled(bool enable) {

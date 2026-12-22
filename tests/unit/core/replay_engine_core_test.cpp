@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -876,6 +877,165 @@ TEST(ReplayCameraControllerTest, PlayingPreviewAppliesContinuouslyAndPausingRele
     EXPECT_TRUE(f.frame().clearOverride);
     f.live.yaw += 30.0f;
     EXPECT_FALSE(f.frame().applyOverride);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkIgnoresPreArrivalPositionalJitterAndPosFirstStaleRotation) {
+    PreviewCameraFrames f;
+    f.publish();
+    auto target = f.cam.captureClientCamera(std::nullopt, f.live).toRenderState();
+    target.x += 20.0f;
+    target.yaw += 15.0f;
+    f.preview = {true, target};
+    ASSERT_TRUE(f.frame().applyOverride);
+
+    f.live.x += 0.08f;
+    auto const jitter = f.frame();
+    EXPECT_TRUE(jitter.applyOverride);
+    EXPECT_FALSE(jitter.clearOverride);
+
+    f.live.x = target.x;
+    auto const positionOnly = f.frame();
+    EXPECT_TRUE(positionOnly.applyOverride);
+    EXPECT_FALSE(positionOnly.clearOverride);
+
+    f.live.yaw = target.yaw;
+    auto const arrived = f.frame();
+    EXPECT_TRUE(arrived.clearOverride);
+    EXPECT_FALSE(arrived.applyOverride);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkHoldsWhileRotationConvergesTowardTarget) {
+    // After reaching 10 degrees, either arrive at the target or turn back toward the starting yaw.
+    for (float const finalYaw : {15.0f, 5.0f}) {
+        PreviewCameraFrames f;
+        f.publish();
+        f.live.yaw = 0.0f;
+        auto target = f.cam.captureClientCamera(std::nullopt, f.live).toRenderState();
+        target.yaw = 15.0f;
+        f.preview  = {true, target};
+        for (float const yaw : {0.0f, 5.0f, 10.0f}) {
+            f.live.yaw = yaw;
+            auto const waiting = f.frame();
+            EXPECT_TRUE(waiting.applyOverride);
+            EXPECT_FALSE(waiting.clearOverride);
+            EXPECT_FLOAT_EQ(waiting.yaw, target.yaw);
+        }
+        f.live.yaw = finalYaw;
+        auto const released = f.frame();
+        EXPECT_TRUE(released.clearOverride);
+        EXPECT_FALSE(released.applyOverride);
+        EXPECT_FLOAT_EQ(f.cam.freeCamera().yaw, finalYaw);
+    }
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkReleasesOnlyForFinitePitchTurnWhileYawConverges) {
+    for (float const pitch : {3.0f, std::numeric_limits<float>::infinity()}) {
+        PreviewCameraFrames f;
+        f.publish();
+        f.live.yaw   = 0.0f;
+        f.live.pitch = 0.0f;
+        auto target = f.cam.captureClientCamera(std::nullopt, f.live).toRenderState();
+        target.yaw = 15.0f;
+        f.preview  = {true, target};
+        ASSERT_TRUE(f.frame().applyOverride);
+
+        f.live.yaw   = 5.0f;
+        f.live.pitch = pitch;
+        auto const result = f.frame();
+        EXPECT_EQ(result.clearOverride, std::isfinite(pitch));
+        EXPECT_EQ(result.applyOverride, !std::isfinite(pitch));
+    }
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkWaitsForSamePositionYawChangeAfterSyncPushesEnd) {
+    PreviewCameraFrames f;
+    f.publish();
+    auto target = f.cam.captureClientCamera(std::nullopt, f.live).toRenderState();
+    target.yaw += 15.0f;
+    f.preview = {true, target};
+    for (int i = 0; i < 10; ++i) {
+        auto const waiting = f.frame();
+        EXPECT_TRUE(waiting.applyOverride);
+        EXPECT_FALSE(waiting.clearOverride);
+        EXPECT_FLOAT_EQ(waiting.yaw, target.yaw);
+    }
+    f.live.yaw = target.yaw;
+    auto const arrived = f.frame();
+    EXPECT_TRUE(arrived.clearOverride);
+    EXPECT_FALSE(arrived.applyOverride);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkWaitsForPositionWhenRotationArrivesFirst) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.live.x += 20.0f;
+    f.live.yaw += 15.0f;
+    auto const target = f.frame();
+    ASSERT_TRUE(target.applyOverride);
+    f.live.yaw = target.yaw;
+    auto const waiting = f.frame();
+    EXPECT_TRUE(waiting.applyOverride);
+    EXPECT_FALSE(waiting.clearOverride);
+    f.live.x = target.x;
+    EXPECT_TRUE(f.frame().clearOverride);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkReleasesWhenUserWalksAwayWhileWaitingForRotation) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.live.yaw += 15.0f;
+    ASSERT_TRUE(f.frame().applyOverride);
+    f.live.x += 1.0f;
+    auto const released = f.frame();
+    EXPECT_TRUE(released.clearOverride);
+    EXPECT_FALSE(released.applyOverride);
+    EXPECT_FLOAT_EQ(f.cam.freeCamera().x, f.live.x);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkReleasesWhenUserTurnsDuringTakeover) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.input.isPaused  = false;
+    auto const target = f.frame();
+    ASSERT_TRUE(target.applyOverride);
+    f.cam.parkPlayingPreviewOnPause();
+    f.input.isPaused = true;
+    f.live.x         = target.x;
+    f.live.y         = target.y;
+    f.live.z         = target.z;
+    f.live.yaw       = target.yaw + 8.0f;
+    auto const park  = f.frame();
+    EXPECT_TRUE(park.applyOverride);
+    EXPECT_FALSE(park.clearOverride);
+
+    f.live.yaw          = target.yaw + 18.0f;
+    auto const released = f.frame();
+    EXPECT_TRUE(released.clearOverride);
+    EXPECT_FALSE(released.applyOverride);
+    EXPECT_FLOAT_EQ(f.cam.freeCamera().yaw, f.live.yaw);
+    f.live.yaw += 5.0f;
+    auto const next = f.frame();
+    EXPECT_FALSE(next.applyOverride);
+    EXPECT_FALSE(next.clearOverride);
+    EXPECT_FLOAT_EQ(f.cam.freeCamera().yaw, f.live.yaw);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkNeverDeadlocksForeverOnUnreachablePose) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.live.x += 20.0f;
+    for (int i = 0; i < 30; ++i) {
+        auto const waiting = f.frame();
+        EXPECT_TRUE(waiting.applyOverride);
+        EXPECT_FALSE(waiting.clearOverride);
+    }
+    auto const released = f.frame();
+    EXPECT_TRUE(released.clearOverride);
+    EXPECT_FALSE(released.applyOverride);
+    EXPECT_FLOAT_EQ(f.cam.freeCamera().x, f.live.x);
+    auto const next = f.frame();
+    EXPECT_FALSE(next.applyOverride);
+    EXPECT_FALSE(next.clearOverride);
 }
 
 TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) {

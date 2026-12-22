@@ -424,7 +424,6 @@ bool TimelinePanel::addKeyframeAtPlayhead(EditorFrameContext const& ctx) {
         action.speedValue = sampled;
         ctx.submitAction(std::move(action));
         queueSpeedKeyframeSelection(tick);
-        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         return true;
     }
     if (project && (ctx.selection.isFreezeTrackSelected() || ctx.selection.selectedFreezeKeyframe().has_value())) {
@@ -478,17 +477,13 @@ bool TimelinePanel::addKeyframeAtPlayhead(EditorFrameContext const& ctx) {
     }
     ctx.submitAction(std::move(action));
     queueCameraKeyframeSelection(std::move(cameraId), tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
 bool TimelinePanel::addCameraKeyframeAtPlayhead(EditorFrameContext const& ctx) {
     if (!addCameraKeyframeBlockedReason(ctx).empty()) return false;
-    int const tick = std::clamp(
-        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
-        0,
-        std::max(0, ctx.state.totalTicks)
-    );
+    int const tick = displayTick(ctx);
+    flushDebouncedSeek(ctx);
     auto         target = state::editing::ClipOps::resolveCameraKeyframeTarget(*ctx.state.project, ctx.selection, tick);
     EditorAction action{EditorActionType::AddCameraKeyframe};
     action.id   = target.cameraId;
@@ -499,7 +494,6 @@ bool TimelinePanel::addCameraKeyframeAtPlayhead(EditorFrameContext const& ctx) {
     }
     ctx.submitAction(std::move(action));
     queueCameraKeyframeSelection(std::move(target.cameraId), tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
@@ -721,7 +715,6 @@ bool TimelinePanel::pasteKeyframes(EditorFrameContext const& ctx, int anchorTick
     action.keyframeRefs = std::move(refs);
     ctx.submitAction(std::move(action));
     queueKeyframeSelection(std::move(landed));
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
@@ -760,7 +753,6 @@ bool TimelinePanel::addFreezeKeyframeAt(EditorFrameContext const& ctx, int tick)
     action.kind  = 0;
     ctx.submitAction(std::move(action));
     queueFreezeKeyframeSelection(tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
@@ -775,7 +767,6 @@ bool TimelinePanel::addTimelapseKeyframeAt(EditorFrameContext const& ctx, int ti
     action.secondaryTick = suggested;
     ctx.submitAction(std::move(action));
     queueTimelapseKeyframeSelection(tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
@@ -804,7 +795,6 @@ bool TimelinePanel::addTimeOfDayKeyframeAt(EditorFrameContext const& ctx, int ti
     action.kind          = static_cast<int>(state::editing::model::CameraInterpolationType::Linear);
     ctx.submitAction(std::move(action));
     queueTimeOfDayKeyframeSelection(tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
@@ -834,7 +824,6 @@ bool TimelinePanel::addWeatherKeyframeAt(EditorFrameContext const& ctx, int tick
     action.kind = static_cast<int>(weather);
     ctx.submitAction(std::move(action));
     queueWeatherKeyframeSelection(tick);
-    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 

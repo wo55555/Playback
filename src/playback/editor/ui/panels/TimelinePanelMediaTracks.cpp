@@ -483,12 +483,13 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                    && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredKeyTick;
+            bool const draggable = !camera.locked && camera.enabled;
             if (ImGui::GetIO().KeyCtrl && !camera.locked) {
                 ctx.selection.toggleKeyframe({camera.id, keyTick});
                 if (ctx.selection.hasSelection()) {
                     ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
-            } else if (hoveredKeySelected && ctx.selection.keyframeCount() > 1) {
+            } else if (hoveredKeySelected && ctx.selection.keyframeCount() > 1 && draggable) {
                 // Grabbing a member of the set moves the set; a click without movement narrows to this key.
                 mGroupDrag                   = true;
                 mGroupDragDelta              = 0;
@@ -499,13 +500,15 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 mDraggingKeyframeMoved       = false;
             } else {
                 ctx.selection.select(state::editing::model::SelectedKeyframe{camera.id, keyTick});
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                if (!draggable || (!layout.compactSheetMode && !ctx.uiMetrics.isTouch())) {
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                }
                 if (ctx.ui.autoPreviewEnabled) {
                     EditorAction previewAction{EditorActionType::SetPreviewCamera};
                     previewAction.id = camera.id;
                     ctx.submitAction(std::move(previewAction));
                 }
-                if (camera.locked || !camera.enabled) {
+                if (!draggable) {
                     submitSeek(ctx, keyTick);
                 } else {
                     mDraggingKeyframeCameraId    = camera.id;
@@ -1065,7 +1068,6 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 action.tick = *penPreviewTick;
                 ctx.submitAction(std::move(action));
                 queueCameraKeyframeSelection(camera.id, *penPreviewTick);
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
         }
     } else if (mouseInRow && !overAnyKeyOnRow && penMode && !clickConsumed

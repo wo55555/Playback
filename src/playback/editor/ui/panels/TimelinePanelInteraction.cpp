@@ -262,6 +262,33 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
     bool const  allowInput = pass.allowInput;
     bool const  shiftSnap  = pass.shiftSnap;
 
+    bool const touch = layout.compactSheetMode || ctx.uiMetrics.isTouch();
+    // Effect rows request focus on press. Keep a closed drawer closed for adds and possible drags.
+    if (allowInput && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && ctx.ui.inspectorDrawerOpen
+        && ctx.layoutSolution.inspectorPresentation == core::ui::SurfacePresentation::Hidden) {
+        bool const addingSpeed = mPendingSpeedKeyframeSelection
+                              && !project->speedTrack.keysByTick.contains(*mPendingSpeedKeyframeSelection);
+        bool const effectDrag = mDraggingSpeedKeyframeOriginTick >= 0 || mDraggingFreezeKeyframeOriginTick >= 0
+                             || mDraggingTimelapseKeyframeOriginTick >= 0 || mDraggingTimeOfDayKeyframeOriginTick >= 0
+                             || mDraggingWeatherKeyframeOriginTick >= 0;
+        if (addingSpeed || (touch && effectDrag)) ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+    }
+
+    auto const& io             = ImGui::GetIO();
+    float const touchThreshold = std::max(io.MouseDragThreshold, ctx.uiMetrics.touchExtraPaddingPx);
+    auto const  keyframeMoved  = [&](float startX, float desktopThreshold) {
+        float const dx = std::abs(pass.mouse.x - startX);
+        return dx > 0.0f && dx >= (touch ? touchThreshold : desktopThreshold);
+    };
+    auto const clickKeyframe = [&](int tick, bool group = false) {
+        if (touch) {
+            if (!ImGui::IsMouseReleased(ImGuiMouseButton_Left) || ctx.gesture.suppressSinglePointer) return;
+            if (io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >= touchThreshold * touchThreshold) return;
+        }
+        submitSeek(ctx, tick);
+        if (touch || group) ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+    };
+
     auto boundedKeyframeTick = [&](int tick) {
         auto const camera =
             std::ranges::find(project->cameras, mDraggingKeyframeCameraId, &state::editing::model::CameraEntity::id);
@@ -286,7 +313,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
     };
 
     if (allowInput && mGroupDrag) {
-        if (ImGui::GetMousePos().x != mDraggingKeyframeStartMouseX) mDraggingKeyframeMoved = true;
+        if (keyframeMoved(mDraggingKeyframeStartMouseX, 0.0f)) mDraggingKeyframeMoved = true;
         auto const& keys  = ctx.selection.keyframes();
         int         delta = 0;
         if (mDraggingKeyframeMoved && !keys.empty()) {
@@ -331,8 +358,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                 ctx.selection.select(
                     state::editing::model::SelectedKeyframe{mDraggingKeyframeCameraId, mDraggingKeyframeStartTick}
                 );
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
-                submitSeek(ctx, mDraggingKeyframeStartTick);
+                clickKeyframe(mDraggingKeyframeStartTick, true);
             }
             mGroupDrag      = false;
             mGroupDragDelta = 0;
@@ -341,8 +367,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingKeyframeMoved     = false;
         }
     } else if (allowInput && !mDraggingKeyframeCameraId.empty()) {
-        // Any horizontal movement latches into a drag, so a plain click only seeks.
-        if (ImGui::GetMousePos().x != mDraggingKeyframeStartMouseX) mDraggingKeyframeMoved = true;
+        if (keyframeMoved(mDraggingKeyframeStartMouseX, 0.0f)) mDraggingKeyframeMoved = true;
         int const candidateTick = mDraggingKeyframeMoved
                                     ? boundedKeyframeTick(dragTarget([&](std::string const& id, int tick) {
                                           return id == mDraggingKeyframeCameraId && tick == mDraggingKeyframeStartTick;
@@ -369,7 +394,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     });
                 }
             } else {
-                submitSeek(ctx, mDraggingKeyframeStartTick);
+                clickKeyframe(mDraggingKeyframeStartTick);
             }
             mDraggingKeyframeCameraId.clear();
             mDraggingKeyframeStartTick = -1;
@@ -384,7 +409,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingSpeedKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingSpeedKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingSpeedKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingSpeedKeyframeMoved = true;
             }
             int minimum = 0;
@@ -430,7 +455,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                         queueSpeedKeyframeSelection(candidateTick);
                     }
                 } else {
-                    submitSeek(ctx, mDraggingSpeedKeyframeOriginTick);
+                    clickKeyframe(mDraggingSpeedKeyframeOriginTick);
                 }
                 mDraggingSpeedKeyframeOriginTick = -1;
                 mDraggingSpeedKeyframeTick       = -1;
@@ -446,7 +471,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingFreezeKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingFreezeKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingFreezeKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingFreezeKeyframeMoved = true;
             }
             int minimum = 0;
@@ -493,7 +518,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                         queueFreezeKeyframeSelection(candidateTick);
                     }
                 } else {
-                    submitSeek(ctx, mDraggingFreezeKeyframeOriginTick);
+                    clickKeyframe(mDraggingFreezeKeyframeOriginTick);
                 }
                 mDraggingFreezeKeyframeOriginTick = -1;
                 mDraggingFreezeKeyframeTick       = -1;
@@ -509,7 +534,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingTimelapseKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingTimelapseKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingTimelapseKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingTimelapseKeyframeMoved = true;
             }
             int minimum = 0;
@@ -557,7 +582,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                         queueTimelapseKeyframeSelection(candidateTick);
                     }
                 } else {
-                    submitSeek(ctx, mDraggingTimelapseKeyframeOriginTick);
+                    clickKeyframe(mDraggingTimelapseKeyframeOriginTick);
                 }
                 mDraggingTimelapseKeyframeOriginTick = -1;
                 mDraggingTimelapseKeyframeTick       = -1;
@@ -575,7 +600,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingTimeOfDayKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingTimeOfDayKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingTimeOfDayKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingTimeOfDayKeyframeMoved = true;
             }
             int delta = 0;
@@ -632,8 +657,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     queueTimeOfDayKeyframesSelection(std::move(moved));
                 } else if (!mDraggingTimeOfDayKeyframeMoved) {
                     ctx.selection.selectTimeOfDayKeyframe(mDraggingTimeOfDayKeyframeOriginTick);
-                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
-                    submitSeek(ctx, mDraggingTimeOfDayKeyframeOriginTick);
+                    clickKeyframe(mDraggingTimeOfDayKeyframeOriginTick, true);
                 }
                 mTimeOfDayGroupDrag                  = false;
                 mTimeOfDayGroupDragDelta             = 0;
@@ -651,7 +675,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingTimeOfDayKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingTimeOfDayKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingTimeOfDayKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingTimeOfDayKeyframeMoved = true;
             }
             int minimum = 0;
@@ -702,7 +726,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                         queueTimeOfDayKeyframeSelection(candidateTick);
                     }
                 } else {
-                    submitSeek(ctx, mDraggingTimeOfDayKeyframeOriginTick);
+                    clickKeyframe(mDraggingTimeOfDayKeyframeOriginTick);
                 }
                 mDraggingTimeOfDayKeyframeOriginTick = -1;
                 mDraggingTimeOfDayKeyframeTick       = -1;
@@ -720,7 +744,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingWeatherKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingWeatherKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingWeatherKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingWeatherKeyframeMoved = true;
             }
             int delta = 0;
@@ -778,8 +802,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     queueWeatherKeyframesSelection(std::move(moved));
                 } else if (!mDraggingWeatherKeyframeMoved) {
                     ctx.selection.selectWeatherKeyframe(mDraggingWeatherKeyframeOriginTick);
-                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
-                    submitSeek(ctx, mDraggingWeatherKeyframeOriginTick);
+                    clickKeyframe(mDraggingWeatherKeyframeOriginTick, true);
                 }
                 mWeatherGroupDrag                  = false;
                 mWeatherGroupDragDelta             = 0;
@@ -797,7 +820,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
             mDraggingWeatherKeyframeMoved      = false;
         } else {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (std::abs(ImGui::GetMousePos().x - mDraggingWeatherKeyframeStartMouseX) >= 2.0f * metrics::scale()) {
+            if (keyframeMoved(mDraggingWeatherKeyframeStartMouseX, 2.0f * metrics::scale())) {
                 mDraggingWeatherKeyframeMoved = true;
             }
             int minimum = 0;
@@ -848,7 +871,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                         queueWeatherKeyframeSelection(candidateTick);
                     }
                 } else {
-                    submitSeek(ctx, mDraggingWeatherKeyframeOriginTick);
+                    clickKeyframe(mDraggingWeatherKeyframeOriginTick);
                 }
                 mDraggingWeatherKeyframeOriginTick = -1;
                 mDraggingWeatherKeyframeTick       = -1;
@@ -1149,7 +1172,6 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                 action.tick = mPenPendingTick;
                 ctx.submitAction(std::move(action));
                 queueCameraKeyframeSelection(mBoxClickCameraId, mPenPendingTick);
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (!mBoxClickClipId.empty()) {
                 submitSeek(ctx, std::clamp(scale.tickAt(mBoxStart.x), 0, state.totalTicks));
             } else if (mBoxAdditive) {

@@ -224,20 +224,26 @@ void EditorController::tick(bool hudVisible) {
         }
         switch (action.type) {
         case EditorActionType::TogglePause:
-            if (mResumePlaybackAfterSeek && session.isSeekPending()) {
+        case EditorActionType::SetPaused: {
+            bool const paused        = session.isPaused();
+            bool const seeking       = session.isSeekPending();
+            bool const resumePending = mResumePlaybackAfterSeek && seeking;
+            bool const pause = action.type == EditorActionType::SetPaused ? action.value : (!paused || resumePending);
+            if (pause) {
                 mResumePlaybackAfterSeek = false;
-                (void)session.setPaused(true);
-            } else if (session.isPaused() && session.isSeekPending()) {
+                if (!paused || resumePending) (void)session.setPaused(true);
+            } else if (paused && seeking) {
                 mResumePlaybackAfterSeek = true;
-            } else {
+            } else if (paused) {
                 mResumePlaybackAfterSeek = false;
-                if (session.isPaused() && mPreviewFreeView) {
+                if (mPreviewFreeView) {
                     mPreviewFreeView = false;
                     publishCameraTimeline();
                 }
-                (void)session.setPaused(!session.isPaused());
+                (void)session.setPaused(false);
             }
             break;
+        }
         case EditorActionType::Seek:
             mResumePlaybackAfterSeek = false;
             session.requestSeek(action.tick);

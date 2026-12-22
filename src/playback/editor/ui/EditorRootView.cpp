@@ -12,7 +12,6 @@
 #include "playback/editor/ui/shells/EditorShellPanels.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 #include "playback/ui/HostUi.h"
 
@@ -37,6 +36,14 @@ constexpr float kExitHoldDuration      = 0.8f;
 constexpr float kExitHoldFeedbackDelay = 0.12f;
 
 thread_local EditorRootView const* gCapturedView = nullptr;
+
+struct PreviewTouchTakeover {
+    state::editor::EditorViewModel const* vm{};
+    std::uint64_t                        lastTakeoverTouchSeq{};
+    bool                                 pendingTakeoverUntilPaused{};
+};
+
+thread_local PreviewTouchTakeover gPreviewTouch;
 
 [[nodiscard]] bool usesOverlayInspectorDrawer(core::ui::LayoutClass layoutClass) noexcept {
     return layoutClass == core::ui::LayoutClass::Medium || layoutClass == core::ui::LayoutClass::Compact;
@@ -114,6 +121,7 @@ void EditorRootView::initializeInput() { input::KeyMap::initialize(); }
 
 void EditorRootView::resetVisualState() {
     if (gCapturedView == this) gCapturedView = nullptr;
+    gPreviewTouch = {};
     mViewportPanel.clearCameraPath();
     resetExportClock();
     mExportModeWasActive   = false;
@@ -212,6 +220,7 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     if (captured || wasCaptured) gCapturedView = captured ? this : nullptr;
 
     if (!domain.editorVisible && !exportActive) {
+        if (gPreviewTouch.vm == &vm) gPreviewTouch = {};
         EditorFrameContext const flushCtx{
             vm,
             ui,
@@ -234,6 +243,7 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     }
 
     if (ui.activeReplayPath != mLastActiveReplayPath) {
+        if (gPreviewTouch.vm == &vm) gPreviewTouch = {};
         mViewportPanel.clearCameraPath();
         mTimelinePanel.setViewPreferences(ui.trackListWidthRatio, ui.timelineZoomScale, ui.timelineHorizontalScroll);
         mLastActiveReplayPath = ui.activeReplayPath;
@@ -294,8 +304,24 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         currentGestureOutput(),
     };
 
-    if (captured && !wasCaptured && !exportActive && !ctx.state.paused && ctx.ui.autoPreviewEnabled
-        && !ctx.state.previewFreeView && keyframe::wasPreviewCameraApplied()) {
+    bool const previewCameraActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
+                                  && keyframe::wasPreviewCameraApplied();
+    bool pauseForTouchTakeover = false;
+    if (!playback::ui::traits().hasDesktopWindow) {
+        auto const touchSeq = input::gameTouchDownSeq();
+        bool const newTouch = gPreviewTouch.vm == &vm ? touchSeq != gPreviewTouch.lastTakeoverTouchSeq
+                                                       : input::isGameTouchActive();
+        if (gPreviewTouch.vm != &vm || ctx.state.paused) gPreviewTouch.pendingTakeoverUntilPaused = false;
+        // Consume even blocked touches; a held finger must not pause a later playback session.
+        gPreviewTouch.vm                   = &vm;
+        gPreviewTouch.lastTakeoverTouchSeq = touchSeq;
+        if (newTouch && !gPreviewTouch.pendingTakeoverUntilPaused && previewCameraActive && domain.editorVisible
+            && !exportActive && ui.mode != state::editor::EditorWorkspaceMode::Render && !layoutIn.modalOpen
+            && !layoutIn.tickInputOpen && !popupOrTextOpen) {
+            gPreviewTouch.pendingTakeoverUntilPaused = true;
+            pauseForTouchTakeover                    = true;
+        }
+    } else if (captured && !wasCaptured && !exportActive && previewCameraActive) {
         ctx.submitAction({state::EditorActionType::TogglePause});
     }
 
@@ -317,23 +343,9 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
             mTimelinePanel.flushDebouncedSeek(ctx);
             (void)mTimelinePanel.addKeyframeAtPlayhead(ctx);
             break;
-        case Kind::AddCameraKeyframeAtPlayhead: {
-            if (!mTimelinePanel.addCameraKeyframeBlockedReason(ctx).empty()) break;
-            int const tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, ctx.state.totalTicks));
-            mTimelinePanel.flushDebouncedSeek(ctx);
-            auto target = state::editing::ClipOps::resolveCameraKeyframeTarget(*ctx.state.project, ctx.selection, tick);
-            state::EditorAction action{state::EditorActionType::AddCameraKeyframe};
-            action.id   = target.cameraId;
-            action.tick = tick;
-            if (ctx.ui.shortcutKeyframeLensMode == state::editor::ShortcutKeyframeLensMode::FreeCamera) {
-                action.value = true;
-                action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
-            }
-            ctx.submitAction(std::move(action));
-            mTimelinePanel.queueCameraKeyframeSelection(std::move(target.cameraId), tick);
-            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+        case Kind::AddCameraKeyframeAtPlayhead:
+            (void)mTimelinePanel.addCameraKeyframeAtPlayhead(ctx);
             break;
-        }
         case Kind::SelectAllKeyframes:
             (void)mTimelinePanel.selectAllKeyframes(ctx);
             break;
@@ -426,7 +438,13 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         if (isCompact) {
             mCompactTouchShell.draw(panels, ctx);
         } else {
+            auto const previousPage = ui.inspectorPage;
             mDesktopShell.draw(panels, ctx);
+            // Medium auto-opens on page changes. A deferred press must leave its closed drawer unchanged.
+            if (usesDrawer && !layoutIn.inspectorOpen && !ui.inspectorDrawerOpen && previousPage != ui.inspectorPage
+                && ui.inspectorPage == state::editor::InspectorPage::Selection) {
+                vm.dispatch(state::editor::actions::SetInspectorPage{previousPage});
+            }
         }
 
         mModalHost.draw(
@@ -504,6 +522,13 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     if (!exportActive) {
         handleKeyboardShortcuts(ctx);
         updateFollowExitTap(ctx);
+    }
+    // Submit last so a transport button or shortcut in this frame cannot undo the takeover.
+    if (pauseForTouchTakeover) {
+        state::EditorAction action{};
+        action.type  = state::EditorActionType::SetPaused;
+        action.value = true;
+        ctx.submitAction(std::move(action));
     }
 }
 

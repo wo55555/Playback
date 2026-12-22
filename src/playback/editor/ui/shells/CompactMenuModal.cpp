@@ -8,6 +8,7 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/editor/ui/panels/DetailsPanel.h"
+#include "playback/editor/ui/panels/StatusBarText.h"
 #include "playback/editor/ui/shells/EditorShellPanels.h"
 #include "playback/exporting/ExportTypes.h"
 
@@ -164,6 +165,11 @@ bool drawIconHeaderButton(char const* id, char const* icon, float size) {
 
 void CompactMenuModal::resetSubpage() noexcept { mSubpage = Subpage::Root; }
 
+void CompactMenuModal::openKeyframeInspector(EditorFrameContext const& ctx) {
+    mSubpage = Subpage::KeyframeParams;
+    ctx.dispatch(state::editor::actions::OpenCompactMenu{});
+}
+
 void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const& ctx, bool* escapeConsumed) {
     if (ctx.ui.activeModal != state::editor::EditorModal::CompactMenu) {
         mSubpage = Subpage::Root;
@@ -176,15 +182,16 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
         return;
     }
 
-    bool closeMenu  = false;
-    bool backToRoot = false;
+    bool const keyframeParams = mSubpage == Subpage::KeyframeParams;
+    bool       closeMenu      = keyframeParams && status_bar::countSelection(ctx.selection).keyframes == 0;
+    bool       backToRoot     = false;
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         widgets::consumeEscape();
         if (escapeConsumed != nullptr) {
             *escapeConsumed = true;
         }
-        if (mSubpage == Subpage::Root) {
+        if (mSubpage == Subpage::Root || keyframeParams) {
             closeMenu = true;
         } else {
             backToRoot = true;
@@ -251,7 +258,13 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
         ImVec2 const hdrStart   = ImGui::GetCursorScreenPos();
         float const  hdrCenterY = hdrStart.y + headerH * 0.5f;
 
-        if (mSubpage == Subpage::Root) {
+        if (keyframeParams) {
+            // The selection drawer supplies its own header and close button.
+            if (!closeMenu) {
+                panels.details.setActivePage(state::editor::InspectorPage::Selection);
+                panels.details.draw(ctx, DetailsPanel::ChromeMode::DrawerHeader, &innerDrawerClose);
+            }
+        } else if (mSubpage == Subpage::Root) {
             std::string const title = "playback.refactorEditor.compact.menuTitle"_tr();
             ImGui::GetWindowDrawList()->AddText(
                 {hdrStart.x, widgets::textYForCentre(hdrCenterY, title.c_str())},
@@ -423,6 +436,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             case Subpage::Speed:
                 subTitle = "playback.refactorEditor.compact.playbackSpeed"_tr();
                 break;
+            case Subpage::KeyframeParams:
             case Subpage::Root:
             default:
                 break;

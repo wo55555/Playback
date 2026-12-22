@@ -281,7 +281,6 @@ void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
             action.tick = tick;
             ctx.submitAction(std::move(action));
             queueCameraKeyframeSelection(camera.id, tick);
-            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         }
         if (ImGui::MenuItem(
                 mKeyframeClipboard.size() > 1
@@ -1031,7 +1030,6 @@ void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
                 action.speedValue = sampled;
                 ctx.submitAction(std::move(action));
                 queueSpeedKeyframeSelection(playheadTick);
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
             if (mSpeedLaneMenuTick >= 0 && mSpeedLaneMenuTick != playheadTick) {
                 bool const hasKeyAtMenu = project->speedTrack.keysByTick.contains(mSpeedLaneMenuTick);
@@ -1049,7 +1047,6 @@ void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
                     action.speedValue = sampled;
                     ctx.submitAction(std::move(action));
                     queueSpeedKeyframeSelection(mSpeedLaneMenuTick);
-                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
             }
             ImGui::Separator();

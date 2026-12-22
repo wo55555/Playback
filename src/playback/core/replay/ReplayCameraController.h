@@ -120,9 +120,12 @@ public:
     );
 
 private:
+    static constexpr int kMaxParkHoldFrames = 30;
+
     void endFollow() noexcept;
     void resetFollowOrbitState() noexcept;
     void requestNativePoseSync() noexcept;
+    void resetPreviewPark() noexcept;
     void clearPausedPreview() noexcept;
     void seedOrbitFromAnchor(keyframe::CameraRenderState const& anchor) noexcept;
     [[nodiscard]] keyframe::CameraRenderState
@@ -154,6 +157,9 @@ private:
     bool                       mPausedFromPreviewLock{false};
     uint64_t                   mPausedAppliedSeekCount{0};
     bool                       mPreviewParkPending{false};
+    bool                       mParkPosArrived{false};
+    int                        mParkHoldFrames{0};
+    std::optional<LivePose>    mParkWaitLivePose;
     uint32_t                   mPendingNativeSyncFrames{0};
     bool                       mPendingNativeSyncPushed{false};
     std::optional<bool>        mAppliedThirdPerson;

@@ -17,6 +17,8 @@ namespace playback::state {
 
 enum class EditorActionType {
     TogglePause,
+    // value (paused).
+    SetPaused,
     Seek,
     DecreaseSpeed,
     IncreaseSpeed,

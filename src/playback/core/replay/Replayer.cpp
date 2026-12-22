@@ -1219,6 +1219,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                  .observerSyncPending = observerSyncPending}
             );
             if (generation != keyframe::previewPoseGeneration()) {
+                if (camOut.clearOverride) mCamera.notifyOverrideClearFailed();
                 keyframe::setPreviewCameraApplied(false);
                 return;
             }
