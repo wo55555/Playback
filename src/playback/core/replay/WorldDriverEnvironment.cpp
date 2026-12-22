@@ -50,15 +50,15 @@ void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverrid
         state.weatherMode    = cmd.weatherOverride;
     }
 
-    auto const caps = game::client::capabilities(mContext);
-    if (mSolidSky && caps.solidSky.available) {
+    auto const bits = game::client::capabilityBits(mContext);
+    if (mSolidSky && bits.has(game::CapBit::SolidSky)) {
         auto const channel = [this](unsigned shift) {
             return static_cast<float>((mSolidSkyColor >> shift) & 255u) / 255.0f;
         };
         state.solidSkyColor = model::Vec3{channel(16), channel(8), channel(0)};
     }
     next.visibility.pauseParticleAging =
-        caps.particleAging.available && (shouldFreezeLevel() || mBulkSeekMode || mInSnapshot);
+        bits.has(game::CapBit::ParticleAging) && (shouldFreezeLevel() || mBulkSeekMode || mInSnapshot);
     if (commit(std::move(next))) mEnvironment.commitApply(cmd);
 }
 

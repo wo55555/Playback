@@ -24,6 +24,33 @@
 #include <utility>
 #include <vector>
 
+namespace playback::platform::android {
+RuntimeCapabilityFlags AndroidGameRuntime::capabilityFlags() const {
+    RuntimeCapabilityFlags out;
+    {
+        std::lock_guard lock(mLifecycleMutex);
+        out.anchorsResolved = mAnchors.mcpeFound;
+    }
+    out.updateHooked                = mUpdateHooked.load(std::memory_order_acquire);
+    out.levelTickHooked             = mLevelTickHooked.load(std::memory_order_acquire);
+    out.packetHooked                = mLoopbackSendHooked.load(std::memory_order_acquire);
+    out.serverSubTickHooked         = mServerSubTickHooked.load(std::memory_order_acquire);
+    out.createPacketHooked          = mCreatePacketHooked.load(std::memory_order_acquire);
+    out.dimensionGetTimeOfDayHooked = mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire);
+    out.lrpTickRainHooked           = mLrpTickRainHooked.load(std::memory_order_acquire);
+    out.solidSkyHooked              = mSolidSkyHooked.load(std::memory_order_acquire);
+    out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
+    out.fmodNrtHooked               = isFmodNrtHooksInstalled();
+    out.entityRenderHooked          = isEntityRenderHooksInstalled();
+    out.resourcePackRepoReady       = areResourcePacksReady();
+    out.hasClient                   = detail::isSanePtr(mClientInstance.load(std::memory_order_acquire));
+    out.hasScreenModel              = detail::isSanePtr(mScreenModel.load(std::memory_order_acquire));
+    out.worldLaunchReady            = canLaunchReplayWorld();
+    out.inWorld                     = mInWorld.load(std::memory_order_acquire);
+    return out;
+}
+} // namespace playback::platform::android
+
 namespace playback::platform::android::mc {
 bool cameraRollAvailable() noexcept {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -65,19 +92,19 @@ const char* snapshotPrerequisite(auto& rt) {
     return nullptr;
 }
 
-using platform::android::AndroidRuntimeStatus;
+using platform::android::RuntimeCapabilityFlags;
 
-AndroidRuntimeStatus capabilityStatus() {
+RuntimeCapabilityFlags capabilityStatus() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    return runtime().status();
+    return runtime().capabilityFlags();
 #else
     return {};
 #endif
 }
 
 // The probe uses individual hooks even when a combined readiness check stays false.
-// Share the same status snapshot with the probe and omit counters and screen names from the key.
-auto capabilityKey(Context& ctx, [[maybe_unused]] AndroidRuntimeStatus const& st) {
+// Share the same string-free snapshot with the probe on cache misses.
+auto capabilityKey(Context& ctx, [[maybe_unused]] RuntimeCapabilityFlags const& st) {
     PacketCaptureMode mode;
     {
         std::lock_guard lock(ctx.mutex);
@@ -142,7 +169,7 @@ auto capabilityKey(Context& ctx, [[maybe_unused]] AndroidRuntimeStatus const& st
 
 mc::AndroidStartupProbeInput measureCapabilities(
     [[maybe_unused]] PacketCaptureMode mode,
-    [[maybe_unused]] AndroidRuntimeStatus const& st,
+    [[maybe_unused]] RuntimeCapabilityFlags const& st,
     mc::RefreshReason reason
 ) {
     mc::AndroidStartupProbeInput input;
@@ -302,7 +329,7 @@ mc::AndroidStartupProbeInput measureCapabilities(
 
 } // namespace
 namespace client {
-static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context&);
+static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context&, CapabilityBits* bits = nullptr);
 
 Status installEvents(Context& c, Events events) {
     if (!events.tick || !events.update || !events.packet || !events.sessionChanged || !events.capabilitiesChanged
@@ -451,7 +478,7 @@ postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::func
     });
     return id;
 }
-static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c) {
+static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c, CapabilityBits* bits) {
     // One runtime, one bounded slot. The context generation prevents reuse after a restart.
     auto const st = capabilityStatus();
     using Key = decltype(capabilityKey(c, st));
@@ -459,12 +486,19 @@ static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c) 
         std::mutex                                mutex;
         std::optional<Key>                        inputs;
         std::shared_ptr<CapabilitySnapshot const> snapshot;
+        CapabilityBits                            cachedBits{};
+
+        std::shared_ptr<CapabilitySnapshot const> read(CapabilityBits* out) const noexcept {
+            if (!out) return snapshot;
+            *out = cachedBits;
+            return {};
+        }
     };
     static Cache cache;
     auto const   inputs = capabilityKey(c, st);
     {
         std::lock_guard lock(cache.mutex);
-        if (cache.inputs == inputs) return cache.snapshot;
+        if (cache.inputs == inputs) return cache.read(bits);
     }
 
     // No cache lock across runtime probes or callbacks.
@@ -475,12 +509,15 @@ static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c) 
     std::shared_ptr<CapabilitySnapshot const> snapshot;
     {
         std::lock_guard lock(cache.mutex);
-        if (stable && cache.inputs == inputs) return cache.snapshot;
+        if (stable && cache.inputs == inputs) return cache.read(bits);
         report.snapshot.revision = ++c.revision;
         snapshot = std::make_shared<CapabilitySnapshot const>(report.snapshot);
+        auto const measuredBits = capabilityBitsOf(*snapshot);
+        if (bits) *bits = measuredBits;
         if (stable) {
-            cache.inputs   = inputs;
-            cache.snapshot = snapshot;
+            cache.inputs     = inputs;
+            cache.snapshot   = snapshot;
+            cache.cachedBits = measuredBits;
         }
     }
     auto key = report.snapshot.gameVersion + '\0' + report.majorLine + '\0' + report.buildIdHex + '\0'
@@ -507,6 +544,15 @@ static std::shared_ptr<CapabilitySnapshot const> cachedCapabilities(Context& c) 
         }
     }
     return snapshot;
+}
+CapabilityBits capabilityBits(Context& c) noexcept {
+    CapabilityBits bits{};
+    try {
+        (void)cachedCapabilities(c, &bits);
+    } catch (...) {
+        return {};
+    }
+    return bits;
 }
 CapabilitySnapshot capabilities(Context& c) { return *cachedCapabilities(c); }
 SessionState sessionState(Context& ctx) {

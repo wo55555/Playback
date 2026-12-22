@@ -908,8 +908,9 @@ bool ExportSession::parkIfPaused(ExportState state) {
 
 bool ExportSession::isVideoExportAvailable() const {
     if (mStopping) return false;
-    auto caps = game::client::capabilities(mContext);
-    return caps.offlineRender.available && caps.frameCapture.available && caps.exportClock.available;
+    auto const bits = game::client::capabilityBits(mContext);
+    return bits.has(game::CapBit::OfflineRender) && bits.has(game::CapBit::FrameCapture)
+        && bits.has(game::CapBit::ExportClock);
 }
 
 bool ExportSession::isExportActive() const {

@@ -111,6 +111,27 @@ struct EnvironmentGuard {
     EnvironmentGuard(uint64_t generation, uint64_t session, std::string levelId, std::string worldName);
 };
 
+struct RuntimeCapabilityFlags {
+    bool anchorsResolved{};
+    bool updateHooked{};
+    bool levelTickHooked{};
+    bool packetHooked{};
+    bool serverSubTickHooked{};
+    bool createPacketHooked{};
+    bool dimensionGetTimeOfDayHooked{};
+    bool lrpTickRainHooked{};
+    bool solidSkyHooked{};
+    bool exportClockHooked{};
+    bool fmodNrtHooked{};
+    bool entityRenderHooked{};
+    bool resourcePackRepoReady{};
+    bool hasClient{};
+    bool hasScreenModel{};
+    bool worldLaunchReady{};
+    bool inWorld{};
+};
+static_assert(std::is_trivially_copyable_v<RuntimeCapabilityFlags>);
+
 struct AndroidRuntimeStatus {
     bool        anchorsResolved{false};
     bool        updateHooked{false};
@@ -265,6 +286,7 @@ public:
     }
 
     [[nodiscard]] AndroidRuntimeStatus      status() const;
+    [[nodiscard]] RuntimeCapabilityFlags    capabilityFlags() const;
     [[nodiscard]] AndroidGameAnchors const& anchors() const noexcept;
     [[nodiscard]] bool                      isInWorld() const noexcept;
     [[nodiscard]] bool                      canLaunchReplayWorld() const noexcept;

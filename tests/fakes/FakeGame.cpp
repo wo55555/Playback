@@ -305,6 +305,10 @@ Result<Ticket> postToGameThread(Context& c, WorldGuard g, std::function<void()> 
     if (!task) return c.error(ErrorCode::InvalidArgument, __func__, "missing task");
     return enqueue(c, lock, {g, std::move(task), std::move(done)});
 }
+CapabilityBits capabilityBits(Context& c) noexcept {
+    Lock lock(c.mutex);
+    return capabilityBitsOf(c.caps);
+}
 CapabilitySnapshot capabilities(Context& c) { Lock lock(c.mutex); return c.caps; }
 SessionState sessionState(Context& c) { Lock lock(c.mutex); return c.session; }
 

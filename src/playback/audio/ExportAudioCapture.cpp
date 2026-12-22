@@ -321,7 +321,7 @@ bool uninstall() noexcept {
 
 bool isAvailable(game::Context& context) {
     auto lease = mixer ? mixer->lease(nullptr, 0) : nullptr;
-    if (!lease) return game::client::capabilities(context).fmodCapture.available;
+    if (!lease) return game::client::capabilityBits(context).has(game::CapBit::FmodCapture);
     auto const& api = mixer->api();
     void*       master{};
     return lease->soundSystem() && available(api) && api.getMasterChannelGroup(lease->system(), &master) == FMOD_OK

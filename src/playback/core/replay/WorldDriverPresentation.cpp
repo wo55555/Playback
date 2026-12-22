@@ -114,19 +114,19 @@ void WorldDriver::syncNativeFollowPresentation(
     bool                   thirdPerson
 ) {
     auto       next         = mPresentation;
-    auto       caps         = game::client::capabilities(mContext);
+    auto const bits         = game::client::capabilityBits(mContext);
     auto const id           = followActive && subjectId ? runtimeIdFor(mStreamer.roster(), *subjectId) : 0;
     auto       policy       = evaluateFollowSubjectPolicy(followActive, thirdPerson);
-    bool       mirror       = caps.observerSkinHud.available && followingRecorder && policy.hideSubject;
+    bool       mirror       = bits.has(game::CapBit::ObserverSkinHud) && followingRecorder && policy.hideSubject;
     next.observer           = {subjectId, id, followActive, followingRecorder, mirror, mirror};
     next.camera.thirdPerson = thirdPerson;
     if (next.camera.pose)
         next.camera.mode = mExportTimelineActive ? game::CameraMode::ExportDriven
                          : policy.thirdPerson    ? game::CameraMode::FollowThirdPerson
                                                  : game::CameraMode::Override;
-    next.visibility.hideSubject = caps.subjectHidden.available && policy.hideSubject && id;
+    next.visibility.hideSubject = bits.has(game::CapBit::SubjectHidden) && policy.hideSubject && id;
     next.visibility.firstPersonHandsVisible =
-        !caps.firstPersonHands.available || !followActive || (followingRecorder && !thirdPerson);
+        !bits.has(game::CapBit::FirstPersonHands) || !followActive || (followingRecorder && !thirdPerson);
     if (commit(std::move(next))) publishCompatSnapshot();
 }
 void WorldDriver::resetNativeFollowPresentation() {
@@ -144,12 +144,12 @@ void WorldDriver::onExportCompatCameraChanged(model::CameraKeyframeMode mode, st
 bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force) {
     if (shouldInterruptCurrentTick()) return false;
 
-    auto const             caps = game::client::capabilities(mContext);
+    auto const             bits = game::client::capabilityBits(mContext);
     game::CameraPose const camera{
         {pose.x, pose.y, pose.z},
         pose.yaw,
         pose.pitch,
-        caps.cameraRoll.available ? pose.roll : 0.0f,
+        bits.has(game::CapBit::CameraRoll) ? pose.roll : 0.0f,
         pose.fov,
         true
     };
@@ -182,7 +182,8 @@ bool WorldDriver::syncObserver(bool force) {
         auto status = game::okStatus();
         if (plan->correctionResetRequired) status = game::view::resetMovementCorrection(mContext, guard);
         if (game::isOk(status)) status = game::view::setObserverFeet(mContext, guard, plan->feet, plan->yaw, plan->pitch);
-        if (!game::isOk(status) || mLiveSession || !game::client::capabilities(mContext).serverObserverFeet.available) {
+        if (!game::isOk(status) || mLiveSession
+            || !game::client::capabilityBits(mContext).has(game::CapBit::ServerObserverFeet)) {
             mObserver->complete(plan->generation, game::isOk(status));
             report(status);
             return game::isOk(status);
@@ -200,7 +201,7 @@ bool WorldDriver::flushServerObserver() {
         mPendingServerTarget.reset();
         return false;
     }
-    if (mLiveSession || !game::client::capabilities(mContext).serverObserverFeet.available) return false;
+    if (mLiveSession || !game::client::capabilityBits(mContext).has(game::CapBit::ServerObserverFeet)) return false;
     // Keep the latest plan alive until success or cancellation. A failed task releases
     // the server slot so the next tick can retry, even after the camera is cleared.
     mServerMove->store(true);
@@ -283,11 +284,11 @@ void WorldDriver::applyEntityVisibility(model::SceneVisibility const& visibility
     });
     if (!update) return;
     auto const guard      = activeGuard();
-    auto const caps       = game::client::capabilities(mContext);
+    auto const bits       = game::client::capabilityBits(mContext);
     auto       next       = mPresentation;
     next.visibility.scene = visibility;
     next.visibility.scene.normalize();
-    next.visibility.scene.hideParticles = update->hideParticles && caps.hideParticles.available;
+    next.visibility.scene.hideParticles = update->hideParticles && bits.has(game::CapBit::HideParticles);
     auto& ids                           = next.visibility.hiddenRuntimeIds;
     ids.clear();
     auto roster     = mStreamer.roster();

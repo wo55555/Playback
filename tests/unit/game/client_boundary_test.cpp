@@ -1,14 +1,76 @@
 #include "playback/game/Client.h"
 
+#include <array>
 #include <chrono>
 #include <future>
 #include <thread>
+#include <type_traits>
 
 #include "fakes/FakeGame.h"
 #include "testing/test_framework.h"
 
 namespace playback::game {
 namespace {
+
+static_assert(std::is_trivially_copyable_v<CapabilityBits>);
+static_assert(sizeof(CapabilityBits) == 16);
+static_assert(std::is_same_v<CapabilityReport, CapabilitySnapshot>);
+static_assert(static_cast<std::uint8_t>(CapBit::Count) == 40);
+
+TEST(ClientBoundaryTest, EachCapabilityMatchesItsReportFieldEvenAtTheSameRevision) {
+    using Report = CapabilityReport;
+    constexpr std::array fields{
+        &Report::clientTick, &Report::packetCapture, &Report::packetCodec, &Report::packetReplay,
+        &Report::worldLaunch, &Report::dimensionChange, &Report::worldSnapshot, &Report::chunkInjection,
+        &Report::readColumnState, &Report::serializeItemRegistry, &Report::installDimensionDefinition,
+        &Report::registerDimension, &Report::readDimensionDefinitions, &Report::columnRetention,
+        &Report::inventoryAndHud, &Report::serverObserverFeet, &Report::persistentChunks,
+        &Report::persistentBlocks, &Report::persistentItems, &Report::observerPose, &Report::cameraRoll,
+        &Report::hideParticles, &Report::solidSky, &Report::seekFreeze, &Report::subjectHidden,
+        &Report::entityInterpolation, &Report::observerSkinHud, &Report::firstPersonHands,
+        &Report::resourcePacks, &Report::packEmbedding, &Report::fmodCapture, &Report::exportClock,
+        &Report::frameCapture, &Report::offlineRender, &Report::screenPreview, &Report::blockRaycast,
+        &Report::asyncExport, &Report::memoryAudio, &Report::nativeSpatialAudio, &Report::particleAging
+    };
+    static_assert(fields.size() == static_cast<std::size_t>(CapBit::Count));
+    fake::ScopedFakeContext ctx;
+    Report                  report;
+    report.revision = (std::uint64_t{1} << 48) + 7;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        (report.*fields[i]).available = true;
+        fake::setCapabilities(ctx, report);
+        auto const bits = client::capabilityBits(ctx);
+        auto const cold = client::capabilities(ctx);
+        EXPECT_EQ(bits.revision, cold.revision);
+        EXPECT_EQ(bits.revision, report.revision);
+        EXPECT_EQ(bits.readyMask, std::uint64_t{1} << i);
+        for (std::size_t j = 0; j < fields.size(); ++j) {
+            EXPECT_EQ(bits.has(static_cast<CapBit>(j)), (cold.*fields[j]).available);
+        }
+        (report.*fields[i]).available = false;
+    }
+    ++report.revision;
+    fake::emitCapabilitiesChanged(ctx, report);
+    auto const updated = client::capabilityBits(ctx);
+    EXPECT_EQ(updated.readyMask, 0u);
+    EXPECT_EQ(updated.revision, report.revision);
+    EXPECT_EQ(updated.revision, client::capabilities(ctx).revision);
+}
+
+TEST(ClientBoundaryTest, CapabilityBitsClearFlagsAndIgnoreInvalidIndices) {
+    CapabilityBits bits{0, 42};
+    bits.set(CapBit::ClientTick, true);
+    bits.set(CapBit::ParticleAging, true);
+    bits.set(CapBit::ClientTick, false);
+    auto const expected = bits;
+    for (auto bit : {CapBit::Count, static_cast<CapBit>(64), static_cast<CapBit>(255)}) {
+        bits.set(bit, true);
+        EXPECT_FALSE(bits.has(bit));
+        EXPECT_EQ(bits, expected);
+    }
+    EXPECT_EQ(bits.readyMask, std::uint64_t{1} << 39);
+    EXPECT_EQ(bits.revision, 42u);
+}
 
 TEST(ClientBoundaryTest, EventsPublishCapabilityAndSessionChangesUntilUninstalled) {
     std::vector<std::string> order;

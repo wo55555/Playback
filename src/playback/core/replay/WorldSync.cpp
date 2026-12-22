@@ -147,7 +147,7 @@ bool WorldSync::onArchiveOpened(ReplayArchiveContext const& archive, std::string
     mTargetDimension = archive.snapshotContexts.empty() ? 0 : archive.snapshotContexts.front().dimensionId;
     mArchivePath     = archive.filePath;
     mArchiveHasPacks = archive.hasServerResourcePacks;
-    mPackStatus      = mArchiveHasPacks && !game::client::capabilities(mContext).resourcePacks.available
+    mPackStatus      = mArchiveHasPacks && !game::client::capabilityBits(mContext).has(game::CapBit::ResourcePacks)
                          ? PackStatus::Unavailable
                          : PackStatus::None;
     return true;
@@ -177,7 +177,7 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
             mPackStatus = mArchiveHasPacks ? PackStatus::Skipped : PackStatus::None;
             return true;
         }
-        if (!game::client::capabilities(mContext).resourcePacks.available) {
+        if (!game::client::capabilityBits(mContext).has(game::CapBit::ResourcePacks)) {
             mPackStatus = PackStatus::Unavailable;
             return true;
         }
@@ -250,7 +250,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     if (phase() == Phase::Launching || phase() == Phase::Leaving || phase() == Phase::CleaningUp) {
         return reject(error, "replay world transition already in progress");
     }
-    if (!game::client::capabilities(mContext).worldLaunch.available) {
+    if (!game::client::capabilityBits(mContext).has(game::CapBit::WorldLaunch)) {
         return reject(error, "replay world launcher not ready");
     }
     auto const paths = game::system::storagePaths(mContext);
@@ -614,7 +614,8 @@ WorldSync::DimensionEnsureOutcome WorldSync::ensureDimension(
         return DimensionEnsureOutcome::Ready;
     }
     if (!matchesActive(session) || mConfig.resolveHeightBounds(targetDimensionId).degraded
-        || !game::client::capabilities(mContext).dimensionChange.available || (beforeDispatch && !beforeDispatch())) {
+        || !game::client::capabilityBits(mContext).has(game::CapBit::DimensionChange)
+        || (beforeDispatch && !beforeDispatch())) {
         failTransition("Dimension teleport preparation failed");
         return DimensionEnsureOutcome::Failed;
     }

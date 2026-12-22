@@ -64,6 +64,85 @@ struct CapabilitySnapshot {
     CapabilityState resourcePacks, packEmbedding, fmodCapture, exportClock, frameCapture, offlineRender;
     CapabilityState screenPreview, blockRaycast, asyncExport, memoryAudio, nativeSpatialAudio, particleAging;
 };
+using CapabilityReport = CapabilitySnapshot;
+
+enum class CapBit : std::uint8_t {
+    ClientTick = 0, PacketCapture, PacketCodec, PacketReplay,
+    WorldLaunch, DimensionChange, WorldSnapshot, ChunkInjection,
+    ReadColumnState, SerializeItemRegistry, InstallDimensionDefinition, RegisterDimension,
+    ReadDimensionDefinitions, ColumnRetention, InventoryAndHud, ServerObserverFeet,
+    PersistentChunks, PersistentBlocks, PersistentItems,
+    ObserverPose, CameraRoll, HideParticles, SolidSky, SeekFreeze,
+    SubjectHidden, EntityInterpolation, ObserverSkinHud, FirstPersonHands,
+    ResourcePacks, PackEmbedding, FmodCapture, ExportClock, FrameCapture, OfflineRender,
+    ScreenPreview, BlockRaycast, AsyncExport, MemoryAudio, NativeSpatialAudio, ParticleAging,
+    Count
+};
+static_assert(static_cast<std::uint8_t>(CapBit::Count) <= 64);
+
+struct CapabilityBits {
+    std::uint64_t readyMask{};
+    std::uint64_t revision{};
+
+    [[nodiscard]] constexpr bool has(CapBit bit) const noexcept {
+        auto const idx = static_cast<std::uint8_t>(bit);
+        return idx < static_cast<std::uint8_t>(CapBit::Count) && ((readyMask & (std::uint64_t{1} << idx)) != 0);
+    }
+    constexpr void set(CapBit bit, bool available) noexcept {
+        auto const idx = static_cast<std::uint8_t>(bit);
+        if (idx >= static_cast<std::uint8_t>(CapBit::Count)) return;
+        auto const mask = std::uint64_t{1} << idx;
+        if (available) readyMask |= mask;
+        else readyMask &= ~mask;
+    }
+    [[nodiscard]] constexpr bool operator==(CapabilityBits const&) const noexcept = default;
+};
+static_assert(sizeof(CapabilityBits) == 16);
+
+[[nodiscard]] inline CapabilityBits capabilityBitsOf(CapabilitySnapshot const& snap) noexcept {
+    CapabilityBits bits{0, snap.revision};
+    bits.set(CapBit::ClientTick, snap.clientTick.available);
+    bits.set(CapBit::PacketCapture, snap.packetCapture.available);
+    bits.set(CapBit::PacketCodec, snap.packetCodec.available);
+    bits.set(CapBit::PacketReplay, snap.packetReplay.available);
+    bits.set(CapBit::WorldLaunch, snap.worldLaunch.available);
+    bits.set(CapBit::DimensionChange, snap.dimensionChange.available);
+    bits.set(CapBit::WorldSnapshot, snap.worldSnapshot.available);
+    bits.set(CapBit::ChunkInjection, snap.chunkInjection.available);
+    bits.set(CapBit::ReadColumnState, snap.readColumnState.available);
+    bits.set(CapBit::SerializeItemRegistry, snap.serializeItemRegistry.available);
+    bits.set(CapBit::InstallDimensionDefinition, snap.installDimensionDefinition.available);
+    bits.set(CapBit::RegisterDimension, snap.registerDimension.available);
+    bits.set(CapBit::ReadDimensionDefinitions, snap.readDimensionDefinitions.available);
+    bits.set(CapBit::ColumnRetention, snap.columnRetention.available);
+    bits.set(CapBit::InventoryAndHud, snap.inventoryAndHud.available);
+    bits.set(CapBit::ServerObserverFeet, snap.serverObserverFeet.available);
+    bits.set(CapBit::PersistentChunks, snap.persistentChunks.available);
+    bits.set(CapBit::PersistentBlocks, snap.persistentBlocks.available);
+    bits.set(CapBit::PersistentItems, snap.persistentItems.available);
+    bits.set(CapBit::ObserverPose, snap.observerPose.available);
+    bits.set(CapBit::CameraRoll, snap.cameraRoll.available);
+    bits.set(CapBit::HideParticles, snap.hideParticles.available);
+    bits.set(CapBit::SolidSky, snap.solidSky.available);
+    bits.set(CapBit::SeekFreeze, snap.seekFreeze.available);
+    bits.set(CapBit::SubjectHidden, snap.subjectHidden.available);
+    bits.set(CapBit::EntityInterpolation, snap.entityInterpolation.available);
+    bits.set(CapBit::ObserverSkinHud, snap.observerSkinHud.available);
+    bits.set(CapBit::FirstPersonHands, snap.firstPersonHands.available);
+    bits.set(CapBit::ResourcePacks, snap.resourcePacks.available);
+    bits.set(CapBit::PackEmbedding, snap.packEmbedding.available);
+    bits.set(CapBit::FmodCapture, snap.fmodCapture.available);
+    bits.set(CapBit::ExportClock, snap.exportClock.available);
+    bits.set(CapBit::FrameCapture, snap.frameCapture.available);
+    bits.set(CapBit::OfflineRender, snap.offlineRender.available);
+    bits.set(CapBit::ScreenPreview, snap.screenPreview.available);
+    bits.set(CapBit::BlockRaycast, snap.blockRaycast.available);
+    bits.set(CapBit::AsyncExport, snap.asyncExport.available);
+    bits.set(CapBit::MemoryAudio, snap.memoryAudio.available);
+    bits.set(CapBit::NativeSpatialAudio, snap.nativeSpatialAudio.available);
+    bits.set(CapBit::ParticleAging, snap.particleAging.available);
+    return bits;
+}
 struct StoragePaths {
     std::string root, replays, cache, config, worldsRoot, exports;
 };

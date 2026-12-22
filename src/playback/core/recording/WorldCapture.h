@@ -32,7 +32,7 @@ namespace playback::core::recording {
 class WorldCapture final {
 public:
     using CapabilityReader = std::function<game::CapabilitySnapshot(game::Context&)>;
-    explicit WorldCapture(game::Context& context, CapabilityReader readCapabilities = game::client::capabilities);
+    explicit WorldCapture(game::Context& context, CapabilityReader readCapabilities = {});
 
     [[nodiscard]] RecordingCapabilities        capabilities() const noexcept;
     [[nodiscard]] static RecordingCapabilities capabilitiesFrom(game::CapabilitySnapshot const& snapshot) noexcept;
@@ -104,7 +104,7 @@ public:
     void onChunkSnapshotCommitted(WorldSnapshotStepResult const& bundle);
 
 private:
-    game::CapabilitySnapshot refreshCapabilities() const;
+    game::CapabilityBits     refreshCapabilities() const;
     void                     finishRecording(bool aborted);
     WorldSnapshotStepRequest makeSnapshotRequest(
         game::SessionState const&,

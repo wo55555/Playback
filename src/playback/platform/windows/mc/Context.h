@@ -54,6 +54,7 @@ struct Context {
     std::shared_ptr<const Events> events;
     SessionState                  session;
     CapabilitySnapshot            caps;
+    CapabilityBits                capBits{};
     uint64_t                      epoch{}, connection{}, callbacks{};
     void const*                   levelIdentity{};
     PacketCaptureMode             captureMode{};

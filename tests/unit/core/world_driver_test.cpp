@@ -159,6 +159,22 @@ TEST_F(WorldDriverTest, DerivesProviderCapabilitiesFromTheCurrentSnapshot) {
     EXPECT_FALSE(remaining.supportsScreenPreview);
 }
 
+TEST_F(WorldDriverTest, TracksSolidSkyAndHideParticlesBitsIndependently) {
+    game::CapabilitySnapshot caps{};
+    for (bool solidSky : {true, false, true}) {
+        caps.solidSky.available      = solidSky;
+        caps.hideParticles.available = !solidSky;
+        fake::setCapabilities(ctx, caps);
+
+        auto const bits   = game::client::capabilityBits(ctx);
+        auto const replay = driver.capabilities();
+        EXPECT_EQ(bits.has(game::CapBit::SolidSky), solidSky);
+        EXPECT_EQ(bits.has(game::CapBit::HideParticles), !solidSky);
+        EXPECT_EQ(replay.supportsSolidSky, solidSky);
+        EXPECT_EQ(replay.supportsHideParticles, !solidSky);
+    }
+}
+
 TEST_F(WorldDriverTest, PersistentReplayRequiresWireCodecAndBothUpdateProviders) {
     game::CapabilitySnapshot caps{};
     caps.persistentChunks.available = true;

@@ -52,24 +52,24 @@ void WorldDriver::report(game::Status const& status) const {
 }
 
 ReplayCapabilities WorldDriver::capabilities() const noexcept {
-    auto const caps = game::client::capabilities(mContext);
+    auto const bits = game::client::capabilityBits(mContext);
     return {
-        .supportsLiveWorld        = caps.worldLaunch.available,
-        .supportsSeekFreeze       = caps.seekFreeze.available,
-        .supportsDimensionChange  = caps.dimensionChange.available,
-        .supportsPersistentChunks = caps.persistentChunks.available && caps.packetReplay.available
-                                 && caps.packetCodec.available && caps.persistentBlocks.available
-                                 && caps.persistentItems.available,
-        .supportsResourcePacks = caps.resourcePacks.available,
-        .supportsMemoryAudio   = caps.memoryAudio.available,
+        .supportsLiveWorld        = bits.has(game::CapBit::WorldLaunch),
+        .supportsSeekFreeze       = bits.has(game::CapBit::SeekFreeze),
+        .supportsDimensionChange  = bits.has(game::CapBit::DimensionChange),
+        .supportsPersistentChunks = bits.has(game::CapBit::PersistentChunks) && bits.has(game::CapBit::PacketReplay)
+                                 && bits.has(game::CapBit::PacketCodec) && bits.has(game::CapBit::PersistentBlocks)
+                                 && bits.has(game::CapBit::PersistentItems),
+        .supportsResourcePacks = bits.has(game::CapBit::ResourcePacks),
+        .supportsMemoryAudio   = bits.has(game::CapBit::MemoryAudio),
         // The channel registry is local to the replay core and needs no game binding.
         .supportsModData          = true,
-        .supportsScreenPreview    = caps.screenPreview.available,
-        .supportsBlockRaycast     = caps.blockRaycast.available,
-        .supportsAsyncWorldReload = caps.worldLaunch.available,
-        .supportsCameraRoll       = caps.cameraRoll.available,
-        .supportsHideParticles    = caps.hideParticles.available,
-        .supportsSolidSky         = caps.solidSky.available,
+        .supportsScreenPreview    = bits.has(game::CapBit::ScreenPreview),
+        .supportsBlockRaycast     = bits.has(game::CapBit::BlockRaycast),
+        .supportsAsyncWorldReload = bits.has(game::CapBit::WorldLaunch),
+        .supportsCameraRoll       = bits.has(game::CapBit::CameraRoll),
+        .supportsHideParticles    = bits.has(game::CapBit::HideParticles),
+        .supportsSolidSky         = bits.has(game::CapBit::SolidSky),
     };
 }
 
@@ -267,7 +267,7 @@ SnapshotPrepareResult WorldDriver::prepareSnapshot(int32_t, format::PlaybackSnap
 }
 
 bool WorldDriver::nativeChunksAvailable() const noexcept {
-    return mStreamer.hasActiveStream() && game::client::capabilities(mContext).chunkInjection.available;
+    return mStreamer.hasActiveStream() && game::client::capabilityBits(mContext).has(game::CapBit::ChunkInjection);
 }
 
 void WorldDriver::cancelTerrain() {
@@ -526,7 +526,7 @@ void WorldDriver::afterReplayTickAdvanced(bool bulkCatchUp) {
 }
 
 void WorldDriver::holdItemUseBetweenTicks() {
-    if (game::client::capabilities(mContext).observerSkinHud.available)
+    if (game::client::capabilityBits(mContext).has(game::CapBit::ObserverSkinHud))
         report(game::world::holdItemUseBetweenTicks(mContext, activeGuard()));
 }
 
@@ -784,7 +784,7 @@ void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates con
     auto const guard = activeGuard();
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
         || (batch.dimensionId >= 0 && batch.dimensionId != guard.dimensionId)
-        || !game::client::capabilities(mContext).persistentBlocks.available) {
+        || !game::client::capabilityBits(mContext).has(game::CapBit::PersistentBlocks)) {
         addDrops(mDroppedBlocks, batch.entries.size());
         return;
     }
@@ -798,7 +798,7 @@ void WorldDriver::applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry 
 void WorldDriver::applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) {
     if (!mCrossVersionMode) return;
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
-        || !game::client::capabilities(mContext).persistentItems.available) {
+        || !game::client::capabilityBits(mContext).has(game::CapBit::PersistentItems)) {
         addDrops(mDroppedItems, 1);
         return;
     }
@@ -834,7 +834,7 @@ void WorldDriver::onEntityRemoved(int64_t actorUniqueId) { mEntityPoseStore->rem
 void WorldDriver::applyEntityMoves(std::span<format::EntityMoveSample const> moves) {
     if (moves.empty() || shouldInterruptCurrentTick()) return;
     for (auto const& s : moves) mEntityPoseStore->recordSample(s);
-    if (!game::client::capabilities(mContext).entityInterpolation.available || mStreamer.hasPendingWork()) {
+    if (!game::client::capabilityBits(mContext).has(game::CapBit::EntityInterpolation) || mStreamer.hasPendingWork()) {
         mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
         return;
     }
@@ -887,7 +887,7 @@ void WorldDriver::dispatchMemorySound(ReplayMemorySoundEvent const& event) {
         std::lock_guard lock(mAudioListenerMutex);
         listener = mAudioListenerSample;
     }
-    bool const spatial = event.is3D && game::client::capabilities(mContext).nativeSpatialAudio.available;
+    bool const spatial = event.is3D && game::client::capabilityBits(mContext).has(game::CapBit::NativeSpatialAudio);
     bool const valid =
         listener.valid && std::isfinite(listener.x) && std::isfinite(listener.y) && std::isfinite(listener.z);
     bool const firstPerson = !event.is3D && mFollowingRecorderFirstPerson && (!valid || listener.followingRecorder);

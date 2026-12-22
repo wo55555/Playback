@@ -407,7 +407,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
     auto const& v      = s.visibility;
     auto const& o      = s.observer;
     auto const& env    = s.environment;
-    auto        caps   = client::capabilities(c);
+    auto const  bits   = client::capabilityBits(c);
     auto        unit   = [](std::optional<float> n) { return !n || (*n >= 0 && *n <= 1); };
     auto        sorted = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
     if (cam.mode > CameraMode::ExportDriven || (cam.pose && !cameraValid(*cam.pose))
@@ -418,10 +418,11 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         return invalid(__func__);
     if (auto rgb = env.solidSkyColor; rgb && (!unit(rgb->x) || !unit(rgb->y) || !unit(rgb->z)))
         return invalid(__func__);
-    if ((env.solidSkyColor && !caps.solidSky.available) || (v.scene.hideParticles && !caps.hideParticles.available)
-        || (v.pauseParticleAging && !caps.particleAging.available) || (v.screenPreview && !caps.screenPreview.available)
-        || (!v.firstPersonHandsVisible && !caps.firstPersonHands.available)
-        || (cam.pose && cam.pose->roll && !caps.cameraRoll.available))
+    if ((env.solidSkyColor && !bits.has(CapBit::SolidSky)) || (v.scene.hideParticles && !bits.has(CapBit::HideParticles))
+        || (v.pauseParticleAging && !bits.has(CapBit::ParticleAging))
+        || (v.screenPreview && !bits.has(CapBit::ScreenPreview))
+        || (!v.firstPersonHandsVisible && !bits.has(CapBit::FirstPersonHands))
+        || (cam.pose && cam.pose->roll && !bits.has(CapBit::CameraRoll)))
         return unavailable(__func__);
     if (empty(s)) {
         // Clearing the last override can also produce an empty presentation during replay.

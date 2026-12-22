@@ -294,31 +294,40 @@ WorldCapture::WorldCapture(game::Context& context, CapabilityReader readCapabili
 : mContext(context),
   mReadCapabilities(std::move(readCapabilities)) {}
 
-game::CapabilitySnapshot WorldCapture::refreshCapabilities() const {
-    auto caps = mReadCapabilities(mContext);
+game::CapabilityBits WorldCapture::refreshCapabilities() const {
+    auto const bits = mReadCapabilities ? game::capabilityBitsOf(mReadCapabilities(mContext))
+                                        : game::client::capabilityBits(mContext);
     mCaptureFlags.store({
-        .mCachedPersistentBlocks = caps.persistentBlocks.available,
-        .mCachedPersistentItems  = caps.persistentItems.available,
-        .mCachedFrameCapture     = caps.frameCapture.available,
-        .mCachedWorldSnapshot    = caps.worldSnapshot.available,
+        .mCachedPersistentBlocks = bits.has(game::CapBit::PersistentBlocks),
+        .mCachedPersistentItems  = bits.has(game::CapBit::PersistentItems),
+        .mCachedFrameCapture     = bits.has(game::CapBit::FrameCapture),
+        .mCachedWorldSnapshot    = bits.has(game::CapBit::WorldSnapshot),
     }, std::memory_order_relaxed);
-    return caps;
+    return bits;
 }
 
-RecordingCapabilities WorldCapture::capabilities() const noexcept { return capabilitiesFrom(refreshCapabilities()); }
-
-RecordingCapabilities WorldCapture::capabilitiesFrom(game::CapabilitySnapshot const& caps) noexcept {
+static RecordingCapabilities recordingCapabilitiesFromBits(game::CapabilityBits bits) noexcept {
+    bool const snapshot = bits.has(game::CapBit::WorldSnapshot);
     return {
-        .packetCapture                  = caps.packetCapture.available,
-        .packetCodec                    = caps.packetCodec.available,
-        .clientTick                     = caps.clientTick.available,
+        .packetCapture                  = bits.has(game::CapBit::PacketCapture),
+        .packetCodec                    = bits.has(game::CapBit::PacketCodec),
+        .clientTick                     = bits.has(game::CapBit::ClientTick),
         .passivePacketCache             = true,
         .requireInWorldToStart          = true,
-        .supportsPersistentCrossVersion = caps.worldSnapshot.available && caps.persistentChunks.available,
-        .supportsResourcePackEmbed      = caps.packEmbedding.available,
-        .supportsAsyncExport            = caps.worldSnapshot.available && caps.asyncExport.available
+        .supportsPersistentCrossVersion = snapshot && bits.has(game::CapBit::PersistentChunks),
+        .supportsResourcePackEmbed      = bits.has(game::CapBit::PackEmbedding),
+        .supportsAsyncExport            = snapshot && bits.has(game::CapBit::AsyncExport)
     };
 }
+
+RecordingCapabilities WorldCapture::capabilities() const noexcept {
+    return recordingCapabilitiesFromBits(refreshCapabilities());
+}
+
+RecordingCapabilities WorldCapture::capabilitiesFrom(game::CapabilitySnapshot const& caps) noexcept {
+    return recordingCapabilitiesFromBits(game::capabilityBitsOf(caps));
+}
+
 RecordingViewRotation WorldCapture::readLocalViewRotation() const {
     auto pose = readLivePose();
     return {pose.pitch, pose.yaw, pose.rotationValid()};
@@ -579,8 +588,8 @@ bool WorldCapture::filterObservedPacket(
             bool const items = packetId == ids::PlayerEquipment || packetId == ids::MobArmorEquipment;
             auto const flags = mCaptureFlags.load(std::memory_order_relaxed);
             if (!(items ? flags.mCachedPersistentItems : flags.mCachedPersistentBlocks)) {
-                auto const caps = refreshCapabilities();
-                if (!(items ? caps.persistentItems : caps.persistentBlocks).available) return true;
+                auto const bit = items ? game::CapBit::PersistentItems : game::CapBit::PersistentBlocks;
+                if (!refreshCapabilities().has(bit)) return true;
             }
             auto updates = game::world::readPersistentUpdates(mContext, state.guard, packetId, payload);
             if (auto* err = game::errorOf(updates)) mFailure = err->primitive + ": " + err->reason;
@@ -647,7 +656,7 @@ struct WorldCapture::ThumbnailCapture {
 bool WorldCapture::hasThumbnailProvider(bool refreshIfMissing) const noexcept {
     bool const cached = mCaptureFlags.load(std::memory_order_relaxed).mCachedFrameCapture;
     if (!refreshIfMissing || (cached && mRecordingActive.load(std::memory_order_acquire))) return cached;
-    return refreshCapabilities().frameCapture.available;
+    return refreshCapabilities().has(game::CapBit::FrameCapture);
 }
 
 bool WorldCapture::requestThumbnailCapture(uint64_t sessionId) {
@@ -786,7 +795,7 @@ protocol::LocalPlayerRemapSpec WorldCapture::buildLocalPlayerRemapSpecLocked(gam
 }
 
 void WorldCapture::onRecordingStarted(game::SessionState const& state, RecordingSessionIdentity const& session) {
-    auto const                           caps = refreshCapabilities();
+    auto const                           bits = refreshCapabilities();
     std::vector<game::ResourcePackEntry> active;
     bool                                 hasAnnouncements;
     {
@@ -794,7 +803,7 @@ void WorldCapture::onRecordingStarted(game::SessionState const& state, Recording
         syncWorldSessionLocked(state.guard);
         hasAnnouncements = !mAnnouncedPacks.empty();
     }
-    if (hasAnnouncements && caps.packEmbedding.available && embedServerPacksEnabled(mContext)) {
+    if (hasAnnouncements && bits.has(game::CapBit::PackEmbedding) && embedServerPacksEnabled(mContext)) {
         auto packs = game::system::activeResourcePacks(mContext);
         if (auto* entries = std::get_if<0>(&packs)) active = std::move(*entries);
         else log::warn(mContext, game::errorOf(packs)->reason);
@@ -821,7 +830,7 @@ void WorldCapture::onRecordingStarted(game::SessionState const& state, Recording
         mCurrentDimensionId = state.guard.dimensionId;
     }
     mPassiveCache.setCurrentDimension(mCurrentDimensionId);
-    mPersistent = caps.persistentChunks.available;
+    mPersistent = bits.has(game::CapBit::PersistentChunks);
     mSnapshots.invalidateCache();
     mFailure.clear();
 }
@@ -993,7 +1002,7 @@ void WorldCapture::drainTerrain(bool finish) {
     auto guard = game::client::sessionState(mContext).guard;
     if (!guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
     CaptureError error;
-    if (!mPersistent) mPersistent = refreshCapabilities().persistentChunks.available;
+    if (!mPersistent) mPersistent = refreshCapabilities().has(game::CapBit::PersistentChunks);
     auto ready = mTerrain.drainReconstructed(
         guard.dimensionId,
         columnCallbacks(mContext, guard, mPersistent, error),
@@ -1086,7 +1095,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     }
     CaptureError             error;
     SnapshotCaptureCallbacks cb;
-    if (!mPersistent) mPersistent = refreshCapabilities().persistentChunks.available;
+    if (!mPersistent) mPersistent = refreshCapabilities().has(game::CapBit::PersistentChunks);
     static_cast<TerrainReconstructCallbacks&>(cb) = columnCallbacks(ctx, guard, mPersistent, error);
     cb.isWorldReady  = [&ctx, guard, &error] { return error.read(game::world::isWorldReady(ctx, guard)); };
     cb.readLocalPose = [&ctx, guard, &error]() -> std::optional<LivePoseSample> {

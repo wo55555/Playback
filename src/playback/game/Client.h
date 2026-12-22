@@ -85,6 +85,7 @@ namespace client {
 [[nodiscard]] Status setSimulationMode(Context&, SimulationMode const&);
 [[nodiscard]] Result<Ticket> postToGameThread(Context&, WorldGuard, std::function<void()> task,
                                               std::function<void(TaskOutcome)> completion);
+[[nodiscard]] CapabilityBits capabilityBits(Context&) noexcept;
 [[nodiscard]] CapabilitySnapshot capabilities(Context&);
 [[nodiscard]] SessionState sessionState(Context&);
 // Core checks identity availability, serialization mode and payload before dispatch.

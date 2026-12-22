@@ -123,13 +123,14 @@ bool OfflineRenderBoundary::open(
 ) {
     close();
     if (mClosing) return false;
-    auto const caps    = game::client::capabilities(mContext);
+    auto const bits    = game::client::capabilityBits(mContext);
     auto       surface = game::render::surfaceMetrics(mContext);
     auto       reject  = [this](std::string reason) {
         fault(OfflineRenderBoundaryError::CaptureUnavailable, std::move(reason));
         return false;
     };
-    if (!caps.offlineRender.available || !caps.exportClock.available || !caps.frameCapture.available)
+    if (!bits.has(game::CapBit::OfflineRender) || !bits.has(game::CapBit::ExportClock)
+        || !bits.has(game::CapBit::FrameCapture))
         return reject("Offline rendering, clock or capture unavailable");
     if (auto error = game::errorOf(surface)) return reject(error->reason);
     auto const metrics = std::get<game::SurfaceMetrics>(surface);

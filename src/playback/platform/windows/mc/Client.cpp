@@ -207,6 +207,7 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         next.revision = c.caps.revision + announce;
         c.session     = s;
         c.caps        = next;
+        c.capBits     = capabilityBitsOf(c.caps);
     }
     if (announce) emit(c, &Events::capabilitiesChanged, next);
     if (sessionChanged) emit(c, &Events::sessionChanged, s);
@@ -432,6 +433,10 @@ postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::func
     auto ticket = c.ticket();
     c.tasks.push_back({g, c.session.connectionId, std::move(task), std::move(completion)});
     return ticket;
+}
+CapabilityBits capabilityBits(Context& c) noexcept {
+    std::lock_guard l(c.mutex);
+    return c.capBits;
 }
 CapabilitySnapshot capabilities(Context& c) {
     std::lock_guard l(c.mutex);
