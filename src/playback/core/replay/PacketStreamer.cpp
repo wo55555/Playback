@@ -216,14 +216,6 @@ std::optional<PacketStreamer::PacketTicket> PacketStreamer::injectGamePacket(
     std::optional<std::string> adapted;
     if (mCrossVersionMode && packetId == FullChunkData) {
         adapted = protocol::adaptLevelChunkClientBiomeUpdate(payload, mIncludeClientBiomeUpdate);
-    } else if (packetId == PlayerSkin) {
-        if (auto result = protocol::setPlayerSkinTrusted(payload, true); result.changed()) {
-            adapted = std::move(result.payload);
-        }
-    } else if (packetId == PlayerList) {
-        if (auto result = protocol::setPlayerListSkinsTrusted(payload, true); result.changed()) {
-            adapted = std::move(result.payload);
-        }
     }
     return enqueueTrackedPacket(
         packetId,

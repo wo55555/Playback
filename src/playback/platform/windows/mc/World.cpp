@@ -2,6 +2,15 @@
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/gui/screens/models/MinecraftScreenModel.h"
 #include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/network/packet/ClientboundMapItemDataPacket.h"
+#include "mc/network/packet/PlayerListPacket.h"
+#include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/PlayerSkinPacket.h"
+#include "mc/world/actor/player/LayeredAbilities.h"
+#include "mc/world/actor/player/PlayerListEntry.h"
+#include "mc/world/actor/player/SerializedSkinImpl.h"
+#include "mc/world/actor/player/TrustedSkinFlag.h"
+#include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/LevelSeed64.h"
 #include "mc/world/level/LevelSettings.h"
@@ -11,9 +20,11 @@
 #include "mc/world/level/storage/GameRules.h"
 #include "mc/world/phys/HitResult.h"
 #include "mc/world/phys/HitResultType.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/game/compat/SubChunkCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
@@ -49,6 +60,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -129,6 +141,12 @@
 #include "mc/world/level/BlockPos.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+
+#if __has_include("mc/network/packet/MobEquipmentPacketPayload.h")
+// These headers declare descriptor assignment without supplying its definition.
+NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(NetworkItemStackDescriptor const&) = default;
+#endif
+
 namespace playback::game::world {
 using namespace native;
 namespace {
@@ -136,6 +154,7 @@ using core::replay::RecordedDimensionHeightRange;
 using game::compat::dimensionIdValue;
 using game::compat::makeDimensionType;
 constexpr int32_t kFirstCustomDimensionId = 1000;
+std::atomic<int32_t> replayDefaultGameType{0};
 
 // Older headers expose an empty name store. Keep the legacy layout confined to
 // those stubs; a new, nonempty SDK layout must provide its own typed access.
@@ -579,6 +598,109 @@ Packet encode(::Packet const& packet) {
     packet.write(stream);
     return {static_cast<uint16_t>(packet.getId()), std::move(stream.mBuffer)};
 }
+void appendEquipment(std::vector<Packet>& out, Actor& actor) {
+    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
+    auto const runtime = actor.getRuntimeID();
+    int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+    out.push_back(encode(MobEquipmentPacket(runtime, actor.getCarriedItem(), slot, slot, ContainerID::Inventory)));
+    out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+
+    using Slot = SharedTypes::Legacy::EquipmentSlot;
+    auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment);
+    if (!packet) throw std::runtime_error("Unable to create snapshot armor packet");
+    auto& armor = static_cast<MobArmorEquipmentPacket&>(*packet);
+    armor.mRuntimeId = runtime;
+    armor.mHead  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Head));
+    armor.mTorso = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Torso));
+    armor.mLegs  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Legs));
+    armor.mFeet  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Feet));
+    armor.mBody  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Body));
+    out.push_back(encode(armor));
+}
+
+GameType replayGameType(LayeredAbilities const& abilities) {
+    if (abilities.getBool(AbilitiesIndex::NoClip)) return GameType::Spectator;
+    if (abilities.getBool(AbilitiesIndex::Instabuild)) return GameType::Creative;
+    if (abilities.getBool(AbilitiesIndex::Build) || abilities.getBool(AbilitiesIndex::Mine)) return GameType::Survival;
+    for (auto const& layer : *abilities.mLayers) {
+        for (auto const& ability : *layer.mAbilities) {
+            if (ability.mType == Ability::Type::Bool && ability.mValue->mBoolVal) return GameType::Adventure;
+        }
+    }
+    return static_cast<GameType>(core::protocol::resolvePlayerGameType(5, replayDefaultGameType.load()));
+}
+
+template <class PlayerPacket>
+void sanitizeReplayPlayer(PlayerPacket& player) {
+    if (player.mPlayerGameType != GameType::Default && player.mPlayerGameType != GameType::Undefined) return;
+    if constexpr (requires { player.mAbilities; }) {
+        player.mPlayerGameType = replayGameType(*player.mAbilities);
+    } else {
+        LayeredAbilities abilities;
+        player.mAbilitiesData->fillIn(abilities);
+        player.mPlayerGameType = replayGameType(abilities);
+    }
+}
+
+bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
+    if (!skin.mSkinImpl) return false;
+    auto const& image = *skin.mSkinImpl->mObject.mSkinImage;
+    if (!image.mWidth || !image.mHeight || image.mWidth > 4096 || image.mHeight > 4096) return false;
+    return image.mImageBytes.size() == static_cast<size_t>(image.mWidth) * image.mHeight * 4u;
+}
+
+void trustReplaySkin(SerializedSkinRef& skin) {
+    if (!skin.mSkinImpl) return;
+    skin.mSkinImpl->mObject.mIsPrimaryUser = false;
+    skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
+}
+
+template <class List>
+void sanitizeReplayList(List& list) {
+    auto prepare = [](SerializedSkinRef& skin) {
+        if (!hasUsableReplaySkin(skin)) skin = compat::createTrustedDefaultSkin();
+        trustReplaySkin(skin);
+    };
+    if constexpr (requires { list.mAction; }) {
+        if (list.mAction != PlayerListPacketType::Add) return;
+        for (auto& entry : *list.mEntries) prepare(*entry.mSkin);
+    } else {
+        for (auto& entry : *list.mEntries) {
+            std::visit([&](auto& value) {
+                if constexpr (requires { value.mSkin; }) {
+                    if (value.mAction == PlayerListPacketType::Add) prepare(*value.mSkin);
+                }
+            }, entry);
+        }
+    }
+}
+
+template <class Saved>
+bool needsMapPixels(Saved& saved) {
+    if constexpr (requires { saved.getPixels(); }) return saved.getPixels().size() == 0;
+    else return saved.mPixels->empty();
+}
+
+template <class Map>
+void restoreReplayMap(Level& level, Map& map, bool afterDispatch) {
+    if (map.mMapPixels->empty()) return;
+    auto restore = [&](ActorUniqueID const& id) {
+        auto* saved = level.getMapSavedData(id);
+        if (!saved) {
+            saved = &level.createMapSavedData(
+                id, map.mMapOrigin, makeDimensionType(static_cast<int>(map.mDimension)), static_cast<int>(map.mScale)
+            );
+        }
+        if (afterDispatch && needsMapPixels(*saved)) map.applyToMap(*saved, false);
+    };
+    if constexpr (requires { map.mMapIds; }) {
+        for (auto const& id : *map.mMapIds) restore(id);
+    } else {
+        restore(*map.mMapId);
+        for (auto const& id : *map.mCreationMapIds) restore(id);
+    }
+}
+
 std::shared_ptr<::Packet> decode(MinecraftPacketIds id, std::string_view bytes) {
     auto                 p = MinecraftPackets::createPacket(id);
     ReadOnlyBinaryStream in(bytes, false);
@@ -814,10 +936,20 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
     };
     if (detail == ActorDetail::WithSpawn) {
         auto spawn = a->tryCreateAddActorPacket();
+        if (a->isPlayer()) {
+            auto& player = static_cast<Player&>(*a);
+            if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
+                spawn = std::make_unique<AddPlayerPacket>(player);
+            auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
+            auto& level = player.getLevel();
+            addPlayer.mPlayerGameType = static_cast<GameType>(core::protocol::resolvePlayerGameType(
+                static_cast<int32_t>(player.getPlayerGameType()), static_cast<int32_t>(level.getDefaultGameType())
+            ));
+        }
         if (spawn) {
             syncAddActorPacketTransform(*spawn, *a);
             s.spawnPacket = encode(*spawn);
-        } else if (a->isPlayer()) s.spawnPacket = encode(AddPlayerPacket(static_cast<Player&>(*a)));
+        }
     }
     return std::optional{std::move(s)};
 } catch (...) {
@@ -846,6 +978,20 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     bar.mContainerId      = ContainerID::Inventory;
     out.push_back(encode(bar));
     out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
+    appendEquipment(out, p);
+    if (&p == local()) {
+        // The snapshot appends this batch after all spawns and remaps local references together.
+        auto actors = enumerateActors(c, g);
+        if (auto error = errorOf(actors)) return *error;
+        for (auto const& key : std::get<0>(actors)) {
+            if (key.uniqueId == k.uniqueId) continue;
+            auto* actor = resolve(key);
+            if (!actor || !actor->isAlive()) continue;
+            if (!actor->isPlayer() && (!actor->hasCategory(ActorCategory::Mob) || !actor->tryCreateAddActorPacket()))
+                continue;
+            appendEquipment(out, *actor);
+        }
+    }
     return out;
 } catch (...) {
     return failed(__func__);
@@ -1203,12 +1349,39 @@ Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end
         {hit.mPos.x, hit.mPos.y, hit.mPos.z}
     };
 }
+void setReplayDefaultGameType(Context&, int32_t gameType) noexcept { replayDefaultGameType.store(gameType); }
+
 Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
     auto type = static_cast<MinecraftPacketIds>(id);
     if (type == MinecraftPacketIds::FullChunkData || type == MinecraftPacketIds::SubChunkPacket)
         return invalid(__func__);
-    return dispatch(c, decode(type, payload));
+    auto packet = decode(type, payload);
+    if (!packet) return invalid(__func__);
+    switch (type) {
+    case MinecraftPacketIds::AddPlayer:
+        sanitizeReplayPlayer(static_cast<AddPlayerPacket&>(*packet));
+        break;
+    case MinecraftPacketIds::PlayerList:
+        sanitizeReplayList(static_cast<PlayerListPacket&>(*packet));
+        break;
+    case MinecraftPacketIds::PlayerSkin: {
+        auto& skin = *static_cast<PlayerSkinPacket&>(*packet).mSkin;
+        if (!hasUsableReplaySkin(skin)) return okStatus();
+        trustReplaySkin(skin);
+        break;
+    }
+    case MinecraftPacketIds::MapData: {
+        auto& map = static_cast<ClientboundMapItemDataPacket&>(*packet);
+        auto& level = local()->getLevel();
+        restoreReplayMap(level, map, false);
+        auto status = dispatch(c, packet);
+        if (isOk(status)) restoreReplayMap(level, map, true);
+        return status;
+    }
+    default: break;
+    }
+    return dispatch(c, std::move(packet));
 } catch (...) {
     return failed(__func__);
 }

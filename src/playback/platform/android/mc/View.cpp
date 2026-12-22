@@ -834,8 +834,16 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g))
                 return unavailable("applyPresentation", "Presentation restore pending");
         }
-        if (camera.mode != CameraMode::NativeFree && !camera.pose) return invalid("camera.pose");
-        if (camera.pose) {
+        auto releaseCamera = [&] {
+            rt.clearCameraOverride();
+            presentationHooks.roll = 0.0f;
+        };
+        bool const nativeFree = camera.mode == CameraMode::NativeFree;
+        if (!nativeFree && !camera.pose) {
+            releaseCamera();
+            return invalid("camera.pose");
+        }
+        if (!nativeFree) {
             auto const& pose = *camera.pose;
             if (!pose.valid || !positionValid(pose.position, pose.yaw, pose.pitch) || !std::isfinite(pose.roll)
                 || !(pose.fov > 1 && pose.fov < 179))
@@ -873,9 +881,10 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (v.screenPreview && !rt.hasScreenPreviewHooks()) return unavailable("screenPreview");
         bool filter = !scene.isDefault() || !v.hiddenRuntimeIds.empty() || v.hideSubject;
         if (filter && !rt.isEntityRenderHooksInstalled()) return unavailable("entityVisibility");
-        if (!camera.pose && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
+        if (nativeFree && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
             && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
             && !v.pauseParticleAging && !handPass) {
+            if (!c.presentationGuard) releaseCamera();
             restorePresentation(c);
             if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
             return okStatus();
@@ -944,12 +953,15 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             else if (firstApply) c.presentationGuard.reset();
             return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
         }
-        if (camera.pose) {
+        if (nativeFree) {
+            releaseCamera();
+            copy.camera.pose.reset();
+        } else {
             auto& pose = *camera.pose;
             auto  pos  = pose.position;
             rt.setCameraOverride(true, pos.x, pos.y, pos.z, pose.yaw, pose.pitch, pose.fov);
             presentationHooks.roll = pose.roll;
-        } else rt.clearCameraOverride();
+        }
         presentationHooks.mHideFirstPersonHands = !v.firstPersonHandsVisible;
         presentationHooks.pauseParticles        = v.pauseParticleAging;
         applyFog(weather, e.disableFog, a);

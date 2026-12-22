@@ -34,6 +34,18 @@
 
 namespace playback::platform::android::detail {
 
+inline std::atomic<int32_t> mLevelDefaultGameType{0};
+inline std::atomic<int32_t> mReplayDefaultGameType{0};
+
+inline int32_t levelDefaultGameType() noexcept { return mLevelDefaultGameType.load(std::memory_order_acquire); }
+inline void setLevelDefaultGameType(int32_t gameType) noexcept {
+    mLevelDefaultGameType.store(gameType, std::memory_order_release);
+}
+inline int32_t replayDefaultGameType() noexcept { return mReplayDefaultGameType.load(std::memory_order_acquire); }
+inline void setReplayDefaultGameType(int32_t gameType) noexcept {
+    mReplayDefaultGameType.store(gameType, std::memory_order_release);
+}
+
 // The runtime is a singleton. Trampolines use the same dispatch leases and
 // shutdown drain as HookOwner; only scalar presentation state crosses threads.
 struct PresentationHooks {

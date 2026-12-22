@@ -324,6 +324,7 @@ private:
     bool                      mExportForceSnapshot{false};
     bool                      mExportFailed{false};
 
+    // A completed seek can revisit the same preview pose after native free flight.
     std::atomic<uint64_t> mSeekFinishCount{0};
     std::atomic<bool>     mActive{false};
     std::atomic<bool>     mLiveSessionAtomic{false};

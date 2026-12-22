@@ -678,19 +678,6 @@ TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheRemapsSnapshotAndRetainsO
     }
 }
 
-TEST(LocalPlayerRemapIntegrationTest, SetPlayerSkinTrustedRoundTrip) {
-
-    std::string const untrusted = buildPlayerSkinPayload(kLocalUuid, false, "skin_tail");
-    auto const        trusted   = protocol::setPlayerSkinTrusted(untrusted, true);
-    ASSERT_EQ(trusted.status, protocol::PacketTransformStatus::Changed);
-    ASSERT_TRUE(trusted.changed());
-    EXPECT_EQ(trusted.payload, buildPlayerSkinPayload(kLocalUuid, true, "skin_tail"));
-
-    auto const unchanged = protocol::setPlayerSkinTrusted(trusted.payload, true);
-    EXPECT_EQ(unchanged.status, protocol::PacketTransformStatus::Unchanged);
-    EXPECT_TRUE(unchanged.unchanged());
-}
-
 TEST(LocalPlayerRemapIntegrationTest, RejectsCorruptedSensitivePacketsInCodecAndSnapshot) {
     game::fake::ScopedFakeContext ctx;
     auto const native = game::fake::nativeRemap(ctx);
@@ -728,22 +715,6 @@ TEST(LocalPlayerRemapIntegrationTest, RejectsCorruptedSensitivePacketsInCodecAnd
     ASSERT_EQ(snap.snapshotGamePackets.size(), 1u);
     EXPECT_EQ(snap.snapshotGamePackets[0].packetId, P::PlayerList);
     EXPECT_EQ(snap.snapshotGamePackets[0].payload, buildPlayerListAddPayload(kTargetG, kTargetU, "Local", ""));
-}
-
-TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
-
-    std::string const untrusted = buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x00", 1));
-    auto const        trusted   = protocol::setPlayerListSkinsTrusted(untrusted, true);
-    ASSERT_EQ(trusted.status, protocol::PacketTransformStatus::Changed);
-    ASSERT_TRUE(trusted.changed());
-    EXPECT_EQ(trusted.payload, buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x01", 1)));
-
-    EXPECT_EQ(protocol::setPlayerListSkinsTrusted(trusted.payload, true).status, protocol::PacketTransformStatus::Unchanged);
-
-    auto const reverted = protocol::setPlayerListSkinsTrusted(trusted.payload, false);
-    ASSERT_EQ(reverted.status, protocol::PacketTransformStatus::Changed);
-    EXPECT_EQ(reverted.payload, untrusted);
-    EXPECT_EQ(protocol::setPlayerListSkinsTrusted(reverted.payload, false).status, protocol::PacketTransformStatus::Unchanged);
 }
 
 TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassification) {
@@ -801,7 +772,7 @@ TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUui
     game::fake::ScopedFakeContext ctx;
     auto const native = game::fake::nativeRemap(ctx);
 
-    // Unknown action/variant tag fails remap, fails skin trust with Invalid, and preserves caller out on parse.
+    // Unknown tags fail remapping and leave the parse output unchanged.
     ByteBuffer unknownCereal;
     unknownCereal.writeUnsignedVarInt(1u);
     unknownCereal.writeByte(2u);
@@ -818,7 +789,6 @@ TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUui
             protocol::remapLocalPlayerPacket(P::PlayerList, badPayload, kSpec, {}, native).status,
             protocol::LocalPlayerRemapStatus::Failed
         );
-        EXPECT_EQ(protocol::setPlayerListSkinsTrusted(badPayload, true).status, protocol::PacketTransformStatus::Invalid);
 
         std::vector<protocol::PlayerListEntrySummary> out{
             protocol::PlayerListEntrySummary{.uuid = kOtherUuid, .uniqueId = 777, .name = "Keep", .isRemove = false}

@@ -1678,14 +1678,6 @@ TEST(AndroidNativePacketRemapTest, OutOfRangeSerializationModeReturnsUnsupported
                 .status,
             LocalPlayerRemapStatus::Remapped
         );
-        EXPECT_EQ(
-            core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, mode).status,
-            PacketTransformStatus::Changed
-        );
-        EXPECT_EQ(
-            core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, mode).status,
-            PacketTransformStatus::Changed
-        );
     }
 
     for (auto mode : {6u, 99u}) {
@@ -1703,14 +1695,6 @@ TEST(AndroidNativePacketRemapTest, OutOfRangeSerializationModeReturnsUnsupported
             core::protocol::remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, mode);
         EXPECT_EQ(remapList.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(remapList.payload.empty());
-
-        auto const skinTrust = core::protocol::setPlayerSkinTrusted(skinBuf.view(), true, mode);
-        EXPECT_EQ(skinTrust.status, PacketTransformStatus::Unsupported);
-        EXPECT_TRUE(skinTrust.payload.empty());
-
-        auto const listSkinTrust = core::protocol::setPlayerListSkinsTrusted(listBuf.view(), true, mode);
-        EXPECT_EQ(listSkinTrust.status, PacketTransformStatus::Unsupported);
-        EXPECT_TRUE(listSkinTrust.payload.empty());
     }
 }
 

@@ -35,6 +35,15 @@ struct ActorSpawnIds {
 
 [[nodiscard]] std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view payload) noexcept;
 
+[[nodiscard]] bool    isExplicitPlayerGameType(int32_t gameType) noexcept;
+[[nodiscard]] int32_t resolvePlayerGameType(int32_t rawGameType, int32_t worldDefaultGameType = 0) noexcept;
+[[nodiscard]] int32_t inferGameTypeFromAbilityFlags(uint32_t abilitiesSet, uint32_t abilityValues) noexcept;
+
+[[nodiscard]] std::string encodeUpdatePlayerGameType(int32_t gameType, int64_t targetPlayerUniqueId, uint64_t tick = 0);
+[[nodiscard]] std::optional<int32_t> extractUpdatePlayerGameType(
+    std::string_view payload, int64_t* targetUniqueIdOut = nullptr, uint64_t* tickOut = nullptr
+) noexcept;
+
 [[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec);
 
 [[nodiscard]] bool parsePlayerListEntries(std::string_view payload, std::vector<PlayerListEntrySummary>& out) noexcept;
@@ -49,15 +58,6 @@ using NativeLocalPlayerRemapFn = std::function<LocalPlayerRemapResult(
     LocalPlayerRemapSpec const&     spec,
     std::optional<uint32_t>         serializationMode = std::nullopt,
     NativeLocalPlayerRemapFn const& nativeRemap = {}
-);
-
-[[nodiscard]] PacketTransformResult
-setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode = std::nullopt);
-
-[[nodiscard]] PacketTransformResult setPlayerListSkinsTrusted(
-    std::string_view        payload,
-    bool                    trusted,
-    std::optional<uint32_t> serializationMode = std::nullopt
 );
 
 [[nodiscard]] std::string encodeMovePlayer(MovePlayerSpec const& spec);
@@ -96,8 +96,10 @@ encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col);
 
 [[nodiscard]] std::optional<int32_t> extractPacketDimension(uint16_t packetId, std::string_view payload) noexcept;
 
+[[nodiscard]] std::string encodeSetTime(int32_t time);
 [[nodiscard]] std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept;
 
+[[nodiscard]] std::string encodeLevelEvent(int32_t eventId, float x, float y, float z, int32_t data);
 [[nodiscard]] std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept;
 
 [[nodiscard]] std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept;

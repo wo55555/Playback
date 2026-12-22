@@ -1541,6 +1541,8 @@ bool AndroidGameRuntime::shutdown() {
             game::activeContext().clientInstance.store(nullptr);
             mLocalDimensionId.store(-1, std::memory_order_release);
             mLocalGameType.store(0, std::memory_order_release);
+            setLevelDefaultGameType(0);
+            setReplayDefaultGameType(0);
             mLocalDimensionReadLatch.reset();
             mLoggedDimensionId.store(false, std::memory_order_release);
             mLoggedDimensionProbe.store(false, std::memory_order_release);
@@ -2121,6 +2123,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         std::lock_guard lock(mTickDedupMutex);
         if (mStopping.load(std::memory_order_acquire)) return ret;
         if (active && (!wasActive || worldSessionId() == 0)) {
+            setLevelDefaultGameType(0);
             (void)ensureConnectionId();
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
@@ -2166,8 +2169,17 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
 
     // Sample on the game thread; sessionState may be queried from other threads.
-    int const gameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
-        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : 0;
+    if (isSanePtr(clientLevel) && anchors.levelGetDefaultGameTypeSlot >= 0) {
+        if (auto const fn = resolveInstanceVtableFn(clientLevel, anchors.levelGetDefaultGameTypeSlot, 0, anchors)) {
+            int const rawLevelDefaultGameType = reinterpret_cast<int (*)(void*)>(fn)(clientLevel);
+            if (core::protocol::isExplicitPlayerGameType(rawLevelDefaultGameType)) {
+                setLevelDefaultGameType(rawLevelDefaultGameType);
+            }
+        }
+    }
+    int const rawPlayerGameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
+        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : -1;
+    auto const gameType = core::protocol::resolvePlayerGameType(rawPlayerGameType, levelDefaultGameType());
     mLocalGameType.store(gameType, std::memory_order_release);
     if (inGame && isSanePtr(lp)) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;

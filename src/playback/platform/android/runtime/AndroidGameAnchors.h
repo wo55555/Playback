@@ -286,6 +286,7 @@ struct AndroidGameAnchors {
     int       inventorySetItemSlot        = -1;
     uintptr_t playerGetGameTypeVa         = 0;
     int       playerSetGameTypeSlot       = -1;
+    int       levelGetDefaultGameTypeSlot = -1;
 
     // ItemInUseComponent layout
     uint32_t itemInUseTypeHash    = 0;

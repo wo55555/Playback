@@ -133,6 +133,23 @@ std::set<std::string> announcedStack(std::string_view payload) {
 using Spec    = protocol::LocalPlayerRemapSpec;
 using Packets = SnapshotCaptureCallbacks::Packets;
 
+void appendWorldState(Packets& packets, game::WorldSample const& sample) {
+    if (std::ranges::none_of(packets, [](auto const& packet) { return packet.packetId == ids::SetTime; })) {
+        packets.push_back({ids::SetTime, protocol::encodeSetTime(static_cast<int32_t>(sample.timeOfDay))});
+    }
+    protocol::GameRuleEntry const rules[]{
+        {.name = "dodaylightcycle", .type = protocol::GameRuleType::Bool, .boolValue = sample.daylightCycle},
+        {.name = "doweathercycle", .type = protocol::GameRuleType::Bool, .boolValue = sample.weatherCycle},
+    };
+    packets.push_back({ids::GameRulesChanged, protocol::encodeGameRulesChanged(rules)});
+    auto weather = [&](float level, int32_t start, int32_t stop) {
+        auto const data = level > 0 ? static_cast<int32_t>(std::min(level, 1.0f) * 65535.0f) : 0;
+        packets.push_back({ids::LevelEvent, protocol::encodeLevelEvent(level > 0 ? start : stop, 0, 0, 0, data)});
+    };
+    weather(sample.rainLevel, 3001, 3003);
+    weather(sample.lightningLevel, 3002, 3004);
+}
+
 struct CaptureError {
     std::optional<game::Error> first;
     void                       fail(std::string message, game::ErrorCode code = game::ErrorCode::Failed) {
@@ -996,6 +1013,11 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     }
     Packets                  passive;
     auto                     request = makeSnapshotRequest(session, finishNow, pending, &passive);
+    {
+        std::lock_guard lock(mMutex);
+        auto const&     start = mPassiveCache.startGameIdentity();
+        session.gameType = protocol::resolvePlayerGameType(session.gameType, start ? start->gameType : 0);
+    }
     CaptureError             error;
     SnapshotCaptureCallbacks cb;
     static_cast<TerrainReconstructCallbacks&>(cb) = columnCallbacks(ctx, guard, mPersistent, error);
@@ -1080,6 +1102,10 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         return payload;
     };
     result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);
+    if (result.status == Status::Ready && !error.first) {
+        auto const sample = error.read(game::world::sampleWorld(ctx, guard));
+        if (!error.first) appendWorldState(passive, sample);
+    }
     if (game::client::sessionState(ctx).guard != guard)
         error.fail("World changed during snapshot", game::ErrorCode::StaleSession);
     if (error.first) {
@@ -1097,6 +1123,10 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         appendMoved(passive, result.entityPackets);
         result.entityPackets = std::move(passive);
         appendMoved(result.entityPackets, inventory);
+        result.entityPackets.push_back({
+            ids::UpdatePlayerGameType,
+            protocol::encodeUpdatePlayerGameType(session.gameType, protocol::kRecordedPlayerUniqueId)
+        });
         for (auto const& packet : result.configurationPackets) {
             if (packet.packetId == ids::ItemRegistryPacket && mConfig.itemRegistryPacket().empty()) {
                 observeConfiguration(packet.packetId, packet.payload);

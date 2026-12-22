@@ -55,6 +55,7 @@ namespace world {
 [[nodiscard]] Status leaveReplayWorld(Context&, WorldGuard);
 [[nodiscard]] Status changeDimension(Context&, WorldGuard, DimensionChangeRequest const&);
 [[nodiscard]] Result<DimensionStatus> dimensionStatus(Context&);
+void setReplayDefaultGameType(Context&, std::int32_t gameType) noexcept;
 [[nodiscard]] Status applyPacket(Context&, WorldGuard, std::uint16_t id, std::string_view payload);
 [[nodiscard]] Result<WorldSample> sampleWorld(Context&, WorldGuard);
 [[nodiscard]] Result<BlockPickResult> pickBlock(Context&, WorldGuard, Vec3 start, Vec3 end);

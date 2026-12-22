@@ -15,6 +15,7 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 #include "mc/world/level/storage/LevelData.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
@@ -165,7 +166,9 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.localRuntimeId         = player->getRuntimeID().rawID;
         s.localPlayerUuid        = std::bit_cast<UuidBytes>(player->getUuid());
         s.localIdentityTrusted   = s.localActorId && s.localRuntimeId && *s.localPlayerUuid != UuidBytes{};
-        s.gameType               = static_cast<int>(player->getPlayerGameType());
+        s.gameType = core::protocol::resolvePlayerGameType(
+            static_cast<int32_t>(player->getPlayerGameType()), static_cast<int32_t>(level->getDefaultGameType())
+        );
         s.localViewSampleRate    = 60;
         s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
                     && bool(player->getDimension().mChunkSource);

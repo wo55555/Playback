@@ -738,6 +738,109 @@ TEST(ReplayCameraControllerTest, SuppressesAndReengagesPreviewTimelineInFullscre
     playback::keyframe::setPreviewCameraApplied(false);
 }
 
+struct PreviewCameraFrames {
+    ReplayCameraController cam;
+    ReplayCameraController::FrameInput input{.isPaused = true};
+    LivePose live{100.0f, 90.0f, -40.0f, 125.0f, -15.0f, 55.0f, true};
+    ReplayCameraController::PreSampledPreview preview{};
+    std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline = makeSingleKeyframeTimeline();
+
+    PreviewCameraFrames() { cam.setFullscreenNativeControl(true, false); }
+    ~PreviewCameraFrames() {
+        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+        keyframe::setPreviewCameraApplied(false);
+    }
+
+    void publish() { keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline); }
+
+    auto frame() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, {}, live, preview, {}, {}, input);
+    }
+};
+
+TEST(ReplayCameraControllerTest, PausedInsertKeyframeAtCurrentViewKeepsNativeFreeControl) {
+    PreviewCameraFrames f;
+    EXPECT_FALSE(f.frame().applyOverride);
+    f.publish();
+    EXPECT_FALSE(f.frame().applyOverride);
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    for (int i = 0; i < 10; ++i) {
+        f.live.x += 2.0f;
+        f.live.yaw += 5.0f;
+        auto const out = f.frame();
+        EXPECT_FALSE(out.applyOverride);
+        EXPECT_FALSE(out.clearOverride);
+        EXPECT_FLOAT_EQ(f.cam.freeCamera().x, f.live.x);
+    }
+    f.live.pitch += 3.0f;
+    auto const captured = f.cam.captureClientCamera(std::nullopt, f.live);
+    EXPECT_FLOAT_EQ(captured.pitch, f.live.pitch);
+    EXPECT_FLOAT_EQ(captured.yaw, f.live.yaw);
+    f.preview = {true, captured.toRenderState()};
+    EXPECT_FALSE(f.frame().applyOverride);
+    f.live.z += 8.0f;
+    EXPECT_FALSE(f.frame().applyOverride);
+}
+
+TEST(ReplayCameraControllerTest, PausedScrubOrSeekParksOnceThenReleasesControl) {
+    PreviewCameraFrames f;
+    f.publish();
+    EXPECT_FALSE(f.frame().applyOverride);
+    auto target = f.cam.captureClientCamera(std::nullopt, f.live).toRenderState();
+    target.x += 20.0f;
+    target.yaw += 15.0f;
+    f.preview = {true, target};
+    auto const park = f.frame();
+    EXPECT_TRUE(park.applyOverride);
+    EXPECT_FLOAT_EQ(park.x, target.x);
+    EXPECT_FLOAT_EQ(park.yaw, target.yaw);
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    f.live.x   = target.x;
+    f.live.yaw = target.yaw;
+    auto const arrived = f.frame();
+    EXPECT_TRUE(arrived.clearOverride);
+    EXPECT_FALSE(arrived.applyOverride);
+    f.live.x += 5.0f;
+    EXPECT_FALSE(f.frame().applyOverride);
+    ++f.input.seekFinishCount;
+    for (int i = 0; i < 6; ++i) EXPECT_TRUE(f.frame().applyOverride);
+    auto const capped = f.frame();
+    EXPECT_TRUE(capped.clearOverride);
+    EXPECT_FALSE(capped.applyOverride);
+    EXPECT_FALSE(f.frame().applyOverride);
+    f.cam.setFullscreenNativeControl(true, true);
+    EXPECT_FALSE(f.frame().applyOverride);
+    f.cam.setFullscreenNativeControl(true, false);
+    EXPECT_TRUE(f.frame().applyOverride);
+    f.preview.state.reset();
+    EXPECT_TRUE(f.frame().clearOverride);
+}
+
+TEST(ReplayCameraControllerTest, PlayingPreviewAppliesContinuouslyAndPausingReleasesControl) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.input.isPaused = false;
+    for (int i = 0; i < 8; ++i) EXPECT_TRUE(f.frame().applyOverride);
+    EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+    f.input.isPaused = true;
+    auto const released = f.frame();
+    EXPECT_TRUE(released.clearOverride);
+    EXPECT_FALSE(released.applyOverride);
+    f.live.x += 10.0f;
+    EXPECT_FALSE(f.frame().applyOverride);
+    f.input.isPaused = false;
+    EXPECT_TRUE(f.frame().applyOverride);
+    f.cam.parkPlayingPreviewOnPause();
+    f.input.isPaused = true;
+    auto const handoff = f.frame();
+    EXPECT_TRUE(handoff.applyOverride);
+    EXPECT_FLOAT_EQ(handoff.x, 100.0f);
+    f.live.x = handoff.x;
+    EXPECT_TRUE(f.frame().clearOverride);
+    f.live.yaw += 30.0f;
+    EXPECT_FALSE(f.frame().applyOverride);
+}
+
 TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) {
     ReplayCameraController cam;
     cam.setFullscreenNativeControl(true, true);

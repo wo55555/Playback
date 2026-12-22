@@ -470,6 +470,22 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                         ImGuiChildFlags_None,
                         ImGuiWindowFlags_NoBackground
                     )) {
+                    ImGui::TextUnformatted("playback.refactorEditor.viewport.guides"_tr().c_str());
+                    float const gap = 12.0f * s;
+                    float const tileW = std::max(1.0f, (ImGui::GetContentRegionAvail().x - 2.0f * gap) / 3.0f);
+                    auto next = ctx.ui.compositionGuides;
+                    auto guideTile = [&](char const* id, std::string const& label, bool& active) {
+                        if (drawMenuTile(id, nullptr, label, {}, theme::kAccent, tileW, 52.0f * s, s, true, active)) {
+                            active = !active;
+                            ctx.dispatch(state::editor::actions::SetCompositionGuides{next});
+                        }
+                    };
+                    guideTile("guide-thirds", "playback.refactorEditor.viewport.guideThirds"_tr(), next.thirds);
+                    ImGui::SameLine(0.0f, gap);
+                    guideTile("guide-centre", "playback.refactorEditor.viewport.guideCentre"_tr(), next.centre);
+                    ImGui::SameLine(0.0f, gap);
+                    guideTile("guide-safe", "playback.refactorEditor.viewport.guideSafe"_tr(), next.safe);
+                    ImGui::Dummy({0.0f, 8.0f * s});
                     panels.details.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &innerDrawerClose);
                 }
                 ImGui::EndChild();

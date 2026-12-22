@@ -4,6 +4,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/runtime/VtablePatch.h"
@@ -15,14 +16,22 @@
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/deps/core/utility/BinaryStream.h"
+#include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
 #include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/MinecraftPackets.h"
 #include "mc/network/NetEventCallback.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/network/Packet.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/StartGamePacket.h"
+#include "mc/network/packet/UpdateBlockPacket.h"
+#include "mc/network/packet/UpdateBlockSyncedPacket.h"
+#include "mc/network/packet/UpdateSubChunkBlocksPacket.h"
+#include "mc/network/packet/UpdateSubChunkNetworkBlockInfo.h"
+#include "mc/world/level/BlockPalette.h"
+#include "mc/world/level/block/Block.h"
 
 #include <atomic>
 #include <chrono>
@@ -130,6 +139,53 @@ bool isIntegratedServer(NetEventCallback const& callback) {
     return server && &callback == static_cast<NetEventCallback const*>(server.as_ptr());
 }
 
+bool makeBlockNetworkIdsPortable(Packet& packet, BlockPalette const& palette) {
+    auto const& blocks = *palette.mBlockFromNetworkId;
+    auto rewrite = [&](uint& runtimeId) {
+        if (runtimeId >= blocks.size()) return false;
+        auto const* block = blocks[runtimeId];
+        if (!block) return false;
+        uint const hash = block->mSerializationIdHashForNetwork;
+        if (!hash || hash == runtimeId) return false;
+        runtimeId = hash;
+        return true;
+    };
+    switch (packet.getId()) {
+    case MinecraftPacketIds::UpdateBlock:
+        return rewrite(static_cast<UpdateBlockPacket&>(packet).mRuntimeId);
+    case MinecraftPacketIds::UpdateBlockSynced:
+        return rewrite(static_cast<UpdateBlockSyncedPacket&>(packet).mRuntimeId);
+    case MinecraftPacketIds::UpdateSubChunkBlocks: {
+        auto& changed = *static_cast<UpdateSubChunkBlocksPacket&>(packet).mBlocksChanged;
+        bool  updated = false;
+        for (auto& info : *changed.mStandards) updated |= rewrite(info.mRuntimeId);
+        for (auto& info : *changed.mExtras) updated |= rewrite(info.mRuntimeId);
+        return updated;
+    }
+    default:
+        return false;
+    }
+}
+
+void normalizeBlockPayload(MinecraftPacketIds id, std::string& bytes) try {
+    auto level = playback::game::clientLevel();
+    if (!level || level->blockNetworkIdsAreHashes()) return;
+
+    // Only the recording copy can use hashes while the live level expects palette indices.
+    auto                 copy = MinecraftPackets::createPacket(id);
+    ReadOnlyBinaryStream input(bytes, false);
+    if (!copy || copy->getId() != id || !copy->read(input) || !input.ensureReadCompleted()) {
+        log::warn(game::activeContext(), "Unable to decode block update for network ID normalization");
+        return;
+    }
+    if (!makeBlockNetworkIdsPortable(*copy, level->getBlockPalette())) return;
+    BinaryStream output;
+    copy->write(output);
+    if (!output.mBuffer.empty()) bytes = std::move(output.mBuffer);
+} catch (std::exception const& e) {
+    log::warn(game::activeContext(), "Block network ID normalization failed: {}", e.what());
+}
+
 template <class P>
 void observe(P const& packet, std::string& bytes, game::PacketDirection direction) try {
     auto& c = game::activeContext();
@@ -138,7 +194,8 @@ void observe(P const& packet, std::string& bytes, game::PacketDirection directio
     if (mode == game::PacketCaptureMode::Off) return;
     game::PacketView event{};
     event.direction = direction;
-    event.packetId = static_cast<uint32_t>(packet.getId());
+    auto const id = packet.getId();
+    event.packetId = static_cast<uint32_t>(id);
     if (direction == game::PacketDirection::Outbound) {
         if (mode != game::PacketCaptureMode::ReplayRequests
             || event.packetId != core::protocol::PacketIds::SubChunkRequestPacket) return;
@@ -152,7 +209,10 @@ void observe(P const& packet, std::string& bytes, game::PacketDirection directio
         packet.write(stream);
         bytes = std::move(stream.mBuffer);
     }
-    if (packet.getId() == MinecraftPacketIds::ChangeDimension) {
+    if (id == MinecraftPacketIds::UpdateBlock || id == MinecraftPacketIds::UpdateBlockSynced
+        || id == MinecraftPacketIds::UpdateSubChunkBlocks) {
+        normalizeBlockPayload(id, bytes);
+    } else if (id == MinecraftPacketIds::ChangeDimension) {
         auto const& change = static_cast<ChangeDimensionPacket const&>(packet);
         game::native::emit(c, &game::Events::dimensionPending, game::compat::dimensionIdValue(*change.mDimensionId));
     }

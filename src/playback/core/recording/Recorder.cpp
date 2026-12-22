@@ -1649,6 +1649,20 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
 }
 
 void Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
+    mRecordedWorldDefaultGameType = 0;
+    for (auto const& packet : bundle.configurationPackets) {
+        if (packet.packetId != protocol::PacketIds::StartGame) continue;
+        if (auto const start = protocol::parseStartGameIdentity(packet.payload))
+            mRecordedWorldDefaultGameType = protocol::resolvePlayerGameType(start->gameType);
+    }
+    // Use the mode captured with the spawn, even if the live player has changed mode since then.
+    mLastRecordedGameType = mRecordedWorldDefaultGameType;
+    for (auto const& packet : bundle.entityPackets) {
+        if (packet.packetId != protocol::PacketIds::UpdatePlayerGameType) continue;
+        int64_t    target{};
+        auto const mode = protocol::extractUpdatePlayerGameType(packet.payload, &target);
+        if (mode && target == protocol::kRecordedPlayerUniqueId) mLastRecordedGameType = *mode;
+    }
     mNeedsInitialSnapshot.store(false, std::memory_order_release);
     mHasOpenChunk.store(true, std::memory_order_release);
     mOpenChunkHasData = true;
@@ -1687,6 +1701,20 @@ bool Recorder::flushCaptureDeltaLocked(bool packetsOnly, LivePoseSample const* p
     if (!delta.failure.empty()) {
         failRecordingLocked(delta.failure);
         return false;
+    }
+
+    if (!packetsOnly) {
+        auto const session = game::client::sessionState(mContext);
+        if (session.guard == mSnapshotGuard && session.playerAvailable) {
+            auto const mode = protocol::resolvePlayerGameType(session.gameType, mRecordedWorldDefaultGameType);
+            if (mode != mLastRecordedGameType) {
+                delta.packets.push_back({
+                    protocol::PacketIds::UpdatePlayerGameType,
+                    protocol::encodeUpdatePlayerGameType(mode, protocol::kRecordedPlayerUniqueId)
+                });
+                mLastRecordedGameType = mode;
+            }
+        }
     }
 
     if (!delta.persistentChunks.empty()) {

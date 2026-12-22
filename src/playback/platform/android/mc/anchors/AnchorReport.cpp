@@ -673,6 +673,7 @@ namespace {
     X(inventoryGetItemSlot)                                                                                            \
     X(inventorySetItemSlot)                                                                                            \
     X(playerSetGameTypeSlot)                                                                                           \
+    X(levelGetDefaultGameTypeSlot)                                                                                     \
     X(ssfPlayAtSlot)
 
 #define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \

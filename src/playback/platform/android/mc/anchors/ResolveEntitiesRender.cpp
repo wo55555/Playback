@@ -1720,6 +1720,38 @@ void resolveGameType(ResolveContext& ctx, uintptr_t handler) {
     }
     if (matches.size() == 1) std::tie(ctx.out.playerSetGameTypeSlot, ctx.out.playerGetGameTypeVa) = *matches.begin();
     else if (matches.empty() && directGetters.size() == 1) ctx.out.playerGetGameTypeVa = *directGetters.begin();
+
+    auto const setterSlot = ctx.out.playerSetGameTypeSlot;
+    auto const& player = ctx.getSlots("Player");
+    if (setterSlot < 0 || static_cast<size_t>(setterSlot) >= player.size()) return;
+    auto const setter = player[setterSlot];
+    if ((setter & 3u) || !ctx.concreteEntry(setter)) return;
+    auto const [size, p, n] = ctx.img.getFuncInsns(setter);
+    if (!p || n < 4 || n > size / sizeof(*p)) return;
+
+    auto const& level = ctx.getSlots("Level");
+    size_t const slotLimit = level.empty() ? 512 : level.size();
+    // The setter selects the level default when the requested game type is 5.
+    for (size_t i = 2; i + 1 < n; ++i) {
+        if ((p[i] & 0xfffffc1fu) != 0x7100141fu) continue;
+        bool hasSelect = false;
+        for (size_t j = i + 1; j < n && j - i <= 3; ++j) {
+            if ((p[j] & 0x7fe00c00u) == 0x1a800000u) {
+                hasSelect = true;
+                break;
+            }
+        }
+        if (!hasSelect) continue;
+        for (size_t j = i - 1; j > 0 && i - j <= 8; --j) {
+            auto const call = decBrBlr(p[j]);
+            if (!call || !call->isBlr || call->rn == 31) continue;
+            auto const load = decLdrXUimm(p[j - 1]);
+            if (!load || load->rt != call->rn || load->rn != call->rn || load->off % 8 != 0) continue;
+            if (static_cast<size_t>(load->off / 8) >= slotLimit) continue;
+            ctx.out.levelGetDefaultGameTypeSlot = static_cast<int>(load->off / 8);
+            return;
+        }
+    }
 }
 
 constexpr uint32_t componentHash(std::string_view name) {

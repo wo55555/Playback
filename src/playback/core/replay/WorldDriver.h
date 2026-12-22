@@ -155,6 +155,8 @@ public:
     void setSolidSky(bool enabled, uint32_t color);
 
 private:
+    void observeStartGameType(std::string_view payload);
+
     // WorldDriverPresentation.cpp: synchronous game-thread preview helpers.
     void               resetNativeFollowPresentation();
     void               resetScreenPreview();
@@ -195,6 +197,7 @@ private:
     ReplayScreenPreviewState                     mScreenPreviewState;
     EntityVisibilityDiff                         mEntityVisibility;
     ReplayEnvironmentState                       mEnvironment;
+    int32_t                                      mRecordedWorldDefaultGameType{};
     ReplayEnvironmentObserver                    mEnvironmentObserver{mEnvironment};
     bool                                         mSolidSky{};
     uint32_t                                     mSolidSkyColor{};

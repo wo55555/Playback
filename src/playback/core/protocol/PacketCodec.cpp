@@ -110,9 +110,6 @@ bool readRules(ByteBuffer& buf, StartGameEnvironmentValues& values) {
 
 struct FirstAdd {
     uint32_t               count{};
-    std::size_t            uuidStart{};
-    std::size_t            idEnd{};
-    std::size_t            nameEnd{};
     PlayerListEntrySummary entry;
 };
 
@@ -130,13 +127,10 @@ std::optional<FirstAdd> firstAdd(std::string_view payload) {
         if (!variant || !action || variant.value() != 1 || action.value() != 0) return std::nullopt;
     }
     FirstAdd add;
-    add.count     = count.value();
-    add.uuidStart = buf.mReadPointer;
+    add.count = count.value();
     if (!readBytes(buf, add.entry.uuid.data(), add.entry.uuid.size())) return std::nullopt;
     auto const id = buf.getVarInt64();
-    add.idEnd     = buf.mReadPointer;
-    auto name     = buf.getString(256);
-    add.nameEnd   = buf.mReadPointer;
+    auto name = buf.getString(256);
     if (!id || !name) return std::nullopt;
     add.entry.uniqueId = id.value();
     add.entry.name     = std::move(name.value());
@@ -219,6 +213,45 @@ std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view payload) no
     return {};
 }
 
+bool isExplicitPlayerGameType(int32_t gameType) noexcept {
+    return gameType == 0 || gameType == 1 || gameType == 2 || gameType == 6;
+}
+
+int32_t resolvePlayerGameType(int32_t rawGameType, int32_t worldDefaultGameType) noexcept {
+    if (isExplicitPlayerGameType(rawGameType)) return rawGameType;
+    return isExplicitPlayerGameType(worldDefaultGameType) ? worldDefaultGameType : 0;
+}
+
+int32_t inferGameTypeFromAbilityFlags(uint32_t abilitiesSet, uint32_t abilityValues) noexcept {
+    constexpr uint32_t build = 1u << 0, mine = 1u << 1, instabuild = 1u << 11, noClip = 1u << 17;
+    auto const active = abilitiesSet & abilityValues;
+    if (active & noClip) return 6;
+    if (active & instabuild) return 1;
+    return (active & (build | mine)) ? 0 : 2;
+}
+
+std::string encodeUpdatePlayerGameType(int32_t gameType, int64_t targetPlayerUniqueId, uint64_t tick) {
+    ByteBuffer buf;
+    buf.writeVarInt(gameType);
+    buf.writeVarInt64(targetPlayerUniqueId);
+    buf.writeUnsignedVarInt64(tick);
+    return std::move(buf.mBuffer);
+}
+
+std::optional<int32_t> extractUpdatePlayerGameType(
+    std::string_view payload, int64_t* targetUniqueIdOut, uint64_t* tickOut
+) noexcept {
+    auto const size = payload.size();
+    auto const mode = readVarUInt(payload);
+    if (!mode || *mode > UINT32_MAX || size - payload.size() > 5) return {};
+    auto const target = readVarUInt(payload);
+    auto const tick   = readVarUInt(payload);
+    if (!target || !tick || !payload.empty()) return {};
+    if (targetUniqueIdOut) *targetUniqueIdOut = static_cast<int64_t>(*target >> 1) ^ -static_cast<int64_t>(*target & 1);
+    if (tickOut) *tickOut = *tick;
+    return static_cast<int32_t>(*mode >> 1) ^ -static_cast<int32_t>(*mode & 1);
+}
+
 std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& s) {
     if (s.name.size() > 256 || !validPose(s)) return {};
     ByteBuffer buf;
@@ -230,7 +263,7 @@ std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& s) {
     for (int i = 0; i < 3; ++i) buf.writeFloat(0.0f);
     writeRotation(buf, s);
     buf.writeUnsignedInt64(0); // Empty held item
-    buf.writeVarInt(s.gameType);
+    buf.writeVarInt(resolvePlayerGameType(s.gameType));
     for (int i = 0; i < 3; ++i) buf.writeUnsignedVarInt(0); // Metadata and properties
     buf.writeUnsignedInt64(static_cast<uint64_t>(s.uniqueId));
     buf.writeByte(0);
@@ -454,44 +487,6 @@ LocalPlayerRemapResult remapLocalPlayerPacket(
     if (rewrite.out.mBuffer.empty()) return {Status::NotMatched, {}};
     rewrite.out.write(rewrite.pending.data(), rewrite.pending.size());
     return {Status::Remapped, std::move(rewrite.out.mBuffer)};
-}
-
-PacketTransformResult
-setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode) {
-    if (!isSupportedSerializationMode(serializationMode)) {
-        return {PacketTransformStatus::Unsupported, {}};
-    }
-    if (payload.size() < 17) return {PacketTransformStatus::Invalid, {}};
-    auto const raw = static_cast<uint8_t>(payload[16]);
-    if (raw > 1u) return {PacketTransformStatus::Invalid, {}};
-    bool const current = raw != 0u;
-    if (current == trusted) return {PacketTransformStatus::Unchanged, {}};
-    std::string out(payload);
-    out[16] = static_cast<char>(trusted ? 1 : 0);
-    return {PacketTransformStatus::Changed, std::move(out)};
-}
-
-PacketTransformResult
-setPlayerListSkinsTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode) {
-    if (!isSupportedSerializationMode(serializationMode)) {
-        return {PacketTransformStatus::Unsupported, {}};
-    }
-    auto const add = firstAdd(payload);
-    if (!add) {
-        std::vector<PlayerListEntrySummary> removeEntries;
-        if (parsePlayerListRemoveEntries(payload, removeEntries)) {
-            return {PacketTransformStatus::Unchanged, {}};
-        }
-        return {PacketTransformStatus::Invalid, {}};
-    }
-    if (add->nameEnd >= payload.size()) return {PacketTransformStatus::Invalid, {}};
-    auto const raw = static_cast<uint8_t>(payload[add->nameEnd]);
-    if (raw > 1u) return {PacketTransformStatus::Invalid, {}};
-    bool const current = raw != 0u;
-    if (current == trusted) return {PacketTransformStatus::Unchanged, {}};
-    std::string out(payload);
-    out[add->nameEnd] = static_cast<char>(trusted ? 1 : 0);
-    return {PacketTransformStatus::Changed, std::move(out)};
 }
 
 std::string encodeMovePlayer(MovePlayerSpec const& s) {
@@ -744,6 +739,12 @@ std::optional<int32_t> extractPacketDimension(uint16_t packetId, std::string_vie
     return {};
 }
 
+std::string encodeSetTime(int32_t time) {
+    ByteBuffer buf;
+    buf.writeVarInt(time);
+    return std::move(buf.mBuffer);
+}
+
 std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept try {
     ByteBuffer buf(payload);
     auto const time = buf.getVarInt();
@@ -751,6 +752,16 @@ std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept
     return SetTimePacketView{.time = time.value()};
 } catch (...) {
     return {};
+}
+
+std::string encodeLevelEvent(int32_t eventId, float x, float y, float z, int32_t data) {
+    ByteBuffer buf;
+    buf.writeVarInt(eventId);
+    buf.writeFloat(x);
+    buf.writeFloat(y);
+    buf.writeFloat(z);
+    buf.writeVarInt(data);
+    return std::move(buf.mBuffer);
 }
 
 std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept try {

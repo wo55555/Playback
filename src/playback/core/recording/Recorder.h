@@ -200,6 +200,8 @@ private:
     game::WorldGuard                       mGuard{};
     uint64_t                               mConnectionId{};
     std::optional<uint64_t>                mLastTick;
+    int32_t                                mRecordedWorldDefaultGameType{};
+    int32_t                                mLastRecordedGameType{};
     std::shared_ptr<std::atomic<bool>>     mSnapshotWritten;
     std::optional<WorldSnapshotStepResult> mAwaitingCommit;
     game::WorldGuard                       mSnapshotGuard{};

@@ -409,6 +409,10 @@ LocalPlayerRemapResult remapLocalPlayerPacket(
 } // namespace client
 
 namespace world {
+void setReplayDefaultGameType(Context& c, std::int32_t gameType) noexcept {
+    Lock lock(c.mutex);
+    c.replay.replayDefaultGameType = gameType;
+}
 Result<bool> isWorldReady(Context& c, WorldGuard g) {
     Lock lock(c.mutex);
     if (auto e = c.check(__func__, nullptr, g)) return *e;

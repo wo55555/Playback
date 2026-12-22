@@ -91,6 +91,8 @@ game::WorldGuard WorldDriver::activeGuard() const {
 
 void WorldDriver::resetWorldLifecycle() {
     releaseSession();
+    mRecordedWorldDefaultGameType = 0;
+    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
     mSync.reset();
     mSessionFailed = false;
 }
@@ -109,8 +111,12 @@ bool WorldDriver::onArchiveOpened(ReplayArchiveContext const& archive, std::stri
     mTotalTicks            = archive.meta.totalTicks;
     mDroppedPackets = mDroppedFrames = mDroppedBlocks = mDroppedItems = 0;
     mEnvironment.reset();
+    mRecordedWorldDefaultGameType = 0;
+    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
     for (auto const& packet : archive.initialConfigPackets) {
-        if (packet.packetId == protocol::PacketIds::StartGame) applyStartGameEnvironment(mEnvironment, packet.payload);
+        if (packet.packetId != protocol::PacketIds::StartGame) continue;
+        observeStartGameType(packet.payload);
+        applyStartGameEnvironment(mEnvironment, packet.payload);
     }
     return true;
 }
@@ -152,7 +158,8 @@ void WorldDriver::releaseSession() {
     resetScreenPreview();
     invalidateEntityVisibility();
     resetEnvironment();
-
+    mRecordedWorldDefaultGameType = 0;
+    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
 
     mStreamer.endExternalStream();
     mScoreboardTracker.clear();
@@ -632,8 +639,17 @@ void WorldDriver::injectSnapshotPackets(
     endSnapshot(0);
 }
 
+void WorldDriver::observeStartGameType(std::string_view payload) {
+    auto const start = protocol::parseStartGameIdentity(payload);
+    if (start && protocol::isExplicitPlayerGameType(start->gameType)) {
+        mRecordedWorldDefaultGameType = start->gameType;
+        game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
+    }
+}
+
 void WorldDriver::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
     if (packetId == protocol::PacketIds::StartGame) {
+        observeStartGameType(payload);
         applyStartGameEnvironment(mEnvironment, payload);
         enforceReplayWorldTime();
     }
@@ -692,6 +708,19 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
             mSessionFailed = true;
         }
         return;
+    }
+    std::string rewrittenMode;
+    if (packetId == StartGame) observeStartGameType(payload);
+    if (packetId == UpdatePlayerGameType) {
+        int64_t    target{};
+        uint64_t   tick{};
+        auto const mode = protocol::extractUpdatePlayerGameType(payload, &target, &tick);
+        if (mode && (*mode == 5 || *mode == -1)) {
+            rewrittenMode = protocol::encodeUpdatePlayerGameType(
+                protocol::resolvePlayerGameType(*mode, mRecordedWorldDefaultGameType), target, tick
+            );
+            payload = rewrittenMode;
+        }
     }
     bool const checkInjection = !mInSnapshot && (packetId == GameRulesChanged || packetId == LevelEvent);
     auto const observed =

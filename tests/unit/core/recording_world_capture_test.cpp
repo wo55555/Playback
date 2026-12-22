@@ -55,6 +55,51 @@ struct WorldCaptureTest : ::testing::Test {
         enterWorld();
         capture.onRecordingStarted(session,{17,{}});
     }
+    void expectWorldState(WorldSnapshotStepResult const& bundle, int32_t time, int32_t rain, int32_t thunder) {
+        auto const& packets = bundle.entityPackets;
+        auto const id = &format::SerializedPacket::packetId;
+        ASSERT_EQ(std::ranges::count(packets, ids::SetTime, id), 1);
+        auto const clock = protocol::parseSetTime(std::ranges::find(packets, ids::SetTime, id)->payload);
+        ASSERT_TRUE(clock);
+        EXPECT_EQ(clock->time, time);
+
+        ASSERT_EQ(std::ranges::count(packets, ids::UpdatePlayerGameType, id), 1);
+        int64_t target{};
+        auto const mode = protocol::extractUpdatePlayerGameType(
+            std::ranges::find(packets, ids::UpdatePlayerGameType, id)->payload, &target
+        );
+        ASSERT_TRUE(mode);
+        EXPECT_EQ(*mode, session.gameType);
+        EXPECT_EQ(target, protocol::kRecordedPlayerUniqueId);
+
+        ASSERT_EQ(std::ranges::count(packets, ids::GameRulesChanged, id), 1);
+        auto const rules = protocol::parseGameRulesChanged(std::ranges::find(packets, ids::GameRulesChanged, id)->payload);
+        ASSERT_TRUE(rules);
+        ASSERT_EQ(rules->rules.size(), 2u);
+        EXPECT_EQ(rules->rules[0].name, "dodaylightcycle");
+        EXPECT_EQ(rules->rules[0].type, protocol::GameRuleType::Bool);
+        EXPECT_EQ(rules->rules[0].boolValue, inputs.world.daylightCycle);
+        EXPECT_EQ(rules->rules[1].name, "doweathercycle");
+        EXPECT_EQ(rules->rules[1].type, protocol::GameRuleType::Bool);
+        EXPECT_EQ(rules->rules[1].boolValue, inputs.world.weatherCycle);
+
+        ASSERT_EQ(std::ranges::count(packets, ids::LevelEvent, id), 2);
+        bool sawRain = false, sawThunder = false;
+        for (auto const& packet : packets) {
+            if (packet.packetId != ids::LevelEvent) continue;
+            auto const event = protocol::parseLevelEvent(packet.payload);
+            ASSERT_TRUE(event);
+            if (event->eventId == (rain > 0 ? 3001 : 3003)) {
+                sawRain = true;
+                EXPECT_EQ(event->data, rain);
+            } else if (event->eventId == (thunder > 0 ? 3002 : 3004)) {
+                sawThunder = true;
+                EXPECT_EQ(event->data, thunder);
+            }
+        }
+        EXPECT_TRUE(sawRain);
+        EXPECT_TRUE(sawThunder);
+    }
     void addColumn() {
         format::PersistentChunkColumn column;
         column.biomesAndBorders = "biomes";
@@ -179,6 +224,12 @@ TEST_F(WorldCaptureTest, CachesIdleAndPausedPacketsAndForwardsCaptureControls) {
 
 TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     start();
+    session.gameType = 1;
+    fake::setSessionState(ctx, session);
+    inputs.world.timeOfDay = 13000;
+    inputs.world.daylightCycle = false;
+    inputs.world.rainLevel = 0.5f;
+    inputs.world.lightningLevel = 0.25f;
     EXPECT_EQ(capture.stepInitialSnapshot(false,true).status,Status::NotReady);
     protocol::MinimalAddPlayerSpec player;
     player.uniqueId=91; player.runtimeId=191; player.uuid[0]=22;
@@ -194,8 +245,10 @@ TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     EXPECT_EQ(bundle.levelChunkPackets.front().payload,data.level.payload);
     ASSERT_EQ(bundle.subChunkPackets.size(),1u);
     EXPECT_EQ(bundle.subChunkPackets.front().payload,data.subs.front().payload);
-    ASSERT_EQ(bundle.entityPackets.size(),1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload,spawn);
+    expectWorldState(bundle, 13000, 32767, 16383);
+    auto const actor = std::ranges::find(bundle.entityPackets, ids::AddPlayer, &format::SerializedPacket::packetId);
+    ASSERT_TRUE(actor != bundle.entityPackets.end());
+    EXPECT_EQ(actor->payload, spawn);
     ASSERT_TRUE(bundle.localPlayerPayload);
     auto local=protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
     ASSERT_TRUE(local);
@@ -232,23 +285,22 @@ TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     game::CameraPose view{{3,65,7},30,10,0,80,true};
     inputs.camera=game::RenderedCamera{view,view};
     inputs.playerPose = game::PlayerPose{3, 65, 7, 30, 10, 80, true, true, true, true};
+    inputs.world.weatherCycle = false;
     fake::setRecordingInputs(ctx,inputs);
-    capture.onPassiveObservedPacket(ids::SetTime,"day");
+    capture.onPassiveObservedPacket(ids::SetTime, protocol::encodeSetTime(6000));
     capture.onRecordingStarted(session,{17,{}});
     auto bundle=capture.stepInitialSnapshot(false,false);
     ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
-    ASSERT_EQ(bundle.entityPackets.size(),1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload,"day");
+    expectWorldState(bundle, 6000, 0, 0);
     EXPECT_TRUE(bundle.context.hasView);
     EXPECT_FLOAT_EQ(bundle.context.y,65.f);
     EXPECT_FLOAT_EQ(bundle.context.fov,80.f);
     ASSERT_TRUE(bundle.localPlayerPayload);
-    capture.onPassiveObservedPacket(ids::SetTime,"night");
+    capture.onPassiveObservedPacket(ids::SetTime, protocol::encodeSetTime(18000));
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
     bundle=capture.stepRotationSnapshot(true);
     ASSERT_EQ(bundle.status,Status::Ready);
-    ASSERT_EQ(bundle.entityPackets.size(),1u);
-    EXPECT_EQ(bundle.entityPackets.front().payload,"night");
+    expectWorldState(bundle, 18000, 0, 0);
 }
 
 TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) {

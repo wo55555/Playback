@@ -58,6 +58,7 @@ struct SentPacket {
     WorldGuard guard{};
 };
 struct ReplayState {
+    std::int32_t replayDefaultGameType{};
     SimulationMode simulation;
     std::optional<LaunchWorldRequest> launchRequest;
     std::optional<DimensionChangeRequest> dimensionRequest;

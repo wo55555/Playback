@@ -17,6 +17,11 @@ struct PreSampledPreview {
     std::optional<keyframe::CameraRenderState> state;
 };
 
+struct CameraFrameInput {
+    bool     isPaused{false};
+    uint64_t seekFinishCount{0};
+};
+
 /// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator
 /// control.
 class ReplayCameraController {
@@ -44,6 +49,7 @@ public:
     };
 
     using PreSampledPreview = playback::core::replay::PreSampledPreview;
+    using FrameInput        = CameraFrameInput;
     using CameraRayClipFn =
         std::function<core::model::Vec3(core::model::Vec3 const& anchor, core::model::Vec3 const& target)>;
 
@@ -81,6 +87,7 @@ public:
 
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
+    void parkPlayingPreviewOnPause() noexcept;
     void teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept;
 
     [[nodiscard]] CapturedCameraPose captureClientCamera(
@@ -103,13 +110,15 @@ public:
         LivePose const& livePose,
         PreSampledPreview      preSampledPreview = {},
         CameraRayClipFn const& clipRayFn         = {},
-        std::optional<int64_t> resolvedSubjectId = std::nullopt
+        std::optional<int64_t> resolvedSubjectId = std::nullopt,
+        FrameInput             in                = {}
     );
 
 private:
     void endFollow() noexcept;
     void resetFollowOrbitState() noexcept;
     void requestNativePoseSync() noexcept;
+    void clearPausedPreview() noexcept;
     void seedOrbitFromAnchor(keyframe::CameraRenderState const& anchor) noexcept;
     [[nodiscard]] keyframe::CameraRenderState
     orbitCameraPose(keyframe::CameraRenderState const& anchor, CameraRayClipFn const& clipRayFn) const noexcept;
@@ -132,6 +141,11 @@ private:
     float                      mOrbitPitch{15.0f};
     bool                       mOrbitInitialized{false};
     bool                       mWasApplyingOverride{false};
+    bool                       mPreviewTimelineApplied{false};
+    bool                       mWasPaused{false};
+    std::optional<keyframe::CameraRenderState> mPausedAppliedPose;
+    uint64_t                   mPausedAppliedSeekCount{0};
+    bool                       mPreviewParkPending{false};
     uint32_t                   mPendingNativeSyncFrames{0};
     bool                       mPendingNativeSyncPushed{false};
     std::optional<bool>        mAppliedThirdPerson;

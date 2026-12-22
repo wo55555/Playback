@@ -1170,8 +1170,15 @@ void Replayer::evaluateCameraPresentationOwned() {
                     lock.lock();
                     return clipped;
                 },
-                render.effectiveSubjectId
+                render.effectiveSubjectId,
+                {.isPaused = mClock.isPaused(), .seekFinishCount = seekFinishCount()}
             );
+            if (!manualFollow && mFullscreenNativeControl && mClock.isPaused()) {
+                effectiveMode = CameraMode::Interpolated;
+                render.effectiveSubjectId.reset();
+                render.eyeAnchor.reset();
+                render.followingRecorder = false;
+            }
             if (camOut.applyOverride) {
                 listener               = {camOut.x, camOut.y, camOut.z, true};
                 render.evaluatedCamera = keyframe::CameraRenderState{
@@ -1184,6 +1191,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                     camOut.fov
                 };
             }
+            if (camOut.clearOverride) mPendingObserverPark.reset();
             if (mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
                 render.parkPending     = true;
                 render.evaluatedCamera = mPendingObserverPark;
@@ -1204,7 +1212,8 @@ void Replayer::evaluateCameraPresentationOwned() {
     if (exportActive) return;
     if (camOut.clearOverride) mDriver.clearCameraOverride();
     if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
-    if (!render.waitingForScreenClose && (render.parkPending || camOut.applyOverride) && render.evaluatedCamera) {
+    if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
+        && render.evaluatedCamera) {
         mDriver.setObserverPose(*render.evaluatedCamera);
     }
 }
@@ -1355,6 +1364,7 @@ bool Replayer::setPaused(bool paused) {
         if (changed) {
             auto const now = std::chrono::steady_clock::now();
             if (paused) {
+                if (mExport.phase() == ReplayExportTimelinePhase::Inactive) mCamera.parkPlayingPreviewOnPause();
                 mClientTickClock.pause(now);
             } else {
                 mClientTickClock.resume(now);

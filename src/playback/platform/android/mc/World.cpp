@@ -1359,6 +1359,10 @@ void publishLevel(void* level, void* handler, uint64_t session) {
     c.levelSession.store(level ? session : 0);
 }
 namespace world {
+void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
+    platform::android::detail::setReplayDefaultGameType(core::protocol::resolvePlayerGameType(gameType, 0));
+}
+
 namespace {
 using namespace platform::android::detail;
 namespace ids = core::protocol::PacketIds;
@@ -2608,16 +2612,19 @@ core::protocol::MinimalAddPlayerSpec playerSpec(Runtime& rt, WorldGuard g, void*
     spec.pitch = actor.pitch;
     spec.yaw = actor.yaw;
     spec.headYaw = actor.headYaw;
-    if (isCodePtrInImage(a.playerGetGameTypeVa, a))
-        spec.gameType = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(raw);
+    int const rawGameType = isCodePtrInImage(a.playerGetGameTypeVa, a)
+        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(raw) : -1;
+    spec.gameType = core::protocol::resolvePlayerGameType(rawGameType, levelDefaultGameType());
     return spec;
 }
 
 bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& actor) try {
     bool synthesize = actor.isPlayer && (!actor.spawnPacket || actor.spawnPacket->packetId != ids::AddPlayer);
     bool coreFallback = false;
+    int32_t expectedGameType{};
     if (synthesize) {
         auto spec = playerSpec(rt, g, raw, actor);
+        expectedGameType = spec.gameType;
         auto payload = platform::android::AndroidNativePacketCodec{}.encodeMinimalAddPlayer(spec);
         coreFallback = payload.empty();
         if (coreFallback) payload = core::protocol::encodeMinimalAddPlayer(spec);
@@ -2653,7 +2660,10 @@ bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& act
     // The core encoder always writes an eight-byte air item. Parse its source layout before replacing it.
     skipDescriptor(in, coreFallback || fixedId);
     auto heldSize = body.size() - in.bytes.size() - heldOffset;
-    in.integer(); // game type
+    auto const gameType = in.integer();
+    if (!core::protocol::isExplicitPlayerGameType(gameType) || gameType != expectedGameType) {
+        log::warn(c, "Encoded AddPlayer game type mismatch: expected={} actual={}", expectedGameType, gameType);
+    }
     auto metadataOffset = body.size() - in.bytes.size();
     bool replaceMetadata = !in.word();
     PlayerInventory inventory;

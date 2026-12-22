@@ -197,6 +197,27 @@ TEST(ReplayIdentityTest, FormatsUuidAndEvaluatesVersionWildcards) {
 
 // --- PacketCodec tests ---
 
+TEST(PacketCodecTest, EncodesSignedSetTime) {
+    EXPECT_EQ(encodeSetTime(0), std::string(1, '\0'));
+    EXPECT_EQ(encodeSetTime(-1), "\x01");
+    EXPECT_EQ(encodeSetTime(6000), "\xe0\x5d");
+    auto const time = parseSetTime(encodeSetTime(std::numeric_limits<int32_t>::min()));
+    ASSERT_TRUE(time);
+    EXPECT_EQ(time->time, std::numeric_limits<int32_t>::min());
+}
+
+TEST(PacketCodecTest, EncodesLevelEventWithSignedDataAndFloatPosition) {
+    auto const payload = encodeLevelEvent(3001, 1.5f, -64.f, 8.25f, -7);
+    EXPECT_EQ(payload, std::string("\xf2\x2e\x00\x00\xc0\x3f\x00\x00\x80\xc2\x00\x00\x04\x41\x0d", 15));
+    auto const event = parseLevelEvent(payload);
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->eventId, 3001);
+    EXPECT_FLOAT_EQ(event->x, 1.5f);
+    EXPECT_FLOAT_EQ(event->y, -64.f);
+    EXPECT_FLOAT_EQ(event->z, 8.25f);
+    EXPECT_EQ(event->data, -7);
+}
+
 TEST(PacketCodecTest, ParsesSetTimeAndRejectsTruncated) {
     for (int32_t const time : {int32_t{0}, int32_t{13000}, int32_t{-1}, std::numeric_limits<int32_t>::min()}) {
         ByteBuffer buf;
@@ -293,6 +314,67 @@ TEST(PacketCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
     auto const parsedRemove = parseRemoveActorUniqueId(raBuf.view());
     ASSERT_TRUE(parsedRemove.has_value());
     EXPECT_EQ(*parsedRemove, -3001);
+}
+
+TEST(PacketCodecTest, ResolvesOnlyExplicitPlayerGameTypes) {
+    for (int32_t mode : {0, 1, 2, 6}) {
+        EXPECT_TRUE(isExplicitPlayerGameType(mode));
+        EXPECT_EQ(resolvePlayerGameType(mode, 2), mode);
+        EXPECT_EQ(resolvePlayerGameType(5, mode), mode);
+        EXPECT_EQ(resolvePlayerGameType(-1, mode), mode);
+    }
+    for (int32_t mode : {-2, -1, 3, 4, 5, 7, 999}) {
+        EXPECT_FALSE(isExplicitPlayerGameType(mode));
+        EXPECT_EQ(resolvePlayerGameType(mode), 0);
+        EXPECT_EQ(resolvePlayerGameType(mode, 5), 0);
+    }
+}
+
+TEST(PacketCodecTest, InfersPlayerGameTypeFromEnabledAbilitiesInPriorityOrder) {
+    constexpr uint32_t build = 1u, mine = 2u, instabuild = 1u << 11, noClip = 1u << 17;
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(UINT32_MAX, noClip | instabuild | build), 6);
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(instabuild | mine, noClip | instabuild | mine), 1);
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(UINT32_MAX, build), 0);
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(mine, UINT32_MAX), 0);
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(build, mine | noClip), 2);
+    EXPECT_EQ(inferGameTypeFromAbilityFlags(UINT32_MAX, 0), 2);
+}
+
+TEST(PacketCodecTest, RoundTripsAndRemapsUpdatePlayerGameType) {
+    auto const bytes = encodeUpdatePlayerGameType(-1, -42, 400);
+    EXPECT_EQ(bytes, std::string("\x01\x53\x90\x03", 4));
+    LocalPlayerRemapSpec spec;
+    spec.sourceUniqueId = -42;
+    spec.targetUniqueId = kRecordedPlayerUniqueId;
+    auto const remapped = remapLocalPlayerPacket(PacketIds::UpdatePlayerGameType, bytes, spec);
+    EXPECT_EQ(remapped.status, LocalPlayerRemapStatus::Remapped);
+    EXPECT_EQ(remapped.payload, encodeUpdatePlayerGameType(-1, kRecordedPlayerUniqueId, 400));
+    int64_t  target{};
+    uint64_t tick{};
+    EXPECT_EQ(extractUpdatePlayerGameType(remapped.payload, &target, &tick).value_or(99), -1);
+    EXPECT_EQ(target, kRecordedPlayerUniqueId);
+    EXPECT_EQ(tick, 400u);
+    for (int32_t mode : {0, 1, 2, 5, 6}) {
+        auto const packet = encodeUpdatePlayerGameType(mode, -42);
+        EXPECT_EQ(extractUpdatePlayerGameType(packet, &target, &tick).value_or(99), mode);
+        EXPECT_EQ(target, -42);
+        EXPECT_EQ(tick, 0u);
+    }
+    for (size_t n = 0; n < bytes.size(); ++n)
+        EXPECT_FALSE(extractUpdatePlayerGameType(std::string_view(bytes).substr(0, n)).has_value());
+    EXPECT_FALSE(extractUpdatePlayerGameType(bytes + '\0').has_value());
+}
+
+TEST(PacketCodecTest, MinimalAddPlayerWritesExplicitGameType) {
+    MinimalAddPlayerSpec spec{.name = "A", .runtimeId = 1};
+    // UUID, name, runtime ID, empty platform ID, nine floats and an empty held item.
+    constexpr size_t modeOffset = 16 + 2 + 1 + 1 + 9 * 4 + 8;
+    for (int32_t mode : {-1, 5, 0, 1, 2, 6}) {
+        spec.gameType    = mode;
+        auto const bytes = encodeMinimalAddPlayer(spec);
+        ASSERT_TRUE(bytes.size() > modeOffset);
+        EXPECT_EQ(static_cast<uint8_t>(bytes[modeOffset]), (mode == -1 || mode == 5) ? 0 : mode * 2);
+    }
 }
 
 TEST(PacketCodecTest, EncodesAndParsesMinimalAddPlayer) {
@@ -433,12 +515,12 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
     verifyPlayerListAddAndRemap(false, 1u);
 }
 
-TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
+TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndPreservesSkinPayload) {
     game::fake::ScopedFakeContext ctx;
     auto const native = game::fake::nativeRemap(ctx);
     std::string const tail{"\xaa\xbb\xcc\xdd", 4};
 
-    // PlayerSkin: 16B UUID + 1B trusted + tail
+    // PlayerSkin: UUID, empty skin ID, then opaque skin data.
     ByteBuffer skinBuf;
     skinBuf.write(kAliceUuid.data(), kAliceUuid.size());
     skinBuf.writeByte(0u);
@@ -471,23 +553,6 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
     };
     auto const skinMismatch = remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec, {}, native);
     EXPECT_EQ(skinMismatch.status, LocalPlayerRemapStatus::NotMatched);
-
-    // setPlayerSkinTrusted toggles flag and reports Unchanged / Invalid / Unsupported appropriately.
-    EXPECT_EQ(setPlayerSkinTrusted(skinBuf.view(), false).status, PacketTransformStatus::Unchanged);
-    auto const trustedSkin = setPlayerSkinTrusted(skinBuf.view(), true);
-    ASSERT_EQ(trustedSkin.status, PacketTransformStatus::Changed);
-    ASSERT_TRUE(trustedSkin.changed());
-    ASSERT_EQ(trustedSkin.payload.size(), skinBuf.view().size());
-    EXPECT_EQ(trustedSkin.payload[16], '\x01');
-    EXPECT_EQ(std::string_view(trustedSkin.payload).substr(17), tail);
-    EXPECT_EQ(setPlayerSkinTrusted(trustedSkin.payload, true).status, PacketTransformStatus::Unchanged);
-    auto const untrustedSkin = setPlayerSkinTrusted(trustedSkin.payload, false);
-    ASSERT_EQ(untrustedSkin.status, PacketTransformStatus::Changed);
-    EXPECT_EQ(untrustedSkin.payload, skinBuf.view());
-    EXPECT_EQ(
-        setPlayerSkinTrusted(skinBuf.view().substr(0, 16), true).status,
-        PacketTransformStatus::Invalid
-    );
 
     // RemoveActor consists solely of the signed unique ID.
     ByteBuffer removeBuf;
@@ -541,55 +606,6 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         auto result = remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string(1, action), uniqueOnlySpec);
         EXPECT_EQ(result.status, LocalPlayerRemapStatus::Unsupported);
         EXPECT_TRUE(result.payload.empty());
-    }
-
-    // setPlayerListSkinsTrusted toggles trusted flag byte after entry name and is idempotent.
-    ByteBuffer plTrustBuf;
-    plTrustBuf.writeUnsignedVarInt(1u);
-    plTrustBuf.writeByte(1u);
-    plTrustBuf.writeByte(0u);
-    plTrustBuf.write(kAliceUuid.data(), kAliceUuid.size());
-    plTrustBuf.writeVarInt64(1001);
-    plTrustBuf.writeString("Alice");
-    std::size_t const trustOffset = plTrustBuf.view().size();
-    plTrustBuf.writeByte(0u);
-    plTrustBuf.write(tail.data(), tail.size());
-
-    EXPECT_EQ(
-        setPlayerListSkinsTrusted(plTrustBuf.view(), false).status,
-        PacketTransformStatus::Unchanged
-    );
-    auto const trustedList = setPlayerListSkinsTrusted(plTrustBuf.view(), true);
-    ASSERT_EQ(trustedList.status, PacketTransformStatus::Changed);
-    ASSERT_TRUE(trustedList.changed());
-    EXPECT_EQ(trustedList.payload[trustOffset], '\x01');
-    EXPECT_EQ(std::string_view(trustedList.payload).substr(trustOffset + 1u), tail);
-    EXPECT_EQ(
-        setPlayerListSkinsTrusted(trustedList.payload, true).status,
-        PacketTransformStatus::Unchanged
-    );
-    auto const untrustedList = setPlayerListSkinsTrusted(trustedList.payload, false);
-    ASSERT_EQ(untrustedList.status, PacketTransformStatus::Changed);
-    EXPECT_EQ(untrustedList.payload, plTrustBuf.view());
-
-    std::string nonBoolList(plTrustBuf.view());
-    nonBoolList[trustOffset] = '\x02';
-    EXPECT_EQ(setPlayerListSkinsTrusted(nonBoolList, true).status, PacketTransformStatus::Invalid);
-    EXPECT_EQ(
-        setPlayerListSkinsTrusted(plTrustBuf.view().substr(0, trustOffset), true).status,
-        PacketTransformStatus::Invalid
-    );
-    for (auto mode : kSupportedModes) {
-        auto const skin = setPlayerSkinTrusted(skinBuf.view(), true, mode);
-        auto const list = setPlayerListSkinsTrusted(plTrustBuf.view(), true, mode);
-        EXPECT_EQ(skin.status, PacketTransformStatus::Changed);
-        EXPECT_EQ(skin.payload, trustedSkin.payload);
-        EXPECT_EQ(list.status, PacketTransformStatus::Changed);
-        EXPECT_EQ(list.payload, trustedList.payload);
-    }
-    for (auto mode : {6u, 99u}) {
-        EXPECT_EQ(setPlayerSkinTrusted(skinBuf.view(), true, mode).status, PacketTransformStatus::Unsupported);
-        EXPECT_EQ(setPlayerListSkinsTrusted(plTrustBuf.view(), true, mode).status, PacketTransformStatus::Unsupported);
     }
 }
 
@@ -1872,10 +1888,6 @@ TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAc
     EXPECT_EQ(
         remapLocalPlayerPacket(PacketIds::PlayerList, badPlayerList.view(), spec, {}, native).status,
         LocalPlayerRemapStatus::Failed
-    );
-    EXPECT_EQ(
-        setPlayerListSkinsTrusted(badPlayerList.view(), true).status,
-        PacketTransformStatus::Invalid
     );
 }
 

@@ -270,7 +270,8 @@ std::string AndroidNativePacketCodec::encodeMinimalAddPlayer(core::protocol::Min
     p.put(a.addPlayerPosOff, std::array{s.x, s.y, s.z});
     p.put(a.addPlayerRotOff, std::array{s.pitch, s.yaw});
     p.put(a.addPlayerHeadYawOff, s.headYaw);
-    p.put(a.addPlayerGameTypeOff, s.gameType);
+    auto const resolvedGameType = core::protocol::resolvePlayerGameType(s.gameType);
+    p.put(a.addPlayerGameTypeOff, resolvedGameType);
     p.put(a.addPlayerTargetUniqueIdOff, s.uniqueId);
     return p.write();
 } catch (...) {

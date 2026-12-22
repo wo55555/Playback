@@ -3,11 +3,13 @@
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/game/Client.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 #endif
@@ -373,6 +375,21 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             );
         }
         return false;
+    }
+
+    auto* const packetBase = reinterpret_cast<uint8_t*>(pkt);
+    if (packetId == core::protocol::PacketIds::AddPlayer && a.packets.addPlayerGameTypeOff >= 0) {
+        auto* const field = packetBase + a.packets.addPlayerGameTypeOff;
+        int32_t gt;
+        std::memcpy(&gt, field, sizeof(gt));
+        if (!core::protocol::isExplicitPlayerGameType(gt)) {
+            gt = core::protocol::resolvePlayerGameType(gt, replayDefaultGameType());
+            std::memcpy(field, &gt, sizeof(gt));
+        }
+    } else if (packetId == core::protocol::PacketIds::PlayerList) {
+        (void)setPlayerListSkinsTrustedInPlaceStatus(packetBase, a.packets, true);
+    } else if (packetId == core::protocol::PacketIds::PlayerSkin) {
+        (void)setPlayerSkinTrustedInPlaceStatus(packetBase, a.packets, true);
     }
 
     ScopedAtomicPtr injectingGuard(mInjectingPacket, pkt);
