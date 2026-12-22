@@ -41,6 +41,46 @@ protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req
     return (std::isfinite(value) && value > 10.0f) ? value : 70.0f;
 }
 
+[[nodiscard]] bool isPostEntitySpawnSnapshotPacketId(uint16_t packetId) noexcept {
+    using namespace protocol::PacketIds;
+    switch (packetId) {
+    case TakeItemActor:
+    case MoveAbsoluteActor:
+    case MovePlayer:
+    case ActorEvent:
+    case MobEffect:
+    case UpdateAttributes:
+    case PlayerEquipment:
+    case MobArmorEquipment:
+    case PlayerAction:
+    case HurtArmor:
+    case SetActorData:
+    case SetActorMotion:
+    case SetActorLink:
+    case Animate:
+    case Respawn:
+    case BossEvent:
+    case UpdateTrade:
+    case UpdateEquip:
+    case PlayerSkin:
+    case MoveDeltaActor:
+    case Emote:
+    case PlayerArmorDamage:
+    case UpdatePlayerGameType:
+    case EmoteList:
+    case MotionPredictionHints:
+    case TriggerAnimation:
+    case SyncActorProperty:
+    case UpdateAbilitiesPacket:
+    case MovementEffect:
+    case PlayerUpdateEntityOverridesPacket:
+    case PlayerLocation:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void observeRosterPacket(
     ReplayEntityRoster&                       roster,
     std::unordered_map<std::string, int64_t>& choices,
@@ -1226,15 +1266,24 @@ void PacketStreamer::enqueueFilteredPackets(
         return deferSubChunks && isChunkPacketId(evt.packetId);
     };
 
+    // PlayerList registers skins before AddPlayer. Actor updates and links need all spawns in place.
     for (auto& evt : events) {
         bool const isSnap = isInitialSnapshot || evt.isSnapshot;
-        if (isSnap && !isSnapshotDimensionData(evt) && !isDeferredChunk(evt) && !isEntitySpawnPacketId(evt.packetId)) {
+        if (isSnap && !isSnapshotDimensionData(evt) && !isDeferredChunk(evt) && !isEntitySpawnPacketId(evt.packetId)
+            && !isPostEntitySpawnSnapshotPacketId(evt.packetId)) {
             enqueueOne(evt);
         }
     }
     for (auto& evt : events) {
         bool const isSnap = isInitialSnapshot || evt.isSnapshot;
         if (isSnap && !isDeferredChunk(evt) && isEntitySpawnPacketId(evt.packetId)) {
+            enqueueOne(evt);
+        }
+    }
+    for (auto& evt : events) {
+        bool const isSnap = isInitialSnapshot || evt.isSnapshot;
+        if (isSnap && !isSnapshotDimensionData(evt) && !isDeferredChunk(evt)
+            && isPostEntitySpawnSnapshotPacketId(evt.packetId)) {
             enqueueOne(evt);
         }
     }

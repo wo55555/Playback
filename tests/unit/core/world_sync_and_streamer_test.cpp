@@ -426,6 +426,49 @@ TEST_F(PacketStreamerTest, OrdersConfigurationSnapshotAndGamePacketsAndTracksCom
     EXPECT_TRUE(stream.isSettled());
 }
 
+TEST_F(PacketStreamerTest, SnapshotRegistersPlayerBeforeSpawnAndAppliesActorUpdatesInRecordedOrder) {
+    format::SerializedPacket const snapshot[] = {
+        {ids::SetActorData,         "metadata"},
+        {ids::PlayerEquipment,      "held item"},
+        {ids::MobArmorEquipment,    "armor"},
+        {ids::PlayerSkin,           "skin"},
+        {ids::UpdatePlayerGameType, "game type"},
+        {ids::AddPlayer,            "spawn"},
+        {ids::PlayerList,           "registration"},
+    };
+    stream.injectSnapshotPackets({}, snapshot);
+    stream.pumpOnGameThread(); // PlayerList must finish before the AddPlayer batch.
+    stream.pumpOnGameThread();
+
+    auto const sent = fake::traceSentPackets(ctx);
+    ASSERT_EQ(sent.size(), 7u);
+    EXPECT_EQ(sent[0].packetId, ids::PlayerList);
+    EXPECT_EQ(sent[1].packetId, ids::AddPlayer);
+    EXPECT_EQ(sent[2].packetId, ids::SetActorData);
+    EXPECT_EQ(sent[3].packetId, ids::PlayerEquipment);
+    EXPECT_EQ(sent[4].packetId, ids::MobArmorEquipment);
+    EXPECT_EQ(sent[5].packetId, ids::PlayerSkin);
+    EXPECT_EQ(sent[6].packetId, ids::UpdatePlayerGameType);
+}
+
+TEST_F(PacketStreamerTest, SeekSnapshotSpawnsBothActorsBeforeLinkingThem) {
+    stream.injectSnapshotPackets({}, {});
+    stream.beginExternalSnapshot(0, {});
+    stream.injectGamePacket(ids::AddActor, "rider");
+    stream.injectGamePacket(ids::SetActorLink, "link");
+    stream.injectGamePacket(ids::AddActor, "mount");
+    stream.endExternalSnapshot();
+    stream.pumpOnGameThread();
+
+    auto const sent = fake::traceSentPackets(ctx);
+    ASSERT_EQ(sent.size(), 3u);
+    EXPECT_EQ(sent[0].packetId, ids::AddActor);
+    EXPECT_EQ(sent[0].payload, "rider");
+    EXPECT_EQ(sent[1].packetId, ids::AddActor);
+    EXPECT_EQ(sent[1].payload, "mount");
+    EXPECT_EQ(sent[2].packetId, ids::SetActorLink);
+}
+
 TEST_F(PacketStreamerTest, RejectedConfigurationCanRetryAndOnlySuccessfulDeliveryIsDeduplicated) {
     auto const first = stream.enqueueTrackedPacket(ids::BiomeDefinitionList, "biomes", true);
     ASSERT_TRUE(first);

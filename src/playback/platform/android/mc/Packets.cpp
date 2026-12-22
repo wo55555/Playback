@@ -3,9 +3,11 @@
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/game/Client.h"
 #include "playback/platform/android/mc/Context.h"
@@ -22,7 +24,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <list>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -33,9 +36,27 @@
 #include <utility>
 #include <vector>
 
+namespace playback::game::world {
+void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn);
+}
+
 namespace playback::platform::android {
 
 using namespace detail;
+
+namespace detail {
+std::optional<game::UuidBytes> playerUuid(void const* player, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(player) || a.userEntityIdComponentStride <= 0 || a.userEntityIdUuidOff < 0) return {};
+    game::UuidBytes uuid{};
+    auto reader = [](uintptr_t at, size_t n, void* dst) { return readProcessMemory(mc::stripTag(at), n, dst); };
+    auto const probe = probeEntityComponentBytes(
+        reader, mc::stripTag(player), kUserEntityIdentifierComponentId,
+        a.userEntityIdComponentStride, a.userEntityIdUuidOff, uuid.data(), uuid.size()
+    );
+    if (probe.stage != ProbeStage::ok || !core::protocol::isNonZeroUuid(uuid)) return {};
+    return uuid;
+}
+} // namespace detail
 
 namespace {
 // Reads and dispatches can interleave across threads. Never hold this mutex across a native call.
@@ -54,73 +75,190 @@ struct PacketReads {
 };
 auto& packetReads = *new PacketReads;
 
-using ReplayUuid = std::array<uint8_t, 16>;
-struct ReplaySkin {
-    ReplayUuid        uuid{};
+using ReplayUuid = game::UuidBytes;
+struct ReplaySkinEntry {
     ScopedMcSharedPtr skin{AndroidGameRuntime::RawSharedPtr{}};
+    uint64_t          touchSeq = 0;
 };
+using SkinBatch = std::map<ReplayUuid, ReplaySkinEntry>;
 
-// Game-thread only. Keep skins through seek removals; release them at session teardown.
-auto& replaySkins = *new std::list<ReplaySkin>;
+// Game-thread only. Keep the most recently updated skins across actor despawns.
+constexpr size_t kReplaySkinCapacity = 512;
+auto& replaySkins = *new SkinBatch;
+uint64_t replaySkinSeq = 0;
 
-auto findReplaySkin(ReplayUuid const& uuid) {
-    return std::find_if(replaySkins.begin(), replaySkins.end(), [&](auto const& entry) { return entry.uuid == uuid; });
+void retainSkinOwner(AndroidGameRuntime::RawSharedPtr const& ref) {
+    auto* owners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(ref.cntrl) + sizeof(void*));
+    __atomic_add_fetch(owners, int64_t{1}, __ATOMIC_RELAXED);
 }
 
-void cacheReplaySkin(uint8_t const* base, int32_t uuidOff, int32_t refOff, AndroidGameAnchors const& a) {
+// Native PlayerSkin serialization exposes the image without depending on SerializedSkinImpl's layout.
+// The older wire format includes an extra account ID between the skin ID and resource patch.
+bool hasUsableReplaySkin(std::string_view payload, AndroidGameAnchors const& a) {
+    if (payload.size() <= sizeof(ReplayUuid)) return false;
+    core::format::ByteBuffer wire(payload.substr(sizeof(ReplayUuid)));
+    int const strings = core::protocol::isGameVersionAtLeast(a.majorLine, 60) ? 2 : 3;
+    for (int field = 0; field < strings; ++field) {
+        auto length = wire.getUnsignedVarInt();
+        if (!length || length.value() > wire.view().size() - wire.mReadPointer) return false;
+        wire.mReadPointer += length.value();
+    }
+    auto width = wire.getUnsignedInt(), height = wire.getUnsignedInt();
+    if (!width || !height || !width.value() || !height.value() || width.value() > 4096 || height.value() > 4096)
+        return false;
+    auto bytes = wire.getUnsignedVarInt();
+    return bytes && bytes.value() <= wire.view().size() - wire.mReadPointer
+        && bytes.value() == static_cast<size_t>(width.value()) * height.value() * 4u;
+}
+
+bool retainReplaySkin(
+    SkinBatch& batch, uint8_t const* base, int32_t uuidOff, int32_t refOff, AndroidGameAnchors const& a
+) {
     AndroidGameRuntime::RawSharedPtr ref;
     ref.ptr   = readField<void*>(base + refOff, 0);
     ref.cntrl = readField<void*>(base + refOff, sizeof(void*));
-    if (!isSanePtr(ref.ptr) || !isSanePtr(ref.cntrl) || !isValidVtable(readField<uintptr_t>(ref.cntrl, 0), a)) return;
-
+    if (!isSanePtr(ref.ptr) || !isSanePtr(ref.cntrl) || !isValidVtable(readField<uintptr_t>(ref.cntrl, 0), a)) return false;
     auto const uuid = readField<ReplayUuid>(base, uuidOff);
-    auto       it   = findReplaySkin(uuid);
-    if (it == replaySkins.end()) {
-        if (replaySkins.size() >= 64) replaySkins.pop_back();
-        replaySkins.emplace_front().uuid = uuid;
-    } else {
-        replaySkins.splice(replaySkins.begin(), replaySkins, it);
-    }
-    auto* owners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(ref.cntrl) + 8);
-    __atomic_add_fetch(owners, int64_t{1}, __ATOMIC_RELAXED);
+    if (!core::protocol::isNonZeroUuid(uuid)) return true;
+    auto& slot = batch[uuid];
+    retainSkinOwner(ref);
     ScopedMcSharedPtr retained(ref);
-    std::swap(retained.sp, replaySkins.front().skin.sp);
+    std::swap(retained.sp, slot.skin.sp);
+    // Record packet order before the batch is traversed in UUID order.
+    slot.touchSeq = ++replaySkinSeq;
+    return true;
 }
 
-void trustAndCachePlayerList(uint8_t* packet, AndroidGameAnchors const& anchors) {
+bool preparePlayerList(AndroidGameRuntime& rt, uint8_t* packet, AndroidGameAnchors const& anchors, SkinBatch& batch) {
     auto const& a = anchors.packets;
     // The trust pass validates the entire vector, stride, action and variant tags before we retain anything.
-    if (setPlayerListSkinsTrustedInPlaceStatus(packet, a, true) == core::protocol::PacketTransformStatus::Invalid) return;
+    using Status = core::protocol::PacketTransformStatus;
+    if (setPlayerListSkinsTrustedInPlaceStatus(packet, a, true) == Status::Invalid) return false;
     auto const stride = a.playerListEntryStride;
     if (a.playerListAddUuidOff > stride - static_cast<int32_t>(sizeof(ReplayUuid))
-        || a.playerListAddSkinRefOff > stride - static_cast<int32_t>(sizeof(AndroidGameRuntime::RawSharedPtr))) return;
-    if (!a.playerListIsVariantLayout && packet[a.playerListActionOff] != 0) return;
+        || a.playerListRemoveUuidOff > stride - static_cast<int32_t>(sizeof(ReplayUuid))
+        || a.playerListAddSkinRefOff > stride - static_cast<int32_t>(sizeof(AndroidGameRuntime::RawSharedPtr))
+        || !a.hasPlayerSkinPacketLayout()) return false;
+    ScopedMcSharedPtr scratch(AndroidGameRuntime::RawSharedPtr{});
     auto const entries = readField<std::array<uintptr_t, 3>>(packet, a.playerListEntriesVecOff);
     for (auto pos = entries[0]; pos != entries[1]; pos += stride) {
-        auto const* entry = reinterpret_cast<uint8_t const*>(pos);
-        if (a.playerListIsVariantLayout && readField<int32_t>(entry, a.playerListVariantTagOff) != a.playerListVariantAddTag)
+        auto* entry = reinterpret_cast<uint8_t*>(pos);
+        bool const remove = a.playerListIsVariantLayout
+            ? readField<int32_t>(entry, a.playerListVariantTagOff) == a.playerListVariantRemoveTag
+            : packet[a.playerListActionOff] == 1;
+        if (remove) {
+            // Only explicit removals stage an empty reference. A later Add can replace it.
+            auto const uuid = readField<ReplayUuid>(entry, a.playerListRemoveUuidOff);
+            batch.erase(uuid);
+            batch.try_emplace(uuid);
             continue;
-        cacheReplaySkin(entry, a.playerListAddUuidOff, a.playerListAddSkinRefOff, anchors);
+        }
+        if (!scratch.sp.ptr) scratch.sp = rt.createNativePacket(core::protocol::PacketIds::PlayerSkin);
+        auto* skin = static_cast<uint8_t*>(scratch.sp.ptr);
+        if (!isSanePtr(skin)) return false;
+        // Exchange complete owning references while serializing the entry for validation.
+        auto* ref = entry + a.playerListAddSkinRefOff;
+        auto exchange = [&] {
+            std::swap_ranges(ref, ref + sizeof(AndroidGameRuntime::RawSharedPtr), skin + a.playerSkinRefOff);
+        };
+        bool usable = false;
+        if (isSanePtr(readField<void*>(ref, 0))) {
+            exchange();
+            usable = hasUsableReplaySkin(rt.writeNativePacket(skin), anchors);
+            exchange();
+        }
+        if (!usable) {
+            // Prefer the latest valid skin over a default. A pending Remove masks the cache.
+            auto const uuid = readField<ReplayUuid>(entry, a.playerListAddUuidOff);
+            auto const& source = batch.contains(uuid) ? batch : replaySkins;
+            auto const previous = source.find(uuid);
+            if (previous != source.end() && previous->second.skin.sp.ptr) {
+                // Give the list its own reference and release the rejected skin.
+                retainSkinOwner(previous->second.skin.sp);
+                ScopedMcSharedPtr replacement(previous->second.skin.sp);
+                std::swap_ranges(ref, ref + sizeof(replacement.sp), reinterpret_cast<uint8_t*>(&replacement.sp));
+            } else {
+                if (setPlayerSkinTrustedInPlaceStatus(skin, a, true) == Status::Invalid) return false;
+                usable = hasUsableReplaySkin(rt.writeNativePacket(skin), anchors);
+                exchange();
+                releaseMcSharedPtr(scratch.sp);
+                if (!usable) continue;
+            }
+        }
+        if (!retainReplaySkin(batch, entry, a.playerListAddUuidOff, a.playerListAddSkinRefOff, anchors)) return false;
     }
+    return true;
 }
 
-void applyReplaySkin(void* level, core::protocol::AddPlayerHeader const& spawn, AndroidGameAnchors const& a) {
-    auto it = findReplaySkin(spawn.uuid);
-    if (it == replaySkins.end() || !spawn.runtimeId || !isSanePtr(level) || !isCodePtrInImage(a.playerUpdateSkinVa, a))
-        return;
+std::optional<ReplayUuid> replayPlayerUuid(void* player, AndroidGameAnchors const& a) {
+    if (!isSanePtr(player)) return {};
+    uintptr_t vt{};
+    if (!readProcessMemory(mc::stripTag(player), sizeof(vt), &vt)) return {};
+    vt = mc::stripTag(vt);
+    if (!vt || (vt != mc::stripTag(a.vtableRemotePlayer) && vt != mc::stripTag(a.vtablePlayer))) return {};
+    return playerUuid(player, a);
+}
+
+void applyReplaySkin(void* player, ScopedMcSharedPtr const& skin, AndroidGameAnchors const& a) {
+    if (!skin.sp.ptr || !isCodePtrInImage(a.playerUpdateSkinVa, a)) return;
+    using Update = void (*)(void*, AndroidGameRuntime::RawSharedPtr const&, int);
+    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, 0);
+}
+
+void finishPlayerSpawn(AndroidGameRuntime& rt, void* level, core::protocol::AddPlayerHeader const& spawn) {
+    if (!spawn.runtimeId || !isSanePtr(level)) return;
+    auto const& a = rt.anchors();
     auto get = resolveInstanceVtableFn(level, a.levelGetRuntimeEntitySlot, a.levelGetRuntimeEntityVa, a);
     if (!get) return;
     auto player = reinterpret_cast<void* (*)(void*, uint64_t, bool)>(get)(level, spawn.runtimeId, false);
-    if (!isSanePtr(player)) return;
-    auto const vt = mc::stripTag(readField<uintptr_t>(player, 0));
-    if (!vt || (vt != mc::stripTag(a.vtableRemotePlayer) && vt != mc::stripTag(a.vtablePlayer))) return;
-    using Update = void (*)(void*, AndroidGameRuntime::RawSharedPtr const&, int);
-    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, it->skin.sp, 0);
+    if (replayPlayerUuid(player, a) != spawn.uuid) return;
+    auto it = replaySkins.find(spawn.uuid);
+    if (it != replaySkins.end()) applyReplaySkin(player, it->second.skin, a);
+    game::world::restoreReplayNametag(rt, player, spawn);
+}
+
+void finishSkinBatch(void* level, void* deleteFn, AndroidGameAnchors const& a, SkinBatch& batch) {
+    std::erase_if(batch, [](auto const& entry) {
+        if (entry.second.skin.sp.ptr) return false;
+        replaySkins.erase(entry.first);
+        return true;
+    });
+    if (batch.empty()) return;
+    // Use the client actor list once for the whole packet. A runtime ID can be reused after a seek.
+    if (isSanePtr(level) && deleteFn && isCodePtrInImage(a.playerUpdateSkinVa, a)
+        && isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) {
+        auto actors = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
+        std::unique_ptr<void, DeleteVoidFn> storage(actors.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
+        auto const begin = mc::stripTag(actors.begin), end = mc::stripTag(actors.end);
+        if (isSanePtr(actors.begin) && isSanePtr(actors.end) && isSanePtr(actors.cap) && begin <= end
+            && end <= mc::stripTag(actors.cap) && (end - begin) % sizeof(void*) == 0) {
+            for (size_t i = 0; i < (end - begin) / sizeof(void*); ++i) {
+                auto player = actors.begin[i];
+                auto uuid = replayPlayerUuid(player, a);
+                if (!uuid) continue;
+                auto it = batch.find(*uuid);
+                if (it != batch.end()) applyReplaySkin(player, it->second.skin, a);
+            }
+        }
+    }
+    for (auto& [uuid, entry] : batch) {
+        auto& slot = replaySkins[uuid];
+        std::swap(entry.skin.sp, slot.skin.sp);
+        slot.touchSeq = entry.touchSeq;
+        if (replaySkins.size() <= kReplaySkinCapacity) continue;
+        auto oldest = std::min_element(replaySkins.begin(), replaySkins.end(), [](auto const& lhs, auto const& rhs) {
+            return lhs.second.touchSeq < rhs.second.touchSeq;
+        });
+        replaySkins.erase(oldest);
+    }
 }
 } // namespace
 
 namespace detail {
-void clearCachedReplaySkins() noexcept { replaySkins.clear(); }
+void clearCachedReplaySkins() noexcept {
+    replaySkins.clear();
+    replaySkinSeq = 0;
+}
 
 void storePacketRead(void const* pkt, ReadPacketCapture read) {
     auto&           cache = packetReads;
@@ -446,11 +584,14 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     }
 
     auto* const packetBase = reinterpret_cast<uint8_t*>(pkt);
+    SkinBatch skins;
     std::optional<core::protocol::AddPlayerHeader> spawn;
     if (packetId == core::protocol::PacketIds::AddPlayer) {
         spawn = core::protocol::parseAddPlayerHeader(payload);
-        if (!spawn && a.packets.addPlayerUuidOff >= 0 && a.packets.addPlayerRuntimeIdOff >= 0)
+        if (!spawn && a.packets.addPlayerUuidOff >= 0 && a.packets.addPlayerRuntimeIdOff >= 0) {
             spawn.emplace().runtimeId = readField<uint64_t>(packetBase, a.packets.addPlayerRuntimeIdOff);
+            if (a.packets.addPlayerNameOff >= 0) spawn->name = viewMcLibcxxString(packetBase + a.packets.addPlayerNameOff);
+        }
         if (spawn && a.packets.addPlayerUuidOff >= 0)
             spawn->uuid = readField<ReplayUuid>(packetBase, a.packets.addPlayerUuidOff);
     }
@@ -463,21 +604,26 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             std::memcpy(field, &gt, sizeof(gt));
         }
     } else if (packetId == core::protocol::PacketIds::PlayerList) {
-        trustAndCachePlayerList(packetBase, a);
+        if (!preparePlayerList(*this, packetBase, a, skins)) return false;
     } else if (packetId == core::protocol::PacketIds::PlayerSkin) {
-        auto const status = setPlayerSkinTrustedInPlaceStatus(packetBase, a.packets, true);
-        if (status != core::protocol::PacketTransformStatus::Invalid)
-            cacheReplaySkin(packetBase, a.packets.playerSkinUuidOff, a.packets.playerSkinRefOff, a);
+        // Ignore a malformed update without replacing the previous valid skin.
+        if (!hasUsableReplaySkin(payload, a)) return true;
+        if (setPlayerSkinTrustedInPlaceStatus(packetBase, a.packets, true) == core::protocol::PacketTransformStatus::Invalid
+            || !retainReplaySkin(skins, packetBase, a.packets.playerSkinUuidOff, a.packets.playerSkinRefOff, a))
+            return false;
     }
 
-    ScopedAtomicPtr injectingGuard(mInjectingPacket, pkt);
-    reinterpret_cast<DispatcherHandleFn>(mc::stripTag(handleFnVa))(
-        origHandler,
-        netIdBuf.data(),
-        clientNetHandler,
-        &pktGuard.sp
-    );
-    if (spawn) applyReplaySkin(mClientLevel.load(std::memory_order_acquire), *spawn, a);
+    {
+        ScopedAtomicPtr injectingGuard(mInjectingPacket, pkt);
+        reinterpret_cast<DispatcherHandleFn>(mc::stripTag(handleFnVa))(
+            origHandler,
+            netIdBuf.data(),
+            clientNetHandler,
+            &pktGuard.sp
+        );
+    }
+    if (spawn) finishPlayerSpawn(*this, mClientLevel.load(std::memory_order_acquire), *spawn);
+    else if (!skins.empty()) finishSkinBatch(mClientLevel.load(std::memory_order_acquire), mcDeleteFn(), a, skins);
     return true;
 }
 
