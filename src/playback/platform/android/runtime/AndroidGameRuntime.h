@@ -3,6 +3,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
@@ -626,6 +627,23 @@ private:
     };
     static_assert(sizeof(RawWeakPtr) == 16);
     class ScopedCapturedItemRegistry;
+    class ScopedEntityRenderPose {
+    public:
+        ScopedEntityRenderPose(
+            AndroidGameRuntime&                                  rt,
+            void*                                                ci,
+            std::optional<core::replay::ReplaySampleTime> const& entityTime,
+            bool                                                 paused,
+            core::replay::EntityPoseSampler const&                sampler
+        );
+        ~ScopedEntityRenderPose();
+        ScopedEntityRenderPose(ScopedEntityRenderPose const&)            = delete;
+        ScopedEntityRenderPose& operator=(ScopedEntityRenderPose const&) = delete;
+
+    private:
+        struct SavedPoses;
+        std::unique_ptr<SavedPoses> mSaved;
+    };
     void captureItemRegistryOnGameThread() noexcept;
     void releaseCapturedItemRegistry() noexcept;
     void drainGameTasks(void* ci);

@@ -1365,6 +1365,11 @@ Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end
         {hit.mPos.x, hit.mPos.y, hit.mPos.z}
     };
 }
+void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+    std::lock_guard lock(c.mutex);
+    c.entityPoseSampler = sampler;
+}
+
 void setReplayDefaultGameType(Context&, int32_t gameType) noexcept { replayDefaultGameType.store(gameType); }
 
 Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {

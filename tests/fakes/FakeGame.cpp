@@ -134,6 +134,7 @@ struct State {
 
 struct Context : State {
     std::mutex mutex;
+    core::replay::EntityPoseSampler entityPoseSampler{};
     std::condition_variable idle;
     std::map<std::thread::id, std::size_t> depths;
     std::size_t inFlight{};
@@ -409,6 +410,11 @@ LocalPlayerRemapResult remapLocalPlayerPacket(
 } // namespace client
 
 namespace world {
+void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+    Lock lock(c.mutex);
+    c.entityPoseSampler = sampler;
+}
+
 void setReplayDefaultGameType(Context& c, std::int32_t gameType) noexcept {
     Lock lock(c.mutex);
     c.replay.replayDefaultGameType = gameType;

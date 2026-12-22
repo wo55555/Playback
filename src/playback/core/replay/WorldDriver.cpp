@@ -35,9 +35,12 @@ void addDrops(uint32_t& total, std::size_t count) {
 
 } // namespace
 
-WorldDriver::WorldDriver(game::Context& context) : mContext(context), mSync(context), mStreamer(context) {}
+WorldDriver::WorldDriver(game::Context& context) : mContext(context), mSync(context), mStreamer(context) {
+    game::world::setEntityPoseSampler(mContext, EntityPoseSampler{mEntityPoseStore});
+}
 
 WorldDriver::~WorldDriver() {
+    game::world::setEntityPoseSampler(mContext, {});
     releaseSession();
     if (mSync.phase() == WorldSync::Phase::Launching || hasJoinedReplayWorld()) mSync.leaveReplayWorld();
 }
@@ -90,6 +93,7 @@ game::WorldGuard WorldDriver::activeGuard() const {
 }
 
 void WorldDriver::resetWorldLifecycle() {
+    mEntityPoseStore->clear();
     releaseSession();
     mRecordedWorldDefaultGameType = 0;
     game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
@@ -230,6 +234,7 @@ void WorldDriver::endClientTick(bool freezeLevel) { syncLevelSimPause(freezeLeve
 void WorldDriver::onWorldReady() { publishCompatSnapshot(); }
 
 void WorldDriver::resetDimensionState() {
+    mEntityPoseStore->clear();
     mObserver->invalidate();
     resetNativeFollowPresentation();
     if (capabilities().supportsScreenPreview) closeScreenPreview();
@@ -506,6 +511,7 @@ void WorldDriver::beforePreviewTickAdvance(int nextTick) {
 
 void WorldDriver::onTickAdvanced(int32_t currentTick, bool bulkSeek) {
     mCurrentTick = currentTick;
+    mEntityPoseStore->commitTick(mCurrentTick);
     mStreamer.setExternalAppliedTick(currentTick);
     flushPendingPersistentOps();
     mEnvironment.advanceRecordedTime();
@@ -513,6 +519,7 @@ void WorldDriver::onTickAdvanced(int32_t currentTick, bool bulkSeek) {
 }
 
 void WorldDriver::afterReplayTickAdvanced(bool bulkCatchUp) {
+    mEntityPoseStore->commitTick(mCurrentTick);
     if (bulkCatchUp) return;
     syncLevelSimPause(shouldFreezeLevel());
     if (!mBulkSeekMode && !mInSnapshot && capabilities().supportsScreenPreview) tickScreenPreview();
@@ -571,6 +578,7 @@ void WorldDriver::onSeekFinished(int landedTick, bool resumeAfterSeek) {
     resetSeekState();
     mSeekDrainActive = mInSnapshot || !isReplaySettled();
     mCurrentTick     = landedTick;
+    mEntityPoseStore->commitTick(mCurrentTick);
     mIsPaused        = !resumeAfterSeek;
     integration::setCompatReplayClock(landedTick, true);
     syncLevelSimPause(shouldFreezeLevel());
@@ -592,6 +600,7 @@ void WorldDriver::onExportInitFinished() {
 }
 
 void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& ctx) {
+    mEntityPoseStore->clear();
     clearPendingPersistentOps();
     mSeekDrainActive            = true;
     mInSnapshot                 = true;
@@ -818,8 +827,13 @@ void WorldDriver::flushPendingPersistentOps() {
     }
 }
 
+void WorldDriver::commitEntityPoses(int64_t tick) { mEntityPoseStore->commitTick(tick); }
+
+void WorldDriver::onEntityRemoved(int64_t actorUniqueId) { mEntityPoseStore->removeActor(actorUniqueId); }
+
 void WorldDriver::applyEntityMoves(std::span<format::EntityMoveSample const> moves) {
     if (moves.empty() || shouldInterruptCurrentTick()) return;
+    for (auto const& s : moves) mEntityPoseStore->recordSample(s);
     if (!game::client::capabilities(mContext).entityInterpolation.available || mStreamer.hasPendingWork()) {
         mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
         return;

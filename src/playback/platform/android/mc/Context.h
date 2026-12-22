@@ -129,6 +129,7 @@ struct Context {
     WorldObservations                                    observed;
     SessionState                                         session;
     SimulationMode                                       simulation;
+    core::replay::EntityPoseSampler                      entityPoseSampler{};
     std::optional<bool>                                  seekPending; // Unset until the replay owner publishes under mutex.
     std::shared_ptr<std::atomic_bool>                    observerCancel;
     std::function<void(Status)>                          observerDone;

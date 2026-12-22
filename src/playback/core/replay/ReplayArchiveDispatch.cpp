@@ -547,6 +547,7 @@ void ReplayArchiveDispatch::flushCoalescedSeekMoves(WorldDriver& driver) {
         auto moves = mSeekMoveCoalescer.takeLatestMoves();
         if (!moves.empty()) {
             driver.applyEntityMoves(moves);
+            driver.commitEntityPoses(static_cast<int64_t>(mCurrentTick));
         }
     }
 }
@@ -828,6 +829,8 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
         if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
             if (mEntityPoses.erase(*uid)) mRoster.bumpBindingRevision();
             mPoseHistory.remove(renderKeyFor(*uid));
+            driver.onEntityRemoved(*uid);
+            mSeekMoveCoalescer.removeActor(*uid);
         }
     }
 

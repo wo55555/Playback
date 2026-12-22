@@ -3,6 +3,7 @@
 #include "playback/core/model/CameraKeyframeMode.h"
 
 #include "playback/core/replay/ChunkInjectionQueue.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/PacketStreamer.h"
@@ -116,6 +117,8 @@ public:
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry);
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry);
     void               applyEntityMoves(std::span<format::EntityMoveSample const> moves);
+    void               commitEntityPoses(int64_t tick);
+    void               onEntityRemoved(int64_t actorUniqueId);
     void               setAudioListenerSample(AudioListenerSample const& sample);
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept;
     void               dispatchMemorySound(ReplayMemorySoundEvent const& event);
@@ -191,6 +194,7 @@ private:
     void                              syncLevelSimPause(bool freeze);
 
     game::Context&                               mContext;
+    std::shared_ptr<EntityRenderPoseStore>       mEntityPoseStore{std::make_shared<EntityRenderPoseStore>()};
     WorldSync                                    mSync;
     PacketStreamer                               mStreamer;
     ReplayScoreboardTracker                      mScoreboardTracker;

@@ -54,6 +54,49 @@ bool readComponent(uintptr_t actor, uint32_t id, T& value) {
 
 static_assert(fnv1a32("ActorTypeComponent") == kActorTypeComponentId);
 
+constexpr uint32_t kRenderPositionComponentId       = 0xE53C7221u;
+constexpr uint32_t kRenderRotationComponentId       = 0xD15944E2u;
+constexpr uint32_t kActorHeadRotationComponentId    = 0xBABE7211u;
+constexpr uint32_t kMobBodyRotationComponentId      = 0xD7F64BBAu;
+constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
+
+struct HeadBodyRotData {
+    float cur, prev;
+};
+struct MovementInterpolatorData {
+    Vec3Data pos;
+    Vec2Data rot;
+    float    headYaw;
+    int32_t  posSteps, rotSteps, headYawSteps;
+    uint8_t  isActive, pad[3];
+};
+static_assert(sizeof(Vec3Data) == 12 && sizeof(Vec2Data) == 8 && sizeof(HeadBodyRotData) == 8);
+static_assert(sizeof(MovementInterpolatorData) == 40 && offsetof(MovementInterpolatorData, isActive) == 36);
+
+bool validMotion(Vec3Data v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+bool validMotion(Vec2Data v) { return std::isfinite(v.x) && std::isfinite(v.y); }
+bool validMotion(HeadBodyRotData v) { return std::isfinite(v.cur) && std::isfinite(v.prev); }
+bool validMotion(MovementInterpolatorData const& v) {
+    return validMotion(v.pos) && validMotion(v.rot) && std::isfinite(v.headYaw) && v.isActive <= 1;
+}
+
+template <class T>
+T* probeEntityComponentAddress(uintptr_t actor, uint32_t id, T& saved, bool& valid) {
+    T* component{};
+    auto reader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (!readActorMemory(address, bytes, out)) return false;
+        // Keep the original heap tag for in-place writes.
+        if (out == &saved) component = reinterpret_cast<T*>(address);
+        return true;
+    };
+    auto const result = probeEntityComponentBytes(reader, actor, id, sizeof(T), 0, &saved, sizeof(T));
+    if (result.stage == ProbeStage::ok && isSanePtr(component) && mc::stripTag(component) % alignof(T) == 0
+        && validMotion(saved)) return component;
+    if (result.stage != ProbeStage::typeNotRegistered && result.stage != ProbeStage::versionMismatch
+        && result.stage != ProbeStage::pageOutOfRange && result.stage != ProbeStage::pageNull) valid = false;
+    return nullptr;
+}
+
 // Android libc++ strings have a 22-byte inline payload. Never adopt the game's allocation.
 struct ActorString {
     uint64_t  capacity;
@@ -128,12 +171,8 @@ std::string actorNameTag(uintptr_t actor) {
 }
 
 float actorYaw(uintptr_t actor, uint32_t component, float yaw) {
-    // Both rotation components use the verified 8-byte Rotation layout.
-    struct Rotation {
-        float current, previous;
-    } rotation{};
-    static_assert(sizeof(Rotation) == 8);
-    if (readComponent(actor, component, rotation) && std::isfinite(rotation.current)) return rotation.current;
+    HeadBodyRotData rotation{};
+    if (readComponent(actor, component, rotation) && std::isfinite(rotation.cur)) return rotation.cur;
     return yaw;
 }
 
@@ -191,12 +230,87 @@ bool readTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& tra
         && isSanePtr(transform.state) && isSanePtr(transform.rotation);
 }
 
-bool liveTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& transform) {
-    return readTransform(actor, a, transform) && transform.alive;
+bool liveTransform(void* actor, AndroidGameAnchors const& a, int32_t localDimension, ActorTransform& transform) {
+    if (!readTransform(actor, a, transform) || !transform.alive) return false;
+    if (localDimension < 0) return false;
+    auto const dim = probeDimensionTypeComponent(readActorMemory, mc::stripTag(actor));
+    return dim.stage == ProbeStage::ok && dim.value == static_cast<uint32_t>(localDimension);
 }
 
+template <class T>
+struct SavedComponent {
+    T* address{};
+    T  value{};
+
+    void restore() const {
+        if (address) *address = value;
+    }
+};
+
+struct ActorMotion {
+    SavedComponent<StateVectorData>          state;
+    SavedComponent<Vec3Data>                 renderPosition;
+    SavedComponent<ActorRotationData>        rotation;
+    SavedComponent<Vec2Data>                 renderRotation;
+    SavedComponent<HeadBodyRotData>          head, body;
+    SavedComponent<MovementInterpolatorData> movement;
+
+    bool capture(uintptr_t actor, ActorTransform const& t) {
+        state.address    = t.state;
+        rotation.address = t.rotation;
+        auto& s = state.value;
+        auto& r = rotation.value;
+        if (!readActorMemory(mc::stripTag(t.state), sizeof(s), &s)
+            || !readActorMemory(mc::stripTag(t.rotation), sizeof(r), &r)
+            || !validMotion(s.pos) || !validMotion(s.posPrev) || !validMotion(s.posDelta)
+            || !validMotion(Vec2Data{r.pitch, r.yaw}) || !validMotion(Vec2Data{r.prevPitch, r.prevYaw})) return false;
+        bool valid = true;
+        auto probe = [&](auto& slot, uint32_t id) {
+            slot.address = probeEntityComponentAddress(actor, id, slot.value, valid);
+        };
+        probe(renderPosition, kRenderPositionComponentId);
+        probe(renderRotation, kRenderRotationComponentId);
+        probe(head, kActorHeadRotationComponentId);
+        probe(body, kMobBodyRotationComponentId);
+        probe(movement, kMovementInterpolatorComponentId);
+        return valid;
+    }
+
+    void pin(Vec3Data pos, Vec3Data previous, Vec2Data rot, float headYaw, float bodyYaw) const {
+        *state.address = {pos, previous, {pos.x - previous.x, pos.y - previous.y, pos.z - previous.z}};
+        if (renderPosition.address) *renderPosition.address = pos;
+        *rotation.address = {rot.x, rot.y, rot.x, rot.y};
+        if (renderRotation.address) *renderRotation.address = rot;
+        if (head.address) *head.address = {headYaw, headYaw};
+        if (body.address) *body.address = {bodyYaw, bodyYaw};
+    }
+
+    void freeze() const {
+        pin(state.value.pos, state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur);
+    }
+
+    void stop(AndroidGameAnchors const& a, MovementInterpolatorData target) const {
+        if (!movement.address) return;
+        if (isCodePtrInImage(a.movementInterpolatorStopVa, a))
+            reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(movement.address);
+        *movement.address = target;
+    }
+
+    void restore() const {
+        movement.restore();
+        body.restore();
+        head.restore();
+        renderRotation.restore();
+        rotation.restore();
+        renderPosition.restore();
+        state.restore();
+    }
+};
+
+thread_local bool entityRenderPoseActive{};
+
 template <class Visit>
-void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int32_t dimension, Visit visit) {
+void visitActorTransforms(void* ci, AndroidGameAnchors const& a, void* deleteFn, int32_t dimension, Visit visit) {
     if (!deleteFn || dimension < 0 || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return;
     auto* level = clientLevel(ci, a);
     if (!level) return;
@@ -207,8 +321,6 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
     if (!isSanePtr(vec.begin) || !isSanePtr(vec.end) || !isSanePtr(vec.cap) || end < begin
         || end > mc::stripTag(vec.cap) || (end - begin) % sizeof(void*) != 0)
         return;
-    std::unordered_set<int64_t>  uniqueIds;
-    std::unordered_set<uint64_t> runtimeIds;
     for (auto it = begin; it != end; it += sizeof(void*)) {
         void*          actor{};
         ActorTransform transform;
@@ -216,29 +328,38 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
         auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
         auto const dim  = probeDimensionTypeComponent(readActorMemory, addr);
         if (dim.stage != ProbeStage::ok || dim.value != static_cast<uint32_t>(dimension)) continue;
+        visit(actor, addr, transform);
+    }
+}
+
+template <class Visit>
+void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int32_t dimension, Visit visit) {
+    std::unordered_set<int64_t>  uniqueIds;
+    std::unordered_set<uint64_t> runtimeIds;
+    visitActorTransforms(ci, a, deleteFn, dimension, [&](void* actor, uintptr_t addr, ActorTransform const& transform) {
         game::ActorState snap;
         uint32_t         type{};
         if (!readComponent(addr, kActorUniqueIdComponentId, snap.uniqueId)
             || !readComponent(addr, kRuntimeIdComponentId, snap.runtimeId)
             || !readComponent(addr, kActorTypeComponentId, type) || !snap.uniqueId || snap.uniqueId == -1
             || !snap.runtimeId || snap.runtimeId == UINT64_MAX || uniqueIds.contains(snap.uniqueId)
-            || runtimeIds.contains(snap.runtimeId))
-            continue;
+             || runtimeIds.contains(snap.runtimeId))
+            return;
         StateVectorData   state;
         ActorRotationData rotation;
         if (!readActorMemory(mc::stripTag(transform.state), sizeof(state), &state)
             || !readActorMemory(mc::stripTag(transform.rotation), sizeof(rotation), &rotation)
             || !std::isfinite(state.pos.x) || !std::isfinite(state.pos.y) || !std::isfinite(state.pos.z)
-            || !std::isfinite(rotation.yaw) || !std::isfinite(rotation.pitch))
-            continue;
+             || !std::isfinite(rotation.yaw) || !std::isfinite(rotation.pitch))
+            return;
         auto const vt    = mc::stripTag(transform.vtable);
         snap.dimensionId = dimension;
         snap.isPlayer    = vt == mc::stripTag(a.vtableLocalPlayer) || vt == mc::stripTag(a.vtableRemotePlayer)
                      || vt == mc::stripTag(a.vtablePlayer);
-        snap.headYaw = actorYaw(addr, fnv1a32("ActorHeadRotationComponent"), rotation.yaw);
-        snap.bodyYaw = actorYaw(addr, fnv1a32("MobBodyRotationComponent"), rotation.yaw);
+        snap.headYaw = actorYaw(addr, kActorHeadRotationComponentId, rotation.yaw);
+        snap.bodyYaw = actorYaw(addr, kMobBodyRotationComponentId, rotation.yaw);
         auto const grounded = actorOnGround(addr);
-        if (!grounded) continue;
+        if (!grounded) return;
         snap.typeId = actorTypeName(addr);
         if (snap.typeId.empty()) snap.typeId = snap.isPlayer ? "minecraft:player" : std::to_string(type);
         snap.displayName = actorNameTag(addr);
@@ -250,10 +371,69 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
         uniqueIds.insert(snap.uniqueId);
         runtimeIds.insert(snap.runtimeId);
         visit(actor, std::move(snap));
-    }
+    });
 }
 
 } // namespace
+
+struct AndroidGameRuntime::ScopedEntityRenderPose::SavedPoses {
+    std::vector<ActorMotion> actors;
+
+    SavedPoses() { entityRenderPoseActive = true; }
+    ~SavedPoses() {
+        for (auto it = actors.rbegin(); it != actors.rend(); ++it) it->restore();
+        entityRenderPoseActive = false;
+    }
+};
+
+AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
+    AndroidGameRuntime&                                  rt,
+    void*                                                ci,
+    std::optional<core::replay::ReplaySampleTime> const& entityTime,
+    bool                                                 paused,
+    core::replay::EntityPoseSampler const&                sampler
+) {
+    if (entityRenderPoseActive || !(paused || (entityTime && sampler)) || !rt.isOnGameThread()
+        || rt.isStopping() || !rt.isInWorld() || !isSanePtr(ci)) return;
+    auto const& a = rt.mDetourAnchors;
+    if (!isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return;
+    mSaved = std::make_unique<SavedPoses>();
+    auto* localPlayer = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+    if (!isSanePtr(localPlayer)) return;
+    std::unordered_set<int64_t>   seen;
+    std::unordered_set<uintptr_t> unidentified;
+    auto visit = [&](void*, uintptr_t addr, ActorTransform const& t) {
+        if (!t.alive || addr == mc::stripTag(localPlayer) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return;
+        int64_t uid{};
+        std::optional<core::replay::EntityRenderPose> pose;
+        if (readComponent(addr, kActorUniqueIdComponentId, uid) && uid && uid != -1) {
+            if (!seen.insert(uid).second) return;
+            if (entityTime && sampler) pose = sampler.sample(uid, *entityTime);
+        } else if (!paused || !unidentified.insert(addr).second) {
+            return;
+        }
+        if (pose && !core::replay::EntityRenderPoseStore::isFinitePose(*pose)) pose.reset();
+        if (!pose && !paused) return;
+        ActorMotion motion;
+        if (!motion.capture(addr, t)) return;
+        mSaved->actors.push_back(motion);
+        // Render-only writes must not trigger simulation callbacks.
+        if (pose) {
+            Vec3Data const pos{pose->position.x, pose->position.y, pose->position.z};
+            motion.pin(pos, pos, {pose->pitch, pose->yaw}, pose->headYaw, pose->bodyYaw);
+            if (motion.movement.address) *motion.movement.address = {};
+        } else {
+            motion.freeze();
+            if (auto* m = motion.movement.address) {
+                m->posSteps = m->rotSteps = m->headYawSteps = 0;
+                m->isActive = 0;
+            }
+        }
+    };
+    visitActorTransforms(ci, a, rt.mcDeleteFn(), rt.readLocalDimensionId(), visit);
+}
+
+AndroidGameRuntime::ScopedEntityRenderPose::~ScopedEntityRenderPose() = default;
 
 bool AndroidGameRuntime::hasActorEnumerationBinding() const noexcept {
     return !mStopping.load() && mDetourAnchors.hasActorEnumerationAnchors() && mDetourAnchors.ciGetLevelVa != 0;
@@ -278,17 +458,19 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     using Fetch = void* (*)(void*, int64_t, bool);
     auto* actor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, sample.actorUniqueId, false);
     ActorTransform t;
-    if (!liveTransform(actor, a, t)) return false;
+    if (!liveTransform(actor, a, readLocalDimensionId(), t)) return false;
     Vec3Data const pos{sample.x, sample.y, sample.z};
     Vec2Data const rot{sample.pitch, sample.yaw};
-    auto const     previous = t.state->pos;
-    auto const     oldRot   = *t.rotation;
+    ActorMotion motion;
+    if (!motion.capture(mc::stripTag(actor), t)) return false;
+    auto const previous = motion.state.value.pos;
+    if (!validMotion(Vec3Data{pos.x - previous.x, pos.y - previous.y, pos.z - previous.z})) return false;
     if (isCodePtrInImage(a.actorSetPosVa, a))
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos);
     if (isCodePtrInImage(a.actorSetRotVa, a))
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
-    *t.state    = {pos, previous, {}};
-    *t.rotation = {sample.pitch, sample.yaw, oldRot.pitch, oldRot.yaw};
+    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw);
+    motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
     return true;
 }
 
@@ -302,37 +484,11 @@ bool AndroidGameRuntime::resetEntityInterpolationOnGameThread(uint64_t runtimeId
     using GetRuntime = void* (*)(void*, uint64_t, bool);
     auto* actor      = reinterpret_cast<GetRuntime>(mc::stripTag(a.levelGetRuntimeEntityVa))(level, runtimeId, false);
     ActorTransform t;
-    if (!liveTransform(actor, a, t)) return false;
-    // Capture the address of the final checked read, never pass a copy to stop().
-    uint8_t component[40]{};
-    void*   interpolator{};
-    auto    reader = [&](uintptr_t address, size_t bytes, void* out) {
-        if (!readProcessMemory(address, bytes, out)) return false;
-        if (out == component) interpolator = reinterpret_cast<void*>(address);
-        return true;
-    };
-    auto const probe = probeEntityComponentBytes(
-        reader,
-        mc::stripTag(reinterpret_cast<uintptr_t>(actor)),
-        0x02BC1330u,
-        sizeof(component),
-        0,
-        component,
-        sizeof(component)
-    );
-    if (probe.stage == ProbeStage::ok && isSanePtr(interpolator)) {
-        constexpr int32_t activeOffset = 36;
-        if (isCodePtrInImage(a.movementInterpolatorStopVa, a))
-            reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
-        else if (component[activeOffset] == 1) writeField<uint8_t>(interpolator, activeOffset, 0);
-        else if (component[activeOffset] != 0) return false;
-    } else if (probe.stage != ProbeStage::typeNotRegistered && probe.stage != ProbeStage::versionMismatch
-               && probe.stage != ProbeStage::pageOutOfRange && probe.stage != ProbeStage::pageNull)
-        return false;
-    t.state->posPrev      = t.state->pos;
-    t.state->posDelta     = {};
-    t.rotation->prevPitch = t.rotation->pitch;
-    t.rotation->prevYaw   = t.rotation->yaw;
+    if (!liveTransform(actor, a, readLocalDimensionId(), t)) return false;
+    ActorMotion motion;
+    if (!motion.capture(mc::stripTag(actor), t)) return false;
+    motion.freeze();
+    motion.stop(a, {t.state->pos, {t.rotation->pitch, t.rotation->yaw}, motion.movement.value.headYaw, 0, 0, 0, 0, {}});
     return true;
 }
 

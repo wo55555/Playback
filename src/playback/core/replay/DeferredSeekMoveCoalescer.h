@@ -17,6 +17,7 @@ class DeferredSeekMoveCoalescer {
 public:
     void recordMove(core::format::EntityMoveSample const& sample);
     void recordMoves(std::span<core::format::EntityMoveSample const> samples);
+    void removeActor(int64_t actorUniqueId) noexcept { erase(actorUniqueId); }
 
     [[nodiscard]] std::vector<core::format::EntityMoveSample>   takeLatestMoves();
     [[nodiscard]] std::optional<core::format::EntityMoveSample> takeEntityMove(int64_t actorUniqueId);

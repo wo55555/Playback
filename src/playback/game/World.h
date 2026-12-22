@@ -2,6 +2,7 @@
 #include "playback/game/System.h"
 #include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/recording/CaptureValues.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 
 namespace playback::game {
 using Vec3 = core::model::Vec3;
@@ -45,6 +46,8 @@ struct PersistentUpdates {
     std::vector<core::format::PersistentItemUpdateEntry> items;
 };
 namespace world {
+// The sampler borrows the driver's store. Synchronize the entire call with replacement and removal.
+void setEntityPoseSampler(Context&, core::replay::EntityPoseSampler) noexcept;
 [[nodiscard]] Result<bool> isWorldReady(Context&, WorldGuard);
 [[nodiscard]] Result<DimensionProfile> readDimensionProfile(Context&, WorldGuard);
 [[nodiscard]] Result<std::optional<std::string>> readDimensionDefinitions(Context&, WorldGuard);

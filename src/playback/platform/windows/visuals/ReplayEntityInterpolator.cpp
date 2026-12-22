@@ -336,13 +336,14 @@ std::optional<SubjectNauseaSample> sampleReplaySubjectNausea() {
 
 std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
     std::vector<EntityRenderTarget> const& targets,
-    core::replay::ReplaySampleTime const&  sample
+    core::replay::ReplaySampleTime const&  sample,
+    core::replay::EntityPoseSampler        sampler
 ) {
     if (!sample.isValid() || ScopedReplayEntityPose::State::gActiveState) return {};
 
     try {
         auto&      poseHistory = history();
-        bool const hasPoses    = poseHistory.hasCommittedPoses();
+        bool const hasPoses    = poseHistory.hasCommittedPoses() || sampler.hasCommittedPoses();
         auto       state       = std::make_unique<ScopedReplayEntityPose::State>();
         state->actors.reserve(targets.size());
         state->walkAnimations.reserve(targets.size());
@@ -418,7 +419,10 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
             attachmentUpdates.reserve(targets.size());
 
             auto const applyTarget = [&](EntityRenderTarget const& target, std::optional<Vec3> const& lockedPos) {
-                auto const sampledOpt = poseHistory.sampleCommittedPose(target.key, sample);
+                auto sampledOpt = poseHistory.sampleCommittedPose(target.key, sample);
+                if (!sampledOpt && sampler) {
+                    sampledOpt = sampler.sample(target.actor->getOrCreateUniqueID().rawID, sample);
+                }
                 if (!sampledOpt) return false;
                 auto const& sampled = *sampledOpt;
 

@@ -68,7 +68,12 @@ std::unique_ptr<visuals::ScopedReplayEntityPose> renderEntityPoses(core::replay:
         auto entity = *strict.mEntity;
         if (!entity.isNull()) targets.push_back({{strict.mRegistryId, entity.mRawId}, actor});
     }
-    return visuals::createReplayEntityRenderScope(targets, time);
+    core::replay::EntityPoseSampler sampler;
+    {
+        std::lock_guard lock(c.mutex);
+        sampler = c.entityPoseSampler;
+    }
+    return visuals::createReplayEntityRenderScope(targets, time, std::move(sampler));
 }
 } // namespace playback::platform::windows::mc
 

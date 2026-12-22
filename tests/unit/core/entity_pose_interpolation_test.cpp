@@ -1,7 +1,10 @@
+#include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 
 #include <cmath>
 #include <limits>
+#include <memory>
 
 #include "testing/test_framework.h"
 
@@ -27,6 +30,128 @@ ReplaySampleTime mid(int64_t tick) { return {tick * 2 + 1, 2}; }
 void expectAngleNear(float actual, float expected) {
     float const delta = std::remainder(actual - expected, 360.0f);
     EXPECT_NEAR(delta, 0.0f, 1e-4f);
+}
+
+TEST(DeferredSeekMoveCoalescerTest, RemovedActorIsAbsentAtSeekLanding) {
+    DeferredSeekMoveCoalescer moves;
+    moves.recordMove({1, 2});
+    moves.recordMove({2, 4});
+    moves.removeActor(1);
+
+    auto const latest = moves.takeLatestMoves();
+    ASSERT_EQ(latest.size(), 1u);
+    EXPECT_EQ(latest.front().actorUniqueId, 2);
+}
+
+TEST(EntityRenderPoseStoreTest, FirstCommitSeedsDistinctFullWidthActorIds) {
+    EntityRenderPoseStore store;
+    constexpr std::int64_t high = (std::int64_t{1} << 32) + 7;
+    constexpr std::int64_t negative = 7 - (std::int64_t{1} << 32);
+    store.recordSample({7, 2});
+    store.recordSample({high, 4});
+    store.recordSample({negative, 6});
+    store.commitTick(-1);
+    EXPECT_FALSE(store.samplePose(7, at(0)).has_value());
+    store.commitTick(5);
+    auto const first = store.samplePose(7, mid(4));
+    auto const second = store.samplePose(high, mid(4));
+    auto const third = store.samplePose(negative, mid(4));
+    ASSERT_TRUE(first && second && third);
+    EXPECT_FLOAT_EQ(first->position.x, 2.0f);
+    EXPECT_FLOAT_EQ(second->position.x, 4.0f);
+    EXPECT_FLOAT_EQ(third->position.x, 6.0f);
+}
+
+TEST(EntityRenderPoseStoreTest, SamplerInterpolatesOnlyCommittedTicks) {
+    auto const              store = std::make_shared<EntityRenderPoseStore>();
+    EntityPoseSampler const sampler{store};
+    ASSERT_TRUE(static_cast<bool>(sampler));
+    store->recordSample({42, 2, 4, 6, 10, 350, 20, 30});
+    store->commitTick(8);
+    store->recordSample({42, 6, 8, 10, 20, 10, 40, 50});
+    auto const prior = sampler.sample(42, at(8));
+    ASSERT_TRUE(prior.has_value());
+    EXPECT_FLOAT_EQ(prior->position.x, 2.0f);
+    store->commitTick(9);
+    auto const pose = sampler.sample(42, mid(8));
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_FLOAT_EQ(pose->position.x, 4.0f);
+    EXPECT_FLOAT_EQ(pose->position.y, 6.0f);
+    EXPECT_FLOAT_EQ(pose->position.z, 8.0f);
+    EXPECT_FLOAT_EQ(pose->pitch, 15.0f);
+    expectAngleNear(pose->yaw, 0.0f);
+    expectAngleNear(pose->headYaw, 30.0f);
+    expectAngleNear(pose->bodyYaw, 40.0f);
+}
+
+TEST(EntityRenderPoseStoreTest, CopiedSamplerKeepsCommittedPosesAlive) {
+    auto store = std::make_shared<EntityRenderPoseStore>();
+    store->recordSample({42, 7});
+    store->commitTick(8);
+    EntityPoseSampler original{store};
+    auto const        copy = original;
+    original = {};
+    store.reset();
+
+    EXPECT_FALSE(original.hasCommittedPoses());
+    EXPECT_FALSE(original.sample(42, at(8)).has_value());
+    ASSERT_TRUE(copy.hasCommittedPoses());
+    auto const pose = copy.sample(42, at(8));
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_FLOAT_EQ(pose->position.x, 7.0f);
+}
+
+TEST(EntityRenderPoseStoreTest, LandingTickPublishesMovesFlushedAfterInitialCommit) {
+    auto const              store = std::make_shared<EntityRenderPoseStore>();
+    EntityPoseSampler const sampler{store};
+    store->commitTick(12);
+    EXPECT_EQ(store->lastCommittedTick(), 12);
+    store->recordSample({42, 9});
+    EXPECT_FALSE(sampler.hasCommittedPoses());
+    store->commitTick(12);
+    ASSERT_TRUE(sampler.hasCommittedPoses());
+    auto const pose = sampler.sample(42, at(12));
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_FLOAT_EQ(pose->position.x, 9.0f);
+}
+
+TEST(EntityRenderPoseStoreTest, RemovalAndClearDiscardPendingAndPreviousPoses) {
+    EntityRenderPoseStore store;
+    store.recordSample({1, 1});
+    store.recordSample({2, 2});
+    store.commitTick(3);
+    store.recordSample({1, 4});
+    store.removeActor(1);
+    EXPECT_FALSE(store.samplePose(1, at(3)).has_value());
+    EXPECT_TRUE(store.samplePose(2, at(3)).has_value());
+    store.recordSample({1, 8});
+    store.commitTick(4);
+    auto const replaced = store.samplePose(1, mid(3));
+    ASSERT_TRUE(replaced.has_value());
+    EXPECT_FLOAT_EQ(replaced->position.x, 8.0f);
+    store.recordSample({2, 10});
+    store.clear();
+    EXPECT_FALSE(store.samplePose(1, at(4)).has_value());
+    store.recordSample({1, 12});
+    store.commitTick(4);
+    EXPECT_FALSE(store.samplePose(2, at(4)).has_value());
+    auto const reset = store.samplePose(1, mid(3));
+    ASSERT_TRUE(reset.has_value());
+    EXPECT_FLOAT_EQ(reset->position.x, 12.0f);
+}
+
+TEST(EntityRenderPoseStoreTest, NonFiniteFieldsCannotPoisonTheNextInterval) {
+    EntityRenderPoseStore store;
+    store.recordSample({1, std::numeric_limits<float>::quiet_NaN()});
+    store.recordSample({2, 4});
+    store.commitTick(1);
+    EXPECT_FALSE(store.samplePose(1, at(1)).has_value());
+    store.recordSample({2, 100, 0, 0, 0, 0, 0, std::numeric_limits<float>::infinity()});
+    store.recordSample({2, 8});
+    store.commitTick(2);
+    auto const pose = store.samplePose(2, mid(1));
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_FLOAT_EQ(pose->position.x, 6.0f);
 }
 
 TEST(EntityPoseInterpolationTest, AngleWrapTakesShortestArc) {

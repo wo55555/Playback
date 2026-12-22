@@ -3018,6 +3018,11 @@ Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::Persist
         return applied(rt.applyPersistentItemUpdateOnGameThread(entry), "applyPersistentItemUpdate");
     });
 }
+void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+    std::lock_guard lock(c.mutex);
+    c.entityPoseSampler = sampler;
+}
+
 Status applyEntityMoveSample(Context& c, WorldGuard g, core::format::EntityMoveSample const& move) {
     return onGameThread(c, "applyEntityMoveSample", g, [&](Runtime& rt) -> Status {
         if (!core::protocol::isValidMoveSample(move)) return invalid("applyEntityMoveSample");

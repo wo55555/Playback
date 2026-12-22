@@ -3499,9 +3499,11 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
 namespace {
 struct PreviewFrameSnapshot {
     bool                 joined, exportTimeline, simPaused, levelPaused, previewPaused, seekPending;
-    int                  tick;
+    int                  tick{-1};
     bool                 following, parked;
     std::optional<float> partialTickOverride;
+    core::replay::EntityPoseSampler entityPoseSampler;
+    bool                 previewFreeView{false};
 };
 
 PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
@@ -3517,13 +3519,15 @@ PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
         -1,
         c.presentation.observer.followActive,
         camera.mode == game::CameraMode::Override && camera.pose.has_value(),
-        c.presentation.environment.partialTickOverride
+        c.presentation.environment.partialTickOverride,
+        c.entityPoseSampler
     };
     if (frame.joined && !frame.exportTimeline && c.editorContext) {
-        auto const snap     = c.editorContext->snapshot();
-        frame.tick          = snap.previewFreeView ? -1 : snap.currentTick;
-        frame.previewPaused = snap.paused;
-        frame.seekPending   = c.seekPending.value_or(true) || snap.seekPending;
+        auto const snap       = c.editorContext->snapshot();
+        frame.tick            = snap.currentTick;
+        frame.previewFreeView = snap.previewFreeView;
+        frame.previewPaused   = snap.paused;
+        frame.seekPending     = c.seekPending.value_or(true) || snap.seekPending;
     }
     return frame;
 }
@@ -3537,7 +3541,7 @@ struct ScopedFramePartial {
 keyframe::CameraTimelineRenderContextHandle previewFrame(PreviewFrameSnapshot const& frame, bool paused, float partial) {
     constexpr auto source = keyframe::CameraTimelineSource::Preview;
     if (!core::replay::canSamplePreview(
-            frame.tick, paused, frame.seekPending, frame.following, false, keyframe::hasCameraTimeline(source)
+            frame.tick, paused, frame.seekPending, frame.following, frame.previewFreeView, keyframe::hasCameraTimeline(source)
         )) return {};
     auto const time = core::replay::ReplayPlaybackClock::cameraSample(frame.tick, partial);
     if (!time) return {};
@@ -3588,6 +3592,12 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
                 context = previewFrame(frame, paused, partialTick);
             }
         }
+        std::optional<core::replay::ReplaySampleTime> entityTime;
+        if (preview && !frame.seekPending) {
+            entityTime = core::replay::ReplayPlaybackClock::entitySample(frame.tick, partialTick);
+            if (!entityTime && frame.following)
+                entityTime = core::replay::ReplayPlaybackClock::cameraSample(frame.tick, partialTick);
+        }
         auto const render = [&] {
             std::optional<ScopedFramePartial> scope;
             if (preview) {
@@ -3595,6 +3605,8 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
                 // Paused replay or invalid native input publishes the resolved partial to all alpha hooks.
                 scope.emplace(paused || !std::isfinite(nativePartial) ? partialTick : -1.0f);
             }
+            auto* ci = mClientInstance.load(std::memory_order_acquire);
+            ScopedEntityRenderPose entityPoseScope(*this, ci, entityTime, paused, frame.entityPoseSampler);
             orig(gr, partialTick);
         };
         if (!existing) keyframe::setPreviewCameraApplied(static_cast<bool>(context));

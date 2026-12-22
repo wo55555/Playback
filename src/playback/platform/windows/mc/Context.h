@@ -50,6 +50,7 @@ struct Context {
     std::thread::id               owner{std::this_thread::get_id()};
     bool                          onOwner() const { return owner == std::this_thread::get_id(); }
     std::mutex                    mutex;
+    core::replay::EntityPoseSampler entityPoseSampler{};
     std::shared_ptr<const Events> events;
     SessionState                  session;
     CapabilitySnapshot            caps;

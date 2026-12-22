@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "playback/core/replay/EntityPoseInterpolation.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 
 #include <cstdint>
@@ -29,7 +30,8 @@ class ScopedReplayEntityPose;
 
 [[nodiscard]] std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
     std::vector<EntityRenderTarget> const& targets,
-    core::replay::ReplaySampleTime const&  sample
+    core::replay::ReplaySampleTime const&  sample,
+    core::replay::EntityPoseSampler        sampler = {}
 );
 
 // Rebuilds an entity's bounding box around position from its current dimensions and height offset.
@@ -199,8 +201,11 @@ private:
 
     std::unique_ptr<State> mState;
 
-    friend std::unique_ptr<ScopedReplayEntityPose>
-    createReplayEntityRenderScope(std::vector<EntityRenderTarget> const&, core::replay::ReplaySampleTime const&);
+    friend std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
+        std::vector<EntityRenderTarget> const&,
+        core::replay::ReplaySampleTime const&,
+        core::replay::EntityPoseSampler
+    );
     friend bool   isReplayEntityHiddenInScope(Actor const&);
     friend Actor* replayHiddenActorInScope();
 };
