@@ -280,11 +280,14 @@ bool drawGlowingPlayButton(char const* id, float diameter, bool paused, bool ena
     return enabled && clicked;
 }
 
-// A preview pause can still be queued after the initiating touch has ended.
-thread_local playback::state::editor::EditorViewModel const* pendingPreviewPause = nullptr;
-
-void applyStepTick(EditorShellPanels& panels, EditorFrameContext const& ctx, int delta, int totalTicks) {
-    if (!ctx.state.paused && pendingPreviewPause != &ctx.vm) {
+void applyStepTick(
+    EditorShellPanels&        panels,
+    EditorFrameContext const& ctx,
+    int                       delta,
+    int                       totalTicks,
+    bool                      previewPausePending
+) {
+    if (!ctx.state.paused && !previewPausePending) {
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
     }
     int const cur    = panels.timeline.displayTick(ctx);
@@ -305,6 +308,7 @@ void drawTransportCluster(
     bool                      allowInput,
     bool&                     repeatUsed,
     auto&                     stepRepeat,
+    bool                      previewPausePending,
     bool*                     outAnyActive = nullptr
 ) {
     struct StepDef {
@@ -353,7 +357,7 @@ void drawTransportCluster(
             stepRepeat.delta             = def.delta;
             stepRepeat.pressTimeSec      = now;
             stepRepeat.lastRepeatTimeSec = now;
-            applyStepTick(panels, ctx, def.delta, totalTicks);
+            applyStepTick(panels, ctx, def.delta, totalTicks, previewPausePending);
             repeatUsed = true;
         } else if (stepRepeat.delta == def.delta) {
             if (!enabled || !active || !hovered || !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -364,7 +368,7 @@ void drawTransportCluster(
                 double const rate = (held >= kRepeatFastAfterSec) ? kRepeatFastSec : kRepeatSlowSec;
                 if (held >= kRepeatDelaySec && (now - stepRepeat.lastRepeatTimeSec) >= rate) {
                     stepRepeat.lastRepeatTimeSec = now;
-                    applyStepTick(panels, ctx, def.delta, totalTicks);
+                    applyStepTick(panels, ctx, def.delta, totalTicks, previewPausePending);
                 }
             }
         }
@@ -379,7 +383,7 @@ void drawTransportCluster(
     std::string const playTip =
         ctx.state.paused ? "playback.refactorEditor.timeline.play"_tr() : "playback.refactorEditor.timeline.pause"_tr();
     if (drawGlowingPlayButton("##transport-play", playDiameter, ctx.state.paused, allowInput, s, playTip.c_str())
-        && pendingPreviewPause != &ctx.vm) {
+        && !previewPausePending) {
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
     }
     if (outAnyActive && ImGui::IsItemActive()) {
@@ -1180,7 +1184,9 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     bool const previewActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
                             && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
                             && !exportActive && !playback::ui::traits().hasDesktopWindow;
-    if (!previewActive || !mTouchSeqInitialized) pendingPreviewPause = nullptr;
+    if (!previewActive || !mTouchSeqInitialized || mPendingPreviewPause != &ctx.vm) {
+        mPendingPreviewPause = nullptr;
+    }
     uint64_t const touchSeq    = input::gameTouchDownSeq();
     bool const     touchActive = input::isGameTouchActive();
     if (!mTouchSeqInitialized) {
@@ -1189,14 +1195,15 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     }
     bool const newGameTouch = touchSeq != mLastGameTouchDownSeq;
     mLastGameTouchDownSeq   = touchSeq;
-    if (previewActive && pendingPreviewPause != &ctx.vm && !mPreviewTakeoverNoInputs
+    if (previewActive && !mPendingPreviewPause && !mPreviewTakeoverNoInputs
         && (newGameTouch || touchActive)) {
         ctx.submitAction({state::EditorActionType::TogglePause});
-        pendingPreviewPause      = &ctx.vm;
+        mPendingPreviewPause     = &ctx.vm;
         mPreviewTakeoverNoInputs = true;
     }
     if (!touchActive) mPreviewTakeoverNoInputs = false;
-    bool const previewHidingChrome = previewActive && pendingPreviewPause != &ctx.vm;
+    bool const previewPausePending = mPendingPreviewPause == &ctx.vm;
+    bool const previewHidingChrome = previewActive && !previewPausePending;
 
     // 1. Background full-bleed viewport.
     ImGui::SetNextWindowPos({0.0f, 0.0f});
@@ -1530,6 +1537,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             !popupOpen,
             repeatUsed,
             mStepRepeat,
+            previewPausePending,
             &dockActive
         );
 
@@ -1759,7 +1767,9 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const tGap       = 4.0f * s;
         float const transportW = 4.0f * stepSide + playD + 4.0f * tGap;
         ImGui::SetCursorPos({padX, botY + (bottomRowH - playD) * 0.5f});
-        drawTransportCluster(panels, ctx, s, stepSide, playD, tGap, totalTicks, !popupOpen, repeatUsed, mStepRepeat);
+        drawTransportCluster(
+            panels, ctx, s, stepSide, playD, tGap, totalTicks, !popupOpen, repeatUsed, mStepRepeat, previewPausePending
+        );
 
         float const ovX = padX + transportW + gap * 2.0f;
         float const ovW = std::max(80.0f * s, sheetW - padX - ovX);

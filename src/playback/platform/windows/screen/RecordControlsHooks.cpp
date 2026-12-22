@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/core/recording/Recorder.h"
+#include "playback/core/recording/RecordingCommandFlow.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
@@ -142,49 +143,37 @@ void registerPauseControls(PauseScreenController& ctrl) {
     auto const  bindButton = [&ctrl](std::string_view name, auto handler) {
         ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(name)), gRecordCallbacks.wrap(handler));
     };
-    bindButton(kButtonToggle, [controller](UIPropertyBag*) {
+    using core::recording::RecordingCommand;
+    using core::recording::RecordingDialogAction;
+    auto const runCommand = [controller](RecordingCommand command) {
         auto* host = mc::activeRecorder();
         if (!host) return ::ui::ViewRequest::ConsumeEvent;
-        switch (recordUiState()) {
-        case RecordUiState::Hidden:
+        bool starting = false;
+        if (command == RecordingCommand::Toggle) {
+            auto const uiState = recordUiState();
+            if (uiState == RecordUiState::Hidden) return ::ui::ViewRequest::ConsumeEvent;
+            starting = uiState == RecordUiState::Idle;
+        }
+        bool const dialogs = recordDialogsAvailable();
+        auto const result = core::recording::executeRecordingCommand(
+            *host, command, {.dialogsAvailable = dialogs, .openPendingSaveOnToggle = false}
+        );
+        if (!result.handled) return ::ui::ViewRequest::ConsumeEvent;
+        // Finishing with dialogs closes the pause screen even if staging failed.
+        if (!result.succeeded && !(command == RecordingCommand::Finish && dialogs)) {
+            if (starting) playback::log::warn(game::activeContext(), "Failed to start recording: {}", result.error);
             return ::ui::ViewRequest::ConsumeEvent;
-        case RecordUiState::Recording:
-            if (!host->pause()) return ::ui::ViewRequest::ConsumeEvent;
-            break;
-        default:
-            if (host->isPaused()) {
-                if (!host->resume()) return ::ui::ViewRequest::ConsumeEvent;
-            } else {
-                std::string error;
-                if (!host->startRecording(&error)) {
-                    playback::log::warn(game::activeContext(), "Failed to start recording: {}", error);
-                    return ::ui::ViewRequest::ConsumeEvent;
-                }
-            }
-            break;
         }
-        return closePauseScreen(*controller);
-    });
-    bindButton(kButtonFinish, [controller](UIPropertyBag*) {
-        auto* host = mc::activeRecorder();
-        if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
-        if (!recordDialogsAvailable()) {
-            if (!host->stopAndSave()) return ::ui::ViewRequest::ConsumeEvent;
-            return closePauseScreen(*controller);
-        }
-        if (host->finishToPending()) game::activeContext().recordingDialog->openDialog(state::recording::RecordDialogKind::SaveName);
-        return closePauseScreen(*controller);
-    });
-    bindButton(kButtonCancel, [controller](UIPropertyBag*) {
-        auto* host = mc::activeRecorder();
-        if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
-        if (recordDialogsAvailable()) {
+        if (result.dialog == RecordingDialogAction::SaveName) {
+            game::activeContext().recordingDialog->openDialog(state::recording::RecordDialogKind::SaveName);
+        } else if (result.dialog == RecordingDialogAction::ConfirmCancel) {
             game::activeContext().recordingDialog->openDialog(state::recording::RecordDialogKind::ConfirmCancel);
-        } else {
-            host->discard();
         }
         return closePauseScreen(*controller);
-    });
+    };
+    bindButton(kButtonToggle, [runCommand](UIPropertyBag*) { return runCommand(RecordingCommand::Toggle); });
+    bindButton(kButtonFinish, [runCommand](UIPropertyBag*) { return runCommand(RecordingCommand::Finish); });
+    bindButton(kButtonCancel, [runCommand](UIPropertyBag*) { return runCommand(RecordingCommand::Cancel); });
 }
 
 void registerHudIndicator(HudScreenController& ctrl) {

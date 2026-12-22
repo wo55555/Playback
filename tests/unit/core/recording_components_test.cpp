@@ -10,6 +10,7 @@
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/core/recording/RecordingCommandFlow.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/game/Client.h"
@@ -29,6 +30,84 @@
 
 namespace playback::core::recording {
 namespace {
+
+struct CommandRecorder {
+    enum class State { Idle, Recording, Paused, Pending };
+    enum class Call { None, Start, TogglePause, Save, Finish, Discard };
+
+    State       state;
+    bool        ok{true};
+    std::string startError;
+    Call        call{Call::None};
+
+    bool isActive() const { return state == State::Recording || state == State::Paused; }
+    bool hasPendingRecording() const { return state == State::Pending; }
+    bool invoke(Call next) {
+        EXPECT_EQ(call, Call::None);
+        call = next;
+        return ok;
+    }
+    bool startRecording(std::string* error) {
+        if (!ok) *error = startError;
+        return invoke(Call::Start);
+    }
+    bool togglePause() { return invoke(Call::TogglePause); }
+    bool stopAndSave() { return invoke(Call::Save); }
+    bool finishToPending() { return invoke(Call::Finish); }
+    void discard() { invoke(Call::Discard); }
+};
+
+TEST(RecordingCommandFlowTest, RoutesCommandsForEveryStateAndDialogPolicy) {
+    using State   = CommandRecorder::State;
+    using Call    = CommandRecorder::Call;
+    using Command = RecordingCommand;
+    using Dialog  = RecordingDialogAction;
+
+    for (bool dialogs : {false, true}) {
+        for (bool reopen : {false, true}) {
+            RecordingCommandOptions const options{.dialogsAvailable = dialogs, .openPendingSaveOnToggle = reopen};
+            auto const check = [&](State state, Command command, Call call, Dialog dialog, bool handled = true) {
+                for (bool ok : {false, true}) {
+                    CommandRecorder recorder{state, ok, "start failed"};
+                    auto const      result = executeRecordingCommand(recorder, command, options);
+                    bool const      success = handled && (ok || call == Call::None || call == Call::Discard);
+                    EXPECT_EQ(recorder.call, call);
+                    EXPECT_EQ(result.handled, handled);
+                    EXPECT_EQ(result.succeeded, success);
+                    EXPECT_EQ(result.dialog, success ? dialog : Dialog::None);
+                    EXPECT_EQ(result.error, call == Call::Start && !ok ? recorder.startError : std::string{});
+                }
+            };
+
+            check(State::Idle, Command::Toggle, Call::Start, Dialog::None);
+            if (reopen) check(State::Pending, Command::Toggle, Call::None, Dialog::SaveName);
+            else check(State::Pending, Command::Toggle, Call::Start, Dialog::None);
+            for (auto state : {State::Idle, State::Pending}) {
+                check(state, Command::Finish, Call::None, Dialog::None, false);
+                check(state, Command::Cancel, Call::None, Dialog::None, false);
+            }
+            for (auto state : {State::Recording, State::Paused}) {
+                check(state, Command::Toggle, Call::TogglePause, Dialog::None);
+                if (dialogs) {
+                    check(state, Command::Finish, Call::Finish, Dialog::SaveName);
+                    check(state, Command::Cancel, Call::None, Dialog::ConfirmCancel);
+                } else {
+                    check(state, Command::Finish, Call::Save, Dialog::None);
+                    check(state, Command::Cancel, Call::Discard, Dialog::None);
+                }
+            }
+        }
+    }
+}
+
+TEST(RecordingCommandFlowTest, ReportsStartFailureEvenWithoutAnErrorMessage) {
+    CommandRecorder recorder{CommandRecorder::State::Idle, false, {}};
+    auto const      result = executeRecordingCommand(recorder, RecordingCommand::Toggle);
+    EXPECT_EQ(recorder.call, CommandRecorder::Call::Start);
+    EXPECT_TRUE(result.handled);
+    EXPECT_FALSE(result.succeeded);
+    EXPECT_TRUE(result.error.empty());
+}
 
 TEST(ModDataRecorderTest, RecordsStateAndEventChannelsWithSequentialChunkIds) {
     // Arrange

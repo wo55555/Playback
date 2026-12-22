@@ -2,6 +2,7 @@
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/Recorder.h"
+#include "playback/core/recording/RecordingCommandFlow.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/core/ui/FloatingPillModel.h"
@@ -386,6 +387,8 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         else pending.clear();
     }
     using Dialog = state::recording::RecordDialogKind;
+    using core::recording::RecordingCommand;
+    using core::recording::RecordingDialogAction;
     for (auto action : actions) {
         if (binding->recordingVm.isDialogVisible()) break;
         if (action == Action::Browser) {
@@ -395,23 +398,29 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
                 binding->editorContext.submit({.type = state::EditorActionType::CloseReplayBrowser});
                 replayer->enterLiveSession();
                 break;
-            } else if (action == Action::Toggle) {
-                if (recorder.isActive()) (void)recorder.togglePause();
-                else if (recorder.hasPendingRecording()) binding->recordingVm.openDialog(Dialog::SaveName);
-                else {
-                    std::string error;
-                    if (!recorder.startRecording(&error)) {
-                        playback::log::warn(context, "Android record start failed: {}", error);
-                        filePickerOverlay().showToast(
-                            error.empty() ? localizedHudLabel("android.hud.recordStartFailed", "Failed to start recording")
-                                          : error
-                        );
-                    }
-                }
-            } else if (action == Action::Finish && recorder.isActive() && recorder.finishToPending()) {
+            }
+            RecordingCommand command;
+            switch (action) {
+            case Action::Toggle: command = RecordingCommand::Toggle; break;
+            case Action::Finish: command = RecordingCommand::Finish; break;
+            case Action::Cancel: command = RecordingCommand::Cancel; break;
+            default: continue;
+            }
+            bool const wasActive = action == Action::Toggle && recorder.isActive();
+            auto const result = core::recording::executeRecordingCommand(
+                recorder, command, {.dialogsAvailable = true, .openPendingSaveOnToggle = true}
+            );
+            if (result.dialog == RecordingDialogAction::SaveName) {
                 binding->recordingVm.openDialog(Dialog::SaveName);
-            } else if (action == Action::Cancel && recorder.isActive()) {
+            } else if (result.dialog == RecordingDialogAction::ConfirmCancel) {
                 binding->recordingVm.openDialog(Dialog::ConfirmCancel);
+            } else if (action == Action::Toggle && !wasActive && !result.succeeded) {
+                auto const& error = result.error;
+                playback::log::warn(context, "Android record start failed: {}", error);
+                filePickerOverlay().showToast(
+                    error.empty() ? localizedHudLabel("android.hud.recordStartFailed", "Failed to start recording")
+                                  : error
+                );
             }
         }
     }

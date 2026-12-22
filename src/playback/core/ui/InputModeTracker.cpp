@@ -1,7 +1,5 @@
 #include "playback/core/ui/InputModeTracker.h"
 
-#include "playback/ui/HostUi.h"
-
 #include <algorithm>
 
 namespace playback::core::ui {
@@ -157,7 +155,7 @@ InputCapabilities InputModeTracker::simulatedCapabilitiesFor(InputMode mode) noe
 }
 
 InputModeTracker& globalInputModeTracker() noexcept {
-    static InputModeTracker instance{playback::ui::traits().defaultInputMode};
+    static InputModeTracker instance{defaultPlatformInputMode()};
     return instance;
 }
 

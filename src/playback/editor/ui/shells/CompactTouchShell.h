@@ -45,6 +45,9 @@ private:
     bool                               mOverviewDragged{false};
     int                                mOverviewZoomTier{1};
     StepRepeatState                    mStepRepeat{};
+
+    // A preview pause can still be queued after the initiating touch has ended.
+    playback::state::editor::EditorViewModel const* mPendingPreviewPause{nullptr};
 };
 
 } // namespace playback::editor::ui

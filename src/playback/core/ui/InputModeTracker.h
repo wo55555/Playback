@@ -11,6 +11,14 @@ namespace playback::core::ui {
 inline constexpr uint64_t kDefaultDebounceMs   = 250;
 inline constexpr float    kMouseMoveDeadzoneDp = 4.0f;
 
+[[nodiscard]] constexpr InputMode defaultPlatformInputMode() noexcept {
+#ifdef __ANDROID__
+    return InputMode::Touch;
+#else
+    return InputMode::MouseKeyboard;
+#endif
+}
+
 class InputModeTracker {
 public:
     explicit InputModeTracker(InputMode initialMode = InputMode::MouseKeyboard) noexcept;
