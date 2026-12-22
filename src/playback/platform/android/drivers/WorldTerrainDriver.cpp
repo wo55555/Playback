@@ -1,0 +1,279 @@
+#include "playback/platform/android/drivers/WorldInternal.h"
+
+namespace playback::game::world {
+using namespace internal;
+
+namespace {
+using Pin = std::shared_ptr<ScopedMcSharedPtr>;
+Result<Pin> fetch(WorldGuard g, ColumnKey key) {
+    auto const& a     = runtime().anchors();
+    auto        level = liveLevel(g);
+    if (!isSanePtr(level) || !runtime().hasChunkSourceBinding() || a.dimensionChunkSourceOff < 0)
+        return unavailable("retainColumn", "Level or chunk source unavailable");
+    auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+        resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+    );
+    if (!lookup) return unavailable("getDimension");
+    auto dimension = lookup(level, g.dimensionId);
+    if (!isSanePtr(dimension.ptr)) return unavailable("getDimension");
+    auto source = readField<void*>(dimension.ptr, a.dimensionChunkSourceOff);
+    if (!isSanePtr(source)) return unavailable("chunkSource");
+    auto get = reinterpret_cast<GetExistingChunkFn>(resolveInstanceVtableFn(
+        source,
+        a.networkChunkSourceGetExistingChunkSlot,
+        a.networkChunkSourceGetExistingChunkVa,
+        a
+    ));
+    if (!get) return unavailable("getExistingChunk");
+    ChunkPosData pos{key.first, key.second};
+    return std::make_shared<ScopedMcSharedPtr>(get(source, &pos));
+}
+Result<ColumnState> inspect(WorldGuard g, Pin const& pin) {
+    auto const& a = runtime().anchors();
+    if (!columnStateReady(runtime()))
+        return unavailable("readColumnState", "Unverified chunk load state");
+    auto ptr = static_cast<uint8_t*>(pin->sp.ptr);
+    if (!ptr) return ColumnState{false, true, {}};
+    if (!isSanePtr(ptr)) return failed("readColumnState");
+    auto state = __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE);
+    if (state != a.levelChunkStateLoadedVal) return ColumnState{false, true, {}};
+    // Replay worlds inject request-mode FullChunkData (-2) whose subchunks stay placeholders
+    // until ChunkInjectionQueue applies SubChunkPacket (174) after isColumnReady() succeeds.
+    if (runtime().isReplayIsolationActive()) return ColumnState{true, false, {}};
+    bool degraded{};
+    auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
+    if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
+    for (int y = low / 16; y < high / 16; ++y) {
+        auto sub = runtime().getLevelChunkSubChunk(ptr, static_cast<int16_t>(y));
+        if (sub && !runtime().isSubChunkPlaceHolder(sub)) return ColumnState{true, false, {}};
+    }
+    return ColumnState{true, true, {}};
+}
+Result<Pin> ready(Context&, WorldGuard g, ColumnKey key) {
+    auto pin = fetch(g, key);
+    if (auto e = errorOf(pin)) return *e;
+    auto state = inspect(g, std::get<Pin>(pin));
+    if (auto e = errorOf(state)) return *e;
+    if (!std::get<ColumnState>(state).ready())
+        return failure(ErrorCode::Busy, "readColumnState", "Column unloading or not ready");
+    return pin;
+}
+} // namespace
+
+Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, ColumnKey center, int32_t radius) {
+    return onGameThread<std::vector<ColumnKey>>(
+        c,
+        "enumerateLoadedColumns",
+        g,
+        [&](Runtime& rt) -> Result<std::vector<ColumnKey>> {
+            if (radius < 0) return invalid("enumerateLoadedColumns");
+            if (!rt.hasChunkSourceBinding()) return unavailable("enumerateLoadedColumns");
+            std::vector<ColumnKey> out;
+            for (int64_t x = int64_t(center.first) - radius; x <= int64_t(center.first) + radius; ++x)
+                for (int64_t z = int64_t(center.second) - radius; z <= int64_t(center.second) + radius; ++z) {
+                    if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)) continue;
+                    if (rt.hasResidentChunk(g.dimensionId, x, z)) out.emplace_back(x, z);
+                }
+            return out;
+        }
+    );
+}
+Result<ColumnState> readColumnState(Context& c, WorldGuard g, ColumnKey key) {
+    return onGameThread<ColumnState>(c, "readColumnState", g, [&](Runtime&) -> Result<ColumnState> {
+        auto pin = fetch(g, key);
+        if (auto e = errorOf(pin)) return *e;
+        return inspect(g, std::get<Pin>(pin));
+    });
+}
+Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey key) {
+    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime&) -> Result<ColumnLease> {
+        auto pin = ready(c, g, key);
+        if (auto e = errorOf(pin)) return *e;
+        ColumnLease     lease{c.ticket(), g, key};
+        std::lock_guard lock(c.mutex);
+        c.leases.emplace(lease.id.sequence, std::make_pair(lease, std::get<Pin>(pin)));
+        return lease;
+    });
+}
+Status releaseColumn(Context& c, ColumnLease const& lease) {
+    if (lease.id.generation != c.generation || !lease.id.sequence) return invalid("releaseColumn");
+    std::shared_ptr<void> pin;
+    std::lock_guard       lock(c.mutex);
+    auto                  it = c.leases.find(lease.id.sequence);
+    if (it != c.leases.end()) {
+        if (it->second.first.guard != lease.guard || it->second.first.key != lease.key) return invalid("releaseColumn");
+        pin = std::move(it->second.second);
+        c.leases.erase(it);
+    }
+    return okStatus();
+}
+
+namespace {
+std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, SerializedColumn const& packets) {
+    auto const& a = rt.anchors();
+    auto level = core::protocol::parseLevelChunkPacket(packets.level.payload);
+    if (!level || level->cacheEnabled || level->payload.empty() || !isCodePtrInImage(a.subChunkSerializeVa, a)
+        || !isValidVtable(a.vtableBinaryStream, a) || !isValidVtable(a.vtableVarIntDataOutput, a)) return {};
+    bool degraded{};
+    auto [low, high] = rt.readDimensionHeightRange(level->dimensionId, &degraded);
+    if (degraded || low % 16 || high % 16 || low >= high) return {};
+    core::format::PersistentChunkColumn column;
+    column.chunkX           = level->chunkX;
+    column.chunkZ           = level->chunkZ;
+    column.dimensionId      = level->dimensionId;
+    column.minimumSubChunkY = low / 16;
+    column.biomesAndBorders = level->payload;
+    auto serialize = reinterpret_cast<SubChunkSerializeFn>(mc::stripTag(a.subChunkSerializeVa));
+    auto entities = isCodePtrInImage(a.levelChunkSerializeSubChunkBlockEntitiesVa, a)
+        ? reinterpret_cast<LevelChunkSerializeSubChunkBlockEntitiesFn>(mc::stripTag(a.levelChunkSerializeSubChunkBlockEntitiesVa))
+        : nullptr;
+    // The snapshot path already checked that the block entity list is empty if this hook is absent.
+    std::unordered_set<int32_t> seen;
+    for (auto const& packet : packets.subs) {
+        auto sub = core::protocol::parseSubChunkPacket(packet.payload);
+        if (!sub || sub->cacheEnabled || sub->dimensionId != column.dimensionId) return {};
+        for (auto const& entry : sub->entries) {
+            int64_t const y = int64_t{sub->originY} + entry.dy;
+            if (int64_t{sub->originX} + entry.dx != column.chunkX || int64_t{sub->originZ} + entry.dz != column.chunkZ
+                || y < column.minimumSubChunkY || y >= high / 16 || !std::in_range<int16_t>(y)
+                || !std::in_range<int8_t>(y - column.minimumSubChunkY) || !seen.insert(static_cast<int32_t>(y)).second)
+                return {};
+            auto& data = column.subChunks.emplace_back();
+            data.offsetY = static_cast<int8_t>(y - column.minimumSubChunkY);
+            data.allAir = entry.result == core::protocol::kSubChunkResultSuccessAllAir;
+            if (!data.allAir && entry.result != core::protocol::kSubChunkResultSuccess) return {};
+            if (entry.heightMap.type <= 3) data.heightMapType = static_cast<int8_t>(entry.heightMap.type);
+            if (data.heightMapType == 1) {
+                if (entry.heightMap.bytes.size() != 256) return {};
+                data.heightMapBytes = entry.heightMap.bytes;
+            }
+            // Network palettes contain runtime IDs. Let the native persistent serializer write block NBT.
+            PersistentOutput buffer(rt);
+            auto& out = buffer.output;
+            if (!data.allAir) {
+                auto native = rt.getLevelChunkSubChunk(chunk, static_cast<int16_t>(y));
+                if (!isSanePtr(native)) return {};
+                serialize(native, &out, false);
+            }
+            if (entities) {
+                BlockPosData const pos{column.chunkX, static_cast<int32_t>(y), column.chunkZ};
+                uint8_t const networkSaveContext = 1;
+                entities(chunk, &out, &pos, &networkSaveContext);
+            }
+            if (buffer.stream.mHasOverflowed) return {};
+            data.serializedSubChunk = buffer.take();
+            if (!data.allAir && data.serializedSubChunk.empty()) return {};
+        }
+    }
+    if (column.subChunks.empty()) return {};
+    return core::format::encodePersistentChunkColumn(column);
+}
+} // namespace
+
+Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
+    return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
+        if (persistent ? !mc::persistentChunksBound(rt) : !rt.hasWorldSnapshotBinding())
+            return unavailable("serializeColumn");
+        auto pin = ready(c, g, key);
+        if (auto e = errorOf(pin)) return *e;
+        auto level = rt.serializeLiveLevelChunkPacket(g.dimensionId, key.first, key.second);
+        if (!level) return failed("serializeColumn");
+        SerializedColumn result;
+        result.level = {level->packetId, std::move(level->payload)};
+        for (auto& sub : rt.serializeLiveSubChunkPackets(g.dimensionId, key.first, key.second))
+            result.subs.push_back({sub.packetId, std::move(sub.payload)});
+        if (result.subs.empty() || !result.validFor(g.dimensionId, key.first, key.second))
+            return failed("serializeColumn");
+        if (persistent) {
+            result.persistentChunk = encodePersistentColumnFromPackets(rt, std::get<Pin>(pin)->sp.ptr, result);
+            if (result.persistentChunk.empty()) return failed("serializeColumn");
+        }
+        auto check = ready(c, g, key);
+        if (auto e = errorOf(check)) return *e;
+        if (std::get<Pin>(check)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
+            return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
+        return result;
+    });
+}
+
+Status applyLevelChunk(Context& c, WorldGuard g, std::string_view data) {
+    return onGameThread(c, "applyLevelChunk", g, [&](Runtime& rt) -> Status {
+        auto packet = core::protocol::parseLevelChunkPacket(data);
+        if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId) return invalid("applyLevelChunk");
+        return applied(rt.injectPacketOnGameThread(ids::FullChunkData, data), "applyLevelChunk");
+    });
+}
+Status applySubChunk(Context& c, WorldGuard g, std::string_view data) {
+    return onGameThread(c, "applySubChunk", g, [&](Runtime& rt) -> Status {
+        auto packet = core::protocol::parseSubChunkPacket(data);
+        if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId || packet->entries.empty())
+            return invalid("applySubChunk");
+        std::map<ColumnKey, Pin> pins;
+        for (auto const& e : packet->entries) {
+            if (e.result != core::protocol::kSubChunkResultSuccess
+                && e.result != core::protocol::kSubChunkResultSuccessAllAir)
+                continue;
+            auto x = int64_t(packet->originX) + e.dx, z = int64_t(packet->originZ) + e.dz;
+            if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)
+                || !std::in_range<int8_t>(int64_t(packet->originY) + e.dy))
+                return invalid("applySubChunk");
+            ColumnKey key{x, z};
+            if (pins.contains(key)) continue;
+            auto pin = ready(c, g, key);
+            if (auto err = errorOf(pin)) return *err;
+            pins.emplace(key, std::get<Pin>(pin));
+        }
+        if (pins.empty()) return okStatus();
+        return applied(rt.injectPacketOnGameThread(ids::SubChunkPacket, data), "applySubChunk");
+    });
+}
+Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey k, int8_t y) {
+    return onGameThread(c, "notifySubChunkLoaded", g, [&](Runtime& rt) {
+        return applied(rt.notifySubChunkRequestManager(g.dimensionId, k.first, k.second, y), "notifySubChunkLoaded");
+    });
+}
+Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
+    return onGameThread(c, "markChunkDirty", g, [&](Runtime& rt) {
+        return applied(rt.markChunkDirty(g.dimensionId, k.first, k.second), "markChunkDirty");
+    });
+}
+Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
+    return onGameThread<WorldSample>(c, "sampleWorld", g, [&](Runtime& rt) -> Result<WorldSample> {
+        auto const& a = rt.anchors();
+        auto level = liveLevel(g);
+        if (!isSanePtr(level) || a.dimensionWeatherOff < 0 || a.weatherRainTargetOff < 0 || a.weatherLightningTargetOff < 0)
+            return unavailable("sampleWorld", "Weather anchors unavailable");
+        auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+            resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a));
+        if (!lookup) return unavailable("sampleWorld", "Dimension unavailable");
+        auto dim = lookup(level, g.dimensionId);
+        if (!isSanePtr(dim.ptr)) return failed("sampleWorld");
+        auto weather = readField<void*>(dim.ptr, a.dimensionWeatherOff);
+        if (!isSanePtr(weather)) return failed("sampleWorld");
+        WorldSample sample;
+        sample.rainLevel = readField<float>(weather, a.weatherRainTargetOff);
+        sample.lightningLevel = readField<float>(weather, a.weatherLightningTargetOff);
+        if (!std::isfinite(sample.rainLevel) || !std::isfinite(sample.lightningLevel)) return failed("sampleWorld");
+        auto pose = rt.readLivePose();
+        if (pose.hasPosition) sample.observerFeet = Vec3{pose.x, platform::android::playerEyeToFeetY(pose.y), pose.z};
+        std::lock_guard lock(c.mutex);
+        if (c.observed.session != g.sessionId || !c.observed.time) return unavailable("sampleWorld", "No observed world time");
+        sample.timeOfDay = *c.observed.time;
+        sample.daylightCycle = c.observed.daylightCycle;
+        sample.weatherCycle = c.observed.weatherCycle;
+        return sample;
+    });
+}
+Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end) {
+    return onGameThread<BlockPickResult>(c, "pickBlock", g, [&](Runtime& rt) -> Result<BlockPickResult> {
+        if (!rt.hasBlockRaycastHooks()) return unavailable("pickBlock");
+        auto  x = end.x - start.x, y = end.y - start.y, z = end.z - start.z;
+        float length = std::hypot(x, y, z);
+        if (!std::isfinite(length) || length <= 0) return invalid("pickBlock");
+        auto hit = rt.pickBlock({start.x, start.y, start.z}, {x / length, y / length, z / length}, length);
+        if (!hit) return BlockPickResult{};
+        return BlockPickResult{true, (*hit)[0], (*hit)[1], (*hit)[2], -1, {}};
+    });
+}
+
+} // namespace playback::game::world

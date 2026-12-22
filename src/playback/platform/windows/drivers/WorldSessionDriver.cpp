@@ -1,0 +1,369 @@
+#include "WorldInternal.h"
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/screens/models/MinecraftScreenModel.h"
+#include "mc/world/level/DaylightCycle.h"
+#include "mc/world/level/LevelSeed64.h"
+#include "mc/world/level/LevelSettings.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
+#include "mc/world/level/storage/GameRuleId.h"
+#include "mc/world/level/storage/GameRules.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ReplayDimensionState.h"
+#include "mc/network/MinecraftPackets.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/storage/LevelData.h"
+#include <algorithm>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+#include "mc/network/packet/DimensionDataPacket.h"
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/level/DimensionManager.h"
+#include "mc/world/level/GeneratorType.h"
+#if __has_include("mc/world/level/dimension/DimensionIdType.h")
+#include "mc/world/level/dimension/DimensionIdType.h"
+#elif __has_include("mc/common/DimensionIdType.h")
+#include "mc/common/DimensionIdType.h"
+#endif
+#include "mc/legacy/ActorRuntimeID.h"
+#include "mc/network/PacketSender.h"
+#include "mc/network/packet/PlayerActionPacket.h"
+#include "mc/network/packet/PlayerActionType.h"
+#include "mc/world/actor/Actor.h"
+#include "mc/world/level/BlockPos.h"
+
+namespace playback::game::world {
+using namespace native;
+using namespace internal;
+
+namespace {
+using core::replay::RecordedDimensionHeightRange;
+using game::compat::dimensionIdValue;
+using game::compat::makeDimensionType;
+
+// Older headers expose an empty name store. Keep the legacy layout confined to
+// those stubs; a new, nonempty SDK layout must provide its own typed access.
+struct DimensionIdTypeHash {
+    size_t operator()(DimensionIdType const& id) const noexcept { return static_cast<size_t>(dimensionIdValue(id)); }
+};
+
+struct DimensionBidirectionalMapLayout {
+    std::unordered_map<std::string, DimensionIdType>                      mRight;
+    std::unordered_map<DimensionIdType, std::string, DimensionIdTypeHash> mLeft;
+};
+static_assert(sizeof(DimensionBidirectionalMapLayout) == 128 && alignof(DimensionBidirectionalMapLayout) == 8);
+
+struct DimensionNameIdStoreLayout {
+    DimensionIdType                 mFirstCustomId;
+    DimensionIdType                 mMaxId;
+    DimensionIdType                 mNextCustomId;
+    DimensionBidirectionalMapLayout mNameIdMap;
+    DimensionBidirectionalMapLayout mUnclaimedNameIdMap;
+};
+
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-W"                                                                                  \
+                                 "invalid-"                                                                            \
+                                 "offsetof"
+#endif
+static_assert(offsetof(DimensionNameIdStoreLayout, mFirstCustomId) == 0);
+static_assert(offsetof(DimensionNameIdStoreLayout, mMaxId) == 2);
+static_assert(offsetof(DimensionNameIdStoreLayout, mNextCustomId) == 4);
+static_assert(offsetof(DimensionNameIdStoreLayout, mNameIdMap) == 8);
+static_assert(offsetof(DimensionNameIdStoreLayout, mUnclaimedNameIdMap) == 136);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+static_assert(sizeof(DimensionNameIdStoreLayout) == 264);
+
+template <typename Store>
+[[nodiscard]] auto* resolveDimensionNameIdStore(Store* rawStore) noexcept {
+    if constexpr (requires {
+                      rawStore->mNameIdMap.mRight;
+                      rawStore->mNameIdMap.mLeft;
+                      rawStore->mNextCustomId;
+                      rawStore->mMaxId;
+                  }) {
+        static_assert(sizeof(Store) == sizeof(DimensionNameIdStoreLayout));
+        return rawStore;
+    } else {
+        static_assert(std::is_empty_v<Store>);
+        if (reinterpret_cast<std::uintptr_t>(rawStore) % alignof(DimensionNameIdStoreLayout) != 0)
+            return static_cast<DimensionNameIdStoreLayout*>(nullptr);
+        return reinterpret_cast<DimensionNameIdStoreLayout*>(rawStore);
+    }
+}
+
+template <typename Def>
+[[nodiscard]] std::optional<RecordedDimensionHeightRange>
+extractDimensionDefinitionHeightRange(Def const& def) noexcept {
+    int32_t minimum{};
+    int64_t maximum{};
+    if constexpr (requires {
+                      def.mMinY;
+                      def.mHeightRange;
+                  }) {
+        if (def.mHeightRange <= 0) return std::nullopt;
+        minimum = def.mMinY;
+        maximum = static_cast<int64_t>(def.mMinY) + static_cast<int64_t>(def.mHeightRange);
+    } else {
+        minimum = def.mHeightMinimum;
+        maximum = static_cast<int64_t>(def.mHeightMaximum);
+    }
+    if (!std::in_range<int32_t>(maximum)) return std::nullopt;
+    auto const end = static_cast<int32_t>(maximum);
+    if (!core::replay::isValidRecordedHeightRange(minimum, end)) return std::nullopt;
+    return RecordedDimensionHeightRange{minimum, end};
+}
+
+template <typename Def>
+void applyDimensionDefinitionFields(Def& def, DimensionProfile const& custom, Def const* src = nullptr) {
+    if constexpr (requires {
+                      def.mMinY;
+                      def.mHeightRange;
+                  }) {
+        def.mMinY        = custom.bounds.minY;
+        def.mHeightRange = custom.bounds.maxY - custom.bounds.minY;
+    } else {
+        def.mHeightMinimum = custom.bounds.minY;
+        def.mHeightMaximum = custom.bounds.maxY;
+    }
+    if constexpr (requires { def.mCloudHeight; }) {
+        if (src) def.mCloudHeight = src->mCloudHeight;
+        else def.mCloudHeight = 128;
+    }
+    if constexpr (requires { def.mRenderClouds; }) {
+        if (src) def.mRenderClouds = src->mRenderClouds;
+    }
+    if constexpr (requires { def.mPackId; }) {
+        if (src) def.mPackId = src->mPackId;
+    }
+    if constexpr (requires { def.mDefaultBiome; }) {
+        if (src) def.mDefaultBiome = src->mDefaultBiome;
+        if (def.mDefaultBiome->empty()) def.mDefaultBiome = std::string{"minecraft:ocean"};
+    }
+    def.mGeneratorType = static_cast<GeneratorType>(custom.generatorType);
+    if constexpr (requires { def.mDimensionType; }) def.mDimensionType = makeDimensionType(custom.dimensionId);
+}
+} // namespace
+
+Result<bool> isWorldReady(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    return client::sessionState(c).worldReady;
+}
+
+Result<DimensionProfile> readDimensionProfile(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    auto& dim = local()->getDimension();
+    auto  lo = int32_t(dim.mHeightRange->mMin), hi = int32_t(dim.mHeightRange->mMax);
+    if (!core::protocol::DimensionHeightBounds::validRange(lo, hi)) return unavailable(__func__);
+    DimensionProfile result{
+        g.dimensionId,
+        *dim.mName,
+        {lo, hi, g.dimensionId >= kFirstCustomDimensionId, false}
+    };
+    auto& defs = local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get();
+    if (auto it = defs.find(result.name); it != defs.end())
+        result.generatorType = static_cast<int>(static_cast<GeneratorType>(it->second.mGeneratorType));
+    return result;
+}
+Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGuard g) try {
+    WORLD_GUARD();
+    auto p = MinecraftPackets::createPacket(MinecraftPacketIds::DimensionDataPacket);
+    if (!p) return unavailable(__func__);
+    auto& defs = static_cast<DimensionDataPacket&>(*p).mDimensionDefinitionGroup->mDimensionDefinitions.get();
+    for (auto& [key, d] :
+         local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
+        if ([](auto const& def) {
+                if constexpr (requires { def.mDimensionType; })
+                    return dimensionIdValue(*def.mDimensionType) >= kFirstCustomDimensionId;
+                else return true;
+            }(d))
+            defs.emplace(key, d);
+    }
+    if (defs.empty()) return std::optional<std::string>{};
+    auto body = encode(*p).payload;
+    if (body.empty()) return failed(__func__);
+    return std::optional{std::move(body)};
+} catch (...) {
+    return failed(__func__);
+}
+namespace {
+template <class Manager>
+Status writeDimension(Manager& mgr, DimensionProfile const& p, bool registration) {
+    if constexpr (requires {
+                      mgr.mDimensionNameIdStore;
+                      mgr._registerCustomDimensionWithFactory(p.name, makeDimensionType(p.dimensionId));
+                  }) {
+        if (p.dimensionId < kFirstCustomDimensionId || p.dimensionId >= UINT16_MAX || p.name.empty()
+            || !core::protocol::DimensionHeightBounds::validRange(p.bounds.minY, p.bounds.maxY)
+            || !core::replay::isValidRecordedHeightRange(p.bounds.minY, p.bounds.maxY))
+            return invalid(__func__);
+        auto* store = resolveDimensionNameIdStore(mgr.mDimensionNameIdStore.get().get());
+        if (!store) return unavailable(__func__);
+        auto& names = store->mNameIdMap;
+        auto  id    = DimensionIdType{static_cast<uint16_t>(p.dimensionId)};
+        auto  n     = names.mRight.find(p.name);
+        auto  i     = names.mLeft.find(id);
+        if ((n != names.mRight.end() && dimensionIdValue(n->second) != p.dimensionId)
+            || (i != names.mLeft.end() && i->second != p.name))
+            return invalid(__func__);
+        auto& defs = mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get();
+        auto  it   = defs.find(p.name);
+        for (auto const& [name, d] : defs) {
+            if constexpr (requires { d.mDimensionType; })
+                if ((name == p.name) != (dimensionIdValue(*d.mDimensionType) == p.dimensionId))
+                    return invalid(__func__);
+        }
+        if (it != defs.end()) {
+            auto range = extractDimensionDefinitionHeightRange(it->second);
+            if (!range || range->minimum != p.bounds.minY || range->maximum != p.bounds.maxY) return invalid(__func__);
+        } else {
+            if (registration) return invalid(__func__);
+            typename std::remove_reference_t<decltype(defs)>::mapped_type def{};
+            applyDimensionDefinitionFields(def, p);
+            defs.emplace(p.name, std::move(def));
+        }
+        if (!registration || (n != names.mRight.end() && i != names.mLeft.end())) return okStatus();
+        bool addedName = false;
+        bool addedId   = false;
+        try {
+            addedName = names.mRight.emplace(p.name, id).second;
+            addedId   = names.mLeft.emplace(id, p.name).second;
+            mgr._registerCustomDimensionWithFactory(p.name, makeDimensionType(p.dimensionId));
+        } catch (...) {
+            if (addedName) names.mRight.erase(p.name);
+            if (addedId) names.mLeft.erase(id);
+            return failed(__func__);
+        }
+        if (dimensionIdValue(store->mNextCustomId) <= p.dimensionId && p.dimensionId < dimensionIdValue(store->mMaxId))
+            store->mNextCustomId = DimensionIdType{static_cast<uint16_t>(p.dimensionId + 1)};
+        return okStatus();
+    } else return unavailable(__func__);
+}
+} // namespace
+Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile const& p) {
+    WORLD_GUARD();
+    return writeDimension(local()->getLevel().getDimensionManager(), p, false);
+}
+Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
+    WORLD_GUARD();
+    return writeDimension(local()->getLevel().getDimensionManager(), p, true);
+}
+Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto ci    = clientInstance();
+    auto model = c.screenModel.lock();
+    if (!ci || !model) return unavailable(__func__);
+    if (ci->isWorldActive() || ci->hasLevel() || !ci->isLeaveGameDone()
+        || ci->getMinecraftGame_DEPRECATED().getServerInstance())
+        return busy(__func__);
+    auto id = r.levelId.empty() ? core::replay::createReplayWorldId() : r.levelId;
+    if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
+    LevelSettings settings;
+    settings.mGameType                  = GameType::Spectator;
+    settings.mForceGameType             = true;
+    settings.mGenerator                 = r.voidGenerator ? GeneratorType::Void : GeneratorType::Flat;
+    settings.mImmutableWorld            = true;
+    settings.mMultiplayerGameIntent     = false;
+    settings.mLANBroadcastIntent        = false;
+    settings.mDisablePlayerInteractions = true;
+    settings.mDefaultSpawn              = BlockPos(r.spawnX, r.spawnY, r.spawnZ);
+    settings.mTime                      = r.worldTime;
+    settings.mSeed->mValue              = static_cast<uint64_t>(r.seed);
+    settings.mDaylightCycle             = DaylightCycle::LockTime;
+    compat::lockReplayWorldGameRules(*settings.mGameRules);
+    c.launch = {NativeProgress::Pending, id, {}};
+    model->startLocalServerAsync(id, r.worldName.empty() ? "Playback Replay" : r.worldName, settings);
+    return okStatus();
+} catch (...) {
+    c.launch.progress = NativeProgress::Failed;
+    c.launch.error    = "Native launch failed";
+    return failed(__func__);
+}
+Result<LaunchStatus> launchStatus(Context& c) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto s = client::sessionState(c);
+    if (s.worldReady && s.levelId == c.launch.levelId && !s.levelId.empty()) c.launch.progress = NativeProgress::Ready;
+    return c.launch;
+}
+Status leaveReplayWorld(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    auto id = local()->getLevel().getLevelId();
+    if (id != c.launch.levelId || !core::replay::isReplayWorldId(id)) return invalid(__func__);
+    restorePresentation(c);
+    clientInstance()->requestLeaveGameAsync();
+    return okStatus();
+}
+Status deleteReplayWorld(Context& c, std::string_view id) try {
+    if (!c.onOwner()) return wrongThread(__func__);
+    if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
+    auto s = client::sessionState(c);
+    if (s.levelId == id || !s.leaveDone || s.inWorld
+        || (c.launch.progress == NativeProgress::Pending && c.launch.levelId == id))
+        return busy(__func__);
+    if (c.worldsRoot.empty()) return unavailable(__func__);
+    auto root = std::filesystem::canonical(c.worldsRoot);
+    auto path = root / std::string(id);
+    if (std::filesystem::weakly_canonical(path).parent_path() != root || std::filesystem::is_symlink(path))
+        return invalid(__func__);
+    std::filesystem::remove_all(path);
+    if (c.launch.levelId == id) c.launch = {};
+    return okStatus();
+} catch (...) {
+    return failed(__func__);
+}
+Status changeDimension(Context& c, WorldGuard g, DimensionChangeRequest const& r) {
+    WORLD_GUARD();
+    if (!finite(r.spawnPos)) return invalid(__func__);
+    auto t = teleportServer(c, g, r.targetDimensionId, r.spawnPos, 0, 0, [&c](Status status) {
+        if (auto* e = errorOf(status)) {
+            c.transition.progress = NativeProgress::Failed;
+            c.transition.error    = e->reason;
+        } else c.transition.progress = NativeProgress::Ready;
+    });
+    if (auto* e = errorOf(t)) return *e;
+    c.transition              = {NativeProgress::Pending, g.sessionId, r.targetDimensionId, false, {}};
+    c.transitionTargetSession = g.dimensionId == r.targetDimensionId ? g.sessionId : 0;
+    return okStatus();
+}
+Result<DimensionStatus> dimensionStatus(Context& c) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto status          = c.transition;
+    status.waitingForAck = client::sessionState(c).waitingForDimensionAck;
+    return status;
+}
+Status retryDimensionChangeAck(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    if (c.transition.progress == NativeProgress::Idle || c.transition.progress == NativeProgress::Failed
+        || c.transitionTargetSession != g.sessionId || c.transition.targetDimensionId != g.dimensionId
+        || !client::sessionState(c).waitingForDimensionAck)
+        return stale(__func__);
+    PlayerActionPacket ack{};
+    ack.mAction    = PlayerActionType::ChangeDimensionAck;
+    ack.mRuntimeId = local()->getRuntimeID();
+    clientInstance()->getPacketSender().sendToServer(ack);
+    return okStatus();
+}
+
+#undef WORLD_GUARD
+} // namespace playback::game::world
+
+namespace playback::game::native {
+Status prepareServerDimension(Level& level, DimensionProfile const& profile) {
+    auto& manager = level.getDimensionManager();
+    auto  result  = world::writeDimension(manager, profile, false);
+    if (!isOk(result)) return result;
+    return world::writeDimension(manager, profile, true);
+}
+bool dimensionBindings() {
+    return requires(DimensionManager& mgr) {
+        mgr.mDimensionNameIdStore;
+        mgr.mDimensionDefinitionGroup;
+        mgr._registerCustomDimensionWithFactory(std::string{}, compat::makeDimensionType(1000));
+    };
+}
+} // namespace playback::game::native

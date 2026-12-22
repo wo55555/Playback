@@ -450,6 +450,30 @@ def _check_anchor_policy(policy: dict) -> set[str]:
     return conditional
 
 
+def _platform_game_files(platform: str) -> list[pathlib.Path]:
+    base = ROOT / 'src/playback/platform' / platform
+    return sorted(path for layer in ('mc', 'drivers') for path in (base / layer).rglob('*')
+                  if path.suffix.lower() in CPP_FILES and path.is_file())
+
+
+def check_driver_filename_parity() -> list[str]:
+    errors: list[str] = []
+    files: dict[str, set[str]] = {}
+    for platform in ('windows', 'android'):
+        directory = ROOT / 'src/playback/platform' / platform / 'drivers'
+        if not directory.is_dir():
+            errors.append(f'[driver-parity] missing directory: {directory.relative_to(ROOT)}')
+            continue
+        files[platform] = {p.relative_to(directory).as_posix() for p in directory.rglob('*') if p.is_file()}
+        if not files[platform]:
+            errors.append(f'[driver-parity] empty directory: {directory.relative_to(ROOT)}')
+    if not errors:
+        for platform, peer in (('windows', 'android'), ('android', 'windows')):
+            for name in sorted(files[peer] - files[platform]):
+                errors.append(f'[driver-parity] missing {platform}/drivers/{name}')
+    return errors
+
+
 def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors = []
     if groups is None:
@@ -568,9 +592,7 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 if not isinstance(feat[field], str) or not feat[field].strip():
                     raise ValueError(f'platform_optional_features.{feat_name}.{field} must be a non-empty string')
 
-        for path in sorted((ROOT / 'src/playback/platform/android/mc').rglob('*')):
-            if path.suffix.lower() not in CPP_FILES or not path.is_file():
-                continue
+        for path in _platform_game_files('android'):
             text = path.read_text(encoding='utf-8-sig')
             for marker in ANDROID_STUB_MARKER.finditer(text):
                 line = text.count('\n', 0, marker.start()) + 1
@@ -904,16 +926,14 @@ def check_mc_editor_input_isolation() -> list[str]:
     include = re.compile(r'^[ \t]*#\s*include\s*[<"](?:[^>"\n]*/)?editor/input/', re.MULTILINE)
     reference = re.compile(r'\beditor\s*::\s*input\b')
     for platform in ('windows', 'android'):
-        for path in sorted((ROOT / 'src/playback/platform' / platform / 'mc').rglob('*')):
-            if path.suffix not in ('.h', '.hpp', '.cpp') or not path.is_file():
-                continue
+        for path in _platform_game_files(platform):
             text = _cpp_directive_text(path)
             code = CPP_COMMENT_OR_STR_RE.sub(lambda m: ' ' + '\n' * m[0].count('\n'), text)
             for pattern, source in ((include, text.replace('\\', '/')), (reference, code)):
                 for match in pattern.finditer(source):
                     line = source.count('\n', 0, match.start()) + 1
                     rel = path.relative_to(ROOT).as_posix()
-                    errors.append(f'[mc-editor-input] {rel}:{line}: mc must not depend on editor input')
+                    errors.append(f'[mc-editor-input] {rel}:{line}: mc and drivers must not depend on editor input')
     return errors
 
 
@@ -1658,6 +1678,7 @@ def main() -> int:
     errors.extend(check_ui_layer_isolation())
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
+    errors.extend(check_driver_filename_parity())
     errors.extend(check_mc_editor_input_isolation())
     errors.extend(check_no_common_directories())
     errors.extend(check_shared_layer_purity())

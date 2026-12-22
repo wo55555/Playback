@@ -1,0 +1,454 @@
+#include "WorldInternal.h"
+#include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/world/actor/player/LayeredAbilities.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
+#include "mc/network/MinecraftPackets.h"
+#include "mc/network/packet/ItemData.h"
+#include "mc/network/packet/ItemRegistryPacket.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/storage/LevelData.h"
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+#include "mc/world/actor/player/Player.h"
+#include <stdexcept>
+#include "mc/deps/nbt/CompoundTag.h"
+#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
+#include "mc/entity/components/ActorHeadRotationComponent.h"
+#include "mc/entity/components/MobBodyRotationComponent.h"
+#include "mc/entity/components/MovementInterpolatorComponent.h"
+#include "mc/network/packet/AddActorPacket.h"
+#include "mc/network/packet/AddItemActorPacket.h"
+#include "mc/network/packet/InventorySlotPacket.h"
+#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
+#include "mc/network/packet/InventorySlotPacketPayload.h"
+#endif
+#include "mc/network/packet/MobArmorEquipmentPacket.h"
+#include "mc/network/packet/MobEquipmentPacket.h"
+#include "mc/network/packet/PlayerHotbarPacket.h"
+#include "mc/network/packet/PlayerInputTick.h"
+#include "mc/network/packet/UpdateAttributesPacket.h"
+#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
+#include "mc/network/packet/UpdateAttributesPacketPayload.h"
+#endif
+#include "mc/deps/core/math/Vec2.h"
+#include "mc/legacy/ActorRuntimeID.h"
+#include "mc/world/ContainerID.h"
+#include "mc/world/actor/Actor.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/attribute/Attribute.h"
+#include "mc/world/attribute/AttributeData.h"
+#include "mc/world/attribute/AttributeInstance.h"
+#include "mc/world/attribute/AttributeInstanceConstRef.h"
+#include "mc/world/attribute/AttributeInstanceHandle.h"
+#include "mc/world/attribute/AttributeModifier.h"
+#include "mc/world/attribute/BaseAttributeMap.h"
+#include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/NetworkItemStackDescriptor.h"
+#include <bit>
+#include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/ecs/strict/StrictEntityContext.h"
+#include "mc/deps/vanilla_components/StateVectorComponent.h"
+#include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/ItemInUseComponent.h"
+#include "mc/entity/components/MovementWasCorrectedComponent.h"
+#include "mc/entity/components/RenderPositionComponent.h"
+#include "mc/entity/components/RenderRotationComponent.h"
+#include "mc/platform/UUID.h"
+#include "mc/world/actor/BuiltInActorComponents.h"
+
+#if __has_include("mc/network/packet/MobEquipmentPacketPayload.h")
+// These headers declare descriptor assignment without supplying its definition.
+NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(NetworkItemStackDescriptor const&) = default;
+#endif
+
+namespace playback::game::world {
+using namespace native;
+using namespace internal;
+
+namespace internal {
+ActorKey keyOf(Actor& a) { return {a.getOrCreateUniqueID().rawID, static_cast<uint64_t>(a.getRuntimeID().rawID)}; }
+} // namespace internal
+
+namespace {
+using game::compat::dimensionIdValue;
+
+struct LiveActorTransform {
+    ::Vec3 position;
+    ::Vec2 rotation;
+    float  headYaw, bodyYaw;
+};
+LiveActorTransform readLiveActorTransform(Actor const& actor) {
+    auto        position     = actor.getPosition();
+    auto        rotation     = actor.getRotation();
+    auto const& context      = actor.getEntityContext();
+    auto const  interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
+    // The interpolation target can lead passengers by three ticks. Keep vehicle and rider together.
+    bool const useInterpolator = interpolator && !actor.hasPassenger();
+    if (useInterpolator) {
+        if (interpolator->mPositionSteps > 0) position = *interpolator->mPos;
+        if (interpolator->mRotationSteps > 0) rotation = *interpolator->mRot;
+    }
+    float headYaw = rotation.y;
+    if (auto const head = context.tryGetComponent<ActorHeadRotationComponent>()) headYaw = head->mYHeadRot;
+    if (useInterpolator && interpolator->mHeadYawSteps > 0) headYaw = interpolator->mHeadYaw;
+    float bodyYaw = rotation.y;
+    if (auto const body = context.tryGetComponent<MobBodyRotationComponent>()) bodyYaw = body->mYBodyRot;
+    return {position, rotation, headYaw, bodyYaw};
+}
+
+void syncAddActorPacketTransform(::Packet& packet, Actor const& actor) {
+    // Client spawn data is stale by the time a later snapshot is taken.
+    switch (packet.getId()) {
+    case MinecraftPacketIds::AddItemActor: {
+        auto& addItem     = static_cast<AddItemActorPacket&>(packet);
+        addItem.mPos      = readLiveActorTransform(actor).position;
+        addItem.mVelocity = actor.getPosDelta();
+        break;
+    }
+    case MinecraftPacketIds::AddActor: {
+        auto const transform    = readLiveActorTransform(actor);
+        auto&      addActor     = static_cast<AddActorPacket&>(packet);
+        addActor.mPos           = transform.position;
+        addActor.mRot           = transform.rotation;
+        addActor.mYHeadRotation = transform.headYaw;
+        addActor.mYBodyRotation = transform.bodyYaw;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+std::shared_ptr<::Packet> makeHudSlotPacket(ContainerID container, int slot, ItemStack const& item) {
+#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
+    return std::make_shared<InventorySlotPacket>(InventorySlotPacketPayload(container, slot, item));
+#else
+    return std::make_shared<InventorySlotPacket>(container, static_cast<uint>(slot), item);
+#endif
+}
+
+std::shared_ptr<::Packet> makeHudAttributePacket(Player& player, ActorRuntimeID runtimeId) {
+    auto const attributes = {
+        &SharedAttributes::HEALTH(),
+        &SharedAttributes::ABSORPTION(),
+        &Player::HUNGER(),
+        &Player::SATURATION(),
+        &Player::LEVEL(),
+        &Player::EXPERIENCE(),
+    };
+    std::vector<AttributeInstanceHandle> handles;
+    handles.reserve(attributes.size());
+    for (auto const* attribute : attributes) {
+        auto const instance = player.getAttribute(*attribute);
+        if (!instance.mPtr) continue;
+        AttributeInstanceHandle handle;
+        handle.mAttributeID = attribute->mIDValue;
+        handles.push_back(handle);
+    }
+    auto const zeroTick = []() noexcept { return std::bit_cast<PlayerInputTick>(uint64_t{0}); };
+#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
+    // Construct the payload in place: AttributeModifier has no exported copy constructor.
+    return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
+        UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, zeroTick())
+    ));
+#else
+    return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, zeroTick());
+#endif
+}
+void pinMotion(
+    Actor&        actor,
+    ::Vec3 const& pos,
+    ::Vec3 const& prev,
+    Vec2 const&   rot,
+    float         head,
+    float         body,
+    bool          riding
+) {
+    auto& context = actor.getEntityContext();
+    actor.setYHeadRotations(head, head);
+    if (auto yaw = context.tryGetComponent<MobBodyRotationComponent>()) {
+        yaw->mYBodyRot  = body;
+        yaw->mYBodyRotO = body;
+    }
+    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rot;
+    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rot;
+    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rot;
+    // The vehicle owns the passenger's position, including the seat offset.
+    if (!riding) {
+        auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
+        state.mPos      = pos;
+        state.mPosPrev  = prev;
+        state.mPosDelta = pos - prev;
+        if (auto position = context.tryGetComponent<RenderPositionComponent>()) position->mValue = pos;
+        visuals::syncReplayEntityBoundingBox(actor, {pos.x, pos.y, pos.z});
+    }
+    if (auto interp = context.tryGetComponent<MovementInterpolatorComponent>()) {
+        if (!riding) {
+            *interp->mPos          = pos;
+            interp->mPositionSteps = 0;
+        }
+        *interp->mRot          = rot;
+        interp->mHeadYaw       = head;
+        interp->mRotationSteps = 0;
+        interp->mHeadYawSteps  = 0;
+    }
+}
+
+void appendEquipment(std::vector<Packet>& out, Actor& actor) {
+    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
+    auto const runtime = actor.getRuntimeID();
+    int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+    out.push_back(encode(MobEquipmentPacket(runtime, actor.getCarriedItem(), slot, slot, ContainerID::Inventory)));
+    out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+
+    using Slot = SharedTypes::Legacy::EquipmentSlot;
+    auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment);
+    if (!packet) throw std::runtime_error("Unable to create snapshot armor packet");
+    auto& armor = static_cast<MobArmorEquipmentPacket&>(*packet);
+    armor.mRuntimeId = runtime;
+    armor.mHead  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Head));
+    armor.mTorso = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Torso));
+    armor.mLegs  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Legs));
+    armor.mFeet  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Feet));
+    armor.mBody  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Body));
+    out.push_back(encode(armor));
+}
+
+Actor*   resolve(ActorKey k) {
+    auto* p = local();
+    auto* a = keyOf(*p) == k ? p : p->getLevel().fetchEntity(ActorUniqueID{k.uniqueId}, false);
+    return a && a->getDimensionId() == p->getDimensionId() && keyOf(*a) == k ? a : nullptr;
+}
+} // namespace
+
+Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) try {
+    WORLD_GUARD();
+    auto p = MinecraftPackets::createPacket(MinecraftPacketIds::ItemRegistryPacket);
+    if (!p || p->getId() != MinecraftPacketIds::ItemRegistryPacket) return unavailable(__func__);
+    auto& items = *static_cast<ItemRegistryPacket&>(*p).mItems;
+    items       = ItemData::fromItemRegistry(local()->getLevel().getItemRegistry());
+    if (items.empty()) return failed(__func__);
+    auto body = encode(*p).payload;
+    if (!decode(p->getId(), body)) return failed(__func__);
+    return body;
+} catch (...) {
+    return failed(__func__);
+}
+namespace {
+struct ActorKeyHash {
+    size_t operator()(ActorKey key) const noexcept {
+        return static_cast<uint64_t>(key.uniqueId) ^ std::rotl(key.runtimeId, 32);
+    }
+};
+
+void visitWorldActors(LocalPlayer& p, auto&& visit) {
+    auto add = [&](Actor* a) {
+        if (a && a->getDimensionId() == p.getDimensionId()) visit(*a, keyOf(*a));
+    };
+    add(&p);
+    for (auto* a : p.getLevel().getRuntimeActorList()) add(a);
+    p.getLevel().forEachPlayer([&](Player& player) {
+        add(&player);
+        return true;
+    });
+}
+
+ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detail) {
+    auto       t = readLiveActorTransform(a);
+    ActorState s{
+        k.uniqueId,
+        k.runtimeId,
+        g.dimensionId,
+        a.getTypeName(),
+        a.getNameTag(),
+        {t.position.x, t.position.y, t.position.z},
+        t.rotation.y,
+        t.rotation.x,
+        t.headYaw,
+        a.isPlayer(),
+        a.isOnGround(),
+        t.bodyYaw,
+        a.isAlive(),
+        {}
+    };
+    if (detail == ActorDetail::WithSpawn) {
+        auto spawn = a.tryCreateAddActorPacket();
+        if (a.isPlayer()) {
+            auto& player = static_cast<Player&>(a);
+            if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
+                spawn = std::make_unique<AddPlayerPacket>(player);
+            auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
+            auto& level = player.getLevel();
+            addPlayer.mPlayerGameType = static_cast<GameType>(core::protocol::resolvePlayerGameType(
+                static_cast<int32_t>(player.getPlayerGameType()), static_cast<int32_t>(level.getDefaultGameType())
+            ));
+        }
+        if (spawn) {
+            syncAddActorPacketTransform(*spawn, a);
+            s.spawnPacket = encode(*spawn);
+        }
+    }
+    return s;
+}
+} // namespace
+Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    std::vector<ActorKey>       out;
+    std::unordered_set<int64_t> seen;
+    visitWorldActors(*local(), [&](Actor&, ActorKey k) {
+        if (seen.insert(k.uniqueId).second) out.push_back(k);
+    });
+    return out;
+}
+Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) try {
+    WORLD_GUARD();
+    ActorCaptureBatch out;
+    auto*             p       = local();
+    auto const        exclude = options.excludeActor;
+    std::unordered_set<ActorKey, ActorKeyHash> known(options.knownActors.begin(), options.knownActors.end());
+    std::unordered_set<int64_t>  seenUniqueIds;
+    std::unordered_set<uint64_t> seenRuntimeIds;
+    seenUniqueIds.reserve(known.size());
+    seenRuntimeIds.reserve(known.size());
+    out.actors.reserve(known.size());
+    visitWorldActors(*p, [&](Actor& a, ActorKey k) {
+        if (!k.uniqueId || !k.runtimeId || seenUniqueIds.contains(k.uniqueId) || seenRuntimeIds.contains(k.runtimeId))
+            return;
+        if (dimensionIdValue(a.getDimensionId()) != g.dimensionId || resolve(k) != &a) return;
+        seenUniqueIds.insert(k.uniqueId);
+        seenRuntimeIds.insert(k.runtimeId);
+        bool const captureLocal = options.includeLocalActor && &a == p;
+        if ((exclude.uniqueId || exclude.runtimeId)
+            && (k.uniqueId == exclude.uniqueId || k.runtimeId == exclude.runtimeId)) {
+            if (captureLocal) out.localActor = buildActorState(a, k, g, options.localDetail);
+            return;
+        }
+        auto const detail     = known.contains(k) ? ActorDetail::Pose : options.unknownDetail;
+        bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
+        auto       state      = buildActorState(a, k, g, localSpawn ? ActorDetail::WithSpawn : detail);
+        if (captureLocal) {
+            out.localActor = state;
+            if (options.localDetail == ActorDetail::Pose) out.localActor->spawnPacket.reset();
+            if (detail == ActorDetail::Pose) state.spawnPacket.reset();
+        }
+        out.actors.push_back(std::move(state));
+    });
+    return out;
+} catch (...) {
+    return failed(__func__);
+}
+Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey k, ActorDetail detail) try {
+    WORLD_GUARD();
+    auto* a = resolve(k);
+    if (!a) return std::optional<ActorState>{};
+    return std::optional{buildActorState(*a, k, g, detail)};
+} catch (...) {
+    return failed(__func__);
+}
+Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, ActorDetail d) {
+    WORLD_GUARD();
+    return readActorState(c, g, keyOf(*local()), d);
+}
+Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey k) try {
+    WORLD_GUARD();
+    auto* a = resolve(k);
+    if (!a || !a->isPlayer()) return invalid(__func__);
+    auto&               p = static_cast<Player&>(*a);
+    std::vector<Packet> out;
+    for (int i = 0; i < 36; ++i)
+        out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
+    for (int i = 0; i < 4; ++i)
+        out.push_back(encode(
+            *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
+        ));
+    out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
+    PlayerHotbarPacket bar;
+    bar.mSelectedSlot     = p.getSelectedItemSlot();
+    bar.mShouldSelectSlot = true;
+    bar.mContainerId      = ContainerID::Inventory;
+    out.push_back(encode(bar));
+    out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
+    appendEquipment(out, p);
+    if (&p == local()) {
+        // The snapshot appends this batch after all spawns and remaps local references together.
+        auto actors = enumerateActors(c, g);
+        if (auto error = errorOf(actors)) return *error;
+        for (auto const& key : std::get<0>(actors)) {
+            if (key.uniqueId == k.uniqueId) continue;
+            auto* actor = resolve(key);
+            if (!actor || !actor->isAlive()) continue;
+            if (!actor->isPlayer() && (!actor->hasCategory(ActorCategory::Mob) || !actor->tryCreateAddActorPacket()))
+                continue;
+            appendEquipment(out, *actor);
+        }
+    }
+    return out;
+} catch (...) {
+    return failed(__func__);
+}
+
+Status applyEntityMoveSample(Context& c, WorldGuard g, core::format::EntityMoveSample const& s) {
+    WORLD_GUARD();
+    auto* a = local()->getLevel().fetchEntity(ActorUniqueID{s.actorUniqueId}, false);
+    if (!a || a->getDimensionId() != local()->getDimensionId()) return stale(__func__);
+    if (!finite({s.x, s.y, s.z}) || !finite({s.pitch, s.yaw, s.headYaw}) || !std::isfinite(s.bodyYaw))
+        return invalid(__func__);
+    auto prev = a->getPosition();
+    pinMotion(*a, {s.x, s.y, s.z}, prev, {s.pitch, s.yaw}, s.headYaw, s.bodyYaw, compat::isActorRiding(*a));
+    return okStatus();
+}
+Status resetEntityInterpolation(Context& c, WorldGuard g, uint64_t id) {
+    WORLD_GUARD();
+    auto& l = local()->getLevel();
+    auto* a = l.getRuntimeEntity(ActorRuntimeID{id}, false);
+    if (!a || a->getDimensionId() != local()->getDimensionId()) return stale(__func__);
+    auto strict = l.fetchStrictEntity(a->getOrCreateUniqueID(), false);
+    auto entity = *strict.mEntity;
+    if (!entity.isNull()) visuals::removeReplayEntityPose({strict.mRegistryId, entity.mRawId});
+    auto& parts                              = a->mBuiltInComponents;
+    parts->mStateVectorComponent->mPosPrev   = a->getPosition();
+    parts->mActorRotationComponent->mRotPrev = a->getRotation();
+    if (auto i = a->getEntityContext().tryGetComponent<MovementInterpolatorComponent>()) {
+        *i->mPos          = a->getPosition();
+        *i->mRot          = a->getRotation();
+        i->mPositionSteps = 0;
+        i->mRotationSteps = 0;
+        i->mHeadYawSteps  = 0;
+    }
+    a->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
+    return okStatus();
+}
+Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    decltype(c.itemUse) next;
+    local()->getLevel().forEachPlayer([&](Player& a) {
+        if (&a != local() && a.getDimensionId() == local()->getDimensionId())
+            if (auto use = a.getEntityContext().tryGetComponent<ItemInUseComponent>()) {
+                auto id       = keyOf(a).uniqueId;
+                auto item     = use->mItem.get().get();
+                int& duration = use->mDuration;
+                if (auto it = c.itemUse.find(id); it != c.itemUse.end() && it->second.first == item)
+                    duration = std::max(duration, it->second.second);
+                next[id] = {item, duration};
+            }
+        return true;
+    });
+    c.itemUse.swap(next);
+    return okStatus();
+}
+
+void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+    std::lock_guard lock(c.mutex);
+    c.entityPoseSampler = sampler;
+}
+
+#undef WORLD_GUARD
+} // namespace playback::game::world

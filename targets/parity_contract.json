@@ -49,8 +49,21 @@
         "src/playback/game/caps/TerrainAccessCap.h",
         "src/playback/game/caps/PersistentWorldCap.h"
       ],
-      "windows_impl": "src/playback/platform/windows/mc/World.cpp",
-      "android_impl": "src/playback/platform/android/mc/World.cpp",
+      "windows_impl": [
+        "src/playback/platform/windows/drivers/WorldActorDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldPacketDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldPersistentDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldSessionDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldTerrainDriver.cpp"
+      ],
+      "android_impl": [
+        "src/playback/platform/android/drivers/WorldActorDriver.cpp",
+        "src/playback/platform/android/drivers/WorldPacketDriver.cpp",
+        "src/playback/platform/android/drivers/WorldPersistentDriver.cpp",
+        "src/playback/platform/android/drivers/WorldSessionDriver.cpp",
+        "src/playback/platform/android/drivers/WorldTerrainDriver.cpp",
+        "src/playback/platform/android/mc/WorldRuntime.cpp"
+      ],
       "parity_status": "full_parity",
       "platform_notes": "Android version boundaries apply to native entry points only. Both hosts must enforce world guards and report snapshot failures."
     }
@@ -67,8 +80,17 @@
       "status": "full_parity"
     },
     "live_world_snapshots": {
-      "windows_evidence": ["src/playback/platform/windows/mc/World.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/World.cpp", "src/playback/platform/android/mc/WorldSnapshot.cpp"],
+      "windows_evidence": [
+        "src/playback/platform/windows/drivers/WorldActorDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldSessionDriver.cpp",
+        "src/playback/platform/windows/drivers/WorldTerrainDriver.cpp"
+      ],
+      "android_evidence": [
+        "src/playback/platform/android/drivers/WorldActorDriver.cpp",
+        "src/playback/platform/android/drivers/WorldSessionDriver.cpp",
+        "src/playback/platform/android/drivers/WorldTerrainDriver.cpp",
+        "src/playback/platform/android/mc/WorldSnapshot.cpp"
+      ],
       "status": "full_parity",
       "version_boundaries": ["hasDimensionManagerAnchors"]
     },
