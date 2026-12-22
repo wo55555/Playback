@@ -51,9 +51,14 @@ Playback::Playback(game::Context& context)
 : mContext(context), mCompatRecorderAdapter(std::make_unique<CompatRecorderAdapter>()) {}
 
 Playback::~Playback() {
-    if (isSettled()) return;
+    bool abrupt;
+    {
+        std::lock_guard lock(mMutex);
+        abrupt = mAbruptExit;
+        if (!abrupt && mState == LifecycleState::Stopped) return;
+    }
     try {
-        if (!mAbruptExit && game::isOk(stop())) return;
+        if (!abrupt && game::isOk(stop())) return;
     } catch (...) {}
     // A process-exit destructor cannot wait for another owner or tear down live workers.
     releaseForAbruptExit();
@@ -65,6 +70,23 @@ Playback::~Playback() {
 }
 
 void Playback::destroyOwners() noexcept {
+    decltype(mEventSubscriptions) subscriptions;
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit) return;
+        if (mAccepting) mAccepting->store(false);
+        if (mOwnersAlive) mOwnersAlive->store(false, std::memory_order_release);
+        subscriptions.swap(mEventSubscriptions);
+    }
+    subscriptions.clear();
+    mCapabilityTracker.reset();
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit) {
+            mCapabilityTracker.invalidate();
+            return;
+        }
+    }
     if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
         integration::setCompatRecorderSource(nullptr);
     }
@@ -87,13 +109,46 @@ std::optional<LiveEditorBinding> Playback::editorBinding() noexcept {
     return LiveEditorBinding{mEditor->binding(), *mReplayer};
 }
 bool Playback::isStopping() const noexcept {
-    auto const current = state();
-    return current == LifecycleState::Stopping || current == LifecycleState::StoppingDeferred;
+    std::lock_guard lock(mMutex);
+    return mAbruptExit || mState == LifecycleState::Stopping || mState == LifecycleState::StoppingDeferred;
 }
-bool Playback::isSettled() const { return state() == LifecycleState::Stopped; }
+bool Playback::isSettled() const {
+    // Abrupt exit stops admission without draining or destroying the owners.
+    std::lock_guard lock(mMutex);
+    return !mAbruptExit && mState == LifecycleState::Stopped;
+}
 std::uint64_t Playback::generation() const noexcept {
     std::lock_guard lock(mMutex);
     return mGeneration;
+}
+
+void Playback::subscribeEvents() {
+    auto guarded = [ownersAlive = mOwnersAlive](auto handler) {
+        return [ownersAlive, handler](auto const& value) {
+            if (!ownersAlive->load(std::memory_order_acquire)) return;
+            handler(value);
+        };
+    };
+    auto& subscriptions = mEventSubscriptions;
+    subscriptions.reserve(8);
+    subscriptions.push_back(mGameBus.subscribeTick(guarded([this](auto const& v) { onTick(v); })));
+    subscriptions.push_back(mGameBus.subscribeClientUpdate(guarded([this](auto const& v) { onClientUpdate(v); })));
+    subscriptions.push_back(mGameBus.subscribePacket(guarded([this](auto const& v) { onPacket(v); })));
+    subscriptions.push_back(
+        mLifecycleBus.subscribeSessionChanged(guarded([this](auto const& v) { onSessionChanged(v); }))
+    );
+    subscriptions.push_back(
+        mLifecycleBus.subscribeCapabilitiesChanged(guarded([this](auto const& v) { onCapabilitiesChanged(v); }))
+    );
+    subscriptions.push_back(
+        mLifecycleBus.subscribeDimensionPending(guarded([this](std::int32_t v) { mRecorder->onDimensionPending(v); }))
+    );
+    subscriptions.push_back(
+        mGameBus.subscribeLocalViewSample(guarded([this](float v) { mRecorder->onLocalViewSample(v); }))
+    );
+    subscriptions.push_back(
+        mGameBus.subscribeMemorySound(guarded([this](auto const& v) { mRecorder->onMemorySound(v); }))
+    );
 }
 
 game::Status Playback::start() {
@@ -119,6 +174,7 @@ game::Status Playback::start() {
         {
             std::lock_guard lock(mMutex);
             mDriving = false;
+            if (mAbruptExit) return;
             mState = installed ? LifecycleState::Stopping : LifecycleState::Stopped;
         }
         if (installed) (void)stop();
@@ -129,23 +185,39 @@ game::Status Playback::start() {
         mReplayer = std::make_unique<core::replay::Replayer>(mContext);
         mExport = std::make_unique<exporting::ExportSession>(mContext, *mReplayer);
         mEditor = std::make_unique<editor::EditorRuntimeHost>(mContext, *mRecorder, *mReplayer, *mExport);
+        {
+            std::lock_guard lock(mMutex);
+            if (mAbruptExit) {
+                mDriving = false;
+                return game::makeError(game::ErrorCode::Rejected, {}, "Playback.start", "process exit");
+            }
+            // Startup broadcasts reach owners before native event admission opens.
+            mOwnersAlive = std::make_shared<std::atomic<bool>>(true);
+            subscribeEvents();
+        }
         game::Events events{
-            .tick = [this, gate](auto const& v) { if (*gate) onTick(v); },
-            .update = [this, gate](auto const& v) { if (*gate) onClientUpdate(v); },
-            .packet = [this, gate](auto const& v) { if (*gate) onPacket(v); },
-            .sessionChanged = [this, gate](auto const& v) { if (*gate) onSessionChanged(v); },
-            .capabilitiesChanged = [this, gate](auto const& v) { if (*gate) onCapabilitiesChanged(v); },
-            .dimensionPending = [this, gate](std::int32_t v) { if (*gate) mRecorder->onDimensionPending(v); },
-            .localViewSample = [this, gate](float v) { if (*gate) mRecorder->onLocalViewSample(v); },
-            .memorySound = [this, gate](auto const& v) { if (*gate) mRecorder->onMemorySound(v); },
+            .tick = [this, gate](auto const& v) { if (*gate) mGameBus.publishTick(v); },
+            .update = [this, gate](auto const& v) { if (*gate) mGameBus.publishClientUpdate(v); },
+            .packet = [this, gate](auto const& v) { if (*gate) mGameBus.publishPacket(v); },
+            .sessionChanged = [this, gate](auto const& v) { if (*gate) mLifecycleBus.publishSessionChanged(v); },
+            .capabilitiesChanged = [this, gate](auto const& v) {
+                if (!gate->load(std::memory_order_acquire)) return;
+                (void)mCapabilityTracker.update(game::client::capabilityBits(mContext));
+                if (!gate->load(std::memory_order_acquire)) return;
+                mLifecycleBus.publishCapabilitiesChanged(v);
+            },
+            .dimensionPending = [this, gate](std::int32_t v) { if (*gate) mLifecycleBus.publishDimensionPending(v); },
+            .localViewSample = [this, gate](float v) { if (*gate) mGameBus.publishLocalViewSample(v); },
+            .memorySound = [this, gate](auto const& v) { if (*gate) mGameBus.publishMemorySound(v); },
         };
         status = game::client::installEvents(mContext, std::move(events));
         installed = game::isOk(status);
         if (installed) {
             mCompatRecorderAdapter->bind(mRecorder.get());
             integration::setCompatRecorderSource(mCompatRecorderAdapter.get());
-            onCapabilitiesChanged(game::client::capabilities(mContext));
-            onSessionChanged(game::client::sessionState(mContext));
+            (void)mCapabilityTracker.update(game::client::capabilityBits(mContext));
+            mLifecycleBus.publishCapabilitiesChanged(game::client::capabilities(mContext));
+            mLifecycleBus.publishSessionChanged(game::client::sessionState(mContext));
             status = updateCaptureMode(mRecorder->captureMode());
         }
     } catch (...) {
@@ -235,19 +307,23 @@ bool Playback::requestStop() noexcept {
 
 void Playback::releaseForAbruptExit() noexcept {
     std::lock_guard lock(mMutex);
+    mAbruptExit = true;
+    mState = LifecycleState::Stopped;
+    if (mAccepting) mAccepting->store(false, std::memory_order_release);
+    if (mOwnersAlive) mOwnersAlive->store(false, std::memory_order_release);
+    mCapabilityTracker.invalidate();
+    for (auto& sub : mEventSubscriptions) sub.detach();
+    mEventSubscriptions.clear();
     if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
         integration::setCompatRecorderSource(nullptr);
     }
-    mAbruptExit = true;
-    if (mAccepting) mAccepting->store(false);
-    if (mState != LifecycleState::Stopped) mState = LifecycleState::Stopping;
 }
 
 game::Status Playback::stop() {
     {
         std::lock_guard lock(mMutex);
-        if (mState == LifecycleState::Stopped) return game::okStatus();
         if (mAbruptExit) return game::makeError(game::ErrorCode::Rejected, {}, "Playback.stop", "process exit");
+        if (mState == LifecycleState::Stopped) return game::okStatus();
         mAccepting->store(false);
         mState = LifecycleState::Stopping;
         if (mDriving) return busy("lifecycle transition in progress");
@@ -259,11 +335,12 @@ game::Status Playback::stop() {
     } catch (...) {
         std::lock_guard lock(mMutex);
         mDriving = false;
-        mState = LifecycleState::StoppingDeferred;
+        if (!mAbruptExit) mState = LifecycleState::StoppingDeferred;
         throw;
     }
     std::lock_guard lock(mMutex);
     mDriving = false;
+    if (mAbruptExit) return game::makeError(game::ErrorCode::Rejected, {}, "Playback.stop", "process exit");
     if (auto error = std::get_if<game::Error>(&status)) {
         if (error->code == game::ErrorCode::WrongThread) error->code = game::ErrorCode::Busy;
         mState = LifecycleState::StoppingDeferred;
