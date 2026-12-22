@@ -44,7 +44,7 @@ local function load_sources(os, path, json)
     for _, name in ipairs({"shared", "windows", "android"}) do
         check_list("mod." .. name, sources.mod[name])
     end
-    for _, name in ipairs({"support", "unit_shared_sources", "unit", "integration", "windows_integration", "android_unit"}) do
+    for _, name in ipairs({"support", "unit_shared_sources", "unit", "contract", "integration", "windows_integration", "android_unit"}) do
         check_list("tests." .. name, sources.tests[name])
     end
     for i, file in ipairs(sources.tests.support) do
@@ -753,6 +753,7 @@ target("playback_unit_tests")
         add_source_list(target, sources.editor_ui)
         add_source_list(target, sources.mod.shared)
         add_source_list(target, sources.tests.unit)
+        add_source_list(target, sources.tests.contract)
         if active_target.os == "android" then
             add_source_list(target, sources.tests.android_unit)
         elseif active_target.os == "windows" then

@@ -561,6 +561,7 @@ if(PLAYBACK_BUILD_TESTS)
     _pb_read_manifest_sources(PLAYBACK_TEST_SUPPORT_SOURCES "${playback_sources}" tests support)
     _pb_read_manifest_sources(PLAYBACK_UNIT_SHARED_SOURCES "${playback_sources}" tests unit_shared_sources)
     _pb_read_manifest_sources(PLAYBACK_UNIT_TEST_SOURCES "${playback_sources}" tests unit)
+    _pb_read_manifest_sources(PLAYBACK_CONTRACT_TEST_SOURCES "${playback_sources}" tests contract)
     _pb_read_manifest_sources(PLAYBACK_ANDROID_UNIT_TEST_SOURCES "${playback_sources}" tests android_unit)
     _pb_read_manifest_sources(PLAYBACK_INTEGRATION_TEST_SOURCES "${playback_sources}" tests integration)
     set(_pb_process_identity "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidProcessIdentity.cpp")
@@ -581,6 +582,7 @@ if(PLAYBACK_BUILD_TESTS)
         ${PLAYBACK_TEST_SUPPORT_SOURCES}
         ${PLAYBACK_UNIT_SHARED_SOURCES}
         ${PLAYBACK_UNIT_TEST_SOURCES}
+        ${PLAYBACK_CONTRACT_TEST_SOURCES}
         ${PLAYBACK_ANDROID_UNIT_TEST_SOURCES}
     )
     target_include_directories(playback_android_unit_tests PRIVATE

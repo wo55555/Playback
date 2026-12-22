@@ -89,7 +89,7 @@ CPP_IMPLEMENTATIONS = {'.cpp', '.cc', '.cxx', '.c++', '.C', '.cppm', '.ixx'}
 CPP_FILES = CPP_IMPLEMENTATIONS | {'.h', '.hh', '.hpp', '.hxx', '.inl', '.ipp', '.inc', '.tpp', '.tcc', '.c'}
 CORE_PLATFORM_GROUPS = {'core_platform.windows': 'windows', 'core_platform.android': 'android'}
 SOURCE_GROUPS = ('core', *CORE_PLATFORM_GROUPS, 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android', 'ui_gallery')
-TEST_GROUPS = ('tests.support', 'tests.unit', 'tests.integration', 'tests.windows_integration', 'tests.android_unit')
+TEST_GROUPS = ('tests.support', 'tests.unit', 'tests.contract', 'tests.integration', 'tests.windows_integration', 'tests.android_unit')
 LL_VERSION_CONSTRAINT_RE = re.compile(
     r'^(?:(?P<wildcard>\d+\.\d+)\.\*|>=(?P<lower>\d+\.\d+)\.\d+\s+<(?P<upper>\d+\.\d+\.\d+))$'
 )
@@ -1154,7 +1154,7 @@ def _check_xmake_mod_wiring(text: str) -> list[str]:
         'playback_core': ('core', *CORE_PLATFORM_GROUPS),
         'playback_ui': ('ui',),
         'playback': ('editor_ui', 'mod.shared', 'mod.android', 'mod.windows'),
-        'playback_unit_tests': ('tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.android_unit'),
+        'playback_unit_tests': ('tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.contract', 'tests.android_unit'),
         'playback_integration_tests': ('tests.support', 'tests.integration', 'tests.windows_integration'),
         'ui-preview': ('editor_ui', 'ui_gallery'),
     }
@@ -1196,7 +1196,7 @@ def _check_android_mod_wiring(text: str) -> list[str]:
         'playback_ui': ('add_library', 'STATIC', {'ui'}),
         'playback_android': ('add_library', 'SHARED', {'mod.shared', 'mod.android', 'editor_ui'}),
         'playback_android_unit_tests': ('add_executable', '', {
-            'tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.android_unit',
+            'tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.contract', 'tests.android_unit',
         }),
         'playback_android_integration_tests': ('add_executable', '', {'tests.support', 'tests.integration'}),
     }
@@ -1499,6 +1499,14 @@ def check_no_legacy_ui_tokens() -> list[str]:
     return errors
 
 
+def _legacy_contract_include(line: str) -> bool:
+    directive = re.match(r'^\s*(?:#|%:)\s*include\s*[<"]([^>"]+)[>"]', line, re.IGNORECASE)
+    if not directive:
+        return False
+    path = posixpath.normpath(directive[1].replace('\\', '/')).removeprefix('./').lower()
+    return bool(re.search(r'(?:^|/)playback/game/(?:audio|client|render|view|world)\.h$', path))
+
+
 def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors: list[str] = []
 
@@ -1506,13 +1514,13 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
         if (ROOT / "tests" / legacy_dir).exists():
             errors.append(
                 f"[test-arch] legacy directory tests/{legacy_dir} is forbidden; "
-                "use tests/{testing,unit,integration,platform}/"
+                "use tests/{testing,unit,contract,integration,platform}/"
             )
 
     if groups is None:
         groups, parse_errors = _load_source_manifest()
         errors.extend(parse_errors)
-    for kind in ('unit', 'integration'):
+    for kind in ('unit', 'contract', 'integration'):
         listed = set(groups.get(f'tests.{kind}', []))
         expected = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests' / kind).rglob('*')
                     if (p.suffix == '.C' or p.suffix.lower() in CPP_IMPLEMENTATIONS) and p.is_file()}
@@ -1536,7 +1544,7 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
         r"imgui\.h|imgui_internal\.h|mc/|ll/|playback/platform/windows/|playback/platform/android/)",
         re.IGNORECASE,
     )
-    for rel_dir in ("tests/testing", "tests/unit", "tests/integration", "tests/fakes"):
+    for rel_dir in ("tests/testing", "tests/unit", "tests/contract", "tests/integration", "tests/fakes"):
         base = ROOT / rel_dir
         if not base.exists():
             continue
@@ -1544,11 +1552,16 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
             if file_path.suffix.lower() not in CPP_FILES or not file_path.is_file():
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
-            if rel_dir == 'tests/fakes':
+            if rel_dir in ('tests/fakes', 'tests/contract'):
                 errors.extend(_scan_shared_purity(rel))
             for lineno, line in enumerate(_cpp_directive_text(file_path).splitlines(), 1):
                 if rel == ANCHOR_TEST and line.strip() in ANCHOR_TEST_INCLUDES:
                     continue
+                if rel_dir == 'tests/contract' and _legacy_contract_include(line):
+                    errors.append(
+                        f'[test-arch] {rel}:{lineno}: contract tests must include playback/game/caps/*.h '
+                        f'directly: {line.strip()}'
+                    )
                 match = forbidden_cross_platform_include.search(line)
                 if match:
                     errors.append(
@@ -1566,7 +1579,7 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
             errors.extend(_scan_shared_purity(rel))
 
     test_cpp_name_re = re.compile(r"^[a-z][a-z0-9_]*_test\.cpp$")
-    for rel_dir in ("tests/unit", "tests/integration", "tests/platform"):
+    for rel_dir in ("tests/unit", "tests/contract", "tests/integration", "tests/platform"):
         base = ROOT / rel_dir
         if not base.exists():
             continue

@@ -1,13 +1,16 @@
 #pragma once
 
-#include "playback/game/Audio.h"
-#include "playback/game/Client.h"
-#include "playback/game/Client.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/game/Render.h"
-#include "playback/game/View.h"
-#include "playback/game/World.h"
 #include "playback/core/ui/HostTypes.h"
+#include "playback/game/System.h"
+#include "playback/game/caps/ActorAccessCap.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/PersistentWorldCap.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/TerrainAccessCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include <map>
 #include <memory>

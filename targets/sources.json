@@ -468,6 +468,10 @@
       "tests/unit/visuals/replay_hud_game_type_test.cpp",
       "tests/unit/visuals/thumbnail_cache_and_capture_test.cpp"
     ],
+    "contract": [
+      "tests/contract/capabilities_contract_test.cpp",
+      "tests/contract/events_and_hotpath_contract_test.cpp"
+    ],
     "integration": [
       "tests/integration/archive_roundtrip_test.cpp",
       "tests/integration/async_archive_writer_test.cpp",
