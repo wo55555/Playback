@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/platform/android/abi/Structs.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
@@ -202,10 +203,10 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     if (!setBlock || !setExtraBlock) return {0, 0, 0, count};
 
     // W4.9: structure change context, shared by all primary-layer writes in this batch.
-    alignas(16) uint8_t changeCtx[0x40]{};
-    constexpr uint32_t  structure = 0x37;
-    std::memcpy(changeCtx + 0x20, &structure, sizeof(structure));
-    changeCtx[0x24] = 1;
+    alignas(abi::ChangeContext::Alignment) uint8_t changeCtx[abi::ChangeContext::Size]{};
+    constexpr uint32_t structure = abi::ChangeContext::Structure;
+    std::memcpy(changeCtx + abi::ChangeContext::StructureOff, &structure, sizeof(structure));
+    changeCtx[abi::ChangeContext::FlagOff] = 1;
 
     uint32_t applied = 0;
     uint32_t dropped = 0;
@@ -304,14 +305,14 @@ std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(
             shouldCheckBlock,
             false
         );
-        if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
+        if (void* const weakCtrl = readField<void*>(result.hit, abi::HitResult::WeakControl)) {
             reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
         }
-        if (readField<uint32_t>(result.hit, 0x18) == 0) {
+        if (readField<uint32_t>(result.hit, abi::HitResult::Type) == 0) {
             return std::array<int, 3>{
-                readField<int32_t>(result.hit, 0x20),
-                readField<int32_t>(result.hit, 0x24),
-                readField<int32_t>(result.hit, 0x28),
+                readField<int32_t>(result.hit, abi::HitResult::BlockX),
+                readField<int32_t>(result.hit, abi::HitResult::BlockY),
+                readField<int32_t>(result.hit, abi::HitResult::BlockZ),
             };
         }
     }

@@ -22,11 +22,7 @@
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/DimensionManager.h"
 #include "mc/world/level/GeneratorType.h"
-#if __has_include("mc/world/level/dimension/DimensionIdType.h")
-#include "mc/world/level/dimension/DimensionIdType.h"
-#elif __has_include("mc/common/DimensionIdType.h")
-#include "mc/common/DimensionIdType.h"
-#endif
+#include "playback/platform/windows/abi/WorldAbiCompat.h"
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/network/PacketSender.h"
 #include "mc/network/packet/PlayerActionPacket.h"

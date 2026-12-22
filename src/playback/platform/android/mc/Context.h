@@ -5,6 +5,7 @@
 #include "playback/game/Render.h"
 #include "playback/game/View.h"
 #include "playback/game/World.h"
+#include "playback/platform/android/abi/Version.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include <atomic>
 #include <condition_variable>
@@ -46,11 +47,7 @@ struct TeleportSignature<void (C::*)(Request, std::function<void(Response)>)> {
 };
 using Teleport = TeleportSignature<decltype(&Runtime::requestDimensionTeleport)>;
 inline Runtime& runtime() { return Runtime::instance(); }
-#if defined(PLAYBACK_MC_VERSION)
-inline constexpr char Version[] = PLAYBACK_MC_VERSION;
-#else
-inline constexpr char Version[] = "unknown";
-#endif
+using platform::android::abi::Version;
 inline Error failure(ErrorCode code, std::string primitive, std::string reason) {
     return makeError(code, Version, std::move(primitive), std::move(reason));
 }

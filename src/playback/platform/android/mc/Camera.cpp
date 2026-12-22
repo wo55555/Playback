@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/platform/android/abi/Structs.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
@@ -95,20 +96,11 @@ std::optional<ObserverComponents> observerComponents(
     return ObserverComponents{player, state, rotation};
 }
 
-constexpr uint32_t kRenderPositionComponentId       = 0xE53C7221u;
-constexpr uint32_t kRenderRotationComponentId       = 0xD15944E2u;
-constexpr uint32_t kActorHeadRotationComponentId    = 0xBABE7211u;
-constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
-
-struct MovementInterpolatorData {
-    Vec3Data pos;
-    Vec2Data rot;
-    float    headYaw;
-    int32_t  posSteps, rotSteps, headYawSteps;
-    uint8_t  isActive, pad[3];
-};
-static_assert(sizeof(Vec3Data) == 12 && sizeof(Vec2Data) == 8);
-static_assert(sizeof(MovementInterpolatorData) == 40 && offsetof(MovementInterpolatorData, isActive) == 36);
+using abi::kActorHeadRotationComponentId;
+using abi::kMovementInterpolatorComponentId;
+using abi::kRenderPositionComponentId;
+using abi::kRenderRotationComponentId;
+using abi::MovementInterpolatorData;
 
 template <size_t N>
 void* observerComponent(void* player, uint32_t componentId, uint8_t (&bytes)[N]) noexcept {
@@ -361,11 +353,11 @@ std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay cons
         auto const result =
             clip(source, from, to, false, collisionForCamera, maxDist, false, false, nullptr, shouldCheckBlock, false);
         // Even a miss can carry a weak control block.
-        if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
+        if (void* const weakCtrl = readField<void*>(result.hit, abi::HitResult::WeakControl)) {
             reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
         }
-        if (readField<uint32_t>(result.hit, 0x18) != 0) return std::nullopt;
-        return readField<game::Vec3>(result.hit, 0x2c);
+        if (readField<uint32_t>(result.hit, abi::HitResult::Type) != 0) return std::nullopt;
+        return readField<game::Vec3>(result.hit, abi::HitResult::Position);
     };
     return keyframe::clipCameraBoxDistance(ray.anchor, ray.target, keyframe::CameraWallMargin, castRay);
 }

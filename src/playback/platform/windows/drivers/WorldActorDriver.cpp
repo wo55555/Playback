@@ -26,17 +26,9 @@
 #include "mc/network/packet/AddActorPacket.h"
 #include "mc/network/packet/AddItemActorPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
-#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
-#include "mc/network/packet/InventorySlotPacketPayload.h"
-#endif
-#include "mc/network/packet/MobArmorEquipmentPacket.h"
-#include "mc/network/packet/MobEquipmentPacket.h"
-#include "mc/network/packet/PlayerHotbarPacket.h"
-#include "mc/network/packet/PlayerInputTick.h"
-#include "mc/network/packet/UpdateAttributesPacket.h"
-#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
-#include "mc/network/packet/UpdateAttributesPacketPayload.h"
-#endif
+#define PLAYBACK_WINDOWS_WORLD_ACTOR
+#include "playback/platform/windows/abi/WorldAbiCompat.h"
+#undef PLAYBACK_WINDOWS_WORLD_ACTOR
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/world/ContainerID.h"
@@ -64,7 +56,7 @@
 #include "mc/platform/UUID.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
 
-#if __has_include("mc/network/packet/MobEquipmentPacketPayload.h")
+#if PLAYBACK_WINDOWS_HAS_MOB_EQUIPMENT_PAYLOAD
 // These headers declare descriptor assignment without supplying its definition.
 NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(NetworkItemStackDescriptor const&) = default;
 #endif
@@ -128,7 +120,7 @@ void syncAddActorPacketTransform(::Packet& packet, Actor const& actor) {
 }
 
 std::shared_ptr<::Packet> makeHudSlotPacket(ContainerID container, int slot, ItemStack const& item) {
-#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
+#if PLAYBACK_WINDOWS_HAS_INVENTORY_SLOT_PAYLOAD
     return std::make_shared<InventorySlotPacket>(InventorySlotPacketPayload(container, slot, item));
 #else
     return std::make_shared<InventorySlotPacket>(container, static_cast<uint>(slot), item);
@@ -154,7 +146,7 @@ std::shared_ptr<::Packet> makeHudAttributePacket(Player& player, ActorRuntimeID 
         handles.push_back(handle);
     }
     auto const zeroTick = []() noexcept { return std::bit_cast<PlayerInputTick>(uint64_t{0}); };
-#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
+#if PLAYBACK_WINDOWS_HAS_UPDATE_ATTRIBUTES_PAYLOAD
     // Construct the payload in place: AttributeModifier has no exported copy constructor.
     return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
         UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, zeroTick())

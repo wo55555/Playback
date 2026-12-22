@@ -8,6 +8,7 @@ import pathlib
 import posixpath
 import re
 import sys
+from bisect import bisect_right
 
 sys.dont_write_bytecode = True
 
@@ -921,6 +922,51 @@ def check_platform_isolation() -> list[str]:
     return errors
 
 
+ABI_NON_CODE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^\s()\\]{0,16})\(.*?\)(?P=delimiter)"'
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|(?<!\w)(?:u8|[uUL])?'(?:\\.|[^'\\\n])+'",
+    re.DOTALL,
+)
+ABI_VERSION = re.compile(r'\b(?:PLAYBACK_)?(?:MC|TARGET)_VERSION\b')
+ABI_ANDROID_VERSION = re.compile(r'\bPLAYBACK_MC_VERSION\b')
+ABI_MC_PROBE = re.compile(r'\b__has_include\s*\(')
+ABI_FILES = CPP_FILES | {'.inl', '.inc', '.hh', '.cc', '.cxx'}
+
+
+def _mask_abi_literal(match: re.Match) -> str:
+    # Preserve offsets; comments count as whitespace, literals do not.
+    return (' ' if match[0].startswith('/') else '"') * len(match[0])
+
+
+def check_abi_isolation(errors: list[str]) -> None:
+    base = ROOT / 'src/playback'
+    shared = (ABI_VERSION, ABI_MC_PROBE)
+    scopes = {base / layer: shared for layer in ('core', 'editor', 'game')}
+    for platform, rules in (('windows', (ABI_MC_PROBE,)), ('android', (ABI_ANDROID_VERSION,))):
+        root = base / 'platform' / platform
+        abi = root / 'abi'
+        if not abi.is_dir() or not any(p.suffix.lower() in ABI_FILES and p.is_file() for p in abi.rglob('*')):
+            errors.append(f'[abi-isolation] {abi.relative_to(ROOT).as_posix()}: expected ABI headers')
+        for layer in ('drivers', 'mc'):
+            scopes[root / layer] = rules
+
+    for scope, rules in scopes.items():
+        for path in sorted(scope.rglob('*')):
+            if path.suffix.lower() not in ABI_FILES or not path.is_file():
+                continue
+            # read_text normalizes CRLF. Record each splice's offset in the joined text.
+            text = path.read_text(encoding='utf-8-sig')
+            splices = [m.start() - 2 * i for i, m in enumerate(re.finditer(r'\\\n', text))]
+            code = ABI_NON_CODE.sub(_mask_abi_literal, text.replace('\\\n', ''))
+            for rule in rules:
+                for match in rule.finditer(code):
+                    offset = match.start() + 2 * bisect_right(splices, match.start())
+                    line = text.count('\n', 0, offset) + 1
+                    rel = path.relative_to(ROOT).as_posix()
+                    errors.append(f'[abi-isolation] {rel}:{line}: forbidden {match[0]}')
+
+
 def check_mc_editor_input_isolation() -> list[str]:
     errors: list[str] = []
     include = re.compile(r'^[ \t]*#\s*include\s*[<"](?:[^>"\n]*/)?editor/input/', re.MULTILINE)
@@ -1678,6 +1724,7 @@ def main() -> int:
     errors.extend(check_ui_layer_isolation())
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
+    check_abi_isolation(errors)
     errors.extend(check_driver_filename_parity())
     errors.extend(check_mc_editor_input_isolation())
     errors.extend(check_no_common_directories())

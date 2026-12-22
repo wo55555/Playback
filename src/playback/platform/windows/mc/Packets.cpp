@@ -18,18 +18,7 @@
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
-#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
-#include "mc/network/packet/PlayerListPacketPayload.h"
-#endif
-#include "mc/network/packet/PlayerListPacketType.h"
-#include "mc/network/packet/PlayerLocationPacket.h"
-#include "mc/network/packet/PlayerSkinPacket.h"
-#include "mc/network/packet/PlayerUpdateEntityOverridesPacket.h"
-#if __has_include("mc/network/packet/SetScorePacketPayload.h")
-#include "mc/network/packet/SetScorePacketPayload.h"
-#else
-#include "mc/network/packet/ScorePacketInfo.h"
-#endif
+#include "playback/platform/windows/abi/PacketAbiCompat.h"
 #include "mc/network/packet/ScoreboardIdentityPacketInfo.h"
 #include "mc/network/packet/SetScorePacket.h"
 #include "mc/network/packet/SetScoreboardIdentityPacket.h"
@@ -137,7 +126,7 @@ Status remapPlayerList(T& pkt, Spec const& spec) {
 
 bool remapScores(SetScorePacket& pkt, Spec const& spec) {
     bool matched = false;
-#if __has_include("mc/network/packet/SetScorePacketPayload.h")
+#if PLAYBACK_WINDOWS_HAS_SET_SCORE_PAYLOAD
     for (auto& info : *pkt.mScoreInfo) {
         if (auto* player = std::get_if<ChangePlayerScore>(&info)) {
             matched |= recording::remapUniqueIdIfMatches(player->mPlayerId->mActorUniqueId, spec);
