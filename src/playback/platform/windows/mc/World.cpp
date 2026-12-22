@@ -21,6 +21,8 @@
 #include "mc/world/phys/HitResult.h"
 #include "mc/world/phys/HitResultType.h"
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
+#include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
@@ -54,6 +56,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -642,11 +645,56 @@ void sanitizeReplayPlayer(PlayerPacket& player) {
     }
 }
 
+template <class RemotePlayer>
+void repairReplayNametag(RemotePlayer& player, std::string_view name) {
+    if (player.getNameTag().empty()) {
+        player.setNameTag(core::protocol::resolveSpawnPlayerName(name, player.getOrCreateUniqueID().rawID));
+    }
+    static_assert(static_cast<uint32_t>(ActorFlags::CanShowName) == core::protocol::kActorFlagCanShowNametag);
+    static_assert(static_cast<uint32_t>(ActorFlags::AlwaysShowName) == core::protocol::kActorFlagAlwaysShowNametag);
+    compat::setActorStatusFlag(player, ActorFlags::CanShowName, true);
+    compat::setActorStatusFlag(player, ActorFlags::AlwaysShowName, true);
+}
+
+using SkinCache = core::protocol::ReplaySkinCache<std::shared_ptr<SerializedSkinRef>>;
+
+// Only the game thread accesses entries. Detach on reset so a dispatch in progress cannot
+// publish its batch into the next world, and never hold a lock across native callbacks.
+std::mutex                 skinCacheMutex;
+WorldGuard                 skinCacheGuard;
+// Release native references at session boundaries, never during process teardown.
+auto& skinCache = *new std::shared_ptr<SkinCache>();
+
+std::shared_ptr<SkinCache> replaySkins(WorldGuard guard) {
+    std::lock_guard lock(skinCacheMutex);
+    if (!skinCache || skinCacheGuard != guard) {
+        skinCache      = std::make_shared<SkinCache>();
+        skinCacheGuard = guard;
+    }
+    return skinCache;
+}
+
+LocalPlayer* replayLocalAfterDispatch(WorldGuard guard, std::shared_ptr<SkinCache> const& cache) {
+    auto* player = local();
+    std::lock_guard lock(skinCacheMutex);
+    return skinCacheGuard == guard && skinCache == cache ? player : nullptr;
+}
+
+core::protocol::PlayerUuid skinKey(mce::UUID const& uuid) {
+    return std::bit_cast<core::protocol::PlayerUuid>(uuid);
+}
+
+void stageReplaySkin(SkinCache& cache, SkinCache::Batch& batch, mce::UUID const& uuid, SerializedSkinRef const& skin) {
+    // The native reference supports copy assignment but has no exported copy constructor.
+    auto saved = std::make_shared<SerializedSkinRef>();
+    *saved     = skin;
+    cache.stageAdd(batch, skinKey(uuid), std::move(saved));
+}
+
 bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
     if (!skin.mSkinImpl) return false;
     auto const& image = *skin.mSkinImpl->mObject.mSkinImage;
-    if (!image.mWidth || !image.mHeight || image.mWidth > 4096 || image.mHeight > 4096) return false;
-    return image.mImageBytes.size() == static_cast<size_t>(image.mWidth) * image.mHeight * 4u;
+    return core::protocol::isValidSkinRgbaDimensions(image.mWidth, image.mHeight, image.mImageBytes.size());
 }
 
 void trustReplaySkin(SerializedSkinRef& skin) {
@@ -661,28 +709,44 @@ void applyReplaySkin(Player& player, SerializedSkinRef const& skin) {
     player.mFirstPersonAnimationComponent.reset();
 }
 
-void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid) {
+void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCache const& cache) {
     auto const& entries = level.getPlayerList();
     auto const  entry   = entries.find(uuid);
-    if (entry != entries.end()) applyReplaySkin(player, *entry->second.mSkin);
+    if (entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin)) {
+        applyReplaySkin(player, *entry->second.mSkin);
+    } else if (auto const* cached = cache.find(skinKey(uuid))) {
+        applyReplaySkin(player, **cached);
+    }
 }
 
 template <class List>
-std::vector<mce::UUID> sanitizeReplayList(List& list) {
+std::vector<mce::UUID> sanitizeReplayList(List& list, SkinCache& cache, SkinCache::Batch& batch) {
     std::vector<mce::UUID> added;
     auto prepare = [&](auto& entry) {
         auto& skin = *entry.mSkin;
-        if (!hasUsableReplaySkin(skin)) skin = compat::createTrustedDefaultSkin();
+        if (!hasUsableReplaySkin(skin)) {
+            if (auto const* cached = cache.resolveFallback(skinKey(*entry.mUUID), batch)) {
+                skin = **cached;
+            } else {
+                skin = compat::createTrustedDefaultSkin();
+                if (!hasUsableReplaySkin(skin)) return;
+            }
+        }
         trustReplaySkin(skin);
+        stageReplaySkin(cache, batch, *entry.mUUID, skin);
         added.push_back(*entry.mUUID);
     };
     if constexpr (requires { list.mAction; }) {
-        if (list.mAction != PlayerListPacketType::Add) return {};
-        for (auto& entry : *list.mEntries) prepare(entry);
+        for (auto& entry : *list.mEntries) {
+            if (list.mAction == PlayerListPacketType::Add) prepare(entry);
+            else if (list.mAction == PlayerListPacketType::Remove) cache.stageRemove(batch, skinKey(*entry.mUUID));
+        }
     } else {
         for (auto& entry : *list.mEntries) {
             std::visit([&](auto& value) {
-                if constexpr (requires { value.mSkin; }) {
+                if (value.mAction == PlayerListPacketType::Remove) {
+                    cache.stageRemove(batch, skinKey(*value.mUUID));
+                } else if constexpr (requires { value.mSkin; }) {
                     if (value.mAction == PlayerListPacketType::Add) prepare(value);
                 }
             }, entry);
@@ -1420,7 +1484,12 @@ void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) n
     c.entityPoseSampler = sampler;
 }
 
-void setReplayDefaultGameType(Context&, int32_t gameType) noexcept { replayDefaultGameType.store(gameType); }
+void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
+    // WorldDriver calls this on archive open, StartGame, lifecycle reset and session release.
+    std::lock_guard lock(skinCacheMutex);
+    skinCache.reset();
+    replayDefaultGameType.store(gameType);
+}
 
 Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
@@ -1435,22 +1504,36 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         sanitizeReplayPlayer(addPlayer);
         auto const runtimeId = *addPlayer.mRuntimeId;
         auto const uuid      = *addPlayer.mUuid;
+        auto const name      = *addPlayer.mName;
+        auto const cache     = replaySkins(g);
         auto const status    = dispatch(c, std::move(packet));
         if (!isOk(status)) return status;
-        auto& level = local()->getLevel();
+        WORLD_GUARD();
+        auto* self = replayLocalAfterDispatch(g, cache);
+        if (!self) return stale(__func__);
+        auto& level = self->getLevel();
         if (auto* actor = level.getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
             auto& player = static_cast<Player&>(*actor);
-            if (player.getUuid() == uuid) applyListedSkin(level, player, uuid);
+            if (player.getUuid() == uuid) {
+                if (&player != self) repairReplayNametag(player, name);
+                applyListedSkin(level, player, uuid, *cache);
+            }
         }
         return status;
     }
     case MinecraftPacketIds::PlayerList: {
-        auto const added  = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet));
+        SkinCache::Batch batch;
+        auto const cache  = replaySkins(g);
+        auto const added  = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet), *cache, batch);
         auto const status = dispatch(c, std::move(packet));
         if (!isOk(status)) return status;
-        auto& level = local()->getLevel();
+        WORLD_GUARD();
+        auto* self = replayLocalAfterDispatch(g, cache);
+        if (!self) return stale(__func__);
+        cache->commitBatch(std::move(batch));
+        auto& level = self->getLevel();
         for (auto const& uuid : added) {
-            if (auto* player = level.getPlayer(uuid)) applyListedSkin(level, *player, uuid);
+            if (auto* player = level.getPlayer(uuid)) applyListedSkin(level, *player, uuid, *cache);
         }
         return status;
     }
@@ -1459,10 +1542,16 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         auto& skin   = *update.mSkin;
         if (!hasUsableReplaySkin(skin)) return okStatus();
         trustReplaySkin(skin);
+        SkinCache::Batch batch;
+        auto const cache = replaySkins(g);
+        stageReplaySkin(*cache, batch, *update.mUUID, skin);
         auto const status = dispatch(c, packet);
-        if (isOk(status)) {
-            if (auto* player = local()->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, skin);
-        }
+        if (!isOk(status)) return status;
+        WORLD_GUARD();
+        auto* self = replayLocalAfterDispatch(g, cache);
+        if (!self) return stale(__func__);
+        cache->commitBatch(std::move(batch));
+        if (auto* player = self->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, skin);
         return status;
     }
     case MinecraftPacketIds::MapData: {

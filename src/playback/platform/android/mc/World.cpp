@@ -7,6 +7,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/game/System.h"
 #include "playback/utils/PathUtf8.h"
@@ -2534,27 +2535,13 @@ bool validSnapshotPacket(Runtime& rt, uint16_t id, std::string_view payload) {
 
 // Bedrock 1.26.6x CerealOnly DataItemEntry writes DataItemType both as variant tag and payload field.
 bool duplicateDataItemType(Runtime& rt) {
-    auto probe = [&](bool dup) {
-        core::format::ByteBuffer wire;
-        wire.writeUnsignedVarInt64(0); // runtimeId
-        wire.writeByte(1);             // 1 entry
-        wire.writeUnsignedVarInt(7);   // AirSupply
-        wire.writeUnsignedVarInt(1);   // Short
-        if (dup) wire.writeUnsignedVarInt(1);
-        appendFixed(wire.mBuffer, int16_t{0});
-        wire.writeUnsignedVarInt(0);   // int props
-        wire.writeUnsignedVarInt(0);   // float props
-        wire.writeUnsignedVarInt64(0); // tick
-        return validSnapshotPacket(rt, ids::SetActorData, wire.mBuffer);
-    };
-    if (probe(false)) return false;
-    if (probe(true)) return true;
+    if (validSnapshotPacket(rt, ids::SetActorData, core::protocol::buildDataItemTypeProbePayload(false))) return false;
+    if (validSnapshotPacket(rt, ids::SetActorData, core::protocol::buildDataItemTypeProbePayload(true))) return true;
     throw BadUpdate{};
 }
 
 std::string spawnPlayerName(ActorState const& actor) {
-    if (!actor.displayName.empty() && actor.displayName.size() <= 256) return actor.displayName;
-    return "Player " + std::to_string(actor.uniqueId);
+    return core::protocol::resolveSpawnPlayerName(actor.displayName, actor.uniqueId);
 }
 
 template <class T>
@@ -2589,18 +2576,15 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
         return end - begin >= (key + 1u) * sizeof(ptr) && reader(begin + key * sizeof(ptr), sizeof(ptr), &ptr)
             && reader(ptr, sizeof(item), &item) && item.id == key && item.type == type;
     };
-    core::format::ByteBuffer wire;
-    wire.writeByte(0);
-    auto header = [&](uint32_t key, uint32_t type) {
-        wire.writeUnsignedVarInt(key);
-        wire.writeUnsignedVarInt(type);
-        if (duplicateType) wire.writeUnsignedVarInt(type);
-        ++wire.mBuffer.front();
-    };
-    // Preserve the other live flags (sneaking, swimming, etc.) when enabling both visibility bits.
-    constexpr uint64_t canShowName = uint64_t{1} << 14, alwaysShowName = uint64_t{1} << 15;
+    using core::protocol::LiveNametagState;
+    using core::protocol::PlayerNametagMode;
+    core::protocol::PlayerNametagInput input;
+    input.candidateName         = name;
+    input.mode                  = repairSpawn ? PlayerNametagMode::SpawnRepair : PlayerNametagMode::FullSnapshot;
+    input.duplicateDataItemType = duplicateType;
+
     PlayerDataItem<uint64_t> flags{};
-    bool haveFlags = readItem(0, 7, flags);
+    bool haveFlags = readItem(core::protocol::kActorDataKeyFlags, 7, flags);
     if (!haveFlags) {
         using FlagWords = std::array<uint64_t, 3>; // ActorDataFlagComponent's 130/131-bit bitset
         auto const flagProbe = platform::android::probeEntityComponentBytes(
@@ -2609,47 +2593,31 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
         );
         haveFlags = flagProbe.stage == platform::android::ProbeStage::ok;
     }
-    constexpr uint64_t visibility = canShowName | alwaysShowName;
-    bool writeName = !name.empty() && name.size() <= 256;
+    if (haveFlags) input.existingLowFlags = static_cast<int64_t>(flags.value);
     if (repairSpawn) {
-        // Only a confirmed empty tag needs repair. An unreadable tag may already be formatted.
         PlayerDataItem<McLibcxxString> item{};
+        if (readItem(core::protocol::kActorDataKeyNametag, 4, item)) {
+            auto const liveName = viewMcLibcxxString(&item.value);
+            if (liveName.data())
+                input.liveNameState = liveName.empty() ? LiveNametagState::Empty : LiveNametagState::NonEmpty;
+        }
         PlayerDataItem<uint8_t> always{};
-        auto const liveName = readItem(4, 4, item) ? viewMcLibcxxString(&item.value) : std::string_view{};
-        writeName = writeName && liveName.data() && liveName.empty();
-        if (!writeName && (!haveFlags || (flags.value & visibility) == visibility)
-            && readItem(81, 0, always) && always.value) return {};
-    }
-    if (haveFlags) {
-        header(0, 7); // Actor flags, Int64
-        wire.writeVarInt64(static_cast<int64_t>(flags.value | visibility));
-    }
-    if (writeName) {
-        header(4, 4); // Name, String
-        wire.writeString(name);
-    }
-    if (!repairSpawn) {
-        for (uint16_t key : {7, 42}) { // AirSupply, AirSupplyMax
+        if (readItem(core::protocol::kActorDataKeyNametagAlwaysShow, 0, always)) input.existingAlwaysShow = always.value;
+    } else {
+        auto readAir = [&](uint16_t key) {
             PlayerDataItem<int16_t> entry{};
             static_assert(offsetof(PlayerDataItem<int16_t>, value) == 12);
             if (!readItem(key, 1, entry)) throw BadUpdate{};
-            header(key, entry.type);
-            appendFixed(wire.mBuffer, entry.value);
-        }
+            return entry.value;
+        };
+        input.airSupply    = readAir(core::protocol::kActorDataKeyAirSupply);
+        input.airSupplyMax = readAir(core::protocol::kActorDataKeyAirSupplyMax);
     }
-    header(81, 0); // NametagAlwaysShow, Byte
-    wire.writeByte(1);
-    return std::move(wire.mBuffer);
+    return core::protocol::encodePlayerNametagMetadata(input);
 }
 
 std::string actorDataPayload(uint64_t runtimeId, std::string_view metadata) {
-    core::format::ByteBuffer wire;
-    wire.writeUnsignedVarInt64(runtimeId);
-    wire.write(metadata.data(), metadata.size());
-    wire.writeUnsignedVarInt(0);   // integer properties
-    wire.writeUnsignedVarInt(0);   // float properties
-    wire.writeUnsignedVarInt64(0); // tick
-    return std::move(wire.mBuffer);
+    return core::protocol::buildPlayerNametagSetActorData(runtimeId, metadata);
 }
 
 bool fixedItemId(Runtime& rt) {
