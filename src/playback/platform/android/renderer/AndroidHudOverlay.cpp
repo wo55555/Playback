@@ -32,7 +32,7 @@
 
 namespace playback::platform::android {
 
-void publishPreviewPlayhead(int tick) noexcept;
+void publishPreviewPlayhead(int tick, bool paused) noexcept;
 
 namespace {
 
@@ -350,7 +350,7 @@ void resetHudOverlay() {
     {
         std::lock_guard lock(context.mutex);
         context.seekPending.reset();
-        playback::platform::android::publishPreviewPlayhead(-1);
+        playback::platform::android::publishPreviewPlayhead(-1, false);
     }
     std::lock_guard lock(hudMutex);
     pending.clear();
@@ -427,7 +427,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     {
         std::lock_guard lock(context.mutex);
         context.seekPending = snap.seekPending;
-        playback::platform::android::publishPreviewPlayhead(snap.previewFreeView ? -1 : snap.currentTick);
+        playback::platform::android::publishPreviewPlayhead(snap.previewFreeView ? -1 : snap.currentTick, snap.paused);
     }
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
     static bool const packPresent = [] {

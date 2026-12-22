@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
@@ -537,7 +538,7 @@ void setPreviewSubjectHidden(bool hidden) noexcept {
 
 keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     std::optional<core::replay::ReplaySampleTime> const& time, bool paused, bool following,
-    uint64_t seekCount, game::CameraPose const* park
+    bool canSample, uint64_t seekCount, game::CameraPose const* park
 ) noexcept {
     auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
 
@@ -549,8 +550,7 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     }
     gPausedOverrideActive = false;
 
-    // Following (the user's or a person camera track's) leaves the camera to the observer parked on the subject.
-    if (following || !time) {
+    if (!canSample || !time) {
         gPausedAppliedPose.reset();
         gPausedFov.reset();
         gParkedObserverCamera.reset();
@@ -558,12 +558,6 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
         return {};
     }
 
-    if (!keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
-        gPausedAppliedPose.reset();
-        gPausedFov.reset();
-        clear();
-        return {};
-    }
     gPausedAppliedPose.reset();
     gPausedFov.reset();
 
@@ -614,9 +608,9 @@ LL_TYPE_INSTANCE_HOOK(
     auto& c = game::activeContext();
     auto const mode = platform::windows::mc::simulationMode();
     auto const view = c.presentation.load();
-    static thread_local std::optional<float> pausedPartial;
+    static thread_local core::replay::PreviewPartialState pausedPartialState;
     if (!mode.joined || !c.onOwner()) {
-        pausedPartial.reset();
+        pausedPartialState.reset();
         gPausedOverrideActive = false;
         integration::setCompatReplayPartial(std::nullopt);
         gPausedAppliedPose.reset();
@@ -627,28 +621,32 @@ LL_TYPE_INSTANCE_HOOK(
         origin(partialTick);
         return;
     }
-    // Fullscreen replay freezes the level while the client keeps accepting camera input.
-    bool const paused = mode.paused || mode.levelPaused;
+    int  tick           = -1;
+    bool snapshotPaused = false;
+    bool seekPending    = false;
+    bool freeView       = false;
+    if (c.editorContext) {
+        auto const snapshot = c.editorContext->snapshot();
+        tick               = snapshot.currentTick;
+        snapshotPaused     = snapshot.paused;
+        seekPending        = snapshot.seekPending;
+        freeView           = snapshot.previewFreeView;
+    }
+    bool const paused = core::replay::isPreviewPaused(mode.paused, mode.levelPaused, snapshotPaused);
     auto const* park = paused && view && view->camera.mode == game::CameraMode::Override && view->camera.pose
                          ? &*view->camera.pose : nullptr;
     auto const seekCount = core::replay::ReplayCameraController::previewSeekFinishCount();
-    if (!paused || seekCount != gPausedAppliedSeekCount) pausedPartial.reset();
-    if (paused) partialTick = view ? view->environment.partialTickOverride.value_or(0.f) : 0.f;
+    partialTick = core::replay::resolvePreviewPartial(
+        pausedPartialState, partialTick, view ? view->environment.partialTickOverride : std::nullopt,
+        paused, park != nullptr, seekPending, seekCount
+    );
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
     bool const following = view && view->observer.followActive;
     std::optional<core::replay::ReplaySampleTime> cameraTime, entityTime;
-    if (c.editorContext) {
-        auto const snapshot = c.editorContext->snapshot();
-        if (snapshot.seekPending) pausedPartial.reset();
-        if (!snapshot.seekPending) {
-            if (paused) {
-                if (!pausedPartial || park) pausedPartial = partialTick;
-                partialTick = *pausedPartial;
-            }
-            cameraTime = core::replay::ReplayPlaybackClock::cameraSample(snapshot.currentTick, partialTick);
-            entityTime = core::replay::ReplayPlaybackClock::entitySample(snapshot.currentTick, partialTick);
-        }
+    if (tick >= 0 && !seekPending) {
+        cameraTime = core::replay::ReplayPlaybackClock::cameraSample(tick, partialTick);
+        entityTime = core::replay::ReplayPlaybackClock::entitySample(tick, partialTick);
     }
     integration::setCompatReplayPartial(partialTick);
     // Tick 0 has no entity sample yet, but the followed player must already be hidden and its hands drawn.
@@ -664,10 +662,12 @@ LL_TYPE_INSTANCE_HOOK(
         ~FollowCameraReset() { gFollowCamera.reset(); }
     } followCameraReset;
 
-    auto const context = makePreviewRenderContext(cameraTime, paused, following, seekCount, park);
+    bool const hasTimeline = keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    bool const canSample   = core::replay::canSamplePreview(tick, paused, seekPending, following, freeView, hasTimeline);
+    auto const context = makePreviewRenderContext(cameraTime, paused, following, canSample, seekCount, park);
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
-        if (!park && !keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) gParkedObserverCamera.reset();
+        if (!park && !hasTimeline) gParkedObserverCamera.reset();
         origin(partialTick);
         return;
     }

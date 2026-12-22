@@ -4,6 +4,7 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
@@ -64,6 +65,27 @@ std::optional<ObserverComponents> observerComponents(void* ci, AndroidGameAnchor
     return ObserverComponents{player, state, rotation};
 }
 
+bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
+    auto const components = observerComponents(ci, a);
+    if (!components) return false;
+    auto const state = readField<StateVectorData>(components->state, 0);
+    auto const rot   = readField<ActorRotationData>(components->rotation, 0);
+    if (!std::isfinite(state.posPrev.x) || !std::isfinite(state.posPrev.y) || !std::isfinite(state.posPrev.z)
+        || !std::isfinite(state.posDelta.x) || !std::isfinite(state.posDelta.y) || !std::isfinite(state.posDelta.z)
+        || !std::isfinite(rot.prevYaw) || !std::isfinite(rot.prevPitch)) {
+        return false;
+    }
+    auto const& pos  = state.pos;
+    keyframe::CameraRenderState const current{pos.x, pos.y, pos.z, rot.yaw, rot.pitch};
+    keyframe::CameraRenderState const target{eye.x, eye.y, eye.z, yaw, pitch};
+    return core::replay::sameCameraView(current, target)
+        && std::fabs(state.posPrev.x - pos.x) <= 1e-3f && std::fabs(state.posPrev.y - pos.y) <= 1e-3f
+        && std::fabs(state.posPrev.z - pos.z) <= 1e-3f && std::fabs(state.posDelta.x) <= 1e-4f
+        && std::fabs(state.posDelta.y) <= 1e-4f && std::fabs(state.posDelta.z) <= 1e-4f
+        && std::fabs(core::camera::wrapDegrees180(rot.prevYaw - rot.yaw)) <= 0.05f
+        && std::fabs(rot.prevPitch - rot.pitch) <= 0.05f;
+}
+
 void writeObserverPose(ObserverComponents const& components, Vec3Data eye, float pitch, float yaw) noexcept {
     writeField(components.state, 0, StateVectorData{eye, eye, {}});
     writeField(components.rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
@@ -102,6 +124,8 @@ void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexce
 
 namespace detail {
 bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
+    if (!std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z) || !std::isfinite(pitch)
+        || !std::isfinite(yaw)) return false;
     auto const components = observerComponents(ci, a);
     if (!components) return false;
     auto* const player = components->player;
@@ -113,12 +137,15 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
                 simPaused = reinterpret_cast<McBoolFn>(mc::stripTag(a.mcGetSimPausedVa))(simulation);
         }
         if (!simPaused) {
-            auto const  curRot = readField<ActorRotationData>(components->rotation, 0);
-            float const dYaw   = core::camera::wrapDegrees180(yaw - curRot.yaw);
-            float const dPitch = pitch - curRot.pitch;
-            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-                Vec2Data const delta{-dPitch, dYaw};
-                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(a.lpApplyTurnDeltaVa))(player, &delta);
+            auto const curRot = readField<ActorRotationData>(components->rotation, 0);
+            if (std::isfinite(curRot.yaw) && std::isfinite(curRot.pitch) && std::isfinite(yaw)
+                && std::isfinite(pitch)) {
+                float const dYaw   = core::camera::wrapDegrees180(yaw - curRot.yaw);
+                float const dPitch = pitch - curRot.pitch;
+                if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+                    Vec2Data const delta{-dPitch, dYaw};
+                    reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(a.lpApplyTurnDeltaVa))(player, &delta);
+                }
             }
         }
     }
@@ -277,10 +304,12 @@ void AndroidGameRuntime::clearCameraOverride() {
         mCameraOverride.active = false;
     }
     if (!ov.active || !isOnGameThread() || isStopping() || !isInWorld()) return;
-    auto* const ci = mClientInstance.load(std::memory_order_acquire);
-    if (parkObserverPose(ci, mDetourAnchors, {ov.x, ov.y, ov.z}, ov.pitch, ov.yaw)) {
+    auto* const    ci = mClientInstance.load(std::memory_order_acquire);
+    Vec3Data const eye{ov.x, ov.y, ov.z};
+    bool const parked = observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw);
+    if (parked || parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) {
         cacheObserverEyePose({ov.x, ov.y, ov.z}, ov.yaw, ov.pitch);
-        if (resetMovementCorrection()) return;
+        if (!parked && resetMovementCorrection()) return;
     }
     resetTurnTrackingState();
 }

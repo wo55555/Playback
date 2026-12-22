@@ -4,6 +4,8 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
@@ -3486,21 +3488,45 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
 
 namespace {
 // Published alongside seekPending under the active context mutex.
-int previewPlayhead = -1;
+int  previewPlayhead = -1;
+bool previewPaused   = false;
 
-keyframe::CameraTimelineRenderContextHandle previewFrame(game::Context& c, float nativePartial, float& partialTick) {
+struct PreviewFrameSnapshot {
+    bool                 joined, exportTimeline, simPaused, levelPaused, previewPaused, seekPending;
+    int                  tick;
+    bool                 following, parked;
+    std::optional<float> partialTickOverride;
+};
+
+PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
+    std::lock_guard lock(c.mutex);
+    auto const& camera = c.presentation.camera;
+    return {
+        c.simulation.joined,
+        c.simulation.exportTimeline,
+        c.simulation.paused,
+        c.simulation.levelPaused,
+        previewPaused,
+        c.seekPending.value_or(true),
+        previewPlayhead,
+        c.presentation.observer.followActive,
+        camera.mode == game::CameraMode::Override && camera.pose.has_value(),
+        c.presentation.environment.partialTickOverride
+    };
+}
+
+struct ScopedFramePartial {
+    explicit ScopedFramePartial(float value) : previous(presentationHooks.partialTick.exchange(value)) {}
+    ~ScopedFramePartial() { presentationHooks.partialTick.store(previous); }
+    float const previous;
+};
+
+keyframe::CameraTimelineRenderContextHandle previewFrame(PreviewFrameSnapshot const& frame, bool paused, float partial) {
     constexpr auto source = keyframe::CameraTimelineSource::Preview;
-    int            tick;
-    bool           paused;
-    {
-        std::lock_guard lock(c.mutex);
-        if (!c.simulation.joined || c.simulation.exportTimeline) return {};
-        paused = c.simulation.paused;
-        tick   = c.seekPending.value_or(true) ? -1 : previewPlayhead;
-    }
-    if (paused) partialTick = c.presentation.environment.partialTickOverride.value_or(0.f);
-    if (tick < 0 || paused || c.presentation.observer.followActive || !keyframe::currentCameraTimeline(source)) return {};
-    auto const time = core::replay::ReplayPlaybackClock::cameraSample(tick, nativePartial);
+    if (!core::replay::canSamplePreview(
+            frame.tick, paused, frame.seekPending, frame.following, false, keyframe::hasCameraTimeline(source)
+        )) return {};
+    auto const time = core::replay::ReplayPlaybackClock::cameraSample(frame.tick, partial);
     if (!time) return {};
     auto sample = keyframe::sampleCameraTimeline(source, *time);
     if (!sample || !core::camera::isFiniteCameraState(sample->state)) return {};
@@ -3511,7 +3537,10 @@ keyframe::CameraTimelineRenderContextHandle previewFrame(game::Context& c, float
 }
 } // namespace
 
-void publishPreviewPlayhead(int tick) noexcept { previewPlayhead = tick; }
+void publishPreviewPlayhead(int tick, bool paused) noexcept {
+    previewPlayhead = tick;
+    previewPaused   = paused;
+}
 
 void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partialTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
@@ -3529,16 +3558,37 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
 
     auto orig = reinterpret_cast<GameRendererRenderCurrentFrameFn>(loadOrigPtr(mOrigGameRendererRenderCurrentFrame));
     if (orig) {
-        bool const  active        = !isStopping() && isInWorld();
-        auto const  existing      = keyframe::currentCameraTimelineRenderContext();
+        static thread_local core::replay::PreviewPartialState pausedPartialState;
+        bool const  onGame        = isOnGameThread();
         float const nativePartial = partialTick;
-        if (float const alpha = presentationHooks.partialTick.load(); active && alpha >= 0) partialTick = alpha;
+        bool const active   = !isStopping() && isInWorld();
+        auto const existing = keyframe::currentCameraTimelineRenderContext();
+        auto const frame    = (active && onGame) ? readPreviewFrame(game::activeContext()) : PreviewFrameSnapshot{};
+        bool const preview  = active && onGame && frame.joined && !frame.exportTimeline;
+        bool const paused   = core::replay::isPreviewPaused(frame.simPaused, frame.levelPaused, frame.previewPaused);
         keyframe::CameraTimelineRenderContextHandle context;
-        if (!existing && active && isOnGameThread() && mCameraRenderEnabled.load(std::memory_order_acquire)
-            && mReplayWorldJoined.load(std::memory_order_acquire)) {
-            context = previewFrame(game::activeContext(), nativePartial, partialTick);
-            if (context) partialTick = nativePartial;
+        if (!preview) {
+            pausedPartialState.reset();
+            if (float const alpha = presentationHooks.partialTick.load(); active && alpha >= 0) partialTick = alpha;
+        } else {
+            partialTick = core::replay::resolvePreviewPartial(
+                pausedPartialState, nativePartial, frame.partialTickOverride, paused, frame.parked, frame.seekPending,
+                core::replay::ReplayCameraController::previewSeekFinishCount()
+            );
+            if (!existing && mCameraRenderEnabled.load(std::memory_order_acquire)
+                && mReplayWorldJoined.load(std::memory_order_acquire)) {
+                context = previewFrame(frame, paused, partialTick);
+            }
         }
+        auto const render = [&] {
+            std::optional<ScopedFramePartial> scope;
+            if (preview) {
+                // Live frameAlpha equals nativePartial; keep it for resolveReplayTimeOfDay's daylight fraction.
+                // Paused replay or invalid native input publishes the resolved partial to all alpha hooks.
+                scope.emplace(paused || !std::isfinite(nativePartial) ? partialTick : -1.0f);
+            }
+            orig(gr, partialTick);
+        };
         if (!existing) keyframe::setPreviewCameraApplied(static_cast<bool>(context));
         if (context) {
             auto const& pose = context->sample->state;
@@ -3557,12 +3607,12 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             float const previousRoll = presentationHooks.roll.exchange(pose.roll);
             {
                 keyframe::ScopedCameraTimelineRenderContext scope(context);
-                orig(gr, partialTick);
+                render();
             }
             presentationHooks.roll.store(previousRoll);
             keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview, context);
         } else {
-            orig(gr, partialTick);
+            render();
         }
         if (!mStopping.load() && isInWorld()) game::completeNativeScene(game::activeContext());
     }
@@ -4259,7 +4309,7 @@ Status setSimulationMode(Context& c, SimulationMode const& next) {
         c.simulation = next;
         if (!next.isolated || !next.joined) {
             c.seekPending.reset();
-            platform::android::publishPreviewPlayhead(-1);
+            platform::android::publishPreviewPlayhead(-1, false);
         }
         if (!next.gateClientTicks || start) {
             c.claimedGrant.reset();

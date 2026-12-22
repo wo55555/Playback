@@ -69,9 +69,15 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
 
 bool WorldDriver::commit(game::Presentation next) {
     // A paused world-time refresh otherwise replaces the park fraction with the daylight fraction.
-    if (mIsPaused && !mPresentation.observer.followActive && mPresentation.camera.mode == game::CameraMode::Override
-        && mPresentation.environment.partialTickOverride && !mSeekDrainActive && shouldFreezeLevel()) {
-        next.environment.partialTickOverride = mPresentation.environment.partialTickOverride;
+    if (!next.observer.followActive && next.camera.mode == game::CameraMode::Override && !mSeekDrainActive
+        && shouldFreezeLevel()) {
+        auto const previous = mPresentation.environment.partialTickOverride;
+        if (!mPresentation.observer.followActive && mPresentation.camera.mode == game::CameraMode::Override) {
+            if (previous) next.environment.partialTickOverride = previous;
+        } else if (next.environment.partialTickOverride == previous) {
+            // Camera updates copy the presentation, including the native or follow fraction.
+            next.environment.partialTickOverride.reset();
+        }
     }
     auto status = present(activeGuard(), next);
     report(status);
@@ -79,7 +85,11 @@ bool WorldDriver::commit(game::Presentation next) {
 }
 
 void WorldDriver::clearCameraOverride() {
-    auto next   = mPresentation;
+    auto next = mPresentation;
+    if (next.camera.mode == game::CameraMode::Override && !next.observer.followActive && !mSeekDrainActive
+        && shouldFreezeLevel()) {
+        next.environment.partialTickOverride.reset();
+    }
     next.camera = {};
     if (commit(std::move(next))) mObserver->invalidate();
 }

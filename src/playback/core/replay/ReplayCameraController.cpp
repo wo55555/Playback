@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -20,16 +21,9 @@ constexpr uint32_t kMaxNativeSyncFrames = 6u;
 // A seek can start and finish between renders of the active preview timeline.
 std::atomic<uint64_t> gPreviewSeekFinishCount{};
 
-template <typename A, typename B>
-bool sameView(A const& a, B const& b) noexcept {
-    return std::fabs(a.x - b.x) <= 0.05f && std::fabs(a.y - b.y) <= 0.05f && std::fabs(a.z - b.z) <= 0.05f
-        && std::fabs(core::camera::wrapDegrees180(a.yaw - b.yaw)) <= 0.5f
-        && std::fabs(core::camera::wrapDegrees180(a.pitch - b.pitch)) <= 0.5f;
-}
-
 template <typename Pose>
 bool posesClose(Pose const& a, keyframe::CameraRenderState const& b) noexcept {
-    return sameView(a, b) && std::fabs(a.fov - b.fov) <= 0.5f;
+    return sameCameraView(a, b) && std::fabs(a.fov - b.fov) <= 0.5f;
 }
 
 float anchorFov(float fov, float fallback) noexcept {
@@ -492,7 +486,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     if (nativeFreeControl) {
         // A preview can already display the park target while the player is still elsewhere.
         bool const nativePose = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
-        if (mPendingNativeSyncPushed && nativePose && livePose.valid && sameView(livePose, mFreePose)) {
+        if (mPendingNativeSyncPushed && nativePose && livePose.valid && sameCameraView(livePose, mFreePose)) {
             mPendingNativeSyncFrames = 0;
         }
 

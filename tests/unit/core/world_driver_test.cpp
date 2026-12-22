@@ -1,9 +1,14 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/WorldDriver.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 
 #include <algorithm>
+#include <limits>
+#include <memory>
 #include <string>
 #include <cstdint>
 #include <optional>
@@ -382,6 +387,181 @@ TEST_F(WorldDriverTest, ObserverFollowAndRayClippingUseTheActiveWorld) {
     driver.requestStop();
     EXPECT_FALSE(fake::forceHideHud(ctx));
     EXPECT_FALSE(fake::replayState(ctx).view.observer.followActive);
+}
+
+TEST(PreviewFramePolicyTest, AnyPauseSourceFreezesPreview) {
+    EXPECT_FALSE(isPreviewPaused(false, false, false));
+    EXPECT_TRUE(isPreviewPaused(true, false, false));
+    EXPECT_TRUE(isPreviewPaused(false, true, false));
+    EXPECT_TRUE(isPreviewPaused(false, false, true));
+}
+
+TEST(PreviewFramePolicyTest, ParkUpdatesFractionAndReleaseLatchesUntilSeekOrResume) {
+    PreviewPartialState state;
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.1f, std::nullopt, true, false, false, 1), 0.0f);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.1f, 0.25f, true, true, false, 1), 0.25f);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.1f, 0.75f, true, true, false, 1), 0.75f);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.2f, 0.25f, true, false, false, 1), 0.75f);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.2f, 0.5f, true, false, true, 1), 0.5f);
+    EXPECT_FALSE(state.frozenPartial);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.2f, 0.25f, true, false, false, 1), 0.25f);
+    // A seek may start and finish between two frames.
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.2f, 0.5f, true, false, false, 2), 0.5f);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.3f, 0.5f, false, false, false, 3), 0.3f);
+    EXPECT_FALSE(state.frozenPartial);
+    EXPECT_EQ(state.seekGeneration, 3u);
+    EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.3f, 0.75f, true, false, false, 3), 0.75f);
+    state.reset();
+    EXPECT_FALSE(state.frozenPartial);
+    EXPECT_EQ(state.seekGeneration, 0u);
+}
+
+constexpr float nonFiniteValues[] = {
+    std::numeric_limits<float>::quiet_NaN(),
+    std::numeric_limits<float>::infinity(),
+    -std::numeric_limits<float>::infinity(),
+};
+
+TEST(PreviewFramePolicyTest, NonFiniteFractionsResolveToZeroBeforeLatching) {
+    for (float invalid : nonFiniteValues) {
+        PreviewPartialState state;
+        EXPECT_FLOAT_EQ(resolvePreviewPartial(state, invalid, 0.5f, false, false, false, 1), 0.0f);
+        EXPECT_FALSE(state.frozenPartial);
+        EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.5f, invalid, true, false, true, 1), 0.0f);
+        EXPECT_FALSE(state.frozenPartial);
+        EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.5f, invalid, true, true, false, 1), 0.0f);
+        EXPECT_FLOAT_EQ(state.frozenPartial.value_or(-1.0f), 0.0f);
+        EXPECT_FLOAT_EQ(resolvePreviewPartial(state, 0.5f, 0.25f, true, false, false, 1), 0.0f);
+    }
+}
+
+TEST(PreviewFramePolicyTest, LiveSamplingRequiresAnEligiblePlayheadAndTimeline) {
+    EXPECT_TRUE(canSamplePreview(0, false, false, false, false, true));
+    EXPECT_FALSE(canSamplePreview(-1, false, false, false, false, true));
+    EXPECT_FALSE(canSamplePreview(0, true, false, false, false, true));
+    EXPECT_FALSE(canSamplePreview(0, false, true, false, false, true));
+    EXPECT_FALSE(canSamplePreview(0, false, false, true, false, true));
+    EXPECT_FALSE(canSamplePreview(0, false, false, false, true, true));
+    EXPECT_FALSE(canSamplePreview(0, false, false, false, false, false));
+}
+
+TEST(PreviewFramePolicyTest, CameraViewUsesPerAxisToleranceAndWrappedAngles) {
+    keyframe::CameraRenderState const a{0, 0, 0, 179.75f, -179.75f};
+    keyframe::CameraRenderState b{0.05f, -0.05f, 0.05f, -179.75f, 179.75f, 30, 90};
+    EXPECT_TRUE(sameCameraView(a, b));
+    b.z = 0.051f;
+    EXPECT_FALSE(sameCameraView(a, b));
+    b.z   = 0;
+    b.yaw = -179.5f;
+    EXPECT_FALSE(sameCameraView(a, b));
+    b.yaw   = a.yaw;
+    b.pitch = 179.5f;
+    EXPECT_FALSE(sameCameraView(a, b));
+}
+
+TEST(PreviewFramePolicyTest, CameraViewRejectsNonFinitePositionsAndAnglesOnEitherSide) {
+    using View = keyframe::CameraRenderState;
+    View const valid{};
+    for (float invalid : nonFiniteValues) {
+        for (auto field : {&View::x, &View::y, &View::z, &View::yaw, &View::pitch}) {
+            auto view   = valid;
+            view.*field = invalid;
+            EXPECT_FALSE(sameCameraView(view, valid));
+            EXPECT_FALSE(sameCameraView(valid, view));
+        }
+    }
+}
+
+TEST_F(WorldDriverTest, EnteringPausedOverrideDoesNotInheritNativeDaylightFraction) {
+    join();
+    driver.setTimeOfDayOverride(6000.25);
+    driver.onPausedChanged(true);
+    auto const before = driver.presentation();
+    ASSERT_EQ(before.camera.mode, game::CameraMode::NativeFree);
+    ASSERT_EQ(before.environment.partialTickOverride, 0.25f);
+    driver.setObserverPose({2, 3, 4, 30, 20, 0, 60});
+    auto const parked = fake::replayState(ctx).view;
+    EXPECT_EQ(parked.camera.mode, game::CameraMode::Override);
+    EXPECT_FALSE(parked.environment.partialTickOverride);
+}
+
+TEST_F(WorldDriverTest, LeavingPausedFollowDoesNotCarryItsFractionIntoOverride) {
+    join();
+    driver.setObserverPose({2, 3, 4, 30, 20, 0, 60});
+    driver.syncNativeFollowPresentation(42, true, false, false);
+    driver.setTimeOfDayOverride(6000.25);
+    driver.onPausedChanged(true);
+    ASSERT_TRUE(driver.presentation().observer.followActive);
+    ASSERT_EQ(driver.presentation().environment.partialTickOverride, 0.25f);
+    driver.syncNativeFollowPresentation({}, false, false, false);
+    auto const parked = fake::replayState(ctx).view;
+    EXPECT_FALSE(parked.observer.followActive);
+    EXPECT_EQ(parked.camera.mode, game::CameraMode::Override);
+    EXPECT_FALSE(parked.environment.partialTickOverride);
+}
+
+TEST_F(WorldDriverTest, PausedWorldTimePreservesParkedFractionOnlyUntilCameraRelease) {
+    join();
+    driver.setTimeOfDayOverride(6000.25);
+    driver.setObserverPose({2, 3, 4, 30, 20, 0, 60});
+    auto parked                            = driver.presentation();
+    parked.environment.partialTickOverride = 0.75f;
+    ASSERT_TRUE(game::isOk(driver.present(driver.sync().activeGuard(), parked)));
+    driver.onPausedChanged(true);
+    driver.enforceReplayWorldTime();
+    auto const frozen = fake::replayState(ctx).view;
+    EXPECT_EQ(frozen.camera.mode, game::CameraMode::Override);
+    EXPECT_EQ(frozen.environment.partialTickOverride, 0.75f);
+
+    driver.clearCameraOverride();
+    auto const released = fake::replayState(ctx).view;
+    EXPECT_EQ(released.camera.mode, game::CameraMode::NativeFree);
+    EXPECT_FALSE(released.environment.partialTickOverride);
+    driver.enforceReplayWorldTime();
+    EXPECT_EQ(fake::replayState(ctx).view.environment.partialTickOverride, 0.25f);
+}
+
+TEST(ReplayCameraControllerTest, ParkedPlayingPreviewReleasesOnceAndTracksPausedNativeMovement) {
+    state::editing::model::EditorStateExt project;
+    project.totalTicks           = 10;
+    auto& track                  = project.cameras.emplace_back();
+    track.id                     = "camera";
+    track.keysByTick[0].position = {1.0f, 2.0f, 3.0f};
+    track.keysByTick[5].position = {5.0f, 2.0f, 3.0f};
+    auto const timeline = std::make_shared<keyframe::CameraTimelineEvaluator>(project, track.id);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController camera;
+    camera.setFullscreenNativeControl(true);
+    LivePose         live{1, 2, 3, 30, 10, 70, true, true, true};
+    CameraFrameInput input{};
+    auto const frame = [&] {
+        return camera.evaluateFrame(true, false, ReplaySampleTime{5, 1}, {}, {}, live, {}, {}, {}, input);
+    };
+    EXPECT_TRUE(frame().applyOverride);
+    // The last displayed frame lies between timeline ticks.
+    keyframe::CameraRenderState const displayed{4.75f, 2, 3, 30, 10, 0, 70};
+    camera.parkPlayingPreviewAt(displayed);
+    input.isPaused  = true;
+    auto const park = frame();
+    EXPECT_TRUE(park.applyOverride);
+    EXPECT_FLOAT_EQ(park.x, displayed.x);
+    live.x             = displayed.x;
+    auto const arrived = frame();
+    EXPECT_TRUE(arrived.clearOverride);
+    EXPECT_FALSE(arrived.applyOverride);
+    for (int i = 0; i < 8; ++i) {
+        live.x += 1.0f;
+        live.yaw += 5.0f;
+        auto const out = frame();
+        EXPECT_FALSE(out.applyOverride);
+        EXPECT_FALSE(out.clearOverride);
+        EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+        EXPECT_FLOAT_EQ(camera.freeCamera().x, live.x);
+        EXPECT_FLOAT_EQ(camera.freeCamera().yaw, live.yaw);
+    }
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
 }
 
 TEST_F(WorldDriverTest, WorldExitRestoresTimeWeatherAndSky) {
