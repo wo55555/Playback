@@ -251,22 +251,20 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     std::optional<protocol::LocalPlayerRemapSpec> remapSpecOverride,
     std::optional<int32_t>                     targetDimensionId,
     std::optional<std::array<uint8_t, 16>>       targetUuid,
-    protocol::NativeLocalPlayerRemapFn const&    nativeRemap
+    protocol::NativeLocalPlayerRemapFn const&    nativeRemap,
+    bool                                         includeChunkPackets
 ) const {
     PassiveWorldSnapshot snapshot;
     snapshot.configurationPackets = mConfigStore.packets();
 
-    auto const matchesTargetDimension = [&](ChunkEntry const& entry) {
-        return !targetDimensionId.has_value() || !entry.dimensionId.has_value()
-            || *entry.dimensionId == *targetDimensionId;
-    };
-
-    snapshot.chunkPackets.reserve(mFullChunks.size() + mSubChunks.size());
-    for (auto const& [seqId, entry] : mChunks) {
-        if (!matchesTargetDimension(entry)) continue;
-        snapshot.chunkPackets.push_back({entry.packetId, entry.payload});
-        if (entry.packetId == protocol::PacketIds::FullChunkData) ++snapshot.fullChunkCount;
-        else ++snapshot.subChunkCount;
+    if (includeChunkPackets) {
+        snapshot.chunkPackets.reserve(mFullChunks.size() + mSubChunks.size());
+        for (auto const& [seqId, entry] : mChunks) {
+            if (targetDimensionId && entry.dimensionId && entry.dimensionId != targetDimensionId) continue;
+            snapshot.chunkPackets.push_back({entry.packetId, entry.payload});
+            if (entry.packetId == protocol::PacketIds::FullChunkData) ++snapshot.fullChunkCount;
+            else ++snapshot.subChunkCount;
+        }
     }
 
     snapshot.snapshotGamePackets.reserve(

@@ -13,11 +13,13 @@
 #include "playback/core/recording/RecordingCommandFlow.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
+#include "playback/core/recording/TerrainReconstruction.h"
 #include "playback/game/Client.h"
 #include "playback/core/protocol/PacketCodec.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1031,9 +1033,9 @@ TEST(ClientTickDeduplicatorTest, AcceptsOnlyClientTicksOnceUntilReset) {
 }
 
 
-[[nodiscard]] std::string fullChunkAt(int32_t dimension, std::string_view state, bool cached = false) {
+[[nodiscard]] std::string fullChunkAt(int32_t dimension, std::string_view state, bool cached = false, int32_t x = 2) {
     format::ByteBuffer buf;
-    buf.writeVarInt(2);
+    buf.writeVarInt(x);
     buf.writeVarInt(3);
     buf.writeVarInt(dimension);
     buf.writeUnsignedVarInt(1);
@@ -1048,29 +1050,136 @@ TEST(ClientTickDeduplicatorTest, AcceptsOnlyClientTicksOnceUntilReset) {
     return std::string(buf.view());
 }
 
-[[nodiscard]] std::string subChunkAt(int32_t dimension, std::string_view state, bool includeFailure = false) {
+[[nodiscard]] std::string
+subChunkAt(int32_t dimension, std::string_view state, bool includeFailure = false, int32_t x = 2) {
     std::vector<protocol::SubChunkEntryData> entries;
     if (!state.empty()) {
         auto& entry              = entries.emplace_back();
-        entry.coord              = {dimension, 2, 4, 3};
+        entry.coord              = {dimension, x, 4, 3};
         entry.result             = protocol::kSubChunkResultSuccess;
         entry.serializedSubChunk = std::string(state);
     }
     if (includeFailure) {
         auto& entry  = entries.emplace_back();
-        entry.coord  = {dimension, 2, 5, 3};
+        entry.coord  = {dimension, x, 5, 3};
         entry.result = 2;
     }
-    return protocol::encodeSubChunkPacket(dimension, 2, 4, 3, entries);
+    return protocol::encodeSubChunkPacket(dimension, x, 4, 3, entries);
+}
+
+struct TerrainDrainFixture {
+    TerrainReconstruction terrain;
+    std::vector<int32_t>  visits;
+    int32_t               readyFrom{};
+    TerrainReconstructCallbacks callbacks{
+        [this](int32_t, int32_t x, int32_t) {
+            visits.push_back(x);
+            return ColumnState{.loaded = x >= readyFrom};
+        },
+        [](int32_t dim, int32_t x, int32_t) {
+            return SerializedColumn{
+                {protocol::PacketIds::FullChunkData, fullChunkAt(dim, "level", false, x)},
+                {{protocol::PacketIds::SubChunkPacket, subChunkAt(dim, "sub", false, x)}},
+                {}
+            };
+        }
+    };
+
+    void enqueue(int32_t x, int32_t dim = 0) {
+        auto const out =
+            terrain.handleTerrainCapturePacket(protocol::PacketIds::FullChunkData, fullChunkAt(dim, "blob", true, x));
+        EXPECT_EQ(out.disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    }
+};
+
+TEST(TerrainReconstructionTest, ShutdownDrainsRemainingReadyColumnsInOnePass) {
+    TerrainDrainFixture f;
+    for (int x = 0; x < 12; ++x) f.enqueue(x);
+    auto const tick = f.terrain.drainReconstructed(0, f.callbacks, false, std::chrono::seconds(10));
+    ASSERT_EQ(tick.packets.size(), 16u);
+    ASSERT_EQ(f.terrain.pendingCount(), 4u);
+
+    auto const finish = f.terrain.drainReconstructed(0, f.callbacks, true, std::chrono::milliseconds(0), 1, 1);
+    EXPECT_EQ(finish.packets.size(), 8u);
+    EXPECT_EQ(f.terrain.pendingCount(), 0u);
+    EXPECT_TRUE((f.visits == std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}));
+}
+
+TEST(TerrainReconstructionTest, ReconstructionCapResumesBeforeNewLowerKeysAndWraps) {
+    TerrainDrainFixture f;
+    for (int x = 1; x <= 5; ++x) f.enqueue(x);
+    for (auto remaining : {3u, 2u, 0u}) {
+        auto const out = f.terrain.drainReconstructed(0, f.callbacks, false, std::chrono::seconds(10), 2);
+        EXPECT_EQ(out.disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+        EXPECT_EQ(out.packets.size(), 4u);
+        EXPECT_EQ(f.terrain.pendingCount(), remaining);
+        if (remaining == 3u) f.enqueue(0);
+    }
+    EXPECT_TRUE((f.visits == std::vector<int32_t>{1, 2, 3, 4, 5, 0}));
+}
+
+TEST(TerrainReconstructionTest, ExpiredDeadlineChargesOnlyVisitedColumnsForRetries) {
+    TerrainDrainFixture f;
+    f.readyFrom = 2;
+    f.enqueue(0);
+    f.enqueue(1);
+    auto const tick = [&] { return f.terrain.drainReconstructed(0, f.callbacks, false, std::chrono::milliseconds(0)); };
+    for (unsigned retry = 1; retry < TerrainReconstruction::kMaxDeferRetries; ++retry) {
+        for (int x : {0, 1}) {
+            ASSERT_EQ(tick().disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+            ASSERT_EQ(f.visits.size(), 1u);
+            EXPECT_EQ(f.visits.front(), x);
+            f.visits.clear();
+        }
+    }
+    f.readyFrom = 0;
+    EXPECT_EQ(tick().disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+    EXPECT_EQ(tick().disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+    EXPECT_EQ(f.terrain.pendingCount(), 0u);
+}
+
+TEST(TerrainReconstructionTest, InspectionCapGivesReadyColumnsATurnBehindMissingColumns) {
+    TerrainDrainFixture f;
+    f.readyFrom = 2;
+    for (int x : {0, 1, 2}) f.enqueue(x);
+    auto const tick = [&] { return f.terrain.drainReconstructed(0, f.callbacks, false, std::chrono::seconds(10), 8, 2); };
+    EXPECT_EQ(tick().disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    EXPECT_EQ(tick().disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+    EXPECT_EQ(f.terrain.pendingCount(), 2u);
+    EXPECT_EQ(tick().disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    EXPECT_TRUE((f.visits == std::vector<int32_t>{0, 1, 2, 0, 1, 0}));
+}
+
+TEST(TerrainReconstructionTest, DimensionTransitionsRestartTraversalAndKeepStagedColumnsIsolated) {
+    TerrainDrainFixture f;
+    f.readyFrom = 10;
+    f.enqueue(1);
+    f.enqueue(2);
+    auto const tick = [&](int dim) {
+        return f.terrain.drainReconstructed(dim, f.callbacks, false, std::chrono::milliseconds(0));
+    };
+    EXPECT_EQ(tick(0).disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    f.terrain.stageDimensionTransition(1);
+    f.enqueue(3, 1);
+    EXPECT_EQ(tick(1).disposition, TerrainCaptureDisposition::NotHandled);
+    f.terrain.abortDimensionStaging();
+    EXPECT_EQ(tick(0).disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    f.terrain.stageDimensionTransition(1);
+    f.enqueue(4, 1);
+    f.terrain.commitDimensionTransition(1);
+    f.readyFrom = 0;
+    EXPECT_EQ(tick(1).disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+    EXPECT_TRUE((f.visits == std::vector<int32_t>{1, 1, 4}));
+    EXPECT_EQ(f.terrain.pendingCount(), 0u);
 }
 
 TEST(PassiveWorldCacheTest, CoordinateDedupKeepsLatestStateAcrossRevertsAndIsolatesDimensions) {
     for (auto const id : {protocol::PacketIds::FullChunkData, protocol::PacketIds::SubChunkPacket}) {
         PassiveWorldCache cache;
         auto const        packet = id == protocol::PacketIds::FullChunkData ? fullChunkAt : subChunkAt;
-        auto const        a      = packet(0, "A", false);
-        auto const        b      = packet(0, "B", false);
-        auto const        other  = packet(1, "other", false);
+        auto const        a      = packet(0, "A", false, 2);
+        auto const        b      = packet(0, "B", false, 2);
+        auto const        other  = packet(1, "other", false, 2);
         ASSERT_TRUE(a != b && !a.empty() && !b.empty() && !other.empty());
         cache.observePacket(id, a);
         cache.observePacket(id, b);

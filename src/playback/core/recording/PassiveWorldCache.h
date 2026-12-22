@@ -58,7 +58,8 @@ public:
         std::optional<protocol::LocalPlayerRemapSpec> remapSpecOverride = std::nullopt,
         std::optional<int32_t>                     targetDimensionId = std::nullopt,
         std::optional<std::array<uint8_t, 16>>       targetUuid = std::nullopt,
-        protocol::NativeLocalPlayerRemapFn const&    nativeRemap = {}
+        protocol::NativeLocalPlayerRemapFn const&    nativeRemap = {},
+        bool                                         includeChunkPackets = true
     ) const;
 
     [[nodiscard]] TerrainFilterStats const&      terrainStats() const noexcept { return mTerrainStats; }

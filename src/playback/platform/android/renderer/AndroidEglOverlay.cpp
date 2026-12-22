@@ -62,25 +62,25 @@ using EglSwapBuffersFn = unsigned int (*)(void*, void*);
 std::atomic<bool> gExportFboReleasePending{false};
 
 #if defined(__ANDROID__)
-struct RetiredExportFbo {
+struct RetiredFbo {
     EGLContext owner;
-    GLuint     fbo, color, depth;
+    GLuint     fbo, texture, renderbuffer;
 
     void destroy() const {
         if (fbo) glDeleteFramebuffers(1, &fbo);
-        if (color) glDeleteTextures(1, &color);
-        if (depth) glDeleteRenderbuffers(1, &depth);
+        if (texture) glDeleteTextures(1, &texture);
+        if (renderbuffer) glDeleteRenderbuffers(1, &renderbuffer);
     }
 };
 
 // Access only under the backend claim. A different draw context may take over before the owner swaps again.
-auto& retiredExportFbos() {
-    static auto* const retired = new std::vector<RetiredExportFbo>;
+auto& retiredFbos() {
+    static auto* const retired = new std::vector<RetiredFbo>;
     return *retired;
 }
 
-void releaseRetiredExportFbos(EGLContext current) {
-    std::erase_if(retiredExportFbos(), [current](RetiredExportFbo const& target) {
+void releaseRetiredFbos(EGLContext current) {
+    std::erase_if(retiredFbos(), [current](RetiredFbo const& target) {
         if (target.owner != current) return false;
         target.destroy();
         return true;
@@ -677,6 +677,65 @@ struct ReadbackStateGuard {
         if (changedFbo) glBindFramebuffer(target, static_cast<GLuint>(prevReadFbo));
     }
 };
+
+void drainReadbackErrors() {
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+}
+
+template <typename Byte>
+[[nodiscard]] bool readBoundRgba(int width, int height, std::vector<Byte>& outRgba) {
+    static_assert(sizeof(Byte) == 1);
+    outRgba.resize(static_cast<size_t>(width) * height * 4u);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
+    if (glGetError() == GL_NO_ERROR) return true;
+    outRgba.clear();
+    return false;
+}
+
+// Only swap is hooked. Keep names within one capture so even an unobserved
+// context destruction and address reuse between swaps cannot alias them.
+struct ThumbnailScratch {
+    std::atomic<uint64_t> const& liveGeneration;
+    uint64_t const               generation;
+    EGLContext const             owner;
+    GLuint                       fbo{};
+    GLuint                       color{};
+
+    explicit ThumbnailScratch(std::atomic<uint64_t> const& current)
+    : liveGeneration(current), generation(current.load(std::memory_order_acquire)), owner(::eglGetCurrentContext()) {}
+
+    ThumbnailScratch(ThumbnailScratch const&) = delete;
+    ThumbnailScratch& operator=(ThumbnailScratch const&) = delete;
+
+    ~ThumbnailScratch() {
+        if (owner == EGL_NO_CONTEXT || owner != ::eglGetCurrentContext()
+            || generation != liveGeneration.load(std::memory_order_acquire)) return;
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (color) glDeleteRenderbuffers(1, &color);
+    }
+};
+
+struct ThumbnailBlitGuard {
+    ReadbackStateGuard readback;
+    GLint              drawFbo{};
+    GLint              renderbuffer{};
+    GLboolean          scissor{};
+
+    explicit ThumbnailBlitGuard(GLuint source) : readback(source, true) {
+        // The scratch FBO also becomes the read target, even if source was already bound.
+        readback.changedFbo = true;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+        scissor = glIsEnabled(GL_SCISSOR_TEST);
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    ~ThumbnailBlitGuard() {
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(renderbuffer));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+    }
+};
 #endif
 
 template <typename Byte>
@@ -687,12 +746,14 @@ template <typename Byte>
     int const major = currentGlesMajorVersion();
     if (!major) return false;
 
-    size_t const bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-    outRgba.resize(bytes);
-
     {
+        drainReadbackErrors();
         ReadbackStateGuard guard(fbo, major >= 3);
-        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
+        if (glGetError() != GL_NO_ERROR) {
+            outRgba.clear();
+            return false;
+        }
+        if (!readBoundRgba(width, height, outRgba)) return false;
     }
 
     flipRowsVerticalInPlace(reinterpret_cast<uint8_t*>(outRgba.data()), width, height);
@@ -861,6 +922,8 @@ bool AndroidEglOverlay::uninstallHook() {
         );
         return false;
     }
+    // In-flight scratch objects need their original generation until rendering drains.
+    mThumbnailContextGeneration.fetch_add(1, std::memory_order_acq_rel);
     // Admission remains locked from the last lease check through trampoline retirement.
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mSwapAttached
@@ -887,7 +950,7 @@ bool AndroidEglOverlay::uninstallHook() {
     lock.unlock();
     if (abandonBackend) shutdownImGui();
 #if defined(__ANDROID__)
-    retiredExportFbos().clear();
+    retiredFbos().clear();
 #endif
     gExportFboReleasePending.store(false, std::memory_order_release);
     setSeekFreezeCaptureArmed(false);
@@ -921,6 +984,7 @@ void AndroidEglOverlay::serviceBackendTeardown(std::unique_lock<std::mutex>& loc
 }
 
 void AndroidEglOverlay::shutdownImGui() {
+    mThumbnailContextGeneration.fetch_add(1, std::memory_order_acq_rel);
     invalidateEglReadiness();
     serviceThumbnailRgba(0, 0);
     bool const onBoundGlCtx = onOwningContext();
@@ -1095,12 +1159,82 @@ bool AndroidEglOverlay::captureNextFrameRgba(
     return true;
 }
 
-bool AndroidEglOverlay::requestThumbnailRgba(uint64_t frameIndex, std::function<void(game::FrameCaptureReceipt)> done) {
+template <typename Byte>
+bool AndroidEglOverlay::readThumbnailRgba(
+    unsigned int fbo, int& width, int& height, uint32_t targetWidth, uint32_t targetHeight, std::vector<Byte>& rgba
+) {
+#if defined(__ANDROID__)
+    rgba.clear();
+    if (!fbo) {
+        EGLSurface const readSurface = ::eglGetCurrentSurface(EGL_READ);
+        EGLSurface const drawSurface = ::eglGetCurrentSurface(EGL_DRAW);
+        if (readSurface == EGL_NO_SURFACE) return false;
+        if (readSurface != drawSurface) {
+            EGLDisplay const display = ::eglGetCurrentDisplay();
+            EGLint           readW{}, readH{};
+            if (display == EGL_NO_DISPLAY || !::eglQuerySurface(display, readSurface, EGL_WIDTH, &readW)
+                || !::eglQuerySurface(display, readSurface, EGL_HEIGHT, &readH) || readW != width || readH != height) {
+                return false;
+            }
+        }
+    }
+    if (width > 0 && height > 0 && targetWidth && targetHeight
+        && (targetWidth < uint32_t(width) || targetHeight < uint32_t(height)) && onOwningContext()
+        && currentGlesMajorVersion() >= 3) {
+        int const dstW = static_cast<int>(std::min(targetWidth, uint32_t(width)));
+        int const dstH = static_cast<int>(std::min(targetHeight, uint32_t(height)));
+        auto const tryBlit = [&] {
+            ThumbnailScratch scratch(mThumbnailContextGeneration);
+            drainReadbackErrors();
+            ThumbnailBlitGuard guard(fbo);
+            if (glGetError() != GL_NO_ERROR) return false;
+            glGenFramebuffers(1, &scratch.fbo);
+            glGenRenderbuffers(1, &scratch.color);
+            if (glGetError() != GL_NO_ERROR || !scratch.fbo || !scratch.color) return false;
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch.fbo);
+            glBindRenderbuffer(GL_RENDERBUFFER, scratch.color);
+            if (glGetError() != GL_NO_ERROR) return false;
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, dstW, dstH);
+            glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, scratch.color);
+            if (glGetError() != GL_NO_ERROR
+                || glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                return false;
+            }
+            glBlitFramebuffer(0, 0, width, height, 0, 0, dstW, dstH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            if (glGetError() != GL_NO_ERROR) return false;
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, scratch.fbo);
+            if (glGetError() != GL_NO_ERROR) return false;
+            return readBoundRgba(dstW, dstH, rgba);
+        };
+        if (tryBlit()) {
+            flipRowsVerticalInPlace(reinterpret_cast<uint8_t*>(rgba.data()), dstW, dstH);
+            width  = dstW;
+            height = dstH;
+            return true;
+        }
+    }
+#else
+    (void)targetWidth;
+    (void)targetHeight;
+#endif
+    // Keep the original dimensions for the caller's CPU conversion on any GPU failure.
+    return readFramebufferRgba(fbo, width, height, rgba);
+}
+
+bool AndroidEglOverlay::requestThumbnailRgba(
+    uint64_t                                       frameIndex,
+    std::function<void(game::FrameCaptureReceipt)> done,
+    uint32_t                                       targetWidth,
+    uint32_t                                       targetHeight
+) {
     std::lock_guard lock(mThumbnailCaptureMutex);
     if (!done || mThumbnailCompletion || !isEglReady()) return false;
-    mThumbnailGeneration = mEglGeneration.load(std::memory_order_acquire);
-    mThumbnailFrameIndex = frameIndex;
-    mThumbnailCompletion = std::move(done);
+    mThumbnailGeneration   = mEglGeneration.load(std::memory_order_acquire);
+    mThumbnailFrameIndex   = frameIndex;
+    mThumbnailTargetWidth  = targetWidth;
+    mThumbnailTargetHeight = targetHeight;
+    mThumbnailCompletion   = std::move(done);
     return true;
 }
 
@@ -1109,12 +1243,15 @@ void AndroidEglOverlay::serviceThumbnailRgba(int width, int height) {
     std::function<void(game::FrameCaptureReceipt)> done;
     game::FrameCaptureReceipt                      receipt{};
     uint64_t                                       generation;
+    uint32_t                                       targetWidth, targetHeight;
     {
         std::lock_guard lock(mThumbnailCaptureMutex);
         if (!mThumbnailCompletion) return;
         done.swap(mThumbnailCompletion);
         receipt.frameIndex = mThumbnailFrameIndex;
         generation         = mThumbnailGeneration;
+        targetWidth        = mThumbnailTargetWidth;
+        targetHeight       = mThumbnailTargetHeight;
     }
     if (width <= 0 || height <= 0 || (mBoundEglContext && !onOwningContext())
         || generation != mEglGeneration.load(std::memory_order_acquire)) {
@@ -1127,8 +1264,9 @@ void AndroidEglOverlay::serviceThumbnailRgba(int width, int height) {
                 width  = mExportOffscreenW;
                 height = mExportOffscreenH;
             }
-            if ((resized && !mExportOffscreenFbo)
-                || !readFramebufferRgba(resized ? mExportOffscreenFbo : 0, width, height, receipt.rgbaBytes)) {
+            auto const fbo = resized ? mExportOffscreenFbo : 0;
+            if ((resized && !fbo)
+                || !readThumbnailRgba(fbo, width, height, targetWidth, targetHeight, receipt.rgbaBytes)) {
                 receipt.error.code = game::ErrorCode::Failed;
             } else if (generation != mEglGeneration.load(std::memory_order_acquire)) {
                 receipt.error.code = game::ErrorCode::Cancelled;
@@ -1371,14 +1509,14 @@ void AndroidEglOverlay::clearThumbnailTextures(bool deleteGlObjects) {
 
 void AndroidEglOverlay::clearExportOffscreenFbo(bool deleteGlObjects) {
 #if defined(__ANDROID__)
-    RetiredExportFbo const
+    RetiredFbo const
         target{mBoundEglContext, mExportOffscreenFbo, mExportOffscreenColorTex, mExportOffscreenDepthRbo};
     if (deleteGlObjects) {
         target.destroy();
         gExportFboReleasePending.store(false, std::memory_order_release);
     } else if (isHooked() && target.owner != EGL_NO_CONTEXT && target.fbo) {
         // Transfer the pending release to the old context before reusing the active slot.
-        retiredExportFbos().push_back(target);
+        retiredFbos().push_back(target);
         gExportFboReleasePending.store(false, std::memory_order_release);
     }
 #else
@@ -1445,7 +1583,7 @@ AndroidEglOverlay::ExportOffscreenPass AndroidEglOverlay::beginExportOffscreenPa
     }
     // Even a failed allocation must release the claim and wake a pending uninstall.
     ExportOffscreenPass pass(this, 0);
-    releaseRetiredExportFbos(currentCtx);
+    releaseRetiredFbos(currentCtx);
     if (gExportFboReleasePending.load(std::memory_order_acquire)) clearExportOffscreenFbo(true);
     pass.mFbo = acquireExportOffscreenFbo(width, height);
     if (!pass) return {};
@@ -1654,7 +1792,9 @@ void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
     if (!shouldCapture) return;
 
     std::vector<uint8_t> rgba;
-    bool const           ok = readDefaultFramebufferRgba(width, height, rgba);
+    bool const ok = readThumbnailRgba(
+        0, width, height, visuals::kReplayThumbnailWidth, visuals::kReplayThumbnailHeight, rgba
+    );
     {
         std::lock_guard lock(mThumbnailCaptureMutex);
         if (mThumbnailCapturePending && mThumbnailRequestedSessionId == capturedSessionId && capturedSessionId != 0) {
@@ -1695,6 +1835,7 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
         return;
     }
     if (!mImguiInitialized && ImGui_ImplOpenGL3_Init("#version 300 es")) {
+        mThumbnailContextGeneration.fetch_add(1, std::memory_order_acq_rel);
         mImguiInitialized = true;
         mBoundEglContext  = currentCtx;
         std::lock_guard lock(mSwapMutex);
@@ -2037,7 +2178,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         serviceThumbnailRgba(0, 0);
     } else {
         // Only a validated draw surface can take over the serialized backend.
-        releaseRetiredExportFbos(currentCtx);
+        releaseRetiredFbos(currentCtx);
         if (mBoundEglContext != EGL_NO_CONTEXT && currentCtx != mBoundEglContext) {
             shutdownImGui();
             // Account only for our own invalidation, never a concurrent pause/uninstall.

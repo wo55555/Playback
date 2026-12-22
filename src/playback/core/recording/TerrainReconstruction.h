@@ -3,6 +3,8 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/recording/CaptureValues.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -63,8 +65,14 @@ public:
 
     // Called before native dispatch. Resident data is only safe to sample on the following tick.
     [[nodiscard]] TerrainCaptureOutput handleTerrainCapturePacket(uint16_t packetId, std::string_view payload);
-    [[nodiscard]] TerrainCaptureOutput
-    drainReconstructed(int32_t activeDimensionId, TerrainReconstructCallbacks const& callbacks);
+    [[nodiscard]] TerrainCaptureOutput drainReconstructed(
+        int32_t                             activeDimensionId,
+        TerrainReconstructCallbacks const&  callbacks,
+        bool                                finish                  = false,
+        std::chrono::steady_clock::duration timeBudget              = std::chrono::milliseconds(2),
+        std::size_t                         maxReconstructedPerTick = 8,
+        std::size_t                         maxInspectedPerTick     = 64
+    );
 
     void stageDimensionTransition(int32_t targetDim);
     void commitDimensionTransition(int32_t confirmedDim);
@@ -75,9 +83,11 @@ public:
     [[nodiscard]] std::string_view lastFailure() const { return mFailure; }
 
 private:
-    using Pending = std::map<std::tuple<int32_t, int32_t, int32_t>, unsigned>;
+    using Key     = std::tuple<int32_t, int32_t, int32_t>;
+    using Pending = std::map<Key, unsigned>;
     Pending                mPending;
     Pending                mStaged;
+    std::optional<Key>     mDrainCursor;
     std::optional<int32_t> mTarget;
     std::string            mFailure;
 };

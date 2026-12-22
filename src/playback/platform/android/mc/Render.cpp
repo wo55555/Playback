@@ -93,6 +93,7 @@ void completeNativeScene(Context& c) {
     std::optional<Ticket>     capture;
     uint64_t                  frame{};
     uint32_t                  renderWidth{}, renderHeight{};
+    uint32_t                  targetWidth{}, targetHeight{};
     Error                     stepError{};
     auto&                     rt = runtime();
     {
@@ -123,7 +124,13 @@ void completeNativeScene(Context& c) {
             if (it == c.captures.end() || it->second.submitted) capture.reset();
             else {
                 it->second.submitted = true;
-                frame                = it->second.request.frameIndex;
+                auto const& request  = it->second.request;
+                frame                = request.frameIndex;
+                if (request.purpose == CapturePurpose::Thumbnail && !request.alphaKey && request.targetWidth > 0
+                    && request.targetHeight > 0) {
+                    targetWidth  = request.targetWidth;
+                    targetHeight = request.targetHeight;
+                }
             }
         }
     }
@@ -138,7 +145,9 @@ void completeNativeScene(Context& c) {
                     && (r.width != renderWidth || r.height != renderHeight))
                     r.error = failure(ErrorCode::Failed, "requestFrameCapture", "Unexpected export framebuffer size");
                 finishCapture(c, id, std::move(r));
-            }
+            },
+            targetWidth,
+            targetHeight
         );
         if (!submitted) {
             std::lock_guard lock(c.mutex);

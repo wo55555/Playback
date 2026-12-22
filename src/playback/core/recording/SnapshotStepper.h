@@ -5,11 +5,15 @@
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/TerrainReconstruction.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -25,6 +29,8 @@ struct WorldSnapshotStepRequest {
     protocol::LocalPlayerRemapSpec        remapSpec{};
     std::vector<format::SerializedPacket> configurationPackets;
     std::optional<RecordingCameraSample>  camera;
+    std::chrono::milliseconds             timeBudget{2};
+    unsigned                              maxColumnsPerSlice{4};
 };
 struct WorldSnapshotStepResult : RecordingSnapshotBundle {
     RecordingSnapshotStatus status{RecordingSnapshotStatus::NotReady};
@@ -41,6 +47,7 @@ struct SnapshotCaptureCallbacks : TerrainReconstructCallbacks {
     std::function<std::optional<std::string>()>                                      synthesizeItemRegistry;
     std::function<std::optional<std::string>()>                                      readDimensionDefinitions;
     std::function<Columns(int32_t, int32_t, int32_t)>                                enumerateLoadedColumns;
+    std::function<Packets()>                                                        readConfigurationPackets;
     std::function<Packets(int32_t, protocol::LocalPlayerRemapSpec const&)>           captureActorSpawns;
     std::function<std::optional<std::string>(protocol::LocalPlayerRemapSpec const&)> captureLocalPlayer;
 };
@@ -55,6 +62,7 @@ public:
     bool   beginRotation(Request const&);
     Result stepRotation(Request const&, bool finalPass, SnapshotCaptureCallbacks const&);
     void   discardRotation();
+    void   resetActiveJob();
     void   markColumnDirty(int32_t dimId, int32_t cx, int32_t cz);
     void   markColumnsDirtyFromPacket(uint16_t packetId, std::string_view payload, int32_t currentDimId);
     void   notifyCommitted(Result const&);
@@ -70,9 +78,15 @@ private:
     using Key   = std::pair<int32_t, int32_t>;
     using Cache = std::map<Key, std::shared_ptr<Column const>>;
     struct Job {
-        bool     rotation{};
-        unsigned slices{};
-        Cache    staged;
+        bool                              rotation{}, columnsEnumerated{};
+        unsigned                          slices{};
+        Key                               center{};
+        SnapshotCaptureCallbacks::Columns columns;
+        std::size_t                       cursor{}, verifyCursor{};
+        std::deque<Key>                   dirtyQueue;
+        std::set<Key>                     dirtyQueued;
+        std::map<Key, unsigned>           dirtyRefreshes;
+        Cache                             ready;
     };
 
     void                     selectWorld(Request const&);

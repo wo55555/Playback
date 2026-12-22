@@ -13,6 +13,7 @@ namespace playback::core::recording {
 namespace {
 namespace ids = core::protocol::PacketIds;
 using Status  = RecordingSnapshotStatus;
+constexpr unsigned kMaxDirtyRefreshesPerColumn = 2;
 
 WorldSnapshotStepResult outcome(Status status, std::string reason = {}) {
     WorldSnapshotStepResult result;
@@ -52,8 +53,12 @@ void SnapshotStepper::selectWorld(Request const& request) {
 
 void SnapshotStepper::markColumnDirty(int32_t dim, int32_t x, int32_t z) {
     if (dim != mDimension) return;
-    mCommitted.erase({x, z});
-    if (mJob) mJob->staged.erase({x, z});
+    Key const key{x, z};
+    mCommitted.erase(key);
+    if (mJob && mJob->dirtyRefreshes[key] < kMaxDirtyRefreshesPerColumn && mJob->dirtyQueued.insert(key).second) {
+        mJob->ready.erase(key);
+        mJob->dirtyQueue.push_back(key);
+    }
     if (mAwaitingCommit) mAwaitingCommit->erase({x, z});
 }
 
@@ -73,7 +78,7 @@ void SnapshotStepper::markColumnsDirtyFromPacket(uint16_t id, std::string_view p
     // Malformed coordinates cannot safely identify a single cached column.
     if (dim != mDimension) return;
     mCommitted.clear();
-    if (mJob) mJob->staged.clear();
+    resetActiveJob();
     if (mAwaitingCommit) mAwaitingCommit->clear();
 }
 
@@ -98,6 +103,14 @@ void SnapshotStepper::discardRotation() {
     mAwaitingCommit.reset();
 }
 
+void SnapshotStepper::resetActiveJob() {
+    if (!mJob) return;
+    // Keep a started rotation eligible for retry, but discard all staged work.
+    bool const rotation = mJob->rotation;
+    *mJob          = Job{};
+    mJob->rotation = rotation;
+}
+
 SnapshotStepper::Result SnapshotStepper::stepInitial(Request const& request, SnapshotCaptureCallbacks const& cb) {
     selectWorld(request);
     if (!mJob || mJob->rotation) {
@@ -118,16 +131,21 @@ SnapshotStepper::stepRotation(Request const& request, bool finalPass, SnapshotCa
 
 SnapshotStepper::Result
 SnapshotStepper::step(Request const& request, bool finish, SnapshotCaptureCallbacks const& cb) try {
+    auto const deadline = std::chrono::steady_clock::now() + request.timeBudget;
     auto fail = [&](std::string reason) {
         mJob.reset();
         return outcome(Status::Failed, std::move(reason));
     };
+    auto notReady = [&](std::string reason) {
+        resetActiveJob();
+        return outcome(Status::NotReady, std::move(reason));
+    };
     if (!cb.isWorldReady || !cb.readLocalPose) return fail("Missing world readiness or pose callback");
-    if (!cb.isWorldReady()) return outcome(Status::NotReady, "World is not ready");
+    if (!cb.isWorldReady()) return notReady("World is not ready");
     auto pose = cb.readLocalPose();
     if (!pose || !pose->valid || !pose->hasPosition || !std::isfinite(pose->y) || !std::isfinite(pose->yaw)
         || !std::isfinite(pose->pitch) || !(std::abs(pose->x) <= 30000016.f && std::abs(pose->z) <= 30000016.f))
-        return outcome(Status::NotReady, "Live player pose is not ready");
+        return notReady("Live player pose is not ready");
     if (!cb.enumerateLoadedColumns || !cb.readDimensionProfile)
         return fail("Missing chunk enumeration or dimension callback");
     if (!cb.captureLocalPlayer) return fail("Missing local player callback");
@@ -135,49 +153,95 @@ SnapshotStepper::step(Request const& request, bool finish, SnapshotCaptureCallba
         return fail("Missing actor or column callback");
     auto&      job = *mJob;
     auto const dim = request.dimensionId;
-    auto const cx = chunkCoord(pose->x), cz = chunkCoord(pose->z);
-    auto       columns  = cb.enumerateLoadedColumns(dim, cx, cz);
-    auto       distance = [&](Key key) {
-        double dx = double(key.first) - cx, dz = double(key.second) - cz;
+    ++job.slices;
+    auto& columns = job.columns;
+    auto& ready   = job.ready;
+    auto distance = [&](Key key) {
+        double dx = double(key.first) - job.center.first, dz = double(key.second) - job.center.second;
         return dx * dx + dz * dz;
     };
-    std::ranges::sort(columns, [&](Key a, Key b) {
+    auto nearer = [&](Key a, Key b) {
         auto da = distance(a), db = distance(b);
         return da == db ? a < b : da < db;
-    });
-    columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
-    // Recheck membership and fingerprints on every slice, including the closing pass.
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
-    finish        = finish || ++job.slices >= 100;
-    unsigned captured{};
-    Cache    ready;
-    for (auto key : columns) {
-        auto [x, z] = key;
-        auto state  = cb.readColumnState(dim, x, z);
-        if (!state.ready()) {
-            markColumnDirty(dim, x, z);
-            continue;
-        }
-        auto cached = [&](Cache const& cache) -> std::shared_ptr<Column const> {
-            auto it = cache.find(key);
-            return it != cache.end() && it->second->fingerprint == state.fingerprint ? it->second : nullptr;
-        };
-        auto column = cached(job.staged);
-        if (!column) column = cached(mCommitted);
-        if (!column) {
-            if (!finish && captured && (captured >= 8 || std::chrono::steady_clock::now() >= deadline))
-                return outcome(Status::Pending);
-            auto data = cb.serializeColumn(dim, x, z);
-            if (!data || !data->validFor(dim, x, z))
-                return fail("Invalid serialized column (" + std::to_string(x) + ", " + std::to_string(z) + ")");
-            column = std::make_shared<Column>(Column{std::move(*data), state.fingerprint});
-            job.staged.insert_or_assign(key, column);
-            ++captured;
-        }
-        ready.emplace(key, std::move(column));
+    };
+    // A closing pass refreshes membership and fingerprints, reusing matching work from earlier slices.
+    Cache previous;
+    if (!job.columnsEnumerated || finish) {
+        previous.swap(ready);
+        job.center = {chunkCoord(pose->x), chunkCoord(pose->z)};
+        columns    = cb.enumerateLoadedColumns(dim, job.center.first, job.center.second);
+        std::ranges::sort(columns, nearer);
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        job.cursor            = 0;
+        job.columnsEnumerated = true;
+        job.dirtyQueue.clear();
+        job.dirtyQueued.clear();
     }
-    if (ready.empty() && request.pendingDimensionSnapshot && !finish)
-        return outcome(Status::NotReady, "Waiting for dimension terrain");
+    unsigned captured{};
+    bool     advanced{};
+    while (job.cursor < columns.size() || !job.dirtyQueue.empty() || (!finish && job.verifyCursor < columns.size())) {
+        bool const scanning  = job.cursor < columns.size();
+        bool const dirty     = !scanning && !job.dirtyQueue.empty();
+        bool const verifying = !scanning && !dirty;
+        if (verifying && job.rotation && job.slices == 1) return outcome(Status::Pending);
+        bool const atLimit = !finish && captured && captured >= request.maxColumnsPerSlice;
+        if (!finish && advanced && ((!verifying && atLimit) || std::chrono::steady_clock::now() >= deadline))
+            return outcome(Status::Pending);
+        auto const key = dirty ? job.dirtyQueue.front() : columns[scanning ? job.cursor : job.verifyCursor];
+        auto [x, z]    = key;
+        auto state     = cb.readColumnState(dim, x, z);
+        if (!state.ready()) {
+            mCommitted.erase(key);
+            ready.erase(key);
+        } else {
+            auto cached = [&](Cache const& cache) -> std::shared_ptr<Column const> {
+                auto it = cache.find(key);
+                return it != cache.end() && it->second->fingerprint == state.fingerprint ? it->second : nullptr;
+            };
+            // After the refresh cap, retain the staged copy and let live updates carry further edits.
+            if (verifying && (cached(ready) || job.dirtyRefreshes[key] >= kMaxDirtyRefreshesPerColumn)) {
+                ++job.verifyCursor;
+                advanced = true;
+                continue;
+            }
+            auto column = scanning ? cached(previous) : nullptr;
+            if (scanning && !column) column = cached(mCommitted);
+            if (!column) {
+                if (atLimit || (!finish && advanced && std::chrono::steady_clock::now() >= deadline))
+                    return outcome(Status::Pending);
+                auto data = cb.serializeColumn(dim, x, z);
+                if (!data || !data->validFor(dim, x, z))
+                    return fail("Invalid serialized column (" + std::to_string(x) + ", " + std::to_string(z) + ")");
+                column = std::make_shared<Column>(Column{std::move(*data), state.fingerprint});
+                ++captured;
+                if (verifying) ++job.dirtyRefreshes[key];
+            }
+            ready.insert_or_assign(key, std::move(column));
+            if (dirty) {
+                // Terrain observed after enumeration can introduce a new column.
+                auto pos = std::lower_bound(columns.begin(), columns.end(), key, nearer);
+                if (pos == columns.end() || *pos != key) {
+                    if (pos < columns.begin() + job.verifyCursor) ++job.verifyCursor;
+                    columns.insert(pos, key);
+                }
+            }
+        }
+        if (scanning) {
+            ++job.cursor;
+        } else if (dirty) {
+            // Count unloaded attempts too, so repeated notifications cannot stall verification.
+            ++job.dirtyRefreshes[key];
+            job.dirtyQueue.pop_front();
+            job.dirtyQueued.erase(key);
+            job.cursor = columns.size();
+        } else {
+            ++job.verifyCursor;
+        }
+        advanced = true;
+    }
+    if (ready.empty() && request.pendingDimensionSnapshot && !finish) {
+        return notReady("Waiting for dimension terrain");
+    }
     if (job.rotation && !finish && job.slices == 1) return outcome(Status::Pending);
     auto       profile = cb.readDimensionProfile(dim);
     auto const low = profile.bounds.minY, high = profile.bounds.maxY;
@@ -224,7 +288,8 @@ SnapshotStepper::step(Request const& request, bool finish, SnapshotCaptureCallba
         if (!column.persistentChunk.empty()) result.persistentChunks.push_back(column.persistentChunk);
     }
     // Preserve configuration sequences and remapped payloads from the session store.
-    result.configurationPackets = request.configurationPackets;
+    result.configurationPackets =
+        cb.readConfigurationPackets ? cb.readConfigurationPackets() : request.configurationPackets;
     auto supplement             = [&](uint16_t id, auto const& read) {
         if (!read || std::ranges::any_of(result.configurationPackets, [&](auto const& p) { return p.packetId == id; }))
             return;

@@ -159,8 +159,8 @@ private:
     void                    advanceDimensionTransitionTimeoutLocked(int tickDelta);
     RecordingSnapshotStatus tryWriteInitialSnapshotLocked();
     bool                    writeInitialSnapshotIfNeededLocked();
-    bool                    writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle);
-    void                    commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle);
+    bool                    writeSnapshotBundleLocked(RecordingSnapshotBundle&& bundle);
+    bool                    commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle);
     bool                    flushCaptureDeltaLocked(bool packetsOnly, LivePoseSample const* pinnedPose = nullptr);
     bool                    flushMemorySoundsLocked();
     void                    clearMemorySounds();

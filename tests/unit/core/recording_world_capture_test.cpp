@@ -14,6 +14,7 @@
 #include "testing/test_framework.h"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <zip.h>
@@ -23,6 +24,166 @@ namespace {
 namespace ids = protocol::PacketIds;
 namespace fake = game::fake;
 using Status = RecordingSnapshotStatus;
+
+struct SnapshotStepperTest : ::testing::Test {
+    SnapshotStepper          stepper;
+    WorldSnapshotStepRequest request;
+    SnapshotCaptureCallbacks callbacks;
+    int                      enumerations{}, count{6};
+    std::vector<int>         scanned, serialized;
+
+    void SetUp() override {
+        callbacks.isWorldReady = [] { return true; };
+        callbacks.readLocalPose = [] { return LivePoseSample{.valid = true, .hasPosition = true}; };
+        callbacks.readDimensionProfile = [](int dim) { return protocol::DimensionProfile{dim, "world", {-32, 192}}; };
+        callbacks.captureActorSpawns = [](int, auto const&) { return SnapshotCaptureCallbacks::Packets{}; };
+        callbacks.captureLocalPlayer = [](auto const&) { return std::string("player"); };
+        callbacks.enumerateLoadedColumns = [this](int, int, int) {
+            ++enumerations;
+            SnapshotCaptureCallbacks::Columns keys{{0, 0}};
+            for (int x = count - 1; x >= 0; --x) keys.emplace_back(x, 0);
+            return keys;
+        };
+        callbacks.readColumnState = [this](int, int x, int) {
+            scanned.push_back(x);
+            return ColumnState{.loaded = true, .fingerprint = 1};
+        };
+        callbacks.serializeColumn = [this](int, int x, int) {
+            serialized.push_back(x);
+            format::PersistentChunkColumn column;
+            column.chunkX = x;
+            column.biomesAndBorders = "biomes";
+            column.subChunks.emplace_back().allAir = true;
+            auto packets = protocol::encodePersistentChunkPackets(column);
+            return SerializedColumn{{ids::FullChunkData, packets.levelChunkPayload},
+                                    {{ids::SubChunkPacket, packets.subChunkPayload}}, {}};
+        };
+    }
+};
+
+TEST_F(SnapshotStepperTest, ResumesSortedColumnsBeyondOneHundredSlicesUntilExplicitFinish) {
+    count = 120;
+    request.maxColumnsPerSlice = 1;
+    request.timeBudget = std::chrono::seconds(10);
+    for (int i = 0; i < 105; ++i) {
+        auto result = stepper.stepInitial(request, callbacks);
+        ASSERT_EQ(result.status, Status::Pending) << result.error;
+        ASSERT_EQ(scanned.size(), static_cast<std::size_t>(i + 1));
+        EXPECT_EQ(scanned.back(), i);
+        EXPECT_EQ(serialized, scanned);
+        EXPECT_EQ(enumerations, 1);
+    }
+    ++count;
+    request.finishNow = true;
+    auto result = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(enumerations, 2);
+    EXPECT_EQ(result.levelChunkPackets.size(), 121u);
+    EXPECT_EQ(serialized.size(), 121u);
+}
+
+TEST_F(SnapshotStepperTest, BudgetsCacheHitsAndRevisitsDirtyColumnsWithoutRestarting) {
+    request.timeBudget = std::chrono::seconds(10);
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 1, 2, 3}));
+    auto initial = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(initial.status, Status::Ready) << initial.error;
+    stepper.notifyCommitted(initial);
+    scanned.clear();
+    serialized.clear();
+    request.timeBudget = std::chrono::milliseconds::zero();
+    ASSERT_TRUE(stepper.beginRotation(request));
+    for (int i = 0; i < count; ++i) {
+        ASSERT_EQ(stepper.stepRotation(request, false, callbacks).status, Status::Pending);
+        if (!i) {
+            stepper.markColumnDirty(0, 0, 0);
+            stepper.markColumnDirty(0, 0, 0);
+            stepper.markColumnDirty(1, 2, 0);
+        }
+        ASSERT_EQ(scanned.size(), static_cast<std::size_t>(i + 1));
+        EXPECT_EQ(scanned.back(), i);
+        EXPECT_TRUE(serialized.empty());
+    }
+    ASSERT_EQ(stepper.stepRotation(request, false, callbacks).status, Status::Pending);
+    EXPECT_EQ(serialized, std::vector<int>{0});
+    scanned.clear();
+    for (int i = 0; i < count - 1; ++i) {
+        ASSERT_EQ(stepper.stepRotation(request, false, callbacks).status, Status::Pending);
+        ASSERT_EQ(scanned.size(), static_cast<std::size_t>(i + 1));
+        EXPECT_EQ(scanned.back(), i);
+    }
+    auto result = stepper.stepRotation(request, false, callbacks);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(enumerations, 2);
+    EXPECT_EQ(serialized, std::vector<int>{0});
+    EXPECT_EQ(result.levelChunkPackets.size(), 6u);
+}
+
+TEST_F(SnapshotStepperTest, VerifiesUnloadedChangedAndNewlyReadyColumnsWithoutNotifications) {
+    count = 4;
+    request.timeBudget = std::chrono::seconds(10);
+    request.maxColumnsPerSlice = 1;
+    bool changed = false;
+    callbacks.readColumnState = [&](int, int x, int) {
+        if (x == (changed ? 0 : 1)) return ColumnState{};
+        return ColumnState{.loaded = true, .fingerprint = changed && x == 2 ? 2 : 1};
+    };
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    ASSERT_EQ(serialized, (std::vector<int>{0, 2}));
+    changed = true;
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 2, 3}));
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 2, 3, 1}));
+    auto result = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(result.levelChunkPackets.size(), 3u);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 2, 3, 1, 2}));
+    stepper.notifyCommitted(result);
+    serialized.clear();
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Ready);
+    EXPECT_TRUE(serialized.empty());
+}
+
+TEST_F(SnapshotStepperTest, NotReadyDiscardsStagedColumnsAndQueuedRefreshes) {
+    request.timeBudget = std::chrono::seconds(10);
+    request.maxColumnsPerSlice = 1;
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    stepper.markColumnDirty(0, 5, 0);
+    callbacks.isWorldReady = [] { return false; };
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::NotReady);
+    callbacks.isWorldReady = [] { return true; };
+    callbacks.enumerateLoadedColumns = [this](int, int, int) {
+        ++enumerations;
+        return SnapshotCaptureCallbacks::Columns{{7, 0}};
+    };
+    auto result = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(enumerations, 2);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 7}));
+    EXPECT_EQ(result.levelChunkPackets.size(), 1u);
+}
+
+TEST_F(SnapshotStepperTest, ContinuouslyDirtyColumnsTakeTurnsAndFinishWithinRefreshLimit) {
+    count = 3;
+    request.timeBudget = std::chrono::seconds(10);
+    request.maxColumnsPerSlice = 1;
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Pending);
+    ASSERT_EQ(serialized, (std::vector<int>{0, 1}));
+    WorldSnapshotStepResult result;
+    for (int slice = 0; slice < 5; ++slice) {
+        stepper.markColumnDirty(0, 0, 0);
+        stepper.markColumnDirty(0, 1, 0);
+        result = stepper.stepInitial(request, callbacks);
+        ASSERT_EQ(result.status, slice == 4 ? Status::Ready : Status::Pending) << result.error;
+        EXPECT_EQ(serialized.size(), static_cast<std::size_t>(slice + 3));
+    }
+    EXPECT_EQ(serialized, (std::vector<int>{0, 1, 2, 0, 1, 0, 1}));
+    EXPECT_EQ(result.levelChunkPackets.size(), 3u);
+    EXPECT_EQ(enumerations, 1);
+}
 
 struct WorldCaptureTest : ::testing::Test {
     fake::ScopedFakeContext ctx;
@@ -100,12 +261,13 @@ struct WorldCaptureTest : ::testing::Test {
         EXPECT_TRUE(sawRain);
         EXPECT_TRUE(sawThunder);
     }
-    void addColumn() {
+    void addColumn(int x = 0) {
         format::PersistentChunkColumn column;
+        column.chunkX = x;
         column.biomesAndBorders = "biomes";
         column.subChunks.emplace_back().allAir = true;
         auto packets = protocol::encodePersistentChunkPackets(column);
-        auto& col = inputs.columns[{0,0}];
+        auto& col = inputs.columns[{x,0}];
         col.state.fingerprint=1;
         col.data.level={ids::FullChunkData,packets.levelChunkPayload};
         col.data.subs={{ids::SubChunkPacket,packets.subChunkPayload}};
@@ -176,6 +338,29 @@ TEST_F(WorldCaptureTest, WaitsForLoadingAndDimensionAckBeforeRequestingSnapshot)
     EXPECT_EQ(capture.currentLocalPlayerRuntimeId(),123);
     EXPECT_EQ(capture.currentDimension().minHeight,-32);
     EXPECT_EQ(capture.currentDimension().maxHeight,192);
+}
+
+TEST_F(WorldCaptureTest, ReenumeratesColumnsAfterLoadingInterruptsInitialSnapshot) {
+    start();
+    for (int x = 0; x < 5; ++x) addColumn(x);
+    ASSERT_EQ(capture.stepInitialSnapshot(false, false).status, Status::Pending);
+    ASSERT_GT(std::ranges::count(fake::traceSnapshot(ctx), "serializeColumn"), 0);
+
+    session.loadingScreenVisible = true;
+    fake::setSessionState(ctx, session);
+    ASSERT_EQ(capture.stepInitialSnapshot(false, false).status, Status::NotReady);
+
+    inputs.columns.clear();
+    addColumn(7);
+    session.loadingScreenVisible = false;
+    fake::setSessionState(ctx, session);
+    fake::clearTrace(ctx);
+    auto result = capture.stepInitialSnapshot(false, false);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "enumerateLoadedColumns"), 1);
+    if (result.status == Status::Pending) result = capture.stepInitialSnapshot(false, false);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    ASSERT_EQ(result.levelChunkPackets.size(), 1u);
+    EXPECT_EQ(result.levelChunkPackets.front().payload, inputs.columns.begin()->second.data.level.payload);
 }
 
 TEST_F(WorldCaptureTest, CachesIdleAndPausedPacketsAndForwardsCaptureControls) {
@@ -262,6 +447,66 @@ TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
     EXPECT_EQ(capture.stepRotationSnapshot(true).status,Status::Ready);
     EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx),"serializeColumn"),0);
+}
+
+TEST_F(WorldCaptureTest, CountsUnresolvedSeedOnlyWhenDimensionTerrainIsReady) {
+    start();
+    capture.onPassiveObservedPacket(ids::PlayerSkin, "unresolved");
+    ASSERT_EQ(capture.stepInitialSnapshot(false, true).status, Status::NotReady);
+    EXPECT_EQ(capture.sensitivePacketStats().droppedUnresolvedCount, 0u);
+    addColumn();
+    auto result = capture.stepInitialSnapshot(false, true);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(capture.sensitivePacketStats().droppedUnresolvedCount, 1u);
+}
+
+TEST_F(WorldCaptureTest, PassiveSeedSkipsCachedTerrainAndRemapsOnlyAtSnapshotCompletion) {
+    start();
+    addColumn();
+    auto const& data = inputs.columns.begin()->second.data;
+    PassiveWorldCache cache;
+    cache.observePacket(ids::FullChunkData, data.level.payload);
+    cache.observePacket(ids::SubChunkPacket, data.subs.front().payload);
+    cache.observePacket(ids::SetTime, protocol::encodeSetTime(1200));
+    ASSERT_EQ(cache.collectSnapshot().chunkPackets.size(), 2u);
+    auto seed = cache.collectSnapshot({}, 0, {}, {}, false);
+    EXPECT_TRUE(seed.chunkPackets.empty());
+    EXPECT_EQ(seed.fullChunkCount, 0u);
+    EXPECT_EQ(seed.subChunkCount, 0u);
+    ASSERT_EQ(seed.snapshotGamePackets.size(), 1u);
+    EXPECT_EQ(seed.snapshotGamePackets.front().packetId, ids::SetTime);
+
+    session.localPlayerUuid = std::array<uint8_t, 16>{7};
+    fake::setSessionState(ctx, session);
+    int remaps{};
+    inputs.nativeRemap = [&](uint16_t, std::string_view bytes, auto const&, auto) {
+        ++remaps;
+        return protocol::LocalPlayerRemapResult{protocol::LocalPlayerRemapStatus::Remapped, std::string(bytes) + "!"};
+    };
+    fake::setRecordingInputs(ctx, inputs);
+    capture.onPassiveObservedPacket(ids::FullChunkData, data.level.payload);
+    capture.onPassiveObservedPacket(ids::SubChunkPacket, data.subs.front().payload);
+    capture.onPassiveObservedPacket(ids::ItemRegistryPacket, inputs.itemRegistry);
+    capture.onPassiveObservedPacket(ids::PlayerList, "list");
+    capture.onPassiveObservedPacket(ids::PlayerSkin, "skin");
+    capture.onPassiveObservedPacket(ids::PlayerSkin, "invalid", 99u);
+    ASSERT_TRUE(capture.beginRotationSnapshot(&error)) << error;
+    EXPECT_EQ(remaps, 0);
+    ASSERT_EQ(capture.stepRotationSnapshot(false).status, Status::Pending);
+    EXPECT_EQ(remaps, 0);
+    EXPECT_EQ(capture.sensitivePacketStats().droppedFailedCount, 0u);
+    capture.onPassiveObservedPacket(ids::SetTime, protocol::encodeSetTime(9000));
+    auto result = capture.stepRotationSnapshot(false);
+    ASSERT_EQ(result.status, Status::Ready) << result.error;
+    EXPECT_EQ(remaps, 2);
+    EXPECT_EQ(capture.sensitivePacketStats().droppedFailedCount, 1u);
+    EXPECT_EQ(result.levelChunkPackets.size(), 1u);
+    EXPECT_EQ(result.subChunkPackets.size(), 1u);
+    ASSERT_EQ(result.configurationPackets.size(), 1u);
+    EXPECT_EQ(result.configurationPackets.front().payload, inputs.itemRegistry);
+    EXPECT_EQ(std::ranges::count(result.entityPackets, "list!", &format::SerializedPacket::payload), 1);
+    EXPECT_EQ(std::ranges::count(result.entityPackets, "skin!", &format::SerializedPacket::payload), 1);
+    expectWorldState(result, 9000, 0, 0);
 }
 
 TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPass) {

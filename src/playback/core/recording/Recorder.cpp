@@ -1257,8 +1257,8 @@ void Recorder::endTickLocked(bool close, int tickDelta) {
 
     bool                   dimensionChanged = false;
     RecordingDimensionInfo currentDim{};
+    if (close || mRecordingDimension) currentDim = mCapture.currentDimension();
     if (mRecordingDimension.has_value()) {
-        currentDim = mCapture.currentDimension();
         if (!currentDim.valid) {
             discardLocalViewFrames();
             if (close) {
@@ -1403,6 +1403,8 @@ void Recorder::endTickLocked(bool close, int tickDelta) {
         advanceDimensionTransitionTimeoutLocked(tickDelta);
     }
 
+    // The dimension read requires a live world on the game thread. Exit can arrive after teardown.
+    if (close && currentDim.valid) mCapture.drainTerrain(/*finish=*/true);
     advanceLogicalTicksLocked(close, tickDelta);
 }
 
@@ -1483,10 +1485,9 @@ void Recorder::advanceLogicalTicksLocked(bool close, int tickDelta) {
                         }
                     }
                     if (!writeTickBoundaryLocked() || !finishCurrentChunkLocked(false)
-                        || !writeSnapshotBundleLocked(rotationBundle)) {
+                        || !commitChunkSnapshotLocked(std::move(rotationBundle))) {
                         return;
                     }
-                    commitChunkSnapshotLocked(std::move(rotationBundle));
                     continue;
                 }
                 if (!handleRotationNotReady()) {
@@ -1544,10 +1545,9 @@ RecordingSnapshotStatus Recorder::tryWriteInitialSnapshotLocked() {
         mPendingDimensionSnapshot      = false;
     }
 
-    if (!writeSnapshotBundleLocked(bundle)) {
+    if (!commitChunkSnapshotLocked(std::move(bundle))) {
         return RecordingSnapshotStatus::Failed;
     }
-    commitChunkSnapshotLocked(std::move(bundle));
     return RecordingSnapshotStatus::Ready;
 }
 
@@ -1555,14 +1555,14 @@ bool Recorder::writeInitialSnapshotIfNeededLocked() {
     return tryWriteInitialSnapshotLocked() == RecordingSnapshotStatus::Ready;
 }
 
-bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) {
+bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle&& bundle) {
     if (!mArchiveWriter) {
         failRecordingLocked("Replay saver is not initialized while writing a snapshot");
         return false;
     }
 
-    core::format::PlaybackSnapshotContext context = bundle.context;
-    context.degradedDimensionRange = bundle.context.degradedDimensionRange || bundle.degradedDimensionRange;
+    auto& context = bundle.context;
+    context.degradedDimensionRange = context.degradedDimensionRange || bundle.degradedDimensionRange;
     context.cameraOffsetX          = finiteOrZero(context.cameraOffsetX);
     context.cameraOffsetY          = finiteOrZero(context.cameraOffsetY);
     context.cameraOffsetZ          = finiteOrZero(context.cameraOffsetZ);
@@ -1573,7 +1573,7 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
     context.viewYaw                = finiteOrZero(context.viewYaw);
     context.viewPitch              = finiteOrZero(context.viewPitch);
 
-    if (!mArchiveWriter->submit([context](core::format::PlaybackChunkWriter& writer) {
+    if (!mArchiveWriter->submit([context = std::move(context)](core::format::PlaybackChunkWriter& writer) {
             writer.startSnapshot();
             writer.writeSnapshotContext(context);
         })) {
@@ -1582,7 +1582,7 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
     }
 
     if (!bundle.configurationPackets.empty()) {
-        if (!mArchiveWriter->writeConfigurationPackets(bundle.configurationPackets)) {
+        if (!mArchiveWriter->writeConfigurationPackets(std::move(bundle.configurationPackets))) {
             failRecordingLocked(
                 mArchiveWriter->error().value_or("Unable to queue replay snapshot configuration packets")
             );
@@ -1594,9 +1594,7 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
         failRecordingLocked("Recorded local player snapshot data is unavailable");
         return false;
     }
-    std::string createPlayerPayload = *bundle.localPlayerPayload;
-
-    if (!mArchiveWriter->submit([payload = std::move(createPlayerPayload)](core::format::PlaybackChunkWriter& writer) {
+    if (!mArchiveWriter->submit([payload = std::move(*bundle.localPlayerPayload)](auto& writer) {
             writer.writeCreateLocalPlayer(payload);
         })) {
         failRecordingLocked(mArchiveWriter->error().value_or("Unable to queue the recorded local player snapshot"));
@@ -1604,19 +1602,18 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
     }
 
     if (!bundle.persistentChunks.empty()) {
-        bool const queued = mArchiveWriter->writePersistentChunks(bundle.persistentChunks);
+        bool const queued = mArchiveWriter->writePersistentChunks(std::move(bundle.persistentChunks));
         if (!queued) {
             failRecordingLocked(mArchiveWriter->error().value_or("Unable to queue replay snapshot persistent chunks"));
             return false;
         }
     }
 
-    std::vector<core::format::SerializedPacket> gamePackets;
-    gamePackets.reserve(bundle.levelChunkPackets.size() + bundle.subChunkPackets.size() + bundle.entityPackets.size());
-    auto appendPackets = [&gamePackets](auto const& src) {
-        gamePackets.insert(gamePackets.end(), src.begin(), src.end());
+    auto gamePackets = std::move(bundle.levelChunkPackets);
+    gamePackets.reserve(gamePackets.size() + bundle.subChunkPackets.size() + bundle.entityPackets.size());
+    auto appendPackets = [&gamePackets](auto& src) {
+        gamePackets.insert(gamePackets.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
     };
-    appendPackets(bundle.levelChunkPackets);
     appendPackets(bundle.subChunkPackets);
     appendPackets(bundle.entityPackets);
 
@@ -1660,31 +1657,43 @@ bool Recorder::writeSnapshotBundleLocked(RecordingSnapshotBundle const& bundle) 
     return true;
 }
 
-void Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
-    mRecordedWorldDefaultGameType = 0;
+bool Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
+    int32_t worldDefaultGameType = 0;
     for (auto const& packet : bundle.configurationPackets) {
         if (packet.packetId != protocol::PacketIds::StartGame) continue;
         if (auto const start = protocol::parseStartGameIdentity(packet.payload))
-            mRecordedWorldDefaultGameType = protocol::resolvePlayerGameType(start->gameType);
+            worldDefaultGameType = protocol::resolvePlayerGameType(start->gameType);
     }
     // Use the mode captured with the spawn, even if the live player has changed mode since then.
-    mLastRecordedGameType = mRecordedWorldDefaultGameType;
+    int32_t recordedGameType = worldDefaultGameType;
     for (auto const& packet : bundle.entityPackets) {
         if (packet.packetId != protocol::PacketIds::UpdatePlayerGameType) continue;
         int64_t    target{};
         auto const mode = protocol::extractUpdatePlayerGameType(packet.payload, &target);
-        if (mode && target == protocol::kRecordedPlayerUniqueId) mLastRecordedGameType = *mode;
+        if (mode && target == protocol::kRecordedPlayerUniqueId) recordedGameType = *mode;
     }
+    // The deferred commit only needs the snapshot identity once the writer owns the payloads.
+    auto const generation  = bundle.generation;
+    auto const status      = bundle.status;
+    auto const dimensionId = bundle.dimensionId;
+    if (!writeSnapshotBundleLocked(std::move(bundle))) return false;
+
+    mRecordedWorldDefaultGameType = worldDefaultGameType;
+    mLastRecordedGameType         = recordedGameType;
     mNeedsInitialSnapshot.store(false, std::memory_order_release);
     mHasOpenChunk.store(true, std::memory_order_release);
     mOpenChunkHasData = true;
     mSnapshotFailure.clear();
     if (!mRecordingDimension.has_value()) {
-        mRecordingDimension = bundle.dimensionId;
+        mRecordingDimension = dimensionId;
     }
-    mSnapshotGuard = game::client::sessionState(mContext).guard;
-    mAwaitingCommit.emplace(std::move(bundle));
+    mSnapshotGuard      = game::client::sessionState(mContext).guard;
+    auto& pending       = mAwaitingCommit.emplace();
+    pending.generation  = generation;
+    pending.status      = status;
+    pending.dimensionId = dimensionId;
     pollSnapshotCommitLocked();
+    return true;
 }
 void Recorder::pollSnapshotCommitLocked() {
     if (!mAwaitingCommit || !mSnapshotWritten->load(std::memory_order_acquire)) return;

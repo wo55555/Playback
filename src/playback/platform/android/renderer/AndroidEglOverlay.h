@@ -38,7 +38,12 @@ public:
     void                requestReplayThumbnailCapture() override;
     void                requestReplayThumbnailCapture(uint64_t sessionId) override;
     void                cancelReplayThumbnailCapture(uint64_t sessionId) override;
-    [[nodiscard]] bool  requestThumbnailRgba(uint64_t frameIndex, std::function<void(game::FrameCaptureReceipt)> done);
+    [[nodiscard]] bool requestThumbnailRgba(
+        uint64_t                                       frameIndex,
+        std::function<void(game::FrameCaptureReceipt)> done,
+        uint32_t                                       targetWidth  = 0,
+        uint32_t                                       targetHeight = 0
+    );
     [[nodiscard]] bool  saveReplayThumbnail(std::filesystem::path const& output) override;
     [[nodiscard]] bool  saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) override;
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
@@ -148,6 +153,10 @@ private:
     void                   serviceCaptureRequest(int width, int height, bool beforeUiStage);
     void                   servicePendingThumbnail(int width, int height);
     void                   serviceThumbnailRgba(int width, int height);
+    template <typename Byte>
+    [[nodiscard]] bool readThumbnailRgba(
+        unsigned int fbo, int& width, int& height, uint32_t targetWidth, uint32_t targetHeight, std::vector<Byte>& rgba
+    );
     [[nodiscard]] bool     makeThumbnailCacheRoom(uint64_t bytesNeeded);
     void                   clearThumbnailTextures(bool deleteGlObjects);
 
@@ -209,6 +218,7 @@ private:
     unsigned int                          mExportOffscreenDepthRbo{0};
     int                                   mExportOffscreenW{0};
     int                                   mExportOffscreenH{0};
+    std::atomic<uint64_t>                 mThumbnailContextGeneration{1};
     std::chrono::steady_clock::time_point mLastFrameTime{};
     ImGuiStyle                            mBaseStyle{};
     bool                                  mHasBaseStyle{false};
@@ -240,6 +250,8 @@ private:
     std::mutex                                     mThumbnailCaptureMutex;
     std::function<void(game::FrameCaptureReceipt)> mThumbnailCompletion;
     uint64_t                                       mThumbnailFrameIndex{};
+    uint32_t                                       mThumbnailTargetWidth{};
+    uint32_t                                       mThumbnailTargetHeight{};
     uint64_t                                       mThumbnailGeneration{};
     uint64_t                                       mThumbnailRequestedSessionId{0};
     uint64_t                                       mThumbnailCapturedSessionId{0};

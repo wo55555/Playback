@@ -97,18 +97,50 @@ TerrainCaptureOutput TerrainReconstruction::handleTerrainCapturePacket(uint16_t 
     return {Disposition::DeferredForReconstruction, {}, {}};
 }
 
-TerrainCaptureOutput
-TerrainReconstruction::drainReconstructed(int32_t activeDimensionId, TerrainReconstructCallbacks const& callbacks) {
+TerrainCaptureOutput TerrainReconstruction::drainReconstructed(
+    int32_t                             activeDimensionId,
+    TerrainReconstructCallbacks const&  callbacks,
+    bool                                finish,
+    std::chrono::steady_clock::duration timeBudget,
+    std::size_t                         maxReconstructedPerTick,
+    std::size_t                         maxInspectedPerTick
+) {
+    auto const deadline = std::chrono::steady_clock::now() + timeBudget;
     mFailure.clear();
     TerrainCaptureOutput out;
-    for (auto it = mPending.begin(); it != mPending.end();) {
-        auto const& [dim, x, z] = it->first;
-        if (dim != activeDimensionId || mTarget == dim) {
-            ++it;
+    if (mDrainCursor && std::get<0>(*mDrainCursor) != activeDimensionId) mDrainCursor.reset();
+    if (mTarget == activeDimensionId) return out;
+
+    // The dimension prefix lets us skip inactive queues even when they are large.
+    Key const first{activeDimensionId, INT32_MIN, INT32_MIN};
+    auto const anchor = mDrainCursor.value_or(first);
+    mDrainCursor.reset();
+    auto        it            = mPending.lower_bound(anchor);
+    bool        wrapped       = false;
+    std::size_t inspected     = 0;
+    std::size_t reconstructed = 0;
+    for (;;) {
+        if (it == mPending.end() || std::get<0>(it->first) != activeDimensionId) {
+            if (wrapped || anchor == first) break;
+            wrapped = true;
+            it      = mPending.lower_bound(first);
             continue;
         }
+        // Compare keys because the starting column may already have been erased.
+        if (wrapped && it->first >= anchor) break;
+        if (!finish && inspected > 0
+            && ((reconstructed > 0 && reconstructed >= maxReconstructedPerTick) || inspected >= maxInspectedPerTick
+                || std::chrono::steady_clock::now() >= deadline)) {
+            mDrainCursor    = it->first;
+            out.disposition = Disposition::DeferredForReconstruction;
+            break;
+        }
+        ++inspected;
+        auto const& [dim, x, z] = it->first;
         auto status = reconstruct(it->first, callbacks, out);
-        if (status != Capture::Ready) {
+        if (status == Capture::Ready) {
+            ++reconstructed;
+        } else {
             if (status == Capture::Missing && ++it->second < kMaxDeferRetries) {
                 out.disposition = Disposition::DeferredForReconstruction;
                 ++it;
@@ -127,6 +159,7 @@ TerrainReconstruction::drainReconstructed(int32_t activeDimensionId, TerrainReco
 }
 
 void TerrainReconstruction::stageDimensionTransition(int32_t targetDim) {
+    mDrainCursor.reset();
     if (mTarget != targetDim) mStaged.clear();
     mTarget = targetDim;
 }
@@ -138,6 +171,7 @@ void TerrainReconstruction::commitDimensionTransition(int32_t confirmedDim) {
 }
 
 void TerrainReconstruction::abortDimensionStaging() {
+    mDrainCursor.reset();
     mTarget.reset();
     mStaged.clear();
 }

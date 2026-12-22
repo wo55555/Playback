@@ -988,13 +988,17 @@ void WorldCapture::observeColumns(uint16_t id, std::string_view payload) {
     }
 }
 
-void WorldCapture::drainTerrain() {
+void WorldCapture::drainTerrain(bool finish) {
     if (!mTerrain.pendingCount()) return;
     auto guard = game::client::sessionState(mContext).guard;
     if (!guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
     CaptureError error;
     if (!mPersistent) mPersistent = refreshCapabilities().persistentChunks.available;
-    auto ready = mTerrain.drainReconstructed(guard.dimensionId, columnCallbacks(mContext, guard, mPersistent, error));
+    auto ready = mTerrain.drainReconstructed(
+        guard.dimensionId,
+        columnCallbacks(mContext, guard, mPersistent, error),
+        finish
+    );
     if (error.first && !error.transient()) mFailure = error.message();
     else if (ready.disposition == TerrainCaptureDisposition::Failed) mFailure = mTerrain.lastFailure();
     if (ready.packets.empty()) return;
@@ -1029,7 +1033,7 @@ WorldCapture::sampleCamera(game::WorldGuard guard, LivePoseSample const* pin, bo
 }
 
 WorldSnapshotStepRequest
-WorldCapture::makeSnapshotRequest(game::SessionState const& state, bool finishNow, bool pending, Packets* passive) {
+WorldCapture::makeSnapshotRequest(game::SessionState const& state, bool finishNow, bool pending) {
     auto const               guard = state.guard;
     WorldSnapshotStepRequest request;
     request.dimensionId              = guard.dimensionId;
@@ -1040,13 +1044,6 @@ WorldCapture::makeSnapshotRequest(game::SessionState const& state, bool finishNo
     syncWorldSessionLocked(guard);
     request.session   = mActiveSessionIdentity;
     request.remapSpec = buildLocalPlayerRemapSpecLocked(state);
-    auto seed = mPassiveCache.collectSnapshot(
-        request.remapSpec, guard.dimensionId, activeTargetUuidLocked(), nativeRemap(mContext)
-    );
-    mSnapshotDroppedUnresolved   += seed.droppedUnresolvedSnapshotPackets;
-    mSnapshotDroppedFailed       += seed.droppedFailedSnapshotPackets;
-    request.configurationPackets  = std::move(seed.configurationPackets);
-    if (passive) *passive = std::move(seed.snapshotGamePackets);
     return request;
 }
 
@@ -1076,11 +1073,12 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     WorldSnapshotStepResult result;
     if (!session.inWorld || !guard.sessionId || session.loadingScreenVisible || session.waitingForDimensionAck
         || !session.playerAvailable || !session.clientAvailable || !session.readyToRender || guard.dimensionId < 0) {
+        mSnapshots.resetActiveJob();
         result.error = "Waiting for the player, dimension and renderer";
         return result;
     }
-    Packets                  passive;
-    auto                     request = makeSnapshotRequest(session, finishNow, pending, &passive);
+    PassiveWorldSnapshot seed;
+    auto                 request = makeSnapshotRequest(session, finishNow, pending);
     {
         std::lock_guard lock(mMutex);
         auto const&     start = mPassiveCache.startGameIdentity();
@@ -1097,6 +1095,13 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     cb.readDimensionProfile = [&ctx, guard, &error](int32_t d) {
         if (!error.matches(guard, d)) return protocol::DimensionProfile{};
         return error.read(game::world::readDimensionProfile(ctx, guard));
+    };
+    cb.readConfigurationPackets = [this, &seed, &request] {
+        std::lock_guard lock(mMutex);
+        seed = mPassiveCache.collectSnapshot(
+            request.remapSpec, request.dimensionId, activeTargetUuidLocked(), nativeRemap(mContext), false
+        );
+        return std::move(seed.configurationPackets);
     };
     cb.synthesizeItemRegistry = [&ctx, guard, &error]() -> std::optional<std::string> {
         auto bytes = error.read(game::world::serializeItemRegistry(ctx, guard));
@@ -1168,6 +1173,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         return payload;
     };
     result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);
+    auto& passive = seed.snapshotGamePackets;
     if (result.status == Status::Ready && !error.first) {
         auto const sample = error.read(game::world::sampleWorld(ctx, guard));
         if (!error.first) appendWorldState(passive, sample);
@@ -1182,6 +1188,8 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         if (rotation && error.transient()) mSnapshots.beginRotation(request);
     } else if (result.status == Status::Ready) {
         std::lock_guard lock(mMutex);
+        mSnapshotDroppedUnresolved += seed.droppedUnresolvedSnapshotPackets;
+        mSnapshotDroppedFailed     += seed.droppedFailedSnapshotPackets;
         if (!rotation) {
             mKnownActorKeys.clear();
             for (auto const& actor : batch.actors)

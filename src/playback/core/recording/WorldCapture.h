@@ -86,7 +86,7 @@ public:
     [[nodiscard]] WorldSnapshotStepResult stepInitialSnapshot(bool finishNow, bool pendingDimensionSnapshot);
     [[nodiscard]] bool                    beginRotationSnapshot(std::string* error);
     [[nodiscard]] WorldSnapshotStepResult stepRotationSnapshot(bool finalPass);
-    void                                  drainTerrain();
+    void                                  drainTerrain(bool finish = false);
     [[nodiscard]] std::optional<int32_t>  extractPacketDimension(uint16_t packetId, std::string_view payload) const;
     void                                  beginDimensionTransitionStaging(int32_t targetDimensionId);
     void                                  abortDimensionTransitionStaging();
@@ -108,9 +108,8 @@ private:
     void                     finishRecording(bool aborted);
     WorldSnapshotStepRequest makeSnapshotRequest(
         game::SessionState const&,
-        bool                               finishNow,
-        bool                               pendingDimensionSnapshot,
-        SnapshotCaptureCallbacks::Packets* passive = nullptr
+        bool finishNow,
+        bool pendingDimensionSnapshot
     );
     WorldSnapshotStepResult              stepSnapshot(bool rotation, bool finishNow, bool pendingDimensionSnapshot);
     std::optional<RecordingCameraSample> sampleCamera(game::WorldGuard, LivePoseSample const*, bool snapshot);
