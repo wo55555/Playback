@@ -98,7 +98,7 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
     testing::makeReadyReplayWorld(runtime.ctx);
     PacketStreamer streamer(runtime.ctx);
     streamer.beginExternalStream();
-    auto const addPlayer = [&](uint8_t tag, bool listed, bool local) {
+    auto const preparePlayer = [&](uint8_t tag, bool listed) {
         protocol::MinimalAddPlayerSpec player{};
         player.uuid[0]   = tag;
         player.name      = "Player" + std::to_string(tag);
@@ -114,17 +114,37 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
             writer.writeGamePacket(protocol::PacketIds::PlayerList, list.view());
             streamer.enqueueTrackedPacket(protocol::PacketIds::PlayerList, list.view(), false, false, false);
         }
+        return player;
+    };
+    auto const addPlayer = [&](protocol::MinimalAddPlayerSpec const& player, bool local) {
         auto const payload = protocol::encodeMinimalAddPlayer(player);
         if (local) writer.writeCreateLocalPlayer(payload);
         else writer.writeGamePacket(protocol::PacketIds::AddPlayer, payload);
         streamer.enqueueTrackedPacket(protocol::PacketIds::AddPlayer, payload, false, local, false);
         return protocol::formatUuidString(player.uuid);
     };
-    auto const listed   = addPlayer(1, true, false);
-    auto const fallback = addPlayer(2, false, false);
-    auto const local    = addPlayer(3, true, true);
-    streamer.dispatchInjectBatch(true);
-    while (game::fake::runNextTask(runtime.ctx)) {}
+    auto const listedPlayer = preparePlayer(1, true);
+    auto const localPlayer  = preparePlayer(3, true);
+    auto const listed       = addPlayer(listedPlayer, false);
+    auto const fallback     = addPlayer(preparePlayer(2, false), false);
+    auto const local        = addPlayer(localPlayer, true);
+    for (int batch = 0; batch < 2 && !streamer.isSettled(); ++batch) {
+        streamer.dispatchInjectBatch(true);
+        while (game::fake::runNextTask(runtime.ctx)) {}
+        auto const sent = game::fake::traceSentPackets(runtime.ctx);
+        if (batch == 0) {
+            ASSERT_EQ(sent.size(), 2u);
+            EXPECT_EQ(sent[0].packetId, protocol::PacketIds::PlayerList);
+            EXPECT_EQ(sent[1].packetId, protocol::PacketIds::PlayerList);
+            ASSERT_FALSE(streamer.isSettled());
+        } else {
+            ASSERT_EQ(sent.size(), 5u);
+            for (std::size_t i = 2; i < sent.size(); ++i) {
+                EXPECT_EQ(sent[i].packetId, protocol::PacketIds::AddPlayer);
+            }
+        }
+    }
+    ASSERT_TRUE(streamer.isSettled());
     ASSERT_EQ(streamer.injectedOkCount(), 5u);
     writer.endSnapshot();
     writer.writeNextTick();

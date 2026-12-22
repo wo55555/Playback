@@ -242,6 +242,7 @@ private:
     float                                                              mFallbackSubChunkWaitSec{0.0f};
     std::size_t                                                        mDeferredSnapshotSubChunkCount{0};
     bool                                                               mSnapshotLevelChunksDone{false};
+    bool                                                               mPlayerSkinBatchPending{false};
     bool                                                               mSnapshotOrSeekPrimed{false};
     bool                                                               mInitialSnapshotQueued{false};
     bool                                                               mPhase1DoneLogged{false};

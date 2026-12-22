@@ -26,6 +26,7 @@
 #include "mc/entity/components/MovementWasCorrectedComponent.h"
 #include "mc/entity/components/RenderPositionComponent.h"
 #include "mc/platform/UUID.h"
+#include "mc/world/actor/BuiltInActorComponents.h"
 #include "mc/world/actor/player/SerializedSkinRef.h"
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/dimension/Dimension.h"
@@ -262,38 +263,62 @@ bool cameraWrite(Context& c, CameraPose const& pose) {
     }
     return true;
 }
-void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
-    auto hud  = std::make_shared<FollowedHudMirror>();
-    auto skin = std::make_shared<SerializedSkinRef>();
-    if (state.mirrorSkin) *skin = observer.getSkin();
-    if (state.mirrorHud) {
-        hud->savedSelected = observer.getSelectedItemSlot();
-        for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
-        for (size_t i = 0; i < 4; ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
-        hud->savedOffhand = observer.getOffhandSlot();
-        for (auto* attr : hudAttributes())
-            if (auto value = readHudAttribute(observer, *attr)) hud->savedAttributes.push_back(*value);
-    }
-    c.undoMirror = [hud, skin, state](LocalPlayer& p) {
-        if (state.mirrorSkin) {
+float entityEyeHeight(Actor const& actor) {
+    float const eye = actor.getEyePos().y - actor.getPosition().y;
+    if (std::isfinite(eye) && eye > 0.05f && eye < 64.0f) return eye;
+    auto const& box    = actor.getAABB();
+    float const height = box.max.y - box.min.y;
+    return std::isfinite(height) && height > 0.0f ? height * 0.85f : 0.0f;
+}
+
+struct MirrorRestore {
+    int64_t                            subjectId;
+    std::shared_ptr<FollowedHudMirror> hud;
+    std::shared_ptr<SerializedSkinRef> skin;
+
+    void operator()(LocalPlayer& p) const {
+        if (skin) {
             p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
             p.mFirstPersonAnimationComponent.reset();
         }
-        if (!state.mirrorHud) return;
+        if (!hud) return;
         for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
         for (size_t i = 0; i < 4; ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
         p.setOffhandSlot(hud->savedOffhand);
         if (p.mInventory) (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
         for (auto& attr : hud->savedAttributes) writeHudAttribute(p, attr);
         visuals::setReplayHudGameType(static_cast<int>(p.getPlayerGameType()));
-    };
-    if (state.mirrorSkin) {
-        observer.updateSkin(subject.getSkin(), static_cast<int>(observer.getClientSubId()));
-        observer.mFirstPersonAnimationComponent.reset();
     }
-    if (state.mirrorHud) {
-        hud->forceWrite = true;
+};
+void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
+    auto* saved = c.undoMirror.target<MirrorRestore>();
+    if (!saved) {
+        MirrorRestore restore{subject.getOrCreateUniqueID().rawID, {}, {}};
+        if (state.mirrorSkin) {
+            restore.skin = std::make_shared<SerializedSkinRef>();
+            *restore.skin = observer.getSkin();
+        }
+        if (state.mirrorHud) {
+            restore.hud = std::make_shared<FollowedHudMirror>();
+            auto& hud = restore.hud;
+            hud->savedSelected = observer.getSelectedItemSlot();
+            for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
+            for (size_t i = 0; i < 4; ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
+            hud->savedOffhand = observer.getOffhandSlot();
+            for (auto* attr : hudAttributes())
+                if (auto value = readHudAttribute(observer, *attr)) hud->savedAttributes.push_back(*value);
+            hud->forceWrite = true;
+        }
+        c.undoMirror = std::move(restore);
+        saved = c.undoMirror.target<MirrorRestore>();
+        if (state.mirrorSkin) {
+            observer.updateSkin(subject.getSkin(), static_cast<int>(observer.getClientSubId()));
+            observer.mFirstPersonAnimationComponent.reset();
+        }
+    }
+    if (auto const& hud = saved->hud) {
         syncHotbar(observer, subject, *hud, nullptr);
+        hud->forceWrite = false;
         for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
         observer.setOffhandSlot(subject.getOffhandSlot());
         for (auto* attr : hudAttributes())
@@ -310,21 +335,25 @@ bool empty(Presentation const& s) {
         && v.scene.isDefault() && v.hiddenRuntimeIds.empty() && !v.hideSubject && !v.hideHud
         && v.firstPersonHandsVisible && !v.pauseParticleAging && !v.screenPreview && !e.timeOfDay && !e.rainLevel
         && !e.lightningLevel && !e.partialTickOverride && !e.solidSkyColor && !e.disableFog && !e.stopDaylightCycle
-        && !e.lockWeather;
+        && !e.lockWeather && e.weatherMode == visuals::ReplayWeatherMode::Recorded;
 }
-void restoreWorld(Context& c, LocalPlayer& p) {
+void restoreOverrides(Context& c, LocalPlayer& p, Presentation const& next) {
     auto& base = *c.baseline;
     auto& d    = p.getDimension();
-    if (c.undoCamera) std::exchange(c.undoCamera, {})();
-    if (c.undoMirror) std::exchange(c.undoMirror, {})(p);
+    if (c.undoCamera && !next.camera.pose) std::exchange(c.undoCamera, {})();
     auto old = c.presentation.load();
-    if (old && old->environment.timeOfDay) p.getLevel().setTime(base.time);
+    auto const& env = next.environment;
+    if (old && old->environment.timeOfDay && !env.timeOfDay) p.getLevel().setTime(base.time);
     if (d.mHasWeather && d.mWeather && old) {
         auto& e = old->environment;
-        if (e.rainLevel || e.lockWeather) d.mWeather->mRainLevel = base.weather[0];
-        if (e.lightningLevel || e.lockWeather) d.mWeather->mLightningLevel = base.weather[1];
-        if (e.disableFog) d.mWeather->mFogLevel = base.weather[2];
+        if ((e.rainLevel || e.lockWeather) && !env.rainLevel) d.mWeather->mRainLevel = base.weather[0];
+        if ((e.lightningLevel || e.lockWeather) && !env.lightningLevel) d.mWeather->mLightningLevel = base.weather[1];
+        if (e.disableFog && !env.disableFog) d.mWeather->mFogLevel = base.weather[2];
     }
+}
+void restoreWorld(Context& c, LocalPlayer& p) {
+    if (c.undoMirror) std::exchange(c.undoMirror, {})(p);
+    restoreOverrides(c, p, {});
 }
 } // namespace
 void restorePresentation(Context& c) {
@@ -447,7 +476,11 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         c.baseline = base;
     }
     try {
-        restoreWorld(c, *p);
+        auto const* saved = c.undoMirror.target<MirrorRestore>();
+        if (saved && subject && saved->subjectId == subject->getOrCreateUniqueID().rawID
+            && bool(saved->skin) == o.mirrorSkin && bool(saved->hud) == o.mirrorHud)
+            restoreOverrides(c, *p, s);
+        else restoreWorld(c, *p);
         if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
             throw std::runtime_error("Container hook unavailable");
         if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
@@ -463,6 +496,10 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
             auto entity = *strict.mEntity;
             if (!entity.isNull()) key = visuals::EntityRenderKey{strict.mRegistryId, entity.mRawId};
         }
+        if (key) {
+            bool const player = subject->isPlayer();
+            visuals::setReplaySubjectEntity(player, player ? 0.0f : entityEyeHeight(*subject));
+        }
         visuals::setReplaySubject(key);
         visuals::setReplaySubjectRecorder(o.followingRecorder);
         visuals::setReplaySubjectThirdPerson(cam.thirdPerson || !v.firstPersonHandsVisible);
@@ -477,12 +514,13 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         );
         visuals::setReplayWorldTimeOverride(env.timeOfDay);
         using WeatherMode = visuals::ReplayWeatherMode;
-        visuals::setReplayWeatherOverride(
-            !env.lockWeather                     ? WeatherMode::Recorded
-            : env.lightningLevel.value_or(0) > 0 ? WeatherMode::Thunder
-            : env.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
-                                                 : WeatherMode::Clear
-        );
+        auto mode = env.weatherMode;
+        if (mode == WeatherMode::Recorded && env.lockWeather) {
+            mode = env.lightningLevel.value_or(0) > 0 ? WeatherMode::Thunder
+                 : env.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
+                                                      : WeatherMode::Clear;
+        }
+        visuals::setReplayWeatherOverride(mode);
         auto channel = [](float x) { return uint32_t(x * 255 + 0.5f); };
         auto rgb     = env.solidSkyColor.value_or(Vec3{});
         visuals::setReplaySolidSky(
@@ -555,6 +593,20 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
     if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
     auto* p = local();
     p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{pitch, yaw});
+    auto& state     = *p->mBuiltInComponents->mStateVectorComponent;
+    state.mPosDelta = ::Vec3{};
+    state.mPosPrev  = p->getPosition();
+    p->mBuiltInComponents->mActorRotationComponent->mRotPrev = p->getRotation();
+    auto& context = p->getEntityContext();
+    if (auto interp = context.tryGetComponent<MovementInterpolatorComponent>()) {
+        *interp->mPos          = p->getPosition();
+        *interp->mRot          = p->getRotation();
+        interp->mHeadYaw       = yaw;
+        interp->mPositionSteps = 0;
+        interp->mRotationSteps = 0;
+        interp->mHeadYawSteps  = 0;
+    }
+    context.removeComponent<MovementWasCorrectedComponent>();
     return okStatus();
 }
 Result<Ticket>

@@ -636,6 +636,7 @@ void PacketStreamer::clearPendingQueuesLocked() noexcept {
     mExternalSnapshotBuffer.clear();
     mRosterCheckpoint.reset();
     mPendingInjectQueue.clear();
+    mPlayerSkinBatchPending = false;
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
     mPendingSubChunks.clear();
@@ -672,11 +673,18 @@ std::vector<PacketStreamer::QueuedPacket>
 PacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk) {
     std::vector<QueuedPacket> batch;
     if (!mPendingInjectQueue.empty()) {
+        // Only AddPlayer needs to wait for a preceding skin batch to finish.
+        if (!hasInFlight()) mPlayerSkinBatchPending = false;
         std::size_t const count = std::min(maxNormal, mPendingInjectQueue.size());
         batch.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
+            auto const id = mPendingInjectQueue.front().packetId;
+            if (mPlayerSkinBatchPending && id == protocol::PacketIds::AddPlayer) break;
             auto item = std::move(mPendingInjectQueue.front());
             mPendingInjectQueue.pop_front();
+            if (id == protocol::PacketIds::PlayerList || id == protocol::PacketIds::PlayerSkin) {
+                mPlayerSkinBatchPending = true;
+            }
             if (item.isInitialSnapshot && mInitialSnapshotRemaining > 0) {
                 --mInitialSnapshotRemaining;
             }

@@ -90,7 +90,6 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
     });
     mVisibility = rt.setEntityRenderHooksEnabled(true);
     mRenderChunk = rt.setRenderChunkHooksEnabled(true);
-    mFmodNrt = rt.setFmodNrtHooksEnabled(true);
 
     auto& context = game::activeContext();
     rt.setSeekFreezeInputProvider([&context] {
@@ -158,8 +157,6 @@ bool AndroidRuntimeBootstrap::shutdown() {
     mFreeze = false;
     rt.setSeekFreezeInputProvider({});
     overlay.setSeekFreezeCaptureArmed(false);
-    if (mFmodNrt && !rt.setFmodNrtHooksEnabled(false)) return false;
-    mFmodNrt = false;
     if (mRenderChunk && !rt.setRenderChunkHooksEnabled(false)) return false;
     mRenderChunk = false;
     if (mVisibility && !rt.setEntityRenderHooksEnabled(false)) return false;

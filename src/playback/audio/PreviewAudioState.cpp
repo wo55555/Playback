@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 
 namespace playback::audio::preview {
@@ -18,6 +19,8 @@ std::atomic<float> gVolume{1.0f};
 std::atomic_bool   gSilentWhilePaused{true};
 std::atomic_bool   gDropNewSounds{false};
 std::atomic_bool   gGainUnavailable{false};
+using Clock = std::chrono::steady_clock;
+std::atomic<Clock::time_point> gReleaseAt{Clock::time_point::min()};
 
 void checkGainResult(bool applied) {
     if (applied) {
@@ -55,29 +58,40 @@ bool shouldDropNewSounds() {
 void setShouldDropNewSounds(bool drop) { gDropNewSounds.store(drop, std::memory_order_relaxed); }
 
 void resetPlaybackState() {
+    gReleaseAt.store(Clock::time_point::min());
     gClipMuted.store(false, std::memory_order_relaxed);
     gDropNewSounds.store(false, std::memory_order_relaxed);
 }
 
 void resetState() {
+    resetPlaybackState();
     gMuted.store(false, std::memory_order_relaxed);
-    gClipMuted.store(false, std::memory_order_relaxed);
     gVolume.store(1.0f, std::memory_order_relaxed);
     gSilentWhilePaused.store(true, std::memory_order_relaxed);
-    gDropNewSounds.store(false, std::memory_order_relaxed);
 }
 
 void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
     bool const previewing = replayActive && !exporting;
     bool const dropping   = previewing && (replayPaused || replaySeeking) && isSilentWhilePaused();
     setShouldDropNewSounds(dropping);
-    bool const  muted = isMuted() || isClipMuted();
-    float const gain  = !previewing ? 1.0f : muted ? 0.0f : volume();
-    checkGainResult(
-        game::isOk(
-            game::audio::setMasterGain(game::activeContext(), exporting ? std::nullopt : std::optional<float>{gain})
-        )
-    );
+    float const gain = isMuted() || isClipMuted() ? 0.0f : volume();
+    std::optional<float> target;
+    if (previewing && gain < 1.0f) {
+        target = gain;
+    } else if (previewing) {
+        // Allow a mixer block and the 500-frame return to unity before detaching.
+        auto const now = Clock::now();
+        auto releaseAt = gReleaseAt.load();
+        if (releaseAt == Clock::time_point::max()) {
+            releaseAt = now + std::chrono::milliseconds(50);
+            gReleaseAt.store(releaseAt);
+        }
+        if (now < releaseAt) target = 1.0f;
+    }
+    bool const applied = game::isOk(game::audio::setMasterGain(game::activeContext(), target));
+    if (!target) gReleaseAt.store(Clock::time_point::min());
+    else if (applied && *target < 1.0f) gReleaseAt.store(Clock::time_point::max());
+    checkGainResult(applied);
 }
 
 [[nodiscard]] bool reset() {

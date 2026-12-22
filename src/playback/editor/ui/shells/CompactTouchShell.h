@@ -26,12 +26,11 @@ private:
     CompactMenuModal                   mMenuModal{};
     CompactTickInputBar                mTickInputBar{};
     core::ui::CompactTimelineZoomModel mPreviewZoom{};
-    core::ui::CompactMovementAutoHide  mAutoHide{};
-    core::ui::FreeCameraMotionDetector mCameraMotion{};
     std::uint64_t                      mLastZoomIntentSeq{0};
     int                                mLastObservedTick{-1};
     float                              mSoftKeyboardHeightPx{0.0f};
     bool                               mMultiTrackOpen{false};
+    bool                               mPreviewInterruptSwallowing{false};
     bool                               mPrevTimelineExpanded{false};
     bool                               mDraggingMultiTrackHandle{false};
     float                              mMultiTrackHandleStartY{0.0f};

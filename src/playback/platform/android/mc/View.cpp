@@ -4,6 +4,7 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include <algorithm>
 #include <android/log.h>
@@ -605,9 +606,18 @@ bool positionValid(Vec3 p, float yaw, float pitch) {
 }
 Error invalid(char const* name) { return failure(ErrorCode::InvalidArgument, name, "Invalid presentation value"); }
 bool  needsBaseline(EnvironmentState const& e) {
-    return e.rainLevel || e.lightningLevel || e.lockWeather || e.stopDaylightCycle || e.timeOfDay;
+    return e.rainLevel || e.lightningLevel || e.lockWeather || e.stopDaylightCycle || e.timeOfDay
+        || e.weatherMode != visuals::ReplayWeatherMode::Recorded;
 }
 void environmentVisuals(EnvironmentState const& e) {
+    using WeatherMode = visuals::ReplayWeatherMode;
+    auto mode = e.weatherMode;
+    if (mode == WeatherMode::Recorded && e.lockWeather) {
+        mode = e.lightningLevel.value_or(0) > 0 ? WeatherMode::Thunder
+             : e.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
+                                                : WeatherMode::Clear;
+    }
+    visuals::setReplayWeatherOverride(mode);
     auto rgb     = e.solidSkyColor.value_or(Vec3{});
     auto channel = [](float f) { return uint32_t(f * 255 + .5f); };
     visuals::setReplaySolidSky(
@@ -787,6 +797,7 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
     }
     rt.clearCameraOverride();
     rt.clearEntityVisibility();
+    visuals::setHudHiddenForExport(false);
     rt.setForceHideHud(c.baselineHud);
     if (saved.perspective && rt.isOnGameThread()) {
         Perspective perspective;
@@ -971,8 +982,8 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             if (!camera.thirdPerson) saved.perspective.reset();
         }
         rt.setEntityVisibility(std::move(visibility));
-        rt.setForceHideHud(v.hideHud || c.baselineHud);
-        if (c.presentation.environment.timeOfDay && !e.timeOfDay) visuals::setReplayWorldEnvActive(false);
+        visuals::setHudHiddenForExport(v.hideHud);
+        rt.setForceHideHud(visuals::isWholeHudHiddenNow() || c.baselineHud);
         if (auto reason = baseline ? writeEnvironment(c, g, e, *baseline) : nullptr) {
             copy.environment = c.presentation.environment;
             c.presentation = std::move(copy);
@@ -1050,7 +1061,8 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
         auto rotation = actorComponent(player, a.actorRotationOff);
         if (!state || !rotation) return unavailable("setObserverFeet");
         writeField(state, 0, StateVectorData{eyePos, eyePos, {}});
-        writeField(rotation, 0, rot);
+        writeField(rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
+        if (!rt.resetMovementCorrection()) return unavailable("setObserverFeet", "Cannot reset observer interpolation");
         rt.cacheObserverEyePose({eyePos.x, eyePos.y, eyePos.z}, yaw, pitch);
         return okStatus();
     });

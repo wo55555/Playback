@@ -298,12 +298,38 @@ bool ExportSession::isGameAudioCaptureAvailable() const {
 }
 
 void ExportSession::frameAccepted(uint64_t index, bool cut, bool muted) {
-    if (!mAudio || !mJob || mJob->failed) return;
+    if (!mAudio || !mJob || !mPlan || mJob->failed) return;
     auto& job    = *mJob;
     auto& ledger = job.ledger;
     using core::exporting::AudioFrameTransition;
     auto transition = ledger.beginFrame(index, cut);
     if (transition == AudioFrameTransition::DuplicateIgnored) return;
+    if (transition == AudioFrameTransition::FirstFrame) ledger.resetTimelineAfterFirstFrameFlush();
+    if (transition == AudioFrameTransition::HardCut) {
+        ledger.clearQueuedPcm();
+        ledger.resetPadDebt();
+    }
+    ledger.commitFrameAccepted(index);
+    auto const need = ledger.samplesNeededForCurrentFrame();
+    auto const missing = static_cast<size_t>(std::max<int64_t>(0, need + ledger.padDebt() - ledger.queuedFrames()));
+    auto const& fps = mPlan->settings.frameRate;
+    bool const flush = transition == AudioFrameTransition::FirstFrame || transition == AudioFrameTransition::HardCut;
+    auto const step = audio::exportcap::stepFrame(
+        *mAudio,
+        flush,
+        static_cast<double>(fps.denominator) / fps.numerator,
+        [&job, missing, flush] {
+            std::lock_guard lock(job.mutex);
+            // Never interpolate the first post-cut sample against the previous clip.
+            if (flush && !job.queuedFrames && !job.invalid) job.observedSampleRate = 0;
+            return !job.invalid && job.queuedFrames < missing;
+        }
+    );
+    if (step == audio::exportcap::FrameStep::Failed) {
+        job.failed = true;
+        return;
+    }
+    bool const buffered = step == audio::exportcap::FrameStep::Buffered;
     std::deque<game::AudioChunk> chunks;
     size_t                       queued{};
     {
@@ -312,21 +338,14 @@ void ExportSession::frameAccepted(uint64_t index, bool cut, bool muted) {
         queued     = std::exchange(job.queuedFrames, 0);
         job.failed = job.invalid;
     }
-    if (transition == AudioFrameTransition::FirstFrame) ledger.resetTimelineAfterFirstFrameFlush();
-    if (transition == AudioFrameTransition::HardCut) {
-        ledger.clearQueuedPcm();
-        ledger.resetPadDebt();
-    }
-    ledger.commitFrameAccepted(index);
-    auto const need = ledger.samplesNeededForCurrentFrame();
-    if (muted) {
+    if (buffered && muted) {
         auto target = ledger.consumeMutedFrame(need);
         if (target && !job.wav.padTo(target)) job.failed = true;
         return;
     }
     // Discard wall-time excess from seek, pause and slow renders before consuming this frame's budget.
     auto const budget = static_cast<size_t>(std::max<int64_t>(0, need + ledger.padDebt()));
-    size_t     skip   = queued > budget ? queued - budget : 0;
+    size_t     skip   = buffered && queued > budget ? queued - budget : 0;
     for (auto const& chunk : chunks) {
         auto channels  = chunk.format.channels;
         auto frames    = chunk.interleavedPcm.size() / channels;
@@ -337,6 +356,10 @@ void ExportSession::frameAccepted(uint64_t index, bool cut, bool muted) {
     }
     std::vector<float> samples;
     auto               slice = ledger.consumeCapturedFrame(need, samples);
+    if (muted) {
+        if (!job.wav.padTo(static_cast<uint64_t>(ledger.writtenSamples()))) job.failed = true;
+        return;
+    }
     if (!samples.empty() && !job.wav.append(samples.data(), samples.size())) job.failed = true;
     if (slice.padTargetTotalSamples && !job.wav.padTo(slice.padTargetTotalSamples)) job.failed = true;
 }
@@ -377,7 +400,10 @@ bool ExportSession::beginAudioCapture() {
     auto ticket = audio::exportcap::startCapture(
         mContext,
         [job = mJob](game::AudioChunk chunk) { job->enqueue(std::move(chunk)); },
-        [job = mJob](game::AudioReceipt receipt) { job->receipt = std::move(receipt); }
+        [job = mJob](game::AudioReceipt receipt) {
+            std::lock_guard lock(job->mutex);
+            job->receipt = std::move(receipt);
+        }
     );
     if (auto error = game::errorOf(ticket)) {
         failExport(ExportError::CaptureUnavailable, error->reason);
@@ -1108,7 +1134,7 @@ game::Status ExportSession::pollCleanup() {
     // The replay timeline holds pause until the last render callback has retired.
     if (game::isOk(binding)) restoreReplayState();
     if (mAudio) {
-        auto stop = game::audio::stopCapture(mContext);
+        auto stop = audio::exportcap::stopCapture(mContext, *mAudio);
         if (!game::isOk(stop)) return stop;
         auto drain = game::audio::drainReceipts(mContext);
         if (!game::isOk(drain)) return drain;

@@ -612,13 +612,13 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     shouldSavePrefs           = true;
                     return true;
                 },
-                [&](actions::SetCompactTimelinePinned const& act) {
-                    if (s.compactTimelinePinned == act.pinned) return false;
-                    s.compactTimelinePinned = act.pinned;
+                [&](actions::SetCompactTimelineHidden const& act) {
+                    if (s.compactTimelineHidden == act.hidden) return false;
+                    s.compactTimelineHidden = act.hidden;
                     return true;
                 },
-                [&](actions::ToggleCompactTimelinePinned const&) {
-                    s.compactTimelinePinned = !s.compactTimelinePinned;
+                [&](actions::ToggleCompactTimelineHidden const&) {
+                    s.compactTimelineHidden = !s.compactTimelineHidden;
                     return true;
                 },
                 [&](actions::SetInspectorPage const& act) {

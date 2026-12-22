@@ -199,10 +199,9 @@ TEST(PreviewAudioTest, PreviewRecoversWhenGainStageBecomesAvailableLate) {
 TEST(PreviewAudioTest, UpdateComputesGainAndDropSoundsAcrossPlaybackStates) {
     ScopedPreviewAudioGuard guard;
 
-    // Inactive replay -> unity gain, stage changes allowed, do not drop sounds.
+    // Outside replay the master gain stage is detached.
     preview::update(/*replayActive=*/false, /*replayPaused=*/false, /*replaySeeking=*/false, /*exporting=*/false);
-    EXPECT_FLOAT_EQ(guard.gain().value(), 1.0f);
-    EXPECT_TRUE(guard.gain().has_value());
+    EXPECT_FALSE(guard.gain().has_value());
     EXPECT_FALSE(preview::shouldDropNewSounds());
 
     // Active playing with custom volume.

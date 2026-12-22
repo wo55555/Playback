@@ -706,7 +706,7 @@ TEST(ReplayCameraControllerTest, SuppressesAndReengagesPreviewTimelineInFullscre
     EXPECT_NEAR(outTimelineDocked.x, 100.0f, 0.01f);
     EXPECT_TRUE(playback::keyframe::wasPreviewCameraApplied());
 
-    LivePose const flownLive{25.5f, 82.0f, -14.25f, 64.0f, -8.5f, 70.0f, true};
+    LivePose const flownLive{25.5f, 82.0f, -14.25f, 64.0f, -8.5f, 70.0f, true, true, true};
     cam.setFullscreenNativeControl(true, true);
     auto const outFlySuppressed = cam.evaluateFrame(true, false, sampleTick, std::nullopt, {}, flownLive);
     EXPECT_TRUE(outFlySuppressed.clearOverride);
@@ -741,7 +741,7 @@ TEST(ReplayCameraControllerTest, SuppressesAndReengagesPreviewTimelineInFullscre
 struct PreviewCameraFrames {
     ReplayCameraController cam;
     ReplayCameraController::FrameInput input{.isPaused = true};
-    LivePose live{100.0f, 90.0f, -40.0f, 125.0f, -15.0f, 55.0f, true};
+    LivePose live{100.0f, 90.0f, -40.0f, 125.0f, -15.0f, 55.0f, true, true, true};
     ReplayCameraController::PreSampledPreview preview{};
     std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline = makeSingleKeyframeTimeline();
 
@@ -823,6 +823,13 @@ TEST(ReplayCameraControllerTest, PlayingPreviewAppliesContinuouslyAndPausingRele
     for (int i = 0; i < 8; ++i) EXPECT_TRUE(f.frame().applyOverride);
     EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
     f.input.isPaused = true;
+    // The rendered camera echoes the preview before the player reaches it.
+    f.live.hasPosition = f.live.hasRotation = false;
+    auto const park = f.frame();
+    EXPECT_TRUE(park.applyOverride);
+    EXPECT_FLOAT_EQ(park.x, f.live.x);
+    EXPECT_TRUE(f.frame().applyOverride);
+    f.live.hasPosition = f.live.hasRotation = true;
     auto const released = f.frame();
     EXPECT_TRUE(released.clearOverride);
     EXPECT_FALSE(released.applyOverride);
@@ -854,7 +861,7 @@ TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) 
     EXPECT_NEAR(syncPush1.y, 95.0f, 0.01f);
     EXPECT_NEAR(syncPush1.yaw, -45.0f, 0.01f);
 
-    LivePose const caughtUpLive{250.01f, 95.0f, -119.99f, -44.8f, 12.1f, 65.0f, true};
+    LivePose const caughtUpLive{250.01f, 95.0f, -119.99f, -44.8f, 12.1f, 65.0f, true, true, true};
     auto const syncClear = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, caughtUpLive);
     EXPECT_FALSE(syncClear.applyOverride);
     EXPECT_TRUE(syncClear.clearOverride);

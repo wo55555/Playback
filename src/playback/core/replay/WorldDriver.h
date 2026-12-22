@@ -137,7 +137,7 @@ public:
                                 bool                   thirdPerson
                             );
     void onExportCompatCameraChanged(model::CameraKeyframeMode mode, std::optional<std::string_view> subject);
-    void setObserverPose(keyframe::CameraRenderState const& pose);
+    bool setObserverPose(keyframe::CameraRenderState const& pose, bool force = false);
     [[nodiscard]] std::optional<CapturedCameraPose> captureClientCamera() const;
     [[nodiscard]] model::Vec3 clipCameraRay(model::Vec3 const& anchor, model::Vec3 const& target) const;
     void                      moveExportObserver(keyframe::CameraRenderState const& pose);
@@ -170,7 +170,7 @@ private:
     void               resetEnvironment();
     bool               commit(game::Presentation next);
     void               setScreenPreview(bool active);
-    void               syncObserver();
+    bool               syncObserver(bool force = false);
     void               cancelTerrain();
     bool               enqueueTerrain(std::vector<ChunkPacket> packets);
     ChunkDispatchHooks chunkHooks(game::WorldGuard guard);

@@ -478,6 +478,7 @@
                 "startTick": "起始游戏刻",
                 "endTick": "结束游戏刻",
                 "resolution": "输出分辨率",
+                "nativeResolution": "原生分辨率",
                 "ssaa": "SSAA",
                 "warmupFrames": "预热帧数",
                 "extraRenders": "额外渲染次数",
@@ -645,6 +646,7 @@
                 "addCamera": "新建相机轨",
                 "tools": "选择 / 剃刀 / 钢笔工具",
                 "splitClip": "在播放头处分割片段",
+                "trimClip": "裁剪片段入点 / 出点至播放头",
                 "trimClipEdges": "裁剪片段入点 / 出点至播放头",
                 "toggleClipExport": "切换片段导出状态",
                 "selectCamera": "切换到相机 1 / 2 / 3",
@@ -842,6 +844,7 @@
                 "stopFollow": "停止跟随"
             },
             "inspector": {
+                "overlayDrawer": "浮层抽屉",
                 "selection": "属性",
                 "export": "导出",
                 "settings": "设置",
@@ -880,6 +883,8 @@
                 "disableServerResourcePacks": "禁用服务器资源包",
                 "disableServerResourcePacksHint": "在加载录像时生效；点击下方按钮可在当前位置重载应用。",
                 "serverPacksLoadedHint": "当前录像已加载服务器资源包。",
+                "serverPacksFailedHint": "无法挂载当前录像的服务器资源包。",
+                "serverPacksUnavailableHint": "当前平台的运行环境不支持服务器资源包。",
                 "serverPacksSkippedHint": "当前录像已跳过服务器资源包。",
                 "serverPacksNoneHint": "当前录像不包含服务器资源包。",
                 "reloadAtCurrentTick": "在当前位置重载录像",
@@ -1331,6 +1336,8 @@
                 "playbackSpeed": "播放速度",
                 "backToList": "返回列表",
                 "multitrack": "多轨",
+                "hideTimeline": "隐藏时间轴",
+                "showTimeline": "显示时间轴",
                 "collapse": "收起",
                 "updateKeyframe": "更新此帧"
             }
@@ -1376,6 +1383,8 @@
     },
     "android": {
         "hud": {
+            "recordStartFailed": "无法开始录制",
+            "openingReplay": "正在打开回放世界…",
             "replays": "回放",
             "editor": "编辑器",
             "rec": "录制"

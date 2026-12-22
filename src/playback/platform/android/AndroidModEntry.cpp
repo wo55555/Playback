@@ -21,6 +21,8 @@
 
 namespace playback::platform::android {
 
+[[nodiscard]] bool suppressOverlayForGameScreen();
+
 class PlaybackAndroidMod final {
 public:
     static PlaybackAndroidMod& instance() {
@@ -198,11 +200,16 @@ private:
         std::lock_guard lock(mRender);
         releaseRender();
         if (!mPlayback.isRunning() || width <= 0 || height <= 0) return;
+        auto& input = AndroidInputBridge::instance();
+        if (suppressOverlayForGameScreen()) {
+            input.setOverlayHitRects({}, false);
+            input.onUiVisibleChanged(false);
+            return;
+        }
         mPlayback.draw({static_cast<uint32_t>(width), static_cast<uint32_t>(height), scale}, ImGui::GetIO().DeltaTime);
         drawHudOverlay(width, height, scale);
         auto& picker = filePickerOverlay();
         picker.draw(width, height, scale);
-        auto& input = AndroidInputBridge::instance();
         auto rects = collectOverlayHitRects();
         bool modal = picker.isOpen() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
         input.setOverlayHitRects(rects, modal);

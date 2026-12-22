@@ -7,12 +7,12 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/ui/HostUi.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/Interaction.h"
 #include "playback/ui/foundation/Painter.h"
@@ -483,41 +483,48 @@ void drawKeyframeActionButton(
     }
 }
 
-bool drawHoldPinButton(bool pinned, float size, float s) {
-    std::string const holdTip = pinned ? "playback.refactorEditor.compactShell.holdTimelineActive"_tr()
-                                       : "playback.refactorEditor.compactShell.holdTimeline"_tr();
-    if (!pinned) {
-        return compactButton(
-            "##tl-hold",
-            nullptr,
-            {size, size},
-            {.style      = ButtonStyle::Flat,
-             .circle     = true,
-             .vectorIcon = widgets::VectorIcon::Pin,
-             .tooltip    = holdTip.c_str()},
-            s
+bool drawTimelineVisibilityButton(bool hidden, float size, float s) {
+    std::string const tip = hidden ? "playback.refactorEditor.compact.showTimeline"_tr()
+                                   : "playback.refactorEditor.compact.hideTimeline"_tr();
+    ImVec2 const pos = ImGui::GetCursorScreenPos();
+    bool const clicked = compactButton(
+        "##tl-visibility",
+        nullptr,
+        {size, size},
+        {.style = ButtonStyle::Flat, .active = hidden, .circle = true, .tooltip = tip.c_str()},
+        s
+    );
+    auto* const dl = ImGui::GetWindowDrawList();
+    float const x = pos.x + size * 0.5f;
+    float const y = pos.y + size * 0.5f;
+    float const stroke = std::max(1.0f, 2.0f * s);
+    ImU32 const color = hidden ? theme::kAccentHover : theme::kText;
+    for (float const h : {-10.0f * s, 10.0f * s}) {
+        dl->AddBezierCubic(
+            {x - 12 * s, y}, {x - 5 * s, y + h}, {x + 5 * s, y + h}, {x + 12 * s, y}, color, stroke
         );
     }
-
-    ImVec2 const minPos  = ImGui::GetCursorScreenPos();
-    bool const   clicked = ImGui::InvisibleButton("##tl-hold", {size, size});
-    bool const   hovered = ImGui::IsItemHovered();
-    bool const   held    = ImGui::IsItemActive();
-    if (!holdTip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        widgets::itemTooltip(holdTip.c_str());
-    }
-
-    ImVec2 const center{minPos.x + size * 0.5f, minPos.y + size * 0.5f};
-    float const  radius = size * 0.5f;
-    ImDrawList*  dl     = ImGui::GetWindowDrawList();
-    dl->AddCircleFilled(center, radius + 3.0f * s, theme::withAlpha(theme::kAccent, 0x45), 32);
-    ImU32 const fill = held ? theme::kButtonPrimaryActive : hovered ? theme::kButtonPrimaryHover : theme::kAccent;
-    dl->AddCircleFilled(center, radius, fill, 32);
-    dl->AddCircle(center, radius, theme::withAlpha(theme::kButtonPrimaryBorder, 0xa0), 32, 1.0f);
-
-    float const vecBox = std::min(size * 0.78f, std::max(28.0f * s, ImGui::GetFontSize() * 1.65f));
-    widgets::drawVectorIcon(dl, center, vecBox, IM_COL32(0xff, 0xff, 0xff, 0xff), widgets::VectorIcon::PinFilled);
+    dl->AddCircleFilled({x, y}, 3.5f * s, color);
+    if (hidden) dl->AddLine({x - 10 * s, y - 10 * s}, {x + 10 * s, y + 10 * s}, color, stroke);
     return clicked;
+}
+
+bool drawPreviewTouchSurface(bool swallowing) {
+    auto const* vp = ImGui::GetMainViewport();
+    ImVec2 const vpSize = vp->Size;
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(vpSize);
+    if (swallowing) ImGui::SetNextWindowFocus();
+    constexpr auto flags = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
+                         | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+    bool touched = false;
+    if (ImGui::Begin(swallowing ? "##CompactPreviewTouchSwallow" : "##CompactPreviewTouchInterrupt", nullptr, flags)) {
+        ImGui::SetCursorScreenPos(vp->Pos);
+        ImGui::InvisibleButton("##PreviewInterruptSurface", vpSize);
+        touched = ImGui::IsItemActive() || (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+    }
+    ImGui::End();
+    return touched;
 }
 
 void drawPreviewKeyframeCircleButton(
@@ -1180,6 +1187,14 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     }
     float const s = editor::ui::resolveCompactShellScale(ctx.uiMetrics.scale, safeRect.w, safeRect.h);
 
+    bool const modalOpen     = ctx.ui.activeModal != state::editor::EditorModal::None;
+    bool const tickInputOpen = ctx.ui.tickInput.open;
+    bool const exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
+    bool const previewHidingChrome = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
+                                  && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
+                                  && !exportActive && !playback::ui::traits().hasDesktopWindow;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) mPreviewInterruptSwallowing = false;
+
     // 1. Background full-bleed viewport.
     ImGui::SetNextWindowPos({0.0f, 0.0f});
     ImGui::SetNextWindowSize(displaySize);
@@ -1190,6 +1205,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                                    | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
                                    | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar
                                    | ImGuiWindowFlags_NoScrollWithMouse;
+    if (previewHidingChrome || mPreviewInterruptSwallowing) viewportFlags |= ImGuiWindowFlags_NoInputs;
     if (panels.viewport.gameTexture() == ImTextureID{}) {
         viewportFlags |= ImGuiWindowFlags_NoBackground;
     }
@@ -1208,12 +1224,15 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         mMultiTrackOpen = ctx.ui.compactTimelineExpanded;
     }
 
-    bool const modalOpen     = (ctx.ui.activeModal != state::editor::EditorModal::None);
-    bool const tickInputOpen = ctx.ui.tickInput.open;
-    bool const popupOpen     = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    bool const exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
+    bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const timelineHidden = ctx.ui.compactTimelineHidden;
 
-    if (modalOpen || tickInputOpen) {
+    if (previewHidingChrome || timelineHidden) {
+        mMultiTrackOpen           = false;
+        mDraggingMultiTrackHandle = false;
+        mScrubbingOverview        = false;
+    }
+    if (modalOpen || tickInputOpen || previewHidingChrome || timelineHidden) {
         mStepRepeat              = {};
         mScrubbingSlider         = false;
         mPanningPreviewScrollbar = false;
@@ -1230,7 +1249,8 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     ImGuiWindowFlags const overlayFlags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
-        | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing;
+        | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing
+        | (mPreviewInterruptSwallowing ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -1263,46 +1283,8 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         mLastObservedTick = currentTick;
     }
 
-    bool  hasFreeCamPos = false;
-    float freeCamX      = 0.0f;
-    float freeCamY      = 0.0f;
-    float freeCamZ      = 0.0f;
-    auto  freeCamera    = ctx.rendererCamera;
-    if (!freeCamera && ctx.cameraProjection) freeCamera = ctx.cameraProjection->sampledState;
-    if (freeCamera) {
-        hasFreeCamPos = true;
-        freeCamX      = freeCamera->x;
-        freeCamY      = freeCamera->y;
-        freeCamZ      = freeCamera->z;
-    } else if (ctx.cameraProjection) {
-        if (auto const eye = entity_menu::eyeFromViewProjection(ctx.cameraProjection->viewProjection)) {
-            hasFreeCamPos = true;
-            freeCamX      = eye->x;
-            freeCamY      = eye->y;
-            freeCamZ      = eye->z;
-        }
-    }
-    bool const freeCamEligible = hasFreeCamPos && !ctx.state.followingRecordedPlayer && !ctx.state.seekPending
-                              && (!keyframe::wasPreviewCameraApplied() || ctx.state.previewFreeView);
-    bool const freeCameraTranslating = mCameraMotion.update(freeCamEligible, freeCamX, freeCamY, freeCamZ);
-    bool const dockAutoHidden        = mAutoHide.update(
-        core::ui::CompactMovementAutoHide::Input{
-                   .pinned                 = ctx.ui.compactTimelinePinned,
-                   .multiTrackOpen         = mMultiTrackOpen,
-                   .interactingWithDock    = mPreviewDockInteracting,
-                   .directionalTouchActive = ctx.gesture.passthroughDirectionalActive,
-                   .freeCameraTranslating  = freeCameraTranslating,
-                   .nowSec                 = ImGui::GetTime(),
-        }
-    );
-    if (dockAutoHidden && !mMultiTrackOpen) {
-        mScrubbingSlider         = false;
-        mPanningPreviewScrollbar = false;
-        mPreviewDockInteracting  = false;
-    }
-
-    // 3. Top-left obsidian glass capsule (!modalOpen && !tickInputOpen; stays pinned during movement auto-hide).
-    if (!modalOpen && !tickInputOpen) {
+    // 3. Keep the visibility toggle accessible when the timeline is manually hidden.
+    if (!previewHidingChrome && !modalOpen && !tickInputOpen) {
         std::string const menuLabel = "playback.refactorEditor.compact.menuTitle"_tr();
         float const       pillX     = safeRect.x + 24.0f * s;
         float const       pillY     = safeRect.y + 18.0f * s;
@@ -1312,11 +1294,9 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const       padX      = 8.0f * s;
         float const       menuW     = std::max(86.0f * s, ImGui::CalcTextSize(menuLabel.c_str()).x + 42.0f * s);
         float const       actionW   = 44.0f * s;
-        float const       holdW     = 44.0f * s;
         float const       gap       = 4.0f * s;
         float const       divGap    = 6.0f * s;
-        float const       holdPad   = (pillH - holdW) * 0.5f;
-        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 2.0f + gap + holdW + holdPad;
+        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 3.0f + gap + btnY;
 
         ImGui::SetNextWindowPos({pillX, pillY});
         ImGui::SetNextWindowSize({pillW, pillH});
@@ -1384,8 +1364,8 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         curX += divGap;
 
         ImGui::SetCursorPos({curX, btnY});
-        if (drawHoldPinButton(ctx.ui.compactTimelinePinned, holdW, s)) {
-            ctx.dispatch(state::editor::actions::ToggleCompactTimelinePinned{});
+        if (drawTimelineVisibilityButton(timelineHidden, actionW, s)) {
+            ctx.dispatch(state::editor::actions::ToggleCompactTimelineHidden{});
         }
         ImGui::End();
     }
@@ -1398,13 +1378,13 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     float const dockY = std::clamp(dockBottomLimit - dockH, safeRect.y + 96.0f * s, displayH - 14.0f * s - dockH);
 
     // 4. Follow-mode Reset Orbit pill (placed safely above bottom bar / multi-track sheet, avoiding top exclusion).
-    if (!modalOpen && !tickInputOpen && !exportActive && ctx.state.followingRecordedPlayer
+    if (!previewHidingChrome && !modalOpen && !tickInputOpen && !exportActive && ctx.state.followingRecordedPlayer
         && ctx.state.followThirdPerson) {
         std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
         float const       pillH      = 44.0f * s;
         float const       pillW      = std::max(110.0f * s, ImGui::CalcTextSize(resetLabel.c_str()).x + 44.0f * s);
         float const       bottomTop =
-            mMultiTrackOpen ? (displayH - 20.0f * s - 364.0f * s) : (dockAutoHidden ? (displayH - 14.0f * s) : dockY);
+            mMultiTrackOpen ? (displayH - 20.0f * s - 364.0f * s) : (timelineHidden ? (displayH - 14.0f * s) : dockY);
         float const pillX = safeRect.right() - 24.0f * s - pillW;
         float const pillY = std::max(safeRect.y + 110.0f * s, bottomTop - 12.0f * s - pillH);
 
@@ -1433,8 +1413,8 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         ImGui::End();
     }
 
-    // 5. Centered 2-row obsidian bottom dock (!dockAutoHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen).
-    if (!dockAutoHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen) {
+    // 5. Centered two-row bottom dock.
+    if (!previewHidingChrome && !timelineHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen) {
         float const dockW = std::min(648.0f * s, std::max(460.0f * s, displayW - 48.0f * s));
         float const row1H = 54.0f * s;
         float const row2Y = row1H;
@@ -1933,6 +1913,12 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     // 8. Centered single-layer menu modal.
     mMenuModal.draw(panels, ctx, &escapeConsumed);
+
+    if (previewHidingChrome && drawPreviewTouchSurface(false) && !mPreviewInterruptSwallowing && !ctx.state.paused) {
+        ctx.submitAction({state::EditorActionType::TogglePause});
+        mPreviewInterruptSwallowing = true;
+    }
+    if (mPreviewInterruptSwallowing) drawPreviewTouchSurface(true);
 
     if (escapeConsumed) {
         widgets::consumeEscape();

@@ -2,6 +2,7 @@
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/Recorder.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/editor/ui/iconfont.h"
@@ -30,6 +31,9 @@
 #include <string_view>
 
 namespace playback::platform::android {
+
+void publishPreviewPlayhead(int tick) noexcept;
+
 namespace {
 
 enum class Action { Browser, Editor, Toggle, Finish, Cancel };
@@ -37,6 +41,7 @@ struct HudFrame {
     NativeUiSnapshot native;
     game::WorldGuard guard{};
     bool inWorld{}, showPill{}, canEdit{};
+    bool screenPreview{}, dialogVisible{};
     std::string banner;
 };
 
@@ -345,6 +350,7 @@ void resetHudOverlay() {
     {
         std::lock_guard lock(context.mutex);
         context.seekPending.reset();
+        playback::platform::android::publishPreviewPlayhead(-1);
     }
     std::lock_guard lock(hudMutex);
     pending.clear();
@@ -410,6 +416,9 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     HudFrame frame;
     frame.guard = session.guard;
     frame.inWorld = session.inWorld;
+    // Only the game thread reads the live presentation and recording dialog state.
+    frame.screenPreview = context.presentationGuard == session.guard && context.presentation.visibility.screenPreview;
+    frame.dialogVisible = binding->recordingVm.isDialogVisible();
     frame.canEdit = replayer && !recorder.isActive();
     if (replayer) frame.banner = replayer->replayWorldStatusBanner();
     else if (simulation.isolated && !simulation.joined)
@@ -418,6 +427,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     {
         std::lock_guard lock(context.mutex);
         context.seekPending = snap.seekPending;
+        playback::platform::android::publishPreviewPlayhead(snap.previewFreeView ? -1 : snap.currentTick);
     }
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
     static bool const packPresent = [] {
@@ -435,7 +445,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .browserOpen           = snap.browser.visible,
         .editorOpen            = editorVisible,
         .loadingScreenVisible  = session.loadingScreenVisible,
-        .dialogVisible         = binding->recordingVm.isDialogVisible(),
+        .dialogVisible         = frame.dialogVisible,
         .thumbnailPending      = recorder.isThumbnailPending(),
     });
     using Element = visuals::HudElement;
@@ -458,6 +468,20 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     });
     std::lock_guard lock(hudMutex);
     published = std::move(frame);
+}
+
+bool suppressOverlayForGameScreen() {
+    auto const& runtime = AndroidGameRuntime::instance();
+    if (!runtime.isInWorld()) return false;
+    auto const screen = runtime.currentTopScreen();
+    if (screen.empty() || screen == "hud_screen") return false;
+    if (exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive()) return false;
+
+    auto const sessionId = runtime.worldSessionId();
+    std::lock_guard lock(hudMutex);
+    if (published.guard.sessionId != sessionId) return true;
+    if (published.dialogVisible) return false;
+    return !(published.screenPreview && core::replay::isReplayPoppableScreen(screen));
 }
 
 void drawHudOverlay(int width, int height, float scale) {

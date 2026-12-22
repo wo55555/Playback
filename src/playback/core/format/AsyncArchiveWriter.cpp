@@ -590,7 +590,7 @@ bool AsyncArchiveWriter::writeReplayChunk(std::string chunkName, std::string met
 
                 // Keep both recovery paths intact until the new primary is safely published.
                 bool const rotate = std::filesystem::exists(metaFile);
-                if (rotate) std::filesystem::copy_file(metaFile, backup);
+                if (rotate) std::filesystem::copy_file(metaFile, backup, std::filesystem::copy_options::overwrite_existing);
                 std::filesystem::rename(tempFile, metaFile);
                 if (rotate) std::filesystem::rename(backup, mRecordPath / "metadata.json.old");
             } catch (...) {

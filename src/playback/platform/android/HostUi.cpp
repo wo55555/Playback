@@ -2,14 +2,24 @@
 
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/System.h"
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/utils/Log.h"
 
 #include <system_error>
 #include <utility>
+
+namespace playback::exporting {
+
+bool isOfflineRenderClockAvailable() {
+    return platform::android::AndroidGameRuntime::instance().isOfflineRenderClockAvailable();
+}
+
+} // namespace playback::exporting
 
 namespace playback::platform::android {
 
@@ -43,6 +53,7 @@ std::vector<core::ui::FileBrowserRoot> pickerRoots() {
 } // namespace
 
 core::ui::PlatformTraits traits() noexcept {
+    bool const canEncode = exporting::FfmpegVideoWriter::isAvailable() && exporting::isOfflineRenderClockAvailable();
     return {
         .defaultInputMode           = core::ui::InputMode::Touch,
         .hasDesktopWindow           = false,
@@ -50,7 +61,7 @@ core::ui::PlatformTraits traits() noexcept {
         .caseSensitiveFs            = true,
         .supportsFilePicker         = true,
         .supportsRevealPath         = true,
-        .supportsVideoEncoding      = exporting::FfmpegVideoWriter::isAvailable(),
+        .supportsVideoEncoding      = canEncode,
         .supportsGameAudioCapture   = audio::exportcap::isAvailable(),
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,

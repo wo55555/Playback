@@ -80,6 +80,18 @@ struct Position {
     float x, y, z;
 };
 using ListenerFn = int (*)(void*, int, Position*, Position*, Position*, Position*);
+struct ListenerBaseline {
+    void*      system;
+    uint64_t   generation;
+    ListenerFn set;
+    Position   position{}, velocity{}, forward{}, up{};
+
+    bool operator()() {
+        auto owner = hooks::acquireSystemLease(system, generation);
+        return owner ? set(system, 0, &position, &velocity, &forward, &up) == FMOD_OK
+                     : hooks::hasConfirmedSystemRelease(system, generation);
+    }
+};
 } // namespace
 bool native::audioReady() {
     auto& a = hooks::fmodApi();
@@ -101,18 +113,21 @@ Status setListener(Context& c, AudioListenerData const& listener) {
     auto get   = fmodFunction<ListenerFn>("FMOD_System_Get3DListenerAttributes");
     auto set   = fmodFunction<ListenerFn>("FMOD_System_Set3DListenerAttributes");
     if (!lease || !get || !set) return unavailable(__func__);
-    auto*    system     = lease.system();
-    auto     generation = lease.generation();
-    Position saved{}, velocity{}, forward{}, up{};
-    if (get(system, 0, &saved, &velocity, &forward, &up)) return failed(__func__);
+    if (c.restoreListener) {
+        auto const* saved = c.restoreListener.target<ListenerBaseline>();
+        if (!saved) return busy(__func__);
+        if (saved->system != lease.system() || saved->generation != lease.generation()) {
+            if (!hooks::hasConfirmedSystemRelease(saved->system, saved->generation)) return busy(__func__);
+            c.restoreListener = {};
+            c.listener        = {};
+        }
+    }
+    ListenerBaseline current{lease.system(), lease.generation(), set};
+    if (get(current.system, 0, &current.position, &current.velocity, &current.forward, &current.up))
+        return failed(__func__);
     Position position{listener.x, listener.y, listener.z};
-    if (set(system, 0, &position, &velocity, &forward, &up)) return failed(__func__);
-    if (!c.restoreListener)
-        c.restoreListener = [=]() mutable {
-            auto owner = hooks::acquireSystemLease(system, generation);
-            return owner ? set(system, 0, &saved, &velocity, &forward, &up) == FMOD_OK
-                         : hooks::hasConfirmedSystemRelease(system, generation);
-        };
+    if (set(current.system, 0, &position, &current.velocity, &current.forward, &current.up)) return failed(__func__);
+    if (!c.restoreListener) c.restoreListener = current;
     c.listener = listener;
     return okStatus();
 }

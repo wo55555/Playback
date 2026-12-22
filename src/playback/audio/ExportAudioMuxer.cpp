@@ -83,9 +83,63 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
     }
 }
 
+struct VideoInterleaver {
+    AVFormatContext* input;
+    AVStream const*  source;
+    AVFormatContext* output;
+    AVStream*        target;
+    AVPacket*        packet;
+    bool             pending{};
+    bool             eof{};
+    bool             wroteVideo{};
+    std::string_view failure{};
+
+    int writeThrough(AVPacket const* audio, AVRational audioTimeBase) {
+        while (!eof) {
+            if (!pending) {
+                int const readErr = av_read_frame(input, packet);
+                if (readErr == AVERROR_EOF) {
+                    eof = true;
+                    break;
+                }
+                if (readErr < 0) {
+                    failure = "failed to read video packet";
+                    return readErr;
+                }
+                if (packet->stream_index != source->index) {
+                    av_packet_unref(packet);
+                    continue;
+                }
+                pending = true;
+            }
+            if (audio) {
+                auto const videoTs = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+                auto const audioTs = audio->dts != AV_NOPTS_VALUE ? audio->dts : audio->pts;
+                if (audioTs == AV_NOPTS_VALUE || (videoTs != AV_NOPTS_VALUE
+                    && av_compare_ts(videoTs, source->time_base, audioTs, audioTimeBase) > 0)) {
+                    break;
+                }
+            }
+            bool const hasData = packet->size > 0;
+            av_packet_rescale_ts(packet, source->time_base, target->time_base);
+            packet->stream_index = target->index;
+            packet->pos          = -1;
+            int const writeErr   = av_interleaved_write_frame(output, packet);
+            av_packet_unref(packet);
+            pending = false;
+            if (writeErr < 0) {
+                failure = "failed to write video packet";
+                return writeErr;
+            }
+            if (hasData) wroteVideo = true;
+        }
+        return 0;
+    }
+};
+
 [[nodiscard]] int drainAudioPackets(
     AVCodecContext*  encCtx,
-    AVFormatContext* outCtx,
+    VideoInterleaver& video,
     AVStream*        outAudioStream,
     AVPacket*        outPkt,
     bool&            wroteAudio
@@ -98,11 +152,13 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
         if (recvErr < 0) {
             return recvErr;
         }
+        int const videoErr = video.writeThrough(outPkt, encCtx->time_base);
+        if (videoErr < 0) return videoErr;
         av_packet_rescale_ts(outPkt, encCtx->time_base, outAudioStream->time_base);
         outPkt->stream_index = outAudioStream->index;
         outPkt->pos          = -1;
         bool const hasData   = outPkt->size > 0;
-        int const  writeErr  = av_interleaved_write_frame(outCtx, outPkt);
+        int const  writeErr  = av_interleaved_write_frame(video.output, outPkt);
         av_packet_unref(outPkt);
         if (writeErr < 0) {
             return writeErr;
@@ -185,7 +241,7 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
 [[nodiscard]] int encodeFifoFrame(
     AVAudioFifo*     fifo,
     AVCodecContext*  encCtx,
-    AVFormatContext* outCtx,
+    VideoInterleaver& video,
     AVStream*        outAudioStream,
     AVFrame*         encFrame,
     AVPacket*        outPkt,
@@ -233,7 +289,7 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
     if (err < 0) {
         return err;
     }
-    return drainAudioPackets(encCtx, outCtx, outAudioStream, outPkt, wroteAudio);
+    return drainAudioPackets(encCtx, video, outAudioStream, outPkt, wroteAudio);
 }
 
 struct MuxScratch {
@@ -370,7 +426,9 @@ bool mux(
         return closeErr;
     };
 
+    VideoInterleaver video{};
     auto failMsg = [&](std::string_view reason, std::optional<int> errCode = std::nullopt) -> bool {
+        if (!video.failure.empty()) reason = video.failure;
         closeAll();
         std::string detail;
         if (errCode.has_value()) {
@@ -574,12 +632,23 @@ bool mux(
         return failMsg("failed to allocate packet or frames");
     }
 
-    // Copy all video packets first and track duration so audio matches -shortest.
+    // Measure the presentation span without queueing packets. Container duration can include padding.
+    // Keep the original input at the start so the mux pass retains leading and reordered frames.
+    AVFormatContext* rawScan = nullptr;
+    err = avformat_open_input(&rawScan, videoPathUtf8.c_str(), nullptr, nullptr);
+    if (err < 0) return failMsg("failed to open video for duration scan", err);
+    media::AvFormatInputPtr scan(rawScan);
+    err = avformat_find_stream_info(scan.get(), nullptr);
+    if (err < 0) return failMsg("failed to inspect video duration", err);
+    if (static_cast<unsigned>(inVideoStreamIdx) >= scan->nb_streams
+        || av_cmp_q(scan->streams[inVideoStreamIdx]->time_base, inVideoStream->time_base) != 0) {
+        return failMsg("video stream changed during duration scan");
+    }
     int64_t  minVideoTs       = AV_NOPTS_VALUE;
     int64_t  maxVideoEndTs    = AV_NOPTS_VALUE;
     uint64_t videoPacketCount = 0;
     for (;;) {
-        err = av_read_frame(inVideoCtx.get(), pkt.get());
+        err = av_read_frame(scan.get(), pkt.get());
         if (err == AVERROR_EOF) {
             break;
         }
@@ -602,16 +671,10 @@ bool mux(
                 maxVideoEndTs = endTs;
             }
         }
-        av_packet_rescale_ts(pkt.get(), inVideoStream->time_base, outVideoStream->time_base);
-        pkt->stream_index = outVideoStream->index;
-        pkt->pos          = -1;
-        err               = av_interleaved_write_frame(outCtx.get(), pkt.get());
         av_packet_unref(pkt.get());
-        if (err < 0) {
-            return failMsg("failed to write video packet", err);
-        }
         if (hasData) ++videoPacketCount;
     }
+    scan.reset();
     if (videoPacketCount == 0) {
         return failMsg("no video packets written");
     }
@@ -666,6 +729,10 @@ bool mux(
         return failMsg("failed to allocate audio FIFO");
     }
 
+    media::AvPacketPtr videoPkt(av_packet_alloc());
+    if (!videoPkt) return failMsg("failed to allocate video packet");
+    video = {inVideoCtx.get(), inVideoStream, outCtx.get(), outVideoStream, videoPkt.get()};
+
     int64_t samplesPushedToFifo = 0;
     int64_t nextAudioPts        = 0;
     bool    wroteAudio          = false;
@@ -675,7 +742,7 @@ bool mux(
             int const stepErr = encodeFifoFrame(
                 fifo.get(),
                 encCtx.get(),
-                outCtx.get(),
+                video,
                 outAudioStream,
                 encFrame.get(),
                 encodedPkt.get(),
@@ -788,7 +855,7 @@ bool mux(
         err                     = encodeFifoFrame(
             fifo.get(),
             encCtx.get(),
-            outCtx.get(),
+            video,
             outAudioStream,
             encFrame.get(),
             encodedPkt.get(),
@@ -806,13 +873,17 @@ bool mux(
     if (err < 0 && err != AVERROR_EOF) {
         return failMsg("failed to flush audio encoder", err);
     }
-    err = drainAudioPackets(encCtx.get(), outCtx.get(), outAudioStream, encodedPkt.get(), wroteAudio);
+    err = drainAudioPackets(encCtx.get(), video, outAudioStream, encodedPkt.get(), wroteAudio);
     if (err < 0) {
         return failMsg("failed to drain flushed audio packets", err);
     }
     if (!wroteAudio) {
         return failMsg("no audio packets written");
     }
+
+    err = video.writeThrough(nullptr, encCtx->time_base);
+    if (err < 0) return failMsg(video.failure, err);
+    if (!video.wroteVideo) return failMsg("no video packets written");
 
     err = av_write_trailer(outCtx.get());
     if (err < 0) {

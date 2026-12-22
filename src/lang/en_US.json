@@ -478,6 +478,7 @@
                 "startTick": "Start tick",
                 "endTick": "End tick",
                 "resolution": "Resolution",
+                "nativeResolution": "Native resolution",
                 "ssaa": "SSAA",
                 "warmupFrames": "Warm-up frames",
                 "extraRenders": "Extra renders",
@@ -645,6 +646,7 @@
                 "addCamera": "Add camera track",
                 "tools": "Select / Razor / Pen tool",
                 "splitClip": "Split clip at playhead",
+                "trimClip": "Trim clip in / out to playhead",
                 "trimClipEdges": "Trim clip in / out to playhead",
                 "toggleClipExport": "Toggle clip export",
                 "selectCamera": "Switch to camera 1 / 2 / 3",
@@ -842,6 +844,7 @@
                 "stopFollow": "Stop following"
             },
             "inspector": {
+                "overlayDrawer": "Overlay",
                 "selection": "Properties",
                 "export": "Export",
                 "settings": "Settings",
@@ -880,6 +883,8 @@
                 "disableServerResourcePacks": "Disable Server Resource Packs",
                 "disableServerResourcePacksHint": "Takes effect when loading a replay. Reload to apply to the current session.",
                 "serverPacksLoadedHint": "This replay loaded with server resource packs enabled.",
+                "serverPacksFailedHint": "Failed to mount server resource packs for this replay.",
+                "serverPacksUnavailableHint": "Server resource packs are not supported by the current platform runtime.",
                 "serverPacksSkippedHint": "This replay loaded with server resource packs disabled.",
                 "serverPacksNoneHint": "This replay does not contain server resource packs.",
                 "reloadAtCurrentTick": "Reload at Current Tick",
@@ -1331,6 +1336,8 @@
                 "playbackSpeed": "Speed",
                 "backToList": "Replays",
                 "multitrack": "Tracks",
+                "hideTimeline": "Hide timeline",
+                "showTimeline": "Show timeline",
                 "collapse": "Collapse",
                 "updateKeyframe": "Update Key"
             }
@@ -1376,6 +1383,8 @@
     },
     "android": {
         "hud": {
+            "recordStartFailed": "Failed to start recording",
+            "openingReplay": "Opening replay world...",
             "replays": "Replays",
             "editor": "Editor",
             "rec": "REC"

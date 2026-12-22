@@ -1140,6 +1140,16 @@ void Replayer::evaluateCameraPresentationOwned() {
                 lock.lock();
             }
 
+            auto controlPose = livePose;
+            bool const previewShot = preSampledPreview.state.has_value() || effectiveMode != CameraMode::Interpolated;
+            if (mFullscreenNativeControl && mObserverRenderSnapshot.evaluatedCamera && mClock.isPaused() && previewShot) {
+                // The rendered camera still reflects our override. Only acknowledge a park
+                // from the player after both the local move and any server move have settled.
+                lock.unlock();
+                controlPose = mDriver.observerPending() ? LivePose{} : mDriver.readLivePose();
+                lock.lock();
+                if (mPendingObserverPark) controlPose = {};
+            }
             bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
             auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
             if (manualFollow) {
@@ -1153,6 +1163,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                 resolveFollow(effectiveChoice);
             }
 
+            bool const wasPreviewing = keyframe::wasPreviewCameraApplied();
             camOut = mCamera.evaluateFrame(
                 true,
                 mLiveSession,
@@ -1162,7 +1173,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                     render.eyeAnchor = sampleEntityAnchorLocked(time, choice);
                     return render.eyeAnchor;
                 },
-                livePose,
+                controlPose,
                 preSampledPreview,
                 [this, &lock](auto const& anchor, auto const& target) {
                     lock.unlock();
@@ -1173,7 +1184,8 @@ void Replayer::evaluateCameraPresentationOwned() {
                 render.effectiveSubjectId,
                 {.isPaused = mClock.isPaused(), .seekFinishCount = seekFinishCount()}
             );
-            if (!manualFollow && mFullscreenNativeControl && mClock.isPaused()) {
+            bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
+            if (pausedNative) {
                 effectiveMode = CameraMode::Interpolated;
                 render.effectiveSubjectId.reset();
                 render.eyeAnchor.reset();
@@ -1181,21 +1193,18 @@ void Replayer::evaluateCameraPresentationOwned() {
             }
             if (camOut.applyOverride) {
                 listener               = {camOut.x, camOut.y, camOut.z, true};
-                render.evaluatedCamera = keyframe::CameraRenderState{
-                    camOut.x,
-                    camOut.y,
-                    camOut.z,
-                    camOut.yaw,
-                    camOut.pitch,
-                    0.0f,
-                    camOut.fov
-                };
+                render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
             }
+            if (pausedNative && previewShot && camOut.applyOverride
+                && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
+                mPendingObserverPark = render.evaluatedCamera;
+            }
+            // An undispatched park cannot acknowledge arrival. Clearing here means the
+            // controller exhausted its bounded retry window or cancelled the preview.
             if (camOut.clearOverride) mPendingObserverPark.reset();
             if (mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
                 render.parkPending     = true;
                 render.evaluatedCamera = mPendingObserverPark;
-                if (!render.waitingForScreenClose) mPendingObserverPark.reset();
             }
         }
         render.followViewActive = effectiveMode != CameraMode::Interpolated;
@@ -1214,7 +1223,10 @@ void Replayer::evaluateCameraPresentationOwned() {
     if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
     if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
         && render.evaluatedCamera) {
-        mDriver.setObserverPose(*render.evaluatedCamera);
+        if (mDriver.setObserverPose(*render.evaluatedCamera, render.parkPending) && render.parkPending) {
+            std::lock_guard lock(mMutex);
+            if (mPendingObserverPark == render.evaluatedCamera) mPendingObserverPark.reset();
+        }
     }
 }
 
@@ -1364,9 +1376,19 @@ bool Replayer::setPaused(bool paused) {
         if (changed) {
             auto const now = std::chrono::steady_clock::now();
             if (paused) {
-                if (mExport.phase() == ReplayExportTimelinePhase::Inactive) mCamera.parkPlayingPreviewOnPause();
+                if (mExport.phase() == ReplayExportTimelinePhase::Inactive && mFullscreenNativeControl
+                    && mCamera.wantsPreviewTimelineSample() && keyframe::wasPreviewCameraApplied()) {
+                    if (auto const displayed = keyframe::takeLastPreviewPose()) {
+                        mCamera.parkObserver(*displayed);
+                        mPendingObserverPark = displayed;
+                    } else {
+                        mCamera.parkPlayingPreviewOnPause();
+                        mPendingObserverPark = mObserverRenderSnapshot.evaluatedCamera;
+                    }
+                }
                 mClientTickClock.pause(now);
             } else {
+                mPendingObserverPark.reset();
                 mClientTickClock.resume(now);
             }
         }

@@ -655,24 +655,40 @@ void trustReplaySkin(SerializedSkinRef& skin) {
     skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
 }
 
+void applyReplaySkin(Player& player, SerializedSkinRef const& skin) {
+    if (!hasUsableReplaySkin(skin)) return;
+    player.updateSkin(skin, static_cast<int>(player.getClientSubId()));
+    player.mFirstPersonAnimationComponent.reset();
+}
+
+void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid) {
+    auto const& entries = level.getPlayerList();
+    auto const  entry   = entries.find(uuid);
+    if (entry != entries.end()) applyReplaySkin(player, *entry->second.mSkin);
+}
+
 template <class List>
-void sanitizeReplayList(List& list) {
-    auto prepare = [](SerializedSkinRef& skin) {
+std::vector<mce::UUID> sanitizeReplayList(List& list) {
+    std::vector<mce::UUID> added;
+    auto prepare = [&](auto& entry) {
+        auto& skin = *entry.mSkin;
         if (!hasUsableReplaySkin(skin)) skin = compat::createTrustedDefaultSkin();
         trustReplaySkin(skin);
+        added.push_back(*entry.mUUID);
     };
     if constexpr (requires { list.mAction; }) {
-        if (list.mAction != PlayerListPacketType::Add) return;
-        for (auto& entry : *list.mEntries) prepare(*entry.mSkin);
+        if (list.mAction != PlayerListPacketType::Add) return {};
+        for (auto& entry : *list.mEntries) prepare(entry);
     } else {
         for (auto& entry : *list.mEntries) {
             std::visit([&](auto& value) {
                 if constexpr (requires { value.mSkin; }) {
-                    if (value.mAction == PlayerListPacketType::Add) prepare(*value.mSkin);
+                    if (value.mAction == PlayerListPacketType::Add) prepare(value);
                 }
             }, entry);
         }
     }
+    return added;
 }
 
 template <class Saved>
@@ -1359,17 +1375,40 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     auto packet = decode(type, payload);
     if (!packet) return invalid(__func__);
     switch (type) {
-    case MinecraftPacketIds::AddPlayer:
-        sanitizeReplayPlayer(static_cast<AddPlayerPacket&>(*packet));
-        break;
-    case MinecraftPacketIds::PlayerList:
-        sanitizeReplayList(static_cast<PlayerListPacket&>(*packet));
-        break;
+    case MinecraftPacketIds::AddPlayer: {
+        auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
+        sanitizeReplayPlayer(addPlayer);
+        auto const runtimeId = *addPlayer.mRuntimeId;
+        auto const uuid      = *addPlayer.mUuid;
+        auto const status    = dispatch(c, std::move(packet));
+        if (!isOk(status)) return status;
+        auto& level = local()->getLevel();
+        if (auto* actor = level.getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
+            auto& player = static_cast<Player&>(*actor);
+            if (player.getUuid() == uuid) applyListedSkin(level, player, uuid);
+        }
+        return status;
+    }
+    case MinecraftPacketIds::PlayerList: {
+        auto const added  = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet));
+        auto const status = dispatch(c, std::move(packet));
+        if (!isOk(status)) return status;
+        auto& level = local()->getLevel();
+        for (auto const& uuid : added) {
+            if (auto* player = level.getPlayer(uuid)) applyListedSkin(level, *player, uuid);
+        }
+        return status;
+    }
     case MinecraftPacketIds::PlayerSkin: {
-        auto& skin = *static_cast<PlayerSkinPacket&>(*packet).mSkin;
+        auto& update = static_cast<PlayerSkinPacket&>(*packet);
+        auto& skin   = *update.mSkin;
         if (!hasUsableReplaySkin(skin)) return okStatus();
         trustReplaySkin(skin);
-        break;
+        auto const status = dispatch(c, packet);
+        if (isOk(status)) {
+            if (auto* player = local()->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, skin);
+        }
+        return status;
     }
     case MinecraftPacketIds::MapData: {
         auto& map = static_cast<ClientboundMapItemDataPacket&>(*packet);

@@ -56,7 +56,6 @@ DetectionState& detectionState() {
 }
 
 [[nodiscard]] bool probeHardwareEncoder(AVCodec const* codec, std::string_view name) {
-    (void)name;
     if (codec == nullptr) return false;
 
     media::ScopedAvLogCapture const logCapture;
@@ -72,7 +71,19 @@ DetectionState& detectionState() {
     ctx->pix_fmt      = AV_PIX_FMT_NV12;
     ctx->bit_rate     = 2'000'000;
 
-    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
+    AVDictionary* options = nullptr;
+    if (backendOfEncoder(name) == ExportEncoderBackend::MediaCodec) {
+        auto const plan = buildVideoEncoderPlan(ExportSettings{}, name);
+        for (auto const& opt : plan.codecOptions) {
+            if (media::setAvDictOption(&options, opt.key.c_str(), opt.value.c_str()) < 0) {
+                av_dict_free(&options);
+                return false;
+            }
+        }
+    }
+    int const openResult = avcodec_open2(ctx.get(), codec, &options);
+    av_dict_free(&options);
+    if (openResult < 0) return false;
 
     media::AvFramePtr frame(av_frame_alloc());
     if (!frame) return false;

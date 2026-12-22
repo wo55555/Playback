@@ -33,6 +33,8 @@
 
 namespace playback::platform::android::detail {
 
+void clearCachedReplaySkins() noexcept;
+
 [[nodiscard]] bool hasPersistentNbtHooks(AndroidGameAnchors const& a) noexcept {
     return isValidVtable(a.vtableStringByteInput, a) && isValidVtable(a.vtableCompoundTag, a)
         && isCodePtrInImage(a.nbtIoReadVa, a) && isCodePtrInImage(a.compoundTagDeletingDtorVa, a);
@@ -429,6 +431,7 @@ void AndroidGameRuntime::requestLeaveGameAsync() {
         mIsLeaveGameDone.store(false, std::memory_order_release);
     }
     auto leave = [this](void* ci) {
+        clearCachedReplaySkins();
         if (!isSanePtr(ci)) return;
         AndroidGameAnchors const& a = mDetourAnchors;
         if (!isCodePtrInImage(a.ciRequestLeaveGameAsyncVa, a)) return;
@@ -720,6 +723,7 @@ auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
 }
 
 void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
+    if (endSession) clearCachedReplaySkins();
     std::optional<PendingDimensionTeleport> pending;
     {
         std::scoped_lock lock(mDimensionMutex, mTickDedupMutex);

@@ -124,8 +124,8 @@ void WorldDriver::onExportCompatCameraChanged(model::CameraKeyframeMode mode, st
     publishCompatSnapshot();
 }
 
-void WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose) {
-    if (shouldInterruptCurrentTick()) return;
+bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force) {
+    if (shouldInterruptCurrentTick()) return false;
 
     auto const             caps = game::client::capabilities(mContext);
     game::CameraPose const camera{
@@ -141,32 +141,33 @@ void WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose) {
     next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
                      : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
                                                                              : game::CameraMode::Override;
-    if (commit(std::move(next))) syncObserver();
+    return commit(std::move(next)) && syncObserver(force);
 }
 
-void WorldDriver::syncObserver() {
+bool WorldDriver::syncObserver(bool force) {
     auto guard = activeGuard();
     if (guard != mObserverGuard) {
         mObserver->invalidate();
         mObserverGuard = guard;
     }
     auto const& camera = mPresentation.camera.pose;
-    if (!camera || mServerMove->load() || mObserver->hasPending() || shouldInterruptCurrentTick()) return;
+    if (!camera || observerPending() || shouldInterruptCurrentTick()) return false;
     auto caps = game::client::capabilities(mContext);
-    if (!caps.observerPose.available) return;
+    if (!caps.observerPose.available) return false;
     auto plan = mObserver->planSync(
         {camera->position, camera->yaw, camera->pitch, camera->roll, camera->fov, camera->valid},
         guard.sessionId,
-        guard.dimensionId
+        guard.dimensionId,
+        force
     );
-    if (!plan) return;
+    if (!plan) return false;
     auto status = game::okStatus();
     if (plan->correctionResetRequired) status = game::view::resetMovementCorrection(mContext, guard);
     if (game::isOk(status)) status = game::view::setObserverFeet(mContext, guard, plan->feet, plan->yaw, plan->pitch);
     if (!game::isOk(status) || mLiveSession || !caps.serverObserverFeet.available) {
         mObserver->complete(plan->generation, game::isOk(status));
         report(status);
-        return;
+        return game::isOk(status);
     }
     // Invalidation retires the observer plan, but the native server task must still finish before another post.
     mServerMove->store(true);
@@ -200,7 +201,9 @@ void WorldDriver::syncObserver() {
         mServerMove->store(false);
         mObserver->complete(plan->generation, false);
         report(*failure);
+        return false;
     }
+    return true;
 }
 
 

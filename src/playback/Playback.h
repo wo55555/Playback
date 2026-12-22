@@ -61,6 +61,7 @@ public:
     void draw(game::SurfaceMetrics const&, float dtSeconds);
 
 private:
+    class CompatRecorderAdapter;
     void onTick(game::TickSample const&);
     void onClientUpdate(game::ClientUpdateSample const&);
     void onPacket(game::PacketView const&);
@@ -83,6 +84,7 @@ private:
     game::PacketCaptureMode mMode{game::PacketCaptureMode::Off};
     bool mCaptureAvailable{};
     std::unique_ptr<core::recording::Recorder> mRecorder;
+    std::unique_ptr<CompatRecorderAdapter> mCompatRecorderAdapter;
     std::unique_ptr<core::replay::Replayer> mReplayer;
     std::unique_ptr<exporting::ExportSession> mExport;
     std::unique_ptr<editor::EditorRuntimeHost> mEditor;

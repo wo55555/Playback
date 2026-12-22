@@ -4,6 +4,9 @@
 
 #include <zip.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -159,7 +162,10 @@ bool writeArchive(
         }
     }
 
-    auto const tempPath = std::filesystem::path(archivePath).concat(".tmp");
+    static std::atomic<std::uint64_t> sequence{0};
+    auto tempPath = archivePath;
+    tempPath += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "."
+              + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
     {
         auto archive = openZip(tempPath, ZIP_CREATE | ZIP_TRUNCATE, error);
         if (!archive) {

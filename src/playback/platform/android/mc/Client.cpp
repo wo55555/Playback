@@ -1,8 +1,12 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
+#include "playback/audio/AudioHooks.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
@@ -1662,7 +1666,7 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
     out.bgfxExportResizeHooked      = mBgfxResizeHooked.load(std::memory_order_acquire);
     out.renderChunkHooked           = mRenderChunkHooked.load(std::memory_order_acquire);
-    out.fmodNrtHooked               = mFmodNrtHooked.load(std::memory_order_acquire);
+    out.fmodNrtHooked               = isFmodNrtHooksInstalled();
     out.entityRenderHooked          = isEntityRenderHooksInstalled();
     out.resourcePackRepoReady       = areResourcePacksReady();
     out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
@@ -2225,7 +2229,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         mLivePose = AndroidLivePose{};
     }
 
-    if (mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
+    // Menu transitions must reach overlay input routing on the next in-world update.
+    if (inGame || mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
         pollTopScreenName(ci);
     }
     updateLocalDimensionSnapshot(ci);
@@ -3479,6 +3484,35 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
     }
 }
 
+namespace {
+// Published alongside seekPending under the active context mutex.
+int previewPlayhead = -1;
+
+keyframe::CameraTimelineRenderContextHandle previewFrame(game::Context& c, float nativePartial, float& partialTick) {
+    constexpr auto source = keyframe::CameraTimelineSource::Preview;
+    int            tick;
+    bool           paused;
+    {
+        std::lock_guard lock(c.mutex);
+        if (!c.simulation.joined || c.simulation.exportTimeline) return {};
+        paused = c.simulation.paused;
+        tick   = c.seekPending.value_or(true) ? -1 : previewPlayhead;
+    }
+    if (paused) partialTick = c.presentation.environment.partialTickOverride.value_or(0.f);
+    if (tick < 0 || paused || c.presentation.observer.followActive || !keyframe::currentCameraTimeline(source)) return {};
+    auto const time = core::replay::ReplayPlaybackClock::cameraSample(tick, nativePartial);
+    if (!time) return {};
+    auto sample = keyframe::sampleCameraTimeline(source, *time);
+    if (!sample || !core::camera::isFiniteCameraState(sample->state)) return {};
+    static std::atomic_uint64_t serial{};
+    return keyframe::publishCameraTimelineRenderContext(
+        {*time, source, 0, std::move(sample), {}, serial.fetch_add(1, std::memory_order_relaxed) + 1}
+    );
+}
+} // namespace
+
+void publishPreviewPlayhead(int tick) noexcept { previewPlayhead = tick; }
+
 void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partialTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
@@ -3495,9 +3529,30 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
 
     auto orig = reinterpret_cast<GameRendererRenderCurrentFrameFn>(loadOrigPtr(mOrigGameRendererRenderCurrentFrame));
     if (orig) {
-        float const alpha = presentationHooks.partialTick.load();
-        if (alpha >= 0 && !isStopping() && isInWorld()) partialTick = alpha;
-        orig(gr, partialTick);
+        bool const  active        = !isStopping() && isInWorld();
+        auto const  existing      = keyframe::currentCameraTimelineRenderContext();
+        float const nativePartial = partialTick;
+        if (float const alpha = presentationHooks.partialTick.load(); active && alpha >= 0) partialTick = alpha;
+        keyframe::CameraTimelineRenderContextHandle context;
+        if (!existing && active && isOnGameThread() && mCameraRenderEnabled.load(std::memory_order_acquire)
+            && mReplayWorldJoined.load(std::memory_order_acquire)) {
+            context = previewFrame(game::activeContext(), nativePartial, partialTick);
+            if (context) partialTick = nativePartial;
+        }
+        if (!existing) keyframe::setPreviewCameraApplied(static_cast<bool>(context));
+        if (context) {
+            auto const& pose = context->sample->state;
+            keyframe::setLastPreviewPose(pose);
+            float const previousRoll = presentationHooks.roll.exchange(pose.roll);
+            {
+                keyframe::ScopedCameraTimelineRenderContext scope(context);
+                orig(gr, partialTick);
+            }
+            presentationHooks.roll.store(previousRoll);
+            keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview, context);
+        } else {
+            orig(gr, partialTick);
+        }
         if (!mStopping.load() && isInWorld()) game::completeNativeScene(game::activeContext());
     }
 }
@@ -3787,7 +3842,9 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
 }
 
 bool AndroidGameRuntime::isFmodNrtHooksInstalled() const noexcept {
-    return mFmodNrtHooked.load(std::memory_order_acquire);
+    playback::audio::hooks::FmodCallScope scope;
+    return scope && playback::audio::hooks::origUpdateFn() != nullptr
+        && playback::audio::hooks::origUpdateFloatFn() != nullptr;
 }
 
 void AndroidGameRuntime::setFmodGateUpdateFloat(bool gate) noexcept {
@@ -4189,7 +4246,10 @@ Status setSimulationMode(Context& c, SimulationMode const& next) {
         rt.setLevelSimPaused(next.levelPaused);
         std::lock_guard lock(c.mutex);
         c.simulation = next;
-        if (!next.isolated || !next.joined) c.seekPending.reset();
+        if (!next.isolated || !next.joined) {
+            c.seekPending.reset();
+            platform::android::publishPreviewPlayhead(-1);
+        }
         if (!next.gateClientTicks || start) {
             c.claimedGrant.reset();
             c.consumedGrant.reset();

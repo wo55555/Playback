@@ -5,6 +5,7 @@
 #include "playback/editor/EditorRuntimeHost.h"
 #include "playback/exporting/ExportSession.h"
 #include "playback/game/Audio.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/utils/Log.h"
 
 namespace playback {
@@ -14,7 +15,40 @@ game::Status busy(char const* reason) {
 }
 } // namespace
 
-Playback::Playback(game::Context& context) : mContext(context) {}
+// Keep the adapter stable across stops: a caller may already have loaded the source.
+class Playback::CompatRecorderAdapter final : public integration::ICompatRecorderSource {
+public:
+    void bind(core::recording::Recorder* recorder) noexcept {
+        std::lock_guard lock(mMutex);
+        mRecorder = recorder;
+    }
+    bool isRecordingActive() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->isRecording();
+    }
+    bool isRecordingPaused() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->isPaused();
+    }
+    int64_t recordingCurrentTick() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder ? mRecorder->getCurrentTick() : 0;
+    }
+    bool recordModData(
+        std::string_view channelName, uint32_t kind, uint32_t version, int64_t actorRuntimeId,
+        std::span<uint8_t const> payload
+    ) override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->recordModData(channelName, kind, version, actorRuntimeId, payload);
+    }
+
+private:
+    mutable std::mutex mMutex;
+    core::recording::Recorder* mRecorder{};
+};
+
+Playback::Playback(game::Context& context)
+: mContext(context), mCompatRecorderAdapter(std::make_unique<CompatRecorderAdapter>()) {}
 
 Playback::~Playback() {
     if (isSettled()) return;
@@ -26,10 +60,15 @@ Playback::~Playback() {
     (void)mEditor.release();
     (void)mExport.release();
     (void)mReplayer.release();
+    (void)mCompatRecorderAdapter.release();
     (void)mRecorder.release();
 }
 
 void Playback::destroyOwners() noexcept {
+    if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
+        integration::setCompatRecorderSource(nullptr);
+    }
+    mCompatRecorderAdapter->bind(nullptr);
     mEditor.reset();
     mExport.reset();
     mReplayer.reset();
@@ -103,6 +142,8 @@ game::Status Playback::start() {
         status = game::client::installEvents(mContext, std::move(events));
         installed = game::isOk(status);
         if (installed) {
+            mCompatRecorderAdapter->bind(mRecorder.get());
+            integration::setCompatRecorderSource(mCompatRecorderAdapter.get());
             onCapabilitiesChanged(game::client::capabilities(mContext));
             onSessionChanged(game::client::sessionState(mContext));
             status = updateCaptureMode(mRecorder->captureMode());
@@ -194,6 +235,9 @@ bool Playback::requestStop() noexcept {
 
 void Playback::releaseForAbruptExit() noexcept {
     std::lock_guard lock(mMutex);
+    if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
+        integration::setCompatRecorderSource(nullptr);
+    }
     mAbruptExit = true;
     if (mAccepting) mAccepting->store(false);
     if (mState != LifecycleState::Stopped) mState = LifecycleState::Stopping;

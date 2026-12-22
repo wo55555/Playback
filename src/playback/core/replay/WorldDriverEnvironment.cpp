@@ -9,6 +9,8 @@
 
 namespace playback::core::replay {
 
+static_assert(game::EnvironmentState{}.weatherMode == ReplayWeatherMode::Recorded);
+
 void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     if ((!mLiveSession && !hasJoinedReplayWorld()) || shouldInterruptCurrentTick()) return;
     auto const guard = activeGuard();
@@ -45,6 +47,7 @@ void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverrid
         state.rainLevel      = std::clamp(cmd.rain, 0.0f, 1.0f);
         state.lightningLevel = std::clamp(cmd.lightning, 0.0f, 1.0f);
         state.lockWeather    = cmd.weatherOverride != ReplayWeatherMode::Recorded;
+        state.weatherMode    = cmd.weatherOverride;
     }
 
     auto const caps = game::client::capabilities(mContext);

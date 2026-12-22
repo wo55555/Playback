@@ -2,6 +2,8 @@
 
 #if defined(__ANDROID__)
 
+#include "playback/game/System.h"
+#include "playback/utils/Log.h"
 #include <aaudio/AAudio.h>
 
 #include <algorithm>
@@ -161,6 +163,18 @@ bool PcmAudioOutput::open(PcmAudioSpec const& spec) {
     }
 
     mImpl->stream = stream;
+
+    auto const negotiatedRate = AAudioStream_getSampleRate(stream);
+    if (negotiatedRate != static_cast<int32_t>(spec.sampleRate)) {
+        mImpl->closeLocked();
+        log::warn(
+            game::activeContext(),
+            "Audio output sample rate mismatch: requested {} Hz, negotiated {} Hz",
+            spec.sampleRate,
+            negotiatedRate
+        );
+        return false;
+    }
 
     if (AAudioStream_getFormat(stream) != AAUDIO_FORMAT_PCM_I16
         || AAudioStream_getChannelCount(stream) != static_cast<int32_t>(spec.channels)) {

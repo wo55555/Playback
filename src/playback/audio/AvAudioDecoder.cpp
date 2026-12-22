@@ -204,7 +204,7 @@ std::optional<std::string> decodeAudioFileTo48kStereoFloat(
         return appendResampledSamples(resampleBuf.data(), converted, outPcmInterleaved, maxFramesAt48k);
     };
 
-    auto drainDecoderFrames = [&]() -> std::optional<std::string> {
+    auto drainDecoderFrames = [&](bool& receivedFrame) -> std::optional<std::string> {
         for (;;) {
             int const recvErr = avcodec_receive_frame(codecCtx.get(), frame.get());
             if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
@@ -213,11 +213,27 @@ std::optional<std::string> decodeAudioFileTo48kStereoFloat(
             if (recvErr < 0) {
                 return formatAvError("Failed to receive decoded audio frame", recvErr, logCapture);
             }
+            receivedFrame = true;
             auto resampleErr = resampleFrame(frame.get());
             av_frame_unref(frame.get());
             if (resampleErr.has_value()) {
                 return resampleErr;
             }
+        }
+    };
+
+    auto sendAndDrain = [&](AVPacket const* input) -> std::optional<std::string> {
+        for (;;) {
+            int const sendErr = avcodec_send_packet(codecCtx.get(), input);
+            if (sendErr < 0 && sendErr != AVERROR(EAGAIN) && !(!input && sendErr == AVERROR_EOF)) {
+                return formatAvError(
+                    input ? "Failed to send audio packet to decoder" : "Failed to flush audio decoder", sendErr, logCapture
+                );
+            }
+            bool receivedFrame = false;
+            if (auto failure = drainDecoderFrames(receivedFrame)) return failure;
+            if (sendErr != AVERROR(EAGAIN)) return std::nullopt;
+            if (!receivedFrame) return "Audio decoder made no progress while retrying input";
         }
     };
 
@@ -236,27 +252,16 @@ std::optional<std::string> decodeAudioFileTo48kStereoFloat(
             continue;
         }
 
-        int const sendErr = avcodec_send_packet(codecCtx.get(), packet.get());
+        if (auto failure = sendAndDrain(packet.get())) {
+            outPcmInterleaved.clear();
+            return failure;
+        }
         av_packet_unref(packet.get());
-        if (sendErr < 0 && sendErr != AVERROR(EAGAIN)) {
-            outPcmInterleaved.clear();
-            return formatAvError("Failed to send audio packet to decoder", sendErr, logCapture);
-        }
-
-        if (auto drainErr = drainDecoderFrames(); drainErr.has_value()) {
-            outPcmInterleaved.clear();
-            return drainErr;
-        }
     }
 
-    int const flushErr = avcodec_send_packet(codecCtx.get(), nullptr);
-    if (flushErr < 0 && flushErr != AVERROR_EOF) {
+    if (auto failure = sendAndDrain(nullptr)) {
         outPcmInterleaved.clear();
-        return formatAvError("Failed to flush audio decoder", flushErr, logCapture);
-    }
-    if (auto drainErr = drainDecoderFrames(); drainErr.has_value()) {
-        outPcmInterleaved.clear();
-        return drainErr;
+        return failure;
     }
 
     for (;;) {

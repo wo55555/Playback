@@ -85,7 +85,7 @@ void ReplayCameraController::clearPausedPreview() noexcept {
 
 void ReplayCameraController::parkPlayingPreviewOnPause() noexcept {
     if (!mFullscreenNativeControl || !wantsPreviewTimelineSample() || !mPreviewTimelineApplied || mWasPaused) return;
-    // Stage the last visible shot. The first paused frame can cancel it before any native write.
+    // Fall back to the last evaluated shot when no rendered sample is available.
     parkObserver(mLastAppliedPose);
     mPreviewParkPending = true;
 }
@@ -449,12 +449,17 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             || !posesClose(*mPausedAppliedPose, cameraToApply)) {
             mPausedAppliedPose      = cameraToApply;
             mPausedAppliedSeekCount = in.seekFinishCount;
-            if (livePose.valid && posesClose(livePose, cameraToApply)) {
+            // A rendered override can echo the target before the observer has moved.
+            if (!mWasApplyingOverride && livePose.valid && posesClose(livePose, cameraToApply)) {
                 mPendingNativeSyncFrames = 0;
                 mPendingNativeSyncPushed = false;
                 mPreviewParkPending      = false;
-            } else if (!mPreviewParkPending || mPendingNativeSyncPushed || !posesClose(mLastAppliedPose, cameraToApply)) {
-                parkObserver(cameraToApply);
+            } else {
+                // Keep the paused timeline sample above as the edit/seek baseline. The displayed
+                // frame staged on pause can differ from it by a partial tick.
+                bool const leavingPreview = !mWasPaused && mWasApplyingOverride && mPreviewTimelineApplied;
+                auto const parkTarget     = leavingPreview ? mLastAppliedPose : cameraToApply;
+                parkObserver(parkTarget);
                 mPreviewParkPending = true;
             }
         }
@@ -467,7 +472,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     bool const nativeFreeControl = mFullscreenNativeControl && !mFollowingRecordedPlayer && !mPreviewTimelineApplied;
 
     if (nativeFreeControl) {
-        if (mPendingNativeSyncPushed && livePose.valid && sameView(livePose, mFreePose)) {
+        // A preview can already display the park target while the player is still elsewhere.
+        bool const nativePose = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
+        if (mPendingNativeSyncPushed && nativePose && livePose.valid && sameView(livePose, mFreePose)) {
             mPendingNativeSyncFrames = 0;
         }
 
@@ -480,7 +487,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 mFreePose.z,
                 mFreePose.yaw,
                 mFreePose.pitch,
-                0.0f,
+                mLastAppliedPose.roll,
                 mFreePose.fov,
             };
             mHasAppliedPose      = true;
@@ -500,7 +507,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 out.clearOverride    = true;
                 mWasApplyingOverride = false;
             }
-            if (livePose.valid) {
+            if (nativePose && livePose.valid) {
                 syncFreeCameraFromLivePose(livePose);
                 cameraToApply = mLastAppliedPose;
             }

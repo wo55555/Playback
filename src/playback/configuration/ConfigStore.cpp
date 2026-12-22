@@ -2,6 +2,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -117,14 +120,22 @@ bool saveConfigFile(std::filesystem::path const& path, Config const& config) {
         }
     }
 
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output.is_open()) {
-        return false;
-    }
     std::string const serialized = serializeConfigJson(config);
+    static std::atomic<std::uint64_t> sequence{0};
+    auto tempPath = path;
+    tempPath += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "."
+              + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+    std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+    if (!output.is_open()) return false;
     output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
     output.flush();
-    return static_cast<bool>(output);
+    output.close();
+    if (output) {
+        std::filesystem::rename(tempPath, path, ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(tempPath, ec);
+    return false;
 }
 
 void ensureWorkspaceDirectories(std::filesystem::path const& dataDir, std::filesystem::path const& configDir) {

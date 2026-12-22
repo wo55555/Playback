@@ -3,6 +3,10 @@
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/recording/CaptureValues.h"
 
+namespace playback::core::replay {
+enum class ReplayWeatherMode : std::uint8_t;
+}
+
 namespace playback::game {
 using CameraPose = core::recording::CameraPose;
 using PlayerPose = core::recording::LivePoseSample;
@@ -27,6 +31,7 @@ struct EnvironmentState {
     std::optional<float> rainLevel, lightningLevel, partialTickOverride;
     std::optional<core::model::Vec3> solidSkyColor;
     bool disableFog{}, stopDaylightCycle{}, lockWeather{};
+    core::replay::ReplayWeatherMode weatherMode{}; // Recorded
 };
 struct Presentation {
     CameraState camera;

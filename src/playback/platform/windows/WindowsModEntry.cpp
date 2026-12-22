@@ -151,6 +151,7 @@ private:
             return rollback();
         }
         screen::setRecordingIndicatorPosition(mConfig.record.indicatorPosition);
+        // Both optional installers return void and warn separately for each unavailable control.
         screen::hookRecordControls(true);
         visuals::hookReplayHudVisibility(true);
         if (!graphics::hookCameraRender(true)) log::warn(mContext, "Camera render hooks unavailable");

@@ -37,7 +37,7 @@ struct Capture {
     bool                              attached{}, submitted{}, draining{};
     std::atomic_bool                  stopping{}, released{}, overflow{};
     std::atomic_uint64_t              head{}, tail{}, droppedBlocks{};
-    std::array<Block, 256>            queue;
+    std::array<Block, 1024>           queue;
     uint32_t                          rate{};
     AudioReceipt                      receipt;
     std::function<void(AudioChunk)>   chunk;
@@ -83,6 +83,7 @@ read(FMOD_DSP_STATE* state, float* input, float* output, unsigned frames, int ch
         return FMOD_OK;
     }
     if (index - session.tail.load(std::memory_order_acquire) >= session.queue.size()) {
+        session.overflow.store(true);
         session.droppedBlocks.fetch_add(1, std::memory_order_relaxed);
         return FMOD_OK;
     }
@@ -334,7 +335,7 @@ Status drainReceipts(Context& c) {
     }
     lock.unlock();
     if (auto dropped = s->droppedBlocks.load(std::memory_order_relaxed))
-        playback::log::debug(c, "Audio capture dropped {} blocks due to render backpressure", dropped);
+        playback::log::warn(c, "Audio capture dropped {} blocks due to render backpressure", dropped);
     if (s->done) try {
             s->done(std::move(s->receipt));
         } catch (...) {}

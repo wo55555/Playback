@@ -64,6 +64,11 @@ std::optional<ObserverComponents> observerComponents(void* ci, AndroidGameAnchor
     return ObserverComponents{player, state, rotation};
 }
 
+void writeObserverPose(ObserverComponents const& components, Vec3Data eye, float pitch, float yaw) noexcept {
+    writeField(components.state, 0, StateVectorData{eye, eye, {}});
+    writeField(components.rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
+}
+
 void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
     constexpr uint32_t componentId  = 0x02BC1330u;
     constexpr int32_t  activeOffset = 36;
@@ -118,6 +123,7 @@ bool AndroidGameRuntime::resetMovementCorrection() noexcept {
     rotation.prevYaw   = rotation.yaw;
     writeField(components->rotation, 0, rotation);
     stopObserverInterpolation(components->player, mDetourAnchors);
+    resetTurnTrackingState();
     return true;
 }
 
@@ -317,7 +323,7 @@ void AndroidGameRuntime::resetTurnTrackingState() noexcept {
 void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     void*                     ci,
     AndroidGameAnchors const& anchors,
-    bool                      beforeUpdate
+    bool
 ) noexcept {
     if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
         resetTurnTrackingState();
@@ -334,125 +340,14 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
         std::lock_guard lock(mOverrideMutex);
         ov = mCameraOverride;
     }
-    uint64_t const curResetSeq = mTurnResetSeq.load(std::memory_order_acquire);
     if (!ov.active) {
         resetTurnTrackingState();
         return;
     }
 
-    void* lp = nullptr;
-    if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
-    } else if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
-        if (!reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci)) {
-            resetTurnTrackingState();
-            return;
-        }
-    }
-    if (!isSanePtr(lp)) {
-        resetTurnTrackingState();
-        return;
-    }
-
-    void* svc     = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
-    void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
-
-    if (isSanePtr(svc)) {
-        StateVectorData sv{};
-        sv.pos      = Vec3Data{ov.x, ov.y, ov.z};
-        sv.posPrev  = sv.pos;
-        sv.posDelta = Vec3Data{0.0f, 0.0f, 0.0f};
-        writeField<StateVectorData>(svc, 0, sv);
-    }
-
-    if (!isSanePtr(rotComp)) {
-        return;
-    }
-
-    uint64_t const curLevelTick = mLevelTicks.load(std::memory_order_acquire);
-    if (beforeUpdate) {
-        if (!mTurnTickWatchActive) {
-            mTurnTickWatchActive        = true;
-            mTurnLastSeenLevelTick      = curLevelTick;
-            mTurnFramesWithoutLevelTick = 0;
-        } else if (curLevelTick == mTurnLastSeenLevelTick) {
-            ++mTurnFramesWithoutLevelTick;
-        } else {
-            mTurnLastSeenLevelTick      = curLevelTick;
-            mTurnFramesWithoutLevelTick = 0;
-        }
-    }
-
-    bool simPaused = (mTurnFramesWithoutLevelTick >= 6u);
-    if (!simPaused && anchors.ciMinecraftOff >= 0 && isCodePtrInImage(anchors.mcGetSimPausedVa, anchors)) {
-        void* mc = readField<void*>(ci, anchors.ciMinecraftOff);
-        if (isSanePtr(mc)) {
-            simPaused = reinterpret_cast<McBoolFn>(mc::stripTag(anchors.mcGetSimPausedVa))(mc);
-        }
-    }
-
-    bool const hasApplyTurnDelta = isCodePtrInImage(anchors.lpApplyTurnDeltaVa, anchors);
-    if (!hasApplyTurnDelta || simPaused) {
-        ActorRotationData rot{};
-        rot.pitch     = ov.pitch;
-        rot.yaw       = ov.yaw;
-        rot.prevPitch = ov.pitch;
-        rot.prevYaw   = ov.yaw;
-        writeField<ActorRotationData>(rotComp, 0, rot);
-        mTurnTrackValid = false;
-    } else if (!beforeUpdate) {
-        ActorRotationData rot{};
-        rot.pitch     = ov.pitch;
-        rot.yaw       = ov.yaw;
-        rot.prevPitch = ov.pitch;
-        rot.prevYaw   = ov.yaw;
-        writeField<ActorRotationData>(rotComp, 0, rot);
-    } else {
-        bool const resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
-        if (resetOccurred) {
-            ActorRotationData const curRot = readField<ActorRotationData>(rotComp, 0);
-            float const             dYaw   = core::camera::wrapDegrees180(ov.yaw - curRot.yaw);
-            float const             dPitch = ov.pitch - curRot.pitch;
-            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-                Vec2Data const delta{-dPitch, dYaw};
-                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
-            }
-            mTurnTrackValid        = true;
-            mTurnTrackLastResetSeq = curResetSeq;
-            mTurnTrackTargetYaw    = ov.yaw;
-            mTurnTrackTargetPitch  = ov.pitch;
-        } else {
-            float const dYaw   = core::camera::wrapDegrees180(ov.yaw - mTurnTrackTargetYaw);
-            float const dPitch = ov.pitch - mTurnTrackTargetPitch;
-            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-                Vec2Data const delta{-dPitch, dYaw};
-                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
-                mTurnTrackTargetYaw   = ov.yaw;
-                mTurnTrackTargetPitch = ov.pitch;
-            }
-        }
-    }
-
-    uint32_t const n = mCamDiagApplyCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (n <= 3u || (n % 30u) == 0u) {
-        Vec3Data const          pos = isSanePtr(svc) ? readField<Vec3Data>(svc, 0) : Vec3Data{};
-        ActorRotationData const rot = readField<ActorRotationData>(rotComp, 0);
-        playback::log::info(
-            game::activeContext(),
-            "[CamDiag] apply readback x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} "
-            "wantYaw={:.2f} wantPitch={:.2f} paused={} turnDelta={} n={}",
-            pos.x,
-            pos.y,
-            pos.z,
-            rot.yaw,
-            rot.pitch,
-            ov.yaw,
-            ov.pitch,
-            simPaused ? 1 : 0,
-            hasApplyTurnDelta ? 1 : 0,
-            n
-        );
-    }
+    // Both sides of the update use absolute angles. A turn delta would accumulate on the last rendered pose.
+    if (auto const components = observerComponents(ci, anchors))
+        writeObserverPose(*components, {ov.x, ov.y, ov.z}, ov.pitch, ov.yaw);
 }
 
 void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
@@ -460,52 +355,31 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
     auto                      orig    = reinterpret_cast<LrcCameraPosUpdaterFn>(loadOrigPtr(mOrigLrcCameraPosUpdater));
     AndroidGameAnchors const& anchors = mDetourAnchors;
 
-    if (orig) {
-        orig(lrc, camState);
-    }
-
     if (mStopping.load(std::memory_order_acquire)) {
+        if (orig) orig(lrc, camState);
         return;
     }
 
-    bool                hasOverride = false;
+    auto const ctx = keyframe::currentCameraTimelineRenderContext();
+    bool const sampled = ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state);
     CameraOverrideState ov{};
-    if (mCameraOverrideActive.load(std::memory_order_acquire)) {
-        {
-            std::lock_guard lock(mOverrideMutex);
-            ov = mCameraOverride;
-        }
-        bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z);
-        if (ov.active && poseFinite) {
-            hasOverride = true;
-            if (isSanePtr(lrc)) {
-                Vec3Data const pos{ov.x, ov.y, ov.z};
-                uint32_t const n      = mCamDiagLrcCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                bool const     logNow = n <= 3u || (n % 30u) == 0u;
-                Vec3Data const before = (logNow && anchors.lrcCameraPosOff >= 0)
-                                          ? readField<Vec3Data>(lrc, anchors.lrcCameraPosOff)
-                                          : Vec3Data{};
-                if (anchors.lrcCameraPosOff >= 0) {
-                    writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
-                }
-                if (anchors.lrcCameraTargetPosOff >= 0) {
-                    writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
-                }
-                if (logNow) {
-                    playback::log::info(
-                        game::activeContext(),
-                        "[CamDiag] lrc before=({:.2f},{:.2f},{:.2f}) after=({:.2f},{:.2f},{:.2f}) rot=skipped n={}",
-                        before.x,
-                        before.y,
-                        before.z,
-                        pos.x,
-                        pos.y,
-                        pos.z,
-                        n
-                    );
-                }
-            }
-        }
+    if (sampled) {
+        auto const& pose = ctx->sample->state;
+        ov = {true, pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov};
+    } else if (mCameraOverrideActive.load(std::memory_order_acquire)) {
+        std::lock_guard lock(mOverrideMutex);
+        ov = mCameraOverride;
+    }
+    Vec3Data const eye{ov.x, ov.y, ov.z};
+    if (ov.active) {
+        if (auto const components = observerComponents(mClientInstance.load(std::memory_order_acquire), anchors))
+            writeObserverPose(*components, eye, ov.pitch, ov.yaw);
+    }
+    if (orig) orig(lrc, camState);
+    if (isStopping()) return;
+    if (ov.active && isSanePtr(lrc)) {
+        if (anchors.lrcCameraPosOff >= 0) writeField(lrc, anchors.lrcCameraPosOff, eye);
+        if (anchors.lrcCameraTargetPosOff >= 0) writeField(lrc, anchors.lrcCameraTargetPosOff, eye);
     }
 
     if (!mCameraRenderEnabled.load(std::memory_order_acquire)) {
@@ -532,13 +406,12 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
     std::optional<core::replay::ReplaySampleTime> sampleTime;
     std::optional<keyframe::CameraRenderState>    sampledState;
 
-    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
-        ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
+    if (sampled) {
         state        = ctx->sample->state;
         state.fov    = core::camera::clampRuntimeCameraFov(state.fov).value_or(state.fov);
         sampleTime   = ctx->time;
         sampledState = ctx->sample->state;
-    } else if (hasOverride) {
+    } else if (ov.active) {
         state.x     = ov.x;
         state.y     = ov.y;
         state.z     = ov.z;

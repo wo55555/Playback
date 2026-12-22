@@ -64,6 +64,7 @@ struct FfmpegVideoWriter::Impl {
     uint32_t                                           sourceHeight{};
     FrameRate                                          frameRate{60, 1};
     VideoEncoderPlan                                   encoderPlan;
+    VideoEncoderPlan                                   softwareFallback;
     ExportError                                        error{ExportError::None};
     std::string                                        message;
     std::thread                                        worker;
@@ -283,7 +284,29 @@ struct FfmpegVideoWriter::Impl {
 
                 std::string openError;
                 sessionConfig.exclusiveOutputFile = mScratchFile.release();
-                if (!session.open(sessionConfig, openError)) {
+                bool opened = session.open(sessionConfig, openError);
+                if (!opened && !softwareFallback.encoderName.empty()) {
+                    log::warn(
+                        game::activeContext(),
+                        "Auto-selected hardware encoder {} failed to open ({}); retrying with software encoder {}",
+                        encoderPlan.encoderName,
+                        openError,
+                        softwareFallback.encoderName
+                    );
+                    // Each open consumes its file handle and may have written a partial header.
+                    session.abort();
+                    cleanupScratch();
+                    std::error_code ec;
+                    if (openScratch(ec)) {
+                        sessionConfig.outputPath          = mScratchPath;
+                        sessionConfig.exclusiveOutputFile = mScratchFile.release();
+                        sessionConfig.plan                = std::move(softwareFallback);
+                        opened                            = session.open(sessionConfig, openError);
+                    } else {
+                        openError = "Cannot reserve video scratch file for software retry: " + ec.message();
+                    }
+                }
+                if (!opened) {
                     std::scoped_lock lock(mutex);
                     visuals::framePixelBufferPool().release(std::move(item.pixels));
                     if (state != FrameWriterState::Cancelling) {
@@ -383,10 +406,11 @@ struct FfmpegVideoWriter::Impl {
         std::scoped_lock lock(mutex);
         mFinalPath = plan.outputPath;
         mScratchPath.clear();
-        frameRate    = plan.settings.frameRate;
-        encoderPlan  = {};
-        targetWidth  = plan.settings.resolutionX;
-        targetHeight = plan.settings.resolutionY;
+        frameRate        = plan.settings.frameRate;
+        encoderPlan      = {};
+        softwareFallback = {};
+        targetWidth      = plan.settings.resolutionX;
+        targetHeight     = plan.settings.resolutionY;
         requireAlpha =
             plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
         state     = FrameWriterState::Idle;
@@ -429,6 +453,11 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         return false;
     }
     mImpl->encoderPlan = buildVideoEncoderPlan(plan.settings, encoderName);
+    if (plan.settings.encoder == ExportEncoderBackend::Auto
+        && backendOfEncoder(encoderName) != ExportEncoderBackend::Software) {
+        auto const software = encoderNameFor(plan.settings.videoCodec, ExportEncoderBackend::Software);
+        if (*software) mImpl->softwareFallback = buildVideoEncoderPlan(plan.settings, software);
+    }
 
     auto const      parent = mImpl->mFinalPath.parent_path();
     std::error_code ec;
