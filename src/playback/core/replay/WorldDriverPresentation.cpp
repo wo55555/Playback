@@ -84,14 +84,16 @@ bool WorldDriver::commit(game::Presentation next) {
     return game::isOk(status);
 }
 
-void WorldDriver::clearCameraOverride() {
+bool WorldDriver::clearCameraOverride() {
     auto next = mPresentation;
     if (next.camera.mode == game::CameraMode::Override && !next.observer.followActive && !mSeekDrainActive
         && shouldFreezeLevel()) {
         next.environment.partialTickOverride.reset();
     }
     next.camera = {};
-    if (commit(std::move(next))) mObserver->invalidate();
+    if (!commit(std::move(next))) return false;
+    if (!mObserver->hasPending()) mObserver->invalidate();
+    return true;
 }
 void WorldDriver::setThirdPerson(bool enabled) {
     auto const& obs = mPresentation.observer;
@@ -156,46 +158,63 @@ bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool 
     next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
                      : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
                                                                              : game::CameraMode::Override;
-    return commit(std::move(next)) && syncObserver(force);
+    bool const firstPose = !mPresentation.camera.pose;
+    return commit(std::move(next)) && syncObserver(force || firstPose);
 }
 
 bool WorldDriver::syncObserver(bool force) {
     auto guard = activeGuard();
     if (guard != mObserverGuard) {
         mObserver->invalidate();
+        mPendingServerTarget.reset();
         mObserverGuard = guard;
     }
+    if (shouldInterruptCurrentTick()) return false;
     auto const& camera = mPresentation.camera.pose;
-    if (!camera || observerPending() || shouldInterruptCurrentTick()) return false;
-    auto caps = game::client::capabilities(mContext);
-    if (!caps.observerPose.available) return false;
+    if (!camera) return flushServerObserver();
     auto plan = mObserver->planSync(
         {camera->position, camera->yaw, camera->pitch, camera->roll, camera->fov, camera->valid},
         guard.sessionId,
         guard.dimensionId,
         force
     );
-    if (!plan) return false;
-    auto status = game::okStatus();
-    if (plan->correctionResetRequired) status = game::view::resetMovementCorrection(mContext, guard);
-    if (game::isOk(status)) status = game::view::setObserverFeet(mContext, guard, plan->feet, plan->yaw, plan->pitch);
-    if (!game::isOk(status) || mLiveSession || !caps.serverObserverFeet.available) {
-        mObserver->complete(plan->generation, game::isOk(status));
-        report(status);
-        return game::isOk(status);
+    if (plan) {
+        auto status = game::okStatus();
+        if (plan->correctionResetRequired) status = game::view::resetMovementCorrection(mContext, guard);
+        if (game::isOk(status)) status = game::view::setObserverFeet(mContext, guard, plan->feet, plan->yaw, plan->pitch);
+        if (!game::isOk(status) || mLiveSession || !game::client::capabilities(mContext).serverObserverFeet.available) {
+            mObserver->complete(plan->generation, game::isOk(status));
+            report(status);
+            return game::isOk(status);
+        }
+        mPendingServerTarget = PendingServerObserverTarget{guard, *plan};
+        if (mServerMove->load()) return true;
     }
-    // Invalidation retires the observer plan, but the native server task must still finish before another post.
+    return flushServerObserver();
+}
+
+bool WorldDriver::flushServerObserver() {
+    if (!mPendingServerTarget || mServerMove->load()) return false;
+    auto const& target = *mPendingServerTarget;
+    if (target.guard != mObserverGuard || !mObserver->hasPending() || !mObserver->isCurrent(target.plan.generation)) {
+        mPendingServerTarget.reset();
+        return false;
+    }
+    if (mLiveSession || !game::client::capabilities(mContext).serverObserverFeet.available) return false;
+    // Keep the latest plan alive until success or cancellation. A failed task releases
+    // the server slot so the next tick can retry, even after the camera is cleared.
     mServerMove->store(true);
     auto ticket = game::view::setServerObserverFeet(
         mContext,
-        guard,
-        plan->feet,
-        plan->yaw,
-        plan->pitch,
-        [observer = mObserver, pending = mServerMove, plan = *plan](game::Status result) {
-            if (observer->isCurrent(plan.generation)) observer->complete(plan.generation, game::isOk(result));
+        target.guard,
+        target.plan.feet,
+        target.plan.yaw,
+        target.plan.pitch,
+        [observer = mObserver, pending = mServerMove, plan = target.plan](game::Status result) {
+            auto const error = game::errorOf(result);
+            if (!error || error->code == game::ErrorCode::Cancelled) observer->complete(plan.generation, true);
             pending->store(false);
-            if (auto error = game::errorOf(result); error && error->code != game::ErrorCode::Cancelled) {
+            if (error && error->code != game::ErrorCode::Cancelled) {
                 using Clock = std::chrono::steady_clock;
                 static thread_local Clock::time_point nextWarning{};
                 auto const now = Clock::now();
@@ -214,7 +233,7 @@ bool WorldDriver::syncObserver(bool force) {
     );
     if (auto failure = game::errorOf(ticket)) {
         mServerMove->store(false);
-        mObserver->complete(plan->generation, false);
+        if (failure->code == game::ErrorCode::Cancelled) mObserver->complete(target.plan.generation, true);
         report(*failure);
         return false;
     }

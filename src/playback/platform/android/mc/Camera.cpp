@@ -5,7 +5,6 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
@@ -14,11 +13,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+
+namespace playback::game {
+void cancelObserverTeleport(Context& c);
+}
 
 namespace playback::platform::android {
 
@@ -43,7 +48,8 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     if (!isSanePtr(matrix)) return;
     if (orientation) {
         auto const basis = core::camera::basisFromState(*orientation);
-        if (!core::camera::applyOrientationToViewMatrix(matrix, basis)) return;
+        if (!core::camera::applyCameraPoseToViewMatrix(matrix, {orientation->x, orientation->y, orientation->z}, basis))
+            return;
     } else {
         float const angle = -degrees * core::camera::kRadiansPerDegree;
         float const c = std::cos(angle), s = std::sin(angle);
@@ -65,38 +71,34 @@ struct ObserverComponents {
     void* rotation;
 };
 
-std::optional<ObserverComponents> observerComponents(void* ci, AndroidGameAnchors const& a) noexcept {
-    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a) || a.actorStateVectorOff < 0
-        || a.actorRotationOff < 0)
-        return std::nullopt;
+std::optional<ObserverComponents> observerComponents(
+    void* ci, AndroidGameAnchors const& a, bool allowPartial = false
+) noexcept {
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return std::nullopt;
     auto* player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
     if (!isSanePtr(player)) return std::nullopt;
-    auto* state    = readField<void*>(player, a.actorStateVectorOff);
-    auto* rotation = readField<void*>(player, a.actorRotationOff);
-    if (!isSanePtr(state) || !isSanePtr(rotation)) return std::nullopt;
+    auto* state    = a.actorStateVectorOff >= 0 ? readField<void*>(player, a.actorStateVectorOff) : nullptr;
+    auto* rotation = a.actorRotationOff >= 0 ? readField<void*>(player, a.actorRotationOff) : nullptr;
+    if (!isSanePtr(state)) state = nullptr;
+    if (!isSanePtr(rotation)) rotation = nullptr;
+    if (!allowPartial && (!state || !rotation)) return std::nullopt;
     return ObserverComponents{player, state, rotation};
 }
 
-bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
-    auto const components = observerComponents(ci, a);
-    if (!components) return false;
-    auto const state = readField<StateVectorData>(components->state, 0);
-    auto const rot   = readField<ActorRotationData>(components->rotation, 0);
-    if (!std::isfinite(state.posPrev.x) || !std::isfinite(state.posPrev.y) || !std::isfinite(state.posPrev.z)
-        || !std::isfinite(state.posDelta.x) || !std::isfinite(state.posDelta.y) || !std::isfinite(state.posDelta.z)
-        || !std::isfinite(rot.prevYaw) || !std::isfinite(rot.prevPitch)) {
-        return false;
-    }
-    auto const& pos  = state.pos;
-    keyframe::CameraRenderState const current{pos.x, pos.y, pos.z, rot.yaw, rot.pitch};
-    keyframe::CameraRenderState const target{eye.x, eye.y, eye.z, yaw, pitch};
-    return core::replay::sameCameraView(current, target)
-        && std::fabs(state.posPrev.x - pos.x) <= 1e-3f && std::fabs(state.posPrev.y - pos.y) <= 1e-3f
-        && std::fabs(state.posPrev.z - pos.z) <= 1e-3f && std::fabs(state.posDelta.x) <= 1e-4f
-        && std::fabs(state.posDelta.y) <= 1e-4f && std::fabs(state.posDelta.z) <= 1e-4f
-        && std::fabs(core::camera::wrapDegrees180(rot.prevYaw - rot.yaw)) <= 0.05f
-        && std::fabs(rot.prevPitch - rot.pitch) <= 0.05f;
-}
+constexpr uint32_t kRenderPositionComponentId       = 0xE53C7221u;
+constexpr uint32_t kRenderRotationComponentId       = 0xD15944E2u;
+constexpr uint32_t kActorHeadRotationComponentId    = 0xBABE7211u;
+constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
+
+struct MovementInterpolatorData {
+    Vec3Data pos;
+    Vec2Data rot;
+    float    headYaw;
+    int32_t  posSteps, rotSteps, headYawSteps;
+    uint8_t  isActive, pad[3];
+};
+static_assert(sizeof(Vec3Data) == 12 && sizeof(Vec2Data) == 8);
+static_assert(sizeof(MovementInterpolatorData) == 40 && offsetof(MovementInterpolatorData, isActive) == 36);
 
 template <size_t N>
 void* observerComponent(void* player, uint32_t componentId, uint8_t (&bytes)[N]) noexcept {
@@ -120,20 +122,87 @@ void* observerComponent(void* player, uint32_t componentId, uint8_t (&bytes)[N])
     return reinterpret_cast<void*>(component);
 }
 
-void writeObserverPose(ObserverComponents const& components, Vec3Data eye, float pitch, float yaw) noexcept {
-    writeField(components.state, 0, StateVectorData{eye, eye, {}});
-    writeField(components.rotation, 0, ActorRotationData{pitch, yaw, pitch, yaw});
-    constexpr uint32_t headRotationId = 0xbabe7211u; // ActorHeadRotationComponent
-    uint8_t bytes[2 * sizeof(float)]{};
-    if (auto* head = observerComponent(components.player, headRotationId, bytes))
-        writeField(head, 0, Vec2Data{yaw, yaw});
+template <class T>
+struct ObserverField {
+    void*   address{};
+    uint8_t bytes[sizeof(T)]{};
+
+    void capture(void* ptr) noexcept {
+        address = ptr;
+        if (ptr) std::memcpy(bytes, ptr, sizeof(T));
+    }
+    void probe(void* player, uint32_t id) noexcept { address = observerComponent(player, id, bytes); }
+    T saved() const noexcept { return readField<T>(bytes, 0); }
+    void write(T const& value) const noexcept {
+        if (address) writeField(address, 0, value);
+    }
+    void restore() const noexcept {
+        if (address) std::memcpy(address, bytes, sizeof(T));
+    }
+};
+
+struct ObserverPoseFields {
+    ObserverField<StateVectorData>          state;
+    ObserverField<Vec3Data>                 renderPosition;
+    ObserverField<ActorRotationData>        rotation;
+    ObserverField<Vec2Data>                 renderRotation, headRotation;
+    ObserverField<MovementInterpolatorData> movement;
+
+    void capture(ObserverComponents const& c) noexcept {
+        state.capture(c.state);
+        renderPosition.probe(c.player, kRenderPositionComponentId);
+        rotation.capture(c.rotation);
+        renderRotation.probe(c.player, kRenderRotationComponentId);
+        headRotation.probe(c.player, kActorHeadRotationComponentId);
+        movement.probe(c.player, kMovementInterpolatorComponentId);
+    }
+};
+
+thread_local bool               observerPinned{};
+thread_local ObserverPoseFields renderFields{};
+
+void writeObserverPose(ObserverPoseFields const& fields, Vec3Data eye, float pitch, float yaw) noexcept {
+    fields.state.write({eye, eye, {}});
+    fields.renderPosition.write(eye);
+    fields.rotation.write({pitch, yaw, pitch, yaw});
+    fields.renderRotation.write({pitch, yaw});
+    fields.headRotation.write({yaw, yaw});
+    fields.movement.write({eye, {pitch, yaw}, yaw, 0, 0, 0, 0, {}});
+}
+
+bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
+    auto const components = observerComponents(ci, a);
+    if (!components) return false;
+    auto const matchesEye = [&](Vec3Data pos) {
+        return std::fabs(pos.x - eye.x) <= 1e-3f && std::fabs(pos.y - eye.y) <= 1e-3f
+            && std::fabs(pos.z - eye.z) <= 1e-3f;
+    };
+    auto const matchesYaw = [&](float value) {
+        return std::isfinite(value - yaw) && std::fabs(core::camera::wrapDegrees180(value - yaw)) <= 0.05f;
+    };
+    auto const matchesRotation = [&](Vec2Data rot) {
+        return matchesYaw(rot.y) && std::fabs(rot.x - pitch) <= 0.05f;
+    };
+    auto const state = readField<StateVectorData>(components->state, 0);
+    auto const rot   = readField<ActorRotationData>(components->rotation, 0);
+    if (!(matchesEye(state.pos) && matchesEye(state.posPrev) && std::fabs(state.posDelta.x) <= 1e-4f
+          && std::fabs(state.posDelta.y) <= 1e-4f && std::fabs(state.posDelta.z) <= 1e-4f
+          && matchesRotation({rot.pitch, rot.yaw}) && matchesRotation({rot.prevPitch, rot.prevYaw}))) return false;
+    ObserverPoseFields fields;
+    fields.capture(*components);
+    if (fields.headRotation.address) {
+        auto const head = fields.headRotation.saved();
+        if (!matchesYaw(head.x) || !matchesYaw(head.y)) return false;
+    }
+    return (!fields.renderPosition.address || matchesEye(fields.renderPosition.saved()))
+        && (!fields.renderRotation.address || matchesRotation(fields.renderRotation.saved()))
+        && (!fields.movement.address || !fields.movement.saved().isActive);
 }
 
 void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
-    constexpr uint32_t componentId  = 0x02BC1330u;
-    constexpr int32_t  activeOffset = 36;
-    uint8_t            bytes[40]{};
-    auto* interpolator = observerComponent(player, componentId, bytes);
+    constexpr int32_t activeOffset = offsetof(MovementInterpolatorData, isActive);
+    uint8_t bytes[sizeof(MovementInterpolatorData)]{};
+    auto* interpolator = observerComponent(player, kMovementInterpolatorComponentId, bytes);
     if (!interpolator) return;
     if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
         reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
@@ -143,6 +212,34 @@ void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexce
 }
 
 } // namespace
+
+AndroidGameRuntime::ScopedObserverRenderPose::ScopedObserverRenderPose(
+    AndroidGameRuntime& rt, void* ci, std::optional<keyframe::CameraRenderState> const& pose
+) noexcept {
+    if (observerPinned || !pose || !core::camera::isFiniteCameraState(*pose) || !rt.isOnGameThread()
+        || rt.isStopping() || !rt.isInWorld() || !isSanePtr(ci)) return;
+    observerPinned = true;
+    auto const components = observerComponents(ci, rt.mDetourAnchors, true);
+    if (!components) {
+        observerPinned = false;
+        return;
+    }
+    renderFields.capture(*components);
+    mPinned = true;
+    writeObserverPose(renderFields, {pose->x, pose->y, pose->z}, pose->pitch, pose->yaw);
+}
+
+AndroidGameRuntime::ScopedObserverRenderPose::~ScopedObserverRenderPose() {
+    if (!mPinned) return;
+    renderFields.movement.restore();
+    renderFields.headRotation.restore();
+    renderFields.renderRotation.restore();
+    renderFields.rotation.restore();
+    renderFields.renderPosition.restore();
+    renderFields.state.restore();
+    renderFields = {};
+    observerPinned = false;
+}
 
 namespace detail {
 bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept {
@@ -171,14 +268,19 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
             }
         }
     }
-    Vec2Data const rot{pitch, yaw};
-    if (isCodePtrInImage(a.actorSetRotVa, a))
+    if (isCodePtrInImage(a.actorSetRotVa, a)) {
+        Vec2Data const rot{pitch, yaw};
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
-    if (isCodePtrInImage(a.actorSetPosVa, a))
+    }
+    if (isCodePtrInImage(a.actorSetPosVa, a)) {
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eye);
+    }
     auto const current = observerComponents(ci, a);
     if (!current || current->player != player) return false;
-    writeObserverPose(*current, eye, pitch, yaw);
+    ObserverPoseFields fields;
+    fields.capture(*current);
+    writeObserverPose(fields, eye, pitch, yaw);
+    stopObserverInterpolation(current->player, a);
     return true;
 }
 } // namespace detail
@@ -315,7 +417,8 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
     }
 }
 
-void AndroidGameRuntime::clearCameraOverride() {
+void AndroidGameRuntime::clearCameraOverride(game::Context* context) {
+    game::cancelObserverTeleport(context ? *context : game::activeContext());
     presentationHooks.roll = 0.f;
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
@@ -329,10 +432,11 @@ void AndroidGameRuntime::clearCameraOverride() {
     auto* const    ci = mClientInstance.load(std::memory_order_acquire);
     Vec3Data const eye{ov.x, ov.y, ov.z};
     bool const parked = observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw);
-    if (parked || parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) {
+    bool const relocated = !parked && parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw);
+    if (parked || relocated) {
         cacheObserverEyePose({ov.x, ov.y, ov.z}, ov.yaw, ov.pitch);
-        if (!parked && resetMovementCorrection()) return;
     }
+    if (!parked && resetMovementCorrection()) return;
     resetTurnTrackingState();
 }
 
@@ -416,36 +520,6 @@ void AndroidGameRuntime::resetTurnTrackingState() noexcept {
     mTurnFramesWithoutLevelTick = 0;
 }
 
-void AndroidGameRuntime::applyCameraOverrideOnGameThread(
-    void*                     ci,
-    AndroidGameAnchors const& anchors,
-    bool
-) noexcept {
-    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
-        resetTurnTrackingState();
-        return;
-    }
-
-    if (!mCameraOverrideActive.load(std::memory_order_acquire)) {
-        resetTurnTrackingState();
-        return;
-    }
-
-    CameraOverrideState ov{};
-    {
-        std::lock_guard lock(mOverrideMutex);
-        ov = mCameraOverride;
-    }
-    if (!ov.active) {
-        resetTurnTrackingState();
-        return;
-    }
-
-    // Both sides of the update use absolute angles. A turn delta would accumulate on the last rendered pose.
-    if (auto const components = observerComponents(ci, anchors))
-        writeObserverPose(*components, {ov.x, ov.y, ov.z}, ov.pitch, ov.yaw);
-}
-
 void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
     DetourDepthGuard          depthGuard(mActiveDetours);
     auto                      orig    = reinterpret_cast<LrcCameraPosUpdaterFn>(loadOrigPtr(mOrigLrcCameraPosUpdater));
@@ -467,9 +541,13 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         ov = mCameraOverride;
     }
     Vec3Data const eye{ov.x, ov.y, ov.z};
-    if (ov.active) {
-        if (auto const components = observerComponents(mClientInstance.load(std::memory_order_acquire), anchors))
-            writeObserverPose(*components, eye, ov.pitch, ov.yaw);
+    // A standalone camera update needs its own restore scope. Within a frame reuse the original snapshot.
+    std::optional<ScopedObserverRenderPose> standalone;
+    if (ov.active && observerPinned) {
+        writeObserverPose(renderFields, eye, ov.pitch, ov.yaw);
+    } else if (ov.active) {
+        keyframe::CameraRenderState const pose{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.f, ov.fov};
+        standalone.emplace(*this, mClientInstance.load(std::memory_order_acquire), pose);
     }
     if (orig) orig(lrc, camState);
     if (isStopping()) return;

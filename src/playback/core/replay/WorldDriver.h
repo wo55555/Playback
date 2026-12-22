@@ -130,7 +130,7 @@ public:
 
     // WorldDriverPresentation.cpp: camera, follow, visibility and screen preview.
     [[nodiscard]] LivePoseSample readLivePose() const;
-    void                         clearCameraOverride();
+    bool                         clearCameraOverride();
     void                         setThirdPerson(bool enabled);
     void                         setHudHidden(bool hidden);
     void                         syncNativeFollowPresentation(
@@ -174,11 +174,17 @@ private:
     bool               commit(game::Presentation next);
     void               setScreenPreview(bool active);
     bool               syncObserver(bool force = false);
+    bool               flushServerObserver();
     void               cancelTerrain();
     bool               enqueueTerrain(std::vector<ChunkPacket> packets);
     ChunkDispatchHooks chunkHooks(game::WorldGuard guard);
 
     // WorldDriver.cpp: shared helpers and state.
+    struct PendingServerObserverTarget {
+        game::WorldGuard guard;
+        ObserverSyncPlan plan;
+    };
+
     void                              report(game::Status const& status) const;
     [[nodiscard]] game::WorldGuard    activeGuard() const;
     void                              releaseSession();
@@ -208,6 +214,7 @@ private:
     game::Presentation                           mPresentation{};
     std::shared_ptr<ObserverSync>                mObserver{std::make_shared<ObserverSync>()};
     std::shared_ptr<std::atomic_bool>            mServerMove{std::make_shared<std::atomic_bool>(false)};
+    std::optional<PendingServerObserverTarget>   mPendingServerTarget; // Game thread only.
     game::WorldGuard                             mObserverGuard{}, mTerrainGuard{};
     ChunkInjectionQueue                          mChunks;
     std::map<game::ColumnKey, game::ColumnLease> mPins;

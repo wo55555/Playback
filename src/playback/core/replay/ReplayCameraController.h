@@ -20,6 +20,7 @@ struct PreSampledPreview {
 struct CameraFrameInput {
     bool     isPaused{false};
     uint64_t seekFinishCount{0};
+    bool     observerSyncPending{false};
 };
 
 /// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator
@@ -87,6 +88,8 @@ public:
 
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
+    void confirmOverrideCleared() noexcept;
+    void notifyOverrideClearFailed() noexcept;
     void parkPlayingPreviewAt(keyframe::CameraRenderState const& displayedPose) noexcept;
     void parkPlayingPreviewOnPause() noexcept;
     [[nodiscard]] static uint64_t previewSeekFinishCount() noexcept;
@@ -143,6 +146,7 @@ private:
     float                      mOrbitPitch{15.0f};
     bool                       mOrbitInitialized{false};
     bool                       mWasApplyingOverride{false};
+    bool                       mPendingClearOverride{false};
     bool                       mPreviewTimelineApplied{false};
     bool                       mWasPaused{false};
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;

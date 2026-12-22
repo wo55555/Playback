@@ -340,7 +340,6 @@ bool empty(Presentation const& s) {
 void restoreOverrides(Context& c, LocalPlayer& p, Presentation const& next) {
     auto& base = *c.baseline;
     auto& d    = p.getDimension();
-    if (c.undoCamera && !next.camera.pose) std::exchange(c.undoCamera, {})();
     auto old = c.presentation.load();
     auto const& env = next.environment;
     if (old && old->environment.timeOfDay && !env.timeOfDay) p.getLevel().setTime(base.time);
@@ -355,14 +354,16 @@ void restoreWorld(Context& c, LocalPlayer& p) {
     if (c.undoMirror) std::exchange(c.undoMirror, {})(p);
     restoreOverrides(c, p, {});
 }
-} // namespace
-void restorePresentation(Context& c) {
+void restorePresentationImpl(Context& c, bool cancelObserverServer) {
+    if (cancelObserverServer) c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
     if (!c.baseline) return;
     (void)visuals::setReplayContainerKeepOpen(false);
     auto* player = local();
     if (player && &player->getLevel() == c.levelIdentity
-        && compat::dimensionIdValue(player->getDimensionId()) == c.baseline->guard.dimensionId)
+        && compat::dimensionIdValue(player->getDimensionId()) == c.baseline->guard.dimensionId) {
+        if (c.undoCamera) std::exchange(c.undoCamera, {})();
         restoreWorld(c, *player);
+    }
     c.undoMirror = {};
     c.undoCamera = {};
     if (auto ci = clientInstance()) ci->getOptions().setPlayerViewPerspective(c.baseline->perspective);
@@ -378,6 +379,10 @@ void restorePresentation(Context& c) {
     visuals::setReplayWorldEnvActive(false);
     c.presentation.store({});
     c.baseline.reset();
+}
+} // namespace
+void restorePresentation(Context& c) {
+    restorePresentationImpl(c, true);
 }
 bool ownsPointer(Context& c, uint32_t id, float x, float y, bool down, bool released) {
     std::lock_guard l(c.mutex);
@@ -419,7 +424,9 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
         || (cam.pose && cam.pose->roll && !caps.cameraRoll.available))
         return unavailable(__func__);
     if (empty(s)) {
-        restorePresentation(c);
+        // Clearing the last override can also produce an empty presentation during replay.
+        if (platform::windows::mc::simulationMode().joined) c.undoCamera = {};
+        restorePresentationImpl(c, false);
         return okStatus();
     }
     auto* p       = local();
@@ -591,6 +598,7 @@ Result<float> readRenderedFov(Context& c, WorldGuard g, uint64_t index) {
 Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch) {
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
+    c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
     auto* p = local();
     p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{pitch, yaw});
     auto& state     = *p->mBuiltInComponents->mStateVectorComponent;
@@ -611,7 +619,8 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
 }
 Result<Ticket>
 setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) {
-    return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done));
+    auto const expectedGen = c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done), expectedGen);
 }
 Status resetMovementCorrection(Context& c, WorldGuard g) {
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;

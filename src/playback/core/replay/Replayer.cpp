@@ -32,6 +32,17 @@ namespace playback::core::replay {
 
 namespace {
 
+void invalidatePreviewLocked(
+    ObserverRenderSnapshot&                     render,
+    std::optional<keyframe::CameraRenderState>& pendingPark
+) noexcept {
+    keyframe::bumpPreviewPoseGeneration();
+    keyframe::setPreviewCameraApplied(false);
+    render.evaluatedCamera.reset();
+    render.parkPending = false;
+    pendingPark.reset();
+}
+
 struct SpawnAndCameraSeed {
     int32_t spawnX{0};
     int32_t spawnY{72};
@@ -429,6 +440,7 @@ void Replayer::publishDispatch(bool newSession) {
     std::shared_ptr<PublishedDispatchSnapshot const> retired;
     {
         std::lock_guard lock(mMutex);
+        if (newSession) invalidatePreviewLocked(mObserverRenderSnapshot, mPendingObserverPark);
         if (newSession || next->dispatchBindingRevision != mPublishedSnapshot->dispatchBindingRevision) {
             ++mBindingGeneration;
         }
@@ -813,7 +825,7 @@ void Replayer::stopOwned() {
     (void)audio::preview::reset();
 
     publishCameraFeedback(mDriver, CameraMode::Interpolated, false, {});
-    mDriver.clearCameraOverride();
+    clearCameraOverrideOwned();
     mDriver.setThirdPerson(false);
     mDriver.setHudHidden(false);
     mDriver.requestStop();
@@ -916,6 +928,7 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
 
     mLastLifecycleTick = std::chrono::steady_clock::now();
     std::lock_guard lock(mMutex);
+    invalidatePreviewLocked(mObserverRenderSnapshot, mPendingObserverPark);
     mLegacyData          = std::move(reloaded);
     mHasLegacyData       = true;
     int const totalTicks = std::max(0, mLegacyData.totalTicks);
@@ -932,6 +945,7 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
 }
 
 void Replayer::queueArchiveSeekLocked(int tick, bool pauseOnLanding, bool exportSeek) {
+    invalidatePreviewLocked(mObserverRenderSnapshot, mPendingObserverPark);
     mPendingSeekTick       = tick;
     mPendingPauseOnLanding = pauseOnLanding;
     mPendingExportSeek     = exportSeek;
@@ -1033,7 +1047,7 @@ bool Replayer::checkWorldLifecycleOwned(ReplayWorldState const& ws) {
             publishDispatch();
             audio::external::stopPreview();
             (void)audio::preview::reset();
-            mDriver.clearCameraOverride();
+            clearCameraOverrideOwned();
             mDriver.setThirdPerson(false);
             mDriver.setSimulationPaused(false);
             mDriver.setSimulationTimeScale(1.0f);
@@ -1074,6 +1088,16 @@ void Replayer::evaluateCameraPresentation() {
     evaluateCameraPresentationOwned();
 }
 
+void Replayer::clearCameraOverrideOwned() {
+    bool const cleared = mDriver.clearCameraOverride();
+    std::lock_guard lock(mMutex);
+    if (cleared) {
+        mPendingObserverPark.reset();
+    } else {
+        mCamera.notifyOverrideClearFailed();
+    }
+}
+
 void Replayer::evaluateCameraPresentationOwned() {
     auto const world = mDriver.worldState();
     if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {
@@ -1086,7 +1110,7 @@ void Replayer::evaluateCameraPresentationOwned() {
             clear = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, {}).clearOverride;
         }
         if (clear) {
-            mDriver.clearCameraOverride();
+            clearCameraOverrideOwned();
             mDriver.setThirdPerson(false);
         }
         return;
@@ -1121,6 +1145,8 @@ void Replayer::evaluateCameraPresentationOwned() {
                 listener = {pose->x, pose->y, pose->z, true};
             }
         } else {
+            if (isSeekPending()) return;
+            auto const generation = keyframe::previewPoseGeneration();
             ReplayCameraController::PreSampledPreview preSampledPreview{};
             std::string                               previewSubject;
             if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
@@ -1141,14 +1167,18 @@ void Replayer::evaluateCameraPresentationOwned() {
             }
 
             auto controlPose = livePose;
+            bool observerSyncPending = false;
             bool const previewShot = preSampledPreview.state.has_value() || effectiveMode != CameraMode::Interpolated;
             if (mFullscreenNativeControl && mObserverRenderSnapshot.evaluatedCamera && mClock.isPaused() && previewShot) {
                 // The rendered camera still reflects our override. Only acknowledge a park
                 // from the player after both the local move and any server move have settled.
                 lock.unlock();
-                controlPose = mDriver.observerPending() ? LivePose{} : mDriver.readLivePose();
+                observerSyncPending = mDriver.observerPending();
+                controlPose         = mDriver.readLivePose();
                 lock.lock();
-                if (mPendingObserverPark) controlPose = {};
+                if (mPendingObserverPark || observerSyncPending) {
+                    controlPose.hasPosition = controlPose.hasRotation = false;
+                }
             }
             bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
             auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
@@ -1163,6 +1193,8 @@ void Replayer::evaluateCameraPresentationOwned() {
                 resolveFollow(effectiveChoice);
             }
 
+            // Sampling and reading the observer release the lock. A seek can supersede this frame.
+            if (generation != keyframe::previewPoseGeneration()) return;
             bool const wasPreviewing = keyframe::wasPreviewCameraApplied();
             camOut = mCamera.evaluateFrame(
                 true,
@@ -1182,8 +1214,14 @@ void Replayer::evaluateCameraPresentationOwned() {
                     return clipped;
                 },
                 render.effectiveSubjectId,
-                {.isPaused = mClock.isPaused(), .seekFinishCount = seekFinishCount()}
+                {.isPaused            = mClock.isPaused(),
+                 .seekFinishCount     = seekFinishCount(),
+                 .observerSyncPending = observerSyncPending}
             );
+            if (generation != keyframe::previewPoseGeneration()) {
+                keyframe::setPreviewCameraApplied(false);
+                return;
+            }
             bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
             if (pausedNative) {
                 effectiveMode = CameraMode::Interpolated;
@@ -1199,10 +1237,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                 && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
                 mPendingObserverPark = render.evaluatedCamera;
             }
-            // An undispatched park cannot acknowledge arrival. Clearing here means the
-            // controller exhausted its bounded retry window or cancelled the preview.
-            if (camOut.clearOverride) mPendingObserverPark.reset();
-            if (mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
+            if (!camOut.clearOverride && mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
                 render.parkPending     = true;
                 render.evaluatedCamera = mPendingObserverPark;
             }
@@ -1219,7 +1254,7 @@ void Replayer::evaluateCameraPresentationOwned() {
         render.thirdPerson
     );
     if (exportActive) return;
-    if (camOut.clearOverride) mDriver.clearCameraOverride();
+    if (camOut.clearOverride) clearCameraOverrideOwned();
     if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
     if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
         && render.evaluatedCamera) {
@@ -1357,6 +1392,39 @@ bool Replayer::isPaused() const {
     return mClock.isPaused();
 }
 
+std::optional<keyframe::CameraRenderState> Replayer::parkPausedPreviewLocked() {
+    if (isSeekPending() || mExport.phase() != ReplayExportTimelinePhase::Inactive || !mFullscreenNativeControl
+        || !mCamera.wantsPreviewTimelineSample() || !keyframe::wasPreviewCameraApplied()) return {};
+    auto displayed = keyframe::takeLastPreviewPose();
+    if (!displayed) displayed = mObserverRenderSnapshot.evaluatedCamera;
+    if (displayed) {
+        mCamera.parkPlayingPreviewAt(*displayed);
+        mPendingObserverPark                    = displayed;
+        mObserverRenderSnapshot.evaluatedCamera = displayed;
+        mObserverRenderSnapshot.parkPending     = true;
+    } else {
+        mCamera.parkPlayingPreviewOnPause();
+    }
+    return displayed;
+}
+
+void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float frozenPartial) {
+    // Publish the frame before freezing the level. The next owned tick moves the observer.
+    auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? game::client::sessionState(mContext).guard
+                                                                          : mDriver.sync().activeGuard();
+    auto next = mDriver.presentation();
+    next.camera = {game::CameraMode::Override,
+                   game::CameraPose{{p.x, p.y, p.z}, p.yaw, p.pitch,
+                                    mDriver.capabilities().supportsCameraRoll ? p.roll : 0.0f, p.fov, true},
+                   false};
+    next.observer                           = {};
+    next.visibility.hideSubject             = false;
+    next.visibility.firstPersonHandsVisible = true;
+    next.environment.partialTickOverride    = frozenPartial;
+    auto const status = mDriver.present(guard, next);
+    if (auto error = game::errorOf(status)) log::warn(mContext, "Failed to publish paused camera: {}", error->reason);
+}
+
 bool Replayer::setPaused(bool paused) {
     std::optional<keyframe::CameraRenderState> displayed;
     float               frozenPartial = 0.0f;
@@ -1380,19 +1448,7 @@ bool Replayer::setPaused(bool paused) {
             if (paused) {
                 mClientTickClock.pause(now);
                 frozenPartial = mClientTickClock.previewPartialTick(now);
-                if (mExport.phase() == ReplayExportTimelinePhase::Inactive && mFullscreenNativeControl
-                    && mCamera.wantsPreviewTimelineSample() && keyframe::wasPreviewCameraApplied()) {
-                    displayed = keyframe::takeLastPreviewPose();
-                    if (!displayed) displayed = mObserverRenderSnapshot.evaluatedCamera;
-                    if (displayed) {
-                        mCamera.parkPlayingPreviewAt(*displayed);
-                        mPendingObserverPark                    = displayed;
-                        mObserverRenderSnapshot.evaluatedCamera = displayed;
-                        mObserverRenderSnapshot.parkPending     = true;
-                    } else {
-                        mCamera.parkPlayingPreviewOnPause();
-                    }
-                }
+                displayed = parkPausedPreviewLocked();
             } else {
                 mPendingObserverPark.reset();
                 mClientTickClock.resume(now);
@@ -1401,23 +1457,7 @@ bool Replayer::setPaused(bool paused) {
         isPacketReplay   = mPublishedSnapshot->isOpen;
         fullscreenNative = mFullscreenNativeControl;
     }
-    if (displayed) {
-        // Publish the frame before freezing the level. The next owned tick moves the observer.
-        auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? game::client::sessionState(mContext).guard
-                                                                              : mDriver.sync().activeGuard();
-        auto       next  = mDriver.presentation();
-        auto const& p    = *displayed;
-        next.camera      = {game::CameraMode::Override,
-                            game::CameraPose{{p.x, p.y, p.z}, p.yaw, p.pitch,
-                                             mDriver.capabilities().supportsCameraRoll ? p.roll : 0.0f, p.fov, true},
-                            false};
-        next.observer                         = {};
-        next.visibility.hideSubject            = false;
-        next.visibility.firstPersonHandsVisible = true;
-        next.environment.partialTickOverride   = frozenPartial;
-        auto const status = mDriver.present(guard, next);
-        if (auto error = game::errorOf(status)) log::warn(mContext, "Failed to publish paused camera: {}", error->reason);
-    }
+    if (displayed) presentPausedPreview(*displayed, frozenPartial);
     if (changed) {
         mDriver.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);
     }
@@ -2104,6 +2144,7 @@ void Replayer::updateExternalAudioPreview(
 void Replayer::stopExternalAudioPreview() { audio::external::stopPreview(); }
 
 void Replayer::clearSessionStateLocked() noexcept {
+    invalidatePreviewLocked(mObserverRenderSnapshot, mPendingObserverPark);
     mLastLifecycleTick = std::chrono::steady_clock::now();
     ++mBindingGeneration;
     mActive.store(false, std::memory_order_release);

@@ -804,10 +804,16 @@ TEST(ReplayCameraControllerTest, PausedScrubOrSeekParksOnceThenReleasesControl) 
     f.live.x += 5.0f;
     EXPECT_FALSE(f.frame().applyOverride);
     ++f.input.seekFinishCount;
-    for (int i = 0; i < 6; ++i) EXPECT_TRUE(f.frame().applyOverride);
-    auto const capped = f.frame();
-    EXPECT_TRUE(capped.clearOverride);
-    EXPECT_FALSE(capped.applyOverride);
+    for (int i = 0; i < 10; ++i) {
+        auto const waiting = f.frame();
+        EXPECT_TRUE(waiting.applyOverride);
+        EXPECT_FALSE(waiting.clearOverride);
+        EXPECT_FLOAT_EQ(waiting.x, target.x);
+        EXPECT_FLOAT_EQ(f.cam.freeCamera().x, target.x);
+    }
+    f.live.x = target.x;
+    EXPECT_TRUE(f.frame().clearOverride);
+    f.live.x += 5.0f;
     EXPECT_FALSE(f.frame().applyOverride);
     f.cam.setFullscreenNativeControl(true, true);
     EXPECT_FALSE(f.frame().applyOverride);
@@ -815,6 +821,29 @@ TEST(ReplayCameraControllerTest, PausedScrubOrSeekParksOnceThenReleasesControl) 
     EXPECT_TRUE(f.frame().applyOverride);
     f.preview.state.reset();
     EXPECT_TRUE(f.frame().clearOverride);
+}
+
+TEST(ReplayCameraControllerTest, PreviewParkTimesOutOnlyAfterPendingMoveEndsWithoutPoseData) {
+    PreviewCameraFrames f;
+    f.publish();
+    f.live = {};
+    f.input.observerSyncPending = true;
+    for (int i = 0; i < 10; ++i) EXPECT_TRUE(f.frame().applyOverride);
+    f.input.observerSyncPending = false;
+    EXPECT_TRUE(f.frame().clearOverride);
+    EXPECT_FALSE(f.frame().clearOverride);
+}
+
+TEST(ReplayCameraControllerTest, FailedClearRetriesUntilAcknowledged) {
+    PreviewCameraFrames f;
+    f.cam.setFullscreenNativeControl(false);
+    EXPECT_TRUE(f.frame().applyOverride);
+    f.cam.setFullscreenNativeControl(true);
+    EXPECT_TRUE(f.frame().clearOverride);
+    f.cam.notifyOverrideClearFailed();
+    EXPECT_TRUE(f.frame().clearOverride);
+    f.cam.confirmOverrideCleared();
+    EXPECT_FALSE(f.frame().clearOverride);
 }
 
 TEST(ReplayCameraControllerTest, PlayingPreviewAppliesContinuouslyAndPausingReleasesControl) {
@@ -4600,6 +4629,32 @@ TEST(ReplayerTest, NativeEditReleasesCameraAfterSyncWhilePausedAndPlaying) {
             EXPECT_FLOAT_EQ(view->x, seed->position.x);
         }
     }
+}
+
+TEST(ReplayerTest, SeekInvalidatesDisplayedPreviewBeforePauseCanParkIt) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.setFullscreenNativeControl(true, false);
+    auto const timeline = makeConstantPreviewTimeline();
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    driveTick(engine);
+    EXPECT_TRUE(engine.observerRenderSnapshot().evaluatedCamera);
+    EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+    engine.requestSeek(6);
+    EXPECT_TRUE(engine.isSeekPending());
+    EXPECT_FALSE(engine.observerRenderSnapshot().evaluatedCamera);
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    EXPECT_TRUE(engine.setPaused(true));
+    EXPECT_FALSE(engine.observerRenderSnapshot().parkPending);
+    EXPECT_FALSE(engine.observerRenderSnapshot().evaluatedCamera);
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    engine.requestStop();
 }
 
 TEST(ReplayerTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) {

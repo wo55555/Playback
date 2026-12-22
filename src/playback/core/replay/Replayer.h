@@ -239,6 +239,9 @@ private:
     [[nodiscard]] MutationGateStatus  gateSnapshotMutation(std::string_view failure);
     [[nodiscard]] MutationGateStatus  gatePendingChunkBoundarySnapshot();
     [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> parkPausedPreviewLocked();
+    void presentPausedPreview(keyframe::CameraRenderState const& pose, float frozenPartial);
+    void clearCameraOverrideOwned();
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
     exportTimelineSettleLocked(ReplayWorldState const& world, bool injectionPending) const;

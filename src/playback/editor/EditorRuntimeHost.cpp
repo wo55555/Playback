@@ -84,7 +84,7 @@ EditorRuntimeHost::EditorRuntimeHost(
     exporting::ExportSession& exportSession
 )
 : mContext(context), mRecorder(recorder), mReplayer(replayer), mExport(exportSession), mPreferences(context),
-  mEditorContext(std::make_unique<state::EditorContext>()),
+  mEditorContext(std::make_unique<state::EditorContext>(mReplayer)),
   mController(std::make_unique<state::EditorController>(*mEditorContext, mReplayer, mExport)),
   mRecordingVm(std::make_unique<state::recording::RecordingViewModel>(&mRecorder)),
   mBrowserVm(std::make_unique<state::browser::ReplayBrowserViewModel>()),

@@ -389,6 +389,92 @@ TEST_F(WorldDriverTest, ObserverFollowAndRayClippingUseTheActiveWorld) {
     EXPECT_FALSE(fake::replayState(ctx).view.observer.followActive);
 }
 
+TEST_F(WorldDriverTest, LocalObserverMovesWhileOlderServerMoveIsPending) {
+    join();
+    ASSERT_TRUE(driver.setObserverPose({2, 3, 4, 30, 20, 0, 60}, true));
+    ASSERT_TRUE(driver.observerPending());
+    driver.setObserverPose({42, 3, 4, 60, 10, 0, 60}, true);
+    auto const local = fake::replayState(ctx);
+    ASSERT_TRUE(local.observer);
+    EXPECT_FLOAT_EQ(local.observer->position.x, 42.0f);
+    EXPECT_FLOAT_EQ(local.observer->yaw, 60.0f);
+    EXPECT_FALSE(local.serverObserver);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const first = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(first);
+    EXPECT_FLOAT_EQ(first->position.x, 2.0f);
+    EXPECT_TRUE(driver.observerPending());
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    EXPECT_TRUE(driver.observerPending());
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const latest = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(latest);
+    EXPECT_FLOAT_EQ(latest->position.x, 42.0f);
+    EXPECT_FLOAT_EQ(latest->yaw, 60.0f);
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST_F(WorldDriverTest, ClearingOverridePreservesLatestServerObserverAndRetriesEviction) {
+    join();
+    ASSERT_TRUE(driver.setObserverPose({2, 3, 4, 30, 20, 0, 60}, true));
+    ASSERT_TRUE(driver.setObserverPose({42, 3, 4, 60, 10, 0, 60}, true));
+    ASSERT_TRUE(driver.clearCameraOverride());
+    EXPECT_FALSE(fake::replayState(ctx).view.camera.pose);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    ASSERT_TRUE(driver.observerPending());
+    fake::setMaxPendingTasks(ctx, 0);
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    auto const trace = fake::traceSnapshot(ctx);
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "setServerObserverFeet"), 1);
+    EXPECT_TRUE(driver.observerPending());
+    auto const first = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(first);
+    EXPECT_FLOAT_EQ(first->position.x, 2.0f);
+    fake::setMaxPendingTasks(ctx, 64);
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const latest = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(latest);
+    EXPECT_FLOAT_EQ(latest->position.x, 42.0f);
+    EXPECT_FLOAT_EQ(latest->yaw, 60.0f);
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST(CameraTimelineRegistryTest, GenerationChangeRejectsCachedAndLatePreviewPoses) {
+    keyframe::CameraRenderState const pose{1, 2, 3, 30, 10, 0, 70};
+    keyframe::bumpPreviewPoseGeneration();
+    auto const old = keyframe::previewPoseGeneration();
+    keyframe::setLastPreviewPose(pose, old);
+    keyframe::bumpPreviewPoseGeneration();
+    EXPECT_NE(old, keyframe::previewPoseGeneration());
+    EXPECT_FALSE(keyframe::takeLastPreviewPose());
+    keyframe::setLastPreviewPose(pose, old);
+    EXPECT_FALSE(keyframe::takeLastPreviewPose());
+    keyframe::setLastPreviewPose(pose, keyframe::previewPoseGeneration());
+    EXPECT_EQ(keyframe::takeLastPreviewPose(), pose);
+}
+
+TEST(PreviewFramePolicyTest, WorldFreezeAloneDoesNotPauseCamera) {
+    EXPECT_TRUE(isPreviewPaused(false, true, false));
+    EXPECT_FALSE(isCameraPreviewPaused(false, false));
+    EXPECT_TRUE(isCameraPreviewPaused(true, false));
+    EXPECT_TRUE(isCameraPreviewPaused(false, true));
+}
+
+TEST(PreviewFramePolicyTest, RunningCameraUsesClockDuringWorldFreezeAndSlowPlayback) {
+    PreviewPartialState state;
+    auto sample = [&](bool worldPaused, float speed) {
+        return resolveCameraPreviewPartial(state, 0.2f, {}, false, false, false, 1, worldPaused, speed, 0.7f);
+    };
+    EXPECT_FLOAT_EQ(sample(true, 1.0f), 0.7f);
+    EXPECT_FLOAT_EQ(sample(false, 0.5f), 0.7f);
+    EXPECT_FLOAT_EQ(sample(false, 1.0f), 0.2f);
+}
+
 TEST(PreviewFramePolicyTest, AnyPauseSourceFreezesPreview) {
     EXPECT_FALSE(isPreviewPaused(false, false, false));
     EXPECT_TRUE(isPreviewPaused(true, false, false));
@@ -513,7 +599,7 @@ TEST_F(WorldDriverTest, PausedWorldTimePreservesParkedFractionOnlyUntilCameraRel
     EXPECT_EQ(frozen.camera.mode, game::CameraMode::Override);
     EXPECT_EQ(frozen.environment.partialTickOverride, 0.75f);
 
-    driver.clearCameraOverride();
+    EXPECT_TRUE(driver.clearCameraOverride());
     auto const released = fake::replayState(ctx).view;
     EXPECT_EQ(released.camera.mode, game::CameraMode::NativeFree);
     EXPECT_FALSE(released.environment.partialTickOverride);
@@ -543,9 +629,12 @@ TEST(ReplayCameraControllerTest, ParkedPlayingPreviewReleasesOnceAndTracksPaused
     keyframe::CameraRenderState const displayed{4.75f, 2, 3, 30, 10, 0, 70};
     camera.parkPlayingPreviewAt(displayed);
     input.isPaused  = true;
-    auto const park = frame();
-    EXPECT_TRUE(park.applyOverride);
-    EXPECT_FLOAT_EQ(park.x, displayed.x);
+    for (int i = 0; i < 10; ++i) {
+        auto const park = frame();
+        EXPECT_TRUE(park.applyOverride);
+        EXPECT_FALSE(park.clearOverride);
+        EXPECT_FLOAT_EQ(park.x, displayed.x);
+    }
     live.x             = displayed.x;
     auto const arrived = frame();
     EXPECT_TRUE(arrived.clearOverride);

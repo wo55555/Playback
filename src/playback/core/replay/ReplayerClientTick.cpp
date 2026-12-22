@@ -2,6 +2,7 @@
 
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/utils/Log.h"
 #include <format>
@@ -25,6 +26,17 @@ using namespace std::chrono_literals;
 constexpr auto kSeekFrameBudget           = 100ms;
 constexpr auto kSeekCatchUpBudget         = 2000ms;
 constexpr auto kOuterChunkInjectionBudget = 4ms;
+
+void invalidateSeekLandingLocked(
+    ObserverRenderSnapshot&                     render,
+    std::optional<keyframe::CameraRenderState>& pendingPark
+) noexcept {
+    keyframe::bumpPreviewPoseGeneration();
+    keyframe::setPreviewCameraApplied(false);
+    render.evaluatedCamera.reset();
+    render.parkPending = false;
+    pendingPark.reset();
+}
 
 } // namespace
 
@@ -81,6 +93,7 @@ bool Replayer::beginClientTickSeek(
             if (mClock.isPaused()) {
                 mClientTickClock.freezePartial(0.0f);
             }
+            invalidateSeekLandingLocked(mObserverRenderSnapshot, mPendingObserverPark);
             mSeekPending.store(mPendingSeekTick.has_value(), std::memory_order_release);
             syncAtomicsLocked();
             noOpLanding = true;
@@ -162,6 +175,7 @@ void Replayer::finishClientTickSeek() {
         std::lock_guard lock(mMutex);
         mActiveSeekTarget = -1;
         mExport.clearSeekRequested();
+        invalidateSeekLandingLocked(mObserverRenderSnapshot, mPendingObserverPark);
         mSeekPending.store(mPendingSeekTick.has_value(), std::memory_order_release);
         landedTick = mDispatch->appliedTick();
         mClock.setCurrentAndAppliedTick(landedTick);
@@ -291,15 +305,18 @@ void Replayer::tickClientTickOwned() {
     } guard{mDriver, false};
 
     auto pauseAtEnd = [&] {
+        std::optional<keyframe::CameraRenderState> displayed;
         std::optional<bool> pauseNotify;
         {
             std::lock_guard lock(mMutex);
             mClock.setPaused(true);
             mClientTickClock.resetAccumulator();
             mClientTickClock.freezePartial(0.0f);
+            displayed = parkPausedPreviewLocked();
             syncAtomicsLocked();
             pauseNotify = takePauseNotificationLocked();
         }
+        if (displayed) presentPausedPreview(*displayed, 0.0f);
         if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
     };
 
@@ -313,6 +330,7 @@ void Replayer::tickClientTickOwned() {
         if (!world.ready || world.dimensionTransitionPending) return;
         if (!mPublishedSnapshot->isOpen) {
             // Live and legacy sessions have no archive cursor or injection queue.
+            std::optional<keyframe::CameraRenderState> displayed;
             std::optional<bool> pauseNotify;
             {
                 std::lock_guard lock(mMutex);
@@ -326,6 +344,7 @@ void Replayer::tickClientTickOwned() {
                     if (auto const pose = sampleEntityAnchorLocked(ReplaySampleTime{mPreviewPlayheadTick, 1}, {})) {
                         mCamera.seedFreeCamera(pose->x, pose->y, pose->z, pose->yaw, pose->pitch, pose->fov);
                     }
+                    invalidateSeekLandingLocked(mObserverRenderSnapshot, mPendingObserverPark);
                     mSeekPending.store(false, std::memory_order_release);
                     syncAtomicsLocked();
                 } else if (mExport.phase() == ReplayExportTimelinePhase::Continuous) {
@@ -343,6 +362,7 @@ void Replayer::tickClientTickOwned() {
                         mClock.setPaused(true);
                         mClientTickClock.resetAccumulator();
                         mClientTickClock.freezePartial(0.0f);
+                        displayed = parkPausedPreviewLocked();
                         pauseNotify = takePauseNotificationLocked();
                     }
                     syncAtomicsLocked();
@@ -350,6 +370,7 @@ void Replayer::tickClientTickOwned() {
                 guard.freezeLevel = mClock.isPaused() && !mFullscreenNativeControl
                                  && mExport.phase() == ReplayExportTimelinePhase::Inactive;
             }
+            if (displayed) presentPausedPreview(*displayed, 0.0f);
             if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
             return;
         }

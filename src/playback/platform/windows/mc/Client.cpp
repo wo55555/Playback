@@ -265,7 +265,8 @@ Result<Ticket> teleportServer(
     Vec3                        feet,
     float                       yaw,
     float                       pitch,
-    std::function<void(Status)> done
+    std::function<void(Status)> done,
+    std::optional<uint64_t>     expectedGen
 ) {
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!done || !finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
@@ -323,7 +324,7 @@ Result<Ticket> teleportServer(
         state->admitted = true;
     }
     try {
-        ll::thread::ServerThreadExecutor::getDefault().execute([state, g, target, feet, yaw, pitch, id, uuid, custom] {
+        ll::thread::ServerThreadExecutor::getDefault().execute([state, g, target, feet, yaw, pitch, id, uuid, custom, expectedGen] {
             try {
                 auto current = [&] {
                     std::lock_guard l(state->c.mutex);
@@ -345,6 +346,9 @@ Result<Ticket> teleportServer(
                 if (!dim || !current()) return;
                 if (target != g.dimensionId)
                     if (auto const& publisher = p->mChunkPublisherView.get()) publisher->clearRegion();
+                // Superseded observer work retains Pending's Cancelled result. Dimension transfers have no generation.
+                if (expectedGen && state->c.observerServerGeneration.load(std::memory_order_acquire) != *expectedGen)
+                    return;
                 p->teleport(::Vec3{feet.x, feet.y, feet.z}, dim->getDimensionId(), ::Vec2{pitch, yaw});
                 state->result = okStatus();
             } catch (...) {

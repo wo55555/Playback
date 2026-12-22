@@ -79,6 +79,8 @@ std::atomic_bool                               gPreviewWasApplied{};
 std::atomic_uint64_t                           gPreviewGeneration{};
 
 std::mutex                       gPreviewPoseMutex;
+uint64_t                         gPreviewPoseGeneration{1}; // Zero accepts an untagged write.
+uint64_t                         gLastPreviewPoseGeneration{};
 std::optional<CameraRenderState> gLastPreviewPose;
 
 SharedSlot<Binding const>& bindingFor(CameraTimelineSource source) {
@@ -103,16 +105,12 @@ void publishCameraTimeline(CameraTimelineSource source, CameraTimelineHandle tim
         clearCameraTimeline(source);
         return;
     }
+    bindingFor(source).store(std::make_shared<Binding const>(Binding{std::move(timeline)}), std::memory_order_release);
     if (source == CameraTimelineSource::Preview) {
         gPreviewWasApplied.store(false, std::memory_order_release);
+        bumpPreviewPoseGeneration();
         gPreviewGeneration.fetch_add(1, std::memory_order_acq_rel);
-        // Disabling a track keeps the timeline but invalidates the pose it produced, so parking must not reuse it.
-        {
-            std::lock_guard lock(gPreviewPoseMutex);
-            gLastPreviewPose.reset();
-        }
     }
-    bindingFor(source).store(std::make_shared<Binding const>(Binding{std::move(timeline)}), std::memory_order_release);
 }
 
 void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const& expected) {
@@ -122,6 +120,7 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
         if (target.compare_exchange_weak(current, {}, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if (source == CameraTimelineSource::Preview) {
                 gPreviewWasApplied.store(false, std::memory_order_release);
+                bumpPreviewPoseGeneration();
                 gPreviewGeneration.fetch_add(1, std::memory_order_acq_rel);
                 clearCameraTimelineRenderContext(CameraTimelineSource::Preview);
             }
@@ -130,6 +129,7 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
     }
     if (!current && source == CameraTimelineSource::Preview && !expected) {
         gPreviewWasApplied.store(false, std::memory_order_release);
+        bumpPreviewPoseGeneration();
         gPreviewGeneration.fetch_add(1, std::memory_order_acq_rel);
         clearCameraTimelineRenderContext(CameraTimelineSource::Preview);
     }
@@ -168,15 +168,28 @@ uint64_t previewTimelineGeneration() noexcept { return gPreviewGeneration.load(s
 
 void setPreviewCameraApplied(bool applied) noexcept { gPreviewWasApplied.store(applied, std::memory_order_release); }
 
-void setLastPreviewPose(CameraRenderState const& pose) noexcept {
+void bumpPreviewPoseGeneration() noexcept {
     std::lock_guard lock(gPreviewPoseMutex);
-    gLastPreviewPose = pose;
+    if (++gPreviewPoseGeneration == 0) ++gPreviewPoseGeneration;
+    gLastPreviewPose.reset();
+}
+
+uint64_t previewPoseGeneration() noexcept {
+    std::lock_guard lock(gPreviewPoseMutex);
+    return gPreviewPoseGeneration;
+}
+
+void setLastPreviewPose(CameraRenderState const& pose, uint64_t generation) noexcept {
+    std::lock_guard lock(gPreviewPoseMutex);
+    if (generation && generation != gPreviewPoseGeneration) return;
+    gLastPreviewPose           = pose;
+    gLastPreviewPoseGeneration = gPreviewPoseGeneration;
 }
 
 std::optional<CameraRenderState> takeLastPreviewPose() noexcept {
     std::lock_guard lock(gPreviewPoseMutex);
-    auto            result = std::move(gLastPreviewPose);
-    gLastPreviewPose.reset();
+    auto result = std::exchange(gLastPreviewPose, std::nullopt);
+    if (gLastPreviewPoseGeneration != gPreviewPoseGeneration) return std::nullopt;
     return result;
 }
 

@@ -805,6 +805,13 @@ void AndroidGameRuntime::requestDimensionTeleport(
     if (changing) mc::dispatchDimensionTransitionPending(game::activeContext(), target);
 }
 
+void AndroidGameRuntime::cancelObserverServerTeleport(std::shared_ptr<std::atomic_bool> const& cancel) noexcept {
+    if (!cancel) return;
+    // Wait for any committed move without holding the context or dimension lock.
+    std::lock_guard execLock(mObserverTeleportExecMutex);
+    cancel->store(true, std::memory_order_release);
+}
+
 bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task) {
     auto const& a       = mDetourAnchors;
     auto const& request = task.request;
@@ -849,6 +856,8 @@ bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDime
         using TeleportFn    = void (*)(void*, Position const*, bool, int32_t, int32_t, bool);
         auto const teleport = resolveInstanceVtableFn(serverPlayer, a.actorTeleportToSlot, 0, a);
         if (!teleport) return fail("resolve teleportTo");
+        std::lock_guard execLock(mObserverTeleportExecMutex);
+        if (request.cancellation.isCancelled() || mStopping.load()) return false;
         reinterpret_cast<TeleportFn>(teleport)(serverPlayer, &toPos, true, 0, 1, false);
     } else {
         struct RawChangeDimensionRequest {

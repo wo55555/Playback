@@ -39,6 +39,10 @@
 #include <utility>
 #include <vector>
 
+namespace playback::game {
+struct Context;
+}
+
 namespace playback::platform::android {
 
 // Player state vectors use eye height; teleport requests and observer samples use feet.
@@ -355,7 +359,7 @@ public:
     deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot, std::function<void(bool ok)> onDone = {});
 
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
-    void clearCameraOverride();
+    void clearCameraOverride(game::Context* context = nullptr);
 
     [[nodiscard]] bool                                       setCameraRenderEnabled(bool enable);
     [[nodiscard]] bool                                       isCameraRenderInstalled() const noexcept;
@@ -499,6 +503,7 @@ public:
     [[nodiscard]] bool                        isDimensionTransitionScreenVisible() const noexcept;
     [[nodiscard]] DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
     void               requestDimensionTeleport(DimensionTeleportRequest request, DimensionCompletion completion);
+    void               cancelObserverServerTeleport(std::shared_ptr<std::atomic_bool> const& cancel) noexcept;
     [[nodiscard]] bool sendDimensionChangeAck();
     // Zero until the game thread observes a valid scale and reciprocal.
     [[nodiscard]] float gameGuiScale() const noexcept;
@@ -627,6 +632,18 @@ private:
     };
     static_assert(sizeof(RawWeakPtr) == 16);
     class ScopedCapturedItemRegistry;
+    class ScopedObserverRenderPose {
+    public:
+        ScopedObserverRenderPose(
+            AndroidGameRuntime& rt, void* ci, std::optional<keyframe::CameraRenderState> const& pose
+        ) noexcept;
+        ~ScopedObserverRenderPose();
+        ScopedObserverRenderPose(ScopedObserverRenderPose const&)            = delete;
+        ScopedObserverRenderPose& operator=(ScopedObserverRenderPose const&) = delete;
+
+    private:
+        bool mPinned{};
+    };
     class ScopedEntityRenderPose {
     public:
         ScopedEntityRenderPose(
@@ -685,7 +702,6 @@ private:
     bool executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
     void refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
-    void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
     void resetTurnTrackingState() noexcept;
     void const*        getOrCreateProxyDispatcher(void const* origHandler);
     uintptr_t          getOrCreateProxyPacketVtable(uintptr_t origVtable);
@@ -808,6 +824,7 @@ private:
     LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
     std::atomic<bool>                       mDimensionTransitionScreen{false};
     mutable std::mutex                      mDimensionMutex;
+    std::mutex                              mObserverTeleportExecMutex;
     std::string                             mObservedLevelId;
     std::string                             mObservedWorldName;
     bool                                    mClientAvailable{false};

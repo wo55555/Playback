@@ -252,7 +252,10 @@ struct CameraEulerAngles {
     return result;
 }
 
-[[nodiscard]] inline bool applyOrientationToViewMatrix(float* mat4ColMajor, CameraBasis const& basis) noexcept {
+namespace detail {
+[[nodiscard]] inline bool rewriteViewMatrix(
+    float* mat4ColMajor, CameraBasis const& basis, glm::vec3 const* worldPosition
+) noexcept {
     if (!mat4ColMajor || !isFiniteVec3(basis.right) || !isFiniteVec3(basis.up) || !isFiniteVec3(basis.forward)) {
         return false;
     }
@@ -263,13 +266,21 @@ struct CameraEulerAngles {
 
     // Recover the eye as -R^T t. Local-space views have zero translation.
     glm::vec3 const translation{m[12], m[13], m[14]};
-    glm::vec3       camPos{};
+    glm::vec3       camPos{}, axes[3];
     for (int col = 0; col < 3; ++col) {
         int const       i = 4 * col;
-        glm::vec3 const axis{m[i], m[i + 1], m[i + 2]};
-        float const     lengthSquared = dotVec3(axis, axis);
-        if (lengthSquared < 0.25f || lengthSquared > 4.0f) return false;
+        auto& axis = axes[col];
+        axis = {m[i], m[i + 1], m[i + 2]};
+        if (std::abs(dotVec3(axis, axis) - 1.f) >= 1.e-2f) return false;
+        for (int prev = 0; prev < col; ++prev) {
+            if (std::abs(dotVec3(axis, axes[prev])) >= 1.e-2f) return false;
+        }
         camPos[col] = -dotVec3(axis, translation);
+    }
+    if (!isFiniteVec3(camPos)) return false;
+    if (worldPosition) {
+        if (!isFiniteVec3(*worldPosition)) return false;
+        camPos = dotVec3(camPos, camPos) < 1.e-6f ? glm::vec3{0.f} : *worldPosition;
     }
 
     auto const next = viewMatrix(camPos, basis);
@@ -280,6 +291,18 @@ struct CameraEulerAngles {
         mat4ColMajor[i] = next[i / 4][i % 4];
     }
     return true;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline bool applyOrientationToViewMatrix(float* matrix, CameraBasis const& basis) noexcept {
+    return detail::rewriteViewMatrix(matrix, basis, nullptr);
+}
+
+[[nodiscard]] inline bool applyCameraPoseToViewMatrix(
+    float* matrix, glm::vec3 const& worldPosition, CameraBasis const& basis
+) noexcept {
+    return detail::rewriteViewMatrix(matrix, basis, &worldPosition);
 }
 
 struct FreeCameraPose {

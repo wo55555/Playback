@@ -85,6 +85,33 @@ TEST(CameraBasisMathTest, ApplyingOrientationPreservesWorldAndLocalEyePositions)
     }
 }
 
+TEST(CameraBasisMathTest, ApplyingPoseReplacesWorldEyeAndKeepsLocalTranslationZero) {
+    auto const original = basisFromState({0.f, 0.f, 0.f, 37.f, -22.f, 19.f, 70.f});
+    auto const target   = basisFromState({0.f, 0.f, 0.f, -52.f, 18.f, 14.f, 70.f});
+    glm::vec3 const eye{18.f, 65.f, -8.f};
+    for (float x : {0.f, 0.0009f, 0.0011f, 127.f}) {
+        auto const before   = viewMatrix({x, 0.f, 0.f}, original);
+        auto const expected = viewMatrix(x < 0.001f ? glm::vec3{0.f} : eye, target);
+        float matrix[16];
+        for (int i = 0; i < 16; ++i) matrix[i] = before[i / 4][i % 4];
+        ASSERT_TRUE(applyCameraPoseToViewMatrix(matrix, eye, target));
+        for (int i = 0; i < 16; ++i) EXPECT_FLOAT_EQ(matrix[i], expected[i / 4][i % 4]);
+    }
+}
+
+TEST(CameraBasisMathTest, ApplyingPoseRejectsScaledOrNonOrthogonalColumnsWithoutWriting) {
+    auto const basis = basisFromState({});
+    for (int i : {0, 4, 8, 9}) {
+        float matrix[16]{};
+        matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.f;
+        matrix[12] = 2.f;
+        matrix[i] += 0.02f;
+        EXPECT_FALSE(applyCameraPoseToViewMatrix(matrix, {9.f, 8.f, 7.f}, basis));
+        EXPECT_FLOAT_EQ(matrix[12], 2.f);
+        EXPECT_FLOAT_EQ(matrix[0], i == 0 ? 1.02f : 1.f);
+    }
+}
+
 TEST(CameraBasisMathTest, ApplyingOrientationRejectsInvalidInputsWithoutPartialWrites) {
     auto basis = basisFromState({});
     float matrix[16]{};

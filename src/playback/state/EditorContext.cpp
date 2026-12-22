@@ -1,5 +1,7 @@
 ﻿#include "EditorContext.h"
 
+#include "playback/core/replay/Replayer.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -8,6 +10,10 @@ namespace playback::state {
 EditorState EditorContext::snapshot() const {
     std::scoped_lock lock(mMutex);
     return mState;
+}
+
+float EditorContext::previewPartialTick() const noexcept {
+    return mReplayer.previewPartialTick();
 }
 
 void EditorContext::publish(EditorState state) {

@@ -7,11 +7,18 @@
 #include <mutex>
 #include <vector>
 
+namespace playback::core::replay {
+class Replayer;
+}
+
 namespace playback::state {
 
 class EditorContext {
 public:
+    explicit EditorContext(core::replay::Replayer const& replayer) noexcept : mReplayer(replayer) {}
+
     [[nodiscard]] EditorState snapshot() const;
+    [[nodiscard]] float previewPartialTick() const noexcept;
 
     void publish(EditorState state);
 
@@ -26,6 +33,7 @@ public:
     void reset();
 
 private:
+    core::replay::Replayer const& mReplayer;
     mutable std::mutex        mMutex;
     EditorState               mState;
     std::vector<EditorAction> mPendingActions;

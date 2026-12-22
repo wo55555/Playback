@@ -96,8 +96,6 @@ std::array<std::atomic_bool, 2> gCameraEcsFailureLogged{};
 thread_local std::optional<keyframe::CameraRenderState> gParkedObserverCamera;
 // The recorded player's eye pose for the frame being drawn; the camera components carry it into the vanilla view.
 thread_local std::optional<keyframe::CameraRenderState> gFollowCamera;
-// A paused preview leaves the view to the teleported observer and only carries the keyframe FOV.
-thread_local std::optional<float>          gPausedFov;
 std::mutex                                 gRendererCameraMutex;
 std::optional<keyframe::CameraRenderState> gRendererCameraState;
 // Frame* cannot be matched to a submission, so Context::frame queues projections and $submit consumes in order.
@@ -478,60 +476,8 @@ void publishRenderCameraProjection(
     gProjectionQueue.publish(RenderCameraProjection{vp->viewProjection, vp->nearClipW, sampleTime, sampledState});
 }
 
-thread_local std::optional<keyframe::CameraRenderState> gPausedAppliedPose;
-thread_local uint64_t gPausedAppliedSeekCount{};
-thread_local bool     gPausedOverrideActive{};
-
-// Keep the observer parked while paused unless the player takes control.
-void syncPausedParkedCamera(
-    std::optional<core::replay::ReplaySampleTime> const& time,
-    uint64_t                                             seekCount,
-    game::CameraPose const*                              park
-) noexcept {
-    auto const sample = time ? keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time)
-                             : std::nullopt;
-    bool const captured = editor::input::isGameInputCaptured();
-    if (captured || park) {
-        // Remember the timeline baseline even during a drag so release cannot reapply an old shot.
-        if (sample) gPausedAppliedPose = sample->state;
-        else gPausedAppliedPose.reset();
-        gPausedAppliedSeekCount = seekCount;
-        gPausedOverrideActive   = !captured && park;
-        if (gPausedOverrideActive) {
-            auto const& p = *park;
-            gParkedObserverCamera = keyframe::CameraRenderState{
-                p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov
-            };
-            gPausedFov = p.fov;
-        } else {
-            gParkedObserverCamera.reset();
-            gPausedFov.reset();
-        }
-        return;
-    }
-    if (gPausedOverrideActive) {
-        gPausedOverrideActive = false;
-        if (gParkedObserverCamera && !exportNeedsRoll(*gParkedObserverCamera)) gParkedObserverCamera.reset();
-    }
-    if (!sample) {
-        gPausedAppliedPose.reset();
-        gPausedFov.reset();
-        gParkedObserverCamera.reset();
-        return;
-    }
-
-    if (gPausedAppliedPose == sample->state && gPausedAppliedSeekCount == seekCount) return;
-    gPausedAppliedPose      = sample->state;
-    gPausedAppliedSeekCount = seekCount;
-    // The observer is teleported onto the pose without a roll; keep the pose only when the camera has to be rewritten.
-    if (exportNeedsRoll(sample->state)) gParkedObserverCamera = sample->state;
-    else gParkedObserverCamera.reset();
-    gPausedFov = sample->state.fov;
-}
-
-// Vanilla builds the view from the camera components, so a roll has to be written there before the frame renders.
-void applyPreviewRollEcs(keyframe::CameraRenderState const& state) noexcept {
-    if (!exportNeedsRoll(state)) return;
+// The native view reads the camera components before camera setup, even for zero roll.
+void applyPreviewCameraEcs(keyframe::CameraRenderState const& state) noexcept {
     size_t targets = 0;
     (void)applyCameraEcsPose(state, false, targets);
 }
@@ -543,28 +489,29 @@ void setPreviewSubjectHidden(bool hidden) noexcept {
 
 keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     std::optional<core::replay::ReplaySampleTime> const& time, bool paused, bool following,
-    bool canSample, uint64_t seekCount, game::CameraPose const* park
+    bool canSample, game::CameraPose const* park
 ) noexcept {
     auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
 
     if (paused && !following) {
         clear();
-        syncPausedParkedCamera(time, seekCount, park);
-        if (gParkedObserverCamera && observerStillParked()) applyPreviewRollEcs(*gParkedObserverCamera);
+        // Only the explicit park owns a paused view. Free view must not reacquire a timeline shot.
+        gParkedObserverCamera.reset();
+        if (park && observerStillParked()) {
+            auto const& p = *park;
+            gParkedObserverCamera = keyframe::CameraRenderState{
+                p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov
+            };
+            applyPreviewCameraEcs(*gParkedObserverCamera);
+        }
         return {};
     }
-    gPausedOverrideActive = false;
 
     if (!canSample || !time) {
-        gPausedAppliedPose.reset();
-        gPausedFov.reset();
         gParkedObserverCamera.reset();
         clear();
         return {};
     }
-
-    gPausedAppliedPose.reset();
-    gPausedFov.reset();
 
     auto sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time);
     if (!sample) {
@@ -575,9 +522,8 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
 
     auto const serial = gPreviewFrameSerial.fetch_add(1, std::memory_order_relaxed) + 1;
     keyframe::setPreviewCameraApplied(true);
-    keyframe::setLastPreviewPose(sample->state);
     gParkedObserverCamera = sample->state;
-    applyPreviewRollEcs(sample->state);
+    applyPreviewCameraEcs(sample->state);
     return keyframe::publishCameraTimelineRenderContext(
         keyframe::CameraTimelineRenderContext{
             *time,
@@ -614,43 +560,52 @@ LL_TYPE_INSTANCE_HOOK(
     auto const mode = platform::windows::mc::simulationMode();
     auto const view = c.presentation.load();
     static thread_local core::replay::PreviewPartialState pausedPartialState;
+    static thread_local core::replay::PreviewPartialState pausedCameraPartialState;
     if (!mode.joined || !c.onOwner()) {
         pausedPartialState.reset();
-        gPausedOverrideActive = false;
+        pausedCameraPartialState.reset();
         integration::setCompatReplayPartial(std::nullopt);
-        gPausedAppliedPose.reset();
-        gPausedFov.reset();
         gParkedObserverCamera.reset();
         keyframe::setPreviewCameraApplied(false);
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         origin(partialTick);
         return;
     }
-    int  tick           = -1;
-    bool snapshotPaused = false;
-    bool seekPending    = false;
-    bool freeView       = false;
+    uint64_t const poseGen = keyframe::previewPoseGeneration();
+    int   tick           = -1;
+    bool  snapshotPaused = false;
+    bool  seekPending    = false;
+    bool  freeView       = false;
+    float playbackSpeed  = 1.0f;
+    std::optional<float> clockPartial;
     if (c.editorContext) {
         auto const snapshot = c.editorContext->snapshot();
-        tick               = snapshot.currentTick;
-        snapshotPaused     = snapshot.paused;
-        seekPending        = snapshot.seekPending;
-        freeView           = snapshot.previewFreeView;
+        tick                = snapshot.currentTick;
+        snapshotPaused      = snapshot.paused;
+        seekPending         = snapshot.seekPending;
+        freeView            = snapshot.previewFreeView;
+        playbackSpeed       = snapshot.playbackSpeed;
+        clockPartial        = c.editorContext->previewPartialTick();
     }
-    bool const paused = core::replay::isPreviewPaused(mode.paused, mode.levelPaused, snapshotPaused);
-    auto const* park = paused && view && view->camera.mode == game::CameraMode::Override && view->camera.pose
+    bool const worldPaused  = core::replay::isPreviewPaused(mode.paused, mode.levelPaused, snapshotPaused);
+    bool const cameraPaused = core::replay::isCameraPreviewPaused(mode.paused, snapshotPaused);
+    auto const* park = cameraPaused && view && view->camera.mode == game::CameraMode::Override && view->camera.pose
                          ? &*view->camera.pose : nullptr;
     auto const seekCount = core::replay::ReplayCameraController::previewSeekFinishCount();
+    auto const overridePartial = view ? view->environment.partialTickOverride : std::nullopt;
+    float const cameraPartial = core::replay::resolveCameraPreviewPartial(
+        pausedCameraPartialState, partialTick, overridePartial, cameraPaused, park != nullptr, seekPending, seekCount,
+        worldPaused, playbackSpeed, clockPartial
+    );
     partialTick = core::replay::resolvePreviewPartial(
-        pausedPartialState, partialTick, view ? view->environment.partialTickOverride : std::nullopt,
-        paused, park != nullptr, seekPending, seekCount
+        pausedPartialState, partialTick, overridePartial, worldPaused, park != nullptr, seekPending, seekCount
     );
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
     bool const following = view && view->observer.followActive;
     std::optional<core::replay::ReplaySampleTime> cameraTime, entityTime;
     if (tick >= 0 && !seekPending) {
-        cameraTime = core::replay::ReplayPlaybackClock::cameraSample(tick, partialTick);
+        cameraTime = core::replay::ReplayPlaybackClock::cameraSample(tick, cameraPartial);
         entityTime = core::replay::ReplayPlaybackClock::entitySample(tick, partialTick);
     }
     integration::setCompatReplayPartial(partialTick);
@@ -668,11 +623,12 @@ LL_TYPE_INSTANCE_HOOK(
     } followCameraReset;
 
     bool const hasTimeline = keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
-    bool const canSample   = core::replay::canSamplePreview(tick, paused, seekPending, following, freeView, hasTimeline);
-    auto const context = makePreviewRenderContext(cameraTime, paused, following, canSample, seekCount, park);
+    bool const canSample = core::replay::canSamplePreview(
+        tick, cameraPaused, seekPending, following, freeView, hasTimeline
+    );
+    auto const context = makePreviewRenderContext(cameraTime, cameraPaused, following, canSample, park);
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
-        if (!park && !hasTimeline) gParkedObserverCamera.reset();
         origin(partialTick);
         return;
     }
@@ -681,6 +637,7 @@ LL_TYPE_INSTANCE_HOOK(
         keyframe::ScopedCameraTimelineRenderContext scope(context);
         origin(partialTick);
     }
+    if (context->sample) keyframe::setLastPreviewPose(context->sample->state, poseGen);
     keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview, context);
 }
 
@@ -718,7 +675,6 @@ LL_TYPE_INSTANCE_HOOK(
     if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
         return context->sample->state.fov;
     }
-    if (gPausedFov && observerStillParked()) return *gPausedFov;
     return gParkedObserverCamera && observerStillParked() ? gParkedObserverCamera->fov : native;
 }
 
@@ -728,7 +684,6 @@ std::optional<float> resolveOverrideFovDegrees() {
     if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
         return context->sample->state.fov;
     }
-    if (gPausedFov && observerStillParked()) return *gPausedFov;
     if (gParkedObserverCamera && observerStillParked()) return gParkedObserverCamera->fov;
     return std::nullopt;
 }
@@ -1066,8 +1021,6 @@ bool hookCameraRender(bool enable) {
     auto removeAll = [&] {
         gInstalled.store(false, std::memory_order_release);
         gParkedObserverCamera.reset();
-        gPausedFov.reset();
-        gPausedAppliedPose.reset();
         {
             std::scoped_lock lock(gRendererCameraMutex);
             gRendererCameraState.reset();

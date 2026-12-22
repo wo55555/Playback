@@ -2055,7 +2055,6 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
             update = mClientUpdateCallback;
         }
         if (update) update();
-        applyCameraOverrideOnGameThread(ci, anchors, true);
         if (mExportRenderRestorePending.load(std::memory_order_acquire) && hasPendingExportViewportRestore()) {
             applyExportViewport(ci, 0, 0);
         } else {
@@ -2177,7 +2176,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         captureWorldsBasePath(mg, anchors);
     }
 
-    applyCameraOverrideOnGameThread(ci, anchors, false);
+    // Live pose must reflect the native observer. Camera overrides are scoped to rendering.
+    if (!mCameraOverrideActive.load(std::memory_order_acquire)) resetTurnTrackingState();
 
     void* lp = nullptr;
     if (inGame && isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
@@ -3504,6 +3504,8 @@ struct PreviewFrameSnapshot {
     std::optional<float> partialTickOverride;
     core::replay::EntityPoseSampler entityPoseSampler;
     bool                 previewFreeView{false};
+    float                playbackSpeed{1.0f};
+    std::optional<float> clockPartial{};
 };
 
 PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
@@ -3525,6 +3527,8 @@ PreviewFrameSnapshot readPreviewFrame(game::Context& c) {
     if (frame.joined && !frame.exportTimeline && c.editorContext) {
         auto const snap       = c.editorContext->snapshot();
         frame.tick            = snap.currentTick;
+        frame.playbackSpeed   = snap.playbackSpeed;
+        frame.clockPartial    = c.editorContext->previewPartialTick();
         frame.previewFreeView = snap.previewFreeView;
         frame.previewPaused   = snap.paused;
         frame.seekPending     = c.seekPending.value_or(true) || snap.seekPending;
@@ -3571,25 +3575,34 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
     auto orig = reinterpret_cast<GameRendererRenderCurrentFrameFn>(loadOrigPtr(mOrigGameRendererRenderCurrentFrame));
     if (orig) {
         static thread_local core::replay::PreviewPartialState pausedPartialState;
+        static thread_local core::replay::PreviewPartialState pausedCameraPartialState;
         bool const  onGame        = isOnGameThread();
         float const nativePartial = partialTick;
         bool const active   = !isStopping() && isInWorld();
+        uint64_t const poseGen = keyframe::previewPoseGeneration();
         auto const existing = keyframe::currentCameraTimelineRenderContext();
-        auto const frame    = (active && onGame) ? readPreviewFrame(game::activeContext()) : PreviewFrameSnapshot{};
+        auto frame          = (active && onGame) ? readPreviewFrame(game::activeContext()) : PreviewFrameSnapshot{};
         bool const preview  = active && onGame && frame.joined && !frame.exportTimeline;
-        bool const paused   = core::replay::isPreviewPaused(frame.simPaused, frame.levelPaused, frame.previewPaused);
+        bool const worldPaused  = core::replay::isPreviewPaused(frame.simPaused, frame.levelPaused, frame.previewPaused);
+        bool const cameraPaused = core::replay::isCameraPreviewPaused(frame.simPaused, frame.previewPaused);
         keyframe::CameraTimelineRenderContextHandle context;
         if (!preview) {
             pausedPartialState.reset();
+            pausedCameraPartialState.reset();
             if (float const alpha = presentationHooks.partialTick.load(); active && alpha >= 0) partialTick = alpha;
         } else {
+            auto const seekGeneration = core::replay::ReplayCameraController::previewSeekFinishCount();
             partialTick = core::replay::resolvePreviewPartial(
-                pausedPartialState, nativePartial, frame.partialTickOverride, paused, frame.parked, frame.seekPending,
-                core::replay::ReplayCameraController::previewSeekFinishCount()
+                pausedPartialState, nativePartial, frame.partialTickOverride, worldPaused, frame.parked,
+                frame.seekPending, seekGeneration
+            );
+            float const cameraPartial = core::replay::resolveCameraPreviewPartial(
+                pausedCameraPartialState, nativePartial, frame.partialTickOverride, cameraPaused, frame.parked,
+                frame.seekPending, seekGeneration, worldPaused, frame.playbackSpeed, frame.clockPartial
             );
             if (!existing && mCameraRenderEnabled.load(std::memory_order_acquire)
                 && mReplayWorldJoined.load(std::memory_order_acquire)) {
-                context = previewFrame(frame, paused, partialTick);
+                context = previewFrame(frame, cameraPaused, cameraPartial);
             }
         }
         std::optional<core::replay::ReplaySampleTime> entityTime;
@@ -3598,15 +3611,22 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             if (!entityTime && frame.following)
                 entityTime = core::replay::ReplayPlaybackClock::cameraSample(frame.tick, partialTick);
         }
+        std::optional<keyframe::CameraRenderState> renderCameraPose;
+        auto const& renderContext = context ? context : existing;
+        if (renderContext && renderContext->sample && core::camera::isFiniteCameraState(renderContext->sample->state))
+            renderCameraPose = renderContext->sample->state;
+        else if (mCameraOverrideActive.load(std::memory_order_acquire))
+            renderCameraPose = mc::readCameraOverride(*this);
         auto const render = [&] {
             std::optional<ScopedFramePartial> scope;
             if (preview) {
                 // Live frameAlpha equals nativePartial; keep it for resolveReplayTimeOfDay's daylight fraction.
                 // Paused replay or invalid native input publishes the resolved partial to all alpha hooks.
-                scope.emplace(paused || !std::isfinite(nativePartial) ? partialTick : -1.0f);
+                scope.emplace(worldPaused || !std::isfinite(nativePartial) ? partialTick : -1.0f);
             }
             auto* ci = mClientInstance.load(std::memory_order_acquire);
-            ScopedEntityRenderPose entityPoseScope(*this, ci, entityTime, paused, frame.entityPoseSampler);
+            ScopedEntityRenderPose entityPoseScope(*this, ci, entityTime, worldPaused, frame.entityPoseSampler);
+            ScopedObserverRenderPose observerPoseScope(*this, ci, renderCameraPose);
             orig(gr, partialTick);
         };
         if (!existing) keyframe::setPreviewCameraApplied(static_cast<bool>(context));
@@ -3623,13 +3643,13 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
                     }
                 }
             }
-            keyframe::setLastPreviewPose(pose);
             float const previousRoll = presentationHooks.roll.exchange(pose.roll);
             {
                 keyframe::ScopedCameraTimelineRenderContext scope(context);
                 render();
             }
             presentationHooks.roll.store(previousRoll);
+            if (!isStopping()) keyframe::setLastPreviewPose(pose, poseGen);
             keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview, context);
         } else {
             render();
@@ -4275,6 +4295,7 @@ Status uninstallEvents(Context& c) {
     std::shared_ptr<Events>        old;
     decltype(c.tasks)              pending;
     std::function<void(Status)>    observer;
+    std::shared_ptr<std::atomic_bool> observerCancel;
     {
         std::lock_guard lock(c.mutex);
         fence = c.fence;
@@ -4285,9 +4306,10 @@ Status uninstallEvents(Context& c) {
         old.swap(c.events);
         c.seekPending.reset();
         pending.swap(c.tasks);
-        if (c.observerCancel) c.observerCancel->store(true);
+        observerCancel.swap(c.observerCancel);
         observer = std::move(c.observerDone);
     }
+    runtime().cancelObserverServerTeleport(observerCancel);
     for (auto& [id, done] : pending)
         if (done) try {
                 done(TaskOutcome::Shutdown);
@@ -4627,15 +4649,17 @@ void dispatchSessionChanged(game::Context& c, game::SessionState const& state) {
         game::restorePresentation(c, /*dimensionChangeOnly=*/true);
     decltype(c.leases)                expired;
     std::function<void(game::Status)> cancelled;
+    std::shared_ptr<std::atomic_bool> observerCancel;
     {
         std::lock_guard lock(c.mutex);
         if (c.session.guard != state.guard) {
             expired.swap(c.leases);
-            if (c.observerCancel) c.observerCancel->store(true);
+            observerCancel.swap(c.observerCancel);
             cancelled = std::move(c.observerDone);
         }
         c.session = state;
     }
+    game::runtime().cancelObserverServerTeleport(observerCancel);
     if (cancelled) try {
             cancelled(game::failure(game::ErrorCode::StaleSession, "setServerObserverFeet", "World changed"));
         } catch (...) {}

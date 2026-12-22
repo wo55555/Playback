@@ -88,6 +88,7 @@ struct Context {
     std::optional<Baseline>                          baseline;
     std::function<void(LocalPlayer&)>                undoMirror;
     std::function<void()>                            undoCamera;
+    std::atomic_uint64_t                             observerServerGeneration{0};
     std::atomic<std::shared_ptr<const Presentation>> presentation;
     InputAuthorityState                              input;
     std::map<uint32_t, bool>                         ownedPointers;
@@ -194,7 +195,9 @@ void           restorePresentation(Context&);
 bool           audioReady();
 bool           dimensionBindings();
 Status         prepareServerDimension(Level&, DimensionProfile const&);
-Result<Ticket> teleportServer(Context&, WorldGuard, int32_t, Vec3, float, float, std::function<void(Status)>);
+Result<Ticket> teleportServer(
+    Context&, WorldGuard, int32_t, Vec3, float, float, std::function<void(Status)>, std::optional<uint64_t> = {}
+);
 } // namespace native
 } // namespace playback::game
 

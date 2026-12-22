@@ -46,9 +46,17 @@ using platform::android::detail::liveWeather;
 using platform::android::detail::observerBindingsReady;
 using platform::android::detail::presentationHooks;
 using platform::android::detail::readField;
+void cancelObserverTeleport(Context& c);
 namespace {
 using namespace platform::android::detail;
 using Anchors = platform::android::AndroidGameAnchors;
+
+void reportObserverCancellation(std::function<void(Status)> const& done) {
+    if (!done) return;
+    try {
+        done(failure(ErrorCode::Cancelled, "setServerObserverFeet", "Observer request cancelled"));
+    } catch (...) {}
+}
 
 void* checkedPointer(uintptr_t address) {
     auto ptr = reinterpret_cast<void*>(mc::stripTag(address));
@@ -739,16 +747,28 @@ struct RestoreFence {
     std::condition_variable done;
     uint64_t                completed{};
 };
-} // namespace
-void restorePresentation(Context& c, bool dimensionChangeOnly) {
-    using namespace platform::android::detail;
+// clearCameraOverride calls cancelObserverTeleport synchronously before any camera work.
+// Consume the exemption immediately so reentrant target changes still cancel stale requests.
+thread_local Context* visualReleaseContext = nullptr;
+
+void releaseCamera(Context& c, Runtime& rt, bool cancelObserverServer) {
+    if (!cancelObserverServer) visualReleaseContext = &c;
+    rt.clearCameraOverride(&c);
+    visualReleaseContext = nullptr;
+}
+
+void restorePresentationImpl(Context& c, bool cancelObserverServer, bool dimensionChangeOnly = false) {
     auto& rt = runtime();
     static auto* fence = new RestoreFence;
     if (!rt.isOnGameThread() && &c == &activeContext()) {
         using namespace std::chrono;
         auto const deadline = steady_clock::now() + milliseconds(500);
         std::unique_lock lock(fence->mutex);
-        if (!presentationHooks.active || rt.isStopping()) return;
+        if (!presentationHooks.active || rt.isStopping()) {
+            lock.unlock();
+            if (cancelObserverServer) cancelObserverTeleport(c);
+            return;
+        }
         auto const completed = fence->completed;
         if (!presentationHooks.restorePending.exchange(true)) {
             lock.unlock();
@@ -770,7 +790,10 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
         ++fence->completed;
         fence->done.notify_all();
     };
-    if (!c.presentationGuard) return finish();
+    if (!c.presentationGuard) {
+        if (cancelObserverServer) cancelObserverTeleport(c);
+        return finish();
+    }
     auto guard = *c.presentationGuard;
     auto& saved = nativeBaseline();
     auto const& a = rt.anchors();
@@ -797,7 +820,7 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
             else if (saved.weather) applyFog(weather, false, a);
         }
     }
-    rt.clearCameraOverride();
+    releaseCamera(c, rt, cancelObserverServer);
     rt.clearEntityVisibility();
     visuals::setHudHiddenForExport(false);
     rt.setForceHideHud(c.baselineHud);
@@ -832,6 +855,28 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
     c.baseline.reset();
     finish();
 }
+} // namespace
+
+void cancelObserverTeleport(Context& c) {
+    if (visualReleaseContext == &c) {
+        visualReleaseContext = nullptr;
+        return;
+    }
+    std::shared_ptr<std::atomic_bool> cancel;
+    std::function<void(Status)>       done;
+    {
+        std::lock_guard lock(c.mutex);
+        cancel.swap(c.observerCancel);
+        done.swap(c.observerDone);
+    }
+    runtime().cancelObserverServerTeleport(cancel);
+    reportObserverCancellation(done);
+}
+
+void restorePresentation(Context& c, bool dimensionChangeOnly) {
+    restorePresentationImpl(c, true, dimensionChangeOnly);
+}
+
 namespace view {
 Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
     return onGameThread(c, "applyPresentation", g, [&](Runtime& rt) -> Status {
@@ -847,13 +892,9 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g))
                 return unavailable("applyPresentation", "Presentation restore pending");
         }
-        auto releaseCamera = [&] {
-            rt.clearCameraOverride();
-            presentationHooks.roll = 0.0f;
-        };
         bool const nativeFree = camera.mode == CameraMode::NativeFree;
         if (!nativeFree && !camera.pose) {
-            releaseCamera();
+            releaseCamera(c, rt, true);
             return invalid("camera.pose");
         }
         if (!nativeFree) {
@@ -897,8 +938,8 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (nativeFree && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
             && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
             && !v.pauseParticleAging && !handPass) {
-            if (!c.presentationGuard) releaseCamera();
-            restorePresentation(c);
+            if (!c.presentationGuard) releaseCamera(c, rt, false);
+            else restorePresentationImpl(c, false);
             if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
             return okStatus();
         }
@@ -967,7 +1008,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
         }
         if (nativeFree) {
-            releaseCamera();
+            releaseCamera(c, rt, false);
             copy.camera.pose.reset();
         } else {
             auto& pose = *camera.pose;
@@ -1044,6 +1085,8 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
     return onGameThread(c, "setObserverFeet", g, [&](Runtime& rt) -> Status {
         using namespace platform::android::detail;
         if (!positionValid(feet, yaw, pitch)) return invalid("setObserverFeet");
+        cancelObserverTeleport(c);
+        if (currentGuard(c) != g) return failure(ErrorCode::StaleSession, "setObserverFeet", "World changed");
         auto const& a  = rt.anchors();
         auto        ci = activeContext().clientInstance.load();
         Vec3Data eyePos{feet.x, platform::android::playerFeetToEyeY(feet.y), feet.z};
@@ -1073,14 +1116,18 @@ setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitc
         auto cancel                                      = std::make_shared<std::atomic_bool>(false);
         request.cancellation.state                       = cancel;
         std::shared_ptr<CallbackFence> fence;
+        std::shared_ptr<std::atomic_bool> previousCancel;
+        std::function<void(Status)>       previous;
         {
             std::lock_guard lock(c.mutex);
-            if (c.observerDone || !c.fence->owner)
-                return failure(ErrorCode::Busy, "setServerObserverFeet", "Observer write pending");
+            if (!c.fence->owner) return failure(ErrorCode::Busy, "setServerObserverFeet", "Context closed");
+            previousCancel.swap(c.observerCancel);
+            previous.swap(c.observerDone);
             c.observerDone   = std::move(done);
             c.observerCancel = cancel;
             fence            = c.fence;
         }
+        rt.cancelObserverServerTeleport(previousCancel);
         rt.requestDimensionTeleport(std::move(request), [fence, cancel, g](auto result) {
             if (cancel->load()) return;
             runtime().enqueueGameThreadCallback([fence, cancel, g, result] {
@@ -1091,7 +1138,8 @@ setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitc
                 {
                     std::lock_guard lock(context.mutex);
                     if (context.observerCancel != cancel) return;
-                    finish = std::move(context.observerDone);
+                    context.observerCancel.reset();
+                    finish.swap(context.observerDone);
                 }
                 if (!finish) return;
                 Status status = okStatus();
@@ -1104,6 +1152,7 @@ setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitc
                 } catch (...) {}
             });
         });
+        reportObserverCancellation(previous);
         return id;
     });
 }

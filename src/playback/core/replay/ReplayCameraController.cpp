@@ -55,13 +55,23 @@ void ReplayCameraController::reset() noexcept {
     mSuppressTimelinePreview = false;
     mUserSubjectChoice.clear();
     mShotSubjectOverride.reset();
-    mWasApplyingOverride     = false;
+    confirmOverrideCleared();
     mPreviewTimelineApplied  = false;
     mWasPaused               = false;
     clearPausedPreview();
     mPendingNativeSyncFrames = 0;
     mPendingNativeSyncPushed = false;
     mAppliedThirdPerson.reset();
+}
+
+void ReplayCameraController::confirmOverrideCleared() noexcept {
+    mPendingClearOverride = false;
+    mWasApplyingOverride  = false;
+}
+
+void ReplayCameraController::notifyOverrideClearFailed() noexcept {
+    mPendingClearOverride = true;
+    mWasApplyingOverride  = true;
 }
 
 void ReplayCameraController::requestNativePoseSync() noexcept {
@@ -273,6 +283,7 @@ void ReplayCameraController::adjustFreeCamera(
 }
 
 void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pose) noexcept {
+    mPendingClearOverride = false;
     mFreePose.x     = std::isfinite(pose.x) ? pose.x : mFreePose.x;
     mFreePose.y     = std::isfinite(pose.y) ? pose.y : mFreePose.y;
     mFreePose.z     = std::isfinite(pose.z) ? pose.z : mFreePose.z;
@@ -383,9 +394,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         mWasPaused              = false;
         mPreviewTimelineApplied = false;
         keyframe::setPreviewCameraApplied(false);
-        if (mWasApplyingOverride) {
-            out.clearOverride    = true;
-            mWasApplyingOverride = false;
+        if (mWasApplyingOverride || mPendingClearOverride) {
+            out.clearOverride = true;
+            confirmOverrideCleared();
         }
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
@@ -486,12 +497,15 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     if (nativeFreeControl) {
         // A preview can already display the park target while the player is still elsewhere.
         bool const nativePose = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
-        if (mPendingNativeSyncPushed && nativePose && livePose.valid && sameCameraView(livePose, mFreePose)) {
-            mPendingNativeSyncFrames = 0;
-        }
+        bool const arrived = !in.observerSyncPending && nativePose && livePose.valid
+                          && sameCameraView(livePose, mFreePose);
+        if (arrived && (mPreviewParkPending || mPendingNativeSyncPushed)) mPendingNativeSyncFrames = 0;
 
-        if (mPendingNativeSyncFrames > 0) {
-            --mPendingNativeSyncFrames;
+        // Only a missing readout can time out a preview park. A stale pose is evidence we must keep waiting.
+        bool const holdPark = mPreviewParkPending && !arrived
+                           && (livePose.valid || in.observerSyncPending || !mPendingNativeSyncPushed);
+        if (mPendingNativeSyncFrames > 0 || holdPark) {
+            if (mPendingNativeSyncFrames > 0) --mPendingNativeSyncFrames;
             mPendingNativeSyncPushed = true;
             mLastAppliedPose         = {
                 mFreePose.x,
@@ -515,9 +529,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         } else {
             mPreviewParkPending      = false;
             mPendingNativeSyncPushed = false;
-            if (mWasApplyingOverride) {
-                out.clearOverride    = true;
-                mWasApplyingOverride = false;
+            if (mWasApplyingOverride || mPendingClearOverride) {
+                out.clearOverride = true;
+                confirmOverrideCleared();
             }
             if (nativePose && livePose.valid) {
                 syncFreeCameraFromLivePose(livePose);
@@ -538,6 +552,8 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         out.fov                  = cameraToApply.fov;
         mWasApplyingOverride     = true;
     }
+
+    if (out.applyOverride) mPendingClearOverride = false;
 
     // During playback the renderer owns the last displayed pose. The tick snapshot is the fallback.
     if (!mPreviewTimelineApplied) {

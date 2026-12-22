@@ -22,6 +22,10 @@ constexpr bool isPreviewPaused(bool simPaused, bool levelPaused, bool snapshotPa
     return simPaused || levelPaused || snapshotPaused;
 }
 
+constexpr bool isCameraPreviewPaused(bool simPaused, bool snapshotPaused) noexcept {
+    return simPaused || snapshotPaused;
+}
+
 inline float resolvePreviewPartial(
     PreviewPartialState& state,
     float                nativePartial,
@@ -40,6 +44,24 @@ inline float resolvePreviewPartial(
     if (seekPending) return fraction;
     if (!state.frozenPartial || parked) state.frozenPartial = fraction;
     return *state.frozenPartial;
+}
+
+inline float resolveCameraPreviewPartial(
+    PreviewPartialState& state,
+    float                nativePartial,
+    std::optional<float> overridePartial,
+    bool                 cameraPaused,
+    bool                 parked,
+    bool                 seekPending,
+    uint64_t             seekGeneration,
+    bool                 worldPaused   = false,
+    float                playbackSpeed = 1.0f,
+    std::optional<float> clockPartial  = std::nullopt
+) noexcept {
+    bool const useClockPartial = !cameraPaused && !seekPending && clockPartial && std::isfinite(*clockPartial)
+        && (worldPaused || !std::isfinite(playbackSpeed) || std::fabs(playbackSpeed - 1.0f) > 1e-3f);
+    float const livePartial = useClockPartial ? *clockPartial : nativePartial;
+    return resolvePreviewPartial(state, livePartial, overridePartial, cameraPaused, parked, seekPending, seekGeneration);
 }
 
 constexpr bool canSamplePreview(
