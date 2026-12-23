@@ -3,36 +3,36 @@
   "game_domains": {
     "audio": {
       "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
-      "windows_impl": "src/playback/platform/windows/mc/Audio.cpp",
-      "android_impl": "src/playback/platform/android/mc/Audio.cpp",
+      "windows_impl": "src/playback/platform/windows/drivers/AudioDriver.cpp",
+      "android_impl": "src/playback/platform/android/drivers/AudioDriver.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Preview output uses each platform's native audio API. Both platforms capture the audio mix offline and disable native spatial audio."
     },
     "client": {
       "cap_headers": ["src/playback/game/caps/SessionCap.h", "src/playback/game/caps/PacketBridgeCap.h"],
-      "windows_impl": "src/playback/platform/windows/mc/Client.cpp",
-      "android_impl": "src/playback/platform/android/mc/ClientGameAdapter.cpp",
+      "windows_impl": "src/playback/platform/windows/drivers/ClientDriver.cpp",
+      "android_impl": "src/playback/platform/android/drivers/ClientDriver.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Windows resolves profile symbols and Android resolves runtime anchors. Both must report hook readiness before enabling capture or replay."
     },
     "render": {
       "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
-      "windows_impl": "src/playback/platform/windows/mc/Render.cpp",
-      "android_impl": "src/playback/platform/android/mc/Render.cpp",
+      "windows_impl": "src/playback/platform/windows/drivers/RenderDriver.cpp",
+      "android_impl": "src/playback/platform/android/drivers/RenderDriver.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Platform-specific rendering and encoding pipelines preserve requested frame indices and presentation timestamps."
     },
     "system": {
       "header": "src/playback/game/System.h",
-      "windows_impl": "src/playback/platform/windows/mc/System.cpp",
-      "android_impl": "src/playback/platform/android/mc/System.cpp",
+      "windows_impl": "src/playback/platform/windows/drivers/SystemDriver.cpp",
+      "android_impl": "src/playback/platform/android/drivers/SystemDriver.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows."
     },
     "view": {
       "cap_headers": ["src/playback/game/caps/CameraPresentationCap.h"],
-      "windows_impl": "src/playback/platform/windows/mc/View.cpp",
-      "android_impl": "src/playback/platform/android/mc/View.cpp",
+      "windows_impl": "src/playback/platform/windows/drivers/ViewDriver.cpp",
+      "android_impl": "src/playback/platform/android/drivers/ViewDriver.cpp",
       "parity_status": "full_parity",
       "platform_notes": "Each host routes its own input events and restores presentation state when overrides end."
     },
@@ -56,8 +56,7 @@
         "src/playback/platform/android/drivers/WorldPacketDriver.cpp",
         "src/playback/platform/android/drivers/WorldPersistentDriver.cpp",
         "src/playback/platform/android/drivers/WorldSessionDriver.cpp",
-        "src/playback/platform/android/drivers/WorldTerrainDriver.cpp",
-        "src/playback/platform/android/mc/WorldRuntime.cpp"
+        "src/playback/platform/android/drivers/WorldTerrainDriver.cpp"
       ],
       "parity_status": "full_parity",
       "platform_notes": "Android version boundaries apply to native entry points only. Both hosts must enforce world guards and report snapshot failures."
@@ -65,12 +64,12 @@
   },
   "capabilities": {
     "recording": {
-      "windows_evidence": ["src/playback/platform/windows/recording/WindowsNetworkHooks.cpp", "src/playback/platform/windows/mc/Client.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/recording/WindowsNetworkHooks.cpp", "src/playback/platform/windows/drivers/ClientDriver.cpp"],
       "android_evidence": ["src/playback/platform/android/mc/Packets.cpp", "src/playback/platform/android/mc/Client.cpp"],
       "status": "full_parity"
     },
     "replay_isolation": {
-      "windows_evidence": ["src/playback/platform/windows/mc/Client.cpp", "src/playback/platform/windows/runtime/ClientTickHooks.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/drivers/ClientDriver.cpp", "src/playback/platform/windows/runtime/ClientTickHooks.cpp"],
       "android_evidence": ["src/playback/platform/android/mc/Client.cpp", "src/playback/platform/android/mc/Packets.cpp"],
       "status": "full_parity"
     },
@@ -91,7 +90,7 @@
     },
     "followed_hud_and_hands": {
       "windows_evidence": ["src/playback/platform/windows/visuals/ReplayHudHooks.cpp", "src/playback/platform/windows/visuals/ReplayFirstPersonHandHooks.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/View.cpp", "src/playback/platform/android/mc/Entities.cpp"],
+      "android_evidence": ["src/playback/platform/android/drivers/ViewDriver.cpp", "src/playback/platform/android/mc/Entities.cpp"],
       "status": "full_parity"
     },
     "entity_visibility_filtering": {
@@ -105,33 +104,33 @@
       "status": "full_parity"
     },
     "particle_render_and_clear": {
-      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayEntityVisibility.cpp", "src/playback/platform/windows/mc/View.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/Entities.cpp", "src/playback/platform/android/mc/View.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/visuals/ReplayEntityVisibility.cpp", "src/playback/platform/windows/drivers/ViewDriver.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Entities.cpp", "src/playback/platform/android/drivers/ViewDriver.cpp"],
       "status": "full_parity"
     },
     "fmod_nrt_audio_export": {
-      "windows_evidence": ["src/playback/platform/windows/audio/WindowsAudioHooks.cpp", "src/playback/platform/windows/mc/Audio.cpp"],
-      "android_evidence": ["src/playback/platform/android/audio/AndroidAudioHooks.cpp", "src/playback/platform/android/mc/Audio.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/audio/WindowsAudioHooks.cpp", "src/playback/platform/windows/drivers/AudioDriver.cpp"],
+      "android_evidence": ["src/playback/platform/android/audio/AndroidAudioHooks.cpp", "src/playback/platform/android/drivers/AudioDriver.cpp"],
       "status": "full_parity"
     },
     "memory_sound_recording": {
       "windows_evidence": ["src/playback/platform/windows/audio/MemorySoundHooks.cpp"],
-      "android_evidence": ["src/playback/platform/android/AndroidRuntimeBootstrap.cpp", "src/playback/platform/android/mc/Audio.cpp"],
+      "android_evidence": ["src/playback/platform/android/AndroidRuntimeBootstrap.cpp", "src/playback/platform/android/drivers/AudioDriver.cpp"],
       "status": "full_parity"
     },
     "export_frame_control": {
-      "windows_evidence": ["src/playback/platform/windows/mc/Render.cpp", "src/playback/platform/windows/hooks/OfflineRenderClockHooks.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/Render.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/drivers/RenderDriver.cpp", "src/playback/platform/windows/hooks/OfflineRenderClockHooks.cpp"],
+      "android_evidence": ["src/playback/platform/android/drivers/RenderDriver.cpp"],
       "status": "full_parity"
     },
     "resource_pack_loading": {
-      "windows_evidence": ["src/playback/platform/windows/mc/System.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/System.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/drivers/SystemDriver.cpp"],
+      "android_evidence": ["src/playback/platform/android/drivers/SystemDriver.cpp"],
       "status": "full_parity"
     },
     "screen_preview_capture": {
-      "windows_evidence": ["src/playback/platform/windows/mc/View.cpp", "src/playback/platform/windows/mc/Render.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/View.cpp", "src/playback/platform/android/mc/Render.cpp"],
+      "windows_evidence": ["src/playback/platform/windows/drivers/ViewDriver.cpp", "src/playback/platform/windows/drivers/RenderDriver.cpp"],
+      "android_evidence": ["src/playback/platform/android/drivers/ViewDriver.cpp", "src/playback/platform/android/drivers/RenderDriver.cpp"],
       "status": "full_parity"
     }
   },

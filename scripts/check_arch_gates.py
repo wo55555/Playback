@@ -85,7 +85,7 @@ def android_stub_errors(path: Path, text: str) -> list[str]:
                 continue
             # Memory events lack emitter coordinates; playback uses recorder-relative gain.
             ns = namespace_path(code, body.start())
-            if (path == PLATFORM / 'android/mc/Audio.cpp' and body['noop'] == 'false'
+            if (path == PLATFORM / 'android/drivers/AudioDriver.cpp' and body['noop'] == 'false'
                     and ((declaration == 'bool spatialAudioAvailable()' and ns in (['playback', 'game'], ['playback', 'game', 'audio'], ['game', 'audio']))
                          or declaration in ('bool playback::game::spatialAudioAvailable()', 'bool playback::game::audio::spatialAudioAvailable()', 'bool game::audio::spatialAudioAvailable()'))):
                 continue
@@ -177,6 +177,21 @@ def zero_soft_degradation() -> str:
     return f'{len(domains)} full parity domains; no stub markers'
 
 
+EXPECTED_DRIVER_FILES = frozenset({
+    'AudioDriver.cpp',
+    'ClientDriver.cpp',
+    'RenderDriver.cpp',
+    'SystemDriver.cpp',
+    'ViewDriver.cpp',
+    'WorldActorDriver.cpp',
+    'WorldInternal.h',
+    'WorldPacketDriver.cpp',
+    'WorldPersistentDriver.cpp',
+    'WorldSessionDriver.cpp',
+    'WorldTerrainDriver.cpp',
+})
+
+
 def mirrored_drivers() -> str:
     def names(platform: str) -> set[str]:
         directory = PLATFORM / platform / 'drivers'
@@ -185,6 +200,11 @@ def mirrored_drivers() -> str:
     windows, android = names('windows'), names('android')
     if windows != android:
         raise ValueError(f'Windows only: {sorted(windows - android)}; Android only: {sorted(android - windows)}')
+    if windows != EXPECTED_DRIVER_FILES:
+        raise ValueError(
+            f'Missing expected: {sorted(EXPECTED_DRIVER_FILES - windows)}; '
+            f'Unexpected: {sorted(windows - EXPECTED_DRIVER_FILES)}'
+        )
     return f'{len(windows)} matching files per platform'
 
 

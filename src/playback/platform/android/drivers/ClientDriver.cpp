@@ -1,0 +1,239 @@
+#include "playback/platform/android/mc/ClientInternal.h"
+
+#include "playback/core/replay/SimulationModePolicy.h"
+#include "playback/platform/android/mc/Context.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <utility>
+
+namespace playback::platform::android::mc::detail {
+game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
+    game::Context&                    ctx,
+    uint16_t                          packetId,
+    std::string_view                  payload,
+    game::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>           serializationMode
+);
+} // namespace playback::platform::android::mc::detail
+
+namespace playback::game::client {
+Status installEvents(Context& c, Events events) {
+    if (!events.tick || !events.update || !events.packet || !events.sessionChanged || !events.capabilitiesChanged
+        || !events.dimensionPending || !events.localViewSample || !events.memorySound)
+        return failure(ErrorCode::InvalidArgument, "installEvents", "All eight handlers required");
+    if (!runtime().isInitialized() || runtime().isStopping()) return unavailable("installEvents");
+    auto slot = std::make_shared<Events>(std::move(events));
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.events) return failure(ErrorCode::Busy, "installEvents", "Events already installed");
+    }
+    if (&c == &activeContext() && !runtime().isExportClockHooksInstalled() && runtime().isOfflineRenderClockAvailable())
+        c.ownsSceneHook = runtime().setExportClockHooksEnabled(true);
+    (void)mc::cachedCapabilities(c);
+    std::lock_guard lock(c.mutex);
+    if (c.events) return failure(ErrorCode::Busy, "installEvents", "Events already installed");
+    if (!c.fence->owner) {
+        c.fence        = std::make_shared<CallbackFence>();
+        c.fence->owner = &c;
+    }
+    c.events = std::move(slot);
+    return okStatus();
+}
+Status uninstallEvents(Context& c) {
+    std::shared_ptr<CallbackFence> fence;
+    std::shared_ptr<Events>        old;
+    decltype(c.tasks)              pending;
+    std::function<void(Status)>    observer;
+    std::shared_ptr<std::atomic_bool> observerCancel;
+    {
+        std::lock_guard lock(c.mutex);
+        fence = c.fence;
+        if (CallbackLease::inside(fence.get())) return failure(ErrorCode::Busy, "uninstallEvents", "Inside callback");
+        std::lock_guard gate(fence->mutex);
+        fence->owner = nullptr;
+        if (fence->active) return failure(ErrorCode::Busy, "uninstallEvents", "Callbacks in flight");
+        old.swap(c.events);
+        c.seekPending.reset();
+        pending.swap(c.tasks);
+        observerCancel.swap(c.observerCancel);
+        observer = std::move(c.observerDone);
+    }
+    runtime().cancelObserverServerTeleport(observerCancel);
+    for (auto& [id, done] : pending)
+        if (done) try {
+                done(TaskOutcome::Shutdown);
+            } catch (...) {}
+    if (observer) try {
+            observer(failure(ErrorCode::Cancelled, "setServerObserverFeet", "Shutdown"));
+        } catch (...) {}
+    return okStatus();
+}
+Status setPacketCaptureMode(Context& c, PacketCaptureMode mode) {
+    auto& rt = runtime();
+    if (mode != PacketCaptureMode::Off && !rt.isPacketCaptureReady()) return unavailable("setPacketCaptureMode");
+    {
+        std::lock_guard lock(c.mutex);
+        c.mode = mode;
+    }
+    rt.setRecordingPacketsActive(mode != PacketCaptureMode::Off);
+    return okStatus();
+}
+Status setSimulationMode(Context& c, SimulationMode const& next) {
+    return onGameThread(c, "setSimulationMode", {}, [&](Runtime& rt) -> Status {
+        core::replay::SimulationModeTransition plan;
+        bool wasGated;
+        {
+            std::lock_guard lock(c.mutex);
+            wasGated = c.simulation.gateClientTicks;
+            plan = core::replay::planSimulationModeTransition(
+                c.simulation, next, c.claimedGrant, c.consumedGrant, /*allowZeroGrantTick=*/false
+            );
+        }
+        if (plan.decision == core::replay::SimulationModeDecision::Invalid)
+            return failure(ErrorCode::InvalidArgument, "setSimulationMode", "Invalid tick grant or scale");
+        if (plan.decision == core::replay::SimulationModeDecision::Busy)
+            return failure(ErrorCode::Busy, "setSimulationMode", "Tick grant pending");
+        if (next.gateClientTicks && !wasGated && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        if (wasGated && !next.gateClientTicks) rt.endOfflineTickGate();
+        rt.setReplayIsolation(next.isolated, next.joined, next.suppressServerSubTick);
+        rt.setSimTimeScale(next.timeScale);
+        if (plan.simPausedChanged || plan.startingSession) rt.setSimPaused(next.paused);
+        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession)
+            rt.setLevelSimPaused(next.levelPaused);
+        std::lock_guard lock(c.mutex);
+        c.simulation    = plan.nextMode;
+        c.claimedGrant  = plan.nextClaimedGrant;
+        c.consumedGrant = plan.nextConsumedGrant;
+        if (!next.isolated || !next.joined) c.seekPending.reset();
+        return okStatus();
+    });
+}
+Result<Ticket>
+postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> done) {
+    if (!task || !done) return failure(ErrorCode::InvalidArgument, "postToGameThread", "Missing callback");
+    if (!runtime().isInitialized() || runtime().isStopping()) return unavailable("postToGameThread");
+    Ticket                         id = c.ticket();
+    std::shared_ptr<CallbackFence> fence;
+    {
+        std::lock_guard lock(c.mutex);
+        if (!c.fence->owner || c.tasks.size() >= 128)
+            return failure(ErrorCode::Busy, "postToGameThread", "Queue closed or full");
+        fence = c.fence;
+        c.tasks.emplace(id.sequence, std::move(done));
+    }
+    auto claim = std::shared_ptr<bool>(new bool(false), [fence, id](bool* ran) {
+        bool evicted = !*ran;
+        delete ran;
+        if (!evicted) return;
+        CallbackLease lease(fence);
+        if (!lease.owner) return;
+        std::function<void(TaskOutcome)> finish;
+        {
+            std::lock_guard lock(lease.owner->mutex);
+            auto            node = lease.owner->tasks.extract(id.sequence);
+            if (node) finish = std::move(node.mapped());
+        }
+        if (finish) try {
+                finish(TaskOutcome::Evicted);
+            } catch (...) {}
+    });
+    runtime().enqueueGameThreadCallback([fence, id, g, claim, task = std::move(task)] {
+        *claim = true;
+        CallbackLease lease(fence);
+        if (!lease.owner) return;
+        auto&                            ctx = *lease.owner;
+        std::function<void(TaskOutcome)> finish;
+        {
+            std::lock_guard lock(ctx.mutex);
+            auto            node = ctx.tasks.extract(id.sequence);
+            if (!node) return;
+            finish = std::move(node.mapped());
+        }
+        auto outcome = TaskOutcome::Cancelled;
+        if (g == currentGuard(ctx)) {
+            try {
+                task();
+                outcome = TaskOutcome::Executed;
+            } catch (...) {
+                outcome = TaskOutcome::Rejected;
+            }
+        }
+        try {
+            finish(outcome);
+        } catch (...) {}
+    });
+    return id;
+}
+CapabilityBits capabilityBits(Context& c) noexcept {
+    CapabilityBits bits{};
+    try {
+        (void)mc::cachedCapabilities(c, &bits);
+    } catch (...) {
+        return {};
+    }
+    return bits;
+}
+CapabilitySnapshot capabilities(Context& c) { return *mc::cachedCapabilities(c); }
+SessionState sessionState(Context& ctx) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    const auto&  rt        = platform::android::AndroidGameRuntime::instance();
+    const auto   world     = rt.activeWorldIdentity();
+    const auto   identity  = rt.readLocalIdentity();
+    const auto   dimension = rt.readDimensionTransitionSnapshot();
+    SessionState state;
+    state.inWorld        = rt.isInWorld();
+    state.inServer       = rt.isInServer();
+    state.leaveDone      = rt.isLeaveGameDone();
+    state.networkReady   = rt.isPacketReplayReady() && !rt.isStopping();
+    const auto sessionId = rt.worldSessionId();
+    {
+        std::lock_guard lock(ctx.mutex);
+        state.guard = {ctx.generation, sessionId, dimension.localDimensionId};
+    }
+    state.screenName             = rt.currentTopScreen();
+    state.screenOpen             = !state.screenName.empty() && state.screenName != "hud_screen";
+    state.localViewSampleRate    = rt.localViewSampleRate();
+    state.connectionId           = rt.connectionId();
+    state.loadingScreenVisible   = dimension.loadingScreenVisible;
+    state.waitingForDimensionAck = dimension.waitingForAck;
+    state.playerAvailable        = dimension.playerAvailable;
+    state.clientAvailable        = dimension.clientAvailable;
+    state.readyToRender          = dimension.readyToRender;
+    if (!state.guard.sessionId || world.worldSessionId != state.guard.sessionId) return state;
+    state.worldName  = world.worldName;
+    state.levelId    = world.levelId;
+    state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
+                    && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
+                    && state.guard.dimensionId >= 0;
+    if (identity.worldSessionId == state.guard.sessionId) {
+        state.gameType       = identity.gameType;
+        state.localActorId   = identity.uniqueId.value_or(0);
+        state.localRuntimeId = identity.runtimeId.value_or(0);
+        if (identity.uuid)
+            std::copy(identity.uuid->begin(), identity.uuid->end(), state.localPlayerUuid.emplace().begin());
+        state.localIdentityTrusted = identity.isValid();
+    }
+    return state;
+#else
+    std::lock_guard lock(ctx.mutex);
+    return ctx.session;
+#endif
+}
+
+LocalPlayerRemapResult remapLocalPlayerPacket(
+    Context&                    ctx,
+    std::uint16_t               packetId,
+    std::string_view            payload,
+    LocalPlayerRemapSpec const& spec,
+    std::optional<std::uint32_t> serializationMode
+) {
+    return platform::android::mc::detail::remapNativeLocalPlayerPacket(ctx, packetId, payload, spec, serializationMode);
+}
+} // namespace playback::game::client

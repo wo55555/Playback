@@ -46,7 +46,7 @@ FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
     ),
 )
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
-DIRECT_MOD_LOGGER_CALL = re.compile(r'getSelf\(\)\.getLogger\(\)')
+DIRECT_MOD_LOGGER_CALL = re.compile(r'\bgetSelf\s*\(\s*\)\s*\.\s*getLogger\s*\(\s*\)')
 FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(
     r'^\s*#\s*include\s*[<"](jni\.h|android/|egl/|gles[23]?/|aaudio/)', re.IGNORECASE
 )
@@ -459,6 +459,21 @@ def _platform_game_files(platform: str) -> list[pathlib.Path]:
                   if path.suffix.lower() in CPP_FILES and path.is_file())
 
 
+EXPECTED_DRIVER_FILES = frozenset({
+    'AudioDriver.cpp',
+    'ClientDriver.cpp',
+    'RenderDriver.cpp',
+    'SystemDriver.cpp',
+    'ViewDriver.cpp',
+    'WorldActorDriver.cpp',
+    'WorldInternal.h',
+    'WorldPacketDriver.cpp',
+    'WorldPersistentDriver.cpp',
+    'WorldSessionDriver.cpp',
+    'WorldTerrainDriver.cpp',
+})
+
+
 def check_driver_filename_parity() -> list[str]:
     errors: list[str] = []
     files: dict[str, set[str]] = {}
@@ -474,7 +489,48 @@ def check_driver_filename_parity() -> list[str]:
         for platform, peer in (('windows', 'android'), ('android', 'windows')):
             for name in sorted(files[peer] - files[platform]):
                 errors.append(f'[driver-parity] missing {platform}/drivers/{name}')
+        for name in sorted(EXPECTED_DRIVER_FILES - files['windows']):
+            errors.append(f'[driver-parity] missing expected driver file: {name}')
+        for name in sorted(files['windows'] - EXPECTED_DRIVER_FILES):
+            errors.append(f'[driver-parity] unexpected driver file: {name}')
     return errors
+
+
+def _has_game_definition(text: str) -> bool:
+    code = ABI_NON_CODE.sub(' ', text.replace('\\\n', ''))
+    code = re.sub(r'(?m)^[ \t]*#.*|\[\[.*?\]\]', ' ', code)
+    # Track namespace boundaries so a forward declaration cannot absorb a later body.
+    in_game = [False]
+    start = 0
+    for token in re.finditer(r'[{};]', code):
+        head = code[start:token.start()].strip()
+        start = token.end()
+        if token[0] == '}':
+            if len(in_game) > 1:
+                in_game.pop()
+        elif token[0] == '{':
+            ns = re.fullmatch(r'(?:inline\s+)?namespace\s+([\w:\s]+)', head)
+            in_game.append(in_game[-1] or bool(ns and re.match(r'(?:playback\s*::\s*)?game\b', ns[1])))
+            if ns or '(' not in head or re.match(r'(?:if|for|while|switch|catch)\b', head):
+                continue
+            # Match the function name, not a qualified type or a call in a condition.
+            qualifier = '' if in_game[-1] else r'(?:playback\s*::\s*)?game\s*::\s*'
+            prefix = r'(?:[^()=]*\bdecltype\s*\([^)]*\)\s*|[^()=]*)'
+            if re.fullmatch(prefix + r'\b' + qualifier + r'(?:\w+\s*::\s*)*\w+\s*\(.*\)\s*'
+                            r'(?:noexcept\s*)?(?:->\s*[^;{}]+)?(?:try)?', head, re.S):
+                return True
+    return False
+
+
+def check_no_game_defs_in_mc(errors: list[str]) -> None:
+    mc_impl_exts = {'.cpp', '.cc', '.cxx', '.c++'}
+    for platform in ('windows', 'android'):
+        directory = ROOT / 'src/playback/platform' / platform / 'mc'
+        for path in sorted(directory.rglob('*')):
+            if path.suffix.lower() not in mc_impl_exts or not path.is_file():
+                continue
+            if _has_game_definition(path.read_text(encoding='utf-8-sig')):
+                errors.append(f'[game-drivers] {path.relative_to(ROOT).as_posix()}: move game definitions to drivers/')
 
 
 def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[str]:
@@ -498,6 +554,7 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         domains = _contract_object(contract['game_domains'], 'game_domains', GAME_DOMAINS)
         caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
         covered_caps = set()
+        covered_drivers = set()
         declarations = {}
         for rel in sorted(caps | {f'src/playback/game/{h}' for h in GAME_HEADERS}):
             path = ROOT / rel
@@ -536,7 +593,7 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
             declared = {sig for rel in selected for sig in declarations[rel]
                         if sig.split(' ', 1)[1].split('(', 1)[0].rpartition('::')[0] == namespace}
             if name == 'system':
-                # Context lifetime is implemented by System.cpp directly in playback::game.
+                # Context lifetime is implemented by SystemDriver.cpp directly in playback::game.
                 declared.update(declarations[domain['header']] & {
                     'Context& playback::game::activeContext()', 'Context* playback::game::createContext()',
                     'void playback::game::destroyContext(Context*)',
@@ -544,20 +601,23 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
             if not declared:
                 raise ValueError(f'no game API declarations for {name} in {sorted(selected)}')
             public_game_funcs.update(declared)
+            domain_basenames: dict[str, set[str]] = {}
             for platform in platforms:
                 value = domain[f'{platform}_impl']
                 label = f'{name}.{platform}_impl'
                 impls = _contract_strings([value] if isinstance(value, str) else value, label)
-                platform_dir = ROOT / 'src/playback/platform' / platform
-                impl_dirs = (platform_dir / 'mc', platform_dir / 'drivers')
+                drivers = ROOT / 'src/playback/platform' / platform / 'drivers'
+                basenames: set[str] = set()
                 for impl in sorted(impls):
                     path = ROOT / impl
                     if (not impl.endswith('.cpp') or impl not in groups.get(f'mod.{platform}', [])
                             or not path.is_file() or path.is_symlink()):
                         raise ValueError(f'{label} requires registered implementation {impl}')
                     resolved = path.resolve()
-                    if not any(path.is_relative_to(d) and resolved.is_relative_to(d) for d in impl_dirs):
-                        raise ValueError(f'{label} requires implementation under {platform}/mc/ or {platform}/drivers/: {impl}')
+                    if not path.is_relative_to(drivers) or not resolved.is_relative_to(drivers):
+                        raise ValueError(f'{label} requires implementation under {platform}/drivers/: {impl}')
+                    basenames.add(path.relative_to(drivers).as_posix())
+                domain_basenames[platform] = basenames
                 for signature in sorted(declared):
                     owners = definitions[platform].get(signature, [])
                     if len(owners) > 1:
@@ -567,6 +627,18 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                         errors.append(f'[parity-contract] {label}: definition of {signature} in unlisted file {impl}')
                     if impls.isdisjoint(owners):
                         errors.append(f'[parity-contract] {label}: missing definition of {signature}')
+            if domain_basenames['windows'] != domain_basenames['android']:
+                errors.append(
+                    f'[parity-contract] {name}: windows_impl and android_impl basenames differ: '
+                    f'windows={sorted(domain_basenames["windows"])}, android={sorted(domain_basenames["android"])}'
+                )
+            covered_drivers.update(domain_basenames['windows'] | domain_basenames['android'])
+
+        expected_driver_cpps = {name for name in EXPECTED_DRIVER_FILES if name.endswith('Driver.cpp')}
+        for missing in sorted(expected_driver_cpps - covered_drivers):
+            errors.append(f'[parity-contract] unregistered driver file: {missing}')
+        for extra in sorted(covered_drivers - expected_driver_cpps):
+            errors.append(f'[parity-contract] unexpected driver file in game_domains: {extra}')
 
         for rel in sorted(caps - covered_caps):
             if rel.endswith('Cap.h'):
@@ -820,19 +892,23 @@ def check_host_port_discipline() -> list[str]:
     errors: list[str] = []
     src_root = ROOT / "src" / "playback"
     allowed_logger_files = {
-        "src/playback/platform/windows/mc/System.cpp",
-        "src/playback/platform/android/mc/System.cpp",
+        "src/playback/platform/windows/drivers/SystemDriver.cpp",
+        "src/playback/platform/android/drivers/SystemDriver.cpp",
     }
     for file_path in sorted(src_root.rglob("*")):
-        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+        if file_path.suffix.lower() not in CPP_FILES or not file_path.is_file():
             continue
         rel = file_path.relative_to(ROOT).as_posix()
-        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+        text = file_path.read_text(encoding="utf-8")
+        stripped = CPP_COMMENT_OR_STR_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+        for lineno, line in enumerate(stripped.splitlines(), 1):
             if FORBIDDEN_LL_I18N_INCLUDE.search(line):
                 errors.append(
                     f"[host-port] {rel}:{lineno}: use playback/core/i18n/I18n.h instead of ll/api/i18n/I18n.h"
                 )
-            if rel not in allowed_logger_files and DIRECT_MOD_LOGGER_CALL.search(line):
+        if rel not in allowed_logger_files:
+            for match in DIRECT_MOD_LOGGER_CALL.finditer(stripped):
+                lineno = stripped.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"[host-port] {rel}:{lineno}: direct getSelf().getLogger() is restricted; use playback::game::log"
                 )
@@ -1810,6 +1886,7 @@ def main() -> int:
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
     errors.extend(check_parity_contract(groups))
+    check_no_game_defs_in_mc(errors)
     errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())
     errors.extend(check_no_raw_signatures())

@@ -17,28 +17,6 @@
 
 namespace playback::platform::android::detail {
 bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept;
-
-bool shouldRenderHandsDetour(void* self) {
-    auto& rt = AndroidGameRuntime::instance();
-    if (presentationHooks.mHideFirstPersonHands && !rt.isStopping() && rt.isInWorld()) return false;
-    auto orig = reinterpret_cast<decltype(&shouldRenderHandsDetour)>(loadOrigPtr(presentationHooks.handsOriginal));
-    return orig && orig(self);
-}
-
-bool observerBindingsReady(AndroidGameAnchors const& a) noexcept {
-    return a.hasObserverSkinHudAnchors() && a.playerSetGameTypeSlot >= 0 && isValidVtable(a.vtableInventory, a)
-        && a.hasItemInUseComponentAnchors() && a.itemInUsePayloadOff == 0x50 && a.itemInUseStride == 0x10
-        && a.itemInUseItemOff == 0 && a.itemInUseDurationOff == 8 && isCodePtrInImage(a.ciGetLevelVa, a)
-        && a.levelGetRuntimeEntitySlot >= 0 && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)
-        && isValidVtable(a.vtableLocalPlayer, a) && isValidVtable(a.vtableRemotePlayer, a)
-        && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.levelFetchEntityVa, a)
-        && isCodePtrInImage(a.playerGetSkinVa, a) && isCodePtrInImage(a.playerUpdateSkinVa, a)
-        && isCodePtrInImage(a.playerGetSuppliesVa, a) && isCodePtrInImage(a.playerInventorySelectSlotVa, a)
-        && isCodePtrInImage(a.playerGetGameTypeVa, a) && isCodePtrInImage(a.itemStackBaseSaveVa, a)
-        && hasPersistentNbtHooks(a) && isCodePtrInImage(a.itemStackFromTagVa, a)
-        && isCodePtrInImage(a.itemStackDtorVa, a) && a.actorSetCarriedItemSlot >= 0
-        && isCodePtrInImage(a.actorSetCarriedItemVa, a);
-}
 } // namespace playback::platform::android::detail
 
 namespace playback::game {
