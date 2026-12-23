@@ -141,9 +141,27 @@ void pollFrames(Context& c) {
 }
 } // namespace native
 namespace render {
+namespace {
 using namespace native;
 using namespace exporting;
-Result<SurfaceMetrics> surfaceMetrics(Context& c) {
+
+class WindowsRenderDriver final : public game::IRenderCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsRenderDriver(game::Context& context) : mContext(context) {}
+    Result<SurfaceMetrics> surfaceMetrics() override;
+    Result<Ticket> requestFrameCapture(
+        WorldGuard, FrameCaptureRequest const&, std::function<void(FrameCaptureReceipt)>
+    ) override;
+    Status beginOfflineRender(WorldGuard, OfflineRenderSettings const&) override;
+    Result<Ticket> renderSample(WorldGuard, RenderSample const&, std::function<void(RenderReceipt)>) override;
+    Status endOfflineRender() override;
+    Status releaseRenderResources() override;
+};
+
+Result<SurfaceMetrics> WindowsRenderDriver::surfaceMetrics() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     auto ci = clientInstance();
     if (!ci) return unavailable(__func__);
@@ -157,12 +175,12 @@ Result<SurfaceMetrics> surfaceMetrics(Context& c) {
     if (!(x >= 1 && y >= 1 && x <= 16384 && y <= 16384)) return unavailable(__func__);
     return SurfaceMetrics{uint32_t(std::lround(x)), uint32_t(std::lround(y)), float(gui->getGuiScale())};
 }
-Result<Ticket> requestFrameCapture(
-    Context&                                 c,
+Result<Ticket> WindowsRenderDriver::requestFrameCapture(
     WorldGuard                               g,
     FrameCaptureRequest const&               r,
     std::function<void(FrameCaptureReceipt)> done
 ) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!done || r.ptsDenominator <= 0 || bool(r.targetWidth) != bool(r.targetHeight) || r.targetWidth > 16384
         || r.targetHeight > 16384 || r.alphaKey.value_or(0) > 0xffffff || r.purpose > CapturePurpose::Export)
@@ -196,14 +214,15 @@ Result<Ticket> requestFrameCapture(
     c.captures.emplace(ticket.sequence, Context::Capture{ticket, g, r, std::move(done)});
     return ticket;
 }
-Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const& s) {
+Status WindowsRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& s) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (c.offline || c.ending || c.renderCallbacks) return busy(__func__);
     if (!s.capacity || !s.sampleCount || bool(s.width) != bool(s.height) || (!s.width && s.sampleCount != 1)
         || uint64_t(s.width) * s.sampleCount > 16384 || uint64_t(s.height) * s.sampleCount > 16384)
         return invalid(__func__);
     if (!c.renderer || !isOfflineRenderClockAvailable()) return unavailable(__func__);
-    auto metrics = surfaceMetrics(c);
+    auto metrics = surfaceMetrics();
     if (auto* e = errorOf(metrics)) return *e;
     auto m          = std::get<SurfaceMetrics>(metrics);
     auto ci         = clientInstance();
@@ -258,7 +277,10 @@ Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const&
         return failed(__func__);
     }
 }
-Result<Ticket> renderSample(Context& c, WorldGuard g, RenderSample const& s, std::function<void(RenderReceipt)> done) {
+Result<Ticket> WindowsRenderDriver::renderSample(
+    WorldGuard g, RenderSample const& s, std::function<void(RenderReceipt)> done
+) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!c.offline || c.renderGuard != g || !c.renderer) return unavailable(__func__);
     if (c.step || c.ending) return busy(__func__);
@@ -304,7 +326,8 @@ Result<Ticket> renderSample(Context& c, WorldGuard g, RenderSample const& s, std
     c.step      = Context::Step{ticket, s, token, std::move(done)};
     return ticket;
 }
-Status endOfflineRender(Context& c) {
+Status WindowsRenderDriver::endOfflineRender() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (c.renderCallbacks || c.ending) return busy(__func__);
     c.ending    = true;
@@ -327,8 +350,9 @@ Status endOfflineRender(Context& c) {
     c.ending = false;
     return okStatus();
 }
-Status releaseRenderResources(Context& c) {
-    auto status = endOfflineRender(c);
+Status WindowsRenderDriver::releaseRenderResources() {
+    auto& c = mContext;
+    auto status = endOfflineRender();
     if (!isOk(status)) return status;
     if (c.thumbnail) {
         auto id = c.captures.begin()->first;
@@ -338,5 +362,12 @@ Status releaseRenderResources(Context& c) {
     }
     return okStatus();
 }
+} // namespace
 } // namespace render
 } // namespace playback::game
+
+namespace playback::platform::windows::drivers {
+std::unique_ptr<game::IRenderCap> makeRenderDriver(game::Context& c) {
+    return std::make_unique<game::render::WindowsRenderDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

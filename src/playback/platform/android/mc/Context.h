@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/game/caps/PacketBridgeCap.h"
@@ -155,6 +156,7 @@ struct Context {
     bool                                                              firstFrame{}, restoreClock{};
     bool                                                              ownsSceneHook{};
     std::shared_ptr<AudioState>                                       audio;
+    std::unique_ptr<IPlatformHost>                                    platformHost;
     Context() { fence->owner = this; }
 };
 bool columnStateReady(Runtime const&);
@@ -183,3 +185,16 @@ void                  restorePresentation(Context&, bool dimensionChangeOnly = f
 void                  retryPendingPresentation(Context&);
 void                  completeNativeScene(Context&);
 } // namespace playback::game
+
+namespace playback::platform::android::drivers {
+[[nodiscard]] std::unique_ptr<game::IClientSessionCap> makeClientSessionDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IClientPacketCap> makeClientPacketDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IWorldSessionCap> makeWorldSessionDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IWorldPacketCap> makeWorldPacketDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IActorAccessCap> makeWorldActorDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::ITerrainAccessCap> makeWorldTerrainDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IPersistentWorldCap> makeWorldPersistentDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::ICameraPresentationCap> makeViewDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IRenderCap> makeRenderDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IAudioCap> makeAudioDriver(game::Context&);
+} // namespace playback::platform::android::drivers

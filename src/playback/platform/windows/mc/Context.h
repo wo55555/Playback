@@ -5,6 +5,7 @@
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/game/caps/PacketBridgeCap.h"
@@ -47,6 +48,7 @@ namespace playback::game {
 struct MixerCapture;
 struct Context {
     explicit Context(uint64_t id) : generation(id) { session.guard.generation = id; }
+    std::unique_ptr<IPlatformHost> platformHost;
     const uint64_t                generation;
     std::atomic_uint64_t          sequence{};
     Ticket                        ticket() { return {generation, ++sequence}; }
@@ -245,3 +247,16 @@ inline void dispatchClientUpdate(game::Context& c, game::ClientUpdateSample cons
     advanceShutdown();
 }
 } // namespace playback::platform::windows::mc
+
+namespace playback::platform::windows::drivers {
+[[nodiscard]] std::unique_ptr<game::IClientSessionCap> makeClientSessionDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IClientPacketCap> makeClientPacketDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IWorldSessionCap> makeWorldSessionDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IWorldPacketCap> makeWorldPacketDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IActorAccessCap> makeWorldActorDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::ITerrainAccessCap> makeWorldTerrainDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IPersistentWorldCap> makeWorldPersistentDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::ICameraPresentationCap> makeViewDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IRenderCap> makeRenderDriver(game::Context&);
+[[nodiscard]] std::unique_ptr<game::IAudioCap> makeAudioDriver(game::Context&);
+} // namespace playback::platform::windows::drivers

@@ -99,8 +99,25 @@ bool native::audioReady() {
         && a.dspRelease && fmodFunction<GetFormat>("FMOD_System_GetSoftwareFormat");
 }
 namespace audio {
+namespace {
 using namespace native;
-Status setListener(Context& c, AudioListenerData const& listener) {
+
+class WindowsAudioDriver final : public game::IAudioCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsAudioDriver(game::Context& context) : mContext(context) {}
+    Status setListener(AudioListenerData const&) override;
+    Status playMemorySound(MemorySoundPlayRequest const&) override;
+    Result<Ticket> startCapture(std::function<void(AudioChunk)>, std::function<void(AudioReceipt)>) override;
+    Status stopCapture() override;
+    Status setMasterGain(std::optional<float>) override;
+    Status drainReceipts() override;
+    Status releaseAudioResources() override;
+};
+
+Status WindowsAudioDriver::setListener(AudioListenerData const& listener) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (!listener.valid) {
         if (c.restoreListener && !c.restoreListener()) return busy(__func__);
@@ -131,7 +148,8 @@ Status setListener(Context& c, AudioListenerData const& listener) {
     c.listener = listener;
     return okStatus();
 }
-Status playMemorySound(Context& c, MemorySoundPlayRequest const& r) try {
+Status WindowsAudioDriver::playMemorySound(MemorySoundPlayRequest const& r) try {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (r.bytes.empty() || !std::isfinite(r.pitch) || r.pitch <= 0 || !std::isfinite(r.volume) || r.volume < 0
         || !std::isfinite(r.minDistance) || !std::isfinite(r.maxDistance))
@@ -163,7 +181,10 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& r) try {
 } catch (...) {
     return failed(__func__);
 }
-Result<Ticket> startCapture(Context& c, std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done) {
+Result<Ticket> WindowsAudioDriver::startCapture(
+    std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done
+) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (!chunk || !done) return invalid(__func__);
     if (c.mixer || c.audioDispatch) return busy(__func__);
@@ -202,7 +223,8 @@ Result<Ticket> startCapture(Context& c, std::function<void(AudioChunk)> chunk, s
     state->accepting = true;
     return state->ticket;
 }
-Status stopCapture(Context& c) {
+Status WindowsAudioDriver::stopCapture() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     auto state = c.mixer;
     if (!state) return okStatus();
@@ -221,7 +243,8 @@ Status stopCapture(Context& c) {
     if (!state->releasePending) return busy(__func__);
     return okStatus();
 }
-Status drainReceipts(Context& c) {
+Status WindowsAudioDriver::drainReceipts() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (c.audioDispatch) return busy(__func__);
     auto state = c.mixer;
@@ -231,7 +254,7 @@ Status drainReceipts(Context& c) {
         if (state->accepting.exchange(false)) state->fault = true;
     }
     if (state->accepting) return busy(__func__);
-    auto stopped = stopCapture(c);
+    auto stopped = stopCapture();
     if (!isOk(stopped) || state->active || (!lost && !state->released)) return busy(__func__);
     c.mixer.reset();
     if (state->done) {
@@ -246,7 +269,8 @@ Status drainReceipts(Context& c) {
     }
     return okStatus();
 }
-Status setMasterGain(Context& c, std::optional<float> gain) {
+Status WindowsAudioDriver::setMasterGain(std::optional<float> gain) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (gain && (!std::isfinite(*gain) || *gain < 0)) return invalid(__func__);
     if (!gain && !c.gain) return okStatus();
@@ -255,17 +279,25 @@ Status setMasterGain(Context& c, std::optional<float> gain) {
     if (!gain) c.gain.reset();
     return okStatus();
 }
-Status releaseAudioResources(Context& c) {
+Status WindowsAudioDriver::releaseAudioResources() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (c.audioDispatch) return busy(__func__);
-    auto stop     = stopCapture(c);
-    auto drained  = drainReceipts(c);
-    auto gain     = setMasterGain(c, {});
-    auto listener = setListener(c, {});
+    auto stop     = stopCapture();
+    auto drained  = drainReceipts();
+    auto gain     = setMasterGain({});
+    auto listener = setListener({});
     if (!isOk(stop) || !isOk(drained) || !isOk(gain) || !isOk(listener) || c.mixer) return busy(__func__);
     c.sounds    = {};
     c.nextSound = 0;
     return okStatus();
 }
+} // namespace
 } // namespace audio
 } // namespace playback::game
+
+namespace playback::platform::windows::drivers {
+std::unique_ptr<game::IAudioCap> makeAudioDriver(game::Context& c) {
+    return std::make_unique<game::audio::WindowsAudioDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

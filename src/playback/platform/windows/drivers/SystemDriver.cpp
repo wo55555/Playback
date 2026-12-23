@@ -24,9 +24,96 @@
 
 namespace playback::game {
 namespace fs = std::filesystem;
+namespace {
+class WindowsSystemDriver final : public game::ISystemCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsSystemDriver(game::Context& context) : mContext(context) {}
+    Result<StoragePaths> storagePaths() override;
+    int64_t steadyNowNs() override;
+    int64_t wallNowMs() override;
+    void log(LogLevel, std::string_view) override;
+    std::string gameVersion() override;
+    int32_t protocolVersion() override;
+    std::string platformName() override;
+    std::string activeLocale() override;
+    bool isTouchPrimary() override;
+    Result<std::optional<std::string>> readPreference(PreferenceFile) override;
+    Status writePreference(PreferenceFile, std::string_view) override;
+    Result<std::vector<ResourcePackEntry>> activeResourcePacks() override;
+    Result<ResourcePackMountReport> mountResourcePacks(std::span<ResourcePackEntry const>) override;
+    Status unmountResourcePacks() override;
+};
+
+class WindowsPlatformHost final : public game::IPlatformHost {
+    game::Context& mContext;
+    WindowsSystemDriver mSystem;
+    std::unique_ptr<game::IClientSessionCap> mClientSession;
+    std::unique_ptr<game::IClientPacketCap> mClientPackets;
+    std::unique_ptr<game::IWorldSessionCap> mWorldSession;
+    std::unique_ptr<game::IWorldPacketCap> mWorldPackets;
+    std::unique_ptr<game::IActorAccessCap> mActors;
+    std::unique_ptr<game::ITerrainAccessCap> mTerrain;
+    std::unique_ptr<game::IPersistentWorldCap> mPersistentWorld;
+    std::unique_ptr<game::ICameraPresentationCap> mCamera;
+    std::unique_ptr<game::IRenderCap> mRender;
+    std::unique_ptr<game::IAudioCap> mAudio;
+
+public:
+    explicit WindowsPlatformHost(game::Context& context)
+    : mContext(context),
+      mSystem(mContext),
+      mClientSession(platform::windows::drivers::makeClientSessionDriver(mContext)),
+      mClientPackets(platform::windows::drivers::makeClientPacketDriver(mContext)),
+      mWorldSession(platform::windows::drivers::makeWorldSessionDriver(mContext)),
+      mWorldPackets(platform::windows::drivers::makeWorldPacketDriver(mContext)),
+      mActors(platform::windows::drivers::makeWorldActorDriver(mContext)),
+      mTerrain(platform::windows::drivers::makeWorldTerrainDriver(mContext)),
+      mPersistentWorld(platform::windows::drivers::makeWorldPersistentDriver(mContext)),
+      mCamera(platform::windows::drivers::makeViewDriver(mContext)),
+      mRender(platform::windows::drivers::makeRenderDriver(mContext)),
+      mAudio(platform::windows::drivers::makeAudioDriver(mContext)) {}
+
+    Context& context() noexcept override { return mContext; }
+    Context const& context() const noexcept override { return mContext; }
+    ISystemCap& system() noexcept override { return mSystem; }
+    IClientSessionCap& clientSession() noexcept override { return *mClientSession; }
+    IWorldSessionCap& worldSession() noexcept override { return *mWorldSession; }
+    IClientPacketCap& clientPackets() noexcept override { return *mClientPackets; }
+    IWorldPacketCap& worldPackets() noexcept override { return *mWorldPackets; }
+    IActorAccessCap& actors() noexcept override { return *mActors; }
+    ITerrainAccessCap& terrain() noexcept override { return *mTerrain; }
+    IPersistentWorldCap& persistentWorld() noexcept override { return *mPersistentWorld; }
+    ICameraPresentationCap& camera() noexcept override { return *mCamera; }
+    IRenderCap& render() noexcept override { return *mRender; }
+    IAudioCap& audio() noexcept override { return *mAudio; }
+};
+} // namespace
+
+IPlatformHost& host(Context& c) noexcept { return *c.platformHost; }
+ISystemCap& systemCap(Context& c) noexcept { return host(c).system(); }
+IClientSessionCap& clientSessionCap(Context& c) noexcept { return host(c).clientSession(); }
+IWorldSessionCap& worldSessionCap(Context& c) noexcept { return host(c).worldSession(); }
+IClientPacketCap& clientPacketCap(Context& c) noexcept { return host(c).clientPackets(); }
+IWorldPacketCap& worldPacketCap(Context& c) noexcept { return host(c).worldPackets(); }
+IActorAccessCap& actorAccessCap(Context& c) noexcept { return host(c).actors(); }
+ITerrainAccessCap& terrainAccessCap(Context& c) noexcept { return host(c).terrain(); }
+IPersistentWorldCap& persistentWorldCap(Context& c) noexcept { return host(c).persistentWorld(); }
+ICameraPresentationCap& cameraPresentationCap(Context& c) noexcept { return host(c).camera(); }
+IRenderCap& renderCap(Context& c) noexcept { return host(c).render(); }
+IAudioCap& audioCap(Context& c) noexcept { return host(c).audio(); }
+
 Context* createContext() {
     static std::atomic_uint64_t ids{};
-    return new Context(++ids);
+    auto* c = new Context(++ids);
+    try {
+        c->platformHost = std::make_unique<WindowsPlatformHost>(*c);
+    } catch (...) {
+        delete c;
+        throw;
+    }
+    return c;
 }
 Context& activeContext() {
     static auto* context = createContext();
@@ -39,9 +126,8 @@ void destroyContext(Context* c) {
         return;
     if (c != &activeContext()) delete c;
 }
-namespace system {
-using namespace native;
 namespace {
+using namespace native;
 std::string utf8(fs::path const& path) {
     auto s = path.u8string();
     return {reinterpret_cast<char const*>(s.data()), s.size()};
@@ -57,8 +143,9 @@ ResourcePackEntry     entry(PackManifest const& m, uint32_t priority) {
         priority
     };
 }
-} // namespace
-Result<StoragePaths> storagePaths(Context& c) try {
+
+Result<StoragePaths> WindowsSystemDriver::storagePaths() try {
+    auto& c = mContext;
     auto root = mod().getDataDir();
     if (root.empty()) return unavailable(__func__);
     std::lock_guard l(c.mutex);
@@ -73,15 +160,15 @@ Result<StoragePaths> storagePaths(Context& c) try {
 } catch (...) {
     return failed(__func__);
 }
-int64_t steadyNowNs(Context&) {
+int64_t WindowsSystemDriver::steadyNowNs() {
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
-int64_t wallNowMs(Context&) {
+int64_t WindowsSystemDriver::wallNowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
-void log(Context&, LogLevel level, std::string_view text) {
+void WindowsSystemDriver::log(LogLevel level, std::string_view text) {
     auto& logger = mod().getLogger();
     switch (level) {
     case LogLevel::Trace:
@@ -104,13 +191,13 @@ void log(Context&, LogLevel level, std::string_view text) {
         break;
     }
 }
-std::string gameVersion(Context&) {
+std::string WindowsSystemDriver::gameVersion() {
     static auto const version = compat::currentGameVersionString();
     return version;
 }
-int32_t     protocolVersion(Context&) { return static_cast<int32_t>(ll::getNetworkProtocolVersion()); }
-std::string platformName(Context&) { return "windows"; }
-std::string activeLocale(Context&) {
+int32_t WindowsSystemDriver::protocolVersion() { return static_cast<int32_t>(ll::getNetworkProtocolVersion()); }
+std::string WindowsSystemDriver::platformName() { return "windows"; }
+std::string WindowsSystemDriver::activeLocale() {
     wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
     if (!GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH)) return "en_US";
     std::string locale;
@@ -120,8 +207,8 @@ std::string activeLocale(Context&) {
     }
     return locale;
 }
-bool                               isTouchPrimary(Context&) { return false; }
-Result<std::optional<std::string>> readPreference(Context&, PreferenceFile file) try {
+bool WindowsSystemDriver::isTouchPrimary() { return false; }
+Result<std::optional<std::string>> WindowsSystemDriver::readPreference(PreferenceFile file) try {
     auto i = static_cast<size_t>(file);
     if (i >= std::size(names)) return invalid(__func__);
     std::lock_guard l(fileLocks[i]);
@@ -136,7 +223,7 @@ Result<std::optional<std::string>> readPreference(Context&, PreferenceFile file)
 } catch (...) {
     return failed(__func__);
 }
-Status writePreference(Context&, PreferenceFile file, std::string_view text) try {
+Status WindowsSystemDriver::writePreference(PreferenceFile file, std::string_view text) try {
     auto i = static_cast<size_t>(file);
     if (i >= std::size(names)) return invalid(__func__);
     std::lock_guard l(fileLocks[i]);
@@ -155,7 +242,8 @@ Status writePreference(Context&, PreferenceFile file, std::string_view text) try
 } catch (...) {
     return failed(__func__);
 }
-Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& c) try {
+Result<std::vector<ResourcePackEntry>> WindowsSystemDriver::activeResourcePacks() try {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     auto ci = clientInstance();
     if (!ci) return unavailable(__func__);
@@ -177,7 +265,8 @@ Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& c) try {
 } catch (...) {
     return failed(__func__);
 }
-Result<ResourcePackMountReport> mountResourcePacks(Context& c, std::span<ResourcePackEntry const> entries) try {
+Result<ResourcePackMountReport> WindowsSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> entries) try {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     auto ci = clientInstance();
     if (!ci) return unavailable(__func__);
@@ -220,7 +309,8 @@ Result<ResourcePackMountReport> mountResourcePacks(Context& c, std::span<Resourc
 } catch (...) {
     return failed(__func__);
 }
-Status unmountResourcePacks(Context& c) try {
+Status WindowsSystemDriver::unmountResourcePacks() try {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (c.mounted.empty()) return okStatus();
     auto ci = clientInstance();
@@ -239,5 +329,5 @@ Status unmountResourcePacks(Context& c) try {
 } catch (...) {
     return failed(__func__);
 }
-} // namespace system
+} // namespace
 } // namespace playback::game

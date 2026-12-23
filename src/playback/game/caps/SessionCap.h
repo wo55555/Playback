@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace playback::game {
 struct SessionState {
@@ -35,26 +36,56 @@ struct SimulationMode {
     float timeScale{1.f};
     std::optional<std::uint64_t> grantTick;
 };
+
+class IClientSessionCap {
+public:
+    virtual ~IClientSessionCap() = default;
+    [[nodiscard]] virtual Status setSimulationMode(SimulationMode const&) = 0;
+    [[nodiscard]] virtual Result<Ticket> postToGameThread(WorldGuard, std::function<void()> task,
+                                                          std::function<void(TaskOutcome)> completion) = 0;
+    [[nodiscard]] virtual CapabilityBits capabilityBits() noexcept = 0;
+    [[nodiscard]] virtual CapabilitySnapshot capabilities() = 0;
+    [[nodiscard]] virtual SessionState sessionState() = 0;
+};
+[[nodiscard]] IClientSessionCap& clientSessionCap(Context&) noexcept;
+
+class IWorldSessionCap {
+public:
+    virtual ~IWorldSessionCap() = default;
+    [[nodiscard]] virtual Result<bool> isWorldReady(WorldGuard) = 0;
+    [[nodiscard]] virtual Result<DimensionProfile> readDimensionProfile(WorldGuard) = 0;
+    [[nodiscard]] virtual Result<std::optional<std::string>> readDimensionDefinitions(WorldGuard) = 0;
+    [[nodiscard]] virtual Status installDimensionDefinition(WorldGuard, DimensionProfile const&) = 0;
+    [[nodiscard]] virtual Status registerDimension(WorldGuard, DimensionProfile const&) = 0;
+    [[nodiscard]] virtual Status launchReplayWorld(LaunchWorldRequest const&) = 0;
+    [[nodiscard]] virtual Result<LaunchStatus> launchStatus() = 0;
+    [[nodiscard]] virtual Status leaveReplayWorld(WorldGuard) = 0;
+    [[nodiscard]] virtual Status changeDimension(WorldGuard, DimensionChangeRequest const&) = 0;
+    [[nodiscard]] virtual Result<DimensionStatus> dimensionStatus() = 0;
+    [[nodiscard]] virtual Status deleteReplayWorld(std::string_view levelId) = 0;
+    [[nodiscard]] virtual Status retryDimensionChangeAck(WorldGuard) = 0;
+};
+[[nodiscard]] IWorldSessionCap& worldSessionCap(Context&) noexcept;
+
 namespace client {
-[[nodiscard]] Status setSimulationMode(Context&, SimulationMode const&);
-[[nodiscard]] Result<Ticket> postToGameThread(Context&, WorldGuard, std::function<void()> task,
-                                              std::function<void(TaskOutcome)> completion);
-[[nodiscard]] CapabilityBits capabilityBits(Context&) noexcept;
-[[nodiscard]] CapabilitySnapshot capabilities(Context&);
-[[nodiscard]] SessionState sessionState(Context&);
+[[nodiscard]] inline Status setSimulationMode(Context& ctx, SimulationMode const& mode) { return clientSessionCap(ctx).setSimulationMode(mode); }
+[[nodiscard]] inline Result<Ticket> postToGameThread(Context& ctx, WorldGuard guard, std::function<void()> task, std::function<void(TaskOutcome)> completion) { return clientSessionCap(ctx).postToGameThread(guard, std::move(task), std::move(completion)); }
+[[nodiscard]] inline CapabilityBits capabilityBits(Context& ctx) noexcept { return clientSessionCap(ctx).capabilityBits(); }
+[[nodiscard]] inline CapabilitySnapshot capabilities(Context& ctx) { return clientSessionCap(ctx).capabilities(); }
+[[nodiscard]] inline SessionState sessionState(Context& ctx) { return clientSessionCap(ctx).sessionState(); }
 }
 namespace world {
-[[nodiscard]] Result<bool> isWorldReady(Context&, WorldGuard);
-[[nodiscard]] Result<DimensionProfile> readDimensionProfile(Context&, WorldGuard);
-[[nodiscard]] Result<std::optional<std::string>> readDimensionDefinitions(Context&, WorldGuard);
-[[nodiscard]] Status installDimensionDefinition(Context&, WorldGuard, DimensionProfile const&);
-[[nodiscard]] Status registerDimension(Context&, WorldGuard, DimensionProfile const&);
-[[nodiscard]] Status launchReplayWorld(Context&, LaunchWorldRequest const&);
-[[nodiscard]] Result<LaunchStatus> launchStatus(Context&);
-[[nodiscard]] Status leaveReplayWorld(Context&, WorldGuard);
-[[nodiscard]] Status changeDimension(Context&, WorldGuard, DimensionChangeRequest const&);
-[[nodiscard]] Result<DimensionStatus> dimensionStatus(Context&);
-[[nodiscard]] Status deleteReplayWorld(Context&, std::string_view levelId);
-[[nodiscard]] Status retryDimensionChangeAck(Context&, WorldGuard);
+[[nodiscard]] inline Result<bool> isWorldReady(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).isWorldReady(guard); }
+[[nodiscard]] inline Result<DimensionProfile> readDimensionProfile(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).readDimensionProfile(guard); }
+[[nodiscard]] inline Result<std::optional<std::string>> readDimensionDefinitions(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).readDimensionDefinitions(guard); }
+[[nodiscard]] inline Status installDimensionDefinition(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).installDimensionDefinition(guard, profile); }
+[[nodiscard]] inline Status registerDimension(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).registerDimension(guard, profile); }
+[[nodiscard]] inline Status launchReplayWorld(Context& ctx, LaunchWorldRequest const& request) { return worldSessionCap(ctx).launchReplayWorld(request); }
+[[nodiscard]] inline Result<LaunchStatus> launchStatus(Context& ctx) { return worldSessionCap(ctx).launchStatus(); }
+[[nodiscard]] inline Status leaveReplayWorld(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).leaveReplayWorld(guard); }
+[[nodiscard]] inline Status changeDimension(Context& ctx, WorldGuard guard, DimensionChangeRequest const& request) { return worldSessionCap(ctx).changeDimension(guard, request); }
+[[nodiscard]] inline Result<DimensionStatus> dimensionStatus(Context& ctx) { return worldSessionCap(ctx).dimensionStatus(); }
+[[nodiscard]] inline Status deleteReplayWorld(Context& ctx, std::string_view levelId) { return worldSessionCap(ctx).deleteReplayWorld(levelId); }
+[[nodiscard]] inline Status retryDimensionChangeAck(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).retryDimensionChangeAck(guard); }
 }
 }

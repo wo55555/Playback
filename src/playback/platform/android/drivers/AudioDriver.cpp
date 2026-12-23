@@ -171,7 +171,23 @@ bool spatialAudioAvailable() {
     return false;
 }
 namespace audio {
-Status setListener(Context& c, AudioListenerData const& listener) {
+namespace {
+class AndroidAudioDriver final : public game::IAudioCap {
+    Context& mContext;
+
+public:
+    explicit AndroidAudioDriver(Context& c) noexcept : mContext(c) {}
+    Status setListener(AudioListenerData const&) override;
+    Status playMemorySound(MemorySoundPlayRequest const&) override;
+    Result<Ticket> startCapture(std::function<void(AudioChunk)>, std::function<void(AudioReceipt)>) override;
+    Status stopCapture() override;
+    Status setMasterGain(std::optional<float>) override;
+    Status drainReceipts() override;
+    Status releaseAudioResources() override;
+};
+
+Status AndroidAudioDriver::setListener(AudioListenerData const& listener) {
+    auto& c = mContext;
     std::lock_guard lock(c.audioMutex);
     if (!listener.valid) return restoreListenerLocked(c);
     if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
@@ -195,7 +211,8 @@ Status setListener(Context& c, AudioListenerData const& listener) {
     if (!saved) saved = current;
     return okStatus();
 }
-Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
+Status AndroidAudioDriver::playMemorySound(MemorySoundPlayRequest const& sound) {
+    auto& c = mContext;
     if (sound.bytes.empty() || sound.bytes.size() > 16u * 1024 * 1024 || !std::isfinite(sound.volume)
         || !std::isfinite(sound.pitch) || sound.volume < 0 || sound.pitch <= 0)
         return invalid("playMemorySound");
@@ -228,7 +245,10 @@ Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
     voices.push_back(v);
     return okStatus();
 }
-Result<Ticket> startCapture(Context& c, std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done) {
+Result<Ticket> AndroidAudioDriver::startCapture(
+    std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done
+) {
+    auto& c = mContext;
     if (!chunk || !done) return invalid("startCapture");
     if (!audioCaptureAvailable()) return unavailable("startCapture");
     std::lock_guard lock(c.audioMutex);
@@ -267,7 +287,8 @@ Result<Ticket> startCapture(Context& c, std::function<void(AudioChunk)> chunk, s
     a.capture               = session;
     return session->receipt.ticket;
 }
-Status stopCapture(Context& c) {
+Status AndroidAudioDriver::stopCapture() {
+    auto& c = mContext;
     std::lock_guard lock(c.audioMutex);
     if (!c.audio || !c.audio->capture) return okStatus();
     auto& s    = *c.audio->capture;
@@ -288,7 +309,8 @@ Status stopCapture(Context& c) {
     s.submitted = true;
     return okStatus();
 }
-Status setMasterGain(Context& c, std::optional<float> gain) {
+Status AndroidAudioDriver::setMasterGain(std::optional<float> gain) {
+    auto& c = mContext;
     if (gain && (!std::isfinite(*gain) || *gain < 0)) return invalid("setMasterGain");
     std::lock_guard lock(c.audioMutex);
     auto&           a = state(c);
@@ -297,7 +319,8 @@ Status setMasterGain(Context& c, std::optional<float> gain) {
     a.gainActive = gain.has_value();
     return okStatus();
 }
-Status drainReceipts(Context& c) {
+Status AndroidAudioDriver::drainReceipts() {
+    auto& c = mContext;
     std::unique_lock lock(c.audioMutex);
     if (!c.audio || !c.audio->capture) return okStatus();
     auto s = c.audio->capture;
@@ -323,7 +346,7 @@ Status drainReceipts(Context& c) {
         }
         s->tail.store(i + 1, std::memory_order_release);
     }
-    if (s->stopping && !s->released) (void)stopCapture(c);
+    if (s->stopping && !s->released) (void)stopCapture();
     lock.lock();
     if (!s->released || s->tail.load() != s->head.load()) {
         s->draining = false;
@@ -343,10 +366,11 @@ Status drainReceipts(Context& c) {
     c.audio->capture.reset();
     return okStatus();
 }
-Status releaseAudioResources(Context& c) {
-    auto stop    = stopCapture(c);
-    auto drained = drainReceipts(c);
-    auto gain    = setMasterGain(c, {});
+Status AndroidAudioDriver::releaseAudioResources() {
+    auto& c = mContext;
+    auto stop    = stopCapture();
+    auto drained = drainReceipts();
+    auto gain    = setMasterGain({});
     std::lock_guard lock(c.audioMutex);
     auto listener = restoreListenerLocked(c);
     if (!isOk(stop) || !isOk(drained) || !isOk(gain) || !isOk(listener)) return busy();
@@ -359,5 +383,12 @@ Status releaseAudioResources(Context& c) {
     }
     return okStatus();
 }
+} // namespace
 } // namespace audio
 } // namespace playback::game
+
+namespace playback::platform::android::drivers {
+std::unique_ptr<game::IAudioCap> makeAudioDriver(game::Context& c) {
+    return std::make_unique<game::audio::AndroidAudioDriver>(c);
+}
+} // namespace playback::platform::android::drivers

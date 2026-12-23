@@ -1,4 +1,5 @@
 #include "WorldInternal.h"
+#include "playback/game/caps/ActorAccessCap.h"
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/world/actor/player/LayeredAbilities.h"
 #include "playback/core/protocol/PacketCodec.h"
@@ -221,6 +222,8 @@ Actor*   resolve(ActorKey k) {
 }
 } // namespace
 
+namespace {
+namespace actor {
 Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) try {
     WORLD_GUARD();
     auto p = MinecraftPackets::createPacket(MinecraftPacketIds::ItemRegistryPacket);
@@ -234,6 +237,8 @@ Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) try {
 } catch (...) {
     return failed(__func__);
 }
+} // namespace actor
+} // namespace
 namespace {
 struct ActorKeyHash {
     size_t operator()(ActorKey key) const noexcept {
@@ -291,6 +296,8 @@ ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detai
     return s;
 }
 } // namespace
+namespace {
+namespace actor {
 Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
     WORLD_GUARD();
     std::vector<ActorKey>       out;
@@ -442,5 +449,55 @@ void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) n
     c.entityPoseSampler = sampler;
 }
 
+} // namespace actor
+} // namespace
 #undef WORLD_GUARD
 } // namespace playback::game::world
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldActorDriver final : public game::IActorAccessCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsWorldActorDriver(game::Context& c) : mContext(c) {}
+
+    void setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept override {
+        game::world::actor::setEntityPoseSampler(mContext, std::move(sampler));
+    }
+    game::Result<game::world::ActorCaptureBatch> captureActorStates(
+        game::WorldGuard guard, game::world::ActorCaptureOptions const& options
+    ) override {
+        return game::world::actor::captureActorStates(mContext, guard, options);
+    }
+    game::Result<std::optional<game::ActorState>> readLocalActor(game::WorldGuard guard, game::ActorDetail detail) override {
+        return game::world::actor::readLocalActor(mContext, guard, detail);
+    }
+    game::Result<std::vector<game::ActorKey>> enumerateActors(game::WorldGuard guard) override {
+        return game::world::actor::enumerateActors(mContext, guard);
+    }
+    game::Result<std::optional<game::ActorState>> readActorState(
+        game::WorldGuard guard, game::ActorKey key, game::ActorDetail detail
+    ) override {
+        return game::world::actor::readActorState(mContext, guard, key, detail);
+    }
+    game::Result<std::vector<game::Packet>> readInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
+        return game::world::actor::readInventoryAndHud(mContext, guard, key);
+    }
+    game::Result<std::string> serializeItemRegistry(game::WorldGuard guard) override {
+        return game::world::actor::serializeItemRegistry(mContext, guard);
+    }
+    game::Status applyEntityMoveSample(game::WorldGuard guard, core::format::EntityMoveSample const& sample) override {
+        return game::world::actor::applyEntityMoveSample(mContext, guard, sample);
+    }
+    game::Status resetEntityInterpolation(game::WorldGuard guard, std::uint64_t runtimeId) override {
+        return game::world::actor::resetEntityInterpolation(mContext, guard, runtimeId);
+    }
+    game::Status holdItemUseBetweenTicks(game::WorldGuard guard) override {
+        return game::world::actor::holdItemUseBetweenTicks(mContext, guard);
+    }
+};
+
+std::unique_ptr<game::IActorAccessCap> makeWorldActorDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldActorDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

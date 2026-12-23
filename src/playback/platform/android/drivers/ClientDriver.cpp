@@ -24,7 +24,34 @@ game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
 } // namespace playback::platform::android::mc::detail
 
 namespace playback::game::client {
-Status installEvents(Context& c, Events events) {
+namespace {
+class AndroidClientSessionDriver final : public game::IClientSessionCap {
+    Context& mContext;
+
+public:
+    explicit AndroidClientSessionDriver(Context& c) noexcept : mContext(c) {}
+    Status setSimulationMode(SimulationMode const&) override;
+    Result<Ticket> postToGameThread(WorldGuard, std::function<void()>, std::function<void(TaskOutcome)>) override;
+    CapabilityBits capabilityBits() noexcept override;
+    CapabilitySnapshot capabilities() override;
+    SessionState sessionState() override;
+};
+
+class AndroidClientPacketDriver final : public game::IClientPacketCap {
+    Context& mContext;
+
+public:
+    explicit AndroidClientPacketDriver(Context& c) noexcept : mContext(c) {}
+    Status installEvents(Events) override;
+    Status uninstallEvents() override;
+    Status setPacketCaptureMode(PacketCaptureMode) override;
+    LocalPlayerRemapResult remapLocalPlayerPacket(
+        std::uint16_t, std::string_view, LocalPlayerRemapSpec const&, std::optional<std::uint32_t>
+    ) override;
+};
+
+Status AndroidClientPacketDriver::installEvents(Events events) {
+    auto& c = mContext;
     if (!events.tick || !events.update || !events.packet || !events.sessionChanged || !events.capabilitiesChanged
         || !events.dimensionPending || !events.localViewSample || !events.memorySound)
         return failure(ErrorCode::InvalidArgument, "installEvents", "All eight handlers required");
@@ -46,7 +73,8 @@ Status installEvents(Context& c, Events events) {
     c.events = std::move(slot);
     return okStatus();
 }
-Status uninstallEvents(Context& c) {
+Status AndroidClientPacketDriver::uninstallEvents() {
+    auto& c = mContext;
     std::shared_ptr<CallbackFence> fence;
     std::shared_ptr<Events>        old;
     decltype(c.tasks)              pending;
@@ -75,7 +103,8 @@ Status uninstallEvents(Context& c) {
         } catch (...) {}
     return okStatus();
 }
-Status setPacketCaptureMode(Context& c, PacketCaptureMode mode) {
+Status AndroidClientPacketDriver::setPacketCaptureMode(PacketCaptureMode mode) {
+    auto& c = mContext;
     auto& rt = runtime();
     if (mode != PacketCaptureMode::Off && !rt.isPacketCaptureReady()) return unavailable("setPacketCaptureMode");
     {
@@ -85,7 +114,8 @@ Status setPacketCaptureMode(Context& c, PacketCaptureMode mode) {
     rt.setRecordingPacketsActive(mode != PacketCaptureMode::Off);
     return okStatus();
 }
-Status setSimulationMode(Context& c, SimulationMode const& next) {
+Status AndroidClientSessionDriver::setSimulationMode(SimulationMode const& next) {
+    auto& c = mContext;
     return onGameThread(c, "setSimulationMode", {}, [&](Runtime& rt) -> Status {
         core::replay::SimulationModeTransition plan;
         bool wasGated;
@@ -115,8 +145,10 @@ Status setSimulationMode(Context& c, SimulationMode const& next) {
         return okStatus();
     });
 }
-Result<Ticket>
-postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> done) {
+Result<Ticket> AndroidClientSessionDriver::postToGameThread(
+    WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> done
+) {
+    auto& c = mContext;
     if (!task || !done) return failure(ErrorCode::InvalidArgument, "postToGameThread", "Missing callback");
     if (!runtime().isInitialized() || runtime().isStopping()) return unavailable("postToGameThread");
     Ticket                         id = c.ticket();
@@ -171,7 +203,8 @@ postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::func
     });
     return id;
 }
-CapabilityBits capabilityBits(Context& c) noexcept {
+CapabilityBits AndroidClientSessionDriver::capabilityBits() noexcept {
+    auto& c = mContext;
     CapabilityBits bits{};
     try {
         (void)mc::cachedCapabilities(c, &bits);
@@ -180,8 +213,9 @@ CapabilityBits capabilityBits(Context& c) noexcept {
     }
     return bits;
 }
-CapabilitySnapshot capabilities(Context& c) { return *mc::cachedCapabilities(c); }
-SessionState sessionState(Context& ctx) {
+CapabilitySnapshot AndroidClientSessionDriver::capabilities() { return *mc::cachedCapabilities(mContext); }
+SessionState AndroidClientSessionDriver::sessionState() {
+    auto& ctx = mContext;
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     const auto&  rt        = platform::android::AndroidGameRuntime::instance();
     const auto   world     = rt.activeWorldIdentity();
@@ -227,13 +261,22 @@ SessionState sessionState(Context& ctx) {
 #endif
 }
 
-LocalPlayerRemapResult remapLocalPlayerPacket(
-    Context&                    ctx,
+LocalPlayerRemapResult AndroidClientPacketDriver::remapLocalPlayerPacket(
     std::uint16_t               packetId,
     std::string_view            payload,
     LocalPlayerRemapSpec const& spec,
     std::optional<std::uint32_t> serializationMode
 ) {
-    return platform::android::mc::detail::remapNativeLocalPlayerPacket(ctx, packetId, payload, spec, serializationMode);
+    return platform::android::mc::detail::remapNativeLocalPlayerPacket(mContext, packetId, payload, spec, serializationMode);
 }
+} // namespace
 } // namespace playback::game::client
+
+namespace playback::platform::android::drivers {
+std::unique_ptr<game::IClientSessionCap> makeClientSessionDriver(game::Context& c) {
+    return std::make_unique<game::client::AndroidClientSessionDriver>(c);
+}
+std::unique_ptr<game::IClientPacketCap> makeClientPacketDriver(game::Context& c) {
+    return std::make_unique<game::client::AndroidClientPacketDriver>(c);
+}
+} // namespace playback::platform::android::drivers

@@ -60,7 +60,36 @@ Result<Pin> ready(Context&, WorldGuard g, ColumnKey key) {
 }
 } // namespace
 
-Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, ColumnKey center, int32_t radius) {
+} // namespace playback::game::world
+
+namespace playback::platform::android::drivers {
+using namespace game;
+using namespace game::world;
+using namespace game::world::internal;
+
+class AndroidWorldTerrainDriver final : public game::ITerrainAccessCap {
+    game::Context& mContext;
+
+public:
+    explicit AndroidWorldTerrainDriver(game::Context& c) : mContext(c) {}
+
+    Result<WorldSample> sampleWorld(WorldGuard) override;
+    Result<BlockPickResult> pickBlock(WorldGuard, Vec3 start, Vec3 end) override;
+    Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard, ColumnKey center, std::int32_t radius) override;
+    Result<ColumnState> readColumnState(WorldGuard, ColumnKey) override;
+    Result<SerializedColumn> serializeColumn(WorldGuard, ColumnKey, bool persistent) override;
+    Status applyLevelChunk(WorldGuard, std::string_view payload) override;
+    Status applySubChunk(WorldGuard, std::string_view payload) override;
+    Status notifySubChunkLoaded(WorldGuard, ColumnKey, std::int8_t absoluteY) override;
+    Status markChunkDirty(WorldGuard, ColumnKey) override;
+    Result<ColumnLease> retainColumn(WorldGuard, ColumnKey) override;
+    Status releaseColumn(ColumnLease const&) override;
+};
+
+Result<std::vector<ColumnKey>> AndroidWorldTerrainDriver::enumerateLoadedColumns(
+    WorldGuard g, ColumnKey center, std::int32_t radius
+) {
+    auto& c = mContext;
     return onGameThread<std::vector<ColumnKey>>(
         c,
         "enumerateLoadedColumns",
@@ -78,14 +107,16 @@ Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, 
         }
     );
 }
-Result<ColumnState> readColumnState(Context& c, WorldGuard g, ColumnKey key) {
+Result<ColumnState> AndroidWorldTerrainDriver::readColumnState(WorldGuard g, ColumnKey key) {
+    auto& c = mContext;
     return onGameThread<ColumnState>(c, "readColumnState", g, [&](Runtime&) -> Result<ColumnState> {
         auto pin = fetch(g, key);
         if (auto e = errorOf(pin)) return *e;
         return inspect(g, std::get<Pin>(pin));
     });
 }
-Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey key) {
+Result<ColumnLease> AndroidWorldTerrainDriver::retainColumn(WorldGuard g, ColumnKey key) {
+    auto& c = mContext;
     return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime&) -> Result<ColumnLease> {
         auto pin = ready(c, g, key);
         if (auto e = errorOf(pin)) return *e;
@@ -95,7 +126,8 @@ Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey key) {
         return lease;
     });
 }
-Status releaseColumn(Context& c, ColumnLease const& lease) {
+Status AndroidWorldTerrainDriver::releaseColumn(ColumnLease const& lease) {
+    auto& c = mContext;
     if (lease.id.generation != c.generation || !lease.id.sequence) return invalid("releaseColumn");
     std::shared_ptr<void> pin;
     std::lock_guard       lock(c.mutex);
@@ -108,6 +140,9 @@ Status releaseColumn(Context& c, ColumnLease const& lease) {
     return okStatus();
 }
 
+} // namespace playback::platform::android::drivers
+
+namespace playback::game::world {
 namespace {
 std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, SerializedColumn const& packets) {
     auto const& a = rt.anchors();
@@ -170,7 +205,11 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
 }
 } // namespace
 
-Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
+} // namespace playback::game::world
+
+namespace playback::platform::android::drivers {
+Result<SerializedColumn> AndroidWorldTerrainDriver::serializeColumn(WorldGuard g, ColumnKey key, bool persistent) {
+    auto& c = mContext;
     return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
         if (persistent ? !mc::persistentChunksBound(rt) : !rt.hasWorldSnapshotBinding())
             return unavailable("serializeColumn");
@@ -196,14 +235,16 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key
     });
 }
 
-Status applyLevelChunk(Context& c, WorldGuard g, std::string_view data) {
+Status AndroidWorldTerrainDriver::applyLevelChunk(WorldGuard g, std::string_view data) {
+    auto& c = mContext;
     return onGameThread(c, "applyLevelChunk", g, [&](Runtime& rt) -> Status {
         auto packet = core::protocol::parseLevelChunkPacket(data);
         if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId) return invalid("applyLevelChunk");
         return applied(rt.injectPacketOnGameThread(ids::FullChunkData, data), "applyLevelChunk");
     });
 }
-Status applySubChunk(Context& c, WorldGuard g, std::string_view data) {
+Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view data) {
+    auto& c = mContext;
     return onGameThread(c, "applySubChunk", g, [&](Runtime& rt) -> Status {
         auto packet = core::protocol::parseSubChunkPacket(data);
         if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId || packet->entries.empty())
@@ -227,17 +268,20 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view data) {
         return applied(rt.injectPacketOnGameThread(ids::SubChunkPacket, data), "applySubChunk");
     });
 }
-Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey k, int8_t y) {
+Status AndroidWorldTerrainDriver::notifySubChunkLoaded(WorldGuard g, ColumnKey k, std::int8_t y) {
+    auto& c = mContext;
     return onGameThread(c, "notifySubChunkLoaded", g, [&](Runtime& rt) {
         return applied(rt.notifySubChunkRequestManager(g.dimensionId, k.first, k.second, y), "notifySubChunkLoaded");
     });
 }
-Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
+Status AndroidWorldTerrainDriver::markChunkDirty(WorldGuard g, ColumnKey k) {
+    auto& c = mContext;
     return onGameThread(c, "markChunkDirty", g, [&](Runtime& rt) {
         return applied(rt.markChunkDirty(g.dimensionId, k.first, k.second), "markChunkDirty");
     });
 }
-Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
+Result<WorldSample> AndroidWorldTerrainDriver::sampleWorld(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread<WorldSample>(c, "sampleWorld", g, [&](Runtime& rt) -> Result<WorldSample> {
         auto const& a = rt.anchors();
         auto level = liveLevel(g);
@@ -264,7 +308,8 @@ Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
         return sample;
     });
 }
-Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end) {
+Result<BlockPickResult> AndroidWorldTerrainDriver::pickBlock(WorldGuard g, Vec3 start, Vec3 end) {
+    auto& c = mContext;
     return onGameThread<BlockPickResult>(c, "pickBlock", g, [&](Runtime& rt) -> Result<BlockPickResult> {
         if (!rt.hasBlockRaycastHooks()) return unavailable("pickBlock");
         auto  x = end.x - start.x, y = end.y - start.y, z = end.z - start.z;
@@ -276,4 +321,7 @@ Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end
     });
 }
 
-} // namespace playback::game::world
+std::unique_ptr<game::ITerrainAccessCap> makeWorldTerrainDriver(game::Context& c) {
+    return std::make_unique<AndroidWorldTerrainDriver>(c);
+}
+} // namespace playback::platform::android::drivers

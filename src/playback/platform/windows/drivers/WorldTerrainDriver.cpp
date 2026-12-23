@@ -1,4 +1,5 @@
 #include "WorldInternal.h"
+#include "playback/game/caps/TerrainAccessCap.h"
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/storage/GameRuleId.h"
 #include "mc/world/level/storage/GameRules.h"
@@ -119,6 +120,8 @@ ColumnState stateOf(std::shared_ptr<LevelChunk> const& chunk) {
 }
 } // namespace
 
+namespace {
+namespace terrain {
 Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, bool persistent) try {
     WORLD_GUARD();
     auto ref = column(k);
@@ -433,5 +436,56 @@ Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
     return okStatus();
 }
 
+} // namespace terrain
+} // namespace
 #undef WORLD_GUARD
 } // namespace playback::game::world
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldTerrainDriver final : public game::ITerrainAccessCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsWorldTerrainDriver(game::Context& c) : mContext(c) {}
+
+    game::Result<game::WorldSample> sampleWorld(game::WorldGuard guard) override {
+        return game::world::terrain::sampleWorld(mContext, guard);
+    }
+    game::Result<game::BlockPickResult> pickBlock(game::WorldGuard guard, game::Vec3 start, game::Vec3 end) override {
+        return game::world::terrain::pickBlock(mContext, guard, start, end);
+    }
+    game::Result<std::vector<game::ColumnKey>> enumerateLoadedColumns(
+        game::WorldGuard guard, game::ColumnKey center, std::int32_t radius
+    ) override {
+        return game::world::terrain::enumerateLoadedColumns(mContext, guard, center, radius);
+    }
+    game::Result<game::ColumnState> readColumnState(game::WorldGuard guard, game::ColumnKey key) override {
+        return game::world::terrain::readColumnState(mContext, guard, key);
+    }
+    game::Result<game::SerializedColumn> serializeColumn(game::WorldGuard guard, game::ColumnKey key, bool persistent) override {
+        return game::world::terrain::serializeColumn(mContext, guard, key, persistent);
+    }
+    game::Status applyLevelChunk(game::WorldGuard guard, std::string_view payload) override {
+        return game::world::terrain::applyLevelChunk(mContext, guard, payload);
+    }
+    game::Status applySubChunk(game::WorldGuard guard, std::string_view payload) override {
+        return game::world::terrain::applySubChunk(mContext, guard, payload);
+    }
+    game::Status notifySubChunkLoaded(game::WorldGuard guard, game::ColumnKey key, std::int8_t absoluteY) override {
+        return game::world::terrain::notifySubChunkLoaded(mContext, guard, key, absoluteY);
+    }
+    game::Status markChunkDirty(game::WorldGuard guard, game::ColumnKey key) override {
+        return game::world::terrain::markChunkDirty(mContext, guard, key);
+    }
+    game::Result<game::ColumnLease> retainColumn(game::WorldGuard guard, game::ColumnKey key) override {
+        return game::world::terrain::retainColumn(mContext, guard, key);
+    }
+    game::Status releaseColumn(game::ColumnLease const& lease) override {
+        return game::world::terrain::releaseColumn(mContext, lease);
+    }
+};
+
+std::unique_ptr<game::ITerrainAccessCap> makeWorldTerrainDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldTerrainDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

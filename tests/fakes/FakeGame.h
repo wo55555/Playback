@@ -2,15 +2,7 @@
 
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/ui/HostTypes.h"
-#include "playback/game/System.h"
-#include "playback/game/caps/ActorAccessCap.h"
-#include "playback/game/caps/CameraPresentationCap.h"
-#include "playback/game/caps/PacketBridgeCap.h"
-#include "playback/game/caps/PersistentWorldCap.h"
-#include "playback/game/caps/RenderAudioCap.h"
-#include "playback/game/caps/SessionCap.h"
-#include "playback/game/caps/TerrainAccessCap.h"
-#include "playback/game/caps/WorldTypes.h"
+#include "playback/game/PlatformHost.h"
 
 #include <map>
 #include <memory>
@@ -22,6 +14,7 @@ struct ScopedFakeContext {
     ScopedFakeContext(ScopedFakeContext const&) = delete;
     ScopedFakeContext& operator=(ScopedFakeContext const&) = delete;
     Context& get() const { return *ctx; }
+    [[nodiscard]] game::IPlatformHost& host() noexcept { return game::host(get()); }
     Context& operator*() const { return get(); }
     operator Context&() const { return get(); }
     std::unique_ptr<Context, decltype(&destroyContext)> ctx{createContext(), destroyContext};

@@ -11,11 +11,84 @@
 #include <sys/system_properties.h>
 
 namespace playback::game {
+namespace {
+class AndroidSystemDriver final : public game::ISystemCap {
+    game::Context& mContext;
+
+public:
+    explicit AndroidSystemDriver(Context& c) noexcept : mContext(c) {}
+    Result<StoragePaths> storagePaths() override;
+    std::int64_t steadyNowNs() override;
+    std::int64_t wallNowMs() override;
+    void log(LogLevel, std::string_view) override;
+    std::string gameVersion() override;
+    std::int32_t protocolVersion() override;
+    std::string platformName() override;
+    std::string activeLocale() override;
+    bool isTouchPrimary() override;
+    Result<std::optional<std::string>> readPreference(PreferenceFile) override;
+    Status writePreference(PreferenceFile, std::string_view) override;
+    Result<std::vector<ResourcePackEntry>> activeResourcePacks() override;
+    Result<ResourcePackMountReport> mountResourcePacks(std::span<ResourcePackEntry const>) override;
+    Status unmountResourcePacks() override;
+};
+
+class AndroidPlatformHost final : public game::IPlatformHost {
+    game::Context& mContext;
+    AndroidSystemDriver mSystem{mContext};
+    std::unique_ptr<game::IClientSessionCap> mClientSession{platform::android::drivers::makeClientSessionDriver(mContext)};
+    std::unique_ptr<game::IClientPacketCap> mClientPackets{platform::android::drivers::makeClientPacketDriver(mContext)};
+    std::unique_ptr<game::IWorldSessionCap> mWorldSession{platform::android::drivers::makeWorldSessionDriver(mContext)};
+    std::unique_ptr<game::IWorldPacketCap> mWorldPackets{platform::android::drivers::makeWorldPacketDriver(mContext)};
+    std::unique_ptr<game::IActorAccessCap> mActors{platform::android::drivers::makeWorldActorDriver(mContext)};
+    std::unique_ptr<game::ITerrainAccessCap> mTerrain{platform::android::drivers::makeWorldTerrainDriver(mContext)};
+    std::unique_ptr<game::IPersistentWorldCap> mPersistentWorld{platform::android::drivers::makeWorldPersistentDriver(mContext)};
+    std::unique_ptr<game::ICameraPresentationCap> mCamera{platform::android::drivers::makeViewDriver(mContext)};
+    std::unique_ptr<game::IRenderCap> mRender{platform::android::drivers::makeRenderDriver(mContext)};
+    std::unique_ptr<game::IAudioCap> mAudio{platform::android::drivers::makeAudioDriver(mContext)};
+
+public:
+    explicit AndroidPlatformHost(Context& c) : mContext(c) {}
+    Context& context() noexcept override { return mContext; }
+    Context const& context() const noexcept override { return mContext; }
+    ISystemCap& system() noexcept override { return mSystem; }
+    IClientSessionCap& clientSession() noexcept override { return *mClientSession; }
+    IWorldSessionCap& worldSession() noexcept override { return *mWorldSession; }
+    IClientPacketCap& clientPackets() noexcept override { return *mClientPackets; }
+    IWorldPacketCap& worldPackets() noexcept override { return *mWorldPackets; }
+    IActorAccessCap& actors() noexcept override { return *mActors; }
+    ITerrainAccessCap& terrain() noexcept override { return *mTerrain; }
+    IPersistentWorldCap& persistentWorld() noexcept override { return *mPersistentWorld; }
+    ICameraPresentationCap& camera() noexcept override { return *mCamera; }
+    IRenderCap& render() noexcept override { return *mRender; }
+    IAudioCap& audio() noexcept override { return *mAudio; }
+};
+} // namespace
+
+IPlatformHost& host(Context& c) noexcept { return *c.platformHost; }
+ISystemCap& systemCap(Context& c) noexcept { return host(c).system(); }
+IClientSessionCap& clientSessionCap(Context& c) noexcept { return host(c).clientSession(); }
+IWorldSessionCap& worldSessionCap(Context& c) noexcept { return host(c).worldSession(); }
+IClientPacketCap& clientPacketCap(Context& c) noexcept { return host(c).clientPackets(); }
+IWorldPacketCap& worldPacketCap(Context& c) noexcept { return host(c).worldPackets(); }
+IActorAccessCap& actorAccessCap(Context& c) noexcept { return host(c).actors(); }
+ITerrainAccessCap& terrainAccessCap(Context& c) noexcept { return host(c).terrain(); }
+IPersistentWorldCap& persistentWorldCap(Context& c) noexcept { return host(c).persistentWorld(); }
+ICameraPresentationCap& cameraPresentationCap(Context& c) noexcept { return host(c).camera(); }
+IRenderCap& renderCap(Context& c) noexcept { return host(c).render(); }
+IAudioCap& audioCap(Context& c) noexcept { return host(c).audio(); }
+
 Context& activeContext() {
     static auto* context = createContext();
     return *context;
 }
-Context* createContext() { return new Context; }
+Context* createContext() {
+    auto* c = new Context();
+    std::unique_ptr<Context> pending(c);
+    c->platformHost = std::make_unique<AndroidPlatformHost>(*c);
+    pending.release();
+    return c;
+}
 void     destroyContext(Context* c) {
     if (!c || CallbackLease::inside(c->fence.get())) return;
     if (!isOk(client::uninstallEvents(*c))) return;
@@ -55,8 +128,8 @@ std::filesystem::path modDirectory() {
     }
     return path;
 }
-namespace system {
-Result<StoragePaths> storagePaths(Context&) {
+namespace {
+Result<StoragePaths> AndroidSystemDriver::storagePaths() {
     auto root = modDirectory();
     if (root.empty()) return unavailable("storagePaths", "Mod root unknown");
     auto data = root / "data";
@@ -69,15 +142,15 @@ Result<StoragePaths> storagePaths(Context&) {
         (data / "exports").string()
     };
 }
-int64_t steadyNowNs(Context&) {
+int64_t AndroidSystemDriver::steadyNowNs() {
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
-int64_t wallNowMs(Context&) {
+int64_t AndroidSystemDriver::wallNowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
-void log(Context&, LogLevel level, std::string_view message) {
+void AndroidSystemDriver::log(LogLevel level, std::string_view message) {
     constexpr int priorities[]{
         ANDROID_LOG_VERBOSE,
         ANDROID_LOG_DEBUG,
@@ -94,24 +167,24 @@ void log(Context&, LogLevel level, std::string_view message) {
         message.empty() ? "" : message.data()
     );
 }
-std::string gameVersion(Context&) {
+std::string AndroidSystemDriver::gameVersion() {
     auto version = runtime().currentMajorLine();
     return version.empty() ? Version : version;
 }
-int32_t protocolVersion(Context& c) {
+int32_t AndroidSystemDriver::protocolVersion() {
     return profiles::resolveNetworkProtocolVersionForGameVersion(
-        gameVersion(c), profiles::activeTargetProfile().networkProtocolVersion
+        gameVersion(), profiles::activeTargetProfile().networkProtocolVersion
     );
 }
-std::string platformName(Context&) { return "android"; }
-std::string activeLocale(Context&) {
+std::string AndroidSystemDriver::platformName() { return "android"; }
+std::string AndroidSystemDriver::activeLocale() {
     char locale[PROP_VALUE_MAX]{};
     if (!__system_property_get("persist.sys.locale", locale)) __system_property_get("ro.product.locale", locale);
     std::string result = *locale ? locale : "en_US";
     std::replace(result.begin(), result.end(), '-', '_');
     return result;
 }
-bool                         isTouchPrimary(Context&) { return true; }
+bool AndroidSystemDriver::isTouchPrimary() { return true; }
 static std::filesystem::path preference(PreferenceFile file) {
     constexpr char const* files[]{"editor-layout.json", "recording-indicator.json", "replay.json", "config.json"};
     auto                  index = static_cast<size_t>(file);
@@ -119,7 +192,8 @@ static std::filesystem::path preference(PreferenceFile file) {
     if (index >= std::size(files) || root.empty()) return {};
     return root / "config" / files[index];
 }
-Result<std::optional<std::string>> readPreference(Context& c, PreferenceFile file) {
+Result<std::optional<std::string>> AndroidSystemDriver::readPreference(PreferenceFile file) {
+    auto& c = mContext;
     std::lock_guard lock(c.preferences);
     auto            path = preference(file);
     if (path.empty()) return unavailable("readPreference");
@@ -131,7 +205,8 @@ Result<std::optional<std::string>> readPreference(Context& c, PreferenceFile fil
     if (input.bad()) return failure(ErrorCode::Failed, "readPreference", "Read failed");
     return std::optional{std::move(data)};
 }
-Status writePreference(Context& c, PreferenceFile file, std::string_view value) {
+Status AndroidSystemDriver::writePreference(PreferenceFile file, std::string_view value) {
+    auto& c = mContext;
     std::lock_guard lock(c.preferences);
     auto            path = preference(file);
     if (path.empty()) return unavailable("writePreference");
@@ -148,7 +223,8 @@ Status writePreference(Context& c, PreferenceFile file, std::string_view value) 
     std::filesystem::remove(tmp, ec);
     return failure(ErrorCode::Failed, "writePreference", "Atomic replacement failed");
 }
-Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& c) {
+Result<std::vector<ResourcePackEntry>> AndroidSystemDriver::activeResourcePacks() {
+    auto& c = mContext;
     using namespace platform::android::detail;
     using Entries = std::vector<ResourcePackEntry>;
     return onGameThread<Entries>(c, "activeResourcePacks", {}, [](Runtime& rt) -> Result<Entries> {
@@ -173,7 +249,8 @@ Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& c) {
         return out;
     });
 }
-Result<ResourcePackMountReport> mountResourcePacks(Context& c, std::span<ResourcePackEntry const> entries) {
+Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> entries) {
+    auto& c = mContext;
     return onGameThread<ResourcePackMountReport>(
         c,
         "mountResourcePacks",
@@ -201,9 +278,9 @@ Result<ResourcePackMountReport> mountResourcePacks(Context& c, std::span<Resourc
         }
     );
 }
-Status unmountResourcePacks(Context&) {
+Status AndroidSystemDriver::unmountResourcePacks() {
     if (!runtime().unmountReplayResourcePacks()) return unavailable("unmountResourcePacks");
     return okStatus();
 }
-} // namespace system
+} // namespace
 } // namespace playback::game

@@ -188,24 +188,40 @@ void completeNativeScene(Context& c) {
     --c.renderCallbacks;
 }
 namespace render {
-Result<SurfaceMetrics> surfaceMetrics(Context&) {
+namespace {
+class AndroidRenderDriver final : public game::IRenderCap {
+    Context& mContext;
+
+public:
+    explicit AndroidRenderDriver(Context& c) noexcept : mContext(c) {}
+    Result<SurfaceMetrics> surfaceMetrics() override;
+    Result<Ticket> requestFrameCapture(
+        WorldGuard, FrameCaptureRequest const&, std::function<void(FrameCaptureReceipt)>
+    ) override;
+    Status beginOfflineRender(WorldGuard, OfflineRenderSettings const&) override;
+    Result<Ticket> renderSample(WorldGuard, RenderSample const&, std::function<void(RenderReceipt)>) override;
+    Status endOfflineRender() override;
+    Status releaseRenderResources() override;
+};
+
+Result<SurfaceMetrics> AndroidRenderDriver::surfaceMetrics() {
     auto& overlay = Overlay::instance();
     auto  w = overlay.surfaceWidth(), h = overlay.surfaceHeight();
     if (!overlay.isEglReady() || w <= 0 || h <= 0) return unavailable("surfaceMetrics", "EGL surface lost");
     return SurfaceMetrics{uint32_t(w), uint32_t(h), std::max(1.f, runtime().gameGuiScale())};
 }
-Result<Ticket> requestFrameCapture(
-    Context&                                 c,
+Result<Ticket> AndroidRenderDriver::requestFrameCapture(
     WorldGuard                               g,
     FrameCaptureRequest const&               q,
     std::function<void(FrameCaptureReceipt)> done
 ) {
+    auto& c = mContext;
     if (!done || q.ptsDenominator <= 0 || bool(q.targetWidth) != bool(q.targetHeight) || q.targetWidth > 32768
         || q.targetHeight > 32768 || q.alphaKey.value_or(0) > 0xffffff)
         return invalid("requestFrameCapture");
     if (&c != &activeContext() || !g.sessionId || g != currentGuard(c))
         return failure(ErrorCode::StaleSession, "requestFrameCapture", "Invalid session");
-    if (!isOk(surfaceMetrics(c)) || !runtime().isExportClockHooksInstalled()) return unavailable("requestFrameCapture");
+    if (!isOk(surfaceMetrics()) || !runtime().isExportClockHooksInstalled()) return unavailable("requestFrameCapture");
     std::lock_guard lock(c.mutex);
     bool            exporting = q.purpose == CapturePurpose::Export;
     if (exporting && (!c.offline || c.renderGuard != g))
@@ -225,7 +241,8 @@ Result<Ticket> requestFrameCapture(
     c.captures.emplace(id.sequence, CaptureWork{g, request, std::move(done)});
     return id;
 }
-Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const& settings) {
+Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& settings) {
+    auto& c = mContext;
     return onGameThread(c, "beginOfflineRender", g, [&](Runtime& rt) -> Status {
         auto const renderWidth  = uint64_t(settings.width) * settings.sampleCount;
         auto const renderHeight = uint64_t(settings.height) * settings.sampleCount;
@@ -233,7 +250,7 @@ Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const&
             || (!settings.width && settings.sampleCount != 1) || renderWidth > 16384 || renderHeight > 16384)
             return invalid("beginOfflineRender");
         // ecoMode is a desktop scheduling hint; Android accepts it without changing policy.
-        if (&c != &activeContext() || !isOk(surfaceMetrics(c))) return unavailable("beginOfflineRender");
+        if (&c != &activeContext() || !isOk(surfaceMetrics())) return unavailable("beginOfflineRender");
         {
             std::lock_guard lock(c.mutex);
             if (c.offline || c.renderCallbacks) return busy();
@@ -256,14 +273,16 @@ Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const&
         return okStatus();
     });
 }
-Result<Ticket>
-renderSample(Context& c, WorldGuard g, RenderSample const& sample, std::function<void(RenderReceipt)> done) {
+Result<Ticket> AndroidRenderDriver::renderSample(
+    WorldGuard g, RenderSample const& sample, std::function<void(RenderReceipt)> done
+) {
+    auto& c = mContext;
     return onGameThread<Ticket>(c, "renderSample", g, [&](Runtime& rt) -> Result<Ticket> {
         if (!done || !sample.replayTime.isValid() || !sample.clientTime.isValid() || !std::isfinite(sample.deltaTicks)
             || sample.deltaTicks < 0 || sample.wholeTicks < 0 || sample.pass > RenderPass::Capture
             || bool(sample.capture) != (sample.pass == RenderPass::Capture))
             return invalid("renderSample");
-        if (!isOk(surfaceMetrics(c)) || !rt.isExportClockHooksInstalled()) return unavailable("renderSample");
+        if (!isOk(surfaceMetrics()) || !rt.isExportClockHooksInstalled()) return unavailable("renderSample");
         std::unique_lock lock(c.mutex);
         auto validate = [&]() -> std::optional<Error> {
             if (!c.offline || c.renderGuard != g) return unavailable("renderSample");
@@ -305,7 +324,8 @@ renderSample(Context& c, WorldGuard g, RenderSample const& sample, std::function
         return id;
     });
 }
-Status endOfflineRender(Context& c) {
+Status AndroidRenderDriver::endOfflineRender() {
+    auto& c = mContext;
     std::optional<RenderWork> step;
     bool                      restore{};
     {
@@ -336,8 +356,9 @@ Status endOfflineRender(Context& c) {
     if (c.renderCallbacks) return busy();
     return okStatus();
 }
-Status releaseRenderResources(Context& c) {
-    auto status = endOfflineRender(c);
+Status AndroidRenderDriver::releaseRenderResources() {
+    auto& c = mContext;
+    auto status = endOfflineRender();
     if (!isOk(status)) return status;
     cancelCaptures(c, true);
     {
@@ -350,5 +371,12 @@ Status releaseRenderResources(Context& c) {
     }
     return okStatus();
 }
+} // namespace
 } // namespace render
 } // namespace playback::game
+
+namespace playback::platform::android::drivers {
+std::unique_ptr<game::IRenderCap> makeRenderDriver(game::Context& c) {
+    return std::make_unique<game::render::AndroidRenderDriver>(c);
+}
+} // namespace playback::platform::android::drivers

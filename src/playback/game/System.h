@@ -156,20 +156,41 @@ struct ResourcePackMountReport {
     std::vector<std::string> mountedIds;
     std::vector<Error> failures;
 };
+
+class ISystemCap {
+public:
+    virtual ~ISystemCap() = default;
+    [[nodiscard]] virtual Result<StoragePaths> storagePaths() = 0;
+    [[nodiscard]] virtual std::int64_t steadyNowNs() = 0;
+    [[nodiscard]] virtual std::int64_t wallNowMs() = 0;
+    virtual void log(LogLevel, std::string_view message) = 0;
+    [[nodiscard]] virtual std::string gameVersion() = 0;
+    [[nodiscard]] virtual std::int32_t protocolVersion() = 0;
+    [[nodiscard]] virtual std::string platformName() = 0;
+    [[nodiscard]] virtual std::string activeLocale() = 0;
+    [[nodiscard]] virtual bool isTouchPrimary() = 0;
+    [[nodiscard]] virtual Result<std::optional<std::string>> readPreference(PreferenceFile) = 0;
+    [[nodiscard]] virtual Status writePreference(PreferenceFile, std::string_view utf8) = 0;
+    [[nodiscard]] virtual Result<std::vector<ResourcePackEntry>> activeResourcePacks() = 0;
+    [[nodiscard]] virtual Result<ResourcePackMountReport> mountResourcePacks(std::span<ResourcePackEntry const>) = 0;
+    [[nodiscard]] virtual Status unmountResourcePacks() = 0;
+};
+[[nodiscard]] ISystemCap& systemCap(Context&) noexcept;
+
 namespace system {
-[[nodiscard]] Result<StoragePaths> storagePaths(Context&);
-[[nodiscard]] std::int64_t steadyNowNs(Context&);
-[[nodiscard]] std::int64_t wallNowMs(Context&);
-void log(Context&, LogLevel, std::string_view message);
-[[nodiscard]] std::string gameVersion(Context&);
-[[nodiscard]] std::int32_t protocolVersion(Context&);
-[[nodiscard]] std::string platformName(Context&);
-[[nodiscard]] std::string activeLocale(Context&);
-[[nodiscard]] bool isTouchPrimary(Context&);
-[[nodiscard]] Result<std::optional<std::string>> readPreference(Context&, PreferenceFile);
-[[nodiscard]] Status writePreference(Context&, PreferenceFile, std::string_view utf8);
-[[nodiscard]] Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context&);
-[[nodiscard]] Result<ResourcePackMountReport> mountResourcePacks(Context&, std::span<ResourcePackEntry const>);
-[[nodiscard]] Status unmountResourcePacks(Context&);
+[[nodiscard]] inline Result<StoragePaths> storagePaths(Context& ctx) { return systemCap(ctx).storagePaths(); }
+[[nodiscard]] inline std::int64_t steadyNowNs(Context& ctx) { return systemCap(ctx).steadyNowNs(); }
+[[nodiscard]] inline std::int64_t wallNowMs(Context& ctx) { return systemCap(ctx).wallNowMs(); }
+inline void log(Context& ctx, LogLevel level, std::string_view message) { systemCap(ctx).log(level, message); }
+[[nodiscard]] inline std::string gameVersion(Context& ctx) { return systemCap(ctx).gameVersion(); }
+[[nodiscard]] inline std::int32_t protocolVersion(Context& ctx) { return systemCap(ctx).protocolVersion(); }
+[[nodiscard]] inline std::string platformName(Context& ctx) { return systemCap(ctx).platformName(); }
+[[nodiscard]] inline std::string activeLocale(Context& ctx) { return systemCap(ctx).activeLocale(); }
+[[nodiscard]] inline bool isTouchPrimary(Context& ctx) { return systemCap(ctx).isTouchPrimary(); }
+[[nodiscard]] inline Result<std::optional<std::string>> readPreference(Context& ctx, PreferenceFile file) { return systemCap(ctx).readPreference(file); }
+[[nodiscard]] inline Status writePreference(Context& ctx, PreferenceFile file, std::string_view utf8) { return systemCap(ctx).writePreference(file, utf8); }
+[[nodiscard]] inline Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& ctx) { return systemCap(ctx).activeResourcePacks(); }
+[[nodiscard]] inline Result<ResourcePackMountReport> mountResourcePacks(Context& ctx, std::span<ResourcePackEntry const> packs) { return systemCap(ctx).mountResourcePacks(packs); }
+[[nodiscard]] inline Status unmountResourcePacks(Context& ctx) { return systemCap(ctx).unmountResourcePacks(); }
 }
 }

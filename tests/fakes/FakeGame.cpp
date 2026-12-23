@@ -134,6 +134,8 @@ struct State {
 } // namespace
 
 struct Context : State {
+    Context();
+    std::unique_ptr<IPlatformHost> platformHost;
     std::mutex mutex;
     core::replay::EntityPoseSampler entityPoseSampler{};
     std::condition_variable idle;
@@ -189,370 +191,7 @@ void refresh(Context& c, Lock& lock) {
     auto snapshot = c.caps;
     c.emit(lock, &Events::capabilitiesChanged, snapshot, "capabilitiesChanged");
 }
-} // namespace
 
-Context& activeContext() {
-    static Context context;
-    return context;
-}
-Context* createContext() {
-    try { return new Context; }
-    catch (std::bad_alloc const&) { return nullptr; }
-}
-void destroyContext(Context* c) {
-    if (!c || c == &activeContext()) return;
-    fake::reset(*c);
-    delete c;
-}
-
-namespace system {
-Result<StoragePaths> storagePaths(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    return c.paths;
-}
-std::int64_t steadyNowNs(Context& c) { Lock lock(c.mutex); return c.steady; }
-std::int64_t wallNowMs(Context& c) { Lock lock(c.mutex); return c.wall; }
-void log(Context& c, LogLevel, std::string_view message) { Lock lock(c.mutex); c.logs.emplace_back(message); }
-std::string gameVersion(Context& c) { Lock lock(c.mutex); return c.version; }
-std::int32_t protocolVersion(Context& c) { Lock lock(c.mutex); return c.inputs.protocolVersion; }
-std::string platformName(Context& c) { Lock lock(c.mutex); return c.platform; }
-std::string activeLocale(Context& c) { Lock lock(c.mutex); return c.locale; }
-bool isTouchPrimary(Context& c) { Lock lock(c.mutex); return c.touch; }
-Result<std::optional<std::string>> readPreference(Context& c, PreferenceFile file) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    auto it = c.preferences.find(file);
-    return it == c.preferences.end() ? std::nullopt : std::optional{it->second};
-}
-Status writePreference(Context& c, PreferenceFile file, std::string_view utf8) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    c.preferences[file] = utf8;
-    return okStatus();
-}
-Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.resourcePacks)) return *e;
-    return c.mounted ? *c.mounted : c.inputs.packs;
-}
-Result<ResourcePackMountReport> mountResourcePacks(Context& c, std::span<ResourcePackEntry const> packs) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.resourcePacks)) return *e;
-    ResourcePackMountReport report{c.mountFailures.empty(), {}, c.mountFailures};
-    if (report.allMounted) {
-        c.mounted.emplace(packs.begin(), packs.end());
-        for (auto const& p : packs) report.mountedIds.push_back(p.uuid);
-        refresh(c, lock);
-    }
-    return report;
-}
-Status unmountResourcePacks(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    c.mounted.reset();
-    refresh(c, lock);
-    return okStatus();
-}
-} // namespace system
-
-namespace client {
-Status installEvents(Context& c, Events events) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (!events.tick && !events.update && !events.packet && !events.sessionChanged && !events.capabilitiesChanged
-        && !events.dimensionPending && !events.localViewSample && !events.memorySound)
-        return c.error(ErrorCode::InvalidArgument, __func__, "missing events");
-    if (c.events) return c.error(ErrorCode::Busy, __func__, "events already installed");
-    c.events = std::make_shared<Events>(std::move(events));
-    return okStatus();
-}
-Status uninstallEvents(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (c.depths.contains(std::this_thread::get_id())) return c.error(ErrorCode::WrongThread, __func__, "inside callback");
-    auto detached = std::move(c.events);
-    c.mode = PacketCaptureMode::Off;
-    while (!c.tasks.empty()) finishTask(c, lock, TaskOutcome::Shutdown);
-    if (c.inFlight) {
-        auto error = c.error(ErrorCode::Busy, __func__, "callbacks active");
-        lock.unlock();
-        return error;
-    }
-    c.replay.simulation = {};
-    c.replay.view = {};
-    c.presented = false;
-    c.replay.leases.clear();
-    lock.unlock();
-    return okStatus();
-}
-Status setPacketCaptureMode(Context& c, PacketCaptureMode mode) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, mode == PacketCaptureMode::Off ? nullptr : &c.caps.packetCapture)) return *e;
-    c.mode = mode;
-    return okStatus();
-}
-Status setSimulationMode(Context& c, SimulationMode const& mode) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, mode.exportTimeline ? &c.caps.exportClock : nullptr)) return *e;
-    if (!std::isfinite(mode.timeScale) || mode.timeScale <= 0 || (!mode.gateClientTicks && mode.grantTick))
-        return c.error(ErrorCode::InvalidArgument, __func__, "invalid simulation mode");
-    c.replay.simulation = mode;
-    return okStatus();
-}
-Result<Ticket> postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> done) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;
-    if (!task) return c.error(ErrorCode::InvalidArgument, __func__, "missing task");
-    return enqueue(c, lock, {g, std::move(task), std::move(done)});
-}
-CapabilityBits capabilityBits(Context& c) noexcept {
-    Lock lock(c.mutex);
-    return capabilityBitsOf(c.caps);
-}
-CapabilitySnapshot capabilities(Context& c) { Lock lock(c.mutex); return c.caps; }
-SessionState sessionState(Context& c) { Lock lock(c.mutex); return c.session; }
-
-LocalPlayerRemapResult remapLocalPlayerPacket(
-    Context& c, std::uint16_t id, std::string_view payload, LocalPlayerRemapSpec const& spec,
-    std::optional<std::uint32_t> mode
-) {
-    namespace P = core::protocol::PacketIds;
-    using Status = LocalPlayerRemapStatus;
-    auto toGameStatus = [](core::protocol::LocalPlayerRemapStatus s) {
-        using S = core::protocol::LocalPlayerRemapStatus;
-        switch (s) {
-        case S::NotApplicable: return Status::NotApplicable;
-        case S::SourceUnresolved: return Status::SourceUnresolved;
-        case S::NotMatched: return Status::NotMatched;
-        case S::Remapped: return Status::Remapped;
-        case S::Unsupported: return Status::Unsupported;
-        case S::Failed: return Status::Failed;
-        }
-        return Status::Failed;
-    };
-    Lock lock(c.mutex);
-    auto handler = c.inputs.nativeRemap;
-    lock.unlock(); // A test handler may call back into the context.
-    if (handler) {
-        core::protocol::LocalPlayerRemapSpec const protoSpec{
-            spec.sourceUniqueId,
-            spec.sourceRuntimeId,
-            spec.sourceUuid,
-            spec.targetUniqueId,
-            spec.targetRuntimeId,
-            spec.targetUuid,
-        };
-        auto result = handler(id, payload, protoSpec, mode);
-        return {toGameStatus(result.status), std::move(result.payload)};
-    }
-
-    // Only the recording fixtures below are supported. Complex native packets require a handler.
-    core::format::ByteBuffer in(payload), out;
-    if (id == P::PlayerSkin) {
-        if (payload.size() <= 16) return {Status::Failed, {}};
-        if (!spec.sourceUuid) return {Status::SourceUnresolved, {}};
-        if (std::memcmp(payload.data(), spec.sourceUuid->data(), 16) != 0) return {Status::NotMatched, {}};
-        out.write(spec.targetUuid.data(), 16);
-        in.mReadPointer = 16;
-    } else if (id == P::PlayerList) {
-        std::vector<core::protocol::PlayerListEntrySummary> entries;
-        if (!core::protocol::parsePlayerListEntries(payload, entries)) return {Status::Failed, {}};
-        if (entries.size() != 1) return {Status::Unsupported, {}};
-        auto const& entry = entries.front();
-        if (entry.isRemove && !spec.sourceUuid) return {Status::SourceUnresolved, {}};
-        if (entry.uuid != spec.sourceUuid && (entry.isRemove || entry.uniqueId != spec.sourceUniqueId))
-            return {Status::NotMatched, {}};
-        bool const flat = entry.isRemove ? payload.size() == 18 : payload.front() == 0;
-        if (flat) ++in.mReadPointer;
-        auto count = in.getUnsignedVarInt();
-        if (!count || count.value() != 1) return {Status::Unsupported, {}};
-        if (!flat) in.mReadPointer += 2;
-        out.write(payload.data(), in.mReadPointer);
-        out.write(spec.targetUuid.data(), 16);
-        in.mReadPointer += 16;
-        if (!entry.isRemove) {
-            if (!in.getVarInt64()) return {Status::Failed, {}};
-            out.writeVarInt64(spec.targetUniqueId);
-        }
-    } else if (id == P::StartGame) {
-        auto start = core::protocol::parseStartGameIdentity(payload);
-        if (!start || !in.getVarInt64() || !in.getUnsignedVarInt64()) return {Status::Failed, {}};
-        bool const unique = start->entityUniqueId == spec.sourceUniqueId;
-        bool const runtime = start->runtimeId == spec.sourceRuntimeId;
-        if (!unique && !runtime) return {Status::NotMatched, {}};
-        out.writeVarInt64(unique ? spec.targetUniqueId : start->entityUniqueId);
-        out.writeUnsignedVarInt64(runtime ? spec.targetRuntimeId : start->runtimeId);
-    } else if (id == P::AddPlayer) {
-        auto header = core::protocol::parseAddPlayerHeader(payload);
-        if (!header) return {Status::Failed, {}};
-        // WorldCapture uses encodeMinimalAddPlayer for remote actors with no links.
-        in.mReadPointer = 16;
-        if (!in.getString(256) || !in.getUnsignedVarInt64() || !in.getString(256)) return {Status::Failed, {}};
-        in.mReadPointer += 9 * sizeof(float) + 8; // pose, velocity and empty held item
-        auto type = in.getVarInt();
-        if (!type) return {Status::Failed, {}};
-        in.mReadPointer += 3; // empty metadata and property lists
-        auto unique = in.getUnsignedInt64();
-        if (!unique) return {Status::Failed, {}};
-        core::protocol::MinimalAddPlayerSpec player{
-            header->uuid, header->name, header->runtimeId, static_cast<int64_t>(unique.value()),
-            header->x, header->y, header->z, header->pitch, header->yaw, header->headYaw, type.value()
-        };
-        if (core::protocol::encodeMinimalAddPlayer(player) != payload) return {Status::Unsupported, {}};
-        if (player.uuid != spec.sourceUuid && player.runtimeId != spec.sourceRuntimeId && player.uniqueId != spec.sourceUniqueId)
-            return {Status::NotMatched, {}};
-        player.uuid = spec.targetUuid;
-        player.runtimeId = spec.targetRuntimeId;
-        player.uniqueId = spec.targetUniqueId;
-        return {Status::Remapped, core::protocol::encodeMinimalAddPlayer(player)};
-    } else {
-        return {Status::Unsupported, {}};
-    }
-    out.mBuffer.append(payload.substr(in.mReadPointer));
-    return {Status::Remapped, std::move(out.mBuffer)};
-}
-} // namespace client
-
-namespace world {
-void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
-    Lock lock(c.mutex);
-    c.entityPoseSampler = sampler;
-}
-
-void setReplayDefaultGameType(Context& c, std::int32_t gameType) noexcept {
-    Lock lock(c.mutex);
-    c.replay.replayDefaultGameType = gameType;
-}
-Result<bool> isWorldReady(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    return c.session.worldReady;
-}
-Result<DimensionProfile> readDimensionProfile(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    if (auto it = c.inputs.profiles.find(g.dimensionId); it != c.inputs.profiles.end()) return it->second;
-    DimensionProfile profile;
-    profile.dimensionId = g.dimensionId;
-    return profile;
-}
-Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.readDimensionDefinitions, g)) return *e;
-    return c.inputs.dimensionDefinitions;
-}
-Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile const& profile) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.installDimensionDefinition, g)) return *e;
-    c.replay.installed.push_back(profile);
-    c.inputs.profiles[profile.dimensionId] = profile;
-    return okStatus();
-}
-Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& profile) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.registerDimension, g)) return *e;
-    c.replay.registered.push_back(profile);
-    c.inputs.profiles[profile.dimensionId] = profile;
-    return okStatus();
-}
-Status launchReplayWorld(Context& c, LaunchWorldRequest const& request) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
-    if (request.usePersistentChunks && (!c.codec || !c.caps.persistentChunks.available))
-        return c.error(ErrorCode::Unavailable, __func__, "persistent chunks unavailable");
-    c.replay.launchRequest = request;
-    c.launch = {NativeProgress::Pending, request.levelId, {}};
-    c.session.leaveDone = false;
-    return okStatus();
-}
-Result<LaunchStatus> launchStatus(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    return c.launch;
-}
-Status leaveReplayWorld(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    SessionState next;
-    next.guard = {g.generation, g.sessionId + 1, 0};
-    next.leaveDone = true;
-    next.clientAvailable = c.session.clientAvailable;
-    c.changeSession(std::move(next));
-    c.launch = {};
-    c.dimension = {};
-    return okStatus();
-}
-Status changeDimension(Context& c, WorldGuard g, DimensionChangeRequest const& request) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.dimensionChange, g)) return *e;
-    c.replay.dimensionRequest = request;
-    c.dimension = {NativeProgress::Pending, g.sessionId, request.targetDimensionId, false, {}};
-    return okStatus();
-}
-Result<DimensionStatus> dimensionStatus(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    return c.dimension;
-}
-Status retryDimensionChangeAck(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.dimensionChange, g)) return *e;
-    c.dimension.waitingForAck = c.session.waitingForDimensionAck = false;
-    return okStatus();
-}
-Status deleteReplayWorld(Context& c, std::string_view levelId) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
-    if (levelId.empty()) return c.error(ErrorCode::InvalidArgument, __func__, "missing level id");
-    if (c.session.inWorld && c.session.levelId == levelId) return c.error(ErrorCode::Busy, __func__, "active level");
-    c.replay.deletedLevels.emplace_back(levelId);
-    return okStatus();
-}
-Status applyPacket(Context& c, WorldGuard g, std::uint16_t id, std::string_view payload) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.packetReplay, g)) return *e;
-    c.actions.packets.push_back({id, std::string(payload), g});
-    return okStatus();
-}
-Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    return c.inputs.world;
-}
-Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.blockRaycast, g)) return *e;
-    c.actions.picks.emplace_back(start, end);
-    return std::exchange(c.nextPick, {});
-}
-Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, ColumnKey center, std::int32_t radius) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    if (radius < 0) return c.error(ErrorCode::InvalidArgument, __func__, "negative radius");
-    std::vector<ColumnKey> result;
-    for (auto const& [key, column] : c.inputs.columns) {
-        if (column.state.loaded && std::abs(std::int64_t(key.first) - center.first) <= radius
-            && std::abs(std::int64_t(key.second) - center.second) <= radius) result.push_back(key);
-    }
-    return result;
-}
-Result<ColumnState> readColumnState(Context& c, WorldGuard g, ColumnKey key) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.readColumnState, g)) return *e;
-    auto it = c.inputs.columns.find(key);
-    return it == c.inputs.columns.end() ? ColumnState{} : it->second.state;
-}
-Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    auto it = c.inputs.columns.find(key);
-    if (it == c.inputs.columns.end() || !it->second.state.ready()) return c.error(ErrorCode::Unavailable, __func__, "column not ready");
-    auto column = it->second.data;
-    if (!persistent || !c.codec || !c.caps.persistentChunks.available) column.persistentChunk.clear();
-    return column;
-}
-namespace {
 std::optional<ActorState> actor(Context& c, ActorKey key, ActorDetail detail) {
     auto matches = [&](ActorState const& a) {
         return a.dimensionId == c.session.guard.dimensionId && (!key.uniqueId || a.uniqueId == key.uniqueId)
@@ -567,265 +206,7 @@ std::optional<ActorState> actor(Context& c, ActorKey key, ActorDetail detail) {
     if (result && detail == ActorDetail::Pose) result->spawnPacket.reset();
     return result;
 }
-} // namespace
-Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, ActorDetail detail) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    return actor(c, {c.session.localActorId, c.session.localRuntimeId}, detail);
-}
-Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    std::vector<ActorKey> keys;
-    std::set<std::int64_t> seen;
-    auto add = [&](ActorState const& a) {
-        if (a.dimensionId == g.dimensionId && seen.insert(a.uniqueId).second) keys.push_back({a.uniqueId, a.runtimeId});
-    };
-    if (c.inputs.localActor) add(*c.inputs.localActor);
-    for (auto const& a : c.inputs.actors) add(a);
-    return keys;
-}
-Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey key, ActorDetail detail) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    return actor(c, key, detail);
-}
-Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
-    if (auto e = c.check("enumerateActors", &c.caps.worldSnapshot, g)) return *e;
-    ActorCaptureBatch out;
-    std::set<std::pair<std::int64_t, std::uint64_t>> known;
-    std::set<std::int64_t>  seenUniqueIds;
-    std::set<std::uint64_t> seenRuntimeIds;
-    for (auto key : options.knownActors) known.emplace(key.uniqueId, key.runtimeId);
-    auto const exclude = options.excludeActor;
-    auto add = [&](ActorState const& a) -> std::optional<Error> {
-        if (a.dimensionId != g.dimensionId) return {};
-        if ((exclude.uniqueId || exclude.runtimeId)
-            && (a.uniqueId == exclude.uniqueId || a.runtimeId == exclude.runtimeId)) return {};
-        if (seenUniqueIds.contains(a.uniqueId) || seenRuntimeIds.contains(a.runtimeId)) return {};
-        seenUniqueIds.insert(a.uniqueId);
-        seenRuntimeIds.insert(a.runtimeId);
-        if (auto e = c.check("readActorState", &c.caps.worldSnapshot, g)) return e;
-        auto& state = out.actors.emplace_back(a);
-        if (known.contains({a.uniqueId, a.runtimeId}) || options.unknownDetail == ActorDetail::Pose)
-            state.spawnPacket.reset();
-        return {};
-    };
-    if (c.inputs.localActor) {
-        if (auto e = add(*c.inputs.localActor)) return *e;
-    }
-    for (auto const& a : c.inputs.actors) {
-        if (auto e = add(a)) return *e;
-    }
-    if (options.includeLocalActor) {
-        if (auto e = c.check("readLocalActor", &c.caps.worldSnapshot, g)) return *e;
-        out.localActor = actor(c, {c.session.localActorId, c.session.localRuntimeId}, options.localDetail);
-    }
-    return out;
-}
-Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey key) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.inventoryAndHud, g)) return *e;
-    auto it = c.inputs.inventoryByRuntimeId.find(key.runtimeId);
-    if (it == c.inputs.inventoryByRuntimeId.end()) return std::vector<Packet>{};
-    return it->second;
-}
-Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.serializeItemRegistry, g)) return *e;
-    return c.inputs.itemRegistry;
-}
-Status applyLevelChunk(Context& c, WorldGuard g, std::string_view payload) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
-    c.actions.levelChunks.emplace_back(payload);
-    return okStatus();
-}
-Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
-    c.actions.subChunks.emplace_back(payload);
-    return okStatus();
-}
-Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey key, std::int8_t y) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
-    c.actions.loaded.emplace_back(key, y);
-    c.inputs.columns[key].state.loaded = true;
-    return okStatus();
-}
-Status markChunkDirty(Context& c, WorldGuard g, ColumnKey key) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
-    c.actions.dirty.push_back(key);
-    return okStatus();
-}
-Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey key) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.columnRetention, g)) return *e;
-    ColumnLease lease{c.issue(), g, key};
-    c.replay.leases.emplace(lease.id.sequence, lease);
-    return lease;
-}
-Status releaseColumn(Context& c, ColumnLease const& lease) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (lease.id.generation != c.generation || !lease.id.sequence || lease.id.sequence > c.sequence)
-        return c.error(ErrorCode::InvalidArgument, __func__, "unknown lease");
-    auto it = c.replay.leases.find(lease.id.sequence);
-    if (it == c.replay.leases.end()) return okStatus();
-    if (it->second.guard != lease.guard || it->second.key != lease.key)
-        return c.error(ErrorCode::InvalidArgument, __func__, "lease mismatch");
-    c.replay.leases.erase(it);
-    return okStatus();
-}
-Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, std::uint16_t id, std::string_view payload) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.packetCodec, g)) return *e;
-    auto it = c.inputs.updatesByPacket.find({id, std::string(payload)});
-    return it == c.inputs.updatesByPacket.end() ? c.inputs.persistentUpdates : it->second;
-}
-Status applyPersistentBlockUpdates(Context& c, WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.persistentBlocks, g)) return *e;
-    c.actions.blocks.insert(c.actions.blocks.end(), updates.begin(), updates.end());
-    return okStatus();
-}
-Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::PersistentItemUpdateEntry const& update) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.persistentItems, g)) return *e;
-    c.actions.items.push_back(update);
-    return okStatus();
-}
-Status applyEntityMoveSample(Context& c, WorldGuard g, core::format::EntityMoveSample const& move) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.entityInterpolation, g)) return *e;
-    c.actions.moves.push_back(move);
-    auto update = [&](ActorState& a) {
-        if (a.dimensionId != g.dimensionId || a.uniqueId != move.actorUniqueId) return;
-        a.position = {move.x, move.y, move.z};
-        a.yaw = move.yaw;
-        a.pitch = move.pitch;
-        a.headYaw = move.headYaw;
-        a.bodyYaw = move.bodyYaw;
-        a.onGround = move.onGround;
-    };
-    if (c.inputs.localActor) update(*c.inputs.localActor);
-    for (auto& a : c.inputs.actors) update(a);
-    return okStatus();
-}
-Status resetEntityInterpolation(Context& c, WorldGuard g, std::uint64_t id) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.entityInterpolation, g)) return *e;
-    c.actions.interpolationResets.push_back(id);
-    return okStatus();
-}
-Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;
-    return okStatus();
-}
-} // namespace world
 
-namespace view {
-Status applyPresentation(Context& c, WorldGuard g, Presentation const& presentation) {
-    Lock lock(c.mutex);
-    auto const& cam = presentation.camera;
-    if (auto e = c.check(__func__, cam.pose ? &c.caps.observerPose : nullptr, g)) return *e;
-    if (cam.clearMode > ClearCameraMode::RestoreAndCancel)
-        return c.error(ErrorCode::InvalidArgument, __func__, "invalid camera clear mode");
-    c.replay.view = presentation;
-    c.session.replayPreview = presentation.visibility.screenPreview;
-    c.presented = true;
-    if (cam.mode == CameraMode::NativeFree) {
-        c.replay.lastClearCameraMode = cam.clearMode;
-        c.replay.clearCameraModeHistory.push_back(cam.clearMode);
-        if (cam.clearMode == ClearCameraMode::RestoreAndCancel) {
-            // Detach all matching moves before any completion can re-enter the queue.
-            std::vector<std::function<void(TaskOutcome)>> cancelled;
-            for (auto it = c.tasks.begin(); it != c.tasks.end();) {
-                if (it->serverObserver && it->guard == g) {
-                    cancelled.push_back(std::move(it->done));
-                    it = c.tasks.erase(it);
-                } else ++it;
-            }
-            for (auto& done : cancelled) c.dispatch(lock, [&] { done(TaskOutcome::Cancelled); });
-        }
-    }
-    return okStatus();
-}
-Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    if (c.inputs.playerPose) return *c.inputs.playerPose;
-    if (c.livePose) {
-        auto const& p = *c.livePose;
-        return PlayerPose{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.fov, p.valid};
-    }
-    if (c.inputs.localActor) {
-        auto const& a = *c.inputs.localActor;
-        return PlayerPose{a.position.x, a.position.y, a.position.z, a.yaw, a.pitch, 70.f, true, true, true, false, true, a.onGround};
-    }
-    return PlayerPose{};
-}
-Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    if (c.inputs.camera) return *c.inputs.camera;
-    if (c.livePose) return RenderedCamera{*c.livePose, {}, false, 0};
-    return c.error(ErrorCode::Unavailable, __func__, "no rendered frame");
-}
-Result<float> readRenderedFov(Context& c, WorldGuard g, std::uint64_t frameIndex) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, nullptr, g)) return *e;
-    if (!c.inputs.camera && c.livePose && !frameIndex) return c.livePose->fov;
-    if (!c.inputs.camera || frameIndex != c.inputs.camera->frameIndex)
-        return c.error(ErrorCode::Unavailable, __func__, "frame unavailable");
-    return c.inputs.camera->pose.fov;
-}
-Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.observerPose, g)) return *e;
-    c.replay.observer = CameraPose{feet, yaw, pitch, 0, 70, true};
-    c.inputs.world.observerFeet = feet;
-    return okStatus();
-}
-Result<Ticket> setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.serverObserverFeet, g)) return *e;
-    if (!done) return c.error(ErrorCode::InvalidArgument, __func__, "missing completion");
-    auto run = [&c, g, feet, yaw, pitch] {
-        Lock inner(c.mutex);
-        if (c.session.guard == g) c.replay.serverObserver = CameraPose{feet, yaw, pitch, 0, 70, true};
-    };
-    auto finish = [done = std::move(done), version = c.version](TaskOutcome outcome) {
-        if (outcome == TaskOutcome::Executed) return done(okStatus());
-        auto code = outcome == TaskOutcome::Evicted ? ErrorCode::Evicted : ErrorCode::Cancelled;
-        done(makeError(code, version, "setServerObserverFeet", "server move cancelled"));
-    };
-    return enqueue(c, lock, {g, std::move(run), std::move(finish), true});
-}
-Status resetMovementCorrection(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.observerPose, g)) return *e;
-    return okStatus();
-}
-Status setInputAuthority(Context& c, InputAuthorityState const& input) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    c.input = input;
-    return okStatus();
-}
-Status clearParticles(Context& c, WorldGuard g) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.hideParticles, g)) return *e;
-    return okStatus();
-}
-} // namespace view
-
-namespace {
 void finishFrame(Context& c, Lock& lock, Capture capture, ErrorCode code) {
     auto const& r = capture.request;
     auto metrics = c.metrics();
@@ -878,78 +259,7 @@ void closeRender(Context& c, Lock& lock, bool all) {
     c.clock.reset();
     c.closingRender = false;
 }
-} // namespace
 
-namespace render {
-Result<SurfaceMetrics> surfaceMetrics(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    return c.metrics();
-}
-Result<Ticket> requestFrameCapture(Context& c, WorldGuard g, FrameCaptureRequest const& r, std::function<void(FrameCaptureReceipt)> done) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.frameCapture, g)) return *e;
-    bool exporting = r.purpose == CapturePurpose::Export;
-    if (!(exporting ? c.exportEnabled : c.thumbnailEnabled)) return c.error(ErrorCode::Unavailable, __func__, "capture disabled");
-    if (!done || r.ptsDenominator <= 0 || bool(r.targetWidth) != bool(r.targetHeight) || r.targetWidth > 16384 || r.targetHeight > 16384)
-        return c.error(ErrorCode::InvalidArgument, __func__, "invalid capture request");
-    if (exporting && (!c.offline || c.renderGuard != g)) return c.error(ErrorCode::Unavailable, __func__, "offline render inactive");
-    if (c.closingRender || (exporting && c.captures.size() >= c.offline->capacity)) return c.error(ErrorCode::Busy, __func__, "capture busy");
-    auto ticket = c.issue();
-    c.actions.captures.push_back(r);
-    c.captures.push_back({ticket, g, r, std::move(done)});
-    while (c.captures.size() > c.maxCaptures) finishFrame(c, lock, take(c.captures), ErrorCode::Evicted);
-    return ticket;
-}
-Status beginOfflineRender(Context& c, WorldGuard g, OfflineRenderSettings const& settings) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.offlineRender, g)) return *e;
-    if (c.offline || c.closingRender) return c.error(ErrorCode::Busy, __func__, "offline render active");
-    if (!settings.capacity || !settings.sampleCount || bool(settings.width) != bool(settings.height)
-        || (!settings.width && settings.sampleCount != 1) || std::uint64_t(settings.width) * settings.sampleCount > 16384
-        || std::uint64_t(settings.height) * settings.sampleCount > 16384)
-        return c.error(ErrorCode::InvalidArgument, __func__, "invalid render settings");
-    c.renderGuard = g;
-    c.offline = settings;
-    return okStatus();
-}
-Result<Ticket> renderSample(Context& c, WorldGuard g, RenderSample const& s, std::function<void(RenderReceipt)> done) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.offlineRender, g)) return *e;
-    if (!c.offline || g != c.renderGuard) return c.error(ErrorCode::Unavailable, __func__, "offline render inactive");
-    if (c.closingRender || !c.renders.empty()) return c.error(ErrorCode::Busy, __func__, "render busy");
-    if (!done || !s.replayTime.isValid() || !s.clientTime.isValid() || !std::isfinite(s.deltaTicks) || s.deltaTicks < 0
-        || s.wholeTicks < 0 || bool(s.capture) != (s.pass == RenderPass::Capture))
-        return c.error(ErrorCode::InvalidArgument, __func__, "invalid render sample");
-    if (s.capture) {
-        auto it = std::ranges::find(c.captures, *s.capture, &Capture::ticket);
-        if (it == c.captures.end() || it->guard != g || it->request.frameIndex != s.frameIndex || it->request.purpose != CapturePurpose::Export)
-            return c.error(ErrorCode::InvalidArgument, __func__, "capture mismatch");
-    }
-    auto ticket = c.issue();
-    c.clock = static_cast<double>(s.clientTime.value());
-    c.actions.renders.push_back(s);
-    c.renders.push_back({ticket, g, s, std::move(done)});
-    if (c.render.autoComplete) finishRender(c, lock, ErrorCode::None);
-    return ticket;
-}
-Status endOfflineRender(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (c.closingRender) return c.error(ErrorCode::Busy, __func__, "already closing");
-    closeRender(c, lock, false);
-    return okStatus();
-}
-Status releaseRenderResources(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (c.closingRender) return c.error(ErrorCode::Busy, __func__, "already closing");
-    closeRender(c, lock, true);
-    return okStatus();
-}
-} // namespace render
-
-namespace {
 bool finishAudio(Context& c, Lock& lock, TaskOutcome outcome) {
     if (c.deliveringAudio || c.recordings.empty() || c.recordings.front()->producing) return false;
     auto recording = take(c.recordings);
@@ -967,66 +277,886 @@ bool finishAudio(Context& c, Lock& lock, TaskOutcome outcome) {
     c.deliveringAudio = false;
     return true;
 }
+
+class FakeSystemCap final : public ISystemCap {
+    Context& c;
+
+public:
+    explicit FakeSystemCap(Context& context) noexcept : c(context) {}
+
+    Result<StoragePaths> storagePaths() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        return c.paths;
+    }
+    std::int64_t steadyNowNs() override { Lock lock(c.mutex); return c.steady; }
+    std::int64_t wallNowMs() override { Lock lock(c.mutex); return c.wall; }
+    void log(LogLevel, std::string_view message) override { Lock lock(c.mutex); c.logs.emplace_back(message); }
+    std::string gameVersion() override { Lock lock(c.mutex); return c.version; }
+    std::int32_t protocolVersion() override { Lock lock(c.mutex); return c.inputs.protocolVersion; }
+    std::string platformName() override { Lock lock(c.mutex); return c.platform; }
+    std::string activeLocale() override { Lock lock(c.mutex); return c.locale; }
+    bool isTouchPrimary() override { Lock lock(c.mutex); return c.touch; }
+    Result<std::optional<std::string>> readPreference(PreferenceFile file) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        auto it = c.preferences.find(file);
+        return it == c.preferences.end() ? std::nullopt : std::optional{it->second};
+    }
+    Status writePreference(PreferenceFile file, std::string_view utf8) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.preferences[file] = utf8;
+        return okStatus();
+    }
+    Result<std::vector<ResourcePackEntry>> activeResourcePacks() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.resourcePacks)) return *e;
+        return c.mounted ? *c.mounted : c.inputs.packs;
+    }
+    Result<ResourcePackMountReport> mountResourcePacks(std::span<ResourcePackEntry const> packs) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.resourcePacks)) return *e;
+        ResourcePackMountReport report{c.mountFailures.empty(), {}, c.mountFailures};
+        if (report.allMounted) {
+            c.mounted.emplace(packs.begin(), packs.end());
+            for (auto const& p : packs) report.mountedIds.push_back(p.uuid);
+            refresh(c, lock);
+        }
+        return report;
+    }
+    Status unmountResourcePacks() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.mounted.reset();
+        refresh(c, lock);
+        return okStatus();
+    }
+};
+
+class FakeClientSessionCap final : public IClientSessionCap {
+    Context& c;
+
+public:
+    explicit FakeClientSessionCap(Context& context) noexcept : c(context) {}
+
+    Status setSimulationMode(SimulationMode const& mode) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, mode.exportTimeline ? &c.caps.exportClock : nullptr)) return *e;
+        if (!std::isfinite(mode.timeScale) || mode.timeScale <= 0 || (!mode.gateClientTicks && mode.grantTick))
+            return c.error(ErrorCode::InvalidArgument, __func__, "invalid simulation mode");
+        c.replay.simulation = mode;
+        return okStatus();
+    }
+    Result<Ticket> postToGameThread(WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> done) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;
+        if (!task) return c.error(ErrorCode::InvalidArgument, __func__, "missing task");
+        return enqueue(c, lock, {g, std::move(task), std::move(done)});
+    }
+    CapabilityBits capabilityBits() noexcept override {
+        Lock lock(c.mutex);
+        return capabilityBitsOf(c.caps);
+    }
+    CapabilitySnapshot capabilities() override { Lock lock(c.mutex); return c.caps; }
+    SessionState sessionState() override { Lock lock(c.mutex); return c.session; }
+};
+
+class FakeWorldSessionCap final : public IWorldSessionCap {
+    Context& c;
+
+public:
+    explicit FakeWorldSessionCap(Context& context) noexcept : c(context) {}
+
+    Result<bool> isWorldReady(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        return c.session.worldReady;
+    }
+    Result<DimensionProfile> readDimensionProfile(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        if (auto it = c.inputs.profiles.find(g.dimensionId); it != c.inputs.profiles.end()) return it->second;
+        DimensionProfile profile;
+        profile.dimensionId = g.dimensionId;
+        return profile;
+    }
+    Result<std::optional<std::string>> readDimensionDefinitions(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.readDimensionDefinitions, g)) return *e;
+        return c.inputs.dimensionDefinitions;
+    }
+    Status installDimensionDefinition(WorldGuard g, DimensionProfile const& profile) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.installDimensionDefinition, g)) return *e;
+        c.replay.installed.push_back(profile);
+        c.inputs.profiles[profile.dimensionId] = profile;
+        return okStatus();
+    }
+    Status registerDimension(WorldGuard g, DimensionProfile const& profile) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.registerDimension, g)) return *e;
+        c.replay.registered.push_back(profile);
+        c.inputs.profiles[profile.dimensionId] = profile;
+        return okStatus();
+    }
+    Status launchReplayWorld(LaunchWorldRequest const& request) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
+        if (request.usePersistentChunks && (!c.codec || !c.caps.persistentChunks.available))
+            return c.error(ErrorCode::Unavailable, __func__, "persistent chunks unavailable");
+        c.replay.launchRequest = request;
+        c.launch = {NativeProgress::Pending, request.levelId, {}};
+        c.session.leaveDone = false;
+        return okStatus();
+    }
+    Result<LaunchStatus> launchStatus() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        return c.launch;
+    }
+    Status leaveReplayWorld(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        SessionState next;
+        next.guard = {g.generation, g.sessionId + 1, 0};
+        next.leaveDone = true;
+        next.clientAvailable = c.session.clientAvailable;
+        c.changeSession(std::move(next));
+        c.launch = {};
+        c.dimension = {};
+        return okStatus();
+    }
+    Status changeDimension(WorldGuard g, DimensionChangeRequest const& request) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.dimensionChange, g)) return *e;
+        c.replay.dimensionRequest = request;
+        c.dimension = {NativeProgress::Pending, g.sessionId, request.targetDimensionId, false, {}};
+        return okStatus();
+    }
+    Result<DimensionStatus> dimensionStatus() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        return c.dimension;
+    }
+    Status deleteReplayWorld(std::string_view levelId) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
+        if (levelId.empty()) return c.error(ErrorCode::InvalidArgument, __func__, "missing level id");
+        if (c.session.inWorld && c.session.levelId == levelId) return c.error(ErrorCode::Busy, __func__, "active level");
+        c.replay.deletedLevels.emplace_back(levelId);
+        return okStatus();
+    }
+    Status retryDimensionChangeAck(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.dimensionChange, g)) return *e;
+        c.dimension.waitingForAck = c.session.waitingForDimensionAck = false;
+        return okStatus();
+    }
+};
+
+class FakeClientPacketCap final : public IClientPacketCap {
+    Context& c;
+
+public:
+    explicit FakeClientPacketCap(Context& context) noexcept : c(context) {}
+
+    Status installEvents(Events events) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (!events.tick && !events.update && !events.packet && !events.sessionChanged && !events.capabilitiesChanged
+            && !events.dimensionPending && !events.localViewSample && !events.memorySound)
+            return c.error(ErrorCode::InvalidArgument, __func__, "missing events");
+        if (c.events) return c.error(ErrorCode::Busy, __func__, "events already installed");
+        c.events = std::make_shared<Events>(std::move(events));
+        return okStatus();
+    }
+    Status uninstallEvents() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (c.depths.contains(std::this_thread::get_id())) return c.error(ErrorCode::WrongThread, __func__, "inside callback");
+        auto detached = std::move(c.events);
+        c.mode = PacketCaptureMode::Off;
+        while (!c.tasks.empty()) finishTask(c, lock, TaskOutcome::Shutdown);
+        if (c.inFlight) {
+            auto error = c.error(ErrorCode::Busy, __func__, "callbacks active");
+            lock.unlock();
+            return error;
+        }
+        c.replay.simulation = {};
+        c.replay.view = {};
+        c.presented = false;
+        c.replay.leases.clear();
+        lock.unlock();
+        return okStatus();
+    }
+    Status setPacketCaptureMode(PacketCaptureMode mode) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, mode == PacketCaptureMode::Off ? nullptr : &c.caps.packetCapture)) return *e;
+        c.mode = mode;
+        return okStatus();
+    }
+    LocalPlayerRemapResult remapLocalPlayerPacket(
+        std::uint16_t id, std::string_view payload, LocalPlayerRemapSpec const& spec,
+        std::optional<std::uint32_t> mode
+    ) override {
+        namespace P = core::protocol::PacketIds;
+        using Status = LocalPlayerRemapStatus;
+        auto toGameStatus = [](core::protocol::LocalPlayerRemapStatus s) {
+            using S = core::protocol::LocalPlayerRemapStatus;
+            switch (s) {
+            case S::NotApplicable: return Status::NotApplicable;
+            case S::SourceUnresolved: return Status::SourceUnresolved;
+            case S::NotMatched: return Status::NotMatched;
+            case S::Remapped: return Status::Remapped;
+            case S::Unsupported: return Status::Unsupported;
+            case S::Failed: return Status::Failed;
+            }
+            return Status::Failed;
+        };
+        Lock lock(c.mutex);
+        auto handler = c.inputs.nativeRemap;
+        lock.unlock(); // A test handler may call back into the context.
+        if (handler) {
+            core::protocol::LocalPlayerRemapSpec const protoSpec{
+                spec.sourceUniqueId,
+                spec.sourceRuntimeId,
+                spec.sourceUuid,
+                spec.targetUniqueId,
+                spec.targetRuntimeId,
+                spec.targetUuid,
+            };
+            auto result = handler(id, payload, protoSpec, mode);
+            return {toGameStatus(result.status), std::move(result.payload)};
+        }
+
+        // Only the recording fixtures below are supported. Complex native packets require a handler.
+        core::format::ByteBuffer in(payload), out;
+        if (id == P::PlayerSkin) {
+            if (payload.size() <= 16) return {Status::Failed, {}};
+            if (!spec.sourceUuid) return {Status::SourceUnresolved, {}};
+            if (std::memcmp(payload.data(), spec.sourceUuid->data(), 16) != 0) return {Status::NotMatched, {}};
+            out.write(spec.targetUuid.data(), 16);
+            in.mReadPointer = 16;
+        } else if (id == P::PlayerList) {
+            std::vector<core::protocol::PlayerListEntrySummary> entries;
+            if (!core::protocol::parsePlayerListEntries(payload, entries)) return {Status::Failed, {}};
+            if (entries.size() != 1) return {Status::Unsupported, {}};
+            auto const& entry = entries.front();
+            if (entry.isRemove && !spec.sourceUuid) return {Status::SourceUnresolved, {}};
+            if (entry.uuid != spec.sourceUuid && (entry.isRemove || entry.uniqueId != spec.sourceUniqueId))
+                return {Status::NotMatched, {}};
+            bool const flat = entry.isRemove ? payload.size() == 18 : payload.front() == 0;
+            if (flat) ++in.mReadPointer;
+            auto count = in.getUnsignedVarInt();
+            if (!count || count.value() != 1) return {Status::Unsupported, {}};
+            if (!flat) in.mReadPointer += 2;
+            out.write(payload.data(), in.mReadPointer);
+            out.write(spec.targetUuid.data(), 16);
+            in.mReadPointer += 16;
+            if (!entry.isRemove) {
+                if (!in.getVarInt64()) return {Status::Failed, {}};
+                out.writeVarInt64(spec.targetUniqueId);
+            }
+        } else if (id == P::StartGame) {
+            auto start = core::protocol::parseStartGameIdentity(payload);
+            if (!start || !in.getVarInt64() || !in.getUnsignedVarInt64()) return {Status::Failed, {}};
+            bool const unique = start->entityUniqueId == spec.sourceUniqueId;
+            bool const runtime = start->runtimeId == spec.sourceRuntimeId;
+            if (!unique && !runtime) return {Status::NotMatched, {}};
+            out.writeVarInt64(unique ? spec.targetUniqueId : start->entityUniqueId);
+            out.writeUnsignedVarInt64(runtime ? spec.targetRuntimeId : start->runtimeId);
+        } else if (id == P::AddPlayer) {
+            auto header = core::protocol::parseAddPlayerHeader(payload);
+            if (!header) return {Status::Failed, {}};
+            // WorldCapture uses encodeMinimalAddPlayer for remote actors with no links.
+            in.mReadPointer = 16;
+            if (!in.getString(256) || !in.getUnsignedVarInt64() || !in.getString(256)) return {Status::Failed, {}};
+            in.mReadPointer += 9 * sizeof(float) + 8; // pose, velocity and empty held item
+            auto type = in.getVarInt();
+            if (!type) return {Status::Failed, {}};
+            in.mReadPointer += 3; // empty metadata and property lists
+            auto unique = in.getUnsignedInt64();
+            if (!unique) return {Status::Failed, {}};
+            core::protocol::MinimalAddPlayerSpec player{
+                header->uuid, header->name, header->runtimeId, static_cast<int64_t>(unique.value()),
+                header->x, header->y, header->z, header->pitch, header->yaw, header->headYaw, type.value()
+            };
+            if (core::protocol::encodeMinimalAddPlayer(player) != payload) return {Status::Unsupported, {}};
+            if (player.uuid != spec.sourceUuid && player.runtimeId != spec.sourceRuntimeId && player.uniqueId != spec.sourceUniqueId)
+                return {Status::NotMatched, {}};
+            player.uuid = spec.targetUuid;
+            player.runtimeId = spec.targetRuntimeId;
+            player.uniqueId = spec.targetUniqueId;
+            return {Status::Remapped, core::protocol::encodeMinimalAddPlayer(player)};
+        } else {
+            return {Status::Unsupported, {}};
+        }
+        out.mBuffer.append(payload.substr(in.mReadPointer));
+        return {Status::Remapped, std::move(out.mBuffer)};
+    }
+};
+
+class FakeWorldPacketCap final : public IWorldPacketCap {
+    Context& c;
+
+public:
+    explicit FakeWorldPacketCap(Context& context) noexcept : c(context) {}
+
+    void setReplayDefaultGameType(std::int32_t gameType) noexcept override {
+        Lock lock(c.mutex);
+        c.replay.replayDefaultGameType = gameType;
+    }
+    Status applyPacket(WorldGuard g, std::uint16_t id, std::string_view payload) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.packetReplay, g)) return *e;
+        c.actions.packets.push_back({id, std::string(payload), g});
+        return okStatus();
+    }
+};
+
+class FakeActorAccessCap final : public IActorAccessCap {
+    Context& c;
+
+public:
+    explicit FakeActorAccessCap(Context& context) noexcept : c(context) {}
+
+    void setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept override {
+        Lock lock(c.mutex);
+        c.entityPoseSampler = sampler;
+    }
+    Result<world::ActorCaptureBatch> captureActorStates(WorldGuard g, world::ActorCaptureOptions const& options) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        if (auto e = c.check("enumerateActors", &c.caps.worldSnapshot, g)) return *e;
+        world::ActorCaptureBatch out;
+        std::set<std::pair<std::int64_t, std::uint64_t>> known;
+        std::set<std::int64_t>  seenUniqueIds;
+        std::set<std::uint64_t> seenRuntimeIds;
+        for (auto key : options.knownActors) known.emplace(key.uniqueId, key.runtimeId);
+        auto const exclude = options.excludeActor;
+        auto add = [&](ActorState const& a) -> std::optional<Error> {
+            if (a.dimensionId != g.dimensionId) return {};
+            if ((exclude.uniqueId || exclude.runtimeId)
+                && (a.uniqueId == exclude.uniqueId || a.runtimeId == exclude.runtimeId)) return {};
+            if (seenUniqueIds.contains(a.uniqueId) || seenRuntimeIds.contains(a.runtimeId)) return {};
+            seenUniqueIds.insert(a.uniqueId);
+            seenRuntimeIds.insert(a.runtimeId);
+            if (auto e = c.check("readActorState", &c.caps.worldSnapshot, g)) return e;
+            auto& state = out.actors.emplace_back(a);
+            if (known.contains({a.uniqueId, a.runtimeId}) || options.unknownDetail == ActorDetail::Pose)
+                state.spawnPacket.reset();
+            return {};
+        };
+        if (c.inputs.localActor) {
+            if (auto e = add(*c.inputs.localActor)) return *e;
+        }
+        for (auto const& a : c.inputs.actors) {
+            if (auto e = add(a)) return *e;
+        }
+        if (options.includeLocalActor) {
+            if (auto e = c.check("readLocalActor", &c.caps.worldSnapshot, g)) return *e;
+            out.localActor = actor(c, {c.session.localActorId, c.session.localRuntimeId}, options.localDetail);
+        }
+        return out;
+    }
+    Result<std::optional<ActorState>> readLocalActor(WorldGuard g, ActorDetail detail) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        return actor(c, {c.session.localActorId, c.session.localRuntimeId}, detail);
+    }
+    Result<std::vector<ActorKey>> enumerateActors(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        std::vector<ActorKey> keys;
+        std::set<std::int64_t> seen;
+        auto add = [&](ActorState const& a) {
+            if (a.dimensionId == g.dimensionId && seen.insert(a.uniqueId).second) keys.push_back({a.uniqueId, a.runtimeId});
+        };
+        if (c.inputs.localActor) add(*c.inputs.localActor);
+        for (auto const& a : c.inputs.actors) add(a);
+        return keys;
+    }
+    Result<std::optional<ActorState>> readActorState(WorldGuard g, ActorKey key, ActorDetail detail) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        return actor(c, key, detail);
+    }
+    Result<std::vector<Packet>> readInventoryAndHud(WorldGuard g, ActorKey key) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.inventoryAndHud, g)) return *e;
+        auto it = c.inputs.inventoryByRuntimeId.find(key.runtimeId);
+        if (it == c.inputs.inventoryByRuntimeId.end()) return std::vector<Packet>{};
+        return it->second;
+    }
+    Result<std::string> serializeItemRegistry(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.serializeItemRegistry, g)) return *e;
+        return c.inputs.itemRegistry;
+    }
+    Status applyEntityMoveSample(WorldGuard g, core::format::EntityMoveSample const& move) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.entityInterpolation, g)) return *e;
+        c.actions.moves.push_back(move);
+        auto update = [&](ActorState& a) {
+            if (a.dimensionId != g.dimensionId || a.uniqueId != move.actorUniqueId) return;
+            a.position = {move.x, move.y, move.z};
+            a.yaw = move.yaw;
+            a.pitch = move.pitch;
+            a.headYaw = move.headYaw;
+            a.bodyYaw = move.bodyYaw;
+            a.onGround = move.onGround;
+        };
+        if (c.inputs.localActor) update(*c.inputs.localActor);
+        for (auto& a : c.inputs.actors) update(a);
+        return okStatus();
+    }
+    Status resetEntityInterpolation(WorldGuard g, std::uint64_t id) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.entityInterpolation, g)) return *e;
+        c.actions.interpolationResets.push_back(id);
+        return okStatus();
+    }
+    Status holdItemUseBetweenTicks(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;
+        return okStatus();
+    }
+};
+
+class FakeTerrainAccessCap final : public ITerrainAccessCap {
+    Context& c;
+
+public:
+    explicit FakeTerrainAccessCap(Context& context) noexcept : c(context) {}
+
+    Result<WorldSample> sampleWorld(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        return c.inputs.world;
+    }
+    Result<BlockPickResult> pickBlock(WorldGuard g, Vec3 start, Vec3 end) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.blockRaycast, g)) return *e;
+        c.actions.picks.emplace_back(start, end);
+        return std::exchange(c.nextPick, {});
+    }
+    Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard g, ColumnKey center, std::int32_t radius) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        if (radius < 0) return c.error(ErrorCode::InvalidArgument, __func__, "negative radius");
+        std::vector<ColumnKey> result;
+        for (auto const& [key, column] : c.inputs.columns) {
+            if (column.state.loaded && std::abs(std::int64_t(key.first) - center.first) <= radius
+                && std::abs(std::int64_t(key.second) - center.second) <= radius) result.push_back(key);
+        }
+        return result;
+    }
+    Result<ColumnState> readColumnState(WorldGuard g, ColumnKey key) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.readColumnState, g)) return *e;
+        auto it = c.inputs.columns.find(key);
+        return it == c.inputs.columns.end() ? ColumnState{} : it->second.state;
+    }
+    Result<SerializedColumn> serializeColumn(WorldGuard g, ColumnKey key, bool persistent) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
+        auto it = c.inputs.columns.find(key);
+        if (it == c.inputs.columns.end() || !it->second.state.ready()) return c.error(ErrorCode::Unavailable, __func__, "column not ready");
+        auto column = it->second.data;
+        if (!persistent || !c.codec || !c.caps.persistentChunks.available) column.persistentChunk.clear();
+        return column;
+    }
+    Status applyLevelChunk(WorldGuard g, std::string_view payload) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
+        c.actions.levelChunks.emplace_back(payload);
+        return okStatus();
+    }
+    Status applySubChunk(WorldGuard g, std::string_view payload) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
+        c.actions.subChunks.emplace_back(payload);
+        return okStatus();
+    }
+    Status notifySubChunkLoaded(WorldGuard g, ColumnKey key, std::int8_t y) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
+        c.actions.loaded.emplace_back(key, y);
+        c.inputs.columns[key].state.loaded = true;
+        return okStatus();
+    }
+    Status markChunkDirty(WorldGuard g, ColumnKey key) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
+        c.actions.dirty.push_back(key);
+        return okStatus();
+    }
+    Result<ColumnLease> retainColumn(WorldGuard g, ColumnKey key) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.columnRetention, g)) return *e;
+        ColumnLease lease{c.issue(), g, key};
+        c.replay.leases.emplace(lease.id.sequence, lease);
+        return lease;
+    }
+    Status releaseColumn(ColumnLease const& lease) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (lease.id.generation != c.generation || !lease.id.sequence || lease.id.sequence > c.sequence)
+            return c.error(ErrorCode::InvalidArgument, __func__, "unknown lease");
+        auto it = c.replay.leases.find(lease.id.sequence);
+        if (it == c.replay.leases.end()) return okStatus();
+        if (it->second.guard != lease.guard || it->second.key != lease.key)
+            return c.error(ErrorCode::InvalidArgument, __func__, "lease mismatch");
+        c.replay.leases.erase(it);
+        return okStatus();
+    }
+};
+
+class FakePersistentWorldCap final : public IPersistentWorldCap {
+    Context& c;
+
+public:
+    explicit FakePersistentWorldCap(Context& context) noexcept : c(context) {}
+
+    Result<PersistentUpdates> readPersistentUpdates(WorldGuard g, std::uint16_t id, std::string_view payload) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.packetCodec, g)) return *e;
+        auto it = c.inputs.updatesByPacket.find({id, std::string(payload)});
+        return it == c.inputs.updatesByPacket.end() ? c.inputs.persistentUpdates : it->second;
+    }
+    Status applyPersistentBlockUpdates(WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.persistentBlocks, g)) return *e;
+        c.actions.blocks.insert(c.actions.blocks.end(), updates.begin(), updates.end());
+        return okStatus();
+    }
+    Status applyPersistentItemUpdate(WorldGuard g, core::format::PersistentItemUpdateEntry const& update) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.persistentItems, g)) return *e;
+        c.actions.items.push_back(update);
+        return okStatus();
+    }
+};
+
+class FakeCameraPresentationCap final : public ICameraPresentationCap {
+    Context& c;
+
+public:
+    explicit FakeCameraPresentationCap(Context& context) noexcept : c(context) {}
+
+    Status applyPresentation(WorldGuard g, Presentation const& presentation) override {
+        Lock lock(c.mutex);
+        auto const& cam = presentation.camera;
+        if (auto e = c.check(__func__, cam.pose ? &c.caps.observerPose : nullptr, g)) return *e;
+        if (cam.clearMode > ClearCameraMode::RestoreAndCancel)
+            return c.error(ErrorCode::InvalidArgument, __func__, "invalid camera clear mode");
+        c.replay.view = presentation;
+        c.session.replayPreview = presentation.visibility.screenPreview;
+        c.presented = true;
+        if (cam.mode == CameraMode::NativeFree) {
+            c.replay.lastClearCameraMode = cam.clearMode;
+            c.replay.clearCameraModeHistory.push_back(cam.clearMode);
+            if (cam.clearMode == ClearCameraMode::RestoreAndCancel) {
+                // Detach all matching moves before any completion can re-enter the queue.
+                std::vector<std::function<void(TaskOutcome)>> cancelled;
+                for (auto it = c.tasks.begin(); it != c.tasks.end();) {
+                    if (it->serverObserver && it->guard == g) {
+                        cancelled.push_back(std::move(it->done));
+                        it = c.tasks.erase(it);
+                    } else ++it;
+                }
+                for (auto& done : cancelled) c.dispatch(lock, [&] { done(TaskOutcome::Cancelled); });
+            }
+        }
+        return okStatus();
+    }
+    Result<PlayerPose> readPlayerPose(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        if (c.inputs.playerPose) return *c.inputs.playerPose;
+        if (c.livePose) {
+            auto const& p = *c.livePose;
+            return PlayerPose{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.fov, p.valid};
+        }
+        if (c.inputs.localActor) {
+            auto const& a = *c.inputs.localActor;
+            return PlayerPose{a.position.x, a.position.y, a.position.z, a.yaw, a.pitch, 70.f, true, true, true, false, true, a.onGround};
+        }
+        return PlayerPose{};
+    }
+    Result<RenderedCamera> readRenderedCamera(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        if (c.inputs.camera) return *c.inputs.camera;
+        if (c.livePose) return RenderedCamera{*c.livePose, {}, false, 0};
+        return c.error(ErrorCode::Unavailable, __func__, "no rendered frame");
+    }
+    Result<float> readRenderedFov(WorldGuard g, std::uint64_t frameIndex) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, nullptr, g)) return *e;
+        if (!c.inputs.camera && c.livePose && !frameIndex) return c.livePose->fov;
+        if (!c.inputs.camera || frameIndex != c.inputs.camera->frameIndex)
+            return c.error(ErrorCode::Unavailable, __func__, "frame unavailable");
+        return c.inputs.camera->pose.fov;
+    }
+    Status setObserverFeet(WorldGuard g, core::model::Vec3 feet, float yaw, float pitch) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.observerPose, g)) return *e;
+        c.replay.observer = CameraPose{feet, yaw, pitch, 0, 70, true};
+        c.inputs.world.observerFeet = feet;
+        return okStatus();
+    }
+    Result<Ticket> setServerObserverFeet(WorldGuard g, core::model::Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.serverObserverFeet, g)) return *e;
+        if (!done) return c.error(ErrorCode::InvalidArgument, __func__, "missing completion");
+        auto run = [&c = c, g, feet, yaw, pitch] {
+            Lock inner(c.mutex);
+            if (c.session.guard == g) c.replay.serverObserver = CameraPose{feet, yaw, pitch, 0, 70, true};
+        };
+        auto finish = [done = std::move(done), version = c.version](TaskOutcome outcome) {
+            if (outcome == TaskOutcome::Executed) return done(okStatus());
+            auto code = outcome == TaskOutcome::Evicted ? ErrorCode::Evicted : ErrorCode::Cancelled;
+            done(makeError(code, version, "setServerObserverFeet", "server move cancelled"));
+        };
+        return enqueue(c, lock, {g, std::move(run), std::move(finish), true});
+    }
+    Status resetMovementCorrection(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.observerPose, g)) return *e;
+        return okStatus();
+    }
+    Status setInputAuthority(InputAuthorityState const& input) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.input = input;
+        return okStatus();
+    }
+    Status clearParticles(WorldGuard g) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.hideParticles, g)) return *e;
+        return okStatus();
+    }
+};
+
+class FakeRenderCap final : public IRenderCap {
+    Context& c;
+
+public:
+    explicit FakeRenderCap(Context& context) noexcept : c(context) {}
+
+    Result<SurfaceMetrics> surfaceMetrics() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        return c.metrics();
+    }
+    Result<Ticket> requestFrameCapture(WorldGuard g, FrameCaptureRequest const& r, std::function<void(FrameCaptureReceipt)> done) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.frameCapture, g)) return *e;
+        bool exporting = r.purpose == CapturePurpose::Export;
+        if (!(exporting ? c.exportEnabled : c.thumbnailEnabled)) return c.error(ErrorCode::Unavailable, __func__, "capture disabled");
+        if (!done || r.ptsDenominator <= 0 || bool(r.targetWidth) != bool(r.targetHeight) || r.targetWidth > 16384 || r.targetHeight > 16384)
+            return c.error(ErrorCode::InvalidArgument, __func__, "invalid capture request");
+        if (exporting && (!c.offline || c.renderGuard != g)) return c.error(ErrorCode::Unavailable, __func__, "offline render inactive");
+        if (c.closingRender || (exporting && c.captures.size() >= c.offline->capacity)) return c.error(ErrorCode::Busy, __func__, "capture busy");
+        auto ticket = c.issue();
+        c.actions.captures.push_back(r);
+        c.captures.push_back({ticket, g, r, std::move(done)});
+        while (c.captures.size() > c.maxCaptures) finishFrame(c, lock, take(c.captures), ErrorCode::Evicted);
+        return ticket;
+    }
+    Status beginOfflineRender(WorldGuard g, OfflineRenderSettings const& settings) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.offlineRender, g)) return *e;
+        if (c.offline || c.closingRender) return c.error(ErrorCode::Busy, __func__, "offline render active");
+        if (!settings.capacity || !settings.sampleCount || bool(settings.width) != bool(settings.height)
+            || (!settings.width && settings.sampleCount != 1) || std::uint64_t(settings.width) * settings.sampleCount > 16384
+            || std::uint64_t(settings.height) * settings.sampleCount > 16384)
+            return c.error(ErrorCode::InvalidArgument, __func__, "invalid render settings");
+        c.renderGuard = g;
+        c.offline = settings;
+        return okStatus();
+    }
+    Result<Ticket> renderSample(WorldGuard g, RenderSample const& s, std::function<void(RenderReceipt)> done) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.offlineRender, g)) return *e;
+        if (!c.offline || g != c.renderGuard) return c.error(ErrorCode::Unavailable, __func__, "offline render inactive");
+        if (c.closingRender || !c.renders.empty()) return c.error(ErrorCode::Busy, __func__, "render busy");
+        if (!done || !s.replayTime.isValid() || !s.clientTime.isValid() || !std::isfinite(s.deltaTicks) || s.deltaTicks < 0
+            || s.wholeTicks < 0 || bool(s.capture) != (s.pass == RenderPass::Capture))
+            return c.error(ErrorCode::InvalidArgument, __func__, "invalid render sample");
+        if (s.capture) {
+            auto it = std::ranges::find(c.captures, *s.capture, &Capture::ticket);
+            if (it == c.captures.end() || it->guard != g || it->request.frameIndex != s.frameIndex || it->request.purpose != CapturePurpose::Export)
+                return c.error(ErrorCode::InvalidArgument, __func__, "capture mismatch");
+        }
+        auto ticket = c.issue();
+        c.clock = static_cast<double>(s.clientTime.value());
+        c.actions.renders.push_back(s);
+        c.renders.push_back({ticket, g, s, std::move(done)});
+        if (c.render.autoComplete) finishRender(c, lock, ErrorCode::None);
+        return ticket;
+    }
+    Status endOfflineRender() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (c.closingRender) return c.error(ErrorCode::Busy, __func__, "already closing");
+        closeRender(c, lock, false);
+        return okStatus();
+    }
+    Status releaseRenderResources() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (c.closingRender) return c.error(ErrorCode::Busy, __func__, "already closing");
+        closeRender(c, lock, true);
+        return okStatus();
+    }
+};
+
+class FakeAudioCap final : public IAudioCap {
+    Context& c;
+
+public:
+    explicit FakeAudioCap(Context& context) noexcept : c(context) {}
+
+    Status setListener(AudioListenerData const& listener) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, listener.valid ? &c.caps.nativeSpatialAudio : nullptr)) return *e;
+        c.replay.listener = listener;
+        return okStatus();
+    }
+    Status playMemorySound(MemorySoundPlayRequest const& sound) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.memoryAudio)) return *e;
+        if (sound.bytes.empty() && !c.replay.memorySoundCache.contains(sound.contentHash))
+            return c.error(ErrorCode::Unavailable, __func__, "uncached sound");
+        if (!sound.bytes.empty()) c.replay.memorySoundCache[sound.contentHash] = sound.bytes;
+        c.actions.sounds.push_back(sound);
+        return okStatus();
+    }
+    Result<Ticket> startCapture(std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.fmodCapture)) return *e;
+        if (c.active) return c.error(ErrorCode::Busy, __func__, "capture active");
+        if (!chunk || !done) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
+        auto ticket = c.issue();
+        c.active = std::make_shared<Recording>(Recording{ticket, std::move(chunk), std::move(done)});
+        c.recordings.push_back(c.active);
+        return ticket;
+    }
+    Status stopCapture() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.active.reset();
+        return okStatus();
+    }
+    Status setMasterGain(std::optional<float> gain) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (gain && (!std::isfinite(*gain) || *gain < 0)) return c.error(ErrorCode::InvalidArgument, __func__, "invalid gain");
+        c.gain = gain;
+        return okStatus();
+    }
+    Status drainReceipts() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (c.deliveringAudio) return c.error(ErrorCode::Busy, __func__, "receipt in progress");
+        while (!c.recordings.empty()) {
+            if (c.active || !finishAudio(c, lock, TaskOutcome::Executed)) return c.error(ErrorCode::Busy, __func__, "capture active");
+        }
+        return okStatus();
+    }
+    Status releaseAudioResources() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        if (c.deliveringAudio || !c.recordings.empty()) return c.error(ErrorCode::Busy, __func__, "pending audio receipts");
+        c.gain.reset();
+        c.replay.listener = {};
+        c.replay.memorySoundCache.clear();
+        return okStatus();
+    }
+};
+
+class FakePlatformHost final : public game::IPlatformHost {
+    Context& mContext;
+    FakeSystemCap mSystemCap{mContext};
+    FakeClientSessionCap mClientSessionCap{mContext};
+    FakeWorldSessionCap mWorldSessionCap{mContext};
+    FakeClientPacketCap mClientPacketCap{mContext};
+    FakeWorldPacketCap mWorldPacketCap{mContext};
+    FakeActorAccessCap mActorAccessCap{mContext};
+    FakeTerrainAccessCap mTerrainAccessCap{mContext};
+    FakePersistentWorldCap mPersistentWorldCap{mContext};
+    FakeCameraPresentationCap mCameraPresentationCap{mContext};
+    FakeRenderCap mRenderCap{mContext};
+    FakeAudioCap mAudioCap{mContext};
+
+public:
+    explicit FakePlatformHost(Context& context) noexcept : mContext(context) {}
+
+    Context& context() noexcept override { return mContext; }
+    Context const& context() const noexcept override { return mContext; }
+    ISystemCap& system() noexcept override { return mSystemCap; }
+    IClientSessionCap& clientSession() noexcept override { return mClientSessionCap; }
+    IWorldSessionCap& worldSession() noexcept override { return mWorldSessionCap; }
+    IClientPacketCap& clientPackets() noexcept override { return mClientPacketCap; }
+    IWorldPacketCap& worldPackets() noexcept override { return mWorldPacketCap; }
+    IActorAccessCap& actors() noexcept override { return mActorAccessCap; }
+    ITerrainAccessCap& terrain() noexcept override { return mTerrainAccessCap; }
+    IPersistentWorldCap& persistentWorld() noexcept override { return mPersistentWorldCap; }
+    ICameraPresentationCap& camera() noexcept override { return mCameraPresentationCap; }
+    IRenderCap& render() noexcept override { return mRenderCap; }
+    IAudioCap& audio() noexcept override { return mAudioCap; }
+};
 } // namespace
 
-namespace audio {
-Status setListener(Context& c, AudioListenerData const& listener) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, listener.valid ? &c.caps.nativeSpatialAudio : nullptr)) return *e;
-    c.replay.listener = listener;
-    return okStatus();
+Context::Context() : platformHost(std::make_unique<FakePlatformHost>(*this)) {}
+
+IPlatformHost& host(Context& c) noexcept { return *c.platformHost; }
+ISystemCap& systemCap(Context& c) noexcept { return host(c).system(); }
+IClientSessionCap& clientSessionCap(Context& c) noexcept { return host(c).clientSession(); }
+IWorldSessionCap& worldSessionCap(Context& c) noexcept { return host(c).worldSession(); }
+IClientPacketCap& clientPacketCap(Context& c) noexcept { return host(c).clientPackets(); }
+IWorldPacketCap& worldPacketCap(Context& c) noexcept { return host(c).worldPackets(); }
+IActorAccessCap& actorAccessCap(Context& c) noexcept { return host(c).actors(); }
+ITerrainAccessCap& terrainAccessCap(Context& c) noexcept { return host(c).terrain(); }
+IPersistentWorldCap& persistentWorldCap(Context& c) noexcept { return host(c).persistentWorld(); }
+ICameraPresentationCap& cameraPresentationCap(Context& c) noexcept { return host(c).camera(); }
+IRenderCap& renderCap(Context& c) noexcept { return host(c).render(); }
+IAudioCap& audioCap(Context& c) noexcept { return host(c).audio(); }
+
+Context& activeContext() {
+    static Context context;
+    return context;
 }
-Status playMemorySound(Context& c, MemorySoundPlayRequest const& sound) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.memoryAudio)) return *e;
-    if (sound.bytes.empty() && !c.replay.memorySoundCache.contains(sound.contentHash))
-        return c.error(ErrorCode::Unavailable, __func__, "uncached sound");
-    if (!sound.bytes.empty()) c.replay.memorySoundCache[sound.contentHash] = sound.bytes;
-    c.actions.sounds.push_back(sound);
-    return okStatus();
+Context* createContext() {
+    try { return new Context; }
+    catch (std::bad_alloc const&) { return nullptr; }
 }
-Result<Ticket> startCapture(Context& c, std::function<void(AudioChunk)> chunk, std::function<void(AudioReceipt)> done) {
+namespace {
+bool tryReset(Context& c) {
     Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.fmodCapture)) return *e;
-    if (c.active) return c.error(ErrorCode::Busy, __func__, "capture active");
-    if (!chunk || !done) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
-    auto ticket = c.issue();
-    c.active = std::make_shared<Recording>(Recording{ticket, std::move(chunk), std::move(done)});
-    c.recordings.push_back(c.active);
-    return ticket;
-}
-Status stopCapture(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
+    if (c.resetting || c.depths.contains(std::this_thread::get_id())) return false;
+    c.resetting = true;
+    auto detached = std::move(c.events);
     c.active.reset();
-    return okStatus();
+    c.idle.wait(lock, [&] { return !c.inFlight; });
+    while (!c.tasks.empty()) finishTask(c, lock, TaskOutcome::Shutdown);
+    closeRender(c, lock, true);
+    while (finishAudio(c, lock, TaskOutcome::Shutdown)) {}
+    auto generation = c.generation + 1;
+    static_cast<State&>(c) = State{};
+    c.session.guard.generation = c.generation = generation;
+    lock.unlock();
+    return true;
 }
-Status setMasterGain(Context& c, std::optional<float> gain) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (gain && (!std::isfinite(*gain) || *gain < 0)) return c.error(ErrorCode::InvalidArgument, __func__, "invalid gain");
-    c.gain = gain;
-    return okStatus();
+} // namespace
+void destroyContext(Context* c) {
+    if (!c || c == &activeContext()) return;
+    if (!tryReset(*c)) return;
+    delete c;
 }
-Status drainReceipts(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (c.deliveringAudio) return c.error(ErrorCode::Busy, __func__, "receipt in progress");
-    while (!c.recordings.empty()) {
-        if (c.active || !finishAudio(c, lock, TaskOutcome::Executed)) return c.error(ErrorCode::Busy, __func__, "capture active");
-    }
-    return okStatus();
-}
-Status releaseAudioResources(Context& c) {
-    Lock lock(c.mutex);
-    if (auto e = c.check(__func__)) return *e;
-    if (c.deliveringAudio || !c.recordings.empty()) return c.error(ErrorCode::Busy, __func__, "pending audio receipts");
-    c.gain.reset();
-    c.replay.listener = {};
-    c.replay.memorySoundCache.clear();
-    return okStatus();
-}
-} // namespace audio
 
 namespace fake {
 core::protocol::NativeLocalPlayerRemapFn nativeRemap(Context& ctx) {
@@ -1059,19 +1189,7 @@ ScopedFakeContext::ScopedFakeContext() {
     if (!ctx) throw std::bad_alloc();
 }
 void reset(Context& c) {
-    Lock lock(c.mutex);
-    if (c.resetting || c.depths.contains(std::this_thread::get_id())) return;
-    c.resetting = true;
-    auto detached = std::move(c.events);
-    c.active.reset();
-    c.idle.wait(lock, [&] { return !c.inFlight; });
-    while (!c.tasks.empty()) finishTask(c, lock, TaskOutcome::Shutdown);
-    closeRender(c, lock, true);
-    while (finishAudio(c, lock, TaskOutcome::Shutdown)) {}
-    auto generation = c.generation + 1;
-    static_cast<State&>(c) = State{};
-    c.session.guard.generation = c.generation = generation;
-    lock.unlock();
+    (void)tryReset(c);
 }
 void setGameVersion(Context& c, std::string value) {
     Lock lock(c.mutex);

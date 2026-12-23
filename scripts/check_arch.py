@@ -343,12 +343,34 @@ def _strip_disabled_blocks(text: str) -> str:
     return ''.join(output)
 
 
-def _game_signatures(text: str, *, definitions: bool) -> list[str]:
+def _api_signature(result: str, name: str, params: str) -> str:
+    def canonical(value: str) -> str:
+        value = re.sub(r'\b(?:playback::)?game::|\bplayback::(?=core::)', '', value)
+        value = re.sub(r'\bworld::(?=ActorCapture(?:Options|Batch)\b)', '', value)
+        value = re.sub(r'\bstd::(?=u?int\d+_t\b)|\bcore::model::(?=Vec3\b)', '', value)
+        return re.sub(r'\s+', '', value)
+
+    # Strip optional argument names, keeping nested callback and template types intact.
+    args = []
+    depth = begin = 0
+    for i, char in enumerate(params + ','):
+        if char in '(<[':
+            depth += 1
+        elif char in ')>]':
+            depth -= 1
+        elif char == ',' and not depth:
+            arg = params[begin:i].split('=', 1)[0].strip()
+            arg = re.sub(r'(?<=[\s*&>])(?!const\b|volatile\b)[A-Za-z_]\w*$', '', arg)
+            args.append(canonical(arg))
+            begin = i + 1
+    return f"{canonical(result)} {name}({','.join(args)})"
+
+
+def _game_signatures(text: str, *, definitions: bool, inline_only: bool = False) -> list[str]:
     """Scan namespace-level signatures in the game API's value-type C++ subset."""
     text = CPP_COMMENT_OR_STR_RE.sub(' ', text.replace('\\\n', ''))
     text = _strip_disabled_blocks(text)
     text = re.sub(r"(?m)^[ \t]*#.*|'(?:\\.|[^'\\\n])'|\[\[.*?\]\]", ' ', text)
-    text = re.sub(r'\bstd::(?=u?int\d+_t\b)|\bcore::model::(?=Vec3\b)', '', text)
     signatures = []
     # None denotes a non-public scope (class, anonymous namespace, function body, etc.).
     scopes = ['']
@@ -369,7 +391,7 @@ def _game_signatures(text: str, *, definitions: bool) -> list[str]:
             continue
         if re.match(r'(?:static|static_assert|using|typedef)\b', head):
             continue
-        match = re.fullmatch(r'([^()=]+?)[\s*&]([\w:]+)\s*\((.*)\)\s*(?:noexcept\s*)?(?:try)?', head, re.S)
+        match = re.fullmatch(r'([^()=]+?)[\s*&]([\w:]+)\s*\((.*)\)\s*(noexcept)?\s*(?:try)?', head, re.S)
         if not match:
             if not definitions and scope.startswith('playback::game::'):
                 raise ValueError(f'unsupported game declaration: {head}')
@@ -377,21 +399,11 @@ def _game_signatures(text: str, *, definitions: bool) -> list[str]:
         name = scope + match[2]
         if definitions and not name.startswith('playback::game::'):
             continue
-        result = re.sub(r'\s+|\b(?:inline|extern)\b', '', head[:match.start(2)])
-        # Strip optional argument names, keeping nested callback and template types intact.
-        args = []
-        depth = begin = 0
-        for i, char in enumerate(match[3] + ','):
-            if char in '(<[':
-                depth += 1
-            elif char in ')>]':
-                depth -= 1
-            elif char == ',' and not depth:
-                arg = match[3][begin:i].split('=', 1)[0].strip()
-                arg = re.sub(r'(?<=[\s*&>])(?!const\b|volatile\b)[A-Za-z_]\w*$', '', arg)
-                args.append(re.sub(r'\s+', '', arg))
-                begin = i + 1
-        signatures.append(f"{result} {name}({','.join(args)})")
+        result = head[:match.start(2)]
+        if inline_only and not re.search(r'\binline\b', result):
+            continue
+        result = re.sub(r'\b(?:inline|extern)\b', '', result)
+        signatures.append(_api_signature(result, name, match[3]) + (' noexcept' if match[4] else ''))
     return signatures
 
 
@@ -496,40 +508,226 @@ def check_driver_filename_parity() -> list[str]:
     return errors
 
 
-def _has_game_definition(text: str) -> bool:
+DRIVER_INTERFACES = {
+    'SystemDriver.cpp': {'ISystemCap', 'IPlatformHost'},
+    'ClientDriver.cpp': {'IClientSessionCap', 'IClientPacketCap'},
+    'ViewDriver.cpp': {'ICameraPresentationCap'},
+    'RenderDriver.cpp': {'IRenderCap'},
+    'AudioDriver.cpp': {'IAudioCap'},
+    'WorldSessionDriver.cpp': {'IWorldSessionCap'},
+    'WorldPacketDriver.cpp': {'IWorldPacketCap'},
+    'WorldActorDriver.cpp': {'IActorAccessCap'},
+    'WorldTerrainDriver.cpp': {'ITerrainAccessCap'},
+    'WorldPersistentDriver.cpp': {'IPersistentWorldCap'},
+}
+HOST_ACCESSORS = {
+    'ISystemCap': 'system', 'IClientSessionCap': 'clientSession', 'IWorldSessionCap': 'worldSession',
+    'IClientPacketCap': 'clientPackets', 'IWorldPacketCap': 'worldPackets', 'IActorAccessCap': 'actors',
+    'ITerrainAccessCap': 'terrain', 'IPersistentWorldCap': 'persistentWorld',
+    'ICameraPresentationCap': 'camera', 'IRenderCap': 'render', 'IAudioCap': 'audio',
+}
+INTERFACE_HEADERS = {
+    'System.h': {'ISystemCap'}, 'PlatformHost.h': {'IPlatformHost'},
+    'SessionCap.h': {'IClientSessionCap', 'IWorldSessionCap'},
+    'PacketBridgeCap.h': {'IClientPacketCap', 'IWorldPacketCap'},
+    'RenderAudioCap.h': {'IRenderCap', 'IAudioCap'},
+    'ActorAccessCap.h': {'IActorAccessCap'}, 'TerrainAccessCap.h': {'ITerrainAccessCap'},
+    'PersistentWorldCap.h': {'IPersistentWorldCap'}, 'CameraPresentationCap.h': {'ICameraPresentationCap'},
+}
+LIFECYCLE = {
+    'Context& playback::game::activeContext()', 'Context* playback::game::createContext()',
+    'void playback::game::destroyContext(Context*)',
+}
+INTERFACE_NAME = r'I(?:\w+Cap|PlatformHost)'
+FINAL_CLASS = re.compile(r'\b(class|struct)\s+(\w+)\s+final\s*:\s*([^;{}]+)\{')
+
+
+def _contract_code(text: str) -> str:
+    code = _strip_disabled_blocks(ABI_NON_CODE.sub(' ', text.replace('\\\n', '')))
+    return re.sub(r'(?m)^[ \t]*#.*|\[\[.*?\]\]', ' ', code)
+
+
+def _members(code: str, start: int):
+    """Yield direct member heads, skipping nested classes and function bodies."""
+    depth = 0
+    for token in re.compile(r'[{};]').finditer(code, start):
+        if token[0] == '}':
+            if not depth:
+                return
+            depth -= 1
+        elif not depth:
+            yield code[start:token.start()].strip(), token[0]
+            depth += token[0] == '{'
+        elif token[0] == '{':
+            depth += 1
+        if not depth:
+            start = token.end()
+    raise ValueError('unterminated contract class')
+
+
+def _method_signature(head: str) -> str:
+    head = re.sub(r'^(?:(?:public|private|protected)\s*:\s*|(?:inline|virtual)\s+)*', '', head)
+    match = re.fullmatch(r'([^()]+?)[\s*&](\w+)\s*\((.*)\)\s*(const\s*)?(noexcept)?\s*(?:try)?', head, re.S)
+    if not match:
+        raise ValueError(f'unsupported contract method: {head}')
+    return (_api_signature(head[:match.start(2)], match[2], match[3])
+            + (' const' if match[4] else '') + (' noexcept' if match[5] else ''))
+
+
+CAP_NAMESPACE = {
+    'ISystemCap': 'system', 'IClientSessionCap': 'client', 'IClientPacketCap': 'client',
+    'IWorldSessionCap': 'world', 'IWorldPacketCap': 'world', 'IActorAccessCap': 'world',
+    'ITerrainAccessCap': 'world', 'IPersistentWorldCap': 'world',
+    'ICameraPresentationCap': 'view', 'IRenderCap': 'render', 'IAudioCap': 'audio',
+}
+
+
+def _wrapper_signature(interface: str, method: str) -> str:
+    result, function = method.split(' ', 1)
+    name, args = function.split('(', 1)
+    separator = '' if args.startswith(')') else ','
+    return f'{result} playback::game::{CAP_NAMESPACE[interface]}::{name}(Context&{separator}{args}'
+
+
+def _interfaces(headers: dict[str, str]) -> tuple[dict[str, set[str]], set[str]]:
+    methods = {}
+    system_api = set()
+    for rel, text in headers.items():
+        code = _contract_code(text)
+        filename = pathlib.Path(rel).name
+        required = set(LIFECYCLE) if filename == 'System.h' else set()
+        wrappers = set(_game_signatures(text, definitions=True, inline_only=True))
+        for cls in re.finditer(rf'\b(class|struct)\s+({INTERFACE_NAME})\s*\{{', code):
+            name = cls[2]
+            if name in methods or name not in INTERFACE_HEADERS.get(filename, set()):
+                raise ValueError(f'{rel}: duplicate or unexpected interface {name}')
+            accessor = 'host' if name == 'IPlatformHost' else name[1].lower() + name[2:]
+            required.add(f'{name}& playback::game::{accessor}(Context&) noexcept')
+            public = cls[1] == 'struct'
+            pure = set()
+            for head, delimiter in _members(code, cls.end()):
+                access = re.match(r'(public|private|protected)\s*:', head)
+                if access:
+                    public = access[1] == 'public'
+                if '~' in head or (name == 'IPlatformHost' and delimiter == '{' and not re.search(r'\bvirtual\b', head)):
+                    continue
+                if (not public or delimiter != ';' or not re.search(r'\bvirtual\b', head)
+                        or not re.search(r'=\s*0$', head)):
+                    raise ValueError(f'{name}: expected public pure virtual method: {head}')
+                signature = _method_signature(head.rsplit('=', 1)[0].strip())
+                if signature in pure:
+                    raise ValueError(f'{name}: duplicate {signature}')
+                pure.add(signature)
+            if not pure:
+                raise ValueError(f'{name}: no pure virtual methods')
+            if name != 'IPlatformHost':
+                missing = {_wrapper_signature(name, method) for method in pure} - wrappers
+                if missing:
+                    raise ValueError(f'{rel}: {name} missing inline forwarding wrappers: {sorted(missing)}')
+            methods[name] = pure
+        declared = set(_game_signatures(text, definitions=False))
+        if required != declared:
+            raise ValueError(f'{rel}: missing declarations {sorted(required - declared)}, '
+                             f'unassigned game declarations {sorted(declared - required)}')
+        system_api.update(required)
+    missing = {*HOST_ACCESSORS, 'IPlatformHost'} - methods.keys()
+    if missing:
+        raise ValueError(f'missing interfaces: {sorted(missing)}')
+    required = {f'{cap}& {accessor}() noexcept' for cap, accessor in HOST_ACCESSORS.items()}
+    if missing := required - methods['IPlatformHost']:
+        raise ValueError(f'IPlatformHost missing accessors: {sorted(missing)}')
+    return methods, system_api
+
+
+def _out_of_line_methods(code: str, owner: str) -> list[str]:
+    signatures = []
+    qualifier = re.compile(rf'\b(?:\w+\s*::\s*)*{owner}\s*::\s*(?=\w+\s*\()')
+    for body in re.finditer(r'(?:^|(?<=[;{}]))([^;{}]+)\{', code):
+        head = body[1].strip()
+        match = qualifier.search(head)
+        if match and match.start() and '(' not in head[:match.start()] and '=' not in head:
+            signatures.append(_method_signature(head[:match.start()] + head[match.end():]))
+    return signatures
+
+
+def _driver_errors(rel: str, text: str, expected: set[str], methods: dict[str, set[str]]) -> list[str]:
+    code = _contract_code(text)
+    errors = []
+    seen = set()
+    for cls in FINAL_CLASS.finditer(code):
+        bases = set()
+        for base in cls[3].split(','):
+            if cls[1] == 'class' and not re.search(r'\bpublic\b', base):
+                continue
+            if re.search(r'\b(?:private|protected)\b', base):
+                continue
+            if match := re.search(rf'\b({INTERFACE_NAME})\s*$', base):
+                bases.add(match[1])
+        if not bases:
+            continue
+        overrides = set()
+        definitions = _out_of_line_methods(code, cls[2])
+        for head, delimiter in _members(code, cls.end()):
+            if re.search(r'\boverride\b', head) and '~' not in head:
+                signature = _method_signature(re.sub(r'\b(?:override|final)\b', '', head).strip())
+                if delimiter == '{':
+                    definitions.append(signature)
+                if signature in overrides or definitions.count(signature) > 1:
+                    errors.append(f'{rel}: duplicate override {cls[2]}::{signature}')
+                if signature in definitions:
+                    overrides.add(signature)
+        for base in sorted(bases):
+            if base not in expected or base in seen:
+                errors.append(f'{rel}: unexpected or duplicate final subclass of {base}')
+            seen.add(base)
+            for missing in sorted(methods.get(base, set()) - overrides):
+                errors.append(f'{rel}: {cls[2]} missing override definition for {base}: {missing}')
+    for base in sorted(expected - seen):
+        errors.append(f'{rel}: missing final subclass of {base}')
+    return [f'[parity-contract] {error}' for error in errors]
+
+
+def _has_game_definition(text: str, *, header: bool = False) -> bool:
     code = ABI_NON_CODE.sub(' ', text.replace('\\\n', ''))
     code = re.sub(r'(?m)^[ \t]*#.*|\[\[.*?\]\]', ' ', code)
+    subclasses = re.finditer(r'\b(?:class|struct)\s+\w+(?:\s+final)?\s*:(?!:)\s*([^;{}]+)\{', code)
+    if any(re.search(rf'\b{INTERFACE_NAME}\b', cls[1]) for cls in subclasses):
+        return True
     # Track namespace boundaries so a forward declaration cannot absorb a later body.
-    in_game = [False]
+    scopes = ['']
     start = 0
     for token in re.finditer(r'[{};]', code):
         head = code[start:token.start()].strip()
         start = token.end()
         if token[0] == '}':
-            if len(in_game) > 1:
-                in_game.pop()
+            if len(scopes) > 1:
+                scopes.pop()
         elif token[0] == '{':
             ns = re.fullmatch(r'(?:inline\s+)?namespace\s+([\w:\s]+)', head)
-            in_game.append(in_game[-1] or bool(ns and re.match(r'(?:playback\s*::\s*)?game\b', ns[1])))
+            scopes.append(scopes[-1] + (re.sub(r'\s+', '', ns[1]) + '::' if ns else ''))
             if ns or '(' not in head or re.match(r'(?:if|for|while|switch|catch)\b', head):
                 continue
             # Match the function name, not a qualified type or a call in a condition.
-            qualifier = '' if in_game[-1] else r'(?:playback\s*::\s*)?game\s*::\s*'
-            prefix = r'(?:[^()=]*\bdecltype\s*\([^)]*\)\s*|[^()=]*)'
-            if re.fullmatch(prefix + r'\b' + qualifier + r'(?:\w+\s*::\s*)*\w+\s*\(.*\)\s*'
-                            r'(?:noexcept\s*)?(?:->\s*[^;{}]+)?(?:try)?', head, re.S):
-                return True
+            qualifier = '' if re.search(r'\bgame::', scopes[-1]) else r'(?:playback\s*::\s*)?game\s*::\s*'
+            prefix = r'(?:[^()=]*\bdecltype\s*\([^)]*\)\s*|[^()=]*?)'
+            match = re.fullmatch(prefix + r'\b(' + qualifier + r'(?:\w+\s*::\s*)*\w+)\s*\(.*\)\s*'
+                                 r'(?:noexcept\s*)?(?:->\s*[^;{}]+)?(?:try)?', head, re.S)
+            if match:
+                name = scopes[-1] + re.sub(r'\s+', '', match[1])
+                if not header or re.search(r'\bgame::(?:(?:system|client|world|view|render|audio)::|'
+                                           r'(?:activeContext|createContext|destroyContext|host|\w+Cap)$)', name):
+                    return True
     return False
 
 
 def check_no_game_defs_in_mc(errors: list[str]) -> None:
-    mc_impl_exts = {'.cpp', '.cc', '.cxx', '.c++'}
     for platform in ('windows', 'android'):
         directory = ROOT / 'src/playback/platform' / platform / 'mc'
         for path in sorted(directory.rglob('*')):
-            if path.suffix.lower() not in mc_impl_exts or not path.is_file():
+            if path.suffix.lower() not in CPP_FILES or not path.is_file():
                 continue
-            if _has_game_definition(path.read_text(encoding='utf-8-sig')):
+            implementation = path.suffix == '.C' or path.suffix.lower() in CPP_IMPLEMENTATIONS
+            if _has_game_definition(path.read_text(encoding='utf-8-sig'), header=not implementation):
                 errors.append(f'[game-drivers] {path.relative_to(ROOT).as_posix()}: move game definitions to drivers/')
 
 
@@ -546,7 +744,6 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         minimum = contract['min_public_game_functions']
         if type(minimum) is not int or minimum < 1:
             raise ValueError('min_public_game_functions must be a positive integer')
-        public_game_funcs = set()
         if type(contract['schema_version']) is not int or contract['schema_version'] != 1:
             raise ValueError('expected schema_version 1')
         conditional = _check_anchor_policy(contract['android_anchor_policy'])
@@ -555,12 +752,15 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
         covered_caps = set()
         covered_drivers = set()
-        declarations = {}
+        headers = {}
         for rel in sorted(caps | {f'src/playback/game/{h}' for h in GAME_HEADERS}):
             path = ROOT / rel
             if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
                 raise ValueError(f'missing or invalid game header {rel}')
-            declarations[rel] = set(_game_signatures(path.read_text(encoding='utf-8-sig'), definitions=False))
+            headers[rel] = path.read_text(encoding='utf-8-sig')
+        methods, system_api = _interfaces(headers)
+        fake = 'tests/fakes/FakeGame.cpp'
+        errors.extend(_driver_errors(fake, (ROOT / fake).read_text(encoding='utf-8-sig'), set(methods), methods))
 
         # Index every registered source once, keeping one path per definition occurrence.
         definitions = {platform: {} for platform in platforms}
@@ -569,7 +769,11 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 path = ROOT / rel
                 if not path.is_file() or path.is_symlink():
                     raise ValueError(f'missing or invalid mod.{platform} source {rel}')
-                for signature in _game_signatures(path.read_text(encoding='utf-8-sig'), definitions=True):
+                text = path.read_text(encoding='utf-8-sig')
+                expected = DRIVER_INTERFACES.get(path.name, set()) if path.parent.name == 'drivers' else set()
+                if expected or 'final' in text:
+                    errors.extend(_driver_errors(rel, text, expected, methods))
+                for signature in _game_signatures(text, definitions=True):
                     definitions[platform].setdefault(signature, []).append(rel)
 
         for name, domain in domains.items():
@@ -589,18 +793,7 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 if selected != expected:
                     raise ValueError(f'{name}.cap_headers must match domain capabilities: {sorted(expected)}')
                 covered_caps.update(selected)
-            namespace = f'playback::game::{name}'
-            declared = {sig for rel in selected for sig in declarations[rel]
-                        if sig.split(' ', 1)[1].split('(', 1)[0].rpartition('::')[0] == namespace}
-            if name == 'system':
-                # Context lifetime is implemented by SystemDriver.cpp directly in playback::game.
-                declared.update(declarations[domain['header']] & {
-                    'Context& playback::game::activeContext()', 'Context* playback::game::createContext()',
-                    'void playback::game::destroyContext(Context*)',
-                })
-            if not declared:
-                raise ValueError(f'no game API declarations for {name} in {sorted(selected)}')
-            public_game_funcs.update(declared)
+            expected_files = {file for file in DRIVER_INTERFACES if file.lower().startswith(name)}
             domain_basenames: dict[str, set[str]] = {}
             for platform in platforms:
                 value = domain[f'{platform}_impl']
@@ -618,7 +811,11 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                         raise ValueError(f'{label} requires implementation under {platform}/drivers/: {impl}')
                     basenames.add(path.relative_to(drivers).as_posix())
                 domain_basenames[platform] = basenames
-                for signature in sorted(declared):
+                if basenames != expected_files:
+                    errors.append(f'[parity-contract] {label}: expected {sorted(expected_files)}, got {sorted(basenames)}')
+                if name != 'system':
+                    continue
+                for signature in sorted(system_api):
                     owners = definitions[platform].get(signature, [])
                     if len(owners) > 1:
                         errors.append(f'[parity-contract] {label}: duplicate definition of {signature} '
@@ -643,11 +840,9 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         for rel in sorted(caps - covered_caps):
             if rel.endswith('Cap.h'):
                 errors.append(f'[parity-contract] uncovered capability header: {rel}')
-        for signature in sorted(set().union(*declarations.values()) - public_game_funcs):
-            errors.append(f'[parity-contract] unassigned game declaration: {signature}')
-
-        if len(public_game_funcs) < minimum:
-            errors.append(f'[parity-contract] found {len(public_game_funcs)} public game functions; minimum is {minimum}')
+        count = len(LIFECYCLE) + sum(len(methods[cap]) for cap in HOST_ACCESSORS)
+        if count < minimum:
+            errors.append(f'[parity-contract] found {count} public game functions; minimum is {minimum}')
 
         optional_features = contract['platform_optional_features']
         if not isinstance(optional_features, dict) or not optional_features:

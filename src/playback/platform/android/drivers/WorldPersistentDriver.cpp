@@ -190,7 +190,28 @@ std::string saveEquipment(Context& c, WorldGuard g, Runtime& rt, void* level, Up
 }
 } // namespace
 
-Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
+} // namespace playback::game::world
+
+namespace playback::platform::android::drivers {
+using namespace game;
+using namespace game::world;
+using namespace game::world::internal;
+
+class AndroidWorldPersistentDriver final : public game::IPersistentWorldCap {
+    game::Context& mContext;
+
+public:
+    explicit AndroidWorldPersistentDriver(game::Context& c) : mContext(c) {}
+
+    Result<PersistentUpdates> readPersistentUpdates(WorldGuard, std::uint16_t id, std::string_view payload) override;
+    Status applyPersistentBlockUpdates(WorldGuard, std::span<core::format::PersistentBlockUpdateEntry const>) override;
+    Status applyPersistentItemUpdate(WorldGuard, core::format::PersistentItemUpdateEntry const&) override;
+};
+
+Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
+    WorldGuard g, std::uint16_t id, std::string_view payload
+) try {
+    auto& c = mContext;
     return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime& rt) -> Result<PersistentUpdates> {
         bool const hand = id == ids::PlayerEquipment;
         bool const equipment = hand || id == ids::MobArmorEquipment;
@@ -266,12 +287,11 @@ Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16
 } catch (...) {
     return failed("readPersistentUpdates");
 }
-Status applyPersistentBlockUpdates(
-    Context&                                                  c,
+Status AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
     WorldGuard                                                g,
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) {
-    return onGameThread(c, "applyPersistentBlockUpdates", g, [&](Runtime& rt) -> Status {
+    return onGameThread(mContext, "applyPersistentBlockUpdates", g, [&](Runtime& rt) -> Status {
         if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
         core::format::PersistentBlockUpdates batch{
             g.dimensionId,
@@ -283,10 +303,15 @@ Status applyPersistentBlockUpdates(
         );
     });
 }
-Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::PersistentItemUpdateEntry const& entry) {
-    return onGameThread(c, "applyPersistentItemUpdate", g, [&](Runtime& rt) {
+Status AndroidWorldPersistentDriver::applyPersistentItemUpdate(
+    WorldGuard g, core::format::PersistentItemUpdateEntry const& entry
+) {
+    return onGameThread(mContext, "applyPersistentItemUpdate", g, [&](Runtime& rt) {
         return applied(rt.applyPersistentItemUpdateOnGameThread(entry), "applyPersistentItemUpdate");
     });
 }
 
-} // namespace playback::game::world
+std::unique_ptr<game::IPersistentWorldCap> makeWorldPersistentDriver(game::Context& c) {
+    return std::make_unique<AndroidWorldPersistentDriver>(c);
+}
+} // namespace playback::platform::android::drivers

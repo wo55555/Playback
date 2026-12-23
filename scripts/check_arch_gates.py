@@ -28,8 +28,10 @@ STUB_DIAGNOSTIC = re.compile(
 )
 CPP_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])*\'', re.DOTALL)
 STUB_BODY = re.compile(
-    r'\{\s*return\b\s*(?P<expr>(?P<noop>false|\{\s*\}|std\s*::\s*nullopt)\s*|'
-    r'[^;?]*?\b(?:Unavailable|NotImplemented|Unsupported|unavailable)\b[^;?]*);\s*\}'
+    r'\{\s*(?P<discard>(?:(?:\(\s*void\s*\)\s*\w+|static_cast\s*<\s*void\s*>\s*\(\s*\w+\s*\))\s*;\s*)*)'
+    r'(?:return\b\s*(?P<expr>(?P<noop>false|true|0|\{\s*\}|std\s*::\s*nullopt|'
+    r'(?:\w+\s*::\s*)*Status\s*::\s*ok\s*\(\s*\))\s*|'
+    r'[^;?]*?\b(?:Unavailable|NotImplemented|Unsupported|unavailable)\b[^;?]*);\s*)?\}'
 )
 
 
@@ -73,14 +75,30 @@ def android_stub_errors(path: Path, text: str) -> list[str]:
         return ' ' * len(token[0])
 
     code = CPP_TOKEN.sub(mask, text)
+    in_drivers = path.is_relative_to(PLATFORM / 'android/drivers')
     for body in STUB_BODY.finditer(code):
         # Inspect the declaration before the opening brace, excluding guarded blocks.
         start = max(code.rfind(c, 0, body.start()) for c in ';{}') + 1
         declaration = code[start:body.start()].strip()
+        if in_drivers:
+            declaration = re.sub(r'(?m)^\s*#\s*(?:if|elif|else|endif)\b.*', '', declaration).strip()
         if '(' not in declaration or re.search(r'\b(?:if|else|switch|for|while|catch)\b', declaration):
             continue
+        if body['expr'] is None:
+            # Empty initializers, constructors and destructors are not driver operations.
+            if not in_drivers or not re.search(
+                r'\b\w+\s*\((?:[^();{}]|\([^();{}]*\))*\)\s*(?:(?:const|noexcept|override|final)\s*)*$', declaration
+            ) or re.search(r'~\s*\w+\s*\(|\)\s*(?:noexcept\s*)?:(?!:)', declaration):
+                continue
+        if body['noop'] == 'true' and not body['discard']:
+            # Touch is the primary input on this platform.
+            if (path == PLATFORM / 'android/drivers/SystemDriver.cpp'
+                    and declaration == 'bool AndroidSystemDriver::isTouchPrimary()'
+                    and namespace_path(code, body.start()) == ['playback', 'game', '']):
+                continue
         if body['noop']:
-            if not (re.search(r'\bgame\s*::\s*(?:\w+\s*::\s*)*\w+\s*\(', declaration)
+            if not (in_drivers
+                    or re.search(r'\bgame\s*::\s*(?:\w+\s*::\s*)*\w+\s*\(', declaration)
                     or in_game_namespace(code, body.start())):
                 continue
             # Memory events lack emitter coordinates; playback uses recorder-relative gain.
@@ -91,9 +109,9 @@ def android_stub_errors(path: Path, text: str) -> list[str]:
                 continue
         # This shared error factory forwards the caller's primitive and reason.
         if (path == PLATFORM / 'android/mc/Context.h' and re.search(r'\bError\s+unavailable\s*\(', declaration)
-                and re.sub(r'\s+', '', body['expr']) == 'failure(ErrorCode::Unavailable,std::move(primitive),std::move(reason))'):
+                and re.sub(r'\s+', '', body['expr'] or '') == 'failure(ErrorCode::Unavailable,std::move(primitive),std::move(reason))'):
             continue
-        report(body.start(), 'unconditional stub return')
+        report(body.start(), 'unconditional stub return' if body['expr'] else 'empty driver method')
     return errors
 
 

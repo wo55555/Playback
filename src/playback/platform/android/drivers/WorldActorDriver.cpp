@@ -1,9 +1,30 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 
-namespace playback::game::world {
-using namespace internal;
+namespace playback::platform::android::drivers {
+using namespace game;
+using namespace game::world;
+using namespace game::world::internal;
 
-Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) {
+class AndroidWorldActorDriver final : public game::IActorAccessCap {
+    game::Context& mContext;
+
+public:
+    explicit AndroidWorldActorDriver(game::Context& c) : mContext(c) {}
+
+    void setEntityPoseSampler(core::replay::EntityPoseSampler) noexcept override;
+    Result<world::ActorCaptureBatch> captureActorStates(WorldGuard, world::ActorCaptureOptions const&) override;
+    Result<std::optional<ActorState>> readLocalActor(WorldGuard, ActorDetail) override;
+    Result<std::vector<ActorKey>> enumerateActors(WorldGuard) override;
+    Result<std::optional<ActorState>> readActorState(WorldGuard, ActorKey, ActorDetail) override;
+    Result<std::vector<Packet>> readInventoryAndHud(WorldGuard, ActorKey) override;
+    Result<std::string> serializeItemRegistry(WorldGuard) override;
+    Status applyEntityMoveSample(WorldGuard, core::format::EntityMoveSample const&) override;
+    Status resetEntityInterpolation(WorldGuard, std::uint64_t runtimeId) override;
+    Status holdItemUseBetweenTicks(WorldGuard) override;
+};
+
+Result<std::string> AndroidWorldActorDriver::serializeItemRegistry(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread<std::string>(c, "serializeItemRegistry", g, [&](Runtime& rt) -> Result<std::string> {
         auto const& a     = rt.anchors();
         auto        level = liveLevel(g);
@@ -54,7 +75,8 @@ Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) {
     });
 }
 
-Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
+Result<std::vector<ActorKey>> AndroidWorldActorDriver::enumerateActors(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread<std::vector<ActorKey>>(
         c,
         "enumerateActors",
@@ -69,6 +91,10 @@ Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
     );
 }
 
+} // namespace playback::platform::android::drivers
+
+namespace playback::game::world {
+using namespace internal;
 namespace {
 template <class T> bool snapshotField(void const* base, int32_t offset, T& out) {
     return isSanePtr(base) && offset >= 0
@@ -112,7 +138,11 @@ Status buildSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& 
 }
 } // namespace
 
-Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) {
+} // namespace playback::game::world
+
+namespace playback::platform::android::drivers {
+Result<ActorCaptureBatch> AndroidWorldActorDriver::captureActorStates(WorldGuard g, ActorCaptureOptions const& options) {
+    auto& c = mContext;
     constexpr auto operation = "captureActorStates";
     return onGameThread<ActorCaptureBatch>(c, operation, g, [&](Runtime& rt) -> Result<ActorCaptureBatch> {
         if (!rt.hasActorEnumerationBinding()) return unavailable(operation);
@@ -184,7 +214,8 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
     });
 }
 
-Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey key, ActorDetail detail) {
+Result<std::optional<ActorState>> AndroidWorldActorDriver::readActorState(WorldGuard g, ActorKey key, ActorDetail detail) {
+    auto& c = mContext;
     return onGameThread<std::optional<ActorState>>(
         c,
         "readActorState",
@@ -208,14 +239,16 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
         }
     );
 }
-Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, ActorDetail detail) {
+Result<std::optional<ActorState>> AndroidWorldActorDriver::readLocalActor(WorldGuard g, ActorDetail detail) {
+    auto& c = mContext;
     auto state = client::sessionState(c);
     if (!state.localIdentityTrusted) return unavailable("readLocalActor", "Untrusted identity");
-    return readActorState(c, g, {state.localActorId, state.localRuntimeId}, detail);
+    return readActorState(g, {state.localActorId, state.localRuntimeId}, detail);
 }
-Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey key) {
+Result<std::vector<Packet>> AndroidWorldActorDriver::readInventoryAndHud(WorldGuard g, ActorKey key) {
+    auto& c = mContext;
     return onGameThread<std::vector<Packet>>(c, "readInventoryAndHud", g, [&](Runtime& rt) -> Result<std::vector<Packet>> {
-        auto actor = readActorState(c, g, key, ActorDetail::Pose);
+        auto actor = readActorState(g, key, ActorDetail::Pose);
         if (auto e = errorOf(actor)) return *e;
         if (!std::get<0>(actor) || !std::get<0>(actor)->isPlayer) return invalid("readInventoryAndHud");
         std::vector<Packet> packets;
@@ -263,7 +296,9 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     });
 }
 
-namespace internal {
+} // namespace playback::platform::android::drivers
+
+namespace playback::game::world::internal {
 namespace {
 // Equipment carries network IDs. Resolve names once per world, never retain a native registry or actor pointer.
 auto const& itemNames(Context& c, WorldGuard g) {
@@ -807,25 +842,30 @@ bool appendLiveHud(
         return false;
     }
 }
-} // namespace internal
+} // namespace playback::game::world::internal
 
-void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+namespace playback::platform::android::drivers {
+void AndroidWorldActorDriver::setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept {
+    auto& c = mContext;
     std::lock_guard lock(c.mutex);
     c.entityPoseSampler = sampler;
 }
 
-Status applyEntityMoveSample(Context& c, WorldGuard g, core::format::EntityMoveSample const& move) {
+Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format::EntityMoveSample const& move) {
+    auto& c = mContext;
     return onGameThread(c, "applyEntityMoveSample", g, [&](Runtime& rt) -> Status {
         if (!core::protocol::isValidMoveSample(move)) return invalid("applyEntityMoveSample");
         return applied(rt.applyEntityMoveSampleOnGameThread(move), "applyEntityMoveSample");
     });
 }
-Status resetEntityInterpolation(Context& c, WorldGuard g, uint64_t id) {
+Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint64_t id) {
+    auto& c = mContext;
     return onGameThread(c, "resetEntityInterpolation", g, [&](Runtime& rt) {
         return applied(rt.resetEntityInterpolationOnGameThread(id), "resetEntityInterpolation");
     });
 }
-Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
+Status AndroidWorldActorDriver::holdItemUseBetweenTicks(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread(c, "holdItemUseBetweenTicks", g, [&](Runtime& rt) -> Status {
         auto const& a = rt.anchors();
         auto level = liveLevel(g);
@@ -881,4 +921,7 @@ Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
     });
 }
 
-} // namespace playback::game::world
+std::unique_ptr<game::IActorAccessCap> makeWorldActorDriver(game::Context& c) {
+    return std::make_unique<AndroidWorldActorDriver>(c);
+}
+} // namespace playback::platform::android::drivers

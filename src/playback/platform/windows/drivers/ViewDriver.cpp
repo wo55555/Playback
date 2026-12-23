@@ -393,8 +393,27 @@ bool ownsPointer(Context& c, uint32_t id, float x, float y, bool down, bool rele
 }
 } // namespace native
 namespace view {
+namespace {
 using namespace native;
-Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
+
+class WindowsViewDriver final : public game::ICameraPresentationCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsViewDriver(game::Context& context) : mContext(context) {}
+    Status applyPresentation(WorldGuard, Presentation const&) override;
+    Result<PlayerPose> readPlayerPose(WorldGuard) override;
+    Result<RenderedCamera> readRenderedCamera(WorldGuard) override;
+    Result<float> readRenderedFov(WorldGuard, uint64_t) override;
+    Status setObserverFeet(WorldGuard, Vec3, float, float) override;
+    Result<Ticket> setServerObserverFeet(WorldGuard, Vec3, float, float, std::function<void(Status)>) override;
+    Status resetMovementCorrection(WorldGuard) override;
+    Status setInputAuthority(InputAuthorityState const&) override;
+    Status clearParticles(WorldGuard) override;
+};
+
+Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     auto const& cam    = s.camera;
     auto const& v      = s.visibility;
@@ -546,11 +565,12 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
     } catch (...) {
         c.presentation.store(next);
         restorePresentation(c);
-        if (previous) (void)applyPresentation(c, g, *previous);
+        if (previous) (void)applyPresentation(g, *previous);
         return failed(__func__);
     }
 }
-Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
+Result<PlayerPose> WindowsViewDriver::readPlayerPose(WorldGuard g) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     auto* p   = local();
     auto  pos = p->getPosition();
@@ -571,7 +591,8 @@ Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
         p->isOnGround()
     };
 }
-Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
+Result<RenderedCamera> WindowsViewDriver::readRenderedCamera(WorldGuard g) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     auto pose = editor::graphics::currentRendererCameraState();
     if (!pose) pose = visuals::captureClientCamera();
@@ -587,15 +608,17 @@ Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
     if (local()->isSleeping() && !result.foreignCamera) result.sleepingView = result.pose;
     return result;
 }
-Result<float> readRenderedFov(Context& c, WorldGuard g, uint64_t index) {
+Result<float> WindowsViewDriver::readRenderedFov(WorldGuard g, uint64_t index) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (index != c.frameIndex) return busy(__func__);
     if (c.renderedFov) return *c.renderedFov;
-    auto r = readRenderedCamera(c, g);
+    auto r = readRenderedCamera(g);
     if (auto* e = errorOf(r)) return *e;
     return std::get<RenderedCamera>(r).pose.fov;
 }
-Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch) {
+Status WindowsViewDriver::setObserverFeet(WorldGuard g, Vec3 feet, float yaw, float pitch) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
     c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -617,17 +640,21 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
     context.removeComponent<MovementWasCorrectedComponent>();
     return okStatus();
 }
-Result<Ticket>
-setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) {
+Result<Ticket> WindowsViewDriver::setServerObserverFeet(
+    WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done
+) {
+    auto& c = mContext;
     auto const expectedGen = c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done), expectedGen);
 }
-Status resetMovementCorrection(Context& c, WorldGuard g) {
+Status WindowsViewDriver::resetMovementCorrection(WorldGuard g) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     local()->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
     return okStatus();
 }
-Status setInputAuthority(Context& c, InputAuthorityState const& s) {
+Status WindowsViewDriver::setInputAuthority(InputAuthorityState const& s) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     auto valid = [](ScreenRect const& r) {
         return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.width) && std::isfinite(r.height)
@@ -641,7 +668,8 @@ Status setInputAuthority(Context& c, InputAuthorityState const& s) {
     if (!s.focused) c.ownedPointers.clear();
     return okStatus();
 }
-Status clearParticles(Context& c, WorldGuard g) {
+Status WindowsViewDriver::clearParticles(WorldGuard g) {
+    auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     auto* renderer = clientInstance()->getLevelRenderer();
     if (!renderer) return unavailable(__func__);
@@ -654,5 +682,12 @@ Status clearParticles(Context& c, WorldGuard g) {
         }(*particles);
     return okStatus();
 }
+} // namespace
 } // namespace view
 } // namespace playback::game
+
+namespace playback::platform::windows::drivers {
+std::unique_ptr<game::ICameraPresentationCap> makeViewDriver(game::Context& c) {
+    return std::make_unique<game::view::WindowsViewDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

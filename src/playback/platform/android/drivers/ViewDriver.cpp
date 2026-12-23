@@ -884,7 +884,25 @@ void retryPendingPresentation(Context& c) {
 }
 
 namespace view {
-Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
+namespace {
+class AndroidViewDriver final : public game::ICameraPresentationCap {
+    Context& mContext;
+
+public:
+    explicit AndroidViewDriver(Context& c) noexcept : mContext(c) {}
+    Status applyPresentation(WorldGuard, Presentation const&) override;
+    Result<PlayerPose> readPlayerPose(WorldGuard) override;
+    Result<RenderedCamera> readRenderedCamera(WorldGuard) override;
+    Result<float> readRenderedFov(WorldGuard, std::uint64_t) override;
+    Status setObserverFeet(WorldGuard, Vec3, float, float) override;
+    Result<Ticket> setServerObserverFeet(WorldGuard, Vec3, float, float, std::function<void(Status)>) override;
+    Status resetMovementCorrection(WorldGuard) override;
+    Status setInputAuthority(InputAuthorityState const&) override;
+    Status clearParticles(WorldGuard) override;
+};
+
+Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p) {
+    auto& c = mContext;
     if (p.camera.clearMode > ClearCameraMode::RestoreAndCancel) return invalid(__func__);
     return onGameThread(c, "applyPresentation", g, [&](Runtime& rt) -> Status {
         auto const& camera = p.camera;
@@ -1069,7 +1087,8 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         return okStatus();
     });
 }
-Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
+Result<PlayerPose> AndroidViewDriver::readPlayerPose(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread<PlayerPose>(c, "readPlayerPose", g, [](Runtime& rt) -> Result<PlayerPose> {
         auto v = rt.readLivePose();
         if (!v.valid && !v.hasPosition && !v.hasRotation) return unavailable("readPlayerPose");
@@ -1089,7 +1108,8 @@ Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
         };
     });
 }
-Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
+Result<RenderedCamera> AndroidViewDriver::readRenderedCamera(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread<RenderedCamera>(c, "readRenderedCamera", g, [](Runtime& rt) -> Result<RenderedCamera> {
         auto& overlay = platform::android::AndroidEglOverlay::instance();
         auto  frame   = overlay.frameCount();
@@ -1104,14 +1124,15 @@ Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
         };
     });
 }
-Result<float> readRenderedFov(Context& c, WorldGuard g, uint64_t frame) {
-    auto v = readRenderedCamera(c, g);
+Result<float> AndroidViewDriver::readRenderedFov(WorldGuard g, uint64_t frame) {
+    auto v = readRenderedCamera(g);
     if (auto e = errorOf(v)) return *e;
     auto& camera = std::get<0>(v);
     if (camera.frameIndex != frame) return failure(ErrorCode::Busy, "readRenderedFov", "Frame expired");
     return camera.pose.fov;
 }
-Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch) {
+Status AndroidViewDriver::setObserverFeet(WorldGuard g, Vec3 feet, float yaw, float pitch) {
+    auto& c = mContext;
     return onGameThread(c, "setObserverFeet", g, [&](Runtime& rt) -> Status {
         using namespace platform::android::detail;
         if (!positionValid(feet, yaw, pitch)) return invalid("setObserverFeet");
@@ -1128,8 +1149,10 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
         return okStatus();
     });
 }
-Result<Ticket>
-setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) {
+Result<Ticket> AndroidViewDriver::setServerObserverFeet(
+    WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done
+) {
+    auto& c = mContext;
     return onGameThread<Ticket>(c, "setServerObserverFeet", g, [&](Runtime& rt) -> Result<Ticket> {
         if (!done || !positionValid(feet, yaw, pitch)) return invalid("setServerObserverFeet");
         if (!rt.canChangeDimension()) return unavailable("setServerObserverFeet");
@@ -1188,13 +1211,15 @@ setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitc
         return id;
     });
 }
-Status resetMovementCorrection(Context& c, WorldGuard g) {
+Status AndroidViewDriver::resetMovementCorrection(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread(c, "resetMovementCorrection", g, [](Runtime& rt) -> Status {
         if (!rt.resetMovementCorrection()) return unavailable("resetMovementCorrection");
         return okStatus();
     });
 }
-Status setInputAuthority(Context& c, InputAuthorityState const& state) {
+Status AndroidViewDriver::setInputAuthority(InputAuthorityState const& state) {
+    auto& c = mContext;
     return onGameThread(c, "setInputAuthority", {}, [&](Runtime&) -> Status {
         auto& bridge = platform::android::AndroidInputBridge::instance();
         if (!bridge.isInstalled()) return unavailable("setInputAuthority");
@@ -1217,12 +1242,20 @@ Status setInputAuthority(Context& c, InputAuthorityState const& state) {
         return okStatus();
     });
 }
-Status clearParticles(Context& c, WorldGuard g) {
+Status AndroidViewDriver::clearParticles(WorldGuard g) {
+    auto& c = mContext;
     return onGameThread(c, "clearParticles", g, [](Runtime& rt) -> Status {
         if (!rt.clearReplayParticlesOnGameThread())
             return unavailable("clearParticles", "Level renderer or particle clear unavailable");
         return okStatus();
     });
 }
+} // namespace
 } // namespace view
 } // namespace playback::game
+
+namespace playback::platform::android::drivers {
+std::unique_ptr<game::ICameraPresentationCap> makeViewDriver(game::Context& c) {
+    return std::make_unique<game::view::AndroidViewDriver>(c);
+}
+} // namespace playback::platform::android::drivers

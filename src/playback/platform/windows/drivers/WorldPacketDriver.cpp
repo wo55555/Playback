@@ -1,4 +1,5 @@
 #include "WorldInternal.h"
+#include "playback/game/caps/PacketBridgeCap.h"
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
@@ -226,6 +227,8 @@ void restoreReplayMap(Level& level, Map& map, bool afterDispatch) {
 }
 } // namespace
 
+namespace {
+namespace packet {
 void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
     // WorldDriver calls this on archive open, StartGame, lifecycle reset and session release.
     std::lock_guard lock(skinCacheMutex);
@@ -311,5 +314,27 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     return failed(__func__);
 }
 
+} // namespace packet
+} // namespace
 #undef WORLD_GUARD
 } // namespace playback::game::world
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldPacketDriver final : public game::IWorldPacketCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsWorldPacketDriver(game::Context& c) : mContext(c) {}
+
+    void setReplayDefaultGameType(std::int32_t gameType) noexcept override {
+        game::world::packet::setReplayDefaultGameType(mContext, gameType);
+    }
+    game::Status applyPacket(game::WorldGuard guard, std::uint16_t id, std::string_view payload) override {
+        return game::world::packet::applyPacket(mContext, guard, id, payload);
+    }
+};
+
+std::unique_ptr<game::IWorldPacketCap> makeWorldPacketDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldPacketDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

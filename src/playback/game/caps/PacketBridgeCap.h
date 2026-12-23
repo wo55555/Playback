@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace playback::game {
 enum class PacketDirection : std::uint8_t { Inbound, Outbound };
@@ -61,21 +62,37 @@ struct LocalPlayerRemapResult {
     LocalPlayerRemapStatus status{LocalPlayerRemapStatus::NotMatched};
     std::string            payload;
 };
+
+class IClientPacketCap {
+public:
+    virtual ~IClientPacketCap() = default;
+    [[nodiscard]] virtual Status installEvents(Events) = 0;
+    [[nodiscard]] virtual Status uninstallEvents() = 0;
+    [[nodiscard]] virtual Status setPacketCaptureMode(PacketCaptureMode) = 0;
+    [[nodiscard]] virtual LocalPlayerRemapResult remapLocalPlayerPacket(
+        std::uint16_t packetId, std::string_view payload, LocalPlayerRemapSpec const& spec,
+        std::optional<std::uint32_t> serializationMode = std::nullopt
+    ) = 0;
+};
+[[nodiscard]] IClientPacketCap& clientPacketCap(Context&) noexcept;
+
+class IWorldPacketCap {
+public:
+    virtual ~IWorldPacketCap() = default;
+    virtual void setReplayDefaultGameType(std::int32_t gameType) noexcept = 0;
+    [[nodiscard]] virtual Status applyPacket(WorldGuard, std::uint16_t id, std::string_view payload) = 0;
+};
+[[nodiscard]] IWorldPacketCap& worldPacketCap(Context&) noexcept;
+
 namespace client {
-[[nodiscard]] Status installEvents(Context&, Events);
-[[nodiscard]] Status uninstallEvents(Context&);
-[[nodiscard]] Status setPacketCaptureMode(Context&, PacketCaptureMode);
+[[nodiscard]] inline Status installEvents(Context& ctx, Events events) { return clientPacketCap(ctx).installEvents(std::move(events)); }
+[[nodiscard]] inline Status uninstallEvents(Context& ctx) { return clientPacketCap(ctx).uninstallEvents(); }
+[[nodiscard]] inline Status setPacketCaptureMode(Context& ctx, PacketCaptureMode mode) { return clientPacketCap(ctx).setPacketCaptureMode(mode); }
 // Core checks identity availability, serialization mode and payload before dispatch.
-[[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
-    Context&                     ctx,
-    std::uint16_t                packetId,
-    std::string_view             payload,
-    LocalPlayerRemapSpec const&  spec,
-    std::optional<std::uint32_t> serializationMode = std::nullopt
-);
+[[nodiscard]] inline LocalPlayerRemapResult remapLocalPlayerPacket(Context& ctx, std::uint16_t packetId, std::string_view payload, LocalPlayerRemapSpec const& spec, std::optional<std::uint32_t> serializationMode = std::nullopt) { return clientPacketCap(ctx).remapLocalPlayerPacket(packetId, payload, spec, serializationMode); }
 }
 namespace world {
-void setReplayDefaultGameType(Context&, std::int32_t gameType) noexcept;
-[[nodiscard]] Status applyPacket(Context&, WorldGuard, std::uint16_t id, std::string_view payload);
+inline void setReplayDefaultGameType(Context& ctx, std::int32_t gameType) noexcept { worldPacketCap(ctx).setReplayDefaultGameType(gameType); }
+[[nodiscard]] inline Status applyPacket(Context& ctx, WorldGuard guard, std::uint16_t id, std::string_view payload) { return worldPacketCap(ctx).applyPacket(guard, id, payload); }
 }
 }

@@ -1,4 +1,5 @@
 #include "WorldInternal.h"
+#include "playback/game/caps/PersistentWorldCap.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
@@ -177,6 +178,8 @@ bool putItem(Level& level, Actor* actor, core::format::PersistentItemUpdateEntry
 }
 } // namespace
 
+namespace {
+namespace persistent {
 Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
     auto type = static_cast<MinecraftPacketIds>(id);
@@ -242,5 +245,36 @@ Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::Persist
     return failed(__func__);
 }
 
+} // namespace persistent
+} // namespace
 #undef WORLD_GUARD
 } // namespace playback::game::world
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldPersistentDriver final : public game::IPersistentWorldCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsWorldPersistentDriver(game::Context& c) : mContext(c) {}
+
+    game::Result<game::PersistentUpdates> readPersistentUpdates(
+        game::WorldGuard guard, std::uint16_t id, std::string_view payload
+    ) override {
+        return game::world::persistent::readPersistentUpdates(mContext, guard, id, payload);
+    }
+    game::Status applyPersistentBlockUpdates(
+        game::WorldGuard guard, std::span<core::format::PersistentBlockUpdateEntry const> updates
+    ) override {
+        return game::world::persistent::applyPersistentBlockUpdates(mContext, guard, updates);
+    }
+    game::Status applyPersistentItemUpdate(
+        game::WorldGuard guard, core::format::PersistentItemUpdateEntry const& update
+    ) override {
+        return game::world::persistent::applyPersistentItemUpdate(mContext, guard, update);
+    }
+};
+
+std::unique_ptr<game::IPersistentWorldCap> makeWorldPersistentDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldPersistentDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

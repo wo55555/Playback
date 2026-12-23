@@ -366,8 +366,36 @@ Result<Ticket> teleportServer(
 }
 } // namespace native
 namespace client {
+namespace {
 using namespace native;
-Status installEvents(Context& c, Events events) {
+
+class WindowsClientPacketDriver final : public game::IClientPacketCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsClientPacketDriver(game::Context& context) : mContext(context) {}
+    Status installEvents(Events) override;
+    Status uninstallEvents() override;
+    Status setPacketCaptureMode(PacketCaptureMode) override;
+    LocalPlayerRemapResult remapLocalPlayerPacket(
+        std::uint16_t, std::string_view, LocalPlayerRemapSpec const&, std::optional<std::uint32_t>
+    ) override;
+};
+
+class WindowsClientSessionDriver final : public game::IClientSessionCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsClientSessionDriver(game::Context& context) : mContext(context) {}
+    Status setSimulationMode(SimulationMode const&) override;
+    Result<Ticket> postToGameThread(WorldGuard, std::function<void()>, std::function<void(TaskOutcome)>) override;
+    CapabilityBits capabilityBits() noexcept override;
+    CapabilitySnapshot capabilities() override;
+    SessionState sessionState() override;
+};
+
+Status WindowsClientPacketDriver::installEvents(Events events) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     {
         std::lock_guard l(c.mutex);
@@ -383,7 +411,8 @@ Status installEvents(Context& c, Events events) {
     c.events = std::move(slot);
     return okStatus();
 }
-Status uninstallEvents(Context& c) {
+Status WindowsClientPacketDriver::uninstallEvents() {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     std::shared_ptr<const Events> old;
     {
@@ -399,16 +428,18 @@ Status uninstallEvents(Context& c) {
     restorePresentation(c);
     c.leases.clear();
     c.itemUse.clear();
-    return setSimulationMode(c, {});
+    return client::setSimulationMode(c, {});
 }
-Status setPacketCaptureMode(Context& c, PacketCaptureMode m) {
+Status WindowsClientPacketDriver::setPacketCaptureMode(PacketCaptureMode m) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     if (m > PacketCaptureMode::ReplayRequests) return invalid(__func__);
     std::lock_guard l(c.mutex);
     c.captureMode = m;
     return okStatus();
 }
-Status setSimulationMode(Context& c, SimulationMode const& mode) {
+Status WindowsClientSessionDriver::setSimulationMode(SimulationMode const& mode) {
+    auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
     core::replay::SimulationModeTransition plan;
     {
@@ -423,8 +454,10 @@ Status setSimulationMode(Context& c, SimulationMode const& mode) {
         if (auto* p = local()) p->getLevel().setSimPaused(mode.levelPaused);
     return okStatus();
 }
-Result<Ticket>
-postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> completion) {
+Result<Ticket> WindowsClientSessionDriver::postToGameThread(
+    WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> completion
+) {
+    auto& c = mContext;
     if (!task || !completion) return invalid(__func__);
     std::lock_guard l(c.mutex);
     if (!c.events) return error(ErrorCode::Rejected, __func__, "Events detached");
@@ -434,18 +467,22 @@ postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::func
     c.tasks.push_back({g, c.session.connectionId, std::move(task), std::move(completion)});
     return ticket;
 }
-CapabilityBits capabilityBits(Context& c) noexcept {
+CapabilityBits WindowsClientSessionDriver::capabilityBits() noexcept {
+    auto& c = mContext;
     std::lock_guard l(c.mutex);
     return c.capBits;
 }
-CapabilitySnapshot capabilities(Context& c) {
+CapabilitySnapshot WindowsClientSessionDriver::capabilities() {
+    auto& c = mContext;
     std::lock_guard l(c.mutex);
     return c.caps;
 }
-SessionState sessionState(Context& c) {
+SessionState WindowsClientSessionDriver::sessionState() {
+    auto& c = mContext;
     std::lock_guard l(c.mutex);
     return c.session;
 }
+} // namespace
 } // namespace client
 } // namespace playback::game
 
@@ -460,13 +497,23 @@ game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
 } // namespace playback::platform::windows::mc::detail
 
 namespace playback::game::client {
-LocalPlayerRemapResult remapLocalPlayerPacket(
-    Context&                    ctx,
+namespace {
+LocalPlayerRemapResult WindowsClientPacketDriver::remapLocalPlayerPacket(
     std::uint16_t               packetId,
     std::string_view            payload,
     LocalPlayerRemapSpec const& spec,
     std::optional<std::uint32_t> serializationMode
 ) {
-    return platform::windows::mc::detail::remapNativeLocalPlayerPacket(ctx, packetId, payload, spec, serializationMode);
+    return platform::windows::mc::detail::remapNativeLocalPlayerPacket(mContext, packetId, payload, spec, serializationMode);
 }
+} // namespace
 } // namespace playback::game::client
+
+namespace playback::platform::windows::drivers {
+std::unique_ptr<game::IClientSessionCap> makeClientSessionDriver(game::Context& c) {
+    return std::make_unique<game::client::WindowsClientSessionDriver>(c);
+}
+std::unique_ptr<game::IClientPacketCap> makeClientPacketDriver(game::Context& c) {
+    return std::make_unique<game::client::WindowsClientPacketDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

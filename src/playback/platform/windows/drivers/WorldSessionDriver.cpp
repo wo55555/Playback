@@ -1,4 +1,5 @@
 #include "WorldInternal.h"
+#include "playback/game/caps/SessionCap.h"
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/gui/screens/models/MinecraftScreenModel.h"
 #include "mc/world/level/DaylightCycle.h"
@@ -146,6 +147,8 @@ void applyDimensionDefinitionFields(Def& def, DimensionProfile const& custom, De
 }
 } // namespace
 
+namespace {
+namespace session {
 Result<bool> isWorldReady(Context& c, WorldGuard g) {
     WORLD_GUARD();
     return client::sessionState(c).worldReady;
@@ -187,6 +190,8 @@ Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGua
 } catch (...) {
     return failed(__func__);
 }
+} // namespace session
+} // namespace
 namespace {
 template <class Manager>
 Status writeDimension(Manager& mgr, DimensionProfile const& p, bool registration) {
@@ -241,6 +246,8 @@ Status writeDimension(Manager& mgr, DimensionProfile const& p, bool registration
     } else return unavailable(__func__);
 }
 } // namespace
+namespace {
+namespace session {
 Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile const& p) {
     WORLD_GUARD();
     return writeDimension(local()->getLevel().getDimensionManager(), p, false);
@@ -345,6 +352,8 @@ Status retryDimensionChangeAck(Context& c, WorldGuard g) {
     return okStatus();
 }
 
+} // namespace session
+} // namespace
 #undef WORLD_GUARD
 } // namespace playback::game::world
 
@@ -363,3 +372,53 @@ bool dimensionBindings() {
     };
 }
 } // namespace playback::game::native
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldSessionDriver final : public game::IWorldSessionCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsWorldSessionDriver(game::Context& c) : mContext(c) {}
+
+    game::Result<bool> isWorldReady(game::WorldGuard guard) override {
+        return game::world::session::isWorldReady(mContext, guard);
+    }
+    game::Result<game::DimensionProfile> readDimensionProfile(game::WorldGuard guard) override {
+        return game::world::session::readDimensionProfile(mContext, guard);
+    }
+    game::Result<std::optional<std::string>> readDimensionDefinitions(game::WorldGuard guard) override {
+        return game::world::session::readDimensionDefinitions(mContext, guard);
+    }
+    game::Status installDimensionDefinition(game::WorldGuard guard, game::DimensionProfile const& profile) override {
+        return game::world::session::installDimensionDefinition(mContext, guard, profile);
+    }
+    game::Status registerDimension(game::WorldGuard guard, game::DimensionProfile const& profile) override {
+        return game::world::session::registerDimension(mContext, guard, profile);
+    }
+    game::Status launchReplayWorld(game::LaunchWorldRequest const& request) override {
+        return game::world::session::launchReplayWorld(mContext, request);
+    }
+    game::Result<game::LaunchStatus> launchStatus() override {
+        return game::world::session::launchStatus(mContext);
+    }
+    game::Status leaveReplayWorld(game::WorldGuard guard) override {
+        return game::world::session::leaveReplayWorld(mContext, guard);
+    }
+    game::Status changeDimension(game::WorldGuard guard, game::DimensionChangeRequest const& request) override {
+        return game::world::session::changeDimension(mContext, guard, request);
+    }
+    game::Result<game::DimensionStatus> dimensionStatus() override {
+        return game::world::session::dimensionStatus(mContext);
+    }
+    game::Status deleteReplayWorld(std::string_view levelId) override {
+        return game::world::session::deleteReplayWorld(mContext, levelId);
+    }
+    game::Status retryDimensionChangeAck(game::WorldGuard guard) override {
+        return game::world::session::retryDimensionChangeAck(mContext, guard);
+    }
+};
+
+std::unique_ptr<game::IWorldSessionCap> makeWorldSessionDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldSessionDriver>(c);
+}
+} // namespace playback::platform::windows::drivers
