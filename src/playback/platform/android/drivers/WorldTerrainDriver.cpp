@@ -49,6 +49,29 @@ Result<ColumnState> inspect(WorldGuard g, Pin const& pin) {
     }
     return ColumnState{true, true, {}};
 }
+SubChunkPresence inspectSection(Runtime& rt, void* sub) {
+    auto const& a = rt.anchors();
+    if (isCodePtrInImage(a.subChunkIsPlaceHolderVa, a))
+        return {rt.isSubChunkPlaceHolder(sub) ? SubChunkResidency::Missing : SubChunkResidency::Resident};
+
+    // The runtime's inline boolean fallback also returns true on lookup failure. Keep that case unknown here.
+    using Lookup = void const* (*)(void const*, void const*, uint8_t);
+    using Uniform = bool (*)(void*, void const*);
+    auto* block = reinterpret_cast<Lookup>(mc::stripTag(a.placeholderBlockLookupVa))(
+        reinterpret_cast<void const*>(a.placeholderBlockRegVa), reinterpret_cast<void const*>(a.placeholderBlockNameVa), 1u
+    );
+    if (!isSanePtr(block)) return {};
+    for (int i = 0; i < 2; ++i) {
+        auto* layer = readField<void*>(sub, a.subChunkBlocksOff + i * static_cast<int32_t>(sizeof(void*)));
+        if (!layer && i == 1) break;
+        if (!isSanePtr(layer)) return {};
+        auto uniform = reinterpret_cast<Uniform>(resolveInstanceVtableFn(layer, 2, 0, a));
+        if (!uniform) return {};
+        if (!uniform(layer, block)) return {SubChunkResidency::Resident};
+    }
+    return {SubChunkResidency::Missing};
+}
+
 Result<Pin> ready(Context&, WorldGuard g, ColumnKey key) {
     auto pin = fetch(g, key);
     if (auto e = errorOf(pin)) return *e;
@@ -77,6 +100,7 @@ public:
     Result<BlockPickResult> pickBlock(WorldGuard, Vec3 start, Vec3 end) override;
     Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard, ColumnKey center, std::int32_t radius) override;
     Result<ColumnState> readColumnState(WorldGuard, ColumnKey) override;
+    SubChunkPresence readSubChunkPresence(WorldGuard, ColumnKey, int8_t) override;
     Result<SerializedColumn> serializeColumn(WorldGuard, ColumnKey, bool persistent) override;
     Status applyLevelChunk(WorldGuard, std::string_view payload) override;
     Status applySubChunk(WorldGuard, std::string_view payload) override;
@@ -114,6 +138,33 @@ Result<ColumnState> AndroidWorldTerrainDriver::readColumnState(WorldGuard g, Col
         if (auto e = errorOf(pin)) return *e;
         return inspect(g, std::get<Pin>(pin));
     });
+}
+SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, ColumnKey key, int8_t y) try {
+    auto result = onGameThread<SubChunkPresence>(mContext, __func__, g, [&](Runtime& rt) -> Result<SubChunkPresence> {
+        auto pin = fetch(g, key);
+        if (auto e = errorOf(pin)) return *e;
+        auto* ptr = static_cast<uint8_t*>(std::get<Pin>(pin)->sp.ptr);
+        if (!ptr) return SubChunkPresence{SubChunkResidency::Missing, true};
+        auto const& a = rt.anchors();
+        if (!isSanePtr(ptr) || !columnStateReady(rt) || !subChunkAccessReady(a) || a.subChunkStateOff < 0)
+            return SubChunkPresence{};
+        auto loaded = [&] {
+            return __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE) == a.levelChunkStateLoadedVal;
+        };
+        if (!loaded()) return SubChunkPresence{};
+        auto* sub = rt.getLevelChunkSubChunk(ptr, y);
+        if (!sub) return SubChunkPresence{};
+        auto state = readField<int32_t>(sub, a.subChunkStateOff);
+        // SubChunkState: Normal, NeedsRequest, RequestFinished. Never inspect layers during processing.
+        if (state != 0 && state != 2 && state != 7) return SubChunkPresence{};
+        auto presence = inspectSection(rt, sub);
+        if (!loaded() || readField<int32_t>(sub, a.subChunkStateOff) != state) return SubChunkPresence{};
+        return presence;
+    });
+    if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return {};
+    return std::get<SubChunkPresence>(result);
+} catch (...) {
+    return {};
 }
 Result<ColumnLease> AndroidWorldTerrainDriver::retainColumn(WorldGuard g, ColumnKey key) {
     auto& c = mContext;

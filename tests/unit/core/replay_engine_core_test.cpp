@@ -1673,13 +1673,10 @@ TEST(PacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves) {
     EXPECT_EQ(subChunkResponses, 1u);
     std::vector<SubChunkEntryData> replyEntries;
     ASSERT_TRUE(protocol::parseSubChunkPacketEntries(subChunkReply, replyEntries));
-    ASSERT_EQ(replyEntries.size(), 2u);
+    ASSERT_EQ(replyEntries.size(), 1u);
     EXPECT_TRUE((replyEntries[0].coord == SubChunkCoord{0, 0, 4, 0}));
     EXPECT_EQ(replyEntries[0].result, 1u);
     EXPECT_EQ(replyEntries[0].serializedSubChunk, std::optional<std::string>{std::string("\x09\x00\x01\x02", 4)});
-    EXPECT_TRUE((replyEntries[1].coord == SubChunkCoord{0, 1, 4, 0}));
-    EXPECT_EQ(replyEntries[1].result, 6u);
-    EXPECT_FALSE(replyEntries[1].serializedSubChunk.has_value());
 
     ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_EQ(streamer.appliedTick(), 1);

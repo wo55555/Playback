@@ -6,12 +6,14 @@
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/game/PlatformHost.h"
+#include "playback/game/caps/TerrainAccessCap.h"
 #include "playback/keyframe/CameraRenderState.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -23,6 +25,7 @@
 #include <vector>
 
 namespace playback::core::replay {
+class ChunkInjectionQueue;
 
 // Streams externally supplied replay packets and paces two-phase Void terrain injection.
 class PacketStreamer {
@@ -77,7 +80,8 @@ public:
         std::vector<protocol::SubChunkCoord> subChunkCoords{};
     };
 
-    explicit PacketStreamer(game::IPlatformHost& host);
+    using PresenceProbe = std::function<game::SubChunkPresence(game::WorldGuard, game::ColumnKey, int8_t)>;
+    explicit PacketStreamer(game::IPlatformHost& host, PresenceProbe probe = {});
     explicit PacketStreamer(game::Context& context);
     ~PacketStreamer();
 
@@ -129,6 +133,7 @@ public:
     void supplyTerrainChunks(std::span<format::SerializedPacket const> packets);
     // Reports queue admission. Delivery is accounted per packet at dispatch time.
     bool supplyTerrainChunks(format::PersistentChunkColumn const& column);
+    void bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept;
     // Poll requests and pump directly only from the game thread. drain advances one bounded batch.
     void tickSubChunkWaves(float dtSeconds);
     void pumpOnGameThread(game::WorldGuard guard, bool canInject = true);
@@ -199,6 +204,7 @@ private:
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void queueSubChunkRequest(std::string const& rawReq);
+    void refreshMissingSections(protocol::DecodedSubChunkRequest const& request);
     void finishSubChunkResponse(QueuedPacket const& packet, bool accepted);
     bool discardUnserviceableRequest(protocol::DecodedSubChunkRequest const& request);
     void logUnmatchedSubChunkRequest(
@@ -216,6 +222,9 @@ private:
     );
 
     game::IPlatformHost&                   mHost;
+    PresenceProbe                          mPresenceProbe;
+    ChunkInjectionQueue*                   mNativeTerrain{}; // Driver-owned, game thread only.
+    game::WorldGuard                       mNativeTerrainGuard{};
     ReplayConfigPacketFilter               mConfigFilter;
     bool                                   mCrossVersionMode{false};
     bool                                   mIncludeClientBiomeUpdate{false};
@@ -234,6 +243,7 @@ private:
     std::unordered_map<protocol::SubChunkCoord, protocol::SubChunkEntryData, protocol::SubChunkCoordHash> mSubChunkIndex;
     // Guard both sets with streamerLifetimeMutex across game-thread completion and stream resets.
     std::unordered_set<protocol::SubChunkCoord, protocol::SubChunkCoordHash> mAnsweredSubChunks;
+    game::WorldGuard                                                   mAnsweredGuard{};
     decltype(mAnsweredSubChunks)                                       mPendingSubChunks;
     std::deque<protocol::DecodedSubChunkRequest>                          mQueuedSubChunkRequests;
     uint64_t                                                           mDiscardedSubChunkRequests{0};

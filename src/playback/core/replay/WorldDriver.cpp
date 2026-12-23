@@ -288,6 +288,7 @@ void WorldDriver::cancelTerrain() {
     ++mTerrainGeneration;
     auto pins     = std::exchange(mPins, {});
     mTerrainGuard = {};
+    mStreamer.bindNativeTerrain(nullptr, {});
     mChunks.cancel();
     mSnapshotTerrain.clear();
     for (auto const& [key, lease] : pins) report(mHost.terrain().releaseColumn(lease));
@@ -297,6 +298,8 @@ bool WorldDriver::enqueueTerrain(std::vector<ChunkPacket> packets) {
     auto guard = activeGuard();
     if (guard == game::WorldGuard{} || (mTerrainGuard != game::WorldGuard{} && mTerrainGuard != guard)) return false;
     mTerrainGuard = guard;
+    // The queue indexes validated native packets on admission (at endSnapshot for staged terrain).
+    mStreamer.bindNativeTerrain(&mChunks, guard);
     if (mInSnapshot) {
         for (auto& packet : packets) mSnapshotTerrain.push_back(std::move(packet));
         return true;

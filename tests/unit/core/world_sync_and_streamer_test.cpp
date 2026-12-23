@@ -1,6 +1,8 @@
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/WorldSync.h"
 #include "playback/io/ZipArchive.h"
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -321,7 +324,13 @@ TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {
 
 struct PacketStreamerTest : ::testing::Test {
     fake::ScopedFakeContext ctx;
-    PacketStreamer          stream{*ctx};
+    game::SubChunkPresence  presence{};
+    int                     probes{};
+    PacketStreamer          stream{ctx.host(), [this](game::WorldGuard g, game::ColumnKey, int8_t y) {
+        EXPECT_EQ(g, guard);
+        ++probes;
+        return y == 4 ? presence : game::SubChunkPresence{game::SubChunkResidency::Resident};
+    }};
     game::WorldGuard        guard{};
     uint64_t                requestCount{};
 
@@ -354,12 +363,18 @@ struct PacketStreamerTest : ::testing::Test {
     }
 
     void requestTerrain(uint32_t centerX = 2, uint32_t centerZ = 5, uint8_t dx = 1) {
+        requestSections(centerX, centerZ, dx, {0});
+    }
+
+    void requestSections(uint32_t centerX, uint32_t centerZ, uint8_t dx, std::initializer_list<uint8_t> ys) {
         format::ByteBuffer request;
         request.writeUnsignedInt(0);
-        request.writeUnsignedInt(1);
-        request.writeByte(dx);
-        request.writeByte(0);
-        request.writeByte(0);
+        request.writeUnsignedInt(static_cast<uint32_t>(ys.size()));
+        for (auto dy : ys) {
+            request.writeByte(dx);
+            request.writeByte(dy);
+            request.writeByte(0);
+        }
         request.writeUnsignedInt(centerX);
         request.writeUnsignedInt(4);
         request.writeUnsignedInt(centerZ);
@@ -547,6 +562,136 @@ TEST_F(PacketStreamerTest, QueuedSubChunkResponseCannotOverwriteNewerContentAtSa
     for (std::size_t i = 0; i < count; ++i) expectOriginContent(i, "V2");
     requestTerrain(0, 0, 0);
     EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
+}
+
+TEST_F(PacketStreamerTest, RechecksAnsweredSectionsAndRetriesFailedEvictionResponse) {
+    indexTerrain();
+    requestTerrain();
+    stream.pumpOnGameThread();
+    presence = {game::SubChunkResidency::Resident};
+    requestTerrain();
+    presence = {}; // Busy or an inconclusive probe must preserve the receipt.
+    requestTerrain();
+    EXPECT_EQ(probes, 2);
+    EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
+    presence = {game::SubChunkResidency::Missing, true};
+    requestTerrain();
+    requestTerrain();
+    EXPECT_EQ(probes, 3);
+    ASSERT_EQ(stream.pendingSubChunkCount(), 1u);
+    fake::failNextReplayCall(ctx, "applyPacket");
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.injectedFailCount(), 1u);
+    requestTerrain();
+    stream.pumpOnGameThread();
+    EXPECT_EQ(probes, 3);
+    EXPECT_EQ(stream.injectedOkCount(), 2u);
+    guard = fake::advanceWorldGuard(ctx, 0);
+    requestTerrain();
+    EXPECT_EQ(probes, 3);
+    EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
+}
+
+TEST_F(PacketStreamerTest, MixedRequestOnlyRestoresRecordedPlaceholderAndKeepsResidentAir) {
+    std::vector<protocol::SubChunkEntryData> entries(2);
+    entries[0].coord = {0, 0, 4, 0};
+    entries[0].result = protocol::kSubChunkResultSuccess;
+    entries[0].serializedSubChunk = "stone";
+    entries[1].coord = {0, 0, 5, 0};
+    entries[1].result = protocol::kSubChunkResultSuccessAllAir;
+    stream.beginExternalSnapshot(0, {});
+    ASSERT_TRUE(stream.injectGamePacket(ids::SubChunkPacket, protocol::encodeSubChunkPacket(0, 0, 4, 0, entries)));
+    stream.endExternalSnapshot();
+    requestSections(0, 0, 0, {0, 1, 2});
+    stream.pumpOnGameThread();
+    auto sent = fake::traceSentPackets(ctx);
+    ASSERT_EQ(sent.size(), 1u);
+    entries.clear();
+    ASSERT_TRUE(protocol::parseSubChunkPacketEntries(sent.front().payload, entries));
+    ASSERT_EQ(entries.size(), 2u);
+    EXPECT_EQ(entries[1].result, protocol::kSubChunkResultSuccessAllAir);
+    presence = {game::SubChunkResidency::Missing};
+    requestSections(0, 0, 0, {1, 2, 0});
+    stream.pumpOnGameThread();
+    EXPECT_EQ(probes, 2);
+    expectOriginContent(1, "stone");
+}
+
+TEST_F(PacketStreamerTest, NativeReloadUsesExactReceiptAndRestoresMissingBaseOnceBeforeSections) {
+    ChunkInjectionQueue queue;
+    format::PersistentChunkColumn column;
+    column.dimensionId = 0;
+    column.minimumSubChunkY = 4;
+    column.chunkX = column.chunkZ = 0;
+    column.biomesAndBorders = "biomes";
+    column.subChunks.push_back({.serializedSubChunk = "stone"});
+    column.subChunks.push_back({.offsetY = 1, .allAir = true});
+    auto encoded = protocol::encodePersistentChunkPackets(column);
+    ASSERT_TRUE(queue.enqueue(0, {{ids::FullChunkData, encoded.levelChunkPayload},
+                                  {ids::SubChunkPacket, encoded.subChunkPayload}}, true));
+    stream.bindNativeTerrain(&queue, guard);
+    std::vector<int> calls;
+    bool ready = false;
+    bool notify = true;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady = [&](int, int, int) { return ready; };
+    hooks.dispatchPacket = [&](uint16_t id, std::string_view bytes) {
+        EXPECT_EQ(id, ids::FullChunkData);
+        EXPECT_EQ(bytes, encoded.levelChunkPayload);
+        calls.push_back(0);
+        ready = true;
+        return true;
+    };
+    hooks.applySubChunk = [&](std::string_view bytes) {
+        std::vector<protocol::SubChunkEntryData> entries;
+        if (!protocol::parseSubChunkPacketEntries(bytes, entries)) return false;
+        for (auto const& entry : entries) calls.push_back(entry.coord.y);
+        return true;
+    };
+    hooks.notifySubChunkLoaded = [&](int, int, int, int8_t y) {
+        EXPECT_FALSE(queue.canReload(0, 0, 0, y));
+        calls.push_back(-y);
+        return notify;
+    };
+    hooks.markChunkDirty = [](int, int, int) { return true; };
+    auto drain = [&] { return queue.drain({}, false, 0, hooks); };
+    EXPECT_FALSE(queue.invalidateReceipt(0, 0, 0, 4));
+    ASSERT_EQ(drain(), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(calls, (std::vector<int>{0, 4, 5, -4, -5}));
+    calls.clear();
+    requestTerrain(0, 0, 0);
+    EXPECT_TRUE(queue.isSettled());
+    presence = {game::SubChunkResidency::Missing};
+    requestSections(0, 0, 0, {0, 1, 2});
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_FALSE(queue.canReload(0, 0, 0, 4));
+    EXPECT_TRUE(queue.canReload(0, 0, 0, 5));
+    ASSERT_EQ(drain(), ChunkDrainStatus::Completed);
+    EXPECT_EQ(calls, (std::vector<int>{4, -4}));
+    calls.clear();
+    ready = false;
+    presence = {game::SubChunkResidency::Missing, true};
+    requestTerrain(0, 0, 0);
+    ASSERT_TRUE(queue.reloadMissing(0, 0, 0, 5, true));
+    ASSERT_EQ(queue.pendingPacketCount(), 3u);
+    ASSERT_EQ(drain(), ChunkDrainStatus::Completed);
+    EXPECT_EQ(calls, (std::vector<int>{0, 4, 5, -4, -5}));
+    EXPECT_TRUE(fake::traceSentPackets(ctx).empty());
+    ASSERT_TRUE(queue.invalidateReceipt(0, 0, 0, 5));
+    EXPECT_FALSE(queue.invalidateReceipt(0, 0, 0, 5));
+    ASSERT_TRUE(queue.reloadMissing(0, 0, 0, 4, false));
+    notify = false;
+    EXPECT_EQ(drain(), ChunkDrainStatus::Failed);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_FALSE(queue.invalidateReceipt(0, 0, 0, 4));
+
+    notify = true;
+    ASSERT_TRUE(queue.enqueue(0, {{ids::SubChunkPacket, encoded.subChunkPayload}}, false));
+    ASSERT_EQ(drain(), ChunkDrainStatus::Completed);
+    EXPECT_FALSE(queue.reloadMissing(0, 0, 0, 4, true)); // No cached base in this generation.
+    EXPECT_TRUE(queue.canReload(0, 0, 0, 4));
+    EXPECT_TRUE(queue.isSettled());
 }
 
 TEST_F(PacketStreamerTest, FailedSubChunkSendReleasesCoordinateForRetry) {

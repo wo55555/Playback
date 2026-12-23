@@ -5,6 +5,12 @@
 #include <string_view>
 
 namespace playback::game {
+enum class SubChunkResidency { Unknown, Resident, Missing };
+struct SubChunkPresence {
+    SubChunkResidency state{SubChunkResidency::Unknown};
+    bool              columnMissing{}; // Only true for a successful lookup returning no column.
+};
+
 class ITerrainAccessCap {
 public:
     virtual ~ITerrainAccessCap() = default;
@@ -12,6 +18,7 @@ public:
     [[nodiscard]] virtual Result<BlockPickResult> pickBlock(WorldGuard, Vec3 start, Vec3 end) = 0;
     [[nodiscard]] virtual Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard, ColumnKey center, std::int32_t radius) = 0;
     [[nodiscard]] virtual Result<ColumnState> readColumnState(WorldGuard, ColumnKey) = 0;
+    [[nodiscard]] virtual SubChunkPresence readSubChunkPresence(WorldGuard, ColumnKey, std::int8_t) = 0;
     [[nodiscard]] virtual Result<SerializedColumn> serializeColumn(WorldGuard, ColumnKey, bool persistent) = 0;
     [[nodiscard]] virtual Status applyLevelChunk(WorldGuard, std::string_view payload) = 0;
     [[nodiscard]] virtual Status applySubChunk(WorldGuard, std::string_view payload) = 0;
@@ -37,6 +44,9 @@ namespace world {
 }
 [[nodiscard]] inline Result<ColumnState> readColumnState(Context& ctx, WorldGuard guard, ColumnKey key) {
     return terrainAccessCap(ctx).readColumnState(guard, key);
+}
+[[nodiscard]] inline SubChunkPresence readSubChunkPresence(Context& ctx, WorldGuard guard, ColumnKey key, std::int8_t y) {
+    return terrainAccessCap(ctx).readSubChunkPresence(guard, key, y);
 }
 [[nodiscard]] inline Result<SerializedColumn> serializeColumn(Context& ctx, WorldGuard guard, ColumnKey key, bool persistent) {
     return terrainAccessCap(ctx).serializeColumn(guard, key, persistent);

@@ -122,6 +122,25 @@ ColumnState stateOf(std::shared_ptr<LevelChunk> const& chunk) {
 
 namespace {
 namespace terrain {
+SubChunkPresence readSubChunkPresence(Context& c, WorldGuard g, ColumnKey key, int8_t y) try {
+    if (check(c, g, __func__).code != ErrorCode::None || !local()->getDimension().mChunkSource) return {};
+    auto chunk = column(key);
+    SubChunkPresence result{SubChunkResidency::Missing, true};
+    if (chunk) {
+        if (!stateOf(chunk).ready()) return {};
+        auto* sub = chunk->getSubChunk(short(y));
+        if (!sub) return {};
+        using S = SubChunk::SubChunkState;
+        auto state = static_cast<S>(sub->mSubChunkState);
+        if (state != S::Normal && state != S::NeedsRequest && state != S::RequestFinished) return {};
+        result = {sub->isPlaceHolderSubChunk() ? SubChunkResidency::Missing : SubChunkResidency::Resident};
+        if (!stateOf(chunk).ready() || state != static_cast<S>(sub->mSubChunkState)) return {};
+    }
+    return check(c, g, __func__).code == ErrorCode::None ? result : SubChunkPresence{};
+} catch (...) {
+    return {};
+}
+
 Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, bool persistent) try {
     WORLD_GUARD();
     auto ref = column(k);
@@ -461,6 +480,9 @@ public:
     }
     game::Result<game::ColumnState> readColumnState(game::WorldGuard guard, game::ColumnKey key) override {
         return game::world::terrain::readColumnState(mContext, guard, key);
+    }
+    game::SubChunkPresence readSubChunkPresence(game::WorldGuard guard, game::ColumnKey key, int8_t y) override {
+        return game::world::terrain::readSubChunkPresence(mContext, guard, key, y);
     }
     game::Result<game::SerializedColumn> serializeColumn(game::WorldGuard guard, game::ColumnKey key, bool persistent) override {
         return game::world::terrain::serializeColumn(mContext, guard, key, persistent);

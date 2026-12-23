@@ -220,6 +220,9 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     Result<ColumnState> readColumnState(WorldGuard guard, ColumnKey key) override {
         return record().readColumnState(guard, key);
     }
+    SubChunkPresence readSubChunkPresence(WorldGuard guard, ColumnKey key, std::int8_t y) override {
+        return record().readSubChunkPresence(guard, key, y);
+    }
     Result<SerializedColumn> serializeColumn(WorldGuard guard, ColumnKey key, bool persistent) override {
         return record().serializeColumn(guard, key, persistent);
     }

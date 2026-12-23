@@ -53,6 +53,9 @@ buildSubChunkWirePacket(SubChunkPayload const& payload, SubChunkWireLayout layou
 class ChunkInjectionQueue {
 public:
     bool enqueue(int32_t dimensionId, std::vector<ChunkPacket> packets, bool isSnapshot);
+    [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const;
+    bool reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing);
+    bool invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y);
     ChunkDrainStatus drain(
         std::optional<int64_t>    deadlineSteadyNs,
         bool                      isExportSeek,
@@ -75,7 +78,14 @@ private:
         ChunkPacket data;
         Columns     columns;
     };
-    static bool parse(int32_t dimensionId, Packet& packet);
+    struct CachedColumn {
+        ChunkPacket                   base;
+        std::map<int8_t, ChunkPacket> sections;
+    };
+    using Index = std::map<Column, CachedColumn>;
+    static bool parse(int32_t dimensionId, Packet& packet, Index& index);
+    Index                     mIndex;
+    std::set<Column>          mReloadingBases;
     std::deque<Packet>        mPackets;
     Columns                   mPending;
     Columns                   mReceipts;

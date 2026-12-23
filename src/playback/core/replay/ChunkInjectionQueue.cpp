@@ -159,7 +159,7 @@ std::string buildSubChunkWirePacket(SubChunkPayload const& p, SubChunkWireLayout
     return std::move(buf.mBuffer);
 }
 
-bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
+bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet, Index& index) {
     auto const& data = packet.data;
     if (!protocol::isSupportedSerializationMode(data.serializationMode) || data.payload.empty()
         || data.payload.size() > kPacketLimit) return false;
@@ -167,6 +167,7 @@ bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
         ChunkColumnKey pos{};
         if (!readLevel({data.payload}, dim, pos)) return false;
         packet.columns.try_emplace(Column{dim, pos.x, pos.z});
+        index[{dim, pos.x, pos.z}].base = data;
         return true;
     }
     if (data.packetId != Id::SubChunkPacket) return false;
@@ -183,8 +184,14 @@ bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
             count = static_cast<uint32_t>(n);
         } else if (!r.fixed32(x) || !r.fixed32(y) || !r.fixed32(z) || !r.varUInt(count)) return false;
         if (!count || count > 8192 || count > r.bytes.size() / (legacy ? 7 : 10)) return false;
+        // Keep the original center, offsets and wire layout, replacing only the entry count.
+        auto countBytes = legacy ? 4u : (count < 128 ? 1u : 2u);
+        auto prefix = data.payload.substr(0, data.payload.size() - r.bytes.size() - countBytes);
+        prefix.append("\x01\0\0\0", legacy ? 4 : 1);
         Columns columns;
+        Index sections;
         for (uint32_t i = 0; i < count; ++i) {
+            auto const before = r.bytes;
             uint8_t dx{}, dy{}, dz{}, result{};
             bool hasData = true, blob{};
             if (!r.byte(dx) || !r.byte(dy) || !r.byte(dz) || !r.byte(result) || result > 6
@@ -194,11 +201,19 @@ bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
             auto const sy = int64_t(y) + static_cast<int8_t>(dy);
             auto const cz = int64_t(z) + static_cast<int8_t>(dz);
             if (!validColumn(cx, cz) || !std::in_range<int8_t>(sy)) return false;
-            if (result == 1 || result == 6)
-                columns[{dim, static_cast<int32_t>(cx), static_cast<int32_t>(cz)}].insert(static_cast<int8_t>(sy));
+            if (result == 1 || result == 6) {
+                Column column{dim, static_cast<int32_t>(cx), static_cast<int32_t>(cz)};
+                auto const section = static_cast<int8_t>(sy);
+                columns[column].insert(section);
+                auto bytes = prefix;
+                bytes.append(before.substr(0, before.size() - r.bytes.size()));
+                sections[column].sections[section] = {data.packetId, std::move(bytes), data.serializationMode};
+            }
         }
         if (!r.bytes.empty() || columns.empty()) return false;
         packet.columns.swap(columns);
+        for (auto& [column, source] : sections)
+            for (auto& [section, entry] : source.sections) index[column].sections[section] = std::move(entry);
         return true;
     };
     return readEntries(header, false) || readEntries(header, true);
@@ -207,9 +222,10 @@ bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet) {
 bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets, bool snapshot) {
     if (dim < 0 || (packets.empty() && !snapshot)) return false;
     std::deque<Packet> staged;
+    Index index;
     for (auto& data : packets) {
         auto& packet = staged.emplace_back(Packet{std::move(data), {}});
-        if (!parse(dim, packet)) return false;
+        if (!parse(dim, packet, index)) return false;
     }
     if (snapshot) {
         // Install all column bases before processing dependent sections, preserving order within each group.
@@ -219,9 +235,52 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
         cancel();
         mSnapshotPending = !staged.empty();
         mPackets.swap(staged);
+        mIndex.swap(index);
     } else {
+        for (auto& [column, cached] : index) {
+            auto& target = mIndex[column];
+            if (cached.base.packetId) target.base = std::move(cached.base);
+            for (auto& [y, entry] : cached.sections) target.sections[y] = std::move(entry);
+        }
         for (auto& packet : staged) mPackets.push_back(std::move(packet));
     }
+    return true;
+}
+
+bool ChunkInjectionQueue::invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y) {
+    auto it = mReceipts.find({dim, x, z});
+    if (it == mReceipts.end() || !it->second.erase(y)) return false;
+    if (it->second.empty()) mReceipts.erase(it);
+    return true;
+}
+
+bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const {
+    Column column{dim, x, z};
+    auto receipt = mReceipts.find(column);
+    if (receipt == mReceipts.end() || !receipt->second.contains(y)) return false;
+    auto cached = mIndex.find(column);
+    if (cached == mIndex.end() || !cached->second.sections.contains(y)) return false;
+    auto pending = mPending.find(column);
+    if (pending != mPending.end() && pending->second.contains(y)) return false;
+    return std::none_of(mPackets.begin(), mPackets.end(), [&](Packet const& packet) {
+        auto it = packet.columns.find(column);
+        if (it == packet.columns.end()) return false;
+        return it->second.contains(y) || (it->second.empty() && !mReloadingBases.contains(column));
+    });
+}
+
+bool ChunkInjectionQueue::reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing) {
+    if (!canReload(dim, x, z, y)) return false;
+    Column column{dim, x, z};
+    auto const& cached = mIndex.at(column);
+    if (columnMissing && !mReloadingBases.contains(column)) {
+        if (!cached.base.packetId || mPending.contains(column)) return false;
+        mPackets.push_back({cached.base, {{column, {}}}});
+        mReloadingBases.insert(column);
+    }
+    mPackets.push_back({cached.sections.at(y), {{column, {y}}}});
+    // No new receipt until drain has applied the packet and notified the request manager.
+    invalidateReceipt(dim, x, z, y);
     return true;
 }
 
@@ -296,6 +355,7 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
                 mReceipts[column].insert(sy);
             }
             mLanding.insert(column);
+            mReloadingBases.erase(column);
             it = mPending.erase(it);
         }
         while (!mBulk && !mLanding.empty() && !expired()) {
@@ -339,6 +399,8 @@ void ChunkInjectionQueue::cancel() noexcept {
     mPackets.clear();
     mPending.clear();
     mReceipts.clear();
+    mIndex.clear();
+    mReloadingBases.clear();
     mLanding.clear();
     mWaitingSince.clear();
     mSnapshotPending = false;

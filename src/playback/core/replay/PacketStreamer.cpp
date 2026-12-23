@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
@@ -97,8 +98,9 @@ void observeRosterPacket(
 
 PacketStreamer::PacketStreamer(game::Context& context) : PacketStreamer(game::host(context)) {}
 
-PacketStreamer::PacketStreamer(game::IPlatformHost& host)
+PacketStreamer::PacketStreamer(game::IPlatformHost& host, PresenceProbe probe)
 : mHost(host),
+  mPresenceProbe(std::move(probe)),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mStreamActive(std::make_shared<std::atomic<bool>>(false)),
   mStreamGeneration(std::make_shared<std::atomic<uint64_t>>(1)),
@@ -502,8 +504,47 @@ bool PacketStreamer::discardUnserviceableRequest(protocol::DecodedSubChunkReques
     return true;
 }
 
+void PacketStreamer::bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept {
+    mNativeTerrain = queue;
+    mNativeTerrainGuard = guard;
+}
+
+void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest const& request) {
+    auto const generation = currentStreamGeneration();
+    auto const guard = mHost.clientSession().sessionState().guard;
+    if (!guard.sessionId || guard.dimensionId != request.dimension || (mNativeTerrain && guard != mNativeTerrainGuard))
+        return;
+    for (auto const& off : request.offsets) {
+        auto const coord = requestCoord(request, off);
+        if (!std::in_range<int8_t>(coord.y)) continue;
+        auto const y = static_cast<int8_t>(coord.y);
+        if (mNativeTerrain) {
+            if (!mNativeTerrain->canReload(coord.dimension, coord.x, coord.z, y)) continue;
+        } else {
+            std::lock_guard lock(streamerLifetimeMutex);
+            if (guard != mAnsweredGuard) return;
+            if (!mSubChunkIndex.contains(coord) || !mAnsweredSubChunks.contains(coord) || mPendingSubChunks.contains(coord))
+                continue;
+        }
+        // Native reads can re-enter the driver; never hold the callback lifetime lock across them.
+        game::ColumnKey key{coord.x, coord.z};
+        auto presence = mPresenceProbe ? mPresenceProbe(guard, key, y) : mHost.terrain().readSubChunkPresence(guard, key, y);
+        if (generation != currentStreamGeneration() || mHost.clientSession().sessionState().guard != guard) return;
+        if (presence.state != game::SubChunkResidency::Missing) continue;
+        if (mNativeTerrain) {
+            if (mNativeTerrainGuard == guard)
+                mNativeTerrain->reloadMissing(coord.dimension, coord.x, coord.z, y, presence.columnMissing);
+        } else {
+            std::lock_guard lock(streamerLifetimeMutex);
+            if (generation == currentStreamGeneration() && mSubChunkIndex.contains(coord) && !mPendingSubChunks.contains(coord))
+                mAnsweredSubChunks.erase(coord);
+        }
+    }
+}
+
 void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
-    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= 512u || (!mInExternalSnapshot && mSubChunkIndex.empty())) {
+    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= 512u
+        || (!mNativeTerrain && !mInExternalSnapshot && mSubChunkIndex.empty())) {
         ++mDiscardedSubChunkRequests;
         return;
     }
@@ -524,7 +565,11 @@ void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
             || !std::in_range<int32_t>(int64_t{decoded->centerY} + off.dy)
             || !std::in_range<int32_t>(int64_t{decoded->centerZ} + off.dz);
     });
-    if (!mInExternalSnapshot && discardUnserviceableRequest(*decoded)) return;
+    if (!mInExternalSnapshot) {
+        auto const generation = currentStreamGeneration();
+        refreshMissingSections(*decoded);
+        if (generation != currentStreamGeneration() || mNativeTerrain || discardUnserviceableRequest(*decoded)) return;
+    }
     mQueuedSubChunkRequests.push_back(std::move(*decoded));
 }
 
@@ -567,13 +612,13 @@ void PacketStreamer::tickSubChunkWaves(
         return;
     }
 
-    // Phase 2A: Request-matched, once-per-subchunk response dispatch.
+    // Phase 2A: Request-matched responses remain deduplicated until confirmed eviction.
     // Do not reuse an invalidated coordinate until the posted callback has retired.
     if (!mSubChunkIndex.empty() && !hasInFlight()) {
         while (!mQueuedSubChunkRequests.empty()) {
             auto decoded = std::move(mQueuedSubChunkRequests.front());
             mQueuedSubChunkRequests.pop_front();
-            // Preserve all-air companions in a mixed request, but never emit an entirely unmatched wave.
+            // An indexed all-air entry is valid; an unrecorded offset must not overwrite live terrain.
             std::vector<protocol::SubChunkRequestOffset> filteredOffsets;
             filteredOffsets.reserve(decoded.offsets.size());
             QueuedPacket packet{.packetId = protocol::PacketIds::SubChunkPacket};
@@ -582,7 +627,8 @@ void PacketStreamer::tickSubChunkWaves(
                 std::lock_guard lifetimeLock(streamerLifetimeMutex);
                 for (auto const& off : decoded.offsets) {
                     auto const coord = requestCoord(decoded, off);
-                    if (mAnsweredSubChunks.contains(coord) || !mPendingSubChunks.insert(coord).second) continue;
+                    if (!mSubChunkIndex.contains(coord) || mAnsweredSubChunks.contains(coord)
+                        || !mPendingSubChunks.insert(coord).second) continue;
                     filteredOffsets.push_back(off);
                     packet.subChunkCoords.push_back(coord);
                 }
@@ -855,6 +901,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 if (worldGeneration == mNativeWorldGeneration) mRecordedHotbarSlot = pkt.payload[0];
             }
             if (accepted && pkt.isConfiguration) mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
+            if (accepted && !pkt.subChunkCoords.empty() && mAnsweredSubChunks.empty()) mAnsweredGuard = guard;
             finishSubChunkResponse(pkt, accepted);
             if (pkt.outcome) {
                 pkt.outcome->store(
@@ -1028,6 +1075,9 @@ void PacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCount) no
     mFallbackSubChunks.clear();
     mSubChunkIndex.clear();
     mAnsweredSubChunks.clear();
+    mAnsweredGuard = {};
+    mPendingSubChunks.clear();
+    bindNativeTerrain(nullptr, {});
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
     mDeferredSnapshotSubChunkCount = 0;

@@ -1,5 +1,7 @@
 #include "FakeGame.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/ui/HostUi.h"
@@ -13,6 +15,7 @@
 #include <new>
 #include <set>
 #include <thread>
+#include <utility>
 
 #ifndef PLAYBACK_UI_PREVIEW_REPO_ROOT
 namespace playback::editor::graphics {
@@ -71,6 +74,7 @@ struct State {
     std::deque<Task> tasks;
     std::size_t maxTasks{64};
     fake::RecordingInputs inputs;
+    std::set<std::pair<ColumnKey, std::int8_t>> residentSubChunks;
     std::optional<CameraPose> livePose;
     fake::ReplayState replay;
     fake::Actions actions;
@@ -113,6 +117,10 @@ struct State {
         if (auto failure = failures.extract(name)) return std::move(failure.mapped());
         return std::nullopt;
     }
+    void markSubChunkResident(ColumnKey key, std::int8_t y) {
+        residentSubChunks.emplace(key, y);
+        inputs.columns[key].state.loaded = true;
+    }
     void changeSession(SessionState next) {
         if (next.guard == WorldGuard{}) next.guard = session.guard;
         if (session.guard != next.guard) {
@@ -120,6 +128,7 @@ struct State {
             replay.observer.reset();
             replay.serverObserver.reset();
             replay.leases.clear();
+            residentSubChunks.clear();
             presented = false;
             nextPick = {};
         }
@@ -611,6 +620,21 @@ public:
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.packetReplay, g)) return *e;
         c.actions.packets.push_back({id, std::string(payload), g});
+        if (id == core::protocol::PacketIds::SubChunkPacket) {
+            std::vector<core::protocol::SubChunkEntryData> entries;
+            if (core::protocol::parseSubChunkPacketEntries(payload, entries)) {
+                for (auto const& entry : entries) {
+                    if (entry.result != 1 && entry.result != 6) continue;
+                    auto const& coord = entry.coord;
+                    if (coord.dimension != g.dimensionId || !std::in_range<std::int8_t>(coord.y)) continue;
+                    c.markSubChunkResident({coord.x, coord.z}, static_cast<std::int8_t>(coord.y));
+                }
+            }
+        } else if (id == core::protocol::PacketIds::FullChunkData) {
+            auto const packet = core::protocol::parseLevelChunkPacket(payload);
+            if (packet && packet->dimensionId == g.dimensionId)
+                c.inputs.columns[{packet->chunkX, packet->chunkZ}].state.loaded = true;
+        }
         return okStatus();
     }
 };
@@ -758,6 +782,14 @@ public:
         auto it = c.inputs.columns.find(key);
         return it == c.inputs.columns.end() ? ColumnState{} : it->second.state;
     }
+    SubChunkPresence readSubChunkPresence(WorldGuard g, ColumnKey key, std::int8_t y) override {
+        Lock lock(c.mutex);
+        if (c.check(__func__, &c.caps.readColumnState, g)) return {};
+        auto it = c.inputs.columns.find(key);
+        if (it == c.inputs.columns.end() || !it->second.state.loaded) return {SubChunkResidency::Missing, true};
+        if (c.residentSubChunks.contains({key, y})) return {SubChunkResidency::Resident};
+        return {};
+    }
     Result<SerializedColumn> serializeColumn(WorldGuard g, ColumnKey key, bool persistent) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.worldSnapshot, g)) return *e;
@@ -783,7 +815,7 @@ public:
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.chunkInjection, g)) return *e;
         c.actions.loaded.emplace_back(key, y);
-        c.inputs.columns[key].state.loaded = true;
+        c.markSubChunkResident(key, y);
         return okStatus();
     }
     Status markChunkDirty(WorldGuard g, ColumnKey key) override {
@@ -1298,6 +1330,7 @@ void setRecordingInputs(Context& c, RecordingInputs inputs) {
     Lock lock(c.mutex);
     c.session.localViewSampleRate = inputs.localViewSampleRate;
     c.inputs = std::move(inputs);
+    c.residentSubChunks.clear();
 }
 RecordingInputs recordingInputs(Context& c) { Lock lock(c.mutex); return c.inputs; }
 RecordingState recordingState(Context& c) {
