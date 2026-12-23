@@ -731,6 +731,162 @@ def check_no_game_defs_in_mc(errors: list[str]) -> None:
                 errors.append(f'[game-drivers] {path.relative_to(ROOT).as_posix()}: move game definitions to drivers/')
 
 
+def _render_body(code: str, signature: str) -> tuple[tuple[str, ...], str]:
+    """Capture parameter names and isolate the definition, including nested lambdas."""
+    head = re.search(rf'\b{signature}\s*\{{', code)
+    if head:
+        depth = 1
+        for token in re.compile(r'[{}]').finditer(code, head.end()):
+            depth += 1 if token[0] == '{' else -1
+            if not depth:
+                body = code[head.end():token.start()]
+                return head.groups(), re.sub(r'\s*([^\w\s])\s*', r'\1', body).strip()
+    return (), ''
+
+
+_FRAME_PARAM = r'\s*\(\s*(?:\w+::)*PreviewFrameSamples\s+const\s*&\s*(\w+)\s*,'
+_TIME_PARAM = r'\s*[^,()]*?ReplaySampleTime\s*>?\s*const\s*&\s*(\w+)\s*'
+_UI_CLOCK = re.compile(r'(?:\.|->|::)\s*(currentTick|playbackSpeed)\b')
+_INDEPENDENT_SAMPLE = re.compile(
+    r'\b(?:cameraSample|entitySample|resolveCameraPreviewPartial|resolvePreviewPartial|'
+    r'previewPartialTick|fromPreview|fromRational)\s*\('
+)
+
+
+def _resamples_in_helper(body: str) -> bool:
+    return bool(_UI_CLOCK.search(body) or _INDEPENDENT_SAMPLE.search(body)
+                or re.search(r'\b(?:snapshot|liveRenderClock|resolvePreviewFrame)\(', body))
+
+
+def _follow_consumes_samples(code: str) -> bool:
+    params, body = _render_body(code, r'EditorContext::sampleFollowCamera' + _FRAME_PARAM + r'[^)]*\)\s*const')
+    if not params:
+        return False
+    # The replay tick is used to validate the shot; neither sample may be built from it.
+    time = re.search(rf'\b(\w+)={params[0]}\.followTime;', body)
+    entity = re.search(rf'\b(\w+)={params[0]}\.entityTime;', body)
+    return bool(time and entity and time[1] != entity[1]
+                and f'->sample(*{time[1]},{entity[1]})' in body
+                and f'.sampleManualFollowCamera(*{entity[1]},' in body
+                and f'.sampleEntityAnchor(*{entity[1]},' in body
+                and not _resamples_in_helper(body))
+
+
+def _android_render_samples(code: str, consumers: str, result: str, entities: str) -> bool:
+    params, camera = _render_body(code, 'previewFrame' + _FRAME_PARAM + r'[^)]*\)')
+    pose, entity = _render_body(entities, r'ScopedEntityRenderPose::ScopedEntityRenderPose\s*\([^,]+,[^,]+,'
+                                + _TIME_PARAM + r',[^,]+,[^,()]*?\b(\w+)\s*\)')
+    if not params or not pose:
+        return False
+    frame = params[0]
+    time = re.search(rf'\b(\w+)={frame}\.followTime\?{frame}\.followTime:{frame}\.cameraTime;', camera)
+    return bool(time and not _resamples_in_helper(entity) and re.search(rf'\bpreviewFrame\({result},', consumers)
+                and re.search(rf'\bScopedEntityRenderPose\s+\w+\(\*this,\w+,{result}\.entityTime,', consumers)
+                and re.search(rf'\b{pose[1]}\.sample\(\w+,\*{pose[0]}\)', entity)
+                and re.search(rf'\b{frame}\.followTime\?\w+->sampleFollowCamera\({frame},', camera)
+                and re.search(rf':(?:\w+::)*sampleCameraTimeline\(\w+,\*{time[1]},\{{\}},{frame}\.entityTime\);', camera))
+
+
+def _windows_render_samples(code: str, consumers: str, result: str) -> bool:
+    params, camera = _render_body(code, r'makePreviewRenderContext\s*\(' + _TIME_PARAM + ',' + _TIME_PARAM
+                                  + r',[^)]*\)\s*noexcept')
+    pose, entity = _render_body(code, r'renderEntityPoses\s*\(' + _TIME_PARAM + r'\)')
+    return bool(params and pose
+                and re.search(rf'\bmakePreviewRenderContext\({result}\.cameraTime,{result}\.entityTime,', consumers)
+                and re.search(rf'\bsampleCameraTimeline\([^,]+,\*{params[0]},\{{\}},{params[1]}\)', camera)
+                and re.search(rf'\b{result}\.followTime\?[^;?]+->sampleFollowCamera\({result},', consumers)
+                and re.search(rf'\brenderEntityPoses\(\*{result}\.entityTime\)', consumers)
+                and re.search(rf'\bcreateReplayEntityRenderScope\(\w+,{pose[0]},', entity))
+
+
+def _android_projection_slots(body: str, alpha: str, queue: str) -> bool:
+    _, enqueue = _render_body(queue, r'enqueueCurrentCameraProjection\s*\(\s*\)')
+    render = re.search(r'\b(\w+)=reinterpret_cast<GameRendererRenderCurrentFrameFn>', body)
+    # Capture eligibility is decided before rendering and must not depend on publication.
+    # Inside the queue lock only disabling the camera may cancel the submission.
+    return bool(render and re.search(
+        r'\b(\w+)=\w+&&\w+&&mCameraRenderEnabled\.load\([^()]*\);if\(\1\)\{'
+        r'[^{}]*mProjectionQueue\.clearLatest\(\);\}'
+        rf'{render[1]}\(\w+,{alpha}\);if\(\1\)enqueueCurrentCameraProjection\(\);', body)
+        and body.count('enqueueCurrentCameraProjection(') == 1
+        and len(re.findall(r'mProjectionQueue\s*\.\s*enqueueFrame\s*\(', queue)) == 1
+        and re.fullmatch(r'std::(?:lock_guard|scoped_lock)\s+\w+\(mCameraProjectionMutex\);'
+                         r'(?:if\(!mCameraRenderEnabled\.load\([^()]*\)\)return;)?'
+                         r'mProjectionQueue\.enqueueFrame\(\);', enqueue))
+
+
+def _windows_projection_slots(code: str) -> bool:
+    _, submit = _render_body(code, r'ReplayCameraSubmitFrameHook\s*,[^;{}]*\)')
+    return bool(len(re.findall(r'gProjectionQueue\s*\.\s*enqueueFrame\s*\(', code)) == 1
+                and re.fullmatch(r'\{std::(?:lock_guard|scoped_lock)\s+\w+\(gRendererCameraMutex\);'
+                                 r'gProjectionQueue\.enqueueFrame\(\);\}return origin\(\w+\);', submit))
+
+
+def check_render_clock_discipline() -> list[str]:
+    def source(path: pathlib.Path) -> str:
+        return _contract_code(path.read_text(encoding='utf-8-sig')) if path.is_file() else ''
+
+    errors = []
+    editor = 'src/playback/state/EditorContext.cpp'
+    if not _follow_consumes_samples(source(ROOT / editor)):
+        errors.append(f'[render-clock] {editor}: follow camera must consume shared follow and entity samples')
+    for rel, entry in (
+        ('src/playback/platform/android/mc/ClientRenderClock.cpp', 'onGameRendererRenderCurrentFrame'),
+        ('src/playback/platform/windows/hooks/CameraRenderHooks.cpp', 'ReplayCameraFrameScopeHook'),
+    ):
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[render-clock] {rel}: missing render hook')
+            continue
+        code = source(path)
+        # Ban the UI members regardless of receiver, including references, pointers and ternary arms.
+        for field in sorted(set(_UI_CLOCK.findall(code))):
+            errors.append(f'[render-clock] {rel}: UI clock read: {field}')
+        params, body = _render_body(code, rf'{entry}\b[^;{{]*\bfloat\s+(\w+)\s*\)')
+        if not params:
+            errors.append(f'[render-clock] {rel}: missing {entry} body')
+            continue
+        # Keep identifier boundaries and follow the local names from the actual sampling call.
+        alpha = params[0]
+        if re.search(r'\bsnapshot\s*\(', code):
+            errors.append(f'[render-clock] {rel}: use previewFlags() instead of copying EditorState')
+        if (_INDEPENDENT_SAMPLE.search(code) or re.search(r'\bgetCurrentTick\s*\(', code)
+                or any(len(re.findall(rf'\b{call}\s*\(', code)) != 1 for call in (
+                    'liveRenderClock', 'resolvePreviewFrame', 'sampleFollowCamera', 'sampleCameraTimeline'
+                ))):
+            errors.append(f'[render-clock] {rel}: platform bypasses shared preview sampling')
+        decision = re.search(r'\b(\w+)=core::replay::resolvePreviewFrame\(\w+,(\w+),(\w+)\);', body)
+        if not decision:
+            errors.append(f'[render-clock] {rel}: missing shared preview decision in {entry}')
+            continue
+        result, inputs, native = decision.groups()
+        before, after = body[:decision.start()], body[decision.end():]
+        if ((native != alpha and not re.search(rf'\b{native}={alpha};', before))
+                or re.search(rf'\b{result}(?:\.\w+)?=(?!=)', after)):
+            errors.append(f'[render-clock] {rel}: preserve native partial and shared preview samples')
+        flags = re.search(r'\b(\w+)=(\w+\.editorContext)->previewFlags\(\);', before)
+        if (not flags or not re.search(rf'\b{inputs}\.clock={re.escape(flags[2])}->liveRenderClock\(\);', before)
+                or len(re.findall(rf'\b{inputs}\.clock\b', body)) != 1
+                or not re.search(rf'\b{inputs}\.previewPaused={flags[1]}\.paused;', before)
+                or not re.search(rf'\b{inputs}\.source\.freeView={flags[1]}\.previewFreeView;', before)
+                or not re.search(rf'\b{inputs}\.source\.following=[^;]*\bobserver\.followActive;', before)
+                or not re.search(rf'\b{inputs}\.seekPending=(?:[^;]+\|\|)?{flags[1]}\.seekPending;', before)):
+            errors.append(f'[render-clock] {rel}: require preview flags and live clock on the shared input')
+        assigned = re.search(rf'\b{alpha}={result}\.worldPartial;', after)
+        consumers = after[assigned.end():] if assigned else ''
+        if entry == 'onGameRendererRenderCurrentFrame':
+            shared = _android_render_samples(code, consumers, result, source(path.with_name('Entities.cpp')))
+            slots = _android_projection_slots(body, alpha, source(path.with_name('Camera.cpp')))
+        else:
+            shared = _windows_render_samples(code, consumers, result)
+            slots = _windows_projection_slots(code)
+        if not shared:
+            errors.append(f'[render-clock] {rel}: consume shared world, camera and entity samples')
+        if not slots:
+            errors.append(f'[render-clock] {rel}: queue one slot per captured scene, including empty scenes')
+    return errors
+
+
 def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors = []
     if groups is None:
@@ -2081,6 +2237,7 @@ def main() -> int:
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
     errors.extend(check_parity_contract(groups))
+    errors.extend(check_render_clock_discipline())
     check_no_game_defs_in_mc(errors)
     errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())

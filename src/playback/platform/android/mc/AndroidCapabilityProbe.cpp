@@ -1,4 +1,5 @@
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
+#include "playback/FeatureHost.h"
 
 #include <sstream>
 #include <string_view>
@@ -311,6 +312,10 @@ std::string formatAndroidStartupReport(const AndroidStartupProbeReport& report) 
         << " buildId=" << report.buildIdHex << " reason=" << refreshName(report.reason)
         << " revision=" << report.snapshot.revision << " available=" << report.availableCount()
         << " unavailable=" << report.unavailableCount();
+    // Primitive names can be shared; use the same unique IDs as the feature change log.
+    for (const auto& feature : FeatureHost::evaluate(report.snapshot)) {
+        out << ' ' << feature.id << '=' << (feature.status == FeatureStatus::Enabled ? "true" : "false");
+    }
     for (const auto& entry : report.entries) {
         if (entry.state.available) continue;
         out << '\n'

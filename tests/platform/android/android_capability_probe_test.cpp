@@ -1,3 +1,4 @@
+#include "playback/FeatureHost.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -5,7 +6,9 @@
 
 #include <cmath>
 #include <iterator>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 
 namespace playback::platform::android {
 namespace {
@@ -573,6 +576,43 @@ TEST(AndroidCapabilityProbeTest, EngineAndUiObserveTheSamePublishedSnapshotAcros
     }
 }
 
+TEST(AndroidCapabilityProbeTest, SummaryReportsEveryFeatureOnceWithMatchingCounts) {
+    for (const auto& item : kCases) {
+        auto input          = readyInput();
+        input.*item.binding = false;
+        const auto report   = mc::evaluateAndroidCapabilities(input);
+        const auto text     = mc::formatAndroidStartupReport(report);
+        const auto summary  = text.substr(0, text.find('\n'));
+        const auto counts   = " available=" + std::to_string(report.availableCount())
+                          + " unavailable=" + std::to_string(report.unavailableCount()) + " ";
+        const auto pos = summary.find(counts);
+        ASSERT_NE(pos, std::string::npos);
+        std::istringstream                    fields(summary.substr(pos + counts.size()));
+        std::unordered_map<std::string, bool> states;
+        std::size_t                           enabled = 0;
+        for (std::string token; fields >> token;) {
+            const auto eq = token.find('=');
+            ASSERT_TRUE(eq != std::string::npos && eq > 0) << token;
+            const auto value = token.substr(eq + 1);
+            ASSERT_TRUE(value == "true" || value == "false");
+            const auto inserted = states.emplace(token.substr(0, eq), value == "true").second;
+            ASSERT_TRUE(inserted) << token;
+            enabled += value == "true";
+        }
+        EXPECT_EQ(states.size(), std::size(kCases));
+        EXPECT_EQ(enabled, report.availableCount());
+        EXPECT_EQ(states.size() - enabled, report.unavailableCount());
+        for (const auto& feature : FeatureHost::evaluate(report.snapshot)) {
+            ASSERT_TRUE(states.contains(feature.id)) << feature.id;
+            EXPECT_EQ(states.at(feature.id), feature.status == FeatureStatus::Enabled) << feature.id;
+        }
+        if (item.field == &Snapshot::nativeSpatialAudio) {
+            EXPECT_TRUE(summary.find(" available=39 unavailable=1 ") != std::string::npos);
+            EXPECT_TRUE(summary.find(" native_spatial_audio=false") != std::string::npos);
+        }
+    }
+}
+
 TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLines) {
     auto input     = readyInput();
     input.reason   = Reason::Manual;
@@ -586,6 +626,7 @@ TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLine
     const auto text                  = mc::formatAndroidStartupReport(report);
     EXPECT_TRUE(text.find("version=1.26.60 majorLine=26.60 buildId=aabbccdd") != std::string::npos);
     EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=39") != std::string::npos);
+    EXPECT_TRUE(text.find(" block_raycast=true") != std::string::npos);
     EXPECT_TRUE(text.find("requestBlockPick") == std::string::npos);
     for (const auto& entry : report.entries) {
         if (entry.state.available) continue;

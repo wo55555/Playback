@@ -159,13 +159,26 @@ void AndroidSystemDriver::log(LogLevel level, std::string_view message) {
         ANDROID_LOG_ERROR,
         ANDROID_LOG_FATAL
     };
-    __android_log_print(
-        priorities[std::min<unsigned>(static_cast<unsigned>(level), 5)],
-        "Playback",
-        "%.*s",
-        static_cast<int>(std::min<size_t>(message.size(), INT_MAX)),
-        message.empty() ? "" : message.data()
-    );
+    auto const            prio          = priorities[std::min<unsigned>(static_cast<unsigned>(level), 5)];
+    constexpr std::size_t maxChunkBytes = 3500;
+    std::string           chunk;
+    do {
+        auto const newline = message.find('\n');
+        auto       line    = message.substr(0, newline);
+        while (line.size() > maxChunkBytes) {
+            auto count = maxChunkBytes;
+            // Keep UTF-8 continuation bytes with their leading byte.
+            while (count && (line[count] & 0xC0) == 0x80) --count;
+            if (!count) count = maxChunkBytes;
+            chunk.assign(line.substr(0, count));
+            __android_log_write(prio, "Playback", chunk.c_str());
+            line.remove_prefix(count);
+        }
+        chunk.assign(line);
+        __android_log_write(prio, "Playback", chunk.c_str());
+        if (newline == std::string_view::npos) break;
+        message.remove_prefix(newline + 1);
+    } while (!message.empty());
 }
 std::string AndroidSystemDriver::gameVersion() {
     auto version = runtime().currentMajorLine();

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Interpolated camera movement now stays smooth across ticks and playback speed changes in replay previews.
+- On Android, the recording player’s first-person view now hides the followed entity and restores the native hotbar and, when player attributes were recorded, the survival HUD.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

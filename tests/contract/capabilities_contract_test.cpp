@@ -1,6 +1,9 @@
 #include "playback/audio/ExportAudioCapture.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/WorldCapture.h"
 #include "playback/core/replay/WorldDriver.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/game/caps/PacketBridgeCap.h"
@@ -8,12 +11,11 @@
 #include "playback/game/caps/RenderAudioCap.h"
 #include "playback/game/caps/SessionCap.h"
 #include "playback/game/caps/TerrainAccessCap.h"
-#include "playback/game/PlatformHost.h"
-#include "playback/core/protocol/PacketIds.h"
 
 #include "fakes/FakeGame.h"
 #include "testing/test_framework.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -177,11 +179,14 @@ struct WorldPacketSpy final : CountingCap<IWorldPacketCap> {
 
 struct ActorSpy final : CountingCap<IActorAccessCap> {
     using CountingCap::CountingCap;
+    std::function<void(world::ActorCaptureOptions const&, world::ActorCaptureBatch&)> supplySelection;
     void setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept override {
         record().setEntityPoseSampler(std::move(sampler));
     }
     Result<world::ActorCaptureBatch> captureActorStates(WorldGuard guard, world::ActorCaptureOptions const& opts) override {
-        return record().captureActorStates(guard, opts);
+        auto result = record().captureActorStates(guard, opts);
+        if (supplySelection && isOk(result)) supplySelection(opts, std::get<0>(result));
+        return result;
     }
     Result<std::optional<ActorState>> readLocalActor(WorldGuard guard, ActorDetail detail) override {
         return record().readLocalActor(guard, detail);
@@ -313,7 +318,7 @@ public:
     IWorldSessionCap& worldSession() noexcept override { return worldSession_; }
     IClientPacketCap& clientPackets() noexcept override { return clientPackets_; }
     IWorldPacketCap& worldPackets() noexcept override { return worldPackets_; }
-    IActorAccessCap& actors() noexcept override { return actors_; }
+    ActorSpy&               actors() noexcept override { return actors_; }
     ITerrainAccessCap& terrain() noexcept override { return terrain_; }
     IPersistentWorldCap& persistentWorld() noexcept override { return persistentWorld_; }
     ICameraPresentationCap& camera() noexcept override { return camera_; }
@@ -744,6 +749,195 @@ void checkHost(IPlatformHost& host, FakeBackend& backend) {
 
 TEST(CapabilitiesContractTest, HostDomainsAndRevisionedReportBits) {
     runBothBackends({.systemCalls = 1, .clientSessionCalls = 7}, checkHost);
+}
+
+struct LocalSelectionTest : ::testing::Test {
+    static constexpr auto         equipment = core::protocol::PacketIds::PlayerEquipment;
+    static constexpr auto         target    = core::protocol::kRecordedPlayerRuntimeId;
+    FakeBackend                   backend;
+    RecordingSpyPlatformHost      host{backend.owner.host()};
+    core::recording::WorldCapture capture{host};
+    SessionState                  session;
+    fake::RecordingInputs         inputs;
+    int                           selected{}, encoded{};
+
+    static Packet hand(uint64_t runtime, int slot) {
+        core::format::ByteBuffer wire;
+        wire.writeUnsignedVarInt64(runtime);
+        // Manual item descriptor: slot zero is empty, other slots contain one item.
+        wire.writeVarInt(slot ? 1 : 0);
+        if (slot) {
+            wire.write("\x01\0", 2); // little-endian count
+            wire.writeUnsignedVarInt(0);
+            wire.writeBool(false);
+            wire.writeVarInt(0);
+            wire.writeString(std::string(10, '\0'));
+        }
+        wire.writeByte(static_cast<uint8_t>(slot));
+        wire.writeByte(static_cast<uint8_t>(slot));
+        wire.writeByte(0);
+        return {equipment, std::move(wire.mBuffer)};
+    }
+
+    void SetUp() override {
+        session.guard   = {1, 42, 0};
+        session.inWorld = session.worldReady = session.playerAvailable = session.clientAvailable = true;
+        session.readyToRender = session.networkReady = session.localIdentityTrusted = true;
+        session.localActorId                                                        = 42;
+        session.localRuntimeId                                                      = 123;
+        backend.session(session);
+        inputs.localActor = ActorState{
+            .uniqueId    = 42,
+            .runtimeId   = 123,
+            .displayName = "Recorder",
+            .position    = {0, 65, 0},
+            .isPlayer    = true
+        };
+        inputs.nativeRemap = [](uint16_t         id,
+                                std::string_view bytes,
+                                auto const&      spec,
+                                std::optional<uint32_t>) -> core::protocol::LocalPlayerRemapResult {
+            using Status = core::protocol::LocalPlayerRemapStatus;
+            if (id != equipment || core::protocol::readVarUInt(bytes) != spec.sourceRuntimeId)
+                return {Status::Failed, {}};
+            core::format::ByteBuffer wire;
+            wire.writeUnsignedVarInt64(spec.targetRuntimeId);
+            wire.mBuffer.append(bytes);
+            return {Status::Remapped, std::move(wire.mBuffer)};
+        };
+        fake::setRecordingInputs(backend.ctx, inputs);
+        host.actors().supplySelection = [&](auto const& options, auto& batch) {
+            if (batch.localActor && options.needsLocalMainHand(selected)) {
+                ++encoded;
+                batch.localMainHand = hand(batch.localActor->runtimeId, selected);
+            }
+        };
+        capture.onRecordingStarted(session, {17, {}});
+    }
+
+    void tick(int slot, bool changed) {
+        selected = slot;
+        core::recording::RecordingTickDelta delta;
+        capture.collectTickStateDelta(delta, nullptr);
+        ASSERT_TRUE(delta.failure.empty()) << delta.failure;
+        ASSERT_EQ(delta.packets.size(), changed ? 2u : 0u);
+        if (!changed) return;
+        EXPECT_EQ(delta.packets[0].packetId, 48);
+        EXPECT_EQ(delta.packets[0].payload, std::string({static_cast<char>(slot), char(0), char(1)}));
+        EXPECT_EQ(delta.packets[1].packetId, equipment);
+        EXPECT_EQ(delta.packets[1].payload, hand(target, slot).payload);
+    }
+
+    void snapshotInventory(int slot) {
+        inputs.inventoryByRuntimeId[123] = {
+            {48, std::string{static_cast<char>(slot), char(0), char(1)}},
+            hand(123, slot)
+        };
+        fake::setRecordingInputs(backend.ctx, inputs);
+    }
+};
+
+TEST_F(LocalSelectionTest, RecordsOnlyValidChangesWithoutInboundPacketsOrInventoryScans) {
+    fake::clearTrace(backend.ctx);
+    tick(0, true);
+    tick(2, true);
+    tick(2, false);
+    tick(-1, false);
+    tick(9, false);
+    tick(2, false);
+    tick(0, true);
+    EXPECT_EQ(encoded, 3);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(backend.ctx), "readInventoryAndHud"), 0);
+    session.guard.dimensionId      = 1;
+    inputs.localActor->dimensionId = 1;
+    backend.session(session);
+    fake::setRecordingInputs(backend.ctx, inputs);
+    capture.commitDimensionTransition(1);
+    capture.onDimensionChanged(0, 1);
+    tick(0, true);
+    tick(0, false);
+}
+
+TEST_F(LocalSelectionTest, SnapshotSeedsSelectionAndRotationPreservesOneClosingDelta) {
+    using Status           = core::recording::RecordingSnapshotStatus;
+    inputs.protocolVersion = 944;
+    inputs.profiles[0]     = {
+        0,
+        "Overworld",
+        {-32, 192}
+    };
+    core::format::ByteBuffer registry;
+    registry.writeUnsignedVarInt(1);
+    registry.writeString("minecraft:stone");
+    registry.write("\x01\0\0\0\x0a\0\0", 7);
+    inputs.itemRegistry = registry.mBuffer;
+    snapshotInventory(0);
+    auto initial = capture.stepInitialSnapshot(true, true);
+    ASSERT_EQ(initial.status, Status::Ready) << initial.error;
+    capture.onChunkSnapshotCommitted(initial);
+    tick(0, false);
+    tick(0, false);
+    snapshotInventory(2);
+    ASSERT_TRUE(capture.beginRotationSnapshot(nullptr));
+    auto rotation = capture.stepRotationSnapshot(true);
+    ASSERT_EQ(rotation.status, Status::Ready) << rotation.error;
+    auto handPacket = std::ranges::find(rotation.entityPackets, equipment, &Packet::packetId);
+    ASSERT_TRUE(handPacket != rotation.entityPackets.end());
+    EXPECT_EQ(handPacket->payload, hand(target, 2).payload);
+    tick(2, true);
+    capture.onChunkSnapshotCommitted(rotation);
+    tick(2, false);
+    EXPECT_EQ(encoded, 0);
+    snapshotInventory(0);
+    ASSERT_TRUE(capture.beginRotationSnapshot(nullptr));
+    auto catchup = capture.stepRotationSnapshot(true);
+    ASSERT_EQ(catchup.status, Status::Ready) << catchup.error;
+    capture.discardTickActorBatch();
+    tick(0, false);
+    tick(2, true);
+    EXPECT_EQ(encoded, 1);
+}
+
+TEST_F(LocalSelectionTest, KeepsMatchingEchoAndIgnoresOtherActorsWhenFillingMissingHand) {
+    selected = 2;
+    core::recording::RecordingTickDelta echo;
+    echo.packets = {
+        {48, std::string("\x02\0\x01", 3)},
+        hand(target, 2)
+    };
+    capture.collectTickStateDelta(echo, nullptr);
+    EXPECT_TRUE(echo.failure.empty());
+    EXPECT_EQ(echo.packets.size(), 2u);
+    selected = 0;
+    core::recording::RecordingTickDelta partial;
+    partial.packets = {
+        {48, std::string("\0\0\x01", 3)},
+        hand(789, 0)
+    };
+    capture.collectTickStateDelta(partial, nullptr);
+    EXPECT_TRUE(partial.failure.empty());
+    ASSERT_EQ(partial.packets.size(), 3u);
+    EXPECT_EQ(partial.packets.back().payload, hand(target, 0).payload);
+}
+
+TEST_F(LocalSelectionTest, RejectsOffhandAndMismatchedRemapWithoutWritingPartialSelection) {
+    host.actors().supplySelection = [](auto const&, auto& batch) {
+        batch.localMainHand                 = hand(123, 1);
+        batch.localMainHand->payload.back() = 119;
+    };
+    core::recording::RecordingTickDelta invalid;
+    capture.collectTickStateDelta(invalid, nullptr);
+    EXPECT_FALSE(invalid.failure.empty());
+    EXPECT_TRUE(invalid.packets.empty());
+    host.actors().supplySelection = [](auto const&, auto& batch) { batch.localMainHand = hand(123, 1); };
+    inputs.nativeRemap            = [](auto&&...) -> core::protocol::LocalPlayerRemapResult {
+        return {core::protocol::LocalPlayerRemapStatus::NotMatched, {}};
+    };
+    fake::setRecordingInputs(backend.ctx, inputs);
+    core::recording::RecordingTickDelta mismatch;
+    capture.collectTickStateDelta(mismatch, nullptr);
+    EXPECT_FALSE(mismatch.failure.empty());
+    EXPECT_TRUE(mismatch.packets.empty());
 }
 
 TEST(CapabilitiesContractTest, DirectPlatformHostInjectionRoutesProductionConsumersThroughOverrides) {

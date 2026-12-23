@@ -187,7 +187,7 @@ private:
             mc::dispatchClientUpdate(mContext, {now, mLastSession.guard});
             std::lock_guard contextLock(mContext.mutex);
             if (mContext.editorContext && mContext.simulation.joined)
-                mContext.seekPending = mContext.editorContext->snapshot().seekPending;
+                mContext.seekPending = mContext.editorContext->previewFlags().seekPending;
         } catch (...) {
             mPhase = Phase::Stopping;
             requestStop();
