@@ -646,6 +646,19 @@ TEST_F(EditorViewModelTest, DispatchesSettingsAndCompactMenuModalsAndClosesActiv
     EXPECT_EQ(vm_.uiState().activeModal, EditorModal::None);
 }
 
+TEST_F(EditorViewModelTest, ClosingCompactMenuClearsInspectorDrawerOpenedWhileModalWasActive) {
+    vm_.initialize();
+    vm_.syncDomainState(makeDomainState("replays/test.playback"), 0.0f);
+    vm_.dispatch(actions::OpenCompactMenu{});
+    vm_.dispatch(actions::SetInspectorDrawerOpen{true});
+    ASSERT_EQ(vm_.uiState().activeModal, EditorModal::CompactMenu);
+    ASSERT_TRUE(vm_.uiState().inspectorDrawerOpen);
+
+    vm_.dispatch(actions::CloseActiveModal{});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::None);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
+}
+
 TEST_F(EditorViewModelTest, ManagesTickInputDraftConfirmClampSwapAndCancel) {
     vm_.initialize();
     vm_.syncDomainState(makeDomainState("replays/test.playback", 50), 0.0f);

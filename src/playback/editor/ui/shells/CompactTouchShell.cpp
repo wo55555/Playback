@@ -1221,14 +1221,12 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     // Redirect selection requests before computing input gates for the underlying timeline.
     bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     if (ctx.ui.inspectorDrawerOpen) {
-        if (popupOpen || ctx.ui.activeModal != state::editor::EditorModal::None) {
-            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
-        } else if (ctx.ui.inspectorPage == state::editor::InspectorPage::Selection
-                   && status_bar::countSelection(ctx.selection).keyframes > 0) {
+        if (!popupOpen && ctx.ui.activeModal == state::editor::EditorModal::None
+            && ctx.ui.inspectorPage == state::editor::InspectorPage::Selection
+            && status_bar::countSelection(ctx.selection).keyframes > 0) {
             mMenuModal.openKeyframeInspector(ctx);
         } else {
-            mMenuModal.resetSubpage();
-            ctx.dispatch(state::editor::actions::OpenCompactMenu{});
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
         }
     }
 

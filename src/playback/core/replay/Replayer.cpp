@@ -1260,8 +1260,10 @@ void Replayer::evaluateCameraPresentationOwned() {
                 listener               = {camOut.x, camOut.y, camOut.z, true};
                 render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
             }
-            if (pausedNative && previewShot && camOut.applyOverride
-                && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
+            if (!pausedNative) {
+                mPendingObserverPark.reset();
+            } else if (previewShot && camOut.applyOverride
+                       && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
                 mPendingObserverPark = render.evaluatedCamera;
             }
             if (!camOut.clearOverride && mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {

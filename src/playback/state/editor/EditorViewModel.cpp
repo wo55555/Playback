@@ -661,7 +661,8 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                 [&](actions::OpenCompactMenu const&) { return openModal(EditorModal::CompactMenu); },
                 [&](actions::CloseActiveModal const&) {
                     if (s.activeModal == EditorModal::None) return false;
-                    s.activeModal = EditorModal::None;
+                    s.activeModal         = EditorModal::None;
+                    s.inspectorDrawerOpen = false;
                     return true;
                 },
                 [&](actions::OpenTickInput const& act) {

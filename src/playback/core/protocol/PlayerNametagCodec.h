@@ -34,6 +34,7 @@ struct PlayerNametagInput {
     bool                        duplicateDataItemType{false};
 };
 
+[[nodiscard]] bool isLegacyPlaybackPlaceholderName(std::string_view name) noexcept;
 [[nodiscard]] bool isValidPlayerNametag(std::string_view name) noexcept;
 [[nodiscard]] std::string resolveSpawnPlayerName(std::string_view rawName, std::int64_t uniqueId);
 [[nodiscard]] std::int64_t mergeNametagVisibilityFlags(std::int64_t existingLowFlags) noexcept;

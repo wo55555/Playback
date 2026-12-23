@@ -7,6 +7,7 @@
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/game/System.h"
 #include "playback/game/caps/ActorAccessCap.h"
@@ -1095,8 +1096,14 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     }
     PassiveWorldSnapshot seed;
     auto                 request = makeSnapshotRequest(session, finishNow, pending);
+    std::string          localSourceName;
     {
         std::lock_guard lock(mMutex);
+        auto const&     spec = request.remapSpec;
+        if (spec.sourceUniqueId == mLocalSourceUniqueId && spec.sourceRuntimeId == mLocalSourceRuntimeId
+            && spec.sourceUuid == mLocalSourceUuid) {
+            localSourceName = mLocalSourceName;
+        }
         auto const&     start = mPassiveCache.startGameIdentity();
         session.gameType = protocol::resolvePlayerGameType(session.gameType, start ? start->gameType : 0);
     }
@@ -1144,7 +1151,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
             if (hasActorSpawn(actor)) packets.push_back(*actor.spawnPacket);
         return packets;
     };
-    cb.captureLocalPlayer = [this, guard, &error, &batch, &inventory, gameType = session.gameType](
+    cb.captureLocalPlayer = [this, guard, &error, &batch, &inventory, localSourceName, gameType = session.gameType](
                                 Spec const& spec
                             ) -> std::optional<std::string> {
         if (error.first) return {};
@@ -1168,7 +1175,11 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
             local.uuid      = spec.targetUuid;
             local.uniqueId  = spec.targetUniqueId;
             local.runtimeId = spec.targetRuntimeId;
-            if (!actor->displayName.empty()) local.name = actor->displayName;
+            if (!actor->displayName.empty() && !protocol::isLegacyPlaybackPlaceholderName(actor->displayName)) {
+                local.name = actor->displayName;
+            } else if (!localSourceName.empty() && !protocol::isLegacyPlaybackPlaceholderName(localSourceName)) {
+                local.name = localSourceName;
+            }
             local.x        = actor->position.x;
             local.y        = actor->position.y - core::camera::kPlayerEyeHeight;
             local.z        = actor->position.z;

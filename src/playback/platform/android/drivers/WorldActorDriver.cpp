@@ -480,14 +480,21 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
         sizeof(data), 0, &data, sizeof(data)
     );
     auto begin = mc::stripTag(data.begin), end = mc::stripTag(data.end), capacity = mc::stripTag(data.capacity);
-    if (probe.stage != platform::android::ProbeStage::ok || !isSanePtr(reinterpret_cast<void const*>(begin))
-        || !isSanePtr(reinterpret_cast<void const*>(end)) || !isSanePtr(reinterpret_cast<void const*>(capacity))
-        || end < begin || capacity < end || (end - begin) % sizeof(uintptr_t) || (capacity - begin) % sizeof(uintptr_t))
+    if (probe.stage != platform::android::ProbeStage::ok) throw BadUpdate{};
+    if ((data.begin || data.end || data.capacity)
+        && (!isSanePtr(reinterpret_cast<void const*>(begin)) || !isSanePtr(reinterpret_cast<void const*>(end))
+            || !isSanePtr(reinterpret_cast<void const*>(capacity)) || end < begin || capacity < end
+            || (end - begin) % sizeof(uintptr_t) || (capacity - begin) % sizeof(uintptr_t)))
         throw BadUpdate{};
+    auto const count = (end - begin) / sizeof(uintptr_t);
+    enum class Slot { Absent, Present, Unreadable };
     auto readItem = [&](uint16_t key, uint8_t type, auto& item) {
+        if (key >= count) return Slot::Absent;
         uintptr_t ptr{};
-        return end - begin >= (key + 1u) * sizeof(ptr) && reader(begin + key * sizeof(ptr), sizeof(ptr), &ptr)
-            && reader(ptr, sizeof(item), &item) && item.id == key && item.type == type;
+        if (!reader(begin + key * sizeof(ptr), sizeof(ptr), &ptr)) return Slot::Unreadable;
+        if (!ptr) return Slot::Absent;
+        if (!reader(ptr, sizeof(item), &item) || item.id != key || item.type != type) return Slot::Unreadable;
+        return Slot::Present;
     };
     using core::protocol::LiveNametagState;
     using core::protocol::PlayerNametagMode;
@@ -497,7 +504,7 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
     input.duplicateDataItemType = duplicateType;
 
     PlayerDataItem<uint64_t> flags{};
-    bool haveFlags = readItem(core::protocol::kActorDataKeyFlags, 7, flags);
+    bool haveFlags = readItem(core::protocol::kActorDataKeyFlags, 7, flags) == Slot::Present;
     if (!haveFlags) {
         using FlagWords = std::array<uint64_t, 3>; // ActorDataFlagComponent's 130/131-bit bitset
         auto const flagProbe = platform::android::probeEntityComponentBytes(
@@ -509,18 +516,30 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
     if (haveFlags) input.existingLowFlags = static_cast<int64_t>(flags.value);
     if (repairSpawn) {
         PlayerDataItem<McLibcxxString> item{};
-        if (readItem(core::protocol::kActorDataKeyNametag, 4, item)) {
+        auto const slot = readItem(core::protocol::kActorDataKeyNametag, 4, item);
+        if (slot == Slot::Absent) {
+            input.liveNameState = LiveNametagState::Empty;
+        } else if (slot == Slot::Present) {
             auto const liveName = viewMcLibcxxString(&item.value);
-            if (liveName.data())
-                input.liveNameState = liveName.empty() ? LiveNametagState::Empty : LiveNametagState::NonEmpty;
+            if (liveName.data()) {
+                // A long libc++ string still points into the actor, even after copying the item.
+                std::array<char, 4096> bytes;
+                if (liveName.empty()) input.liveNameState = LiveNametagState::Empty;
+                else if (liveName.size() <= bytes.size()
+                         && reader(reinterpret_cast<uintptr_t>(liveName.data()), liveName.size(), bytes.data())) {
+                    input.liveNameState = core::protocol::isLegacyPlaybackPlaceholderName({bytes.data(), liveName.size()})
+                        ? LiveNametagState::Empty : LiveNametagState::NonEmpty;
+                }
+            }
         }
         PlayerDataItem<uint8_t> always{};
-        if (readItem(core::protocol::kActorDataKeyNametagAlwaysShow, 0, always)) input.existingAlwaysShow = always.value;
-    } else {
+        if (readItem(core::protocol::kActorDataKeyNametagAlwaysShow, 0, always) == Slot::Present)
+            input.existingAlwaysShow = always.value;
+    } else if (count) {
         auto readAir = [&](uint16_t key) {
             PlayerDataItem<int16_t> entry{};
             static_assert(offsetof(PlayerDataItem<int16_t>, value) == 12);
-            if (!readItem(key, 1, entry)) throw BadUpdate{};
+            if (readItem(key, 1, entry) != Slot::Present) throw BadUpdate{};
             return entry.value;
         };
         input.airSupply    = readAir(core::protocol::kActorDataKeyAirSupply);

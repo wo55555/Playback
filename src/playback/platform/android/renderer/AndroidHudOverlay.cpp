@@ -532,7 +532,12 @@ std::vector<core::ui::RectF> collectOverlayHitRects() {
         surfaces.modalOpen = filePickerOverlay().isOpen() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
         hitRects.reserve(static_cast<size_t>(g->Windows.Size) + 1u);
         for (ImGuiWindow const* win : g->Windows) {
-            if (!win || !win->Active || win->Hidden || win->SkipItems) {
+            // Before EndFrame the implicit Debug window is still active over the native joystick.
+            if (!win || !win->Active || win->Hidden || win->SkipItems || win->IsFallbackWindow || win->Collapsed) {
+                continue;
+            }
+            // Keep custom overlays that draw directly without submitting widgets.
+            if (!win->WriteAccessed && (!win->DrawList || win->DrawList->VtxBuffer.empty())) {
                 continue;
             }
             if (win->Size.x <= 0.0f || win->Size.y <= 0.0f) {

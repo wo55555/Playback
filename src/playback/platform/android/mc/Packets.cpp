@@ -3,9 +3,11 @@
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
@@ -77,9 +79,28 @@ auto& packetReads = *new PacketReads;
 
 using core::protocol::PlayerUuid;
 using SkinCache = core::protocol::ReplaySkinCache<ScopedMcSharedPtr>;
+using NameCache = core::protocol::ReplaySkinCache<std::string>;
 
-// Game-thread only. Keep the most recently updated skins across actor despawns.
+// Game-thread only. Keep the most recently updated skins and names across actor despawns.
 auto& skinCache = *new SkinCache;
+auto& nameCache = *new NameCache;
+
+void rememberReplayPlayerName(PlayerUuid const& uuid, std::string_view name) {
+    if (core::protocol::isZeroPlayerUuid(uuid) || !core::protocol::isValidPlayerNametag(name)) return;
+    NameCache::Batch batch;
+    nameCache.stageEmplace(batch, uuid, name);
+    nameCache.commitBatch(std::move(batch));
+}
+
+std::string lookupReplayPlayerName(PlayerUuid const& uuid) {
+    if (auto const* name = nameCache.find(uuid)) return *name;
+    return {};
+}
+
+std::string resolveReplayPlayerName(PlayerUuid const& uuid, std::string_view candidate) {
+    if (core::protocol::isValidPlayerNametag(candidate)) return std::string(candidate);
+    return lookupReplayPlayerName(uuid);
+}
 
 void retainSkinOwner(AndroidGameRuntime::RawSharedPtr const& ref) noexcept {
     auto* owners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(ref.cntrl) + sizeof(void*));
@@ -114,7 +135,8 @@ bool retainReplaySkin(
 }
 
 bool preparePlayerList(
-    AndroidGameRuntime& rt, uint8_t* packet, AndroidGameAnchors const& anchors, SkinCache::Batch& batch
+    AndroidGameRuntime& rt, uint8_t* packet, AndroidGameAnchors const& anchors, SkinCache::Batch& batch,
+    NameCache::Batch& names
 ) {
     auto const& a = anchors.packets;
     // The trust pass validates the entire vector, stride, action and variant tags before we retain anything.
@@ -137,8 +159,15 @@ bool preparePlayerList(
             ? readField<int32_t>(entry, a.playerListVariantTagOff) == a.playerListVariantRemoveTag
             : packet[a.playerListActionOff] == 1;
         if (remove) {
-            skinCache.stageRemove(batch, readField<PlayerUuid>(entry, a.playerListRemoveUuidOff));
+            auto const uuid = readField<PlayerUuid>(entry, a.playerListRemoveUuidOff);
+            skinCache.stageRemove(batch, uuid);
+            nameCache.stageRemove(names, uuid);
             continue;
+        }
+        auto const uuid = readField<PlayerUuid>(entry, a.playerListAddUuidOff);
+        if (a.playerListAddNameOff >= 0 && a.playerListAddNameOff <= stride - static_cast<int32_t>(sizeof(McLibcxxString))) {
+            auto const name = viewMcLibcxxString(entry + a.playerListAddNameOff);
+            if (core::protocol::isValidPlayerNametag(name)) nameCache.stageEmplace(names, uuid, name);
         }
         if (!scratch.sp.ptr) scratch.sp = rt.createNativePacket(core::protocol::PacketIds::PlayerSkin);
         auto* skin = static_cast<uint8_t*>(scratch.sp.ptr);
@@ -156,7 +185,6 @@ bool preparePlayerList(
         }
         if (!usable) {
             // Prefer the latest valid skin over a default. A pending Remove masks the cache.
-            auto const uuid = readField<PlayerUuid>(entry, a.playerListAddUuidOff);
             if (auto const* previous = skinCache.resolveFallback(uuid, batch)) {
                 // Give the list its own reference and release the rejected skin.
                 ScopedMcSharedPtr replacement(BorrowedSkinRef{previous->sp});
@@ -179,7 +207,8 @@ std::optional<PlayerUuid> replayPlayerUuid(void* player, AndroidGameAnchors cons
     uintptr_t vt{};
     if (!readProcessMemory(mc::stripTag(player), sizeof(vt), &vt)) return {};
     vt = mc::stripTag(vt);
-    if (!vt || (vt != mc::stripTag(a.vtableRemotePlayer) && vt != mc::stripTag(a.vtablePlayer))) return {};
+    if (!vt || vt == mc::stripTag(a.vtableLocalPlayer)
+        || (vt != mc::stripTag(a.vtableRemotePlayer) && vt != mc::stripTag(a.vtablePlayer))) return {};
     return playerUuid(player, a);
 }
 
@@ -189,20 +218,38 @@ void applyReplaySkin(void* player, ScopedMcSharedPtr const& skin, AndroidGameAnc
     reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, 0);
 }
 
-void finishPlayerSpawn(AndroidGameRuntime& rt, void* level, core::protocol::AddPlayerHeader const& spawn) {
-    if (!spawn.runtimeId || !isSanePtr(level)) return;
-    auto const& a = rt.anchors();
+struct LiveReplayPlayer {
+    void* player{};
+    PlayerUuid uuid{};
+};
+
+LiveReplayPlayer findLiveReplayRemotePlayer(
+    AndroidGameRuntime& rt, void* level, uint64_t runtimeId, AndroidGameAnchors const& a
+) {
+    if (!runtimeId || !isSanePtr(level) || !rt.isOnGameThread()) return {};
     auto get = resolveInstanceVtableFn(level, a.levelGetRuntimeEntitySlot, a.levelGetRuntimeEntityVa, a);
-    if (!get) return;
-    auto player = reinterpret_cast<void* (*)(void*, uint64_t, bool)>(get)(level, spawn.runtimeId, false);
-    if (replayPlayerUuid(player, a) != spawn.uuid) return;
+    if (!get) return {};
+    auto player = reinterpret_cast<void* (*)(void*, uint64_t, bool)>(get)(level, runtimeId, false);
+    if (auto uuid = replayPlayerUuid(player, a)) return {player, *uuid};
+    return {};
+}
+
+void finishPlayerSpawn(AndroidGameRuntime& rt, void* level, core::protocol::AddPlayerHeader& spawn) {
+    spawn.name = resolveReplayPlayerName(spawn.uuid, spawn.name);
+    rememberReplayPlayerName(spawn.uuid, spawn.name);
+    auto const& a = rt.anchors();
+    auto const [player, uuid] = findLiveReplayRemotePlayer(rt, level, spawn.runtimeId, a);
+    if (!player || uuid != spawn.uuid) return;
     if (auto const* skin = skinCache.find(spawn.uuid)) applyReplaySkin(player, *skin, a);
     game::world::restoreReplayNametag(rt, player, spawn);
 }
 
-void finishSkinBatch(void* level, void* deleteFn, AndroidGameAnchors const& a, SkinCache::Batch& batch) {
+void finishPlayerBatch(
+    AndroidGameRuntime& rt, void* level, void* deleteFn, AndroidGameAnchors const& a,
+    SkinCache::Batch& batch, NameCache::Batch& names
+) {
     // Use the client actor list once for the whole packet. A runtime ID can be reused after a seek.
-    if (!batch.stagedAdds().empty() && isSanePtr(level) && deleteFn && isCodePtrInImage(a.playerUpdateSkinVa, a)
+    if ((!batch.stagedAdds().empty() || !names.stagedAdds().empty()) && isSanePtr(level) && deleteFn
         && isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) {
         auto actors = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
         std::unique_ptr<void, DeleteVoidFn> storage(actors.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
@@ -214,16 +261,27 @@ void finishSkinBatch(void* level, void* deleteFn, AndroidGameAnchors const& a, S
                 auto uuid = replayPlayerUuid(player, a);
                 if (!uuid) continue;
                 if (auto const* skin = batch.findAdded(*uuid)) applyReplaySkin(player, *skin, a);
+                if (auto const* name = names.findAdded(*uuid)) {
+                    auto const id = probeEnttActorComponent<uint64_t>(mc::stripTag(player), kRuntimeIdComponentId);
+                    if (!id || !*id || *id == UINT64_MAX) continue;
+                    core::protocol::AddPlayerHeader repair{};
+                    repair.runtimeId = *id;
+                    repair.uuid = *uuid;
+                    repair.name = *name;
+                    game::world::restoreReplayNametag(rt, player, repair);
+                }
             }
         }
     }
     skinCache.commitBatch(std::move(batch));
+    nameCache.commitBatch(std::move(names));
 }
 } // namespace
 
 namespace detail {
 void clearCachedReplaySkins() noexcept {
     skinCache.clear();
+    nameCache.clear();
 }
 
 void storePacketRead(void const* pkt, ReadPacketCapture read) {
@@ -551,8 +609,13 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
 
     auto* const packetBase = reinterpret_cast<uint8_t*>(pkt);
     SkinCache::Batch skins;
+    NameCache::Batch names;
+    uint64_t metadataRuntimeId{};
     std::optional<core::protocol::AddPlayerHeader> spawn;
-    if (packetId == core::protocol::PacketIds::AddPlayer) {
+    if (packetId == core::protocol::PacketIds::SetActorData) {
+        auto bytes = payload;
+        metadataRuntimeId = core::protocol::readVarUInt(bytes).value_or(0);
+    } else if (packetId == core::protocol::PacketIds::AddPlayer) {
         spawn = core::protocol::parseAddPlayerHeader(payload);
         if (!spawn && a.packets.addPlayerUuidOff >= 0 && a.packets.addPlayerRuntimeIdOff >= 0) {
             spawn.emplace().runtimeId = readField<uint64_t>(packetBase, a.packets.addPlayerRuntimeIdOff);
@@ -570,7 +633,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             std::memcpy(field, &gt, sizeof(gt));
         }
     } else if (packetId == core::protocol::PacketIds::PlayerList) {
-        if (!preparePlayerList(*this, packetBase, a, skins)) return false;
+        if (!preparePlayerList(*this, packetBase, a, skins, names)) return false;
     } else if (packetId == core::protocol::PacketIds::PlayerSkin) {
         // Ignore a malformed update without replacing the previous valid skin.
         if (!hasUsableReplaySkin(payload, a)) return true;
@@ -589,7 +652,19 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         );
     }
     if (spawn) finishPlayerSpawn(*this, mClientLevel.load(std::memory_order_acquire), *spawn);
-    else if (!skins.empty()) finishSkinBatch(mClientLevel.load(std::memory_order_acquire), mcDeleteFn(), a, skins);
+    else if (!skins.empty() || !names.empty()) {
+        finishPlayerBatch(*this, mClientLevel.load(std::memory_order_acquire), mcDeleteFn(), a, skins, names);
+    } else if (metadataRuntimeId) {
+        auto* level = mClientLevel.load(std::memory_order_acquire);
+        auto const [player, uuid] = findLiveReplayRemotePlayer(*this, level, metadataRuntimeId, a);
+        if (player) {
+            core::protocol::AddPlayerHeader repair{};
+            repair.runtimeId = metadataRuntimeId;
+            repair.uuid = uuid;
+            repair.name = lookupReplayPlayerName(uuid);
+            game::world::restoreReplayNametag(*this, player, repair);
+        }
+    }
     return true;
 }
 

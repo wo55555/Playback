@@ -35,6 +35,15 @@ namespace playback::game::world {
 using namespace internal;
 
 void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn) try {
+    // Our synthetic SetActorData also runs the post-dispatch repair hook.
+    static thread_local bool repairing = false;
+    if (repairing) return;
+    struct ScopedFlag {
+        bool& flag;
+        explicit ScopedFlag(bool& f) noexcept : flag(f) { flag = true; }
+        ~ScopedFlag() { flag = false; }
+    } guard(repairing);
+
     // Old recordings and minimal spawns may carry only the AddPlayer header name.
     auto metadata = playerMetadata(player, spawn.name, false, true);
     if (metadata.empty()) return;

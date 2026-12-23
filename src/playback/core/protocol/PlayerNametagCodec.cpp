@@ -36,8 +36,23 @@ struct MetadataWriter {
 
 } // namespace
 
+bool isLegacyPlaybackPlaceholderName(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "__playback_";
+    if (name.size() != prefix.size() + 36 || !name.starts_with(prefix)) return false;
+    name.remove_prefix(prefix.size());
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        char const c = name[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool isValidPlayerNametag(std::string_view name) noexcept {
-    return !name.empty() && name.size() <= kMaxPlayerNametagBytes;
+    return !name.empty() && name.size() <= kMaxPlayerNametagBytes && !isLegacyPlaybackPlaceholderName(name);
 }
 
 std::string resolveSpawnPlayerName(std::string_view rawName, std::int64_t uniqueId) {

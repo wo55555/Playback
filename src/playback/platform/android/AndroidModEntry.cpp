@@ -1,7 +1,7 @@
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-
 #include "playback/Playback.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/editor/ui/EditorRootView.h"
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/AndroidRuntimeBootstrap.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
@@ -21,7 +21,6 @@
 #include <unistd.h>
 
 namespace playback::platform::android {
-
 [[nodiscard]] bool suppressOverlayForGameScreen();
 
 class PlaybackAndroidMod final {
@@ -44,9 +43,7 @@ public:
             auto result = i18n::loadDirectory(root / "lang", game::system::activeLocale(mContext));
             if (!result.ok) log::warn(mContext, "Android i18n: {}", result.error);
             return true;
-        } catch (...) {
-            return false;
-        }
+        } catch (...) { return false; }
     }
 
     bool enable(pl::mod::ModContext& ctx) {
@@ -59,23 +56,19 @@ public:
             if (!mBootstrap.installSurface([this](int w, int h, float scale) { frame(w, h, scale); }))
                 return rollback("surface hooks");
             return defer() || installRuntime();
-        } catch (...) {
-            return rollback("platform setup");
-        }
+        } catch (...) { return rollback("platform setup"); }
     }
 
     bool disable(pl::mod::ModContext&) {
         std::lock_guard lock(mLifecycle);
         return teardown();
     }
-
     bool unload(pl::mod::ModContext& ctx) { return disable(ctx); }
 
 private:
     enum class Phase { Idle, Surface, Starting, Running, Stopping };
 
-    // Yield the first focus-event batch before installing detours. Keep the looper
-    // available for rollback if the first game update fails to start Playback.
+    // Yield initial focus events before detours; keep the looper for startup rollback.
     bool defer() {
         auto* looper = ALooper_forThread();
         if (!looper) return false;
@@ -105,8 +98,7 @@ private:
             return 0;
         }
         if (self.mPhase == Phase::Surface) self.installRuntime();
-        if (self.mPhase == Phase::Starting || (self.mPhase == Phase::Stopping && !self.mPlayback.isSettled()))
-            return 1;
+        if (self.mPhase == Phase::Starting || (self.mPhase == Phase::Stopping && !self.mPlayback.isSettled())) return 1;
         if (self.mPhase == Phase::Stopping) self.teardown();
         self.cancelTimer();
         return 0;
@@ -159,6 +151,12 @@ private:
                     return;
                 }
                 if (auto binding = mPlayback.editorBinding()) {
+                    // start() has already made the editor available to frame().
+                    std::lock_guard renderLock(mRender);
+                    binding->editorRoot.setCameraProviders({
+                        [] { return game::runtime().currentRenderCameraProjection(); },
+                        [] { return game::runtime().currentRendererCameraState(); },
+                    });
                     std::lock_guard contextLock(mContext.mutex);
                     mContext.editorContext = &binding->editorContext;
                 }
@@ -167,10 +165,7 @@ private:
                 mTickStartNs = 0;
                 log::info(mContext, "PLAYBACK_ANDROID_READY generation={}", mPlayback.generation());
             }
-            if (mPhase == Phase::Stopping) {
-                pumpStop();
-                return;
-            }
+            if (mPhase == Phase::Stopping) return pumpStop();
             if (mPhase != Phase::Running) return;
             auto session = game::client::sessionState(mContext);
             bool ready = AndroidEglOverlay::instance().isEglReady();
@@ -208,6 +203,8 @@ private:
         std::lock_guard lock(mRender);
         releaseRender();
         if (!mPlayback.isRunning() || width <= 0 || height <= 0) return;
+        game::runtime().setViewportDimensions(width, height);
+        game::runtime().useSubmittedCameraProjection();
         auto& input = AndroidInputBridge::instance();
         if (suppressOverlayForGameScreen()) {
             input.setOverlayHitRects({}, false);
@@ -216,8 +213,7 @@ private:
         }
         mPlayback.draw({static_cast<uint32_t>(width), static_cast<uint32_t>(height), scale}, ImGui::GetIO().DeltaTime);
         drawHudOverlay(width, height, scale);
-        auto& picker = filePickerOverlay();
-        picker.draw(width, height, scale);
+        filePickerOverlay().draw(width, height, scale);
         auto rects = collectOverlayHitRects();
         bool const modal = isOverlayModalActive();
         input.setOverlayHitRects(rects, modal);
@@ -239,8 +235,7 @@ private:
         if (!lock) return;
         filePickerOverlay().cancelActive();
         (void)mPlayback.stop();
-        // With the surface gone no EGL frame can run. The Android release path
-        // only cancels receipts and removes hooks under exclusive ownership.
+        // Without EGL frames, release receipts and hooks while holding mRender.
         if (!AndroidEglOverlay::instance().isEglReady() && mPlayback.renderReleaseRequested()) {
             releaseRender();
             (void)mPlayback.stop();
@@ -267,9 +262,7 @@ private:
             if (!mBootstrap.shutdown()) return false;
             mPhase = Phase::Idle;
             return true;
-        } catch (...) {
-            return false;
-        }
+        } catch (...) { return false; }
     }
 
     game::Context& mContext{game::activeContext()};
@@ -294,5 +287,4 @@ PL_REGISTER_MOD(
     playback::platform::android::PlaybackAndroidMod::instance()
 )
 #pragma GCC visibility pop
-
 #endif

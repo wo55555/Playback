@@ -14,7 +14,24 @@ std::string raw(char const (&s)[N]) {
     return std::string(s, N - 1);
 }
 
-TEST(PlayerNametagCodecTest, NameValidityUsesByteLengthOnly) {
+TEST(PlayerNametagCodecTest, RecognizesOnlyExactLegacyPlaceholderNames) {
+    EXPECT_TRUE(isLegacyPlaybackPlaceholderName("__playback_12345678-1234-5678-9abc-def012345678"));
+    EXPECT_TRUE(isLegacyPlaybackPlaceholderName("__playback_12345678-1234-5678-9ABC-DEF012345678"));
+    EXPECT_FALSE(isLegacyPlaybackPlaceholderName(""));
+    EXPECT_FALSE(isLegacyPlaybackPlaceholderName("Alex"));
+    EXPECT_FALSE(isLegacyPlaybackPlaceholderName("__playback_short"));
+    EXPECT_FALSE(isLegacyPlaybackPlaceholderName("__playback_12345678-1234-5678-9abc-def01234567g"));
+    EXPECT_FALSE(isLegacyPlaybackPlaceholderName("__playback_12345678-1234-5678-9abc-def012345678_extra"));
+}
+
+TEST(PlayerNametagCodecTest, RejectsLegacyPlaceholderForNametagAndSpawn) {
+    constexpr auto placeholder = "__playback_12345678-1234-5678-9abc-def012345678";
+    EXPECT_FALSE(isValidPlayerNametag(placeholder));
+    EXPECT_TRUE(isValidPlayerNametag("Alex"));
+    EXPECT_EQ(resolveSpawnPlayerName(placeholder, 42), "Player 42");
+}
+
+TEST(PlayerNametagCodecTest, EnforcesNametagByteLengthLimits) {
     std::string const limit(256, 'x');
     EXPECT_FALSE(isValidPlayerNametag({}));
     EXPECT_TRUE(isValidPlayerNametag(raw("a\0b")));

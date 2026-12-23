@@ -456,6 +456,9 @@ TEST_F(WorldCaptureTest, CountsUnresolvedSeedOnlyWhenDimensionTerrainIsReady) {
     EXPECT_EQ(capture.sensitivePacketStats().droppedUnresolvedCount, 0u);
     addColumn();
     auto result = capture.stepInitialSnapshot(false, true);
+    for (int i = 0; i < 16 && result.status == Status::Pending; ++i) {
+        result = capture.stepInitialSnapshot(false, true);
+    }
     ASSERT_EQ(result.status, Status::Ready) << result.error;
     EXPECT_EQ(capture.sensitivePacketStats().droppedUnresolvedCount, 1u);
 }
@@ -524,6 +527,42 @@ TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPa
     auto local=protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
     ASSERT_TRUE(local);
     EXPECT_EQ(local->name,"rotated");
+}
+
+TEST_F(WorldCaptureTest, MinimalLocalSpawnUsesMatchingPlayerListNameBeforeDefault) {
+    start();
+    auto expectSpawnName = [&](char const* displayName, char const* expected) {
+        inputs.localActor->displayName = displayName;
+        fake::setRecordingInputs(ctx, inputs);
+        ASSERT_TRUE(capture.beginRotationSnapshot(&error)) << error;
+        auto const bundle = capture.stepRotationSnapshot(true);
+        ASSERT_EQ(bundle.status, Status::Ready) << bundle.error;
+        ASSERT_TRUE(bundle.localPlayerPayload);
+        auto const spawn = protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
+        ASSERT_TRUE(spawn);
+        EXPECT_EQ(spawn->name, expected) << displayName;
+    };
+    expectSpawnName("", "Player");
+
+    format::ByteBuffer startGame;
+    startGame.writeVarInt64(inputs.localActor->uniqueId);
+    startGame.writeUnsignedVarInt64(inputs.localActor->runtimeId);
+    startGame.writeVarInt(0);
+    for (int i = 0; i < 5; ++i) startGame.writeFloat(0.f); // Position and rotation.
+    capture.onPassiveObservedPacket(ids::StartGame, startGame.mBuffer);
+
+    std::array<uint8_t, 16> const uuid{7};
+    format::ByteBuffer list;
+    list.writeUnsignedVarInt(1);
+    list.writeByte(1);
+    list.writeByte(0); // Add entry.
+    list.write(uuid.data(), uuid.size());
+    list.writeVarInt64(inputs.localActor->uniqueId);
+    list.writeString("Alex");
+    capture.onPassiveObservedPacket(ids::PlayerList, list.mBuffer);
+
+    expectSpawnName("", "Alex");
+    expectSpawnName("__playback_12345678-1234-5678-9abc-def012345678", "Alex");
 }
 
 TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
