@@ -187,7 +187,7 @@ private:
     void commitRecordedPoses(int64_t tick);
     void clearRecordedPoses() noexcept;
     void queueRecordedPose(int64_t actorUniqueId, EntityRenderPose previous, EntityRenderPose current);
-    void queueRecordedCamera(format::ReplayLocalCameraSample const& camera, bool hasViewPose);
+    void queueRecordedCamera(format::ReplayLocalCameraSample const& camera);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const;
 
@@ -216,11 +216,12 @@ private:
     int                            mInFlightPostTick{0};
     bool                           mHasLatestPose{false};
     keyframe::CameraRenderState    mLatestPose{};
+    // Camera actions are deltas. An in-place seek clears interpolation but keeps the decoded state.
+    format::ReplayLocalCameraSample mRecordedCamera{};
     // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process
     // singleton; core owns one per dispatch so two replays cannot share a camera.
     BufferedPoseHistory                            mPoseHistory;
     int64_t                                        mPoseCommitTick{-1};
-    bool                                           mRecorderPoseCommitted{false};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
     std::unordered_map<std::string, int64_t>       mPlayerUuidChoices;
 };

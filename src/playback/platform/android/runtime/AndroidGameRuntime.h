@@ -396,6 +396,7 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentRendererCameraState() const;
     [[nodiscard]] std::optional<editor::graphics::RenderCameraProjection> currentRenderCameraProjection() const;
     void                                                                  useSubmittedCameraProjection();
+    void                                                                  enqueueCurrentCameraProjection();
 
     void               setForceHideHud(bool hide) noexcept;
     [[nodiscard]] bool isForceHideHud() const noexcept;
@@ -466,6 +467,7 @@ public:
     void                clearEntityVisibility();
     void                setExportSubjectProvider(std::function<std::optional<int64_t>()> provider);
     void                setExportSubjectHidden(bool hidden);
+    void                setFollowedSubjectHidden(int64_t uniqueId, uint64_t runtimeId);
     [[nodiscard]] bool  areReplayParticlesHidden() const noexcept;
     [[nodiscard]] void* getActorSpatialNetworkData(void const* actor) const noexcept;
 
@@ -1097,6 +1099,8 @@ private:
     std::function<std::optional<int64_t>()> mExportSubjectProvider;
     std::atomic<int64_t>                    mExportHiddenUniqueId{0};
     std::atomic<uint64_t>                   mExportHiddenRuntimeId{0};
+    std::atomic<int64_t>                    mFollowedHiddenUniqueId{0};
+    std::atomic<uint64_t>                   mFollowedHiddenRuntimeId{0};
     core::replay::EntityVisibilityState     mEntityVisibility{};
     std::atomic<bool>                       mEntityVisibilityFiltersActors{false};
     std::atomic<bool>                       mEntityVisibilityHideParticles{false};

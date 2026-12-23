@@ -1,15 +1,16 @@
 #include "fakes/FakeGame.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
-#include "playback/core/protocol/PacketLifecycle.h"
-#include "playback/core/protocol/PacketCodec.h"
 
 #include <array>
 #include <cstddef>
@@ -363,6 +364,332 @@ TEST(PacketCodecTest, RoundTripsAndRemapsUpdatePlayerGameType) {
     for (size_t n = 0; n < bytes.size(); ++n)
         EXPECT_FALSE(extractUpdatePlayerGameType(std::string_view(bytes).substr(0, n)).has_value());
     EXPECT_FALSE(extractUpdatePlayerGameType(bytes + '\0').has_value());
+}
+
+void writeTestAttribute(ByteBuffer& out, std::string_view name, float current, bool modified = false) {
+    for (float value : {-1.0f, 40.0f, current, 0.0f, 20.0f, 5.0f}) out.writeFloat(value);
+    out.writeString(name);
+    out.writeUnsignedVarInt(modified ? 1 : 0);
+    if (!modified) return;
+    out.writeString("modifier-id");
+    out.writeString("bonus");
+    out.writeFloat(2.5f);
+    out.writeUnsignedInt(1);
+    out.writeUnsignedInt(2);
+    out.writeBool(true);
+}
+
+TEST(PacketCodecTest, RewritesOnlyHudAttributesAndStripsModifiersWhilePreservingTick) {
+    constexpr uint64_t target = 1ull << 40;
+    constexpr uint64_t tick   = (1ull << 48) + 7;
+    ByteBuffer         input;
+    input.writeUnsignedVarInt64(300);
+    input.writeUnsignedVarInt(7);
+    writeTestAttribute(input, "minecraft:health", 0, true);
+    writeTestAttribute(input, "minecraft:movement", 0.1f, true);
+    ByteBuffer expected;
+    expected.writeUnsignedVarInt64(target);
+    expected.writeUnsignedVarInt(6);
+    writeTestAttribute(expected, "minecraft:health", 1);
+    for (auto* packet : {&input, &expected}) {
+        writeTestAttribute(*packet, "minecraft:player.hunger", 13);
+        writeTestAttribute(*packet, "minecraft:player.level", 9);
+        writeTestAttribute(*packet, "minecraft:player.experience", 0.75f);
+        writeTestAttribute(*packet, "minecraft:absorption", 4);
+        writeTestAttribute(*packet, "minecraft:player.saturation", 2.5f);
+        packet->writeUnsignedVarInt64(tick);
+    }
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(input.view(), target).value(), expected.mBuffer);
+    for (size_t n = 0; n < input.view().size(); ++n) {
+        EXPECT_FALSE(rewriteHudUpdateAttributesPacket(input.view().substr(0, n), target).has_value());
+    }
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(input.view(), 0).has_value());
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(input.mBuffer + '\0', target).has_value());
+}
+
+TEST(PacketCodecTest, HealthClampRejectsNonFiniteValuesAndCanBeDisabled) {
+    auto health = [](float current) {
+        ByteBuffer out;
+        out.writeUnsignedVarInt64(42);
+        out.writeUnsignedVarInt(1);
+        writeTestAttribute(out, "minecraft:health", current);
+        out.writeUnsignedVarInt64(0);
+        return out.mBuffer;
+    };
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(health(std::numeric_limits<float>::quiet_NaN()), 42).has_value());
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(health(0), 42, false).value(), health(0));
+}
+
+std::string
+attributeDelta(uint64_t actor, std::string_view name, float value, uint64_t tick = 1, bool modified = false) {
+    ByteBuffer out;
+    out.writeUnsignedVarInt64(actor);
+    out.writeUnsignedVarInt(1);
+    writeTestAttribute(out, name, value, modified);
+    out.writeUnsignedVarInt64(tick);
+    return std::move(out.mBuffer);
+}
+
+TEST(PacketCodecTest, HudRestoreCapturesOnlyWrittenFieldsAndKeepsFirstRealZero) {
+    ByteBuffer own;
+    own.writeUnsignedVarInt64(300);
+    own.writeUnsignedVarInt(2);
+    writeTestAttribute(own, "minecraft:health", 0, true);
+    writeTestAttribute(own, "minecraft:player.level", 12);
+    own.writeUnsignedVarInt64(7);
+    auto const health = attributeDelta(300, "minecraft:health", 8);
+    auto const hunger = attributeDelta(300, "minecraft:player.hunger", 6);
+    auto const saved  = extendHudRestorePacket({}, own.view(), health).value();
+    EXPECT_EQ(saved, attributeDelta(300, "minecraft:health", 0, 7));
+    EXPECT_EQ(extendHudRestorePacket(saved, health, health).value(), saved);
+
+    auto const candidate = extendHudRestorePacket(saved, own.view(), hunger).value();
+    ByteBuffer expected;
+    expected.writeUnsignedVarInt64(300);
+    expected.writeUnsignedVarInt(2);
+    writeTestAttribute(expected, "minecraft:health", 0);
+    for (float value : {0.f, 20.f, 20.f, 0.f, 20.f, 20.f}) expected.writeFloat(value);
+    expected.writeString("minecraft:player.hunger");
+    expected.writeUnsignedVarInt(0);
+    expected.writeUnsignedVarInt64(7);
+    EXPECT_EQ(candidate, expected.mBuffer);
+    EXPECT_EQ(extendHudRestorePacket(candidate, hunger, health).value(), candidate);
+
+    // If the write failed, retry from the committed restore packet with the newly observed hunger value.
+    ByteBuffer retry;
+    retry.writeUnsignedVarInt64(300);
+    retry.writeUnsignedVarInt(2);
+    writeTestAttribute(retry, "minecraft:health", 0);
+    writeTestAttribute(retry, "minecraft:player.hunger", 13);
+    retry.writeUnsignedVarInt64(7);
+    auto const latest = attributeDelta(300, "minecraft:player.hunger", 13);
+    EXPECT_EQ(extendHudRestorePacket(saved, latest, hunger).value(), retry.mBuffer);
+}
+
+TEST(PacketCodecTest, HudRestoreWithoutBaselineDefaultsOnlyTheTouchedFieldAndRejectsForeignOwners) {
+    auto const health  = attributeDelta(300, "minecraft:health", 8);
+    auto const foreign = attributeDelta(301, "minecraft:health", 1);
+    auto const restore = extendHudRestorePacket({}, {}, health).value();
+    ByteBuffer in(restore);
+    EXPECT_EQ(in.getUnsignedVarInt64().value(), 300u);
+    EXPECT_EQ(in.getUnsignedVarInt().value(), 1u);
+    for (float value : {0.f, 20.f, 20.f, 0.f, 20.f, 20.f}) EXPECT_EQ(in.getFloat().value(), value);
+    EXPECT_EQ(in.getString(64).value(), "minecraft:health");
+    EXPECT_EQ(in.getUnsignedVarInt().value(), 0u);
+    EXPECT_EQ(in.getUnsignedVarInt64().value(), 0u);
+    EXPECT_EQ(in.mReadPointer, restore.size());
+    EXPECT_FALSE(extendHudRestorePacket(restore, {}, foreign).has_value());
+    EXPECT_FALSE(extendHudRestorePacket({}, foreign, health).has_value());
+    EXPECT_FALSE(extendHudRestorePacket(restore, {}, {}).has_value());
+}
+
+TEST(PacketCodecTest, Merges117RecordedAttributesWithoutDroppingOtherRecordsOrModifiers) {
+    constexpr auto id       = PacketIds::UpdateAttributes;
+    constexpr auto actor    = kRecordedPlayerRuntimeId;
+    auto           snapshot = [](uint64_t runtime, float hunger, float movement, uint64_t tick, bool hudOnly) {
+        ByteBuffer out;
+        out.writeUnsignedVarInt64(runtime);
+        out.writeUnsignedVarInt(hudOnly ? 6 : 117);
+        writeTestAttribute(out, "minecraft:health", 7, !hudOnly);
+        if (!hudOnly) {
+            for (int i = 0; i < 110; ++i) writeTestAttribute(out, "test:custom_" + std::to_string(i), 0);
+            writeTestAttribute(out, "minecraft:movement", movement, true);
+        }
+        writeTestAttribute(out, "minecraft:absorption", 4);
+        writeTestAttribute(out, "minecraft:player.hunger", hunger);
+        writeTestAttribute(out, "minecraft:player.saturation", 2.5f);
+        writeTestAttribute(out, "minecraft:player.level", 9);
+        writeTestAttribute(out, "minecraft:player.experience", 0.75f);
+        out.writeUnsignedVarInt64(tick);
+        return std::move(out.mBuffer);
+    };
+    ActorEquipmentCache cache;
+    observeActorEquipment(cache, id, snapshot(actor, 20, 0.1f, 0, false));
+    observeActorEquipment(cache, id, attributeDelta(actor, "minecraft:movement", 0.2f, 42, true));
+    EXPECT_EQ(cache.at({id, actor}).payload, snapshot(actor, 20, 0.2f, 42, false));
+    observeActorEquipment(cache, id, attributeDelta(actor, "minecraft:player.hunger", 13, 43));
+    auto const& merged = cache.at({id, actor}).payload;
+    EXPECT_EQ(merged, snapshot(actor, 13, 0.2f, 43, false));
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(merged, 300).value(), snapshot(300, 13, 0, 43, true));
+}
+
+TEST(PacketCodecTest, Deduplicates117RecordsTo14NamesBeforeHudRewriteAndDeltaMerge) {
+    constexpr auto id       = PacketIds::UpdateAttributes;
+    constexpr auto actor    = kRecordedPlayerRuntimeId;
+    auto           snapshot = [](uint32_t count, float hunger, uint64_t tick) {
+        ByteBuffer out;
+        out.writeUnsignedVarInt64(count == 6 ? 300 : kRecordedPlayerRuntimeId);
+        out.writeUnsignedVarInt(count);
+        writeTestAttribute(out, "minecraft:health", 7);
+        if (count != 6) writeTestAttribute(out, "minecraft:movement", 0.1f);
+        writeTestAttribute(out, "minecraft:absorption", 4);
+        if (count != 6) {
+            writeTestAttribute(out, "minecraft:attack_damage", 1);
+            writeTestAttribute(out, "minecraft:knockback_resistance", 0);
+            writeTestAttribute(out, "minecraft:follow_range", 16);
+            writeTestAttribute(out, "minecraft:luck", 0);
+            writeTestAttribute(out, "minecraft:underwater_movement", 0.02f);
+            writeTestAttribute(out, "minecraft:lava_movement", 0.02f);
+        }
+        if (count == 117) {
+            // Record ten repeats health. The remaining distinct names follow 103 identical repeats.
+            for (int i = 0; i < 8; ++i) writeTestAttribute(out, "minecraft:health", 7);
+            for (int i = 0; i < 95; ++i) writeTestAttribute(out, "minecraft:attack_damage", 1);
+        }
+        writeTestAttribute(out, "minecraft:player.hunger", hunger);
+        writeTestAttribute(out, "minecraft:player.saturation", 2.5f);
+        writeTestAttribute(out, "minecraft:player.level", 9);
+        writeTestAttribute(out, "minecraft:player.experience", 0.75f);
+        if (count != 6) writeTestAttribute(out, "minecraft:player.exhaustion", 0);
+        out.writeUnsignedVarInt64(tick);
+        return std::move(out.mBuffer);
+    };
+    auto const input = snapshot(117, 20, 0);
+    ASSERT_EQ(input.size(), 5687u);
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(input, 300).value(), snapshot(6, 20, 0));
+    ActorEquipmentCache cache;
+    observeActorEquipment(cache, id, input);
+    EXPECT_EQ(cache.at({id, actor}).payload, snapshot(14, 20, 0));
+    // Exercise the parser's compact index directly against a previously cached uncollapsed snapshot.
+    cache.at({id, actor}).payload = input;
+    observeActorEquipment(cache, id, attributeDelta(actor, "minecraft:player.hunger", 13, 43));
+    auto const& merged = cache.at({id, actor}).payload;
+    EXPECT_EQ(merged, snapshot(14, 13, 43));
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(merged, 300).value(), snapshot(6, 13, 43));
+    observeActorEquipment(cache, id, snapshot(117, 8, 44));
+    EXPECT_EQ(cache.at({id, actor}).payload, snapshot(14, 8, 44));
+}
+
+TEST(PacketCodecTest, IndependentDeltasStayIsolatedAcrossRemovalRespawnAndSnapshotRecreation) {
+    constexpr auto      id = PacketIds::UpdateAttributes;
+    ActorEquipmentCache cache;
+    auto const          health = attributeDelta(42, "minecraft:health", 0);
+    auto const          hunger = attributeDelta(42, "minecraft:player.hunger", 10);
+    auto const          other  = attributeDelta(7, "minecraft:player.level", 3);
+    observeActorEquipment(cache, id, health);
+    observeActorEquipment(cache, id, other);
+    observeActorEquipment(cache, id, hunger);
+    ByteBuffer expected;
+    expected.writeUnsignedVarInt64(42);
+    expected.writeUnsignedVarInt(2);
+    writeTestAttribute(expected, "minecraft:health", 0);
+    writeTestAttribute(expected, "minecraft:player.hunger", 10);
+    expected.writeUnsignedVarInt64(1);
+    EXPECT_EQ(cache.at({id, 42}).payload, expected.mBuffer);
+    observeActorEquipment(cache, PacketIds::RemoveActor, encodeRemoveActor(7), {-55, 42});
+    EXPECT_EQ(cache.size(), 2u);
+    observeActorEquipment(cache, PacketIds::RemoveActor, encodeRemoveActor(-55), {-55, 42});
+    EXPECT_FALSE(cache.contains({id, 42}));
+    observeActorEquipment(cache, id, hunger);
+    EXPECT_EQ(cache.at({id, 42}).payload, hunger);
+    ByteBuffer respawn;
+    for (int i = 0; i < 3; ++i) respawn.writeFloat(0);
+    respawn.writeByte(1);
+    respawn.writeUnsignedVarInt64(42);
+    observeActorEquipment(cache, PacketIds::Respawn, respawn.view());
+    EXPECT_FALSE(cache.contains({id, 42}));
+    observeActorEquipment(cache, id, health);
+    MinimalAddPlayerSpec spawn;
+    spawn.runtimeId = 42;
+    observeActorEquipment(cache, PacketIds::AddPlayer, encodeMinimalAddPlayer(spawn));
+    EXPECT_FALSE(cache.contains({id, 42}));
+    EXPECT_EQ(cache.at({id, 7}).payload, other);
+}
+
+TEST(PacketCodecTest, MalformedAttributeDeltasNeverReplaceValidCacheEntries) {
+    constexpr auto      id = PacketIds::UpdateAttributes;
+    ActorEquipmentCache cache;
+    auto const          original = attributeDelta(42, "minecraft:health", 7);
+    observeActorEquipment(cache, id, original);
+    auto reject = [&](std::string const& bad) {
+        EXPECT_FALSE(rewriteHudUpdateAttributesPacket(bad, 300).has_value());
+        observeActorEquipment(cache, id, bad);
+        EXPECT_EQ(cache.size(), 1u);
+        EXPECT_EQ(cache.at({id, 42}).payload, original);
+    };
+    reject(attributeDelta(0, "minecraft:health", 4));
+    reject(attributeDelta(UINT64_MAX, "minecraft:health", 4));
+    reject(attributeDelta(42, "minecraft:movement", std::numeric_limits<float>::infinity()));
+    reject(attributeDelta(42, "minecraft:health", 41));
+    reject(attributeDelta(42, std::string(257, 'x'), 1));
+    reject(original + '\0');
+    reject(original.substr(0, original.size() - 1));
+    reject(std::string(256 * 1024 + 1, 'x'));
+    auto bad             = attributeDelta(42, "minecraft:health", 8, 1, true);
+    bad[bad.size() - 10] = '\x7f'; // Invalid modifier operation.
+    reject(bad);
+    bad = attributeDelta(42, "minecraft:health", 8, 1, true);
+    bad.replace(bad.size() - 14, 4, "\x00\x00\xc0\x7f", 4); // NaN modifier amount.
+    reject(bad);
+    for (bool modified : {false, true}) {
+        ByteBuffer conflict;
+        conflict.writeUnsignedVarInt64(42);
+        conflict.writeUnsignedVarInt(2);
+        writeTestAttribute(conflict, "minecraft:health", 7);
+        writeTestAttribute(conflict, "minecraft:health", modified ? 7 : 8, modified);
+        conflict.writeUnsignedVarInt64(1);
+        reject(conflict.mBuffer); // Same name, different value or modifiers.
+    }
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(original, UINT64_MAX).has_value());
+    ByteBuffer tooMany;
+    tooMany.writeUnsignedVarInt64(42);
+    tooMany.writeUnsignedVarInt(1025);
+    for (int i = 0; i < 1025; ++i) writeTestAttribute(tooMany, std::to_string(i), 0);
+    tooMany.writeUnsignedVarInt64(0);
+    reject(tooMany.mBuffer);
+    for (uint64_t actor = 1; actor <= 257; ++actor)
+        observeActorEquipment(cache, id, attributeDelta(actor, "minecraft:health", 8));
+    EXPECT_EQ(cache.size(), 256u);
+    EXPECT_FALSE(cache.contains({id, 257}));
+    observeActorEquipment(cache, id, original);
+    EXPECT_EQ(cache.at({id, 42}).payload, original);
+    cache.at({id, 7}).payload = original; // Mismatched source must never be merged into another actor's packet.
+    auto const level          = attributeDelta(7, "minecraft:player.level", 2);
+    observeActorEquipment(cache, id, level);
+    EXPECT_EQ(cache.at({id, 7}).payload, level);
+}
+
+TEST(PacketCodecTest, RejectsNonHudOnlyAndMalformedDiscardedModifiers) {
+    ByteBuffer input;
+    input.writeUnsignedVarInt64(1);
+    input.writeUnsignedVarInt(1);
+    writeTestAttribute(input, "minecraft:movement", 0.1f);
+    input.writeUnsignedVarInt64(0);
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(input.view(), 2).has_value());
+
+    input.clear();
+    input.writeUnsignedVarInt64(1);
+    input.writeUnsignedVarInt(2);
+    writeTestAttribute(input, "minecraft:health", 15);
+    writeTestAttribute(input, "minecraft:movement", 0.1f, true);
+    input.mBuffer.back() = '\x02'; // Invalid serializable flag on the discarded attribute.
+    input.writeUnsignedVarInt64(0);
+    EXPECT_FALSE(rewriteHudUpdateAttributesPacket(input.view(), 2).has_value());
+}
+
+TEST(PacketCodecTest, DefaultHudAttributesRoundTripWithVanillaValues) {
+    auto const packet = encodeDefaultHudUpdateAttributesPacket(300);
+    ByteBuffer in(packet);
+    EXPECT_EQ(in.getUnsignedVarInt64().value(), 300u);
+    EXPECT_EQ(in.getUnsignedVarInt().value(), 6u);
+    auto check = [&](std::string_view name, float maximum, float current) {
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_EQ(in.getFloat().value(), 0.0f);
+            EXPECT_EQ(in.getFloat().value(), maximum);
+            EXPECT_EQ(in.getFloat().value(), current);
+        }
+        EXPECT_EQ(in.getString(64).value(), name);
+        EXPECT_EQ(in.getUnsignedVarInt().value(), 0u);
+    };
+    check("minecraft:health", 20, 20);
+    check("minecraft:absorption", 16, 0);
+    check("minecraft:player.hunger", 20, 20);
+    check("minecraft:player.saturation", 20, 5);
+    check("minecraft:player.level", 24791, 0);
+    check("minecraft:player.experience", 1, 0);
+    EXPECT_EQ(in.getUnsignedVarInt64().value(), 0u);
+    EXPECT_EQ(in.mReadPointer, packet.size());
+    EXPECT_EQ(rewriteHudUpdateAttributesPacket(packet, 300).value(), packet);
 }
 
 TEST(PacketCodecTest, MinimalAddPlayerWritesExplicitGameType) {

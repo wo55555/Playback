@@ -7,11 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace playback::core::protocol {
@@ -43,6 +45,26 @@ struct ActorSpawnIds {
 [[nodiscard]] std::optional<int32_t> extractUpdatePlayerGameType(
     std::string_view payload, int64_t* targetUniqueIdOut = nullptr, uint64_t* tickOut = nullptr
 ) noexcept;
+
+[[nodiscard]] std::optional<std::string>
+rewriteHudUpdateAttributesPacket(std::string_view payload, uint64_t targetRuntimeId, bool clampHealthMinOne = true);
+
+[[nodiscard]] std::string encodeDefaultHudUpdateAttributesPacket(uint64_t targetRuntimeId);
+
+// All packets address the observer. Commit the result only after the mirrored write succeeds.
+[[nodiscard]] std::optional<std::string>
+extendHudRestorePacket(std::string_view previousRestore, std::string_view observerBaseline, std::string_view mirrored);
+
+using ActorEquipmentCache = std::map<std::pair<uint16_t, uint64_t>, format::SerializedPacket>;
+
+[[nodiscard]] bool isActorEquipmentEvent(uint16_t id) noexcept;
+// Resolve RemoveActor's unique ID before native dispatch; all other events carry a runtime ID.
+void observeActorEquipment(
+    ActorEquipmentCache& cache,
+    uint16_t             id,
+    std::string_view     payload,
+    ActorSpawnIds        removed = {}
+);
 
 [[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec);
 

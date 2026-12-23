@@ -7,18 +7,101 @@
 
 namespace playback::state {
 
+namespace {
+static_assert(std::atomic<std::uint8_t>::is_always_lock_free);
+enum PreviewBit : std::uint8_t { Paused = 1, FreeView = 2, SeekPending = 4 };
+} // namespace
+
 EditorState EditorContext::snapshot() const {
     std::scoped_lock lock(mMutex);
     return mState;
+}
+
+EditorContext::PreviewFlags EditorContext::previewFlags() const noexcept {
+    auto const bits = mPreviewFlags.load(std::memory_order_acquire);
+    return {(bits & Paused) != 0, (bits & FreeView) != 0, (bits & SeekPending) != 0};
+}
+
+void EditorContext::publishPreviewFlagsLocked() noexcept {
+    std::uint8_t bits{};
+    if (mState.paused) bits |= Paused;
+    if (mState.previewFreeView) bits |= FreeView;
+    if (mState.seekPending) bits |= SeekPending;
+    mPreviewFlags.store(bits, std::memory_order_release);
 }
 
 float EditorContext::previewPartialTick() const noexcept {
     return mReplayer.previewPartialTick();
 }
 
+core::replay::LiveRenderClockState EditorContext::liveRenderClock() const noexcept {
+    return mReplayer.liveRenderClock();
+}
+
+std::optional<keyframe::CameraTimelineSample> EditorContext::sampleFollowCamera(
+    core::replay::PreviewFrameSamples const& samples,
+    std::optional<int64_t>                   subjectId,
+    bool                                     thirdPerson
+) const {
+    using Mode         = editing::model::CameraKeyframeMode;
+    auto const& time   = samples.followTime;
+    auto const& entity = samples.entityTime;
+    if (!subjectId || samples.cameraPaused || !time || !entity || !time->isValid() || !entity->isValid()
+        || !mReplayer.isActive() || mReplayer.isSeekPending()
+        || mReplayer.exportPhase() != core::replay::ReplayExportTimelinePhase::Inactive)
+        return std::nullopt;
+
+    auto const tick    = mReplayer.getCurrentTick();
+    auto const applied = mReplayer.appliedTick();
+    if (time->floorTick() < tick || time->requiredAppliedTick() > mReplayer.getTotalTicks()
+        || entity->floorTick() != std::max(0, applied - 1))
+        return std::nullopt;
+
+    auto const                     generation = keyframe::previewPoseGeneration();
+    keyframe::CameraTimelineSample result;
+    result.mode = thirdPerson ? Mode::ThirdPerson : Mode::FirstPerson;
+    if (mReplayer.isFollowingRecordedPlayer()) {
+        auto const pose = mReplayer.sampleManualFollowCamera(*entity, *subjectId, thirdPerson);
+        if (!pose) return std::nullopt;
+        result.state = *pose;
+    } else {
+        auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
+        if (!timeline) return std::nullopt;
+        auto const shot = timeline->shotAt(time->floorTick());
+        if (!shot || shot.mode != result.mode || mReplayer.resolveReplaySubjectRawId(shot.subject) != subjectId)
+            return std::nullopt;
+        // At high speeds the camera clock may already have crossed an unpublished cut.
+        if (time->floorTick() != tick) {
+            auto const current = timeline->shotAt(tick);
+            if (current.camera != shot.camera || current.mode != shot.mode || current.subject != shot.subject
+                || current.thirdPersonCustom != shot.thirdPersonCustom)
+                return std::nullopt;
+        }
+        result.cameraId = shot.camera->id;
+        result.subject  = shot.subject;
+        if (shot.isEvaluatorDriven()) {
+            auto const evaluated = timeline->sample(*time, entity);
+            // A missing target can make the evaluator fall through to a lower track.
+            if (!evaluated || evaluated->cameraId != result.cameraId || evaluated->mode != result.mode
+                || evaluated->subject != result.subject)
+                return std::nullopt;
+            result.state = evaluated->state;
+        } else {
+            auto const eye = mReplayer.sampleEntityAnchor(*entity, shot.subject);
+            if (!eye) return std::nullopt;
+            result.state = thirdPerson ? mReplayer.thirdPersonView(*eye) : *eye;
+        }
+    }
+    if (!core::camera::isFiniteCameraState(result.state) || generation != keyframe::previewPoseGeneration()
+        || mReplayer.isSeekPending())
+        return std::nullopt;
+    return result;
+}
+
 void EditorContext::publish(EditorState state) {
     std::scoped_lock lock(mMutex);
-    mState = state;
+    mState = std::move(state);
+    publishPreviewFlagsLocked();
 }
 
 void EditorContext::submit(EditorAction action) {
@@ -50,6 +133,7 @@ std::vector<EditorAction> EditorContext::takeActions() {
 void EditorContext::reset() {
     std::scoped_lock lock(mMutex);
     mState = {};
+    publishPreviewFlagsLocked();
     mPendingActions.clear();
 }
 

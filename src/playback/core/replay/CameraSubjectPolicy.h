@@ -5,6 +5,12 @@
 
 namespace playback::core::replay {
 
+[[nodiscard]] constexpr int
+resolveTargetViewPerspective(bool controlledCamera, bool thirdPerson, int baselinePerspective) noexcept {
+    if (thirdPerson) return 1;
+    return controlledCamera ? 0 : baselinePerspective;
+}
+
 enum class SubjectCameraMode : std::uint8_t {
     NoneOrInterpolated = 0,
     FirstPerson        = 1,

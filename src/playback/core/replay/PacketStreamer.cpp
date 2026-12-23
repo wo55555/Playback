@@ -26,6 +26,8 @@ namespace {
 // Serialize callback access to the streamer with teardown. Never hold this across runtime injection.
 std::mutex streamerLifetimeMutex;
 
+constexpr uint16_t kPlayerHotbar = 48;
+
 // Offsets are checked for overflow once, when the request enters the queue.
 protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
@@ -667,6 +669,7 @@ void PacketStreamer::discardQueuedDispatches() noexcept {
 
 void PacketStreamer::clearPendingQueuesLocked() noexcept {
     mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
+    mRecordedHotbarSlot.reset();
     mInExternalSnapshot   = false;
     mSnapshotOrSeekPrimed = false;
     mNextPostOrderSeq     = 0;
@@ -688,9 +691,15 @@ uint64_t PacketStreamer::entityBindingRevision() const noexcept {
     return mEntityRoster.bindingRevision() + mAcceptedRoster.bindingRevision();
 }
 
+std::optional<int> PacketStreamer::recordedHotbarSlot() const noexcept {
+    std::lock_guard rosterLock(mRosterMutex);
+    return mRecordedHotbarSlot;
+}
+
 void PacketStreamer::clearAcceptedNativeEntities() noexcept {
     std::lock_guard rosterLock(mRosterMutex);
     ++mNativeWorldGeneration;
+    mRecordedHotbarSlot.reset();
     mAcceptedRoster.clear();
     mAcceptedPlayerUuidChoices.clear();
 }
@@ -839,6 +848,12 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 if (!streamIsStale()) finishRosterTicket(pkt.rosterTicket, accepted);
             }
             if (streamIsStale()) break;
+            // PlayerHotbar: a one-byte slot, Inventory container and an explicit selection request.
+            if (accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
+                && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0 && pkt.payload[2] == 1) {
+                std::lock_guard rosterLock(mRosterMutex);
+                if (worldGeneration == mNativeWorldGeneration) mRecordedHotbarSlot = pkt.payload[0];
+            }
             if (accepted && pkt.isConfiguration) mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
             finishSubChunkResponse(pkt, accepted);
             if (pkt.outcome) {

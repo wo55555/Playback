@@ -1,6 +1,5 @@
 #include "playback/platform/windows/abi/OptionsAbiCompat.h"
 
-#include "playback/platform/windows/mc/Context.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/particle/ParticleEngine.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
@@ -24,9 +23,11 @@
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/platform/windows/visuals/ReplayHudHooks.h"
@@ -188,7 +189,7 @@ void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, Re
         if (mirror.forceWrite || !sameHudStack(item, live)) inventory.setItem(slot, item);
         mirror.writtenHotbar[index] = item;
     }
-    if ((mirror.forceWrite || liveSelected != selected) && observer.mInventory) {
+    if (liveSelected != selected && observer.mInventory) {
         (void)observer.mInventory->selectSlot(selected, ContainerID::Inventory);
     }
     mirror.writtenSelected = selected;
@@ -268,25 +269,41 @@ struct MirrorRestore {
     int64_t                            subjectId;
     std::shared_ptr<FollowedHudMirror> hud;
     std::shared_ptr<SerializedSkinRef> skin;
+    bool                               recorder{};
+    RecorderHotbarOverride             selection;
 
-    void operator()(LocalPlayer& p) const {
+    bool syncRecorderSelection(LocalPlayer& player, std::optional<int> slot) {
+        return selection.sync(player.getSelectedItemSlot(), slot, [&](int target) {
+            if (!player.mInventory) return false;
+            (void)player.mInventory->selectSlot(target, ContainerID::Inventory);
+            return player.getSelectedItemSlot() == target;
+        });
+    }
+
+    void operator()(LocalPlayer& p) {
         if (skin) {
             p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
             p.mFirstPersonAnimationComponent.reset();
         }
         if (!hud) return;
-        for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
+        if (recorder) {
+            (void)syncRecorderSelection(p, std::nullopt);
+        } else {
+            for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
+            if (p.mInventory && p.getSelectedItemSlot() == hud->writtenSelected
+                && hud->savedSelected != hud->writtenSelected)
+                (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
+        }
         for (size_t i = 0; i < 4; ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
         p.setOffhandSlot(hud->savedOffhand);
-        if (p.mInventory) (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
         for (auto& attr : hud->savedAttributes) writeHudAttribute(p, attr);
         visuals::setReplayHudGameType(static_cast<int>(p.getPlayerGameType()));
     }
 };
-void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
+bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
     auto* saved = c.undoMirror.target<MirrorRestore>();
     if (!saved) {
-        MirrorRestore restore{subject.getOrCreateUniqueID().rawID, {}, {}};
+        MirrorRestore restore{subject.getOrCreateUniqueID().rawID, {}, {}, state.followingRecorder};
         if (state.mirrorSkin) {
             restore.skin = std::make_shared<SerializedSkinRef>();
             *restore.skin = observer.getSkin();
@@ -294,8 +311,10 @@ void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         if (state.mirrorHud) {
             restore.hud = std::make_shared<FollowedHudMirror>();
             auto& hud = restore.hud;
-            hud->savedSelected = observer.getSelectedItemSlot();
-            for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
+            if (!restore.recorder) {
+                hud->savedSelected = observer.getSelectedItemSlot();
+                for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
+            }
             for (size_t i = 0; i < 4; ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
             hud->savedOffhand = observer.getOffhandSlot();
             for (auto* attr : hudAttributes())
@@ -310,7 +329,12 @@ void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         }
     }
     if (auto const& hud = saved->hud) {
-        syncHotbar(observer, subject, *hud, nullptr);
+        // Recorder inventory packets target the observer. The hand pass borrows the subject's held item separately.
+        if (saved->recorder) {
+            if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
+        } else {
+            syncHotbar(observer, subject, *hud, nullptr);
+        }
         hud->forceWrite = false;
         for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
         observer.setOffhandSlot(subject.getOffhandSlot());
@@ -318,6 +342,7 @@ void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             if (auto value = readHudAttribute(subject, *attr)) writeHudAttribute(observer, *value);
         visuals::setReplayHudGameType(static_cast<int>(subject.getPlayerGameType()));
     }
+    return true;
 }
 bool empty(Presentation const& s) {
     auto& e = s.environment;
@@ -496,10 +521,16 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
             base.weather = {dim.mWeather->mRainLevel, dim.mWeather->mLightningLevel, dim.mWeather->mFogLevel};
         c.baseline = base;
     }
+    auto rollback = [&] {
+        c.presentation.store(next);
+        restorePresentation(c);
+        if (previous) (void)applyPresentation(g, *previous);
+    };
     try {
         auto const* saved = c.undoMirror.target<MirrorRestore>();
         if (saved && subject && saved->subjectId == subject->getOrCreateUniqueID().rawID
-            && bool(saved->skin) == o.mirrorSkin && bool(saved->hud) == o.mirrorHud)
+            && saved->recorder == o.followingRecorder && bool(saved->skin) == o.mirrorSkin
+            && bool(saved->hud) == o.mirrorHud)
             restoreOverrides(c, *p, s);
         else restoreWorld(c, *p);
         if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
@@ -510,11 +541,16 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
                 if (c.undoCamera) std::exchange(c.undoCamera, {})();
             } else c.undoCamera = {};
         } else if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
-        if (o.mirrorHud || o.mirrorSkin) mirror(c, *p, *static_cast<Player*>(subject), o);
+        if ((o.mirrorHud || o.mirrorSkin) && !mirror(c, *p, *static_cast<Player*>(subject), o)) {
+            rollback();
+            return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
+        }
         options.setPlayerViewPerspective(
-            cam.thirdPerson                      ? 1
-            : cam.mode == CameraMode::NativeFree ? c.baseline->perspective
-                                                 : 0
+            core::replay::resolveTargetViewPerspective(
+                cam.mode != CameraMode::NativeFree,
+                cam.thirdPerson,
+                c.baseline->perspective
+            )
         );
         std::optional<visuals::EntityRenderKey> key;
         if (subject) {
@@ -563,9 +599,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
         c.presentation.store(std::move(next));
         return okStatus();
     } catch (...) {
-        c.presentation.store(next);
-        restorePresentation(c);
-        if (previous) (void)applyPresentation(g, *previous);
+        rollback();
         return failed(__func__);
     }
 }

@@ -1,5 +1,6 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
@@ -8,11 +9,13 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
-#include <string>
-#include <cstdint>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "fakes/FakeGame.h"
@@ -39,9 +42,11 @@ std::string levelChunk() {
     return wire.mBuffer;
 }
 
-struct WorldDriverTest : ::testing::Test {
+template <class Host>
+struct BasicWorldDriverTest : ::testing::Test {
     fake::ScopedFakeContext ctx;
-    WorldDriver             driver{*ctx};
+    Host                    platform{ctx.host()};
+    WorldDriver             driver{platform};
 
     void SetUp() override {
         fake::setAllCapabilitiesAvailable(ctx, true);
@@ -101,6 +106,8 @@ struct WorldDriverTest : ::testing::Test {
         driver.applyPersistentItemUpdate({42, 73, format::PersistentItemSlotKind::Offhand, true, "tool"});
     }
 };
+
+using WorldDriverTest = BasicWorldDriverTest<game::IPlatformHost&>;
 
 TEST_F(WorldDriverTest, DerivesProviderCapabilitiesFromTheCurrentSnapshot) {
     game::CapabilitySnapshot caps{};
@@ -243,6 +250,134 @@ TEST_F(WorldDriverTest, DeliversConfigurationSnapshotAndTimelineInOrderAndContro
     ASSERT_TRUE(driver.beginClientTick());
     driver.endClientTick(false);
     EXPECT_FALSE(fake::replayState(ctx).simulation.levelPaused);
+}
+
+TEST_F(WorldDriverTest, RecorderSlotRequiresAcceptedInventorySelectionAndSurvivesForwardSeek) {
+    join();
+    auto& stream = driver.streamer();
+    driver.injectGamePacket(48, std::string{3, 0, 1});
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    stream.pumpOnGameThread();
+    ASSERT_EQ(stream.recordedHotbarSlot(), 3);
+
+    for (std::string const& invalid : {
+             std::string{},
+             std::string{4, 0},
+             std::string{4, 0, 1, 0},
+             std::string{9, 0, 1},
+             std::string{char(0xff), 0, 1},
+             std::string{4, 119, 1},
+             std::string{4, 0, 0},
+             std::string{4, 0, 2}
+    }) {
+        ASSERT_TRUE(stream.injectGamePacket(48, invalid));
+        stream.pumpOnGameThread();
+        EXPECT_EQ(stream.recordedHotbarSlot(), 3);
+    }
+    ASSERT_TRUE(stream.injectGamePacket(50, std::string{5, 0, 1}));
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.recordedHotbarSlot(), 3);
+    fake::failNextReplayCall(ctx, "applyPacket");
+    auto rejected = stream.injectGamePacket(48, std::string{7, 0, 1});
+    ASSERT_TRUE(rejected);
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.packetTicketState(*rejected), PacketStreamer::PacketTicketState::Rejected);
+    EXPECT_EQ(stream.recordedHotbarSlot(), 3);
+
+    driver.onSeekRequested(10, false, false);
+    driver.setBulkSeekMode(true);
+    driver.injectGamePacket(48, std::string{8, 0, 1});
+    EXPECT_EQ(stream.recordedHotbarSlot(), 3);
+    stream.pumpOnGameThread();
+    driver.setBulkSeekMode(false);
+    driver.onSeekFinished(10, false);
+    EXPECT_EQ(stream.recordedHotbarSlot(), 8);
+}
+
+TEST_F(WorldDriverTest, RecorderSlotResetsOnSnapshotReentryAndRejectsLateDelivery) {
+    join();
+    auto&                          stream    = driver.streamer();
+    format::SerializedPacket const packets[] = {
+        {48, std::string{0, 0, 1}}
+    };
+    driver.injectSnapshotPackets({}, packets);
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.recordedHotbarSlot(), 0);
+
+    driver.injectGamePacket(48, std::string{4, 0, 1});
+    stream.dispatchInjectBatch();
+    ASSERT_TRUE(stream.hasInFlight());
+    driver.beginSnapshot(1, {});
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    driver.injectGamePacket(48, std::string{6, 0, 1});
+    driver.endSnapshot(1);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.recordedHotbarSlot(), 6);
+    driver.injectGamePacket(48, std::string{5, 0, 1});
+    stream.dispatchInjectBatch();
+    stream.clearAcceptedNativeEntities();
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    driver.injectGamePacket(48, std::string{1, 0, 1});
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.recordedHotbarSlot(), 1);
+    stream.resetDimensionScopedState(0);
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+    driver.injectGamePacket(48, std::string{2, 0, 1});
+    stream.pumpOnGameThread();
+    EXPECT_EQ(stream.recordedHotbarSlot(), 2);
+    driver.requestStop();
+    EXPECT_FALSE(stream.recordedHotbarSlot());
+}
+
+TEST_F(WorldDriverTest, RecorderSlotFollowsOnlyTheRecorderHudAndRefreshesCopiedPresentations) {
+    join();
+    driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+    auto const before = driver.presentation();
+    EXPECT_FALSE(before.observer.recordedHotbarSlot);
+    driver.injectGamePacket(48, std::string{3, 0, 1});
+    driver.streamer().pumpOnGameThread();
+    ASSERT_TRUE(game::isOk(driver.present(driver.sync().activeGuard(), before)));
+    EXPECT_EQ(fake::replayState(ctx).view.observer.recordedHotbarSlot, 3);
+    driver.setThirdPerson(true);
+    EXPECT_FALSE(driver.presentation().observer.recordedHotbarSlot);
+    driver.syncNativeFollowPresentation(42, true, false, false);
+    EXPECT_FALSE(driver.presentation().observer.recordedHotbarSlot);
+    driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+    EXPECT_EQ(driver.presentation().observer.recordedHotbarSlot, 3);
+    driver.syncNativeFollowPresentation({}, false, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.observer.recordedHotbarSlot);
+}
+
+TEST(RecorderHotbarOverrideTest, RestoresOnlyItsOwnSelectionAndSkipsRedundantWrites) {
+    game::RecorderHotbarOverride selection;
+    int                          live = 1;
+    std::vector<int>             writes;
+    auto                         select = [&](int slot) {
+        writes.push_back(slot);
+        live = slot;
+        return true;
+    };
+    EXPECT_TRUE(selection.sync(live, 3, select));
+    EXPECT_TRUE(selection.sync(live, 3, select));
+    EXPECT_TRUE(selection.sync(live, 7, select));
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(writes, (std::vector<int>{3, 7, 1}));
+    EXPECT_TRUE(selection.sync(live, 3, select));
+    live = 5;
+    EXPECT_TRUE(selection.sync(live, 3, select));
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(live, 5);
+    EXPECT_TRUE(selection.sync(live, 3, select));
+    live = 8;
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(live, 8);
+    EXPECT_FALSE(selection.sync(live, 0, [](int) { return false; }));
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(live, 8);
 }
 
 TEST_F(WorldDriverTest, NativeInjectionHoldsTheReaderUntilDrainedAndFlushesAtLanding) {
@@ -404,6 +539,221 @@ TEST_F(WorldDriverTest, ObserverFollowAndRayClippingUseTheActiveWorld) {
     driver.requestStop();
     EXPECT_FALSE(fake::forceHideHud(ctx));
     EXPECT_FALSE(fake::replayState(ctx).view.observer.followActive);
+}
+
+TEST_F(WorldDriverTest, FirstPersonFollowHidesSubjectBeforeRuntimeIdIsKnown) {
+    join();
+    driver.syncNativeFollowPresentation(-42, true, false, false);
+    auto const view = fake::replayState(ctx).view;
+    ASSERT_EQ(view.observer.subjectActorId, -42);
+    ASSERT_EQ(view.observer.followedRuntimeId, 0u);
+    EXPECT_TRUE(view.visibility.hideSubject);
+
+    driver.setThirdPerson(true);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+    driver.setThirdPerson(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.hideSubject);
+    driver.syncNativeFollowPresentation(-42, false, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+}
+
+TEST_F(WorldDriverTest, FirstPersonFollowRequiresValidSubjectAndHidingCapability) {
+    join();
+    driver.syncNativeFollowPresentation({}, true, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+    driver.syncNativeFollowPresentation(0, true, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+    driver.syncNativeFollowPresentation(-1, true, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+
+    driver.syncNativeFollowPresentation(42, true, false, false);
+    ASSERT_TRUE(fake::replayState(ctx).view.visibility.hideSubject);
+    auto caps                    = game::client::capabilities(ctx);
+    caps.subjectHidden.available = false;
+    fake::setCapabilities(ctx, caps);
+    driver.syncNativeFollowPresentation(42, true, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+}
+
+TEST(SubjectHandPassTest, MatchesOnlyTheSameWorldSubjectAndVisibleFirstPersonRequest) {
+    game::WorldGuard const guard{1, 2, 3};
+    game::Presentation     view;
+    view.observer     = {-42, 7, true, true, true, true, std::nullopt};
+    auto const failed = view.subjectHandPass(guard);
+    ASSERT_TRUE(failed.has_value());
+    EXPECT_TRUE(failed == view.subjectHandPass(guard));
+    EXPECT_FALSE(failed == view.subjectHandPass({1, 2, 4}));
+    EXPECT_FALSE(failed == view.subjectHandPass({1, 3, 3}));
+    EXPECT_FALSE(failed == view.subjectHandPass({2, 2, 3}));
+
+    auto next                    = view;
+    next.observer.subjectActorId = -43;
+    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    next                            = view;
+    next.observer.followedRuntimeId = 8;
+    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    for (auto flag :
+         {&game::ObserverState::followingRecorder, &game::ObserverState::mirrorSkin, &game::ObserverState::mirrorHud}) {
+        next                = view;
+        next.observer.*flag = false;
+        EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    }
+    next                    = view;
+    next.camera.thirdPerson = true;
+    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    next                                    = view;
+    next.visibility.firstPersonHandsVisible = false;
+    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    next                       = view;
+    next.observer.followActive = false;
+    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+}
+
+// FakeGame's failNextCall uses the call name as the error primitive. Inject a specific native
+// primitive here and leave all successful presentation handling to the existing fake.
+struct FollowHost final : game::IPlatformHost, game::ICameraPresentationCap {
+    explicit FollowHost(game::IPlatformHost& target) : base(target) {}
+
+    game::IPlatformHost&            base;
+    std::optional<game::Error>      failure;
+    std::vector<game::Presentation> attempts;
+
+    game::Status applyPresentation(game::WorldGuard guard, game::Presentation const& value) override {
+        attempts.push_back(value);
+        if (auto error = std::exchange(failure, std::nullopt)) return *error;
+        return base.camera().applyPresentation(guard, value);
+    }
+
+    game::Context&                 context() noexcept override { return base.context(); }
+    game::Context const&           context() const noexcept override { return std::as_const(base).context(); }
+    game::ISystemCap&              system() noexcept override { return base.system(); }
+    game::IClientSessionCap&       clientSession() noexcept override { return base.clientSession(); }
+    game::IWorldSessionCap&        worldSession() noexcept override { return base.worldSession(); }
+    game::IClientPacketCap&        clientPackets() noexcept override { return base.clientPackets(); }
+    game::IWorldPacketCap&         worldPackets() noexcept override { return base.worldPackets(); }
+    game::IActorAccessCap&         actors() noexcept override { return base.actors(); }
+    game::ITerrainAccessCap&       terrain() noexcept override { return base.terrain(); }
+    game::IPersistentWorldCap&     persistentWorld() noexcept override { return base.persistentWorld(); }
+    game::ICameraPresentationCap&  camera() noexcept override { return *this; }
+    game::IRenderCap&              render() noexcept override { return base.render(); }
+    game::IAudioCap&               audio() noexcept override { return base.audio(); }
+    game::Result<game::PlayerPose> readPlayerPose(game::WorldGuard g) override {
+        return base.camera().readPlayerPose(g);
+    }
+    game::Result<game::RenderedCamera> readRenderedCamera(game::WorldGuard g) override {
+        return base.camera().readRenderedCamera(g);
+    }
+    game::Result<float> readRenderedFov(game::WorldGuard g, uint64_t frame) override {
+        return base.camera().readRenderedFov(g, frame);
+    }
+    game::Status setObserverFeet(game::WorldGuard g, model::Vec3 feet, float yaw, float pitch) override {
+        return base.camera().setObserverFeet(g, feet, yaw, pitch);
+    }
+    game::Result<game::Ticket> setServerObserverFeet(
+        game::WorldGuard                  g,
+        model::Vec3                       feet,
+        float                             yaw,
+        float                             pitch,
+        std::function<void(game::Status)> done
+    ) override {
+        return base.camera().setServerObserverFeet(g, feet, yaw, pitch, std::move(done));
+    }
+    game::Status resetMovementCorrection(game::WorldGuard g) override {
+        return base.camera().resetMovementCorrection(g);
+    }
+    game::Status setInputAuthority(game::InputAuthorityState const& state) override {
+        return base.camera().setInputAuthority(state);
+    }
+    game::Status clearParticles(game::WorldGuard g) override { return base.camera().clearParticles(g); }
+};
+
+using FollowPreviewTest = BasicWorldDriverTest<FollowHost>;
+
+TEST_F(FollowPreviewTest, RecorderPreviewKeepsCameraAndSubjectThenRequestsFullPresentationAgain) {
+    join();
+    driver.injectGamePacket(48, std::string{3, 0, 1});
+    driver.streamer().pumpOnGameThread();
+    ASSERT_TRUE(driver.setObserverPose({2, 3, 4, 30, 20, 0, 60}, true));
+    for (std::string const primitive : {"observerSkinHud", "firstPersonHands"}) {
+        platform.attempts.clear();
+        platform.failure = game::makeError(game::ErrorCode::Unavailable, {}, primitive, "preview failed");
+        driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+        ASSERT_EQ(platform.attempts.size(), 2u);
+        auto const& full = platform.attempts.front();
+        EXPECT_EQ(full.observer.recordedHotbarSlot, 3);
+        EXPECT_TRUE(full.observer.mirrorSkin && full.observer.mirrorHud && full.visibility.firstPersonHandsVisible);
+        auto const view = fake::replayState(ctx).view;
+        EXPECT_TRUE(view.observer.followActive && view.observer.followingRecorder);
+        EXPECT_EQ(view.observer.subjectActorId, protocol::kRecordedPlayerUniqueId);
+        EXPECT_EQ(view.observer.followedRuntimeId, protocol::kRecordedPlayerRuntimeId);
+        EXPECT_EQ(view.observer.mirrorSkin, primitive == "firstPersonHands");
+        EXPECT_EQ(view.observer.mirrorHud, primitive == "firstPersonHands");
+        EXPECT_EQ(
+            view.observer.recordedHotbarSlot,
+            primitive == "firstPersonHands" ? std::optional<int>{3} : std::nullopt
+        );
+        EXPECT_FALSE(view.visibility.firstPersonHandsVisible);
+        EXPECT_TRUE(view.visibility.hideSubject);
+        EXPECT_EQ(view.camera.mode, game::CameraMode::Override);
+        ASSERT_TRUE(view.camera.pose);
+        EXPECT_FLOAT_EQ(view.camera.pose->position.x, 2.0f);
+        EXPECT_FALSE(driver.presentation().visibility.firstPersonHandsVisible);
+        EXPECT_TRUE(std::ranges::any_of(fake::logMessages(ctx), [&](std::string const& message) {
+            return message.find(primitive + ": preview failed") != std::string::npos;
+        }));
+
+        driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+        ASSERT_EQ(platform.attempts.size(), 3u);
+        auto const restored = fake::replayState(ctx).view;
+        EXPECT_EQ(restored.observer.recordedHotbarSlot, 3);
+        EXPECT_TRUE(restored.observer.mirrorSkin && restored.observer.mirrorHud);
+        EXPECT_TRUE(restored.visibility.firstPersonHandsVisible);
+    }
+}
+
+TEST_F(FollowPreviewTest, FailedSecondPresentationLeavesPreviousStateAndReportsBothErrors) {
+    join();
+    driver.syncNativeFollowPresentation(42, true, false, true);
+    platform.attempts.clear();
+    platform.failure = game::makeError(game::ErrorCode::Unavailable, {}, "observerSkinHud", "mirror failed");
+    fake::failNextCall(ctx, "applyPresentation", game::ErrorCode::Unavailable, "second attempt failed");
+    auto const before = fake::logMessages(ctx).size();
+    driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+    EXPECT_EQ(platform.attempts.size(), 2u);
+    EXPECT_EQ(driver.presentation().observer.subjectActorId, 42);
+    EXPECT_TRUE(fake::replayState(ctx).view.camera.thirdPerson);
+    auto const logs = fake::logMessages(ctx);
+    ASSERT_EQ(logs.size(), before + 2);
+    EXPECT_NE(logs[before].find("mirror failed"), std::string::npos);
+    EXPECT_NE(logs[before + 1].find("second attempt failed"), std::string::npos);
+}
+
+TEST_F(FollowPreviewTest, OnlyRetriesUnavailableRequestedFeaturesDuringPreview) {
+    join();
+    auto expectSingleAttempt = [&](game::ErrorCode code, std::string primitive, bool thirdPerson = false) {
+        platform.attempts.clear();
+        platform.failure = game::makeError(code, {}, std::move(primitive), "observerSkinHud");
+        driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, thirdPerson);
+        EXPECT_EQ(platform.attempts.size(), 1u);
+        EXPECT_FALSE(driver.presentation().observer.followActive);
+    };
+    using Code = game::ErrorCode;
+    expectSingleAttempt(Code::StaleSession, "observerSkinHud");
+    expectSingleAttempt(Code::InvalidArgument, "firstPersonHands");
+    expectSingleAttempt(Code::Unavailable, "applyPresentation");
+    expectSingleAttempt(Code::Unavailable, "firstPersonHands", true);
+    auto caps                       = game::client::capabilities(ctx);
+    caps.observerSkinHud.available  = false;
+    caps.firstPersonHands.available = false;
+    fake::setCapabilities(ctx, caps);
+    expectSingleAttempt(Code::Unavailable, "observerSkinHud");
+    expectSingleAttempt(Code::Unavailable, "firstPersonHands");
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    driver.onExportTimeline(true);
+    expectSingleAttempt(Code::Unavailable, "observerSkinHud");
+    driver.onExportTimeline(false);
+    driver.onSeekRequested(40, true, false);
+    expectSingleAttempt(Code::Unavailable, "firstPersonHands");
 }
 
 TEST_F(WorldDriverTest, LocalObserverMovesWhileOlderServerMoveIsPending) {

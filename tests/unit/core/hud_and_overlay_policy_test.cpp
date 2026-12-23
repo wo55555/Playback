@@ -1,3 +1,4 @@
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
 
@@ -8,6 +9,15 @@
 
 namespace playback::core::ui {
 namespace {
+
+TEST(HudAndOverlayPolicyTest, TargetViewOverridesPerspectiveAndRestoresUncontrolledBaseline) {
+    using core::replay::resolveTargetViewPerspective;
+    EXPECT_EQ(resolveTargetViewPerspective(true, false, 1), 0);
+    EXPECT_EQ(resolveTargetViewPerspective(true, false, 2), 0);
+    EXPECT_EQ(resolveTargetViewPerspective(true, true, 0), 1);
+    EXPECT_EQ(resolveTargetViewPerspective(false, true, 0), 1);
+    EXPECT_EQ(resolveTargetViewPerspective(false, false, 2), 2);
+}
 
 TEST(HudAndOverlayPolicyTest, BuildsRecordingHudSnapshotForRecordingPausedAndHiddenStates) {
     RecordingHudInputs recordingInputs{};

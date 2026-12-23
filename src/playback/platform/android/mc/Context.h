@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
@@ -116,7 +117,7 @@ struct WorldObservations {
     bool daylightCycle{true}, weatherCycle{true};
     std::map<uint32_t, Packet> inventory;
     std::optional<Packet> hotbar;
-    std::map<std::pair<uint16_t, uint64_t>, Packet> equipment;
+    core::protocol::ActorEquipmentCache equipment;
 };
 struct Context {
     std::uint64_t const                                  generation{nextGeneration()};
@@ -160,6 +161,7 @@ struct Context {
     Context() { fence->owner = this; }
 };
 bool columnStateReady(Runtime const&);
+core::protocol::ActorSpawnIds resolveEquipmentRemoval(Context&, WorldGuard, std::string_view payload);
 bool itemRegistryReady(Runtime const&);
 bool definitionInsertReady(Runtime const&);
 bool registrationAnchorsReady(Runtime const&);

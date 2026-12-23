@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -250,6 +251,241 @@ std::optional<int32_t> extractUpdatePlayerGameType(
     if (targetUniqueIdOut) *targetUniqueIdOut = static_cast<int64_t>(*target >> 1) ^ -static_cast<int64_t>(*target & 1);
     if (tickOut) *tickOut = *tick;
     return static_cast<int32_t>(*mode >> 1) ^ -static_cast<int32_t>(*mode & 1);
+}
+
+namespace {
+struct HudAttribute {
+    std::string_view     name;
+    std::array<float, 6> values; // min, max, current, default min, default max, default value
+    std::string_view     wire{}; // Original record including modifiers; borrowed only during parsing/merge.
+};
+
+constexpr size_t kMaxEquipmentBytes = 256 * 1024;
+constexpr size_t kMaxAttributes     = 1024;
+constexpr size_t kMinAttributeBytes = 6 * sizeof(float) + 3; // Name length, one name byte, modifier count.
+
+bool validRuntimeId(uint64_t id) { return id && id != UINT64_MAX; }
+
+constexpr HudAttribute kHudDefaults[] = {
+    {"minecraft:health",            {0, 20, 20, 0, 20, 20}    },
+    {"minecraft:absorption",        {0, 16, 0, 0, 16, 0}      },
+    {"minecraft:player.hunger",     {0, 20, 20, 0, 20, 20}    },
+    {"minecraft:player.saturation", {0, 20, 5, 0, 20, 5}      },
+    {"minecraft:player.level",      {0, 24791, 0, 0, 24791, 0}},
+    {"minecraft:player.experience", {0, 1, 0, 0, 1, 0}        },
+};
+
+std::string encodeHudAttributes(uint64_t runtimeId, std::span<HudAttribute const> attributes, uint64_t tick) {
+    ByteBuffer out;
+    out.writeUnsignedVarInt64(runtimeId);
+    out.writeUnsignedVarInt(static_cast<uint32_t>(attributes.size()));
+    for (auto const& attribute : attributes) {
+        for (float value : attribute.values) out.writeFloat(value);
+        out.writeString(attribute.name);
+        out.writeUnsignedVarInt(0); // Keep the observer's own modifiers.
+    }
+    out.writeUnsignedVarInt64(tick);
+    return std::move(out.mBuffer);
+}
+
+std::optional<std::string_view> readAttributeString(std::string_view& payload) {
+    auto const length = readVarUInt(payload);
+    if (!length || *length > 1024 || *length > payload.size()) return {};
+    auto const text = payload.substr(0, *length);
+    payload.remove_prefix(*length);
+    return text;
+}
+
+bool skipAttributeModifiers(std::string_view& payload) {
+    auto const count = readVarUInt(payload);
+    if (!count || *count > 1024 || *count > payload.size() / 15) return false;
+    for (uint32_t i = 0; i < *count; ++i) {
+        if (!readAttributeString(payload) || !readAttributeString(payload)) return false;
+        // After ID and name: float amount, int32 operation, int32 operand, bool serializable.
+        auto const amount = protocol::readFloat(payload);
+        if (!amount || !std::isfinite(*amount) || payload.size() < 9 || static_cast<uint8_t>(payload[8]) > 1)
+            return false;
+        ByteBuffer fields(payload.substr(0, 8));
+        if (fields.getUnsignedInt().value() > 3 || fields.getUnsignedInt().value() > 2) return false;
+        payload.remove_prefix(9);
+    }
+    return true;
+}
+
+struct AttributeUpdate {
+    uint64_t                           runtimeId, tick;
+    std::vector<HudAttribute>          entries;
+    std::map<std::string_view, size_t> index;
+};
+
+std::optional<AttributeUpdate> parseAttributeUpdate(std::string_view payload) {
+    if (payload.size() > kMaxEquipmentBytes) return {};
+    auto const runtime = readVarUInt(payload);
+    auto const count   = readVarUInt(payload);
+    if (!runtime || !validRuntimeId(*runtime) || !count || !*count || *count > kMaxAttributes || payload.empty()
+        || *count > (payload.size() - 1) / kMinAttributeBytes)
+        return {};
+    AttributeUpdate update{*runtime, 0, {}, {}};
+    update.entries.reserve(*count);
+    for (uint32_t i = 0; i < *count; ++i) {
+        auto const   start = payload;
+        HudAttribute attribute{};
+        for (float& value : attribute.values) {
+            auto const field = protocol::readFloat(payload);
+            if (!field || !std::isfinite(*field)) return {};
+            value = *field;
+        }
+        auto const& [min, max, value, defaultMin, defaultMax, defaultValue] = attribute.values;
+        if (value < min || value > max || defaultValue < defaultMin || defaultValue > defaultMax) return {};
+        auto const name = readAttributeString(payload);
+        if (!name || name->empty() || name->size() > 256 || name->find('\0') != std::string_view::npos
+            || !skipAttributeModifiers(payload))
+            return {};
+        attribute.name            = *name;
+        attribute.wire            = start.substr(0, start.size() - payload.size());
+        auto const [it, inserted] = update.index.try_emplace(*name, update.entries.size());
+        if (!inserted) {
+            if (update.entries[it->second].wire != attribute.wire) return {};
+            continue;
+        }
+        update.entries.push_back(attribute);
+    }
+    auto const tick = readVarUInt(payload);
+    if (!tick || !payload.empty()) return {};
+    update.tick = *tick;
+    return update;
+}
+
+std::optional<std::string> mergeAttributes(uint64_t actor, std::string_view previous, std::string_view payload) {
+    auto delta = parseAttributeUpdate(payload);
+    if (!delta || delta->runtimeId != actor) return {};
+    auto snapshot = parseAttributeUpdate(previous);
+    if (snapshot && snapshot->runtimeId == actor) {
+        for (auto const& replacement : delta->entries) {
+            auto const [it, inserted] = snapshot->index.try_emplace(replacement.name, snapshot->entries.size());
+            if (!inserted) snapshot->entries[it->second] = replacement;
+            else if (snapshot->entries.size() < kMaxAttributes) snapshot->entries.push_back(replacement);
+            else return {};
+        }
+        snapshot->tick = delta->tick;
+    } else {
+        snapshot = std::move(delta);
+    }
+    ByteBuffer out;
+    out.writeUnsignedVarInt64(actor);
+    out.writeUnsignedVarInt(static_cast<uint32_t>(snapshot->entries.size()));
+    for (auto const& attribute : snapshot->entries) {
+        if (attribute.wire.size() > kMaxEquipmentBytes - out.mBuffer.size()) return {};
+        out.mBuffer.append(attribute.wire);
+    }
+    out.writeUnsignedVarInt64(snapshot->tick);
+    if (out.mBuffer.size() > kMaxEquipmentBytes) return {};
+    return std::move(out.mBuffer);
+}
+} // namespace
+
+bool isActorEquipmentEvent(uint16_t id) noexcept {
+    using namespace PacketIds;
+    return id == PlayerEquipment || id == MobArmorEquipment || id == UpdateAttributes || id == AddPlayer
+        || id == AddActor || id == AddItemActor || id == AddPainting || id == RemoveActor || id == Respawn;
+}
+
+void observeActorEquipment(ActorEquipmentCache& cache, uint16_t id, std::string_view payload, ActorSpawnIds removed) {
+    using namespace PacketIds;
+    auto forget = [&](uint64_t actor) {
+        if (!validRuntimeId(actor)) return;
+        for (uint16_t type :
+             {PlayerEquipment, uint16_t(PlayerEquipment | 0x8000u), MobArmorEquipment, UpdateAttributes})
+            cache.erase({type, actor});
+    };
+    auto bytes = payload;
+    switch (id) {
+    case AddPlayer:
+        if (auto player = parseAddPlayerHeader(bytes)) forget(player->runtimeId);
+        return;
+    case AddActor:
+    case AddItemActor:
+    case AddPainting:
+        if (auto spawn = parseActorSpawnIds(bytes)) forget(spawn->runtimeId);
+        return;
+    case RemoveActor:
+        if (removed.uniqueId && removed.uniqueId != -1 && payload == encodeRemoveActor(removed.uniqueId))
+            forget(removed.runtimeId);
+        return;
+    case Respawn: {
+        for (int i = 0; i < 3; ++i) {
+            auto value = protocol::readFloat(bytes);
+            if (!value || !std::isfinite(*value)) return;
+        }
+        if (bytes.empty() || static_cast<uint8_t>(bytes.front()) > 2) return;
+        bytes.remove_prefix(1);
+        if (auto actor = readVarUInt(bytes); actor && bytes.empty()) forget(*actor);
+        return;
+    }
+    case UpdateAttributes:
+    case MobArmorEquipment:
+    case PlayerEquipment:
+        break;
+    default:
+        return;
+    }
+    auto actor = readVarUInt(bytes);
+    if (!actor || !validRuntimeId(*actor) || bytes.empty() || payload.size() > kMaxEquipmentBytes) return;
+    auto key = std::pair{id, *actor};
+    if (id == PlayerEquipment) {
+        if (bytes.size() < 4) return;
+        if (bytes.back() == 119) key.first |= 0x8000u; // Offhand key only; preserve the wire ID.
+        else if (bytes.back() != 0) return;
+    }
+    auto const it = cache.find(key);
+    if (it == cache.end() && cache.size() >= 256) return;
+    if (id == UpdateAttributes) {
+        std::string_view previous;
+        if (it != cache.end()) previous = it->second.payload;
+        if (auto merged = mergeAttributes(*actor, previous, payload)) cache[key] = {id, std::move(*merged)};
+    } else cache[key] = {id, std::string(payload)};
+}
+
+std::optional<std::string>
+rewriteHudUpdateAttributesPacket(std::string_view payload, uint64_t targetRuntimeId, bool clampHealthMinOne) {
+    if (!validRuntimeId(targetRuntimeId)) return {};
+    auto update = parseAttributeUpdate(payload);
+    if (!update) return {};
+    std::erase_if(update->entries, [](HudAttribute const& attribute) {
+        return std::ranges::find(kHudDefaults, attribute.name, &HudAttribute::name) == std::end(kHudDefaults);
+    });
+    if (update->entries.empty()) return {};
+    for (auto& attr : update->entries) {
+        if (clampHealthMinOne && attr.name == "minecraft:health" && attr.values[2] < 1.0f) attr.values[2] = 1.0f;
+    }
+    return encodeHudAttributes(targetRuntimeId, update->entries, update->tick);
+}
+
+std::string encodeDefaultHudUpdateAttributesPacket(uint64_t targetRuntimeId) {
+    return encodeHudAttributes(targetRuntimeId, kHudDefaults, 0);
+}
+
+std::optional<std::string>
+extendHudRestorePacket(std::string_view previousRestore, std::string_view observerBaseline, std::string_view mirrored) {
+    auto written = parseAttributeUpdate(mirrored);
+    if (!written) return {};
+    auto saved = parseAttributeUpdate(previousRestore);
+    auto own   = parseAttributeUpdate(observerBaseline);
+    if ((!previousRestore.empty() && (!saved || saved->runtimeId != written->runtimeId))
+        || (!observerBaseline.empty() && (!own || own->runtimeId != written->runtimeId)))
+        return {};
+
+    // Capture each field once, even if subsequent updates contain a different subset.
+    std::vector<HudAttribute> restore;
+    for (auto const& fallback : kHudDefaults) {
+        auto name = fallback.name;
+        if (saved && saved->index.contains(name)) restore.push_back(saved->entries[saved->index.at(name)]);
+        else if (written->index.contains(name)) {
+            restore.push_back(own && own->index.contains(name) ? own->entries[own->index.at(name)] : fallback);
+        }
+    }
+    if (restore.empty()) return {};
+    return encodeHudAttributes(written->runtimeId, restore, saved ? saved->tick : own ? own->tick : 0);
 }
 
 std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& s) {

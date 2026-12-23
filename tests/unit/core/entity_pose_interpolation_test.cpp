@@ -1,11 +1,21 @@
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
+#include "playback/core/replay/WorldDriver.h"
+#include "playback/io/ZipArchive.h"
 
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <span>
+#include <string>
+#include <vector>
 
+#include "testing/replay_tick_driver.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -297,6 +307,120 @@ TEST(EntityPoseInterpolationTest, LocalViewReplacesStraightPitchAndYaw) {
     ASSERT_TRUE(late.has_value());
     EXPECT_NEAR(late->pitch, 35.0f, 1e-2f);
     EXPECT_NEAR(late->yaw, 45.0f, 1e-2f);
+}
+
+struct RecordedPoseArchive {
+    testing::ScopedTempDir      dir;
+    testing::ReplayTestContext  game;
+    WorldDriver                 driver{game.ctx};
+    ReplayArchiveDispatch       dispatch;
+    format::PlaybackChunkWriter writer;
+    std::string                 error;
+
+    RecordedPoseArchive() {
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext({.y = 64.0f, .fov = 70.0f, .dimensionName = "overworld"});
+        writer.endSnapshot();
+    }
+
+    void writeViewFrame(float yaw) {
+        writer.startAction(action::ActionNames::LocalViewSamples);
+        writer.stream().writeVarInt(1);
+        writer.stream().writeFloat(0.5f);
+        writer.stream().writeFloat(0.0f);
+        writer.stream().writeFloat(yaw);
+        writer.finishAction(action::ActionNames::LocalViewSamples);
+    }
+
+    bool open(int ticks) {
+        format::PlaybackMeta meta;
+        meta.replayUuid      = "recorded-poses";
+        meta.totalTicks      = ticks;
+        meta.gameVersion     = "1.26.60";
+        meta.protocolVersion = 944;
+        meta.chunks.insert_or_assign("chunk_0.bin", format::PlaybackChunkMeta{.duration = ticks});
+        auto const bytes = [](std::string const& data) { return std::vector<uint8_t>(data.begin(), data.end()); };
+        std::vector<playback::io::ZipWriteEntry> const entries{
+            {"metadata.json", bytes(meta.toJson())     },
+            {"chunk_0.bin",   bytes(writer.popBuffer())},
+        };
+        ReplayArchiveContext archive;
+        archive.filePath                 = dir.child("poses.playback");
+        archive.compatibilityReport.mode = format::ReplayCompatibilityMode::SameProtocol;
+        if (!playback::io::writeArchive(archive.filePath, entries, error)) return false;
+        if (!driver.onArchiveOpened(archive) || !driver.enterReplayWorld({})) return false;
+        testing::makeReadyReplayWorld(driver);
+        return driver.worldState().ready
+            && dispatch.open(archive.filePath, meta.gameVersion, meta.protocolVersion, &error)
+            && dispatch.primeInitialSnapshot(driver, &error);
+    }
+};
+
+TEST(ReplayArchiveDispatchTest, LocalViewFramesBelongToTheirOwnIntervalIncludingTheFinalTick) {
+    RecordedPoseArchive replay;
+    replay.writer.writeNextTick();
+    replay.writeViewFrame(75.0f);
+    replay.writer.writeNextTick();
+    replay.writer.writeNextTick();
+    replay.writeViewFrame(-35.0f);
+    replay.writer.writeNextTick();
+    ASSERT_TRUE(replay.open(4)) << replay.error;
+
+    ASSERT_TRUE(replay.dispatch.stepTicks(2, replay.driver, false, &replay.error)) << replay.error;
+    auto const curved = replay.dispatch.sampleEntityAnchor(mid(1), {});
+    ASSERT_TRUE(curved);
+    expectAngleNear(curved->yaw, 75.0f);
+    ASSERT_TRUE(replay.dispatch.stepTicks(1, replay.driver, false, &replay.error)) << replay.error;
+    auto const straight = replay.dispatch.sampleEntityAnchor(mid(2), {});
+    ASSERT_TRUE(straight);
+    expectAngleNear(straight->yaw, 0.0f);
+    ASSERT_TRUE(replay.dispatch.stepTicks(1, replay.driver, false, &replay.error)) << replay.error;
+    auto const tail = replay.dispatch.sampleEntityAnchor(mid(3), {});
+    ASSERT_TRUE(tail);
+    expectAngleNear(tail->yaw, -35.0f);
+}
+
+TEST(ReplayArchiveDispatchTest, CameraDeltasSurviveOmittedTicksAndSeekUntilReplaced) {
+    RecordedPoseArchive replay;
+    replay.writer.writeLocalCameraOffset(0, 1.5f, 0, 91);
+    replay.writer.writeNextTick();
+    replay.writer.writeNextTick();
+    replay.writer.writeNextTick();
+    replay.writer.writeLocalCameraOffset(0, 0, 0, 82, true, 20, 80, 0, 90, 0);
+    format::EntityMoveSample const move{.actorUniqueId = protocol::kRecordedPlayerUniqueId, .y = 66, .isPlayer = true};
+    replay.writer.writeMoveEntities(std::span{&move, 1});
+    replay.writer.writeNextTick();
+    replay.writer.writeNextTick();
+    replay.writer.writeLocalCameraOffset(0, 0.5f, 0, 85);
+    replay.writer.writeNextTick();
+    replay.writer.writeNextTick();
+    ASSERT_TRUE(replay.open(7)) << replay.error;
+
+    auto const check = [&](ReplaySampleTime time, float y, float fov) {
+        auto const view = replay.dispatch.sampleEntityAnchor(time, {});
+        ASSERT_TRUE(view);
+        EXPECT_FLOAT_EQ(view->y, y);
+        EXPECT_FLOAT_EQ(view->fov, fov);
+    };
+    check(at(0), 64, 70);
+    ASSERT_TRUE(replay.dispatch.stepTicks(2, replay.driver, false, &replay.error)) << replay.error;
+    check(mid(1), 65.5f, 91);
+    check(at(2), 65.5f, 91);
+    ASSERT_TRUE(replay.dispatch.seekToTick(3, replay.driver, &replay.error)) << replay.error;
+    check(at(3), 65.5f, 91);
+    ASSERT_TRUE(replay.dispatch.stepTicks(2, replay.driver, false, &replay.error)) << replay.error;
+    check(at(5), 80, 82);
+    ASSERT_TRUE(replay.dispatch.stepTicks(1, replay.driver, false, &replay.error)) << replay.error;
+    check(mid(5), 73.125f, 83.5f);
+    check(at(6), 66.5f, 85);
+    ASSERT_TRUE(replay.dispatch.stepTicks(1, replay.driver, false, &replay.error)) << replay.error;
+    ASSERT_EQ(replay.dispatch.appliedTick(), 7);
+    check(at(7), 66.5f, 85);
+    ASSERT_TRUE(replay.dispatch.seekToTick(0, replay.driver, &replay.error)) << replay.error;
+    check(at(0), 64, 70);
+    ASSERT_TRUE(replay.dispatch.seekToTick(2, replay.driver, &replay.error)) << replay.error;
+    check(at(2), 65.5f, 91);
 }
 
 TEST(EntityPoseInterpolationTest, RidingChainRotatesSeatWithVehicleYaw) {

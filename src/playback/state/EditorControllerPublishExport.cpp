@@ -111,14 +111,11 @@ void EditorController::publishCameraTimeline() {
         std::move(dimensionTransitionTicks),
         keyframe::SubjectViewSampler{},
         [&session = mSession](core::replay::ReplaySampleTime const& time, std::string const& subject)
-            -> std::optional<keyframe::CameraRenderState> {
-            // Entity pose history spans [appliedTick - 1, appliedTick], matching ScopedReplayEntityPose.
-            auto const entityTime = session.getEntityRenderSampleTime().value_or(time);
-            return session.sampleEntityAnchor(entityTime, subject);
-        },
+            -> std::optional<keyframe::CameraRenderState> { return session.sampleEntityAnchor(time, subject); },
         [&session = mSession](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
             return session.clipCameraRay(anchor, target);
-        }
+        },
+        [&session = mSession] { return session.getEntityRenderSampleTime(); }
     );
     if (mPreviewFreeView) evaluator->forceFreeView();
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, std::move(evaluator));
