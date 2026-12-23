@@ -10,6 +10,7 @@ namespace playback::core::protocol {
 
 inline constexpr std::uint32_t kActorFlagCanShowNametag    = 14;
 inline constexpr std::uint32_t kActorFlagAlwaysShowNametag = 15;
+inline constexpr std::uint64_t kActorFlagBreathingMask     = std::uint64_t{1} << 35;
 inline constexpr std::uint64_t kActorFlagNametagMask =
     (std::uint64_t{1} << kActorFlagCanShowNametag) | (std::uint64_t{1} << kActorFlagAlwaysShowNametag);
 
@@ -22,6 +23,31 @@ inline constexpr std::size_t   kMaxPlayerNametagBytes         = 256;
 
 enum class LiveNametagState : std::uint8_t { Unreadable, Empty, NonEmpty };
 enum class PlayerNametagMode : std::uint8_t { FullSnapshot, SpawnRepair };
+
+struct ActorAir {
+    std::optional<std::int16_t> airSupply;
+    std::optional<std::int16_t> airSupplyMax;
+    std::optional<bool>         breathing{};
+    bool operator==(ActorAir const&) const = default;
+
+    void merge(ActorAir const& delta) {
+        if (delta.airSupply) airSupply = delta.airSupply;
+        if (delta.airSupplyMax) airSupplyMax = delta.airSupplyMax;
+        if (delta.breathing.has_value()) breathing = delta.breathing;
+    }
+};
+
+struct ActorAirUpdate {
+    std::uint64_t runtimeId{};
+    ActorAir      air;
+};
+
+[[nodiscard]] std::optional<ActorAirUpdate> parseActorAir(std::string_view payload, bool duplicateDataItemType = false);
+// Key 0 is a whole word. Only emit it with a fresh flags word from the destination actor.
+[[nodiscard]] std::string buildActorAirSetActorData(
+    std::uint64_t runtimeId, ActorAir air, bool duplicateDataItemType = false,
+    std::optional<std::uint64_t> destinationFlags = std::nullopt
+);
 
 struct PlayerNametagInput {
     std::optional<std::int64_t> existingLowFlags;

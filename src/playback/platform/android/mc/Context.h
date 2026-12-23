@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
@@ -118,6 +119,8 @@ struct WorldObservations {
     std::map<uint32_t, Packet> inventory;
     std::optional<Packet> hotbar;
     core::protocol::ActorEquipmentCache equipment;
+    // Session-scoped deltas by runtime ID; never cache a whole flags word for HUD writes.
+    std::map<uint64_t, core::protocol::ActorAir> air;
 };
 struct Context {
     std::uint64_t const                                  generation{nextGeneration()};

@@ -1,6 +1,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
@@ -286,7 +287,183 @@ observedArmor(Context& c, WorldGuard guard, uint64_t id, Anchors const& a, std::
     return tags;
 }
 
+using core::protocol::ActorAir;
+
+// Read raw DataItems: playerMetadata() also enables both nametag flags for snapshots.
+struct SynchedItems {
+    uintptr_t begin{}, end{}, capacity{};
+    uint64_t masks[6]{};
+
+    explicit SynchedItems(void* player) {
+        auto base = checkedPointer(reinterpret_cast<uintptr_t>(player));
+        if (!base) return;
+        auto probe = platform::android::probeEntityComponentBytes(
+            readComponentMemory, reinterpret_cast<uintptr_t>(base), fnv1a32("SynchedActorDataComponent"),
+            sizeof(*this), 0, this, sizeof(*this)
+        );
+        begin = mc::stripTag(begin);
+        end = mc::stripTag(end);
+        capacity = mc::stripTag(capacity);
+        if (probe.stage != platform::android::ProbeStage::ok || !checkedPointer(begin) || !checkedPointer(end)
+            || !checkedPointer(capacity) || end < begin || capacity < end || (end - begin) % sizeof(uintptr_t))
+            begin = 0;
+    }
+
+    template <class T>
+    std::optional<T> read(uint16_t key) const {
+        struct Entry {
+            uintptr_t vtable;
+            uint8_t type;
+            uint16_t id;
+            T value;
+        } entry{};
+        static_assert(offsetof(Entry, value) == (sizeof(T) == 8 ? 16 : 12));
+        constexpr uint8_t type = sizeof(T) == 8 ? 7 : 1; // Long / Short
+        uintptr_t ptr{};
+        if (!begin || key >= (end - begin) / sizeof(ptr)
+            || !readComponentMemory(begin + key * sizeof(ptr), sizeof(ptr), &ptr)
+            || !readComponentMemory(ptr, sizeof(entry), &entry) || entry.id != key || entry.type != type) return {};
+        return entry.value;
+    }
+};
+
+std::optional<uint64_t> componentFlags(void* player) {
+    auto base = checkedPointer(reinterpret_cast<uintptr_t>(player));
+    if (!base) return {};
+    uint64_t flags{};
+    auto probe = platform::android::probeEntityComponentBytes(
+        readComponentMemory, reinterpret_cast<uintptr_t>(base), fnv1a32("ActorDataFlagComponent"),
+        sizeof(std::array<uint64_t, 3>), 0, &flags, sizeof(flags)
+    );
+    if (probe.stage != platform::android::ProbeStage::ok) return {};
+    return flags;
+}
+
+// Replay injection bypasses inbound capture. Read the live state after native dispatch.
+ActorAir liveAir(void* player) {
+    SynchedItems items(player);
+    ActorAir air{items.read<int16_t>(core::protocol::kActorDataKeyAirSupply),
+                 items.read<int16_t>(core::protocol::kActorDataKeyAirSupplyMax)};
+    auto flags = componentFlags(player);
+    if (!flags) flags = items.read<uint64_t>(core::protocol::kActorDataKeyFlags);
+    if (flags) air.breathing = (*flags & core::protocol::kActorFlagBreathingMask) != 0;
+    return air;
+}
+
+struct AirMirror {
+    ActorAir baseline, written;
+    bool captured{};
+    std::optional<bool> duplicateType;
+    uint64_t subject{};
+    int drivenMode{};
+
+    struct Diagnostic {
+        WorldGuard guard;
+        uint64_t localId, id;
+        int mode;
+        ActorAir before, target;
+        bool applied;
+        bool operator==(Diagnostic const&) const = default;
+    };
+    int writtenMode{};
+
+    void capture(Context& c, void* player, uint64_t id) {
+        if (captured) return; // Never promote a post-mode-change value to the original baseline.
+        captured = true;
+        auto guard = currentGuard(c);
+        {
+            std::lock_guard lock(c.mutex);
+            auto it = c.observed.air.find(id);
+            if (c.observed.session == guard.sessionId && it != c.observed.air.end()) baseline = it->second;
+        }
+        // The observer's actual pre-mode state takes priority over older inbound packets.
+        baseline.merge(liveAir(player));
+    }
+
+    bool inject(Context& c, void* player, uint64_t id, ActorAir air) const {
+        if (!duplicateType || !c.presentationGuard || currentGuard(c) != *c.presentationGuard
+            || localPlayer(c, runtime().anchors()) != player || actorRuntimeId(player) != id) return false;
+        std::optional<uint64_t> flags;
+        if (air.breathing) {
+            // Re-read even on restore: changing mode can change unrelated bits.
+            flags = componentFlags(player);
+            if (!flags) flags = SynchedItems(player).read<uint64_t>(core::protocol::kActorDataKeyFlags);
+            if (!flags) return false;
+        }
+        auto wire = core::protocol::buildActorAirSetActorData(id, air, *duplicateType, flags);
+        return runtime().injectPacketOnGameThread(hudIds::SetActorData, wire);
+    }
+
+    bool restore(Context& c, void* player, uint64_t id) {
+        if (written == ActorAir{}) return true;
+        auto original = baseline;
+        if (!written.breathing) original.breathing.reset();
+        if (!inject(c, player, id, original)) return false;
+        written = {};
+        subject = 0;
+        return true;
+    }
+
+    bool mirror(Context& c, void* player, uint64_t localId, void* target, uint64_t id) {
+        auto guard = currentGuard(c);
+        auto air = liveAir(target);
+        {
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session == guard.sessionId) {
+                if (air != ActorAir{}) c.observed.air[id].merge(air);
+                if (auto it = c.observed.air.find(id); it != c.observed.air.end()) air = it->second;
+            }
+        }
+        bool const hasBaseline = baseline.airSupply && baseline.airSupplyMax;
+        bool const ready = hasBaseline && air.airSupply && air.airSupplyMax;
+        bool ok = true;
+        auto desired = air;
+        if (!baseline.breathing) desired.breathing.reset();
+        // Release the previous subject's bit before following one with unknown breathing.
+        if (!ready || (written.breathing && !desired.breathing)) ok = restore(c, player, localId);
+        if (ready && ok && (subject != id || written != desired || writtenMode != drivenMode || drifted(player))) {
+            if (!duplicateType) {
+                try {
+                    duplicateType = world::internal::duplicateDataItemType(runtime());
+                } catch (world::internal::BadUpdate const&) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                // Publish ownership before dispatch so a failed write can also be rolled back.
+                subject = id;
+                written = desired;
+                writtenMode = drivenMode;
+                ok = inject(c, player, localId, desired);
+            }
+        }
+        // Keep diagnostics across failed apply/rollback retries. No native pointers or ownership here.
+        static thread_local std::optional<Diagnostic> last;
+        Diagnostic state{guard, localId, id, drivenMode, baseline, air, ready && ok};
+        if (last != state) {
+            auto text = [](auto v) { return v ? std::to_string(*v) : "?"; };
+            __android_log_print(ANDROID_LOG_INFO, "Playback",
+                "HUD air localId=%llu subjectId=%llu mode=%d localAirBefore=%s/%s subjectAir=%s/%s "
+                "localBreathingBefore=%s subjectBreathing=%s applied=%d hasBaseline=%d",
+                static_cast<unsigned long long>(localId), static_cast<unsigned long long>(id), drivenMode,
+                text(baseline.airSupply).c_str(), text(baseline.airSupplyMax).c_str(),
+                text(air.airSupply).c_str(), text(air.airSupplyMax).c_str(),
+                text(baseline.breathing).c_str(), text(air.breathing).c_str(), state.applied, hasBaseline);
+            last = state;
+        }
+        return ok;
+    }
+
+    bool drifted(void* player) const {
+        auto live = liveAir(player);
+        return (live.airSupply && live.airSupply != written.airSupply)
+            || (live.airSupplyMax && live.airSupplyMax != written.airSupplyMax)
+            || (written.breathing && live.breathing && live.breathing != written.breathing);
+    }
+};
+
 struct SavedHud {
+    AirMirror                 airMirror;
     int                       mode{};
     RecorderHotbarOverride    selection;
     std::optional<McTagOwner> offhand;
@@ -338,6 +515,7 @@ struct SavedHud {
         if (!id || !observer || id == observer || (localId && localId != observer))
             return "inventory: runtime identity";
         localId = observer;
+        if (!airMirror.mirror(c, local.player, observer, subject, id)) return "inventory: air injection";
         if (attributeSubject && attributeSubject != id && !resetAttributes()) return "inventory: attributes restore";
         std::string armor, attributes, ownArmor, ownAttributes;
         bool        hasArmorInventory{};
@@ -394,6 +572,7 @@ struct SavedHud {
         if (localId && actorRuntimeId(inventory.player) != localId) return "inventory: observer changed";
         if (offhand && !inventory.setOffhand) return "hand: offhand restore";
         if (!inventory.driveMode(a, mode)) return "mode: restore";
+        if (!airMirror.restore(c, inventory.player, localId)) return "inventory: air restore";
         if (!inventory.syncSelection(a, selection, std::nullopt)) return "inventory: selection restore";
         if (offhand) applyOffhand(inventory, a, *offhand);
         offhand.reset();
@@ -417,8 +596,9 @@ struct NativeBaseline {
     std::unique_ptr<ScopedMcSharedPtr> skin;
     std::unique_ptr<SavedHud>          hud;
 
-    void discardReplacedPlayer(void* live) {
-        if (!player || !live || player == live) return;
+    void discardReplacedPlayer(void* live, uint64_t liveId = 0) {
+        if (!player || !live) return;
+        if (player == live && (!liveId || !hud || !hud->localId || hud->localId == liveId)) return;
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding observer baseline: local player replaced");
         player = nullptr;
         skin.reset();
@@ -505,33 +685,10 @@ void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a, char con
 void* handRenderOriginal{};
 
 bool subjectSleeping(void* subject) {
-    // Same SynchedActorDataComponent layout as World.cpp::playerMetadata.
-    struct SynchedData {
-        uintptr_t begin, end, capacity;
-        uint64_t masks[6];
-    } data{};
-    struct LongEntry {
-        uintptr_t vtable;
-        uint8_t type;
-        uint16_t id;
-        uint64_t value;
-    } entry{};
-    static_assert(offsetof(LongEntry, value) == 16);
     constexpr uint16_t extendedFlags = 92;
     constexpr uint64_t sleeping = uint64_t{1} << (76 - 64);
-    auto base = checkedPointer(reinterpret_cast<uintptr_t>(subject));
-    if (!base) return false;
-    auto probe = platform::android::probeEntityComponentBytes(
-        readComponentMemory, reinterpret_cast<uintptr_t>(base), fnv1a32("SynchedActorDataComponent"),
-        sizeof(data), 0, &data, sizeof(data)
-    );
-    auto begin = mc::stripTag(data.begin), end = mc::stripTag(data.end);
-    uintptr_t ptr{};
-    return probe.stage == platform::android::ProbeStage::ok && checkedPointer(begin) && end >= begin
-        && end <= mc::stripTag(data.capacity) && end - begin >= (extendedFlags + 1) * sizeof(ptr)
-        && readComponentMemory(begin + extendedFlags * sizeof(ptr), sizeof(ptr), &ptr)
-        && readComponentMemory(ptr, sizeof(entry), &entry) && entry.id == extendedFlags && entry.type == 7
-        && (entry.value & sleeping);
+    auto flags = SynchedItems(subject).read<uint64_t>(extendedFlags);
+    return flags && (*flags & sleeping);
 }
 
 void* useComponent(void* actor, Anchors const& a) {
@@ -752,7 +909,9 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return nullptr;
     auto player = localPlayer(c, a);
     if (!player) return "inventory: local player";
-    saved.discardReplacedPlayer(player);
+    auto const observer = o.mirrorHud || saved.hud ? actorRuntimeId(player) : 0;
+    saved.discardReplacedPlayer(player, observer);
+    if ((o.mirrorHud || saved.hud) && !observer) return "inventory: observer identity";
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return nullptr;
     auto subject = o.mirrorHud || o.mirrorSkin ? subjectPlayer(c.level.load(), o, a) : nullptr;
     if ((o.mirrorHud || o.mirrorSkin) && !subject) return "subject: unresolved or conflicting IDs";
@@ -783,7 +942,11 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         if (targetOffhand && !saved.hud->offhand) saved.hud->offhand = observedOffhand(c, player, a);
         auto const hidden     = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
         auto       targetMode = subjectMode(subject, a, o.followingRecorder, hidden);
-        if (!local.driveMode(a, targetMode.value_or(saved.hud->mode))) return "mode: Player setter rejected change";
+        saved.hud->localId = observer;
+        auto& air = saved.hud->airMirror;
+        air.capture(c, player, observer);
+        air.drivenMode = targetMode.value_or(saved.hud->mode);
+        if (!local.driveMode(a, air.drivenMode)) return "mode: Player setter rejected change";
     } else if (saved.hud) {
         if (auto error = saved.hud->restore(c, local, a)) return error;
         saved.hud.reset();
@@ -1399,7 +1562,6 @@ Status AndroidViewDriver::setObserverFeet(WorldGuard g, Vec3 feet, float yaw, fl
     return onGameThread(c, "setObserverFeet", g, [&](Runtime& rt) -> Status {
         using namespace platform::android::detail;
         if (!positionValid(feet, yaw, pitch)) return invalid("setObserverFeet");
-        cancelObserverTeleport(c);
         if (currentGuard(c) != g) return failure(ErrorCode::StaleSession, "setObserverFeet", "World changed");
         auto const& a  = rt.anchors();
         auto        ci = activeContext().clientInstance.load();
@@ -1461,7 +1623,9 @@ Result<Ticket> AndroidViewDriver::setServerObserverFeet(
                 }
                 if (!finish) return;
                 Status status = okStatus();
-                if (currentGuard(context) != g)
+                if (result.status == Teleport::Outcome::Cancelled)
+                    status = failure(ErrorCode::Cancelled, "setServerObserverFeet", "Server teleport cancelled");
+                else if (currentGuard(context) != g)
                     status = failure(ErrorCode::StaleSession, "setServerObserverFeet", "Guard expired");
                 else if (result.status != Teleport::Outcome::Succeeded)
                     status = failure(ErrorCode::Failed, "setServerObserverFeet", "Server teleport failed");

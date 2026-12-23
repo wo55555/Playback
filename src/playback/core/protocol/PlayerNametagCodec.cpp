@@ -1,4 +1,5 @@
 #include "playback/core/protocol/PlayerNametagCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 
 #include <utility>
 
@@ -13,7 +14,7 @@ void appendVarUInt(std::string& bytes, std::uint64_t value) {
     bytes.push_back(static_cast<char>(value));
 }
 
-enum class ItemType : std::uint8_t { Byte = 0, Short = 1, String = 4, Long = 7 };
+enum class ItemType : std::uint8_t { Byte, Short, Int, Float, String, Compound, Pos, Long, Vector };
 
 struct MetadataWriter {
     bool        duplicateType;
@@ -24,6 +25,11 @@ struct MetadataWriter {
         appendVarUInt(bytes, key);
         appendVarUInt(bytes, static_cast<std::uint8_t>(type));
         if (duplicateType) appendVarUInt(bytes, static_cast<std::uint8_t>(type));
+    }
+
+    void flags(std::uint64_t bits) {
+        header(kActorDataKeyFlags, ItemType::Long);
+        appendVarUInt(bytes, (bits << 1) ^ (std::uint64_t{0} - (bits >> 63)));
     }
 
     void air(std::uint32_t key, std::int16_t value) {
@@ -74,11 +80,7 @@ std::string encodePlayerNametagMetadata(PlayerNametagInput const& input) {
     if (repair && !writeName && flags == input.existingLowFlags && input.existingAlwaysShow.value_or(0)) return {};
 
     MetadataWriter wire{input.duplicateDataItemType};
-    if (flags) {
-        wire.header(kActorDataKeyFlags, ItemType::Long);
-        auto const zigzag = (static_cast<std::uint64_t>(*flags) << 1) ^ static_cast<std::uint64_t>(*flags >> 63);
-        appendVarUInt(wire.bytes, zigzag);
-    }
+    if (flags) wire.flags(static_cast<std::uint64_t>(*flags));
     if (writeName) {
         wire.header(kActorDataKeyNametag, ItemType::String);
         appendVarUInt(wire.bytes, input.candidateName.size());
@@ -100,6 +102,82 @@ std::string buildPlayerNametagSetActorData(std::uint64_t runtimeId, std::string_
     bytes.append(encodedMetadata);
     bytes.append(3, '\0'); // Empty integer and float property lists, then tick zero.
     return bytes;
+}
+
+std::optional<ActorAirUpdate> parseActorAir(std::string_view bytes, bool duplicateDataItemType) {
+    auto var32 = [&]() -> std::optional<std::uint32_t> {
+        auto n = readVarUInt(bytes);
+        if (!n || *n > UINT32_MAX) return {};
+        return static_cast<std::uint32_t>(*n);
+    };
+    auto skip = [&](std::size_t n) {
+        if (n > bytes.size()) return false;
+        bytes.remove_prefix(n);
+        return true;
+    };
+    auto id = readVarUInt(bytes);
+    auto count = var32();
+    if (!id || !count || *count > bytes.size() / 3) return {};
+    ActorAirUpdate result{*id, {}};
+    for (std::uint32_t i = 0; i < *count; ++i) {
+        auto key = var32();
+        auto type = var32();
+        if (!key || !type || *type > static_cast<unsigned>(ItemType::Vector)
+            || (duplicateDataItemType && var32() != type)) return {};
+        switch (static_cast<ItemType>(*type)) {
+        case ItemType::Byte: if (!skip(1)) return {}; break;
+        case ItemType::Short: {
+            if (bytes.size() < 2) return {};
+            auto value = static_cast<std::int16_t>(static_cast<std::uint8_t>(bytes[0])
+                         | (static_cast<std::uint8_t>(bytes[1]) << 8));
+            bytes.remove_prefix(2);
+            if (*key == kActorDataKeyAirSupply) result.air.airSupply = value;
+            if (*key == kActorDataKeyAirSupplyMax) result.air.airSupplyMax = value;
+            break;
+        }
+        case ItemType::Int: if (!var32()) return {}; break;
+        case ItemType::Float: if (!skip(4)) return {}; break;
+        case ItemType::String: {
+            auto length = var32();
+            if (!length || !skip(*length)) return {};
+            break;
+        }
+        case ItemType::Compound: return {}; // No length prefix: never guess the next item boundary.
+        case ItemType::Pos: if (!var32() || !var32() || !var32()) return {}; break;
+        case ItemType::Long: {
+            auto encoded = readVarUInt(bytes);
+            if (!encoded) return {};
+            if (*key == kActorDataKeyFlags) {
+                auto const flags = (*encoded >> 1) ^ (std::uint64_t{0} - (*encoded & 1));
+                result.air.breathing = (flags & kActorFlagBreathingMask) != 0;
+            }
+            break;
+        }
+        case ItemType::Vector: if (!skip(12)) return {}; break;
+        }
+    }
+    // Validate both property arrays and the tick before publishing even the first field.
+    for (bool floats : {false, true}) {
+        auto size = var32();
+        if (!size || *size > bytes.size() / 2) return {};
+        for (std::uint32_t i = 0; i < *size; ++i)
+            if (!var32() || !(floats ? skip(4) : var32().has_value())) return {};
+    }
+    if (!readVarUInt(bytes) || !bytes.empty() || result.air == ActorAir{}) return {};
+    return result;
+}
+
+std::string buildActorAirSetActorData(
+    std::uint64_t runtimeId, ActorAir air, bool duplicateDataItemType, std::optional<std::uint64_t> destinationFlags
+) {
+    MetadataWriter wire{duplicateDataItemType};
+    if (air.breathing && destinationFlags) {
+        wire.flags(*air.breathing ? *destinationFlags | kActorFlagBreathingMask
+                                  : *destinationFlags & ~kActorFlagBreathingMask);
+    } else if (!air.airSupply && !air.airSupplyMax) return {};
+    if (air.airSupply) wire.air(kActorDataKeyAirSupply, *air.airSupply);
+    if (air.airSupplyMax) wire.air(kActorDataKeyAirSupplyMax, *air.airSupplyMax);
+    return buildPlayerNametagSetActorData(runtimeId, wire.bytes);
 }
 
 std::string buildDataItemTypeProbePayload(bool duplicateDataItemType) {

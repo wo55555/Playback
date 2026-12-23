@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/anchors/AnchorReport.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/utils/Log.h"
 
@@ -445,6 +446,16 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
             }
             auto bytes = packet.payload;
             switch (packet.packetId) {
+            case ids::SetActorData: {
+                // Retrying a truncated 26.6x packet as legacy can turn the second type tag into air.
+                bool const duplicate = anchors_detail::detectMajorLine(game::runtime().anchors()) == "26.6x";
+                auto update = core::protocol::parseActorAir(bytes, duplicate);
+                if (update && update->runtimeId) {
+                    // Flags-only packets can change BREATHING without either air short changing.
+                    state.air[update->runtimeId].merge(update->air);
+                }
+                break;
+            }
             case ids::StartGame: {
                 core::protocol::StartGameEnvironmentValues env;
                 if (core::protocol::parseStartGameEnvironment(bytes, env)) {
@@ -500,6 +511,10 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
             default:
                 if (packet.packetId <= UINT16_MAX) {
                     auto const id = static_cast<uint16_t>(packet.packetId);
+                    if (id == ids::RemoveActor && removed.runtimeId) state.air.erase(removed.runtimeId);
+                    if (id == ids::AddPlayer) {
+                        if (auto player = core::protocol::parseAddPlayerHeader(bytes)) state.air.erase(player->runtimeId);
+                    }
                     core::protocol::observeActorEquipment(state.equipment, id, bytes, removed);
                 }
                 break;

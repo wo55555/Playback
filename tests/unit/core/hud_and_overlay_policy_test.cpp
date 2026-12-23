@@ -1,3 +1,5 @@
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -9,6 +11,123 @@
 
 namespace playback::core::ui {
 namespace {
+
+TEST(HudAndOverlayPolicyTest, AirShortsPreserveSignedValuesAndRewriteOnlyRuntimeId) {
+    for (bool duplicate : {false, true}) {
+        for (core::protocol::ActorAir air : {
+                 core::protocol::ActorAir{300, 300},
+                 core::protocol::ActorAir{299, 300},
+                 core::protocol::ActorAir{0, 300},
+                 core::protocol::ActorAir{-2, 300},
+                 core::protocol::ActorAir{401, 720},
+                 core::protocol::ActorAir{0, {}},
+                 core::protocol::ActorAir{{}, 720},
+             }) {
+            auto wire = core::protocol::buildActorAirSetActorData(9, air, duplicate);
+            auto update = core::protocol::parseActorAir(wire, duplicate);
+            ASSERT_TRUE(update);
+            EXPECT_EQ(update->runtimeId, 9u);
+            EXPECT_TRUE(update->air == air);
+            auto rewritten = core::protocol::buildActorAirSetActorData(128, update->air, duplicate);
+            EXPECT_EQ(rewritten.substr(2), wire.substr(1));
+            auto local = core::protocol::parseActorAir(rewritten, duplicate);
+            ASSERT_TRUE(local);
+            EXPECT_EQ(local->runtimeId, 128u);
+            EXPECT_TRUE(local->air == air);
+            for (std::size_t n = 0; n < wire.size(); ++n)
+                EXPECT_FALSE(core::protocol::parseActorAir(std::string_view(wire).substr(0, n), duplicate));
+        }
+    }
+    EXPECT_EQ(core::protocol::buildActorAirSetActorData(1, {300, 300}),
+              std::string("\x01\x02\x07\x01\x2c\x01\x2a\x01\x2c\x01\0\0\0", 13));
+    EXPECT_TRUE(core::protocol::buildActorAirSetActorData(1, {}).empty());
+}
+
+TEST(HudAndOverlayPolicyTest, BreathingOnlyChangesBit35OfCurrentDestinationFlags) {
+    constexpr uint64_t breathing = 0x800000000ULL;
+    constexpr uint64_t mixed = (1ULL << 14) | (1ULL << 15) | (1ULL << 19) | (1ULL << 34)
+                             | (1ULL << 48) | (1ULL << 49);
+    for (bool duplicate : {false, true}) {
+        for (uint64_t original : {uint64_t{0}, mixed, ~mixed, uint64_t{UINT64_MAX}}) {
+            for (bool enabled : {false, true}) {
+                core::protocol::ActorAir air{299, 300, enabled};
+                auto wire = core::protocol::buildActorAirSetActorData(9, air, duplicate, original);
+                auto update = core::protocol::parseActorAir(wire, duplicate);
+                ASSERT_TRUE(update);
+                EXPECT_TRUE(update->air == air);
+                std::string_view items(wire);
+                for (unsigned expected : {9u, 3u, 0u, 7u}) {
+                    auto field = core::protocol::readVarUInt(items);
+                    ASSERT_TRUE(field);
+                    EXPECT_EQ(*field, expected);
+                }
+                if (duplicate) EXPECT_TRUE(core::protocol::readVarUInt(items) == 7u);
+                auto encoded = core::protocol::readVarUInt(items);
+                ASSERT_TRUE(encoded);
+                uint64_t actual = *encoded >> 1;
+                if (*encoded & 1) actual = ~actual;
+                EXPECT_EQ(actual, enabled ? original | breathing : original & ~breathing);
+                EXPECT_EQ(items.front(), 7);
+            }
+        }
+    }
+}
+
+TEST(HudAndOverlayPolicyTest, BreathingDeltasPreserveUnknownAndExplicitFalse) {
+    for (bool duplicate : {false, true}) {
+        core::protocol::ActorAir cached{300, 300, true};
+        core::protocol::ActorAir flagsOnly{{}, {}, false};
+        EXPECT_TRUE(core::protocol::buildActorAirSetActorData(7, flagsOnly, duplicate).empty());
+        auto wire = core::protocol::buildActorAirSetActorData(7, flagsOnly, duplicate, UINT64_MAX);
+        auto update = core::protocol::parseActorAir(wire, duplicate);
+        ASSERT_TRUE(update);
+        EXPECT_TRUE(update->air == flagsOnly);
+        cached.merge(update->air);
+        wire[2] = 92; // A different Long is not the low flags word.
+        EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
+        auto shorts = core::protocol::buildActorAirSetActorData(7, {299, 300}, duplicate, UINT64_MAX);
+        EXPECT_EQ(shorts, core::protocol::buildActorAirSetActorData(7, {299, 300, true}, duplicate));
+        update = core::protocol::parseActorAir(shorts, duplicate);
+        ASSERT_TRUE(update);
+        EXPECT_FALSE(update->air.breathing.has_value());
+        cached.merge(update->air);
+        EXPECT_TRUE((cached == core::protocol::ActorAir{299, 300, false}));
+    }
+}
+
+TEST(HudAndOverlayPolicyTest, AirUpdatesIgnoreUnrelatedItemsAndRejectDamagedTails) {
+    for (bool duplicate : {false, true}) {
+        core::protocol::PlayerNametagInput input;
+        input.candidateName = "recorder";
+        input.duplicateDataItemType = duplicate;
+        auto packet = [&] {
+            return core::protocol::buildPlayerNametagSetActorData(7, core::protocol::encodePlayerNametagMetadata(input));
+        };
+        EXPECT_FALSE(core::protocol::parseActorAir(packet(), duplicate));
+        input.existingLowFlags = -1;
+        input.airSupply = 0;
+        auto delta = core::protocol::parseActorAir(packet(), duplicate);
+        ASSERT_TRUE(delta);
+        EXPECT_FALSE(delta->air.airSupplyMax);
+        core::protocol::ActorAir cached{299, 720};
+        cached.merge(delta->air);
+        EXPECT_TRUE((cached == core::protocol::ActorAir{0, 720, true}));
+        auto wire = packet();
+        wire[wire.size() - 3] = 1; // Declares an integer property without enough bytes for the tick.
+        EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
+        wire = core::protocol::buildActorAirSetActorData(7, {-2, 300}, duplicate);
+        wire[duplicate ? 8 : 7] = '\x7f'; // Unknown second type must invalidate the first short too.
+        EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
+        wire = core::protocol::buildActorAirSetActorData(7, {299, {}}, duplicate);
+        wire[2] = 8;
+        EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
+        wire = core::protocol::buildActorAirSetActorData(7, {0, {}}, duplicate);
+        wire[3] = 0; // A byte at key 7 must not be interpreted as a short.
+        if (duplicate) wire[4] = 0;
+        wire.pop_back();
+        EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
+    }
+}
 
 TEST(HudAndOverlayPolicyTest, TargetViewOverridesPerspectiveAndRestoresUncontrolledBaseline) {
     using core::replay::resolveTargetViewPerspective;
