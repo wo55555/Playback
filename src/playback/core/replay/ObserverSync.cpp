@@ -29,6 +29,29 @@ bool toChunk(float coordinate, int32_t& out) noexcept {
 }
 } // namespace
 
+void ServerSubTickAllowance::allowAtLeast(uint32_t ticks) noexcept {
+    auto current = load();
+    while (current < ticks && !mTicks.compare_exchange_weak(current, ticks, std::memory_order_acq_rel)) {}
+}
+
+bool ServerSubTickAllowance::tryConsume() noexcept {
+    auto current = load();
+    while (current) {
+        if (mTicks.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
+void ServerSubTickAllowance::reset() noexcept { mTicks.store(0, std::memory_order_release); }
+
+uint32_t ServerSubTickAllowance::load() const noexcept { return mTicks.load(std::memory_order_acquire); }
+
+bool ServerObserverColumn::needsSync(
+    std::optional<ServerObserverColumn> succeeded, bool sameGuard, bool explicitForce, bool retry
+) const noexcept {
+    return explicitForce || retry || !sameGuard || succeeded != *this;
+}
+
 ObserverSync::ObserverSync(ObserverSyncConfig config) noexcept {
     if (std::isfinite(config.movementThreshold) && config.movementThreshold >= 0)
         mConfig.movementThreshold = config.movementThreshold;

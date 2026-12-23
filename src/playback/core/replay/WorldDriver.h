@@ -54,7 +54,9 @@ public:
     [[nodiscard]] ReplayCapabilities       capabilities() const noexcept;
     [[nodiscard]] game::Presentation       presentation() const { return mPresentation; }
     [[nodiscard]] game::Status             present(game::WorldGuard, game::Presentation const&);
-    [[nodiscard]] bool observerPending() const noexcept { return mServerMove->load() || mObserver->hasPending(); }
+    [[nodiscard]] bool observerPending() const noexcept {
+        return mServerMove->load() || mPendingServerTarget.queued || mObserver->hasPending();
+    }
     [[nodiscard]] ReplayWorldState worldState() const;
     [[nodiscard]] bool             hasJoinedReplayWorld() const noexcept;
     void                           resetWorldLifecycle();
@@ -178,7 +180,9 @@ private:
     void               resetEnvironment();
     bool               commit(game::Presentation next);
     void               setScreenPreview(bool active);
-    bool               syncObserver(bool force = false);
+    void               resetObserver(game::WorldGuard guard);
+    bool               syncObserver(bool force = false, bool clientTick = true);
+    void               finishServerObserver();
     bool               flushServerObserver();
     void               cancelTerrain();
     bool               enqueueTerrain(std::vector<ChunkPacket> packets);
@@ -186,8 +190,28 @@ private:
 
     // WorldDriver.cpp: shared helpers and state.
     struct PendingServerObserverTarget {
-        game::WorldGuard guard;
-        ObserverSyncPlan plan;
+        game::WorldGuard     guard;
+        ServerObserverColumn column;
+        model::Vec3          feet;
+        float                yaw{}, pitch{};
+        bool                 explicitForce{};
+    };
+
+    struct ServerObserverCompletion {
+        std::mutex                  mutex;
+        uint64_t                    sequence{};
+        std::optional<game::Status> result;
+    };
+
+    struct ServerObserverState {
+        game::WorldGuard                           lastSucceededGuard{};
+        std::optional<ServerObserverColumn>        lastSucceededColumn;
+        std::optional<PendingServerObserverTarget> inFlight, queued;
+        std::shared_ptr<ServerObserverCompletion>  completion;
+        uint64_t                                   sequence{};
+        unsigned                                   failures{}, retryTicks{};
+
+        void reset() noexcept { *this = {}; }
     };
 
     void                              report(game::Status const& status) const;
@@ -219,7 +243,8 @@ private:
     game::Presentation                           mPresentation{};
     std::shared_ptr<ObserverSync>                mObserver{std::make_shared<ObserverSync>()};
     std::shared_ptr<std::atomic_bool>            mServerMove{std::make_shared<std::atomic_bool>(false)};
-    std::optional<PendingServerObserverTarget>   mPendingServerTarget; // Game thread only.
+    ServerObserverState                         mPendingServerTarget; // Game thread only.
+    uint64_t                                    mServerSequence{};
     game::WorldGuard                             mObserverGuard{}, mTerrainGuard{};
     ChunkInjectionQueue                          mChunks;
     std::map<game::ColumnKey, game::ColumnLease> mPins;

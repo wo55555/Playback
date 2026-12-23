@@ -617,6 +617,10 @@ struct FollowHost final : game::IPlatformHost, game::ICameraPresentationCap {
     game::IPlatformHost&            base;
     std::optional<game::Error>      failure;
     std::vector<game::Presentation> attempts;
+    bool                            cancelServerSubmit{};
+    bool                            holdServerMoves{};
+    std::vector<model::Vec3>        serverTargets;
+    std::vector<std::function<void(game::Status)>> completions;
 
     game::Status applyPresentation(game::WorldGuard guard, game::Presentation const& value) override {
         attempts.push_back(value);
@@ -656,6 +660,12 @@ struct FollowHost final : game::IPlatformHost, game::ICameraPresentationCap {
         float                             pitch,
         std::function<void(game::Status)> done
     ) override {
+        serverTargets.push_back(feet);
+        if (cancelServerSubmit) return game::makeError(game::ErrorCode::Cancelled, {}, "setServerObserverFeet", {});
+        if (holdServerMoves) {
+            completions.push_back(std::move(done));
+            return game::Ticket{g.generation, completions.size()};
+        }
         return base.camera().setServerObserverFeet(g, feet, yaw, pitch, std::move(done));
     }
     game::Status resetMovementCorrection(game::WorldGuard g) override {
@@ -754,6 +764,144 @@ TEST_F(FollowPreviewTest, OnlyRetriesUnavailableRequestedFeaturesDuringPreview) 
     driver.onExportTimeline(false);
     driver.onSeekRequested(40, true, false);
     expectSingleAttempt(Code::Unavailable, "firstPersonHands");
+}
+
+TEST_F(WorldDriverTest, SameColumnMovementRotationHeightAndSnapbackStayLocal) {
+    join();
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    for (int x = 2; x <= 15; ++x) {
+        ASSERT_TRUE(driver.setObserverPose({static_cast<float>(x), 3, 4, 0, 0, 0, 60}));
+    }
+    ASSERT_TRUE(driver.setObserverPose({15, 3, 4, 60, 10, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({15, 103, 4, 60, 10, 0, 60}));
+    auto inputs = fake::recordingInputs(ctx);
+    inputs.world.observerFeet = model::Vec3{0, 0, 0};
+    fake::setRecordingInputs(ctx, inputs);
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    auto const trace = fake::traceSnapshot(ctx);
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "setServerObserverFeet"), 1);
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "setObserverFeet"), 18);
+    EXPECT_FALSE(driver.observerPending());
+    EXPECT_FALSE(fake::runNextTask(ctx));
+    ASSERT_TRUE(driver.setObserverPose({15, 103, 4, 60, 10, 0, 60}, true));
+    EXPECT_TRUE(fake::runNextTask(ctx));
+}
+
+TEST_F(WorldDriverTest, NegativeColumnEdgesAndReturnToLastSuccessfulColumn) {
+    join();
+    ASSERT_TRUE(driver.setObserverPose({0, 3, -16, 0, 0, 0, 60}));
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    ASSERT_TRUE(driver.setObserverPose({-0.001f, 3, -16, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({0, 3, -16, 0, 0, 0, 60}));
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    ASSERT_TRUE(driver.observerPending());
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const returned = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(returned);
+    EXPECT_FLOAT_EQ(returned->position.x, 0.0f);
+    ASSERT_TRUE(driver.setObserverPose({0, 3, -16.001f, 0, 0, 0, 60}));
+    EXPECT_TRUE(fake::runNextTask(ctx));
+}
+
+TEST_F(WorldDriverTest, InFlightMoveCoalescesColumnsAndPreservesExplicitPark) {
+    join();
+    ASSERT_TRUE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({17, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({33, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({34, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_TRUE(driver.setObserverPose({35, 3, 4, 0, 0, 0, 60}, true));
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const first = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(first);
+    EXPECT_FLOAT_EQ(first->position.x, 34.0f);
+    ASSERT_TRUE(driver.observerPending());
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    auto const parked = fake::replayState(ctx).serverObserver;
+    ASSERT_TRUE(parked);
+    EXPECT_FLOAT_EQ(parked->position.x, 35.0f);
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST_F(FollowPreviewTest, CancelledCurrentMoveRetriesAfterCameraClearButNotAfterRestore) {
+    join();
+    platform.holdServerMoves = true;
+    ASSERT_TRUE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.clearCameraOverride());
+    ASSERT_EQ(platform.completions.size(), 1u);
+    auto const cancelled = game::makeError(game::ErrorCode::Cancelled, {}, "setServerObserverFeet", {});
+    platform.completions[0](cancelled);
+    EXPECT_TRUE(driver.observerPending());
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_EQ(platform.completions.size(), 2u);
+    EXPECT_FLOAT_EQ(platform.serverTargets.back().x, 1.0f);
+    ASSERT_TRUE(driver.clearCameraOverride(game::ClearCameraMode::RestoreAndCancel));
+    platform.completions[1](cancelled);
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    EXPECT_EQ(platform.completions.size(), 2u);
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST_F(FollowPreviewTest, OldSuccessAndSupersededCancellationCannotReplaceLatestTarget) {
+    join();
+    platform.holdServerMoves = true;
+    ASSERT_TRUE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.clearCameraOverride(game::ClearCameraMode::RestoreAndCancel));
+    ASSERT_TRUE(driver.setObserverPose({17, 3, 4, 0, 0, 0, 60}));
+    ASSERT_EQ(platform.completions.size(), 2u);
+    platform.completions[0](game::okStatus());
+    EXPECT_TRUE(driver.observerPending());
+    ASSERT_TRUE(driver.setObserverPose({33, 3, 4, 0, 0, 0, 60}));
+    platform.completions[1](game::makeError(game::ErrorCode::Cancelled, {}, "setServerObserverFeet", {}));
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_EQ(platform.completions.size(), 3u);
+    EXPECT_FLOAT_EQ(platform.serverTargets.back().x, 33.0f);
+    platform.completions[2](game::okStatus());
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST_F(FollowPreviewTest, ExpiredGuardDiscardsInFlightAndQueuedMoves) {
+    join();
+    platform.holdServerMoves = true;
+    ASSERT_TRUE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.setObserverPose({17, 3, 4, 0, 0, 0, 60}));
+    auto session = game::client::sessionState(ctx);
+    ++session.guard.sessionId;
+    fake::setSessionState(ctx, session);
+    EXPECT_FALSE(driver.setObserverPose({33, 3, 4, 0, 0, 0, 60}));
+    ASSERT_EQ(platform.completions.size(), 1u);
+    platform.completions[0](game::makeError(game::ErrorCode::Cancelled, {}, "setServerObserverFeet", {}));
+    EXPECT_FALSE(driver.observerPending());
+}
+
+TEST_F(FollowPreviewTest, SynchronousCancellationBacksOffAcrossClientTicks) {
+    join();
+    platform.cancelServerSubmit = true;
+    ASSERT_FALSE(driver.setObserverPose({1, 3, 4, 0, 0, 0, 60}));
+    ASSERT_TRUE(driver.observerPending());
+    for (int tick = 1; tick <= 6; ++tick) {
+        ASSERT_TRUE(driver.beginClientTick());
+        driver.endClientTick(false);
+        EXPECT_TRUE(driver.observerPending());
+    }
+    EXPECT_EQ(platform.serverTargets.size(), 3u); // Initial, tick 1, tick 3.
+    platform.cancelServerSubmit = false;
+    ASSERT_TRUE(driver.beginClientTick());
+    driver.endClientTick(false);
+    ASSERT_TRUE(fake::runNextTask(ctx));
+    EXPECT_FALSE(driver.observerPending());
 }
 
 TEST_F(WorldDriverTest, LocalObserverMovesWhileOlderServerMoveIsPending) {

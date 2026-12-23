@@ -1,6 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ObserverSync.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
@@ -29,6 +30,35 @@
 namespace playback::platform::android {
 
 using namespace detail;
+
+namespace {
+// Protected by mDimensionMutex. Keep the token after callback delivery so a subsequent
+// restore can revoke the remaining tick even after Context::observerCancel was cleared.
+struct ObserverPulse {
+    core::replay::ServerSubTickAllowance ticks;
+    game::WorldGuard                    guard{};
+    void*                               level{};
+    std::shared_ptr<std::atomic_bool>    cancel;
+
+    bool current(void* server) const {
+        return cancel && !cancel->load() && level == server && guard == game::currentGuard(game::activeContext());
+    }
+};
+ObserverPulse observerPulse;
+} // namespace
+
+void resetObserverPulse() noexcept {
+    observerPulse.ticks.reset();
+    observerPulse.level = nullptr;
+    observerPulse.cancel.reset();
+}
+
+void bindObserverPulse(void* server, std::shared_ptr<std::atomic_bool> const& cancel) {
+    observerPulse.guard  = game::currentGuard(game::activeContext());
+    observerPulse.level  = server;
+    observerPulse.cancel = cancel;
+    observerPulse.ticks.allowAtLeast(2);
+}
 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
 
@@ -479,7 +509,12 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
         }
-        mClientLevel.store(isSanePtr(clientLevel) ? clientLevel : nullptr, std::memory_order_release);
+        auto* nextLevel = isSanePtr(clientLevel) ? clientLevel : nullptr;
+        if (mClientLevel.load() != nextLevel) {
+            std::lock_guard dimensionLock(mDimensionMutex);
+            resetObserverPulse();
+        }
+        mClientLevel.store(nextLevel, std::memory_order_release);
         game::publishLevel(mClientLevel.load(), mClientNetworkHandler.load(), worldSessionId());
     }
     bool const endSession = exitedWorldOrServer || leaveFinishedEdge;
@@ -658,6 +693,7 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
     {
         std::lock_guard lock(mDimensionMutex);
         if (!mStopping.load()) {
+            if (mServerLevel != serverLevel) resetObserverPulse();
             mServerLevel = serverLevel;
             mServerLevelAtomic.store(serverLevel, std::memory_order_release);
             pending.swap(mPendingDimensionTeleport);
@@ -670,12 +706,23 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
         bool const  success   = sameLevel && executeDimensionTeleport(serverLevel, *pending);
         auto        status    = success ? Status::Succeeded : Status::Failed;
         if (!sameLevel || mStopping.load() || request.cancellation.isCancelled()) status = Status::Cancelled;
+        if (request.relocateWithinDimension && request.cancellation.state) {
+            std::lock_guard lock(mDimensionMutex);
+            if (observerPulse.cancel == request.cancellation.state) {
+                if (status == Status::Succeeded && observerPulse.current(serverLevel) && !mStopping.load()
+                    && mReplayIsolationActive.load() && mSuppressServerSubTick.load())
+                    observerPulse.ticks.allowAtLeast(2);
+                else resetObserverPulse();
+            }
+        }
         if (pending->completion) pending->completion({request.generation, status});
     }
 
-    if (!mStopping.load(std::memory_order_acquire) && mReplayIsolationActive.load(std::memory_order_acquire)
-        && mSuppressServerSubTick.load(std::memory_order_acquire)) {
-        return;
+    {
+        std::lock_guard lock(mDimensionMutex);
+        bool const suppress = !mStopping.load() && mReplayIsolationActive.load() && mSuppressServerSubTick.load();
+        if (!suppress || !observerPulse.current(serverLevel)) resetObserverPulse();
+        if (suppress && !observerPulse.ticks.tryConsume()) return;
     }
 
     auto orig = reinterpret_cast<ServerLevelSubTickFn>(loadOrigPtr(mOrigServerLevelSubTick));

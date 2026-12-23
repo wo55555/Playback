@@ -152,6 +152,10 @@ namespace playback::platform::android {
 
 using namespace detail;
 
+// Called under mDimensionMutex; the server hook owns the binding.
+void resetObserverPulse() noexcept;
+void bindObserverPulse(void* server, std::shared_ptr<std::atomic_bool> const& cancel);
+
 // World paths, settings and lifecycle
 
 bool AndroidGameRuntime::canLaunchReplayWorld() const noexcept {
@@ -694,6 +698,7 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
     std::optional<PendingDimensionTeleport> pending;
     {
         std::scoped_lock lock(mDimensionMutex, mTickDedupMutex);
+        resetObserverPulse();
         if (endSession) {
             mWorldSessionId.store(0, std::memory_order_release);
             mObservedLevelId.clear();
@@ -731,6 +736,13 @@ void AndroidGameRuntime::requestDimensionTeleport(
         if (completion) completion({request.generation, Status::Cancelled});
         return;
     }
+    // WorldSessionDriver also issues same-dimension moves. Only the observer owns this token.
+    bool observer = false;
+    if (request.relocateWithinDimension && request.cancellation.state) {
+        auto& context = game::activeContext();
+        std::lock_guard lock(context.mutex);
+        observer = context.observerCancel == request.cancellation.state;
+    }
     std::unique_lock lock(mDimensionMutex);
     auto const&      a      = mDetourAnchors;
     char const*      reason = nullptr;
@@ -751,6 +763,7 @@ void AndroidGameRuntime::requestDimensionTeleport(
         return;
     }
     auto const serial = ++mDimensionRequestSerial;
+    resetObserverPulse();
     PendingDimensionTeleport
          task{std::move(request), std::move(completion), mLocalPlayerUuid, readLocalDimensionId(), mServerLevel};
     auto previous = std::exchange(mPendingDimensionTeleport, std::nullopt);
@@ -768,15 +781,22 @@ void AndroidGameRuntime::requestDimensionTeleport(
     auto const target = task.request.targetDimensionId;
     bool const changing = !task.request.relocateWithinDimension;
     mPendingDimensionTeleport.emplace(std::move(task));
+    auto const& pending = *mPendingDimensionTeleport;
+    if (observer && pending.fromDim == target && readLocalDimensionId() == target && pending.serverLevel == mServerLevel
+        && mReplayIsolationActive.load() && mSuppressServerSubTick.load())
+        bindObserverPulse(mServerLevel, pending.request.cancellation.state);
     lock.unlock();
     if (changing) mc::dispatchDimensionTransitionPending(game::activeContext(), target);
 }
 
 void AndroidGameRuntime::cancelObserverServerTeleport(std::shared_ptr<std::atomic_bool> const& cancel) noexcept {
-    if (!cancel) return;
     // Wait for any committed move without holding the context or dimension lock.
-    std::lock_guard execLock(mObserverTeleportExecMutex);
-    cancel->store(true, std::memory_order_release);
+    if (cancel) {
+        std::lock_guard execLock(mObserverTeleportExecMutex);
+        cancel->store(true, std::memory_order_release);
+    }
+    std::lock_guard lock(mDimensionMutex);
+    resetObserverPulse();
 }
 
 bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task) {
@@ -983,6 +1003,7 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
     mDimensionTransitionScreen.store(transition, std::memory_order_release);
     // A later frame that cannot read again keeps the latch: one successful id makes reads supported.
     mLocalDimensionReadLatch.observe(id);
+    if (readLocalDimensionId() != id) resetObserverPulse();
     mLocalDimensionId.store(id, std::memory_order_release);
 }
 

@@ -66,6 +66,7 @@
 
 namespace playback::game {
 namespace native {
+uint64_t cancelServerObserver(Context& c);
 namespace {
 using namespace platform::windows::replay;
 using ArmorSlot = SharedTypes::Legacy::ArmorSlot;
@@ -373,7 +374,7 @@ void restoreWorld(Context& c, LocalPlayer& p) {
     restoreOverrides(c, p, {});
 }
 void restorePresentationImpl(Context& c, bool cancelObserverServer) {
-    if (cancelObserverServer) c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
+    if (cancelObserverServer) cancelServerObserver(c);
     if (!c.baseline) return;
     (void)visuals::setReplayContainerKeepOpen(false);
     auto* player = local();
@@ -537,7 +538,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
             throw std::runtime_error("Container hook unavailable");
         if (cam.mode == CameraMode::NativeFree) {
             if (restoreAndCancel) {
-                c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
+                cancelServerObserver(c);
                 if (c.undoCamera) std::exchange(c.undoCamera, {})();
             } else c.undoCamera = {};
         } else if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
@@ -655,7 +656,6 @@ Status WindowsViewDriver::setObserverFeet(WorldGuard g, Vec3 feet, float yaw, fl
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
-    c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel);
     auto* p = local();
     p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{pitch, yaw});
     auto& state     = *p->mBuiltInComponents->mStateVectorComponent;
@@ -678,7 +678,7 @@ Result<Ticket> WindowsViewDriver::setServerObserverFeet(
     WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done
 ) {
     auto& c = mContext;
-    auto const expectedGen = c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto const expectedGen = cancelServerObserver(c);
     return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done), expectedGen);
 }
 Status WindowsViewDriver::resetMovementCorrection(WorldGuard g) {

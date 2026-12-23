@@ -6,9 +6,11 @@
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 
+#include <atomic>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -121,6 +123,51 @@ TEST(SimulationModePolicyTest, StartingSessionClearsGrantHistoryBeforeDeduplicat
         EXPECT_TRUE(plan.nextMode.grantTick == 8u);
         EXPECT_FALSE(planSimulationModeTransition({}, previous, {}, {}).startingSession);
     }
+}
+
+TEST(ServerSubTickAllowanceTest, RepeatedRequestsTakeMaximumAndResetDropsRemainder) {
+    ServerSubTickAllowance allowance;
+    EXPECT_FALSE(allowance.tryConsume());
+    allowance.allowAtLeast(2);
+    allowance.allowAtLeast(2);
+    allowance.allowAtLeast(1);
+    EXPECT_EQ(allowance.load(), 2u);
+    EXPECT_TRUE(allowance.tryConsume());
+    EXPECT_TRUE(allowance.tryConsume());
+    EXPECT_FALSE(allowance.tryConsume());
+    allowance.allowAtLeast(2);
+    allowance.reset();
+    EXPECT_EQ(allowance.load(), 0u);
+    EXPECT_FALSE(allowance.tryConsume());
+}
+
+TEST(ServerSubTickAllowanceTest, ConcurrentConsumersShareOneBudget) {
+    ServerSubTickAllowance allowance;
+    allowance.allowAtLeast(4096);
+    std::atomic<unsigned> consumed{};
+    std::atomic<bool> start{};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back([&] {
+            while (!start.load()) std::this_thread::yield();
+            while (allowance.tryConsume()) ++consumed;
+        });
+    }
+    start.store(true);
+    for (auto& worker : workers) worker.join();
+    EXPECT_EQ(consumed.load(), 4096u);
+    EXPECT_EQ(allowance.load(), 0u);
+}
+
+TEST(ObserverSyncTest, ServerColumnChangesOnlyForGuardColumnParkOrRetry) {
+    ServerObserverColumn const column{-1, 2};
+    EXPECT_TRUE(column.needsSync({}, true, false, false));
+    EXPECT_FALSE(column.needsSync(column, true, false, false));
+    EXPECT_TRUE(column.needsSync(column, false, false, false));
+    EXPECT_TRUE(column.needsSync(column, true, true, false));
+    EXPECT_TRUE(column.needsSync(column, true, false, true));
+    EXPECT_TRUE(column.needsSync(ServerObserverColumn{0, 2}, true, false, false));
+    EXPECT_TRUE(column.needsSync(ServerObserverColumn{-1, 1}, true, false, false));
 }
 
 TEST(ObserverSyncTest, RotationAloneTriggersBeyondThresholdAcrossYawWrap) {

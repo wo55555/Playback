@@ -12,10 +12,8 @@
 #include "playback/game/caps/TerrainAccessCap.h"
 #include "playback/game/caps/WorldTypes.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
-#include "playback/utils/Log.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 
 namespace playback::core::replay {
@@ -62,8 +60,17 @@ LivePoseSample WorldDriver::readLivePose() const {
     return {};
 }
 
+void WorldDriver::resetObserver(game::WorldGuard guard) {
+    mObserver->invalidate();
+    mPendingServerTarget.reset();
+    if (mServerMove->load()) mServerMove = std::make_shared<std::atomic_bool>(false);
+    mObserverGuard = guard;
+}
+
 game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation const& request) {
-    if (guard == game::WorldGuard{} || guard != activeGuard())
+    auto const current = activeGuard();
+    if (mObserverGuard != game::WorldGuard{} && current != mObserverGuard) resetObserver(current);
+    if (guard == game::WorldGuard{} || guard != current)
         return game::makeError(game::ErrorCode::StaleSession, {}, "applyPresentation", "Replay guard expired");
     // Camera and environment updates can resubmit a presentation copied before the last packet pump.
     auto const&                       observer = request.observer;
@@ -75,12 +82,7 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
     auto const& value  = refreshed ? *refreshed : request;
     auto        status = mHost.camera().applyPresentation(guard, value);
     if (game::isOk(status)) {
-        if (value.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) {
-            mObserver->invalidate();
-            mPendingServerTarget.reset();
-            // An in-flight callback must only release its old session's slot.
-            if (mServerMove->load()) mServerMove = std::make_shared<std::atomic_bool>(false);
-        }
+        if (value.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) resetObserver(guard);
         if (refreshed) mPresentation = std::move(*refreshed);
         else mPresentation = value;
         // A clear is a one-shot request, even when later updates copy this presentation.
@@ -218,20 +220,18 @@ bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool 
     next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
                      : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
                                                                              : game::CameraMode::Override;
-    bool const firstPose = !mPresentation.camera.pose;
     bool const committed = commit(std::move(next));
     if (overrideCommitted) *overrideCommitted = committed;
-    return committed && syncObserver(force || firstPose);
+    return committed && syncObserver(force, false);
 }
 
-bool WorldDriver::syncObserver(bool force) {
+bool WorldDriver::syncObserver(bool force, bool clientTick) {
     auto guard = activeGuard();
-    if (guard != mObserverGuard) {
-        mObserver->invalidate();
-        mPendingServerTarget.reset();
-        mObserverGuard = guard;
-    }
-    if (shouldInterruptCurrentTick()) return false;
+    if (guard != mObserverGuard) resetObserver(guard);
+    if (guard == game::WorldGuard{} || shouldInterruptCurrentTick()) return false;
+    auto& server = mPendingServerTarget;
+    finishServerObserver();
+    if (clientTick && server.retryTicks) --server.retryTicks;
     auto const& camera = mPresentation.camera.pose;
     if (!camera) return flushServerObserver();
     auto plan = mObserver->planSync(
@@ -244,61 +244,94 @@ bool WorldDriver::syncObserver(bool force) {
         auto status = game::okStatus();
         if (plan->correctionResetRequired) status = mHost.camera().resetMovementCorrection(guard);
         if (game::isOk(status)) status = mHost.camera().setObserverFeet(guard, plan->feet, plan->yaw, plan->pitch);
+        mObserver->complete(plan->generation, game::isOk(status));
         if (!game::isOk(status) || mLiveSession
             || !mHost.clientSession().capabilityBits().has(game::CapBit::ServerObserverFeet)) {
-            mObserver->complete(plan->generation, game::isOk(status));
             report(status);
             return game::isOk(status);
         }
-        mPendingServerTarget = PendingServerObserverTarget{guard, *plan};
-        if (mServerMove->load()) return true;
+        // A local teleport or snapback can set plan->forced without requesting a server park.
+        ServerObserverColumn const column{plan->chunkX, plan->chunkZ};
+        bool const sameQueued = server.queued && server.queued->column == column;
+        bool const park       = force || (sameQueued && server.queued->explicitForce);
+        PendingServerObserverTarget target{guard, column, plan->feet, plan->yaw, plan->pitch, park};
+        if (server.inFlight) {
+            // Compare against the destination of the outstanding move, even if we returned
+            // to the last successful column. A same-column park still needs its own move.
+            if (!park && server.inFlight->column == column) {
+                server.queued.reset();
+                target.explicitForce = server.inFlight->explicitForce;
+                server.inFlight = target; // Latest coordinates for a possible retry.
+            } else server.queued = target;
+            return true;
+        }
+        if (!sameQueued) server.failures = server.retryTicks = 0;
+        if (!column.needsSync(server.lastSucceededColumn, server.lastSucceededGuard == guard, park, server.failures != 0)) {
+            server.queued.reset();
+            return true;
+        }
+        server.queued = target;
     }
     return flushServerObserver();
 }
 
-bool WorldDriver::flushServerObserver() {
-    if (!mPendingServerTarget || mServerMove->load()) return false;
-    auto const& target = *mPendingServerTarget;
-    if (target.guard != mObserverGuard || !mObserver->hasPending() || !mObserver->isCurrent(target.plan.generation)) {
-        mPendingServerTarget.reset();
-        return false;
+void WorldDriver::finishServerObserver() {
+    auto& server = mPendingServerTarget;
+    if (!server.inFlight) return;
+    game::Status result;
+    {
+        std::scoped_lock lock(server.completion->mutex);
+        if (!server.completion->result || server.completion->sequence != server.sequence) return;
+        result = std::move(*server.completion->result);
     }
+    auto const target = *server.inFlight;
+    server.inFlight.reset();
+    server.completion.reset();
+    if (game::isOk(result)) {
+        server.lastSucceededGuard  = target.guard;
+        server.lastSucceededColumn = target.column;
+        server.failures = server.retryTicks = 0;
+    } else if (server.queued && server.queued->column != target.column) {
+        // A newer target owns the slot. Never revive the superseded request.
+        server.failures = server.retryTicks = 0;
+    } else {
+        if (!server.queued) server.queued = target;
+        server.failures = std::min(server.failures + 1, 5u);
+        // Retry once on the next tick, then wait 2, 4, 8 or 16 client ticks.
+        server.retryTicks = 1u << (server.failures - 1);
+        if (game::errorOf(result)->code != game::ErrorCode::Cancelled && server.failures == 1) report(result);
+    }
+    mServerMove->store(false);
+}
+
+bool WorldDriver::flushServerObserver() {
+    auto& server = mPendingServerTarget;
+    if (!server.queued || server.inFlight) return false;
+    if (server.retryTicks) return true;
     if (mLiveSession || !mHost.clientSession().capabilityBits().has(game::CapBit::ServerObserverFeet)) return false;
-    // Keep the latest plan alive until success or cancellation. A failed task releases
-    // the server slot so the next tick can retry, even after the camera is cleared.
-    mServerMove->store(true);
+    auto const target = *server.queued;
+    server.queued.reset();
+    server.inFlight = target;
+    server.sequence = ++mServerSequence;
+    server.completion = std::make_shared<ServerObserverCompletion>();
+    mServerMove = std::make_shared<std::atomic_bool>(true);
+    // The callback owns only this request's mailbox. The game thread consumes it by sequence.
+    auto complete = [slot = server.completion, pending = mServerMove, sequence = server.sequence](game::Status result) {
+        std::scoped_lock lock(slot->mutex);
+        if (slot->result) return;
+        slot->sequence = sequence;
+        slot->result   = std::move(result);
+        if (game::isOk(*slot->result)) pending->store(false);
+    };
     auto ticket = mHost.camera().setServerObserverFeet(
-        target.guard,
-        target.plan.feet,
-        target.plan.yaw,
-        target.plan.pitch,
-        [observer = mObserver, pending = mServerMove, plan = target.plan](game::Status result) {
-            auto const error = game::errorOf(result);
-            if (!error || error->code == game::ErrorCode::Cancelled) observer->complete(plan.generation, true);
-            pending->store(false);
-            if (error && error->code != game::ErrorCode::Cancelled) {
-                using Clock = std::chrono::steady_clock;
-                static thread_local Clock::time_point nextWarning{};
-                auto const now = Clock::now();
-                if (now < nextWarning) return;
-                nextWarning = now + std::chrono::seconds{5};
-                playback::log::warn(
-                    game::activeContext(),
-                    "setServerObserverFeet failed: generation={} code={} primitive={} reason={}",
-                    plan.generation,
-                    static_cast<int>(error->code),
-                    error->primitive,
-                    error->reason
-                );
-            }
-        }
+        target.guard, target.feet, target.yaw, target.pitch, complete
     );
     if (auto failure = game::errorOf(ticket)) {
-        mServerMove->store(false);
-        if (failure->code == game::ErrorCode::Cancelled) mObserver->complete(target.plan.generation, true);
-        report(*failure);
+        complete(*failure);
+        finishServerObserver();
         return false;
     }
+    finishServerObserver(); // Some executors complete inline, including on eviction.
     return true;
 }
 

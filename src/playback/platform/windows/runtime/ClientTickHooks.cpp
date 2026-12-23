@@ -25,6 +25,10 @@
 #include <mutex>
 #include <utility>
 
+namespace playback::game::native {
+bool allowServerSubTick(Context& c, Level const* level);
+}
+
 namespace playback::runtime {
 
 namespace {
@@ -203,7 +207,7 @@ LL_TYPE_INSTANCE_HOOK(
     &ServerLevel::$_subTick,
     void
 ) {
-    if (mc::simulationMode().suppressServerSubTick) return;
+    if (!game::native::allowServerSubTick(game::activeContext(), this)) return;
     origin();
 }
 

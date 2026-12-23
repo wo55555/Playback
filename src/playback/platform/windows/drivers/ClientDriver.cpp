@@ -17,6 +17,7 @@
 #include "mc/world/level/storage/LevelData.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
@@ -32,6 +33,37 @@
 
 namespace playback::game {
 namespace native {
+namespace {
+// The active context's mutex serializes binding, cancellation and server-thread refills.
+struct ObserverPulse {
+    core::replay::ServerSubTickAllowance ticks;
+    WorldGuard                          guard{};
+    Level const*                        level{};
+
+    void reset() noexcept {
+        ticks.reset();
+        level = nullptr;
+    }
+};
+ObserverPulse observerPulse;
+} // namespace
+
+uint64_t cancelServerObserver(Context& c) {
+    std::lock_guard lock(c.mutex);
+    observerPulse.reset();
+    return c.observerServerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+bool allowServerSubTick(Context& c, Level const* level) {
+    std::lock_guard lock(c.mutex);
+    if (!c.simulation.suppressServerSubTick) return true;
+    if (observerPulse.level != level || observerPulse.guard != c.session.guard || !c.events) {
+        observerPulse.reset();
+        return false;
+    }
+    return observerPulse.ticks.tryConsume();
+}
+
 namespace {
 CapabilitySnapshot probe(Context& c, SessionState const& s) {
     CapabilitySnapshot a;
@@ -271,8 +303,10 @@ Result<Ticket> teleportServer(
 ) {
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!done || !finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
-    if (!serverLevel()) return unavailable(__func__);
+    auto const server = serverLevel();
+    if (!server) return unavailable(__func__);
     auto                            id   = local()->getLevel().getLevelId();
+    auto const* admittedLevel = &*server;
     auto                            uuid = local()->getUuid();
     std::optional<DimensionProfile> custom;
     if (target != g.dimensionId && target >= core::protocol::kFirstCustomDimensionId) {
@@ -312,6 +346,7 @@ Result<Ticket> teleportServer(
         ~Pending() {
             if (!admitted) return;
             std::lock_guard lock(c.mutex);
+            if (!isOk(result)) observerPulse.reset();
             c.serverDone = [cb = std::move(done), s = std::move(result)] { cb(s); };
         }
     };
@@ -323,9 +358,16 @@ Result<Ticket> teleportServer(
         if (!c.events || c.serverPending) return busy(__func__);
         c.serverPending = true;
         state->admitted = true;
+        observerPulse.reset();
+        if (expectedGen && c.observerServerGeneration.load() == *expectedGen && c.session.guard == g
+            && c.simulation.suppressServerSubTick) {
+            observerPulse.guard = g;
+            observerPulse.level = admittedLevel;
+            observerPulse.ticks.allowAtLeast(2);
+        }
     }
     try {
-        ll::thread::ServerThreadExecutor::getDefault().execute([state, g, target, feet, yaw, pitch, id, uuid, custom, expectedGen] {
+        ll::thread::ServerThreadExecutor::getDefault().execute([state, g, target, feet, yaw, pitch, id, uuid, custom, expectedGen, admittedLevel] {
             try {
                 auto current = [&] {
                     std::lock_guard l(state->c.mutex);
@@ -333,7 +375,7 @@ Result<Ticket> teleportServer(
                 };
                 if (!current()) return;
                 auto level = serverLevel();
-                if (!level || level->getLevelId() != id) return;
+                if (!level || level->getLevelId() != id || (expectedGen && &*level != admittedLevel)) return;
                 auto* p = level->getPlayer(uuid);
                 if (!p || compat::dimensionIdValue(p->getDimensionId()) != g.dimensionId) return;
                 if (custom) {
@@ -351,6 +393,13 @@ Result<Ticket> teleportServer(
                 if (expectedGen && state->c.observerServerGeneration.load(std::memory_order_acquire) != *expectedGen)
                     return;
                 p->teleport(::Vec3{feet.x, feet.y, feet.z}, dim->getDimensionId(), ::Vec2{pitch, yaw});
+                if (expectedGen) {
+                    auto& c = state->c;
+                    std::lock_guard lock(c.mutex);
+                    if (!c.events || c.session.guard != g || c.observerServerGeneration.load() != *expectedGen) return;
+                    if (observerPulse.level == &*level && observerPulse.guard == g && c.simulation.suppressServerSubTick)
+                        observerPulse.ticks.allowAtLeast(2);
+                }
                 state->result = okStatus();
             } catch (...) {
                 state->result = failed("teleportServer");
@@ -360,6 +409,7 @@ Result<Ticket> teleportServer(
         std::lock_guard l(c.mutex);
         state->admitted = false;
         c.serverPending = false;
+        observerPulse.reset();
         return failed(__func__);
     }
     return ticket;
@@ -448,6 +498,7 @@ Status WindowsClientSessionDriver::setSimulationMode(SimulationMode const& mode)
         if (plan.decision == core::replay::SimulationModeDecision::Invalid) return invalid(__func__);
         if (plan.decision == core::replay::SimulationModeDecision::Busy) return busy(__func__);
         c.simulation    = plan.nextMode;
+        if (!c.simulation.suppressServerSubTick) observerPulse.reset();
         c.consumedGrant = plan.nextConsumedGrant;
     }
     if (plan.levelPausedChanged)

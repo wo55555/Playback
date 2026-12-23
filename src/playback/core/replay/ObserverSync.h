@@ -3,12 +3,33 @@
 #include "playback/core/model/Vec3.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 
 namespace playback::core::replay {
+
+class ServerSubTickAllowance {
+public:
+    void allowAtLeast(uint32_t ticks) noexcept;
+    bool tryConsume() noexcept;
+    void reset() noexcept;
+    uint32_t load() const noexcept;
+
+private:
+    std::atomic<uint32_t> mTicks{};
+};
+
+struct ServerObserverColumn {
+    int32_t chunkX{}, chunkZ{};
+    bool operator==(ServerObserverColumn const&) const = default;
+
+    [[nodiscard]] bool needsSync(
+        std::optional<ServerObserverColumn> succeeded, bool sameGuard, bool explicitForce, bool retry
+    ) const noexcept;
+};
 
 struct ObserverPose {
     model::Vec3 position{}; // Eye position, including for third-person follow.
