@@ -1,4 +1,5 @@
-#include "playback/game/Client.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <array>
 #include <chrono>

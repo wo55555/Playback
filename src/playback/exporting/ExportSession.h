@@ -4,7 +4,7 @@
 #include "ExportPauseClock.h"
 #include "OfflineRenderBoundary.h"
 
-#include "playback/game/Audio.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/state/editing/models/Track.h"
 
 #include <array>

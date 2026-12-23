@@ -4,7 +4,10 @@
 #include "playback/core/replay/Replayer.h"
 #include "playback/editor/EditorRuntimeHost.h"
 #include "playback/exporting/ExportSession.h"
-#include "playback/game/Audio.h"
+#include "playback/game/System.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/utils/Log.h"
 

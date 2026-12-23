@@ -9,7 +9,7 @@
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
-#include "playback/game/Client.h"
+#include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)

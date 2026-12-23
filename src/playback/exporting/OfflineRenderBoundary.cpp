@@ -5,6 +5,7 @@
 #include "FfmpegVideoWriter.h"
 #include "TransparentBackground.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"

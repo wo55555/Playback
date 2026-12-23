@@ -13,7 +13,8 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/core/replay/WorldSync.h"
-#include "playback/game/View.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/WorldTypes.h"
 #include <map>
 #include <memory>
 

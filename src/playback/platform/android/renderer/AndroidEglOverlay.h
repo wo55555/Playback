@@ -2,7 +2,7 @@
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
-#include "playback/game/Render.h"
+#include "playback/game/caps/RenderAudioCap.h"
 #include "playback/visuals/CaptureArbitrator.h"
 #include "playback/visuals/ThumbnailCacheIndex.h"
 

@@ -1,4 +1,6 @@
-#include "playback/game/View.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include "fakes/FakeGame.h"
 #include "testing/test_framework.h"

@@ -213,18 +213,20 @@ def check_no_game_variants() -> list[str]:
 
 
 GAME_DOMAINS = {'audio', 'client', 'render', 'system', 'view', 'world'}
-GAME_HEADERS = {f'{name.title()}.h' for name in GAME_DOMAINS} | {'PlatformHost.h'}
+GAME_HEADERS = {'System.h', 'PlatformHost.h'}
 CAP_HEADERS = {
     'WorldTypes.h', 'SessionCap.h', 'PacketBridgeCap.h', 'ActorAccessCap.h', 'TerrainAccessCap.h',
     'PersistentWorldCap.h', 'CameraPresentationCap.h', 'RenderAudioCap.h',
 }
+GAME_DOMAIN_CAPS = {
+    'audio': {'RenderAudioCap.h'},
+    'client': {'SessionCap.h', 'PacketBridgeCap.h'},
+    'render': {'RenderAudioCap.h'},
+    'view': {'CameraPresentationCap.h'},
+    'world': CAP_HEADERS - {'WorldTypes.h', 'CameraPresentationCap.h', 'RenderAudioCap.h'},
+}
 GAME_CAP_INCLUDES = {
     'PlatformHost.h': CAP_HEADERS - {'WorldTypes.h'},
-    'Audio.h': {'RenderAudioCap.h'},
-    'Render.h': {'RenderAudioCap.h'},
-    'Client.h': {'SessionCap.h', 'PacketBridgeCap.h'},
-    'View.h': {'CameraPresentationCap.h'},
-    'World.h': CAP_HEADERS - {'CameraPresentationCap.h', 'RenderAudioCap.h'},
     'SessionCap.h': {'WorldTypes.h'},
     'PacketBridgeCap.h': {'WorldTypes.h', 'SessionCap.h'},
     'ActorAccessCap.h': {'WorldTypes.h'},
@@ -514,36 +516,33 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                     definitions[platform].setdefault(signature, []).append(rel)
 
         for name, domain in domains.items():
-            keys = {'header', 'windows_impl', 'android_impl', 'parity_status', 'platform_notes'}
-            if isinstance(domain, dict) and 'cap_headers' in domain:
-                keys.add('cap_headers')
+            keys = {'windows_impl', 'android_impl', 'parity_status', 'platform_notes'}
+            keys.add('header' if name == 'system' else 'cap_headers')
             _contract_object(domain, name, keys)
             if (domain['parity_status'] != 'full_parity' or not isinstance(domain['platform_notes'], str)
                     or not domain['platform_notes'].strip()):
                 raise ValueError(f'{name} requires full_parity and platform_notes')
-            header = f'src/playback/game/{name.title()}.h'
-            if domain['header'] != header:
-                raise ValueError(f'{name} requires header {header}')
-            paths = domain.get('cap_headers', [])
-            selected = _contract_strings(paths, f'{name}.cap_headers') if paths != [] else set()
-            if selected - caps:
-                raise ValueError(f'{name}.cap_headers: invalid headers {sorted(selected - caps)}')
-            expected = {f'src/playback/game/caps/{h}' for h in GAME_CAP_INCLUDES.get(f'{name.title()}.h', ())
-                        if h != 'WorldTypes.h'}
-            if selected != expected:
-                raise ValueError(f'{name}.cap_headers must match umbrella capabilities: {sorted(expected)}')
-            covered_caps.update(selected)
+            if name == 'system':
+                if domain['header'] != 'src/playback/game/System.h':
+                    raise ValueError('system requires header src/playback/game/System.h')
+                selected = {domain['header']}
+            else:
+                selected = _contract_strings(domain['cap_headers'], f'{name}.cap_headers')
+                expected = {f'src/playback/game/caps/{h}' for h in GAME_DOMAIN_CAPS[name]}
+                if selected != expected:
+                    raise ValueError(f'{name}.cap_headers must match domain capabilities: {sorted(expected)}')
+                covered_caps.update(selected)
             namespace = f'playback::game::{name}'
-            declared = {sig for rel in selected | {header} for sig in declarations[rel]
+            declared = {sig for rel in selected for sig in declarations[rel]
                         if sig.split(' ', 1)[1].split('(', 1)[0].rpartition('::')[0] == namespace}
             if name == 'system':
                 # Context lifetime is implemented by System.cpp directly in playback::game.
-                declared.update(declarations[header] & {
+                declared.update(declarations[domain['header']] & {
                     'Context& playback::game::activeContext()', 'Context* playback::game::createContext()',
                     'void playback::game::destroyContext(Context*)',
                 })
             if not declared:
-                raise ValueError(f'no game API declarations in {header}')
+                raise ValueError(f'no game API declarations for {name} in {sorted(selected)}')
             public_game_funcs.update(declared)
             for platform in platforms:
                 value = domain[f'{platform}_impl']
@@ -1499,12 +1498,91 @@ def check_no_legacy_ui_tokens() -> list[str]:
     return errors
 
 
-def _legacy_contract_include(line: str) -> bool:
-    directive = re.match(r'^\s*(?:#|%:)\s*include\s*[<"]([^>"]+)[>"]', line, re.IGNORECASE)
-    if not directive:
-        return False
-    path = posixpath.normpath(directive[1].replace('\\', '/')).removeprefix('./').lower()
-    return bool(re.search(r'(?:^|/)playback/game/(?:audio|client|render|view|world)\.h$', path))
+_RETIRED_GAME_HEADER_RE = re.compile(r'(?:^|/)playback/game/(?:audio|client|render|view|world)\.h$')
+_RETIRED_DIRECTIVE_RE = re.compile(r'^\s*(?:#|%:)\s*(?:include|define)\b', re.IGNORECASE)
+_RETIRED_PATH_TOKEN_RE = re.compile(r'[<"]([^>"]+)[>"]')
+
+
+def _is_retired_game_header(raw_path: str, rel: str) -> bool:
+    path = raw_path.replace('\\', '/').lower()
+    local = posixpath.join(posixpath.dirname(rel).lower(), path)
+    return any(_RETIRED_GAME_HEADER_RE.search(posixpath.normpath(p)) for p in (path, local))
+
+
+def _retired_game_includes(text: str, rel: str) -> list[tuple[int, str]]:
+    text = text.replace('\r\n', '\n')
+    pos = 0
+    line = 1
+    n = len(text)
+    out: list[str] = []
+    line_map: list[int] = []
+    while pos < n:
+        ch = text[pos]
+        if ch == '\\' and pos + 1 < n and text[pos + 1] == '\n':
+            line += 1
+            pos += 2
+            continue
+        if ch == '"' or ch == "'":
+            quote = ch
+            out.append(ch)
+            line_map.append(line)
+            pos += 1
+            while pos < n:
+                c = text[pos]
+                if c == '\\' and pos + 1 < n:
+                    if text[pos + 1] == '\n':
+                        line += 1
+                        pos += 2
+                        continue
+                    out.append(c)
+                    line_map.append(line)
+                    out.append(text[pos + 1])
+                    line_map.append(line)
+                    pos += 2
+                    continue
+                out.append(c)
+                line_map.append(line)
+                if c == '\n':
+                    line += 1
+                pos += 1
+                if c == quote:
+                    break
+            continue
+        if ch == '/' and pos + 1 < n and text[pos + 1] == '*':
+            end = text.find('*/', pos + 2)
+            if end == -1:
+                break
+            line += text.count('\n', pos, end + 2)
+            out.append(' ')
+            line_map.append(line)
+            pos = end + 2
+            continue
+        if ch == '/' and pos + 1 < n and text[pos + 1] == '/':
+            end = text.find('\n', pos + 2)
+            if end == -1:
+                break
+            pos = end
+            continue
+        out.append(ch)
+        line_map.append(line)
+        if ch == '\n':
+            line += 1
+        pos += 1
+    hits: list[tuple[int, str]] = []
+    collapsed = ''.join(out)
+    offset = 0
+    for logical_line in collapsed.splitlines(True):
+        stripped = logical_line.rstrip('\n')
+        if _RETIRED_DIRECTIVE_RE.match(stripped):
+            if any(_is_retired_game_header(m[1], rel) for m in _RETIRED_PATH_TOKEN_RE.finditer(stripped)):
+                orig_line = line_map[offset] if offset < len(line_map) else line
+                hits.append((orig_line, stripped.strip()))
+        offset += len(logical_line)
+    return hits
+
+
+def _retired_game_include(line: str, rel: str) -> bool:
+    return bool(_retired_game_includes(line, rel))
 
 
 def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[str]:
@@ -1557,11 +1635,6 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
             for lineno, line in enumerate(_cpp_directive_text(file_path).splitlines(), 1):
                 if rel == ANCHOR_TEST and line.strip() in ANCHOR_TEST_INCLUDES:
                     continue
-                if rel_dir == 'tests/contract' and _legacy_contract_include(line):
-                    errors.append(
-                        f'[test-arch] {rel}:{lineno}: contract tests must include playback/game/caps/*.h '
-                        f'directly: {line.strip()}'
-                    )
                 match = forbidden_cross_platform_include.search(line)
                 if match:
                     errors.append(
@@ -1676,6 +1749,11 @@ def check_clean_u1() -> list[str]:
 def check_no_retired_legacy_modules() -> list[str]:
     errors: list[str] = []
     retired_paths = (
+        "src/playback/game/Audio.h",
+        "src/playback/game/Client.h",
+        "src/playback/game/Render.h",
+        "src/playback/game/View.h",
+        "src/playback/game/World.h",
         "src/playback/ports",
         "src/playback/app",
         "src/playback/platform/PlatformFactory.h",
@@ -1713,6 +1791,14 @@ def check_no_retired_legacy_modules() -> list[str]:
             errors.append(
                 f"[retired-legacy] {rel} must not exist; retired pre-unification legacy module cannot return"
             )
+    for base in (ROOT / 'src', ROOT / 'tests'):
+        for path in sorted(base.rglob('*')):
+            if path.suffix.lower() not in CPP_FILES or not path.is_file():
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            for lineno, line in _retired_game_includes(path.read_text(encoding='utf-8-sig'), rel):
+                errors.append(f'[retired-legacy] {rel}:{lineno}: include playback/game/caps/*.h '
+                              f'directly: {line}')
     return errors
 
 

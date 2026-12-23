@@ -10,8 +10,9 @@
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/WorldCapture.h"
-#include "playback/game/Audio.h"
-#include "playback/game/Client.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
 #include <deque>
 #include <variant>
 

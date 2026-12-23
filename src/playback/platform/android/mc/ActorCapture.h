@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/World.h"
+#include "playback/game/caps/WorldTypes.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include <bit>

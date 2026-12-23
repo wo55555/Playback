@@ -1,7 +1,7 @@
 #include "playback/audio/PreviewAudio.h"
 
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/Audio.h"
+#include "playback/game/caps/RenderAudioCap.h"
 #include "playback/utils/Log.h"
 
 #include <algorithm>

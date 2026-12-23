@@ -1,7 +1,7 @@
 #include "playback/core/replay/WorldDriver.h"
 
-#include "playback/game/Client.h"
-#include "playback/game/View.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <algorithm>
 #include <cmath>

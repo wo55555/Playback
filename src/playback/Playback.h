@@ -5,8 +5,10 @@
 #include "playback/core/events/HotPathCapabilityTracker.h"
 #include "playback/core/events/LifecycleBus.h"
 #include "playback/core/events/Subscription.h"
-#include "playback/game/Client.h"
-#include "playback/game/Render.h"
+#include "playback/game/System.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <atomic>
 #include <memory>

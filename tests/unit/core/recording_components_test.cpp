@@ -14,7 +14,8 @@
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/core/recording/TerrainReconstruction.h"
-#include "playback/game/Client.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/WorldTypes.h"
 #include "playback/core/protocol/PacketCodec.h"
 
 #include <array>

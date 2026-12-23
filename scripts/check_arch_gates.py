@@ -131,9 +131,14 @@ def zero_soft_degradation() -> str:
             raise ValueError(f'Invalid game_domains.{name}')
         if domain.get('parity_status') != 'full_parity':
             errors.append(f'{name}.parity_status must be full_parity')
-        for key in ('header', 'windows_impl', 'android_impl', 'cap_headers'):
-            if key == 'cap_headers' and name == 'system' and key not in domain:
-                continue
+        if name == 'system':
+            if domain.get('header') != 'src/playback/game/System.h':
+                errors.append('system.header must be src/playback/game/System.h')
+            if 'cap_headers' in domain:
+                errors.append('system.cap_headers is forbidden')
+        elif 'header' in domain:
+            errors.append(f'{name}.header is forbidden')
+        for key in ('header' if name == 'system' else 'cap_headers', 'windows_impl', 'android_impl'):
             paths = domain.get(key)
             if key == 'header' or (key != 'cap_headers' and isinstance(paths, str)):
                 paths = [paths]

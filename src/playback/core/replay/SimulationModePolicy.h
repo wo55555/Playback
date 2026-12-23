@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/Client.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <cmath>
 #include <cstdint>

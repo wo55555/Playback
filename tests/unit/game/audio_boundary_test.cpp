@@ -1,4 +1,4 @@
-#include "playback/game/Audio.h"
+#include "playback/game/caps/RenderAudioCap.h"
 
 #include <limits>
 

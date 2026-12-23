@@ -15,7 +15,9 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/WorldDriver.h"
-#include "playback/game/Client.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <atomic>
 #include <chrono>

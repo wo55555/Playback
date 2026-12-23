@@ -1,7 +1,9 @@
 #include "playback/state/editor/EditorViewModel.h"
 
-#include "playback/game/Client.h"
-#include "playback/game/World.h"
+#include "playback/game/System.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/TerrainAccessCap.h"
+#include "playback/game/caps/WorldTypes.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include <algorithm>

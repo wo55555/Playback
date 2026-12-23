@@ -2,7 +2,6 @@
   "schema_version": 1,
   "game_domains": {
     "audio": {
-      "header": "src/playback/game/Audio.h",
       "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Audio.cpp",
       "android_impl": "src/playback/platform/android/mc/Audio.cpp",
@@ -10,7 +9,6 @@
       "platform_notes": "Preview output uses each platform's native audio API. Both platforms capture the audio mix offline and disable native spatial audio."
     },
     "client": {
-      "header": "src/playback/game/Client.h",
       "cap_headers": ["src/playback/game/caps/SessionCap.h", "src/playback/game/caps/PacketBridgeCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Client.cpp",
       "android_impl": "src/playback/platform/android/mc/ClientGameAdapter.cpp",
@@ -18,7 +16,6 @@
       "platform_notes": "Windows resolves profile symbols and Android resolves runtime anchors. Both must report hook readiness before enabling capture or replay."
     },
     "render": {
-      "header": "src/playback/game/Render.h",
       "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/Render.cpp",
       "android_impl": "src/playback/platform/android/mc/Render.cpp",
@@ -33,7 +30,6 @@
       "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows."
     },
     "view": {
-      "header": "src/playback/game/View.h",
       "cap_headers": ["src/playback/game/caps/CameraPresentationCap.h"],
       "windows_impl": "src/playback/platform/windows/mc/View.cpp",
       "android_impl": "src/playback/platform/android/mc/View.cpp",
@@ -41,7 +37,6 @@
       "platform_notes": "Each host routes its own input events and restores presentation state when overrides end."
     },
     "world": {
-      "header": "src/playback/game/World.h",
       "cap_headers": [
         "src/playback/game/caps/SessionCap.h",
         "src/playback/game/caps/PacketBridgeCap.h",

@@ -1,4 +1,4 @@
-#include "playback/game/Render.h"
+#include "playback/game/caps/RenderAudioCap.h"
 
 #include "fakes/FakeGame.h"
 #include "testing/test_framework.h"

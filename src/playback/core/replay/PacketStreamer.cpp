@@ -8,8 +8,8 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/game/Client.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <algorithm>
 #include <array>

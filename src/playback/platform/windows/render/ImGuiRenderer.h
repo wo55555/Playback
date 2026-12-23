@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/editor/graphics/OverlayRenderer.h"
-#include "playback/game/Render.h"
+#include "playback/game/caps/RenderAudioCap.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
 #include <atomic>

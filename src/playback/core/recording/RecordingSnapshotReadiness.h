@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/recording/RecordingTypes.h"
-#include "playback/game/Client.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include <cstdint>
 #include <string>

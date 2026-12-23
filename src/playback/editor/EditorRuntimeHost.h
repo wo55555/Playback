@@ -1,7 +1,8 @@
 #pragma once
 
 #include "playback/configuration/PreferencesStore.h"
-#include "playback/game/Render.h"
+#include "playback/game/System.h"
+#include "playback/game/caps/RenderAudioCap.h"
 
 #include <atomic>
 #include <memory>

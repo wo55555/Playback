@@ -4,8 +4,8 @@
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriverTypes.h"
-#include "playback/game/Client.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include <atomic>
 #include <chrono>

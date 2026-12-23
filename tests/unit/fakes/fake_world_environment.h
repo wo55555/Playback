@@ -3,7 +3,8 @@
 #include "fakes/FakeGame.h"
 #include "playback/core/protocol/PacketModels.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include <optional>
 #include <utility>

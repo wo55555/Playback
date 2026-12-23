@@ -1,10 +1,13 @@
 #pragma once
 
-#include "playback/game/Audio.h"
-#include "playback/game/Client.h"
-#include "playback/game/Render.h"
-#include "playback/game/View.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/ActorAccessCap.h"
+#include "playback/game/caps/CameraPresentationCap.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/PersistentWorldCap.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/TerrainAccessCap.h"
+#include "playback/game/caps/WorldTypes.h"
 #include "playback/platform/android/abi/Version.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include <atomic>

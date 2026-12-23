@@ -5,9 +5,8 @@
 #include "OfflineRenderRetryPolicy.h"
 #include "OfflineRenderWaitReason.h"
 #include "playback/core/replay/OfflineTickGate.h"
-#include "playback/game/Client.h"
-#include "playback/game/Render.h"
-#include "playback/game/View.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"

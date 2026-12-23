@@ -1,6 +1,6 @@
 #if defined(_WIN32)
 
-#include "playback/game/Client.h"
+#include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 

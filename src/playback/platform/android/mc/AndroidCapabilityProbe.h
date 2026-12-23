@@ -1,6 +1,5 @@
 #pragma once
 
-#include "playback/game/Client.h"
 #include "playback/game/System.h"
 
 #include <cstddef>

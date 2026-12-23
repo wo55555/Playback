@@ -1,4 +1,9 @@
-#include "playback/game/World.h"
+#include "playback/game/caps/ActorAccessCap.h"
+#include "playback/game/caps/PacketBridgeCap.h"
+#include "playback/game/caps/PersistentWorldCap.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/TerrainAccessCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include "fakes/FakeGame.h"
 #include "testing/test_framework.h"

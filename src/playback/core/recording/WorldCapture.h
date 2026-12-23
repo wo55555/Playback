@@ -6,8 +6,9 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
-#include "playback/game/Client.h"
-#include "playback/game/World.h"
+#include "playback/game/caps/ActorAccessCap.h"
+#include "playback/game/caps/SessionCap.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include "playback/core/recording/EntityDeltaTracker.h"
 #include "playback/core/recording/RecordingCameraSampler.h"

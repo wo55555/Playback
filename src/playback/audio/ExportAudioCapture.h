@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/audio/AudioHooks.h"
-#include "playback/game/Audio.h"
+#include "playback/game/caps/RenderAudioCap.h"
 
 namespace playback::audio::exportcap {
 

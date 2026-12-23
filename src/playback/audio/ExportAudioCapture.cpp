@@ -1,7 +1,8 @@
 #include "ExportAudioCapture.h"
 
 #include "FmodMinimal.h"
-#include "playback/game/Client.h"
+#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <array>
 #include <atomic>
