@@ -426,6 +426,9 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
     namespace ids = core::protocol::PacketIds;
     constexpr uint16_t playerHotbar = 48, inventoryContent = 49, inventorySlot = 50;
     std::optional<int32_t> target;
+    core::protocol::ActorSpawnIds removed{};
+    if (packet.packetId == ids::RemoveActor && !packet.synthetic && packet.direction == game::PacketDirection::Inbound)
+        removed = game::resolveEquipmentRemoval(c, packet.guard, packet.payload);
     {
         std::lock_guard lock(c.mutex);
         if (c.mode == game::PacketCaptureMode::Off) return;
@@ -494,24 +497,12 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
                 state.inventory[key] = {static_cast<uint16_t>(packet.packetId), std::string(packet.payload)};
                 break;
             }
-            case ids::PlayerEquipment:
-            case ids::MobArmorEquipment:
-            case ids::UpdateAttributes: {
-                auto actor = core::protocol::readVarUInt(bytes);
-                if (!actor || !*actor || bytes.empty() || bytes.size() > 256 * 1024) break;
-                auto id = static_cast<uint16_t>(packet.packetId);
-                auto key = std::pair{id, *actor};
-                if (id == ids::PlayerEquipment) {
-                    // Item descriptor followed by inventory slot, hotbar slot and container ID.
-                    if (bytes.size() < 4) break;
-                    auto const containerId = static_cast<uint8_t>(bytes.back());
-                    if (containerId == 119) key.first |= 0x8000u; // Offhand cache key only; preserve the wire ID.
-                    else if (containerId != 0) break;
+            default:
+                if (packet.packetId <= UINT16_MAX) {
+                    auto const id = static_cast<uint16_t>(packet.packetId);
+                    core::protocol::observeActorEquipment(state.equipment, id, bytes, removed);
                 }
-                if (state.equipment.size() < 256 || state.equipment.contains(key))
-                    state.equipment[key] = {id, std::string(packet.payload)};
                 break;
-            }
             }
         }
     }

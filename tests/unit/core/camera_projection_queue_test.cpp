@@ -99,6 +99,23 @@ TEST(CameraProjectionQueueTest, EmptySlotPreservesPriorSubmitted) {
     EXPECT_EQ(*queue.current(), 20);
 }
 
+TEST(CameraProjectionQueueTest, EmptySceneDoesNotConsumeTheNextScenesProjection) {
+    CameraProjectionQueue<int> queue;
+    queue.publish(10);
+    queue.enqueueFrame();
+    queue.consumeSubmitted();
+    queue.clearLatest();
+    queue.enqueueFrame();
+    queue.clearLatest();
+    queue.publish(19);
+    queue.publish(20);
+    queue.enqueueFrame();
+    queue.consumeSubmitted();
+    EXPECT_EQ(queue.current().value_or(-1), 10);
+    queue.consumeSubmitted();
+    EXPECT_EQ(queue.current().value_or(-1), 20);
+}
+
 TEST(CameraProjectionQueueTest, UpdateLatestMutatesWhenPresentAndNoOpsWhenEmpty) {
     CameraProjectionQueue<int> queue;
     bool                       invoked = false;

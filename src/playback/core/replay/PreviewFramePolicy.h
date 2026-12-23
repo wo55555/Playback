@@ -1,12 +1,26 @@
 #pragma once
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace playback::core::replay {
+
+struct LiveRenderClockState {
+    int32_t              playheadTick{-1};
+    int32_t              appliedTick{-1};
+    float                effectiveSpeed{1.0f};
+    bool                 seekPending{false};
+    std::optional<float> previewPartial{};
+    std::optional<float> cameraOffset{};
+    int32_t              totalTicks{std::numeric_limits<int32_t>::max()};
+    bool                 freezeTrackActive{}; // At this playhead, including the transition into a freeze.
+};
 
 struct PreviewPartialState {
     std::optional<float> frozenPartial;
@@ -68,6 +82,138 @@ constexpr bool canSamplePreview(
     int playheadTick, bool paused, bool seekPending, bool following, bool freeView, bool hasTimeline
 ) noexcept {
     return playheadTick >= 0 && !paused && !seekPending && !following && !freeView && hasTimeline;
+}
+
+struct PreviewFrameSource {
+    uint64_t generation{}, sessionId{}, poseGeneration{}, seekGeneration{};
+    bool     following{}, freeView{}, hasTimeline{};
+    bool     operator==(PreviewFrameSource const&) const = default;
+};
+
+struct PreviewFrameInputs {
+    LiveRenderClockState clock;
+    PreviewFrameSource   source;
+    std::optional<float> overridePartial;
+    bool                 simPaused{}, levelPaused{}, previewPaused{}, seekPending{}, parked{};
+};
+
+struct PreviewFrameState {
+    struct Progress {
+        int   tick{-1};
+        float partial{};
+
+        // Native alpha can wrap while replay injection is still holding this tick.
+        float advance(int next, float value) noexcept {
+            partial = next == tick ? std::max(partial, value) : value;
+            tick    = next;
+            return partial;
+        }
+    };
+    PreviewFrameSource  source;
+    PreviewPartialState worldPause, cameraPause;
+    Progress            camera, entity, initialSubject;
+    bool                slowEntity{};
+};
+
+struct PreviewFrameSamples {
+    float                           worldPartial{};
+    bool                            worldPaused{}, cameraPaused{};
+    std::optional<ReplaySampleTime> cameraTime, entityTime, followTime;
+};
+
+[[nodiscard]] inline PreviewFrameSamples
+resolvePreviewFrame(PreviewFrameState& state, PreviewFrameInputs const& frame, float nativePartial) noexcept {
+    auto const& clock   = frame.clock;
+    auto const& source  = frame.source;
+    bool const  seeking = frame.seekPending || clock.seekPending;
+    if (state.source != source || seeking || clock.playheadTick < 0) {
+        state        = {};
+        state.source = source;
+    }
+    PreviewFrameSamples out;
+    out.worldPaused  = isPreviewPaused(frame.simPaused, frame.levelPaused, frame.previewPaused);
+    out.cameraPaused = isCameraPreviewPaused(frame.simPaused, frame.previewPaused);
+    out.worldPartial = resolvePreviewPartial(
+        state.worldPause,
+        nativePartial,
+        frame.overridePartial,
+        out.worldPaused,
+        frame.parked,
+        seeking,
+        source.seekGeneration
+    );
+    if (seeking || clock.playheadTick < 0) return out;
+
+    float const cameraPartial = resolveCameraPreviewPartial(
+        state.cameraPause,
+        nativePartial,
+        frame.overridePartial,
+        out.cameraPaused,
+        frame.parked,
+        false,
+        source.seekGeneration,
+        out.worldPaused,
+        clock.effectiveSpeed,
+        clock.previewPartial
+    );
+    if (out.cameraPaused) state.camera = {};
+    bool const sampleTimeline = canSamplePreview(
+        clock.playheadTick,
+        out.cameraPaused,
+        seeking,
+        source.following,
+        source.freeView,
+        source.hasTimeline
+    );
+    // Manual follow can own the view even without an active camera track.
+    if (sampleTimeline || (source.following && !out.cameraPaused)) {
+        auto& time     = source.following ? out.followTime : out.cameraTime;
+        float progress = std::clamp(cameraPartial, 0.0f, std::nextafter(1.0f, 0.0f));
+        if (std::fabs(clock.effectiveSpeed - 1.0f) > 1e-3f && clock.cameraOffset && std::isfinite(*clock.cameraOffset)
+            && *clock.cameraOffset >= 0.0f) {
+            progress = *clock.cameraOffset;
+        }
+        // Preserve the last displayed time across a slowdown or a partially delivered batch.
+        if (state.camera.tick >= 0 && clock.playheadTick > state.camera.tick) {
+            auto const advance = clock.playheadTick - state.camera.tick;
+            progress           = std::max(progress, state.camera.partial - static_cast<float>(advance));
+        }
+        auto const offset = state.camera.advance(clock.playheadTick, progress);
+        auto const whole  = std::floor(offset);
+        if (whole >= static_cast<double>(clock.totalTicks) - clock.playheadTick) {
+            time = ReplaySampleTime::fromPreview(clock.totalTicks, 0.0f);
+        } else {
+            time = ReplaySampleTime::fromPreview(clock.playheadTick + static_cast<int64_t>(whole), offset - whole);
+        }
+    }
+
+    // Slow playback holds the native level between commits. Its alpha can wrap or stay frozen while
+    // the replay fraction advances. The offset includes the remainder carried into this interval.
+    float      entityPartial = out.worldPartial;
+    bool const slow          = clock.effectiveSpeed > 0.0f && clock.effectiveSpeed < 1.0f;
+    bool const playing       = !out.cameraPaused && !clock.freezeTrackActive && clock.playheadTick == clock.appliedTick;
+    auto const progress      = clock.cameraOffset ? clock.cameraOffset : clock.previewPartial;
+    bool const interpolate   = playing && slow && progress && std::isfinite(*progress) && *progress >= 0.0f;
+    // A speed change can precede the client tick that releases the old slow-motion level hold.
+    bool const held  = playing && frame.levelPaused && state.slowEntity && state.entity.tick == clock.appliedTick;
+    state.slowEntity = interpolate || held;
+    if (interpolate) entityPartial = std::min(*progress, std::nextafter(1.0f, 0.0f));
+    else if (held) entityPartial = state.entity.partial;
+    if ((out.worldPaused && !state.slowEntity) || clock.appliedTick < 0) state.entity = {};
+    else entityPartial = state.entity.advance(clock.appliedTick, entityPartial);
+    if (out.cameraPaused || clock.playheadTick != 0) state.initialSubject = {};
+    if (clock.appliedTick > 0) {
+        out.entityTime = ReplayPlaybackClock::entitySample(clock.appliedTick, entityPartial);
+    } else if (clock.appliedTick == 0 && source.following) {
+        // Hands and subject hiding need a sample before the first interval, even when frozen at zero.
+        if (slow) {
+            entityPartial = 0.0f;
+        } else if (clock.playheadTick == 0) {
+            entityPartial = out.cameraPaused ? cameraPartial : state.initialSubject.advance(0, cameraPartial);
+        }
+        out.entityTime = ReplayPlaybackClock::cameraSample(0, entityPartial);
+    }
+    return out;
 }
 
 template <class A, class B>

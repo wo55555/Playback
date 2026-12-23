@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 
 namespace playback::core::replay {
@@ -23,13 +24,14 @@ public:
 
     [[nodiscard]] float effectiveSpeed() const noexcept;
 
-    void setClipSpeedScale(float scale) noexcept;
+    // Supply the change time during playback. Untimed changes apply from the current preview anchor.
+    void setClipSpeedScale(float scale, TimePoint now = TimePoint::min()) noexcept;
 
-    // Returns false when direction is zero. Otherwise steps the speed ladder and clears the accumulator.
-    [[nodiscard]] bool adjustPlaybackSpeed(int direction) noexcept;
+    // A nonzero direction is handled even at a ladder limit. Only actual changes clear the accumulator.
+    [[nodiscard]] bool adjustPlaybackSpeed(int direction, TimePoint now = TimePoint::min()) noexcept;
 
     // Returns false when speed is non-finite or already on the snapped ladder step.
-    [[nodiscard]] bool setPlaybackSpeed(float speed) noexcept;
+    [[nodiscard]] bool setPlaybackSpeed(float speed, TimePoint now = TimePoint::min()) noexcept;
 
     void reset() noexcept;
 
@@ -48,10 +50,16 @@ public:
     // Stores the partial the preview stopped at so resume continues from the same pose.
     void pause(TimePoint now) noexcept;
 
-    // Backdates the tick start by the frozen fraction so the first resumed frame keeps the paused pose.
+    // Continue from the frozen fraction at the current effective speed.
     void resume(TimePoint now) noexcept;
 
-    [[nodiscard]] float previewPartialTick(TimePoint now) const noexcept;
+    struct PreviewProgress {
+        float partial{};      // Existing one-tick alpha for committed poses.
+        float cameraOffset{}; // Replay ticks past the playhead, including the client tick remainder.
+    };
+
+    [[nodiscard]] PreviewProgress previewProgress(TimePoint now) const noexcept;
+    [[nodiscard]] float           previewPartialTick(TimePoint now) const noexcept;
 
     [[nodiscard]] static std::optional<ReplaySampleTime> cameraSample(int playhead, float partial) noexcept;
 
@@ -63,11 +71,38 @@ public:
     [[nodiscard]] float accumulator() const noexcept { return mTickAccumulator; }
 
 private:
-    std::atomic<float>     mPlaybackSpeed{1.0f};
-    std::atomic<float>     mClipSpeedScale{1.0f};
-    float                  mTickAccumulator{0.0f};
-    std::atomic<TimePoint> mTickAdvancedAt{};
-    std::atomic<float>     mFrozenPartial{-1.0f};
+    struct PreviewAnchor {
+        TimePoint       at{};
+        PreviewProgress start{};
+        float           speed{}; // Zero holds both samples, including before the first tick.
+        float           cameraLimit{};
+
+        [[nodiscard]] PreviewProgress sample(TimePoint now) const noexcept;
+    };
+
+    // An odd revision publishes the fraction to use while the writer changes the time and rate.
+    struct alignas(8) PreviewStamp {
+        std::uint32_t revision{};
+        float         partial{};
+    };
+
+    static_assert(std::atomic<PreviewStamp>::is_always_lock_free);
+    static_assert(std::atomic<TimePoint>::is_always_lock_free);
+    static_assert(std::atomic<float>::is_always_lock_free);
+
+    [[nodiscard]] PreviewAnchor readPreview() const noexcept;
+    void                        publishPreview(PreviewAnchor anchor) noexcept;
+    void                        startPreview(TimePoint now, PreviewProgress start) noexcept;
+    void                        updatePreviewSpeed(TimePoint now) noexcept;
+
+    std::atomic<float>        mPlaybackSpeed{1.0f};
+    std::atomic<float>        mClipSpeedScale{1.0f};
+    float                     mTickAccumulator{0.0f};
+    std::atomic<PreviewStamp> mPreviewStamp{};
+    std::atomic<TimePoint>    mPreviewAt{};
+    std::atomic<float>        mPreviewSpeed{};
+    std::atomic<float>        mCameraOffset{};
+    std::atomic<float>        mCameraLimit{};
 };
 
 } // namespace playback::core::replay

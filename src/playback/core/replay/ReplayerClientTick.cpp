@@ -836,14 +836,12 @@ void Replayer::tickClientTickOwned() {
             }
         }
 
-        int                                ticksToAdvance = 0;
-        state::editing::model::FreezeTrack freezeTrack{};
-        bool                               hasFreeze = false;
+        int  ticksToAdvance = 0;
+        bool hasFreeze      = false;
         {
             std::lock_guard lock(mMutex);
             ticksToAdvance = mClientTickClock.accumulateClientTick();
-            freezeTrack    = mClock.freezeTrack();
-            hasFreeze      = keyframe::hasActiveFreezeTrack(freezeTrack);
+            hasFreeze      = keyframe::hasActiveFreezeTrack(mClock.freezeTrack());
         }
 
         if (!hasFreeze) {
@@ -1006,22 +1004,20 @@ void Replayer::tickClientTickOwned() {
             if (!worldAdvanced) {
                 mDriver.holdItemUseBetweenTicks();
             }
-            int  playheadForFreeze = 0;
-            bool nextWillAdvance   = false;
-            bool hasDef            = false;
-            bool isPausedNow       = false;
+            bool worldFrozen     = false;
+            bool nextWillAdvance = false;
+            bool hasDef          = false;
+            bool isPausedNow     = false;
             {
                 std::lock_guard lock(mMutex);
-                playheadForFreeze = mPreviewPlayheadTick;
-                nextWillAdvance   = mClientTickClock.nextClientTickWillAdvance();
-                hasDef            = mDispatch->hasDeferredSnapshot();
-                isPausedNow       = mClock.isPaused();
+                worldFrozen     = mPreviewFreeze.load(std::memory_order_relaxed) == PreviewFreeze::Frozen;
+                nextWillAdvance = mClientTickClock.nextClientTickWillAdvance();
+                hasDef          = mDispatch->hasDeferredSnapshot();
+                isPausedNow     = mClock.isPaused();
             }
-            auto const freezeNow = keyframe::evaluateFreezeAt(freezeTrack, static_cast<long double>(playheadForFreeze));
             bool const settled =
                 !mDriver.chunkInjectionHoldsReplay() && !mDriver.worldState().dimensionTransitionPending && !hasDef;
-            guard.freezeLevel =
-                settled && (isPausedNow || freezeNow.worldFrozen || (!worldAdvanced && !nextWillAdvance));
+            guard.freezeLevel = settled && (isPausedNow || worldFrozen || (!worldAdvanced && !nextWillAdvance));
         }
     } catch (std::exception const& e) {
         failReplaySession(e.what());

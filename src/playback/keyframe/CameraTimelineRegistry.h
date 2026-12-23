@@ -55,9 +55,10 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
 [[nodiscard]] CameraTimelineHandle currentCameraTimeline(CameraTimelineSource source) noexcept;
 
 [[nodiscard]] std::optional<CameraTimelineSample> sampleCameraTimeline(
-    CameraTimelineSource                  source,
-    core::replay::ReplaySampleTime const& time,
-    std::string_view                      cameraId = {}
+    CameraTimelineSource                          source,
+    core::replay::ReplaySampleTime const&         time,
+    std::string_view                              cameraId   = {},
+    std::optional<core::replay::ReplaySampleTime> entityTime = std::nullopt
 ) noexcept;
 
 [[nodiscard]] bool hasCameraTimeline(CameraTimelineSource source) noexcept;

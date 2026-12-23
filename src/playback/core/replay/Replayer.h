@@ -7,6 +7,7 @@
 #include "playback/core/model/Vec3.h"
 #include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/LegacyReplayTypes.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
@@ -122,6 +123,7 @@ public:
     [[nodiscard]] int              appliedTick() const noexcept;
     [[nodiscard]] int              getTotalTicks() const;
     [[nodiscard]] float            previewPartialTick() const noexcept;
+    [[nodiscard]] LiveRenderClockState liveRenderClock() const noexcept;
     [[nodiscard]] bool             isSeekPending() const noexcept;
     void                           requestSeek(int tick);
     [[nodiscard]] float            getPlaybackSpeed() const;
@@ -139,6 +141,8 @@ public:
     // Recorded-player eye view at the entity render sample time.
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPlayerView(ReplaySampleTime const& time) const;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+    sampleManualFollowCamera(ReplaySampleTime const& time, int64_t subjectId, bool thirdPerson) const;
     [[nodiscard]] core::model::Vec3
          clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const;
     void setShotSubject(std::optional<std::string> subject);
@@ -243,6 +247,7 @@ private:
     }
     void                              clearSessionStateLocked() noexcept;
     void                              syncAtomicsLocked() noexcept;
+    void                                                     syncPreviewFreezeLocked() noexcept;
     void                              failReplaySession(std::string_view reason);
     [[nodiscard]] MutationGateStatus  gateSnapshotMutation(std::string_view failure);
     [[nodiscard]] MutationGateStatus  gatePendingChunkBoundarySnapshot();
@@ -258,6 +263,7 @@ private:
     void               queueArchiveSeekLocked(int tick, bool pauseOnLanding, bool exportSeek);
     void               queueExportSeekLocked(int tick, bool forceSnapshot);
     [[nodiscard]] bool exportFollowsRecorderLocked() const;
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawIdLocked(std::string_view choice) const;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
                        sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
     [[nodiscard]] int  previewWorldTargetTickLocked(int playheadTick) const noexcept;
@@ -336,6 +342,10 @@ private:
     bool                      mExportForceSnapshot{false};
     bool                      mExportFailed{false};
 
+    enum class PreviewFreeze : uint8_t { None, Easing, Frozen };
+    static_assert(std::atomic<PreviewFreeze>::is_always_lock_free);
+    std::atomic<PreviewFreeze> mPreviewFreeze{PreviewFreeze::None};
+
     // A completed seek can revisit the same preview pose after native free flight.
     std::atomic<uint64_t> mSeekFinishCount{0};
     std::atomic<bool>     mActive{false};
@@ -343,6 +353,7 @@ private:
     std::atomic<bool>     mLiveSessionAtomic{false};
     std::atomic<bool>     mLiveWorldExitPending{false};
     std::atomic<bool>     mSeekPending{false};
+    std::atomic<int>      mTotalTicksAtomic{0};
     std::atomic<int>      mPreviewPlayheadTickAtomic{0};
     std::atomic<int>      mAppliedTickAtomic{0};
     std::atomic<bool>     mFollowingRecordedPlayerAtomic{false};

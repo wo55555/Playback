@@ -1,19 +1,20 @@
-#include "playback/io/ZipArchive.h"
-#include "testing/scoped_temp_dir.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
-#include "playback/core/replay/Replayer.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/Replayer.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/integration/ModDataRegistry.h"
+#include "playback/io/ZipArchive.h"
+#include "testing/scoped_temp_dir.h"
 
 #include <algorithm>
 #include <array>
@@ -38,11 +39,12 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/core/protocol/PacketCodec.h"
+#include "playback/state/EditorContext.h"
 #include "playback/state/editing/models/Track.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/replay_tick_driver.h"
@@ -330,6 +332,69 @@ void populateSampleRoster(ReplayEntityRoster& roster) {
     roster.observePacket(PacketIds::AddPlayer, protocol::encodeMinimalAddPlayer(recSpec), true);
 
     roster.observePacket(PacketIds::AddActor, makeActorSpawn(PacketIds::AddActor, -3001, 6001));
+}
+
+TEST(ReplayPlaybackClockTest, SpeedChangesOnlyScaleTimeAfterTheChange) {
+    using std::chrono::milliseconds;
+    ReplayPlaybackClock clock;
+    auto const          start = ReplayPlaybackClock::TimePoint{} + milliseconds{1000};
+    EXPECT_TRUE(clock.setPlaybackSpeed(2.0f, start - milliseconds{10}));
+    EXPECT_FLOAT_EQ(clock.previewPartialTick(start), 0.0f);
+    clock.markTickAdvanced(start);
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{20}), 0.8f, 1e-6f);
+    EXPECT_TRUE(clock.setPlaybackSpeed(0.5f, start + milliseconds{20}));
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{20}), 0.8f, 1e-6f);
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{21}), 0.81f, 1e-6f);
+
+    EXPECT_EQ(clock.accumulateClientTick(), 0);
+    EXPECT_FALSE(clock.setPlaybackSpeed(0.5f, start + milliseconds{22}));
+    EXPECT_FLOAT_EQ(clock.accumulator(), 0.5f);
+    EXPECT_TRUE(clock.adjustPlaybackSpeed(1, start + milliseconds{25}));
+    EXPECT_FLOAT_EQ(clock.accumulator(), 0.0f);
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{25}), 0.85f, 1e-6f);
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{30}), 0.95f, 1e-6f);
+    EXPECT_FLOAT_EQ(clock.previewPartialTick(start + milliseconds{40}), 1.0f);
+}
+
+TEST(ReplayPlaybackClockTest, ClipSpeedChangesPreservePreviewAndClientTickRemainder) {
+    using std::chrono::milliseconds;
+    ReplayPlaybackClock clock;
+    auto const          start = ReplayPlaybackClock::TimePoint{} + milliseconds{1000};
+    EXPECT_TRUE(clock.setPlaybackSpeed(0.5f, start));
+    clock.markTickAdvanced(start);
+    EXPECT_EQ(clock.accumulateClientTick(), 0);
+    clock.setClipSpeedScale(4.0f, start + milliseconds{20});
+    EXPECT_FLOAT_EQ(clock.accumulator(), 0.5f);
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{20}), 0.2f, 1e-6f);
+    clock.setClipSpeedScale(4.0f, start + milliseconds{25});
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{30}), 0.6f, 1e-6f);
+    clock.setClipSpeedScale(1.0f, start + milliseconds{30});
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{40}), 0.7f, 1e-6f);
+    EXPECT_EQ(clock.accumulateClientTick(), 1);
+    clock.markTickAdvanced(start + milliseconds{50});
+    EXPECT_NEAR(clock.previewPartialTick(start + milliseconds{60}), 0.1f, 1e-6f);
+}
+
+TEST(ReplayPlaybackClockTest, FrozenPreviewResumesAtTheNewEffectiveSpeed) {
+    using std::chrono::milliseconds;
+    ReplayPlaybackClock clock;
+    auto const          start = ReplayPlaybackClock::TimePoint{} + milliseconds{1000};
+    clock.markTickAdvanced(start);
+    clock.pause(start + milliseconds{15});
+    EXPECT_TRUE(clock.adjustPlaybackSpeed(1, start + milliseconds{100}));
+    clock.setClipSpeedScale(0.25f, start + milliseconds{200});
+    auto const resumed = start + milliseconds{1000};
+    EXPECT_NEAR(clock.previewPartialTick(resumed), 0.3f, 1e-6f);
+    clock.resume(resumed);
+    EXPECT_NEAR(clock.previewPartialTick(resumed), 0.3f, 1e-6f);
+    EXPECT_NEAR(clock.previewPartialTick(resumed + milliseconds{10}), 0.4f, 1e-6f);
+
+    clock.freezePartial(0.0f);
+    EXPECT_TRUE(clock.setPlaybackSpeed(0.05f, resumed + milliseconds{20}));
+    EXPECT_EQ(clock.accumulateClientTick(), 0);
+    EXPECT_TRUE(clock.adjustPlaybackSpeed(-1, resumed + milliseconds{30}));
+    EXPECT_NEAR(clock.accumulator(), 0.0125f, 1e-6f);
+    EXPECT_FLOAT_EQ(clock.previewPartialTick(resumed + milliseconds{1000}), 0.0f);
 }
 
 // --- ReplayClock tests ---
@@ -4747,6 +4812,188 @@ writeMultiTickRecordedMotionArchive(std::filesystem::path const& path, std::stri
         writer.recordTick();
     }
     return writer.finishAndSave(path, error);
+}
+
+TEST(ReplayerTest, SlowFollowDistinguishesSkippedLevelTicksFromFreezeKeysAtTheSamePlayhead) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    engine.setFollowRecordedPlayer(true);
+    engine.setPlaybackSpeed(0.5f);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 4);
+    ASSERT_EQ(engine.appliedTick(), 2);
+    state::EditorContext editor(engine);
+    PreviewFrameState    state;
+    PreviewFrameInputs   inputs;
+    inputs.source.following = inputs.source.freeView = true;
+    auto const id                                    = engine.presentation().observer.subjectActorId;
+    auto       check = [&](float offset, float native, bool levelPaused, bool frozen, float x) {
+        inputs.clock       = editor.liveRenderClock();
+        inputs.levelPaused = fake::replayState(session.env.ctx).simulation.levelPaused;
+        EXPECT_EQ(inputs.levelPaused, levelPaused);
+        EXPECT_EQ(inputs.clock.freezeTrackActive, frozen);
+        EXPECT_FLOAT_EQ(inputs.clock.effectiveSpeed, 0.5f);
+        // Keep the real driver flags and tick pair, replacing only the wall-clock reading.
+        inputs.clock.cameraOffset   = offset;
+        inputs.clock.previewPartial = offset;
+        auto const frame            = resolvePreviewFrame(state, inputs, native);
+        EXPECT_FLOAT_EQ(frame.worldPartial, levelPaused ? 0.0f : native);
+        auto const sample = editor.sampleFollowCamera(frame, id, false);
+        ASSERT_TRUE(sample);
+        EXPECT_NEAR(sample->state.x, x, 1e-5f);
+    };
+    check(0.4f, 0.8f, true, false, 4.0f);
+    engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+    check(0.45f, 0.9f, true, true, 0.0f);
+    driveTick(engine);
+    check(0.6f, 0.2f, true, true, 0.0f);
+    engine.setPreviewFreezeTrack({});
+    check(0.6f, 0.2f, true, false, 6.0f);
+    driveTick(engine);
+    check(0.2f, 0.4f, true, false, 12.0f);
+    driveTick(engine);
+    check(0.6f, 0.2f, false, false, 16.0f);
+    engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+    ASSERT_TRUE(engine.liveRenderClock().freezeTrackActive);
+    engine.requestSeek(1);
+    settleSeek(engine);
+    EXPECT_FALSE(engine.liveRenderClock().freezeTrackActive);
+}
+
+TEST(ReplayerTest, ManualFollowSamplesTheCommittedIntervalAndPreservesTheOrbit) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    engine.setFollowRecordedPlayer(true);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 2);
+    state::EditorContext editor(engine);
+    PreviewFrameState    progress;
+    PreviewFrameInputs   inputs;
+    inputs.clock            = editor.liveRenderClock();
+    inputs.source.following = inputs.source.freeView = true;
+    auto const first                                 = resolvePreviewFrame(progress, inputs, 0.25f);
+    auto const last                                  = resolvePreviewFrame(progress, inputs, 0.75f);
+    auto const view                                  = engine.presentation();
+    auto const id                                    = view.observer.subjectActorId;
+    ASSERT_EQ(id, kRecordedPlayerUniqueId);
+    auto const a = editor.sampleFollowCamera(first, id, false);
+    auto const b = editor.sampleFollowCamera(last, id, false);
+    ASSERT_TRUE(a && b);
+    EXPECT_FLOAT_EQ(a->state.x, 2.5f);
+    EXPECT_FLOAT_EQ(b->state.x, 7.5f);
+    EXPECT_FLOAT_EQ(b->state.y, 64.0f);
+    EXPECT_FLOAT_EQ(b->state.yaw, 45.0f);
+    EXPECT_FALSE(editor.sampleFollowCamera(first, 1234, false));
+    EXPECT_FALSE(editor.sampleFollowCamera(first, id, true));
+
+    engine.setFollowThirdPerson(true);
+    engine.adjustThirdPersonOrbit(-45.0f, 0.0f, 2.0f);
+    engine.evaluateCameraPresentation();
+    ASSERT_TRUE(engine.presentation().camera.thirdPerson);
+    auto const orbit = editor.sampleFollowCamera(first, id, true);
+    ASSERT_TRUE(orbit);
+    EXPECT_NEAR(orbit->state.x, a->state.x, 1e-4f);
+    EXPECT_NEAR(orbit->state.z, a->state.z - 6.0f, 1e-4f);
+    EXPECT_FALSE(editor.sampleFollowCamera(first, id, false));
+    auto invalid = first;
+    invalid.entityTime.reset();
+    EXPECT_FALSE(editor.sampleFollowCamera(invalid, id, true));
+    invalid.entityTime = ReplaySampleTime{1, 0};
+    EXPECT_FALSE(editor.sampleFollowCamera(invalid, id, true));
+    invalid.entityTime = ReplaySampleTime{3, 1};
+    EXPECT_FALSE(editor.sampleFollowCamera(invalid, id, true));
+    invalid            = first;
+    invalid.followTime = ReplaySampleTime{7, 1};
+    EXPECT_FALSE(editor.sampleFollowCamera(invalid, id, true));
+    engine.requestSeek(4);
+    EXPECT_FALSE(editor.sampleFollowCamera(first, id, true));
+}
+
+TEST(ReplayerTest, FollowTracksKeepThePublishedShotAndAdvanceCustomOrbitOverFrozenEntities) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    state::EditorContext                  editor(engine);
+    state::editing::model::EditorStateExt project;
+    project.totalTicks                      = 6;
+    auto& track                             = project.cameras.emplace_back();
+    track.id                                = "follow";
+    track.keysByTick[0].mode                = model::CameraKeyframeMode::FirstPerson;
+    track.keysByTick[3].mode                = model::CameraKeyframeMode::ThirdPerson;
+    auto& custom                            = track.keysByTick[4];
+    custom.mode                             = model::CameraKeyframeMode::ThirdPerson;
+    custom.thirdPersonCustom                = true;
+    custom.thirdPersonCollideBlocks         = false;
+    custom.interpolationType                = state::editing::model::CameraInterpolationType::Linear;
+    track.keysByTick[6]                     = custom;
+    track.keysByTick[6].thirdPersonDistance = 8.0f;
+    PreviewCameraFrames preview;
+    preview.timeline = std::make_shared<keyframe::CameraTimelineEvaluator>(
+        std::move(project),
+        std::nullopt,
+        false,
+        std::vector<int>{},
+        keyframe::SubjectViewSampler{},
+        [&engine](auto const& time, auto const& subject) { return engine.sampleEntityAnchor(time, subject); }
+    );
+    preview.publish();
+    driveTicks(engine, 2);
+    PreviewFrameState  progress;
+    PreviewFrameInputs inputs;
+    inputs.source.following = inputs.source.hasTimeline = true;
+    inputs.clock                                        = editor.liveRenderClock();
+    auto       frame                                    = resolvePreviewFrame(progress, inputs, 0.25f);
+    auto const id                                       = engine.presentation().observer.subjectActorId;
+    auto const first                                    = editor.sampleFollowCamera(frame, id, false);
+    ASSERT_TRUE(first);
+    EXPECT_FLOAT_EQ(first->state.x, 2.5f);
+    EXPECT_FALSE(editor.sampleFollowCamera(frame, 1234, false));
+    frame.followTime = ReplaySampleTime{3, 1};
+    EXPECT_FALSE(editor.sampleFollowCamera(frame, id, false));
+    driveTick(engine);
+    inputs.clock     = editor.liveRenderClock();
+    frame            = resolvePreviewFrame(progress, inputs, 0.5f);
+    auto const third = editor.sampleFollowCamera(frame, id, true);
+    ASSERT_TRUE(third);
+    EXPECT_NEAR(third->state.x, 15.0f + std::sqrt(8.0f), 1e-4f);
+    frame.followTime = ReplaySampleTime{4, 1};
+    EXPECT_FALSE(editor.sampleFollowCamera(frame, id, true));
+
+    driveTick(engine);
+    auto const view = engine.presentation();
+    ASSERT_TRUE(view.camera.thirdPerson);
+    EXPECT_FALSE(view.visibility.hideSubject);
+    inputs.clock                = editor.liveRenderClock();
+    inputs.levelPaused          = true;
+    inputs.overridePartial      = 0.25f;
+    inputs.clock.previewPartial = 0.25f;
+    auto const a                = editor.sampleFollowCamera(resolvePreviewFrame(progress, inputs, 0.25f), id, true);
+    inputs.clock.previewPartial = 0.75f;
+    auto const b                = editor.sampleFollowCamera(resolvePreviewFrame(progress, inputs, 0.75f), id, true);
+    ASSERT_TRUE(a && b);
+    EXPECT_FLOAT_EQ(a->state.x, 22.5f);
+    EXPECT_FLOAT_EQ(b->state.x, a->state.x);
+    EXPECT_NEAR(a->state.z, 11.25f - 4.5f, 1e-4f);
+    EXPECT_NEAR(b->state.z, 11.25f - 5.5f, 1e-4f);
+    engine.setFollowRecordedPlayer(true);
+    engine.evaluateCameraPresentation();
+    auto const manual = editor.sampleFollowCamera(resolvePreviewFrame(progress, inputs, 0.8f), id, false);
+    ASSERT_TRUE(manual);
+    EXPECT_FLOAT_EQ(manual->state.z, 11.25f);
+    inputs.previewPaused = true;
+    EXPECT_FALSE(editor.sampleFollowCamera(resolvePreviewFrame(progress, inputs, 0.9f), id, false));
 }
 
 TEST(CameraPresentationTest, InvalidClearModeLeavesPreviousPresentationIntact) {

@@ -3,6 +3,7 @@
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/recording/CaptureValues.h"
 
+#include <optional>
 #include <utility>
 
 namespace playback::core::replay {
@@ -26,9 +27,34 @@ struct CameraState {
 };
 struct ObserverState {
     std::optional<std::int64_t> subjectActorId;
-    std::uint64_t followedRuntimeId{};
-    bool followActive{}, followingRecorder{}, mirrorSkin{}, mirrorHud{};
+    std::uint64_t               followedRuntimeId{};
+    bool                        followActive{}, followingRecorder{}, mirrorSkin{}, mirrorHud{};
+    std::optional<int>          recordedHotbarSlot{};
 };
+
+// Restore only selections we still own. Native inventory updates can replace them between presentations.
+class RecorderHotbarOverride {
+    int mSaved{-1};
+    int mWritten{-1};
+
+public:
+    template <class Select>
+    bool sync(int live, std::optional<int> requested, Select select) {
+        if (live != mWritten) mWritten = -1;
+        if (!requested) {
+            if (mWritten >= 0 && live != mSaved && !select(mSaved)) return false;
+            mWritten = -1;
+            return true;
+        }
+        if (live < 0 || live > 8 || *requested < 0 || *requested > 8) return false;
+        if (live == *requested) return true;
+        if (!select(*requested)) return false;
+        if (mWritten < 0) mSaved = live;
+        mWritten = *requested;
+        return true;
+    }
+};
+
 struct VisibilityState {
     core::model::SceneVisibility scene;
     std::vector<std::uint64_t> hiddenRuntimeIds;
@@ -41,11 +67,33 @@ struct EnvironmentState {
     bool disableFog{}, stopDaylightCycle{}, lockWeather{};
     core::replay::ReplayWeatherMode weatherMode{}; // Recorded
 };
+struct SubjectHandPass {
+    WorldGuard                  guard;
+    std::optional<std::int64_t> subjectActorId;
+    std::uint64_t               followedRuntimeId;
+    bool                        followingRecorder, mirrorSkin, mirrorHud;
+    bool                        operator==(SubjectHandPass const&) const = default;
+};
 struct Presentation {
     CameraState camera;
     ObserverState observer;
     VisibilityState visibility;
     EnvironmentState environment;
+
+    [[nodiscard]] std::optional<SubjectHandPass> subjectHandPass(WorldGuard guard) const noexcept {
+        auto const& o = observer;
+        if (!o.followActive || camera.thirdPerson || !visibility.firstPersonHandsVisible
+            || (!o.subjectActorId && !o.followedRuntimeId))
+            return std::nullopt;
+        return SubjectHandPass{
+            guard,
+            o.subjectActorId,
+            o.followedRuntimeId,
+            o.followingRecorder,
+            o.mirrorSkin,
+            o.mirrorHud
+        };
+    }
 };
 struct RenderedCamera {
     CameraPose pose;

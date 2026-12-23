@@ -141,15 +141,16 @@ CameraTimelineHandle currentCameraTimeline(CameraTimelineSource source) noexcept
 }
 
 std::optional<CameraTimelineSample> sampleCameraTimeline(
-    CameraTimelineSource                  source,
-    core::replay::ReplaySampleTime const& time,
-    std::string_view                      cameraId
+    CameraTimelineSource                          source,
+    core::replay::ReplaySampleTime const&         time,
+    std::string_view                              cameraId,
+    std::optional<core::replay::ReplaySampleTime> entityTime
 ) noexcept {
     try {
         auto const current = bindingFor(source).load(std::memory_order_acquire);
         if (!current || !current->timeline) return std::nullopt;
-        auto const evaluation =
-            cameraId.empty() ? current->timeline->sample(time) : current->timeline->sampleCameraById(cameraId, time);
+        auto const evaluation = cameraId.empty() ? current->timeline->sample(time, entityTime)
+                                                 : current->timeline->sampleCameraById(cameraId, time, entityTime);
         if (!evaluation) return std::nullopt;
         return CameraTimelineSample{evaluation->state, evaluation->cameraId, evaluation->mode, evaluation->subject};
     } catch (...) {

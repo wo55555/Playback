@@ -1284,7 +1284,9 @@ void Replayer::evaluateCameraPresentationOwned() {
     );
     if (exportActive) return;
     if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
-    if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
+    // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
+    if (camOut.setThirdPerson)
+        mDriver.setThirdPerson(render.followViewActive ? render.thirdPerson : camOut.thirdPersonValue);
     if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
         && render.evaluatedCamera) {
         // The override can be committed even if the subsequent observer move fails.
@@ -1511,6 +1513,21 @@ float Replayer::previewPartialTick() const noexcept {
     return mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
 }
 
+LiveRenderClockState Replayer::liveRenderClock() const noexcept {
+    LiveRenderClockState clock;
+    clock.playheadTick      = mPreviewPlayheadTickAtomic.load(std::memory_order_acquire);
+    clock.totalTicks        = mTotalTicksAtomic.load(std::memory_order_acquire);
+    clock.appliedTick       = appliedTick();
+    clock.freezeTrackActive = mPreviewFreeze.load(std::memory_order_acquire) != PreviewFreeze::None;
+    clock.effectiveSpeed    = mClientTickClock.effectiveSpeed();
+    clock.seekPending       = isSeekPending();
+    auto const progress     = mClientTickClock.previewProgress(std::chrono::steady_clock::now());
+    if (std::isfinite(progress.partial) && progress.partial >= 0.0f) clock.previewPartial = progress.partial;
+    if (std::isfinite(progress.cameraOffset) && progress.cameraOffset >= 0.0f)
+        clock.cameraOffset = progress.cameraOffset;
+    return clock;
+}
+
 bool Replayer::isSeekPending() const noexcept { return mSeekPending.load(std::memory_order_acquire); }
 
 void Replayer::requestSeek(int tick) {
@@ -1546,7 +1563,7 @@ void Replayer::adjustPlaybackSpeed(int direction) {
         std::lock_guard lock(mMutex);
         float const     prev = mClock.playbackSpeed();
         mClock.adjustPlaybackSpeed(direction);
-        (void)mClientTickClock.adjustPlaybackSpeed(direction);
+        (void)mClientTickClock.adjustPlaybackSpeed(direction, std::chrono::steady_clock::now());
         newSpeed       = mClock.playbackSpeed();
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
@@ -1565,7 +1582,7 @@ void Replayer::setPlaybackSpeed(float speed) {
         std::lock_guard lock(mMutex);
         float const     prev = mClock.playbackSpeed();
         mClock.setPlaybackSpeed(speed);
-        (void)mClientTickClock.setPlaybackSpeed(speed);
+        (void)mClientTickClock.setPlaybackSpeed(speed, std::chrono::steady_clock::now());
         newSpeed       = mClock.playbackSpeed();
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
@@ -1579,7 +1596,7 @@ void Replayer::setPlaybackSpeed(float speed) {
 void Replayer::setClipSpeedScale(float scale) noexcept {
     std::lock_guard lock(mMutex);
     mClock.setClipSpeedScale(scale);
-    mClientTickClock.setClipSpeedScale(scale);
+    mClientTickClock.setClipSpeedScale(scale, std::chrono::steady_clock::now());
 }
 
 std::vector<int> Replayer::getDimensionTransitionTicks() const {
@@ -1590,6 +1607,7 @@ std::vector<int> Replayer::getDimensionTransitionTicks() const {
 void Replayer::setPreviewFreezeTrack(core::model::FreezeTrack const& track) {
     std::lock_guard lock(mMutex);
     mClock.setFreezeTrack(track);
+    syncPreviewFreezeLocked();
 }
 
 std::optional<ReplaySampleTime> Replayer::getEntityRenderSampleTime() const noexcept {
@@ -1625,6 +1643,28 @@ std::optional<keyframe::CameraRenderState> Replayer::sampleRecordedPlayerView(Re
     return sampleEntityAnchorLocked(time, mCamera.effectiveSubjectChoice());
 }
 
+std::optional<keyframe::CameraRenderState>
+Replayer::sampleManualFollowCamera(ReplaySampleTime const& time, int64_t subjectId, bool thirdPerson) const {
+    std::unique_lock lock(mMutex);
+    if (!time.isValid() || !mCamera.isFollowingRecordedPlayer() || mCamera.isFollowThirdPerson() != thirdPerson)
+        return std::nullopt;
+    auto const choice = mCamera.effectiveSubjectChoice();
+    if (resolveReplaySubjectRawIdLocked(choice) != subjectId) return std::nullopt;
+    auto const eye = sampleEntityAnchorLocked(time, choice);
+    if (!eye) return std::nullopt;
+    if (!thirdPerson) return mCamera.captureClientCamera(eye, {}).toRenderState();
+    // Preserve the orbit (including its unseeded state) without holding the replay lock across terrain queries.
+    auto const camera = mCamera;
+    lock.unlock();
+    return camera
+        .captureClientCamera(
+            eye,
+            {},
+            [this](auto const& anchor, auto const& target) { return clipCameraRay(anchor, target); }
+        )
+        .toRenderState();
+}
+
 core::model::Vec3 Replayer::clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const {
     return mDriver.clipCameraRay(anchor, target);
 }
@@ -1654,6 +1694,10 @@ void Replayer::setReplaySubjectChoice(std::string choice) {
 
 std::optional<int64_t> Replayer::resolveReplaySubjectRawId(std::string const& choice) const {
     std::lock_guard lock(mMutex);
+    return resolveReplaySubjectRawIdLocked(choice);
+}
+
+std::optional<int64_t> Replayer::resolveReplaySubjectRawIdLocked(std::string_view choice) const {
     if (choice.empty() && mPublishedSnapshot->isOpen) return protocol::kRecordedPlayerUniqueId;
     return mPublishedSnapshot->poses->resolveSubjectRawId(choice);
 }
@@ -2253,7 +2297,17 @@ std::optional<bool> Replayer::takePauseNotificationLocked() noexcept {
     return paused;
 }
 
+void Replayer::syncPreviewFreezeLocked() noexcept {
+    auto const freeze = keyframe::evaluateFreezeAt(mClock.freezeTrack(), mPreviewPlayheadTick);
+    auto const phase  = freeze.worldFrozen ? PreviewFreeze::Frozen
+                      : freeze.frozen      ? PreviewFreeze::Easing
+                                           : PreviewFreeze::None;
+    mPreviewFreeze.store(phase, std::memory_order_release);
+}
+
 void Replayer::syncAtomicsLocked() noexcept {
+    syncPreviewFreezeLocked();
+    mTotalTicksAtomic.store(mClock.totalTicks(), std::memory_order_release);
     mPreviewPlayheadTickAtomic.store(mPreviewPlayheadTick, std::memory_order_release);
     mAppliedTickAtomic.store(mClock.appliedTick(), std::memory_order_release);
     mFollowingRecordedPlayerAtomic.store(mCamera.isFollowingRecordedPlayer(), std::memory_order_release);

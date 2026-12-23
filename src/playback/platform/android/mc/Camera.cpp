@@ -524,6 +524,13 @@ void AndroidGameRuntime::useSubmittedCameraProjection() {
     mProjectionQueue.consumeSubmitted();
 }
 
+void AndroidGameRuntime::enqueueCurrentCameraProjection() {
+    std::lock_guard lock(mCameraProjectionMutex);
+    if (!mCameraRenderEnabled.load(std::memory_order_acquire)) return;
+    // An empty slot keeps later scenes aligned with their submissions.
+    mProjectionQueue.enqueueFrame();
+}
+
 void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
     int const perspective = thirdPerson ? 1 : 0;
     enqueueGameTask([this, perspective](void* ci) {
@@ -668,7 +675,6 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
                     sampledState,
                 }
             );
-            mProjectionQueue.enqueueFrame();
         }
     }
 }

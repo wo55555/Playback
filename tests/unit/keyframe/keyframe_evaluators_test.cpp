@@ -169,6 +169,69 @@ TEST(CameraTimelineEvaluatorTest, PreviewInterpolatesOnlyInsideInclusiveFreeCame
     }
 }
 
+TEST(CameraTimelineEvaluatorTest, FrozenLookAtTargetStaysFixedWhileCameraMoves) {
+    using core::replay::ReplaySampleTime;
+    auto project = makeFreeCameraProject();
+    for (auto& [tick, key] : project.cameras.front().keysByTick) {
+        key.position      = {static_cast<float>(tick - 10), 0.0f, 0.0f};
+        key.lookAtEnabled = true;
+        key.lookAtTarget  = "entity:42";
+    }
+    auto const anchor = [](ReplaySampleTime const& time, std::string const& subject) {
+        EXPECT_EQ(subject, "entity:42");
+        return CameraRenderState{static_cast<float>(time.value()), 0.0f, 10.0f};
+    };
+    int                     tickReads = 0;
+    CameraTimelineEvaluator preview(project, std::nullopt, false, {}, {}, anchor, {}, [&] {
+        ++tickReads;
+        return ReplaySampleTime{39, 2};
+    });
+
+    ReplaySampleTime const frozen{19, 2};
+    auto const             first = preview.sample({39, 2}, frozen);
+    auto const             next  = preview.sample({59, 2}, frozen);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(next);
+    EXPECT_NEAR(first->state.x, 9.5f, 1e-4f);
+    EXPECT_NEAR(next->state.x, 19.5f, 1e-4f);
+    EXPECT_NEAR(first->state.yaw, 0.0f, 1e-4f);
+    EXPECT_NEAR(next->state.yaw, 45.0f, 1e-4f);
+    EXPECT_EQ(tickReads, 0);
+
+    auto const tickPose = preview.sample({59, 2});
+    ASSERT_TRUE(tickPose);
+    EXPECT_EQ(tickReads, 1);
+    EXPECT_NEAR(tickPose->state.yaw, 0.0f, 1e-4f);
+    CameraTimelineEvaluator offline(project, std::nullopt, true, {}, {}, anchor);
+    auto const              exportPose = offline.sample({59, 2});
+    ASSERT_TRUE(exportPose);
+    EXPECT_NEAR(exportPose->state.yaw, -45.0f, 1e-4f);
+}
+
+TEST(CameraTimelineEvaluatorTest, CustomThirdPersonInterpolatesOffsetsAroundFrozenAnchor) {
+    using core::replay::ReplaySampleTime;
+    auto project = makeFreeCameraProject();
+    for (auto& [tick, key] : project.cameras.front().keysByTick) {
+        key.mode                = CameraKeyframeMode::ThirdPerson;
+        key.thirdPersonCustom   = true;
+        key.thirdPersonDistance = 0.0f;
+        key.thirdPersonOffset   = {0.0f, static_cast<float>(tick - 10), 0.0f};
+    }
+    auto const anchor = [](ReplaySampleTime const& time, std::string const&) {
+        return CameraRenderState{static_cast<float>(time.value())};
+    };
+    CameraTimelineEvaluator preview(project, std::nullopt, false, {}, {}, anchor);
+    ReplaySampleTime const  frozen{19, 2};
+    auto const              first = preview.sample({15, 1}, frozen);
+    auto const              next  = preview.sampleCameraById("camera_1", {25, 1}, frozen);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(next);
+    EXPECT_NEAR(first->state.x, 9.5f, 1e-4f);
+    EXPECT_NEAR(next->state.x, 9.5f, 1e-4f);
+    EXPECT_NEAR(first->state.y, 5.0f, 1e-4f);
+    EXPECT_NEAR(next->state.y, 15.0f, 1e-4f);
+}
+
 TEST(CameraTimelineEvaluatorTest, PreviewNeverLocksToASingleFreeKey) {
     auto project = makeFreeCameraProject();
     project.cameras.front().keysByTick.erase(30);
