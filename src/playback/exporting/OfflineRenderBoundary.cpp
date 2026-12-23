@@ -50,23 +50,26 @@ bool ticketsEqual(visuals::FrameTicket const& left, visuals::FrameTicket const& 
 
 } // namespace
 
-OfflineRenderBoundary::OfflineRenderBoundary(game::Context& context, core::replay::Replayer& replay)
-: mContext(context),
-  mReplay(replay),
-  mKeyframes(&replay) {}
+OfflineRenderBoundary::OfflineRenderBoundary(game::Context& context, core::replay::Replayer& replayer)
+: OfflineRenderBoundary(game::host(context), replayer) {}
+
+OfflineRenderBoundary::OfflineRenderBoundary(game::IPlatformHost& host, core::replay::Replayer& replayer)
+: mHost(host),
+  mReplay(replayer),
+  mKeyframes(&replayer) {}
 OfflineRenderBoundary::~OfflineRenderBoundary() { close(); }
 
 std::chrono::steady_clock::time_point OfflineRenderBoundary::now() const {
     using namespace std::chrono;
     return steady_clock::time_point{
-        duration_cast<steady_clock::duration>(nanoseconds{game::system::steadyNowNs(mContext)})
+        duration_cast<steady_clock::duration>(nanoseconds{mHost.system().steadyNowNs()})
     };
 }
 
 game::Status OfflineRenderBoundary::beginBinding() {
     auto receipts = std::make_shared<Receipts>();
-    mGuard        = game::client::sessionState(mContext).guard;
-    auto result   = game::render::beginOfflineRender(mContext, mGuard, mSettings);
+    mGuard        = mHost.clientSession().sessionState().guard;
+    auto result   = mHost.render().beginOfflineRender(mGuard, mSettings);
     if (game::isOk(result)) {
         mReceipts     = std::move(receipts);
         mRenderStatus = {true, false, false, mWidth, mHeight, {}};
@@ -78,7 +81,7 @@ game::Status OfflineRenderBoundary::beginBinding() {
 
 game::Status OfflineRenderBoundary::endBinding() {
     if (!mRenderStatus.open) return game::okStatus();
-    auto result = game::render::endOfflineRender(mContext);
+    auto result = mHost.render().endOfflineRender();
     if (game::isOk(result)) {
         mRenderStatus.open = false;
         mReceipts.reset();
@@ -124,8 +127,8 @@ bool OfflineRenderBoundary::open(
 ) {
     close();
     if (mClosing) return false;
-    auto const bits    = game::client::capabilityBits(mContext);
-    auto       surface = game::render::surfaceMetrics(mContext);
+    auto const bits    = mHost.clientSession().capabilityBits();
+    auto       surface = mHost.render().surfaceMetrics();
     auto       reject  = [this](std::string reason) {
         fault(OfflineRenderBoundaryError::CaptureUnavailable, std::move(reason));
         return false;
@@ -165,7 +168,7 @@ bool OfflineRenderBoundary::open(
     core::replay::ReplaySampleTime const startTime{startTick, 1};
     auto const cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, startTime);
     std::optional<keyframe::CameraRenderState> cameraViewpoint;
-    auto                                       camera = game::view::readRenderedCamera(mContext, mGuard);
+    auto                                       camera = mHost.camera().readRenderedCamera(mGuard);
     if (auto rendered = std::get_if<game::RenderedCamera>(&camera); rendered && rendered->pose.valid) {
         auto const& pose = rendered->pose;
         cameraViewpoint  = keyframe::CameraRenderState{
@@ -182,7 +185,7 @@ bool OfflineRenderBoundary::open(
     if (cameraSample) cameraViewpoint = cameraSample->state;
     mReplay.setExportCameraViewpoint(cameraViewpoint);
     if (!cameraSample && cameraViewpoint) {
-        log::debug(mContext, "Export camera timeline has no sample at the start tick; using the observer viewpoint");
+        log::debug(mHost.context(), "Export camera timeline has no sample at the start tick; using the observer viewpoint");
     }
     bool const keyframeTimelapse = keyframe::hasActiveTimelapseTrack(project);
     if (!mReplay.beginExportTimeline(static_cast<int>([&]() -> int64_t {
@@ -251,7 +254,7 @@ void OfflineRenderBoundary::close() {
         double const extraRenderMs = static_cast<double>(mExtraRenderMicros) / 1000.0;
         double const captureMs     = static_cast<double>(mCaptureMicros) / 1000.0;
         log::debug(
-            mContext,
+            mHost.context(),
             "Offline render frame profile: frames={}, extraRenders={} ({:.2f}/frame), chunkSettlePasses={}, "
             "chunkSettleMs={:.0f} ({:.2f}/frame), prepareMs={:.0f} ({:.2f}/frame), "
             "extraRenderMs={:.0f} ({:.2f}/frame), captureMs={:.0f} ({:.2f}/frame), "
@@ -444,7 +447,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
     }
 
     if (!mTickGateSuspendedForDimension
-        && (mReplay.isDimensionTransitionPending() || game::client::sessionState(mContext).guard != mGuard)) {
+        && (mReplay.isDimensionTransitionPending() || mHost.clientSession().sessionState().guard != mGuard)) {
         mState = mTimelineInitialized ? OfflineRenderBoundaryState::PreparingReplay
                                       : OfflineRenderBoundaryState::InitializingReplay;
         resetChunkSettleState();
@@ -464,7 +467,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         mInitialChunkSettleDone = false;
         setOfflineRenderActivityActive(false);
         log::debug(
-            mContext,
+            mHost.context(),
             "Offline replay tick gate suspended for a native dimension transition at replay tick {}",
             mReplay.appliedTick()
         );
@@ -484,7 +487,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
                 fault(OfflineRenderBoundaryError::ReplayUnavailable, error->reason);
                 return OfflineRenderStepResult::Failed;
             }
-            if (mReplay.isDimensionTransitionPending() || !game::client::sessionState(mContext).worldReady)
+            if (mReplay.isDimensionTransitionPending() || !mHost.clientSession().sessionState().worldReady)
                 return waiting(OfflineRenderWaitReason::DimensionTransition);
             if (auto result = beginBinding(); !game::isOk(result)) {
                 if (game::errorOf(result)->code == game::ErrorCode::Busy)
@@ -544,7 +547,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         }
         if (mTickGateSuspendedForDimension) {
             log::debug(
-                mContext,
+                mHost.context(),
                 "Offline replay tick gate resumed after the native dimension transition at replay tick {}",
                 mReplay.appliedTick()
             );
@@ -860,7 +863,7 @@ OfflineRenderBoundary::waiting(OfflineRenderWaitReason reason, OfflineRenderStep
     if (current - mLastFrameProgressAt >= interval && current - mLastProgressLogAt >= interval) {
         mLastProgressLogAt = current;
         log::warn(
-            mContext,
+            mHost.context(),
             "Offline export stalled: state={} waitReason={} frameIndex={} targetTick={} appliedTick={} "
             "timelineInit={} gateActive={} warmupRem={} warmupStable={} chunkSettleDone={} sceneReady={} "
             "armedCapture={} stepActive={} observerPending={} settled={}",
@@ -905,7 +908,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
             || now - mWarmupLastLoggedAt >= RenderWaitLogInterval)) {
         auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - mWarmupStartedAt);
         log::warn(
-            mContext,
+            mHost.context(),
             "Offline scene is not stable during warm-up (elapsedMs={}, frame={}, uiStable={}, remaining={}, "
             "stableFrames={}/{})",
             elapsed.count(),
@@ -1018,8 +1021,7 @@ OfflineRenderBoundary::Step OfflineRenderBoundary::render(ExportFramePlan const&
                 ticket.ptsDenominator,
                 mAlphaKey
             };
-            auto capture = game::render::requestFrameCapture(
-                mContext,
+            auto capture = mHost.render().requestFrameCapture(
                 mGuard,
                 request,
                 [queue = mReceipts](game::FrameCaptureReceipt result) {
@@ -1033,7 +1035,7 @@ OfflineRenderBoundary::Step OfflineRenderBoundary::render(ExportFramePlan const&
         sample->capture = mArmedCapture;
     }
     auto submitted =
-        game::render::renderSample(mContext, mGuard, *sample, [queue = mReceipts](game::RenderReceipt result) {
+        mHost.render().renderSample(mGuard, *sample, [queue = mReceipts](game::RenderReceipt result) {
             std::lock_guard lock(queue->mutex);
             queue->render = std::move(result);
         });
@@ -1180,7 +1182,7 @@ bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
     if (settled || hitCap || stalled) {
         if (!settled) {
             log::debug(
-                mContext,
+                mHost.context(),
                 "Offline render chunk settle ended before zero-streak (frame={}, passes={}, inFlight={}, "
                 "pendingSync={}, elapsedMs={}, stalled={})",
                 frame.ticket.frameIndex,

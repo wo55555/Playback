@@ -4,7 +4,7 @@
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriverTypes.h"
-#include "playback/game/caps/SessionCap.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/WorldTypes.h"
 
 #include <atomic>
@@ -41,6 +41,7 @@ public:
         int                   restoreTick{};
     };
 
+    explicit WorldSync(game::IPlatformHost& host);
     explicit WorldSync(game::Context& context);
     ~WorldSync();
     WorldSync(WorldSync const&)            = delete;
@@ -101,7 +102,7 @@ private:
     void                    clearDispatch();
     [[nodiscard]] TimePoint now() const;
 
-    game::Context&                    mContext;
+    game::IPlatformHost&              mHost;
     game::SimulationMode              mSimulation{};
     protocol::WorldConfigurationStore mConfig;
     int32_t                           mTargetDimension{};

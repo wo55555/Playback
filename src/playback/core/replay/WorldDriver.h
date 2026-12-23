@@ -13,6 +13,7 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/core/replay/WorldSync.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/game/caps/WorldTypes.h"
 #include <map>
@@ -34,6 +35,7 @@ namespace playback::core::replay {
 class WorldDriver final {
 public:
     // WorldDriver.cpp: archive and world lifetime.
+    explicit WorldDriver(game::IPlatformHost& host);
     explicit WorldDriver(game::Context& context);
     ~WorldDriver();
     WorldDriver(WorldDriver const&)            = delete;
@@ -41,8 +43,10 @@ public:
     WorldDriver(WorldDriver&&)                 = delete;
     WorldDriver& operator=(WorldDriver&&)      = delete;
 
-    [[nodiscard]] game::Context&           context() noexcept { return mContext; }
-    [[nodiscard]] game::Context const&     context() const noexcept { return mContext; }
+    [[nodiscard]] game::IPlatformHost&     host() noexcept { return mHost; }
+    [[nodiscard]] game::IPlatformHost const& host() const noexcept { return mHost; }
+    [[nodiscard]] game::Context&           context() noexcept { return mHost.context(); }
+    [[nodiscard]] game::Context const&     context() const noexcept { return mHost.context(); }
     [[nodiscard]] WorldSync&               sync() noexcept { return mSync; }
     [[nodiscard]] WorldSync const&         sync() const noexcept { return mSync; }
     [[nodiscard]] PacketStreamer&          streamer() noexcept { return mStreamer; }
@@ -200,7 +204,7 @@ private:
     [[nodiscard]] bool                shouldFreezeLevel() const noexcept;
     void                              syncLevelSimPause(bool freeze);
 
-    game::Context&                               mContext;
+    game::IPlatformHost&                         mHost;
     std::shared_ptr<EntityRenderPoseStore>       mEntityPoseStore{std::make_shared<EntityRenderPoseStore>()};
     WorldSync                                    mSync;
     PacketStreamer                               mStreamer;

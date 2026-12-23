@@ -15,6 +15,7 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/WorldDriver.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/game/caps/SessionCap.h"
@@ -51,6 +52,7 @@ struct ObserverRenderSnapshot {
 // Client ticks own replay advancement; updates service world lifecycle only.
 class Replayer final {
 public:
+    explicit Replayer(game::IPlatformHost& host);
     explicit Replayer(game::Context& context);
     ~Replayer();
 
@@ -69,8 +71,10 @@ public:
     void                                 enterLiveSession();
     void                                 exitLiveSession();
     void                                 notifyLiveWorldExited() noexcept;
-    [[nodiscard]] game::Context&         context() noexcept { return mContext; }
-    [[nodiscard]] game::Context const&   context() const noexcept { return mContext; }
+    [[nodiscard]] game::IPlatformHost&       host() noexcept { return mHost; }
+    [[nodiscard]] game::IPlatformHost const& host() const noexcept { return mHost; }
+    [[nodiscard]] game::Context&         context() noexcept { return mHost.context(); }
+    [[nodiscard]] game::Context const&   context() const noexcept { return mHost.context(); }
     void                                 onTick(game::TickSample const& sample);
     void                                 onPacket(game::PacketView const& packet);
     [[nodiscard]] bool                   observerSyncPending() const noexcept;
@@ -267,7 +271,7 @@ private:
     void               finishClientTickSeek();
     [[nodiscard]] bool tryRedirectClientTickSeek(bool duringChunkInjection);
 
-    game::Context&                    mContext;
+    game::IPlatformHost&              mHost;
     WorldDriver                       mDriver;
     std::optional<game::Presentation> mPreExportPresentation;
     bool                              mShuttingDown{};

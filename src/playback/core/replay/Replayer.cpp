@@ -137,7 +137,7 @@ struct SpawnAndCameraSeed {
 }
 
 [[nodiscard]] std::optional<ReplayArchiveContext> readArchiveContext(
-    game::Context&               mContext,
+    game::Context&               gameContext,
     ReplayArchiveDispatch&       dispatch,
     std::filesystem::path const& filePath,
     ReplayWorldSpec*             spec = nullptr
@@ -150,7 +150,7 @@ struct SpawnAndCameraSeed {
         auto const index = io::packs::parseEmbeddedPackIndex(entry.data);
         if (!index) {
             log::warn(
-                mContext,
+                gameContext,
                 std::format("Replayer: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath))
             );
             return std::nullopt;
@@ -158,7 +158,7 @@ struct SpawnAndCameraSeed {
         hasEmbeddedPacks = !index->folders.empty();
     } else if (entry.status != playback::io::ZipEntryReadStatus::NotFound) {
         log::warn(
-            mContext,
+            gameContext,
             std::format(
                 "Replayer: cannot read resource_packs/index.json in {}: {}",
                 util::pathToUtf8(filePath),
@@ -307,7 +307,9 @@ void publishCameraFeedback(WorldDriver& driver, CameraMode mode, bool followingR
 
 } // namespace
 
-Replayer::Replayer(game::Context& context) : mContext(context), mDriver(context), mLegacyLoader(loadLegacyReplay) {}
+Replayer::Replayer(game::Context& context) : Replayer(game::host(context)) {}
+
+Replayer::Replayer(game::IPlatformHost& host) : mHost(host), mDriver(mHost), mLegacyLoader(loadLegacyReplay) {}
 
 ReplaySessionCapabilities Replayer::capabilities() const noexcept { return mDriver.capabilities(); }
 
@@ -406,7 +408,7 @@ game::Status Replayer::shutdown() {
     if (mDriver.sync().phase() != WorldSync::Phase::Idle || observerSyncPending() || !audio::preview::reset()) {
         return game::makeError(game::ErrorCode::Busy, {}, "Replayer::shutdown", "Waiting for replay cleanup");
     }
-    if (auto result = game::view::setInputAuthority(mContext, {}); !game::isOk(result)) return result;
+    if (auto result = mHost.camera().setInputAuthority({}); !game::isOk(result)) return result;
     mShutdownComplete = true;
     return game::okStatus();
 }
@@ -479,13 +481,13 @@ void Replayer::setLegacyReplayLoader(LegacyReplayLoaderFn fn) {
 void Replayer::sweepOrphanWorldsIfIdle() { mDriver.sync().sweepOrphanWorldsIfIdle(); }
 
 bool Replayer::requireClientTick() const {
-    auto const caps = game::client::capabilities(mContext);
+    auto const caps = mHost.clientSession().capabilities();
     if (caps.clientTick.available) return true;
     log::error(
-        mContext,
+        mHost.context(),
         std::format(
             "Replayer: version={} primitive=clientTick reason={}",
-            game::system::gameVersion(mContext),
+            mHost.system().gameVersion(),
             caps.clientTick.reason.empty() ? "clientTick capability unavailable" : caps.clientTick.reason
         )
     );
@@ -506,8 +508,8 @@ void Replayer::enterLiveSession() {
     }
     LivePose const                   livePose     = capturedView(mDriver);
     std::vector<WorldEntitySnapshot> liveEntities = mDriver.queryWorldEntities();
-    std::string const                gameVer      = game::system::gameVersion(mContext);
-    int const                        protoVer     = game::system::protocolVersion(mContext);
+    std::string const                gameVer      = mHost.system().gameVersion();
+    int const                        protoVer     = mHost.system().protocolVersion();
 
     if (!mActive.load(std::memory_order_acquire)) {
         mDispatch->close();
@@ -615,8 +617,8 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         legacyLoader = mLegacyLoader;
     }
 
-    std::string const runtimeGameVer  = game::system::gameVersion(mContext);
-    int const         runtimeProtoVer = game::system::protocolVersion(mContext);
+    std::string const runtimeGameVer  = mHost.system().gameVersion();
+    int const         runtimeProtoVer = mHost.system().protocolVersion();
 
     auto staged                    = std::make_unique<ReplayArchiveDispatch>();
     staged->mPoseHistory.recording = true;
@@ -667,7 +669,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
 
     bool hasServerPacks = false;
     if (archiveOpened) {
-        auto const archiveCtx = readArchiveContext(mContext, *staged, filePath, &spec);
+        auto const archiveCtx = readArchiveContext(mHost.context(), *staged, filePath, &spec);
         if (!archiveCtx || !mDriver.onArchiveOpened(*archiveCtx, &archiveErr)) return false;
         hasServerPacks = archiveCtx->hasServerResourcePacks;
     }
@@ -675,7 +677,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
     if (!archiveOpened) {
         if (!legacyLoader || !isLegacyReplayArchive(filePath)) {
             log::warn(
-                mContext,
+                mHost.context(),
                 std::format(
                     "Replayer: failed to open archive {}: {}",
                     util::pathToUtf8(filePath),
@@ -688,7 +690,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         std::string legacyErr;
         if (!legacyLoader(filePath, legacyData, legacyErr, runtimeGameVer, runtimeProtoVer)) {
             log::warn(
-                mContext,
+                mHost.context(),
                 std::format(
                     "Replayer: failed to load replay {}: {}",
                     util::pathToUtf8(filePath),
@@ -725,7 +727,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
     }
 
     bool const disablePacks =
-        hasServerPacks && configuration::PreferencesStore(mContext).loadReplayPreferences().disableServerResourcePacks;
+        hasServerPacks && configuration::PreferencesStore(mHost).loadReplayPreferences().disableServerResourcePacks;
     if (archiveOpened && hasServerPacks && !disablePacks) {
         spec.replayFile = filePath;
     }
@@ -733,7 +735,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
     std::string worldErr;
     if (!mDriver.enterReplayWorld(spec, &worldErr)) {
         log::warn(
-            mContext,
+            mHost.context(),
             std::format(
                 "Replayer: enterReplayWorld failed for {}: {}",
                 util::pathToUtf8(filePath),
@@ -748,7 +750,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
     }
 
     mDispatch = std::move(staged);
-    onSessionChanged(game::client::sessionState(mContext));
+    onSessionChanged(mHost.clientSession().sessionState());
     publishDispatch(true);
     {
         std::lock_guard lock(mMutex);
@@ -859,8 +861,8 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
         return mDriver.sync().schedulePendingReload(targetPath, clampedTick);
     }
 
-    std::string const runtimeGameVer  = game::system::gameVersion(mContext);
-    int const         runtimeProtoVer = game::system::protocolVersion(mContext);
+    std::string const runtimeGameVer  = mHost.system().gameVersion();
+    int const         runtimeProtoVer = mHost.system().protocolVersion();
 
     if (wasPacketReplay) {
         auto staged                    = std::make_unique<ReplayArchiveDispatch>();
@@ -868,7 +870,7 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
         std::string openErr;
         if (!staged->open(targetPath, runtimeGameVer, runtimeProtoVer, &openErr) || !staged->isOpen()) {
             log::warn(
-                mContext,
+                mHost.context(),
                 std::format("Replayer: archive reload failed for {}: {}", util::pathToUtf8(targetPath), openErr)
             );
             return false;
@@ -876,11 +878,11 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
 
         int const  totalTicks  = std::max(1, staged->schedule().totalTicks());
         int const  clampedTick = std::clamp(restoreTick, 0, std::max(0, totalTicks));
-        auto const archiveCtx  = readArchiveContext(mContext, *staged, targetPath);
+        auto const archiveCtx  = readArchiveContext(mHost.context(), *staged, targetPath);
         if (!archiveCtx) return false;
         bool const hasServerPacks = archiveCtx->hasServerResourcePacks;
         bool const disablePacks =
-            configuration::PreferencesStore(mContext).loadReplayPreferences().disableServerResourcePacks;
+            configuration::PreferencesStore(mHost).loadReplayPreferences().disableServerResourcePacks;
         auto const packPath = hasServerPacks && !disablePacks ? targetPath : std::filesystem::path{};
         if (!mDriver.onArchiveOpened(*archiveCtx, &openErr)
             || !mDriver.sync().reloadReplayResourcePacks(packPath, &openErr)) {
@@ -920,7 +922,7 @@ bool Replayer::requestReloadCurrentReplay(int restoreTick) {
     std::string      err;
     if (!legacyLoader(targetPath, reloaded, err, runtimeGameVer, runtimeProtoVer)) {
         log::warn(
-            mContext,
+            mHost.context(),
             std::format(
                 "Replayer: reload failed for {}: {}",
                 util::pathToUtf8(targetPath),
@@ -1081,7 +1083,7 @@ void Replayer::onClientUpdate(game::ClientUpdateSample const&) {
             int const       restore = std::clamp(reload->restoreTick, 0, std::max(0, mClock.totalTicks()));
             queueArchiveSeekLocked(restore, true, false);
         } else {
-            log::error(mContext, "Failed to restart replay after world cleanup");
+            log::error(mHost.context(), "Failed to restart replay after world cleanup");
         }
     }
     (void)checkWorldLifecycleOwned(mDriver.worldState());
@@ -1403,7 +1405,7 @@ std::string Replayer::recordedGameVersion() const {
     if (!mRecordedGameVersion.empty()) {
         return mRecordedGameVersion;
     }
-    return game::system::gameVersion(mContext);
+    return mHost.system().gameVersion();
 }
 
 format::ReplayCompatibilityReport Replayer::compatibilityReport() const {
@@ -1439,7 +1441,7 @@ std::optional<keyframe::CameraRenderState> Replayer::parkPausedPreviewLocked() {
 
 void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float frozenPartial) {
     // Publish the frame before freezing the level. The next owned tick moves the observer.
-    auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? game::client::sessionState(mContext).guard
+    auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? mHost.clientSession().sessionState().guard
                                                                           : mDriver.sync().activeGuard();
     auto next = mDriver.presentation();
     next.camera = {game::CameraMode::Override,
@@ -1451,7 +1453,7 @@ void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float 
     next.visibility.firstPersonHandsVisible = true;
     next.environment.partialTickOverride    = frozenPartial;
     auto const status = present(guard, next);
-    if (auto error = game::errorOf(status)) log::warn(mContext, "Failed to publish paused camera: {}", error->reason);
+    if (auto error = game::errorOf(status)) log::warn(mHost.context(), "Failed to publish paused camera: {}", error->reason);
 }
 
 bool Replayer::setPaused(bool paused) {
@@ -2086,12 +2088,12 @@ void Replayer::endExportTimelineOwned() {
 
 void Replayer::restorePresentationOwned() {
     if (!mPreExportPresentation) return;
-    auto const guard  = mLiveSessionAtomic.load(std::memory_order_acquire) ? game::client::sessionState(mContext).guard
+    auto const guard  = mLiveSessionAtomic.load(std::memory_order_acquire) ? mHost.clientSession().sessionState().guard
                                                                            : mDriver.sync().activeGuard();
     auto       result = present(guard, *mPreExportPresentation);
     if (auto error = game::errorOf(result)) {
         if (error->code == game::ErrorCode::Busy || mDriver.sync().isDimensionTransitionPending()) return;
-        log::warn(mContext, "Failed to restore pre-export presentation: {}", error->reason);
+        log::warn(mHost.context(), "Failed to restore pre-export presentation: {}", error->reason);
     }
     mPreExportPresentation.reset();
 }

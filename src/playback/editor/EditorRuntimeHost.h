@@ -1,8 +1,7 @@
 #pragma once
 
 #include "playback/configuration/PreferencesStore.h"
-#include "playback/game/System.h"
-#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/PlatformHost.h"
 
 #include <atomic>
 #include <memory>
@@ -26,6 +25,9 @@ namespace recording { class RecordingViewModel; }
 namespace playback::editor {
 class EditorRuntimeHost final {
 public:
+    EditorRuntimeHost(
+        game::IPlatformHost&, core::recording::Recorder&, core::replay::Replayer&, exporting::ExportSession&
+    );
     EditorRuntimeHost(game::Context&, core::recording::Recorder&, core::replay::Replayer&, exporting::ExportSession&);
     ~EditorRuntimeHost();
     EditorRuntimeHost(EditorRuntimeHost const&) = delete;
@@ -39,7 +41,7 @@ public:
     void flushProject();
 
 private:
-    game::Context& mContext;
+    game::IPlatformHost& mHost;
     core::recording::Recorder& mRecorder;
     core::replay::Replayer& mReplayer;
     exporting::ExportSession& mExport;

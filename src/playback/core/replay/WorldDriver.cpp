@@ -38,24 +38,27 @@ void addDrops(uint32_t& total, std::size_t count) {
 
 } // namespace
 
-WorldDriver::WorldDriver(game::Context& context) : mContext(context), mSync(context), mStreamer(context) {
-    game::world::setEntityPoseSampler(mContext, EntityPoseSampler{mEntityPoseStore});
+WorldDriver::WorldDriver(game::Context& context) : WorldDriver(game::host(context)) {}
+
+WorldDriver::WorldDriver(game::IPlatformHost& host)
+: mHost(host), mSync(mHost), mStreamer(mHost) {
+    mHost.actors().setEntityPoseSampler(EntityPoseSampler{mEntityPoseStore});
 }
 
 WorldDriver::~WorldDriver() {
-    game::world::setEntityPoseSampler(mContext, {});
+    mHost.actors().setEntityPoseSampler({});
     releaseSession();
     if (mSync.phase() == WorldSync::Phase::Launching || hasJoinedReplayWorld()) mSync.leaveReplayWorld();
 }
 
 void WorldDriver::report(game::Status const& status) const {
     if (auto const* error = game::errorOf(status)) {
-        log::warn(mContext, error->primitive + ": " + error->reason);
+        log::warn(mHost.context(), error->primitive + ": " + error->reason);
     }
 }
 
 ReplayCapabilities WorldDriver::capabilities() const noexcept {
-    auto const bits = game::client::capabilityBits(mContext);
+    auto const bits = mHost.clientSession().capabilityBits();
     return {
         .supportsLiveWorld        = bits.has(game::CapBit::WorldLaunch),
         .supportsSeekFreeze       = bits.has(game::CapBit::SeekFreeze),
@@ -79,7 +82,7 @@ ReplayCapabilities WorldDriver::capabilities() const noexcept {
 ReplayWorldState WorldDriver::worldState() const {
     auto state = mSync.worldState();
     if (mLiveSession) {
-        auto const session = game::client::sessionState(mContext);
+        auto const session = mHost.clientSession().sessionState();
         state.active = state.joined = session.inWorld;
         state.ready                 = session.inWorld && session.worldReady;
     }
@@ -92,14 +95,14 @@ ReplayWorldState WorldDriver::worldState() const {
 bool WorldDriver::hasJoinedReplayWorld() const noexcept { return mSync.hasJoinedReplayWorld(); }
 
 game::WorldGuard WorldDriver::activeGuard() const {
-    return mLiveSession ? game::client::sessionState(mContext).guard : mSync.activeGuard();
+    return mLiveSession ? mHost.clientSession().sessionState().guard : mSync.activeGuard();
 }
 
 void WorldDriver::resetWorldLifecycle() {
     mEntityPoseStore->clear();
     releaseSession();
     mRecordedWorldDefaultGameType = 0;
-    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
+    mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
     mSync.reset();
     mSessionFailed = false;
 }
@@ -119,7 +122,7 @@ bool WorldDriver::onArchiveOpened(ReplayArchiveContext const& archive, std::stri
     mDroppedPackets = mDroppedFrames = mDroppedBlocks = mDroppedItems = 0;
     mEnvironment.reset();
     mRecordedWorldDefaultGameType = 0;
-    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
+    mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
     for (auto const& packet : archive.initialConfigPackets) {
         if (packet.packetId != protocol::PacketIds::StartGame) continue;
         observeStartGameType(packet.payload);
@@ -172,12 +175,12 @@ void WorldDriver::releaseSession() {
     invalidateEntityVisibility();
     resetEnvironment();
     mRecordedWorldDefaultGameType = 0;
-    game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
+    mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
 
     mStreamer.endExternalStream();
     mScoreboardTracker.clear();
     setAudioListenerSample({});
-    report(game::audio::setMasterGain(mContext, std::nullopt));
+    report(mHost.audio().setMasterGain(std::nullopt));
     if (std::exchange(mModSessionActive, false)) {
         integration::ModDataRegistry::instance().endReplaySession();
         integration::clearCompatReplayClock();
@@ -228,7 +231,7 @@ bool WorldDriver::beginClientTick() {
     auto guard = activeGuard();
     if (mTerrainGuard != game::WorldGuard{} && guard != mTerrainGuard) cancelTerrain();
     if (mObserverGuard == guard && !mObserver->hasPending() && mPresentation.camera.pose) {
-        auto sample = game::world::sampleWorld(mContext, guard);
+        auto sample = mHost.terrain().sampleWorld(guard);
         if (auto world = std::get_if<game::WorldSample>(&sample); world && world->observerFeet)
             (void)mObserver->verifyNoSnapback(*world->observerFeet);
     }
@@ -278,7 +281,7 @@ SnapshotPrepareResult WorldDriver::prepareSnapshot(int32_t, format::PlaybackSnap
 }
 
 bool WorldDriver::nativeChunksAvailable() const noexcept {
-    return mStreamer.hasActiveStream() && game::client::capabilityBits(mContext).has(game::CapBit::ChunkInjection);
+    return mStreamer.hasActiveStream() && mHost.clientSession().capabilityBits().has(game::CapBit::ChunkInjection);
 }
 
 void WorldDriver::cancelTerrain() {
@@ -287,7 +290,7 @@ void WorldDriver::cancelTerrain() {
     mTerrainGuard = {};
     mChunks.cancel();
     mSnapshotTerrain.clear();
-    for (auto const& [key, lease] : pins) report(game::world::releaseColumn(mContext, lease));
+    for (auto const& [key, lease] : pins) report(mHost.terrain().releaseColumn(lease));
 }
 
 bool WorldDriver::enqueueTerrain(std::vector<ChunkPacket> packets) {
@@ -309,55 +312,55 @@ ChunkDispatchHooks WorldDriver::chunkHooks(game::WorldGuard guard) {
     hooks.isColumnReady = [this, guard, current](int32_t dim, int32_t x, int32_t z) {
         if (dim != guard.dimensionId || !current()) throw std::runtime_error("Stale terrain guard");
         game::ColumnKey key{x, z};
-        auto            state = game::world::readColumnState(mContext, guard, key);
+        auto            state = mHost.terrain().readColumnState(guard, key);
         if (auto e = game::errorOf(state)) {
             if (e->code == game::ErrorCode::Busy) return false;
-            log::error(mContext, e->reason);
+            log::error(mHost.context(), e->reason);
             throw std::runtime_error(e->reason);
         }
         if (!current() || !std::get<0>(state).ready()) return false;
         if (mPins.contains(key)) return true;
-        auto lease = game::world::retainColumn(mContext, guard, key);
+        auto lease = mHost.terrain().retainColumn(guard, key);
         if (auto e = game::errorOf(lease)) {
             if (e->code == game::ErrorCode::Busy) return false;
-            log::error(mContext, e->reason);
+            log::error(mHost.context(), e->reason);
             throw std::runtime_error(e->reason);
         }
         auto const pin = std::get<0>(lease);
         if (!current() || pin.guard != guard || pin.key != key) {
-            report(game::world::releaseColumn(mContext, pin));
+            report(mHost.terrain().releaseColumn(pin));
             throw std::runtime_error("Stale terrain lease");
         }
         try {
-            if (!mPins.emplace(key, pin).second) report(game::world::releaseColumn(mContext, pin));
+            if (!mPins.emplace(key, pin).second) report(mHost.terrain().releaseColumn(pin));
         } catch (...) {
-            report(game::world::releaseColumn(mContext, pin));
+            report(mHost.terrain().releaseColumn(pin));
             throw;
         }
         return true;
     };
     hooks.dispatchPacket = [this, guard, current](uint16_t id, std::string_view bytes) {
         if (!current() || id != protocol::PacketIds::FullChunkData) return false;
-        auto status = game::world::applyLevelChunk(mContext, guard, bytes);
+        auto status = mHost.terrain().applyLevelChunk(guard, bytes);
         if (!game::isOk(status)) report(status);
         return game::isOk(status);
     };
     hooks.applySubChunk = [this, guard, current](std::string_view bytes) {
         if (!current()) return false;
-        auto status = game::world::applySubChunk(mContext, guard, bytes);
+        auto status = mHost.terrain().applySubChunk(guard, bytes);
         if (!game::isOk(status)) report(status);
         return game::isOk(status);
     };
     hooks.notifySubChunkLoaded = [this, guard, current](int32_t dim, int32_t x, int32_t z, int8_t y) {
         if (!current() || dim != guard.dimensionId) return false;
-        auto status = game::world::notifySubChunkLoaded(mContext, guard, {x, z}, y);
+        auto status = mHost.terrain().notifySubChunkLoaded(guard, {x, z}, y);
         if (!game::isOk(status)) report(status);
         return game::isOk(status);
     };
     hooks.markChunkDirty = [this, guard, current](int32_t dim, int32_t x, int32_t z) {
         game::ColumnKey key{x, z};
         if (!current() || dim != guard.dimensionId) return false;
-        auto dirtyStatus = game::world::markChunkDirty(mContext, guard, key);
+        auto dirtyStatus = mHost.terrain().markChunkDirty(guard, key);
         if (!game::isOk(dirtyStatus)) {
             report(dirtyStatus);
             return false;
@@ -365,7 +368,7 @@ ChunkDispatchHooks WorldDriver::chunkHooks(game::WorldGuard guard) {
         if (!current()) return false;
         auto pin = mPins.extract(key);
         if (pin.empty()) return false;
-        auto status = game::world::releaseColumn(mContext, pin.mapped());
+        auto status = mHost.terrain().releaseColumn(pin.mapped());
         if (!game::isOk(status)) report(status);
         return game::isOk(status);
     };
@@ -386,7 +389,7 @@ ChunkDrainStatus WorldDriver::drainPendingInjection(std::optional<WorldSync::Tim
             cancelTerrain();
             return ChunkDrainStatus::Failed;
         }
-        auto                   now = game::system::steadyNowNs(mContext);
+        auto                   now = mHost.system().steadyNowNs();
         std::optional<int64_t> ns;
         if (deadline)
             ns =
@@ -512,7 +515,7 @@ void WorldDriver::beforeSeekCatchUpTick(int currentTick, int targetTick, bool ex
     if (bulkCatchUp || !isInSeekParticleWindow(currentTick, targetTick, exportSeek)) {
         mSeekParticlesStale = true;
     } else if (std::exchange(mSeekParticlesStale, false)) {
-        report(game::view::clearParticles(mContext, activeGuard()));
+        report(mHost.camera().clearParticles(activeGuard()));
     }
 }
 
@@ -537,8 +540,8 @@ void WorldDriver::afterReplayTickAdvanced(bool bulkCatchUp) {
 }
 
 void WorldDriver::holdItemUseBetweenTicks() {
-    if (game::client::capabilityBits(mContext).has(game::CapBit::ObserverSkinHud))
-        report(game::world::holdItemUseBetweenTicks(mContext, activeGuard()));
+    if (mHost.clientSession().capabilityBits().has(game::CapBit::ObserverSkinHud))
+        report(mHost.actors().holdItemUseBetweenTicks(activeGuard()));
 }
 
 bool WorldDriver::shouldFreezeLevel() const noexcept {
@@ -585,7 +588,7 @@ void WorldDriver::onSeekRequested(int targetTick, bool exportSeek, bool forceSna
 }
 
 void WorldDriver::onSeekFinished(int landedTick, bool resumeAfterSeek) {
-    if (mSeekParticlesStale || mSeekIsExport) report(game::view::clearParticles(mContext, activeGuard()));
+    if (mSeekParticlesStale || mSeekIsExport) report(mHost.camera().clearParticles(activeGuard()));
     resetSeekState();
     mSeekDrainActive = mInSnapshot || !isReplaySettled();
     mCurrentTick     = landedTick;
@@ -620,7 +623,7 @@ void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& 
     mTerrainGuard = activeGuard();
     resetNativeFollowPresentation();
     invalidateEntityVisibility();
-    report(game::view::clearParticles(mContext, activeGuard()));
+    report(mHost.camera().clearParticles(activeGuard()));
     if (mModSessionActive) integration::ModDataRegistry::instance().resetReplayChannels();
     mEnvironment.restoreInitialDaylightCycle();
     mStreamer.beginExternalSnapshot(0, ctx);
@@ -663,7 +666,7 @@ void WorldDriver::observeStartGameType(std::string_view payload) {
     auto const start = protocol::parseStartGameIdentity(payload);
     if (start && protocol::isExplicitPlayerGameType(start->gameType)) {
         mRecordedWorldDefaultGameType = start->gameType;
-        game::world::setReplayDefaultGameType(mContext, mRecordedWorldDefaultGameType);
+        mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
     }
 }
 
@@ -718,7 +721,7 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
         if (mCrossVersionMode && packetId == FullChunkData) {
             adapted = protocol::adaptLevelChunkClientBiomeUpdate(
                 payload,
-                protocol::isGameVersionAtLeast(game::system::gameVersion(mContext), 60)
+                protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60)
             );
         }
         std::vector<ChunkPacket> batch;
@@ -773,7 +776,7 @@ bool WorldDriver::supplyTerrainChunks(format::PersistentChunkColumn const& colum
     if (encoded.levelChunkPayload.empty()) return false;
     if (auto adapted = protocol::adaptLevelChunkClientBiomeUpdate(
             encoded.levelChunkPayload,
-            protocol::isGameVersionAtLeast(game::system::gameVersion(mContext), 60)
+            protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60)
         ))
         encoded.levelChunkPayload = std::move(*adapted);
     std::vector<ChunkPacket> packets;
@@ -795,7 +798,7 @@ void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates con
     auto const guard = activeGuard();
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
         || (batch.dimensionId >= 0 && batch.dimensionId != guard.dimensionId)
-        || !game::client::capabilityBits(mContext).has(game::CapBit::PersistentBlocks)) {
+        || !mHost.clientSession().capabilityBits().has(game::CapBit::PersistentBlocks)) {
         addDrops(mDroppedBlocks, batch.entries.size());
         return;
     }
@@ -809,7 +812,7 @@ void WorldDriver::applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry 
 void WorldDriver::applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) {
     if (!mCrossVersionMode) return;
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
-        || !game::client::capabilityBits(mContext).has(game::CapBit::PersistentItems)) {
+        || !mHost.clientSession().capabilityBits().has(game::CapBit::PersistentItems)) {
         addDrops(mDroppedItems, 1);
         return;
     }
@@ -826,12 +829,12 @@ void WorldDriver::flushPendingPersistentOps() {
     auto const ops = std::exchange(mPendingPersistentOps, {});
     for (auto const& op : ops) {
         if (auto const* blocks = std::get_if<std::vector<format::PersistentBlockUpdateEntry>>(&op.data)) {
-            auto const status = game::world::applyPersistentBlockUpdates(mContext, op.guard, *blocks);
+            auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, *blocks);
             if (!game::isOk(status)) addDrops(mDroppedBlocks, blocks->size());
             report(status);
         } else {
             auto const& item   = std::get<format::PersistentItemUpdateEntry>(op.data);
-            auto const  status = game::world::applyPersistentItemUpdate(mContext, op.guard, item);
+            auto const  status = mHost.persistentWorld().applyPersistentItemUpdate(op.guard, item);
             if (!game::isOk(status)) addDrops(mDroppedItems, 1);
             report(status);
         }
@@ -845,14 +848,14 @@ void WorldDriver::onEntityRemoved(int64_t actorUniqueId) { mEntityPoseStore->rem
 void WorldDriver::applyEntityMoves(std::span<format::EntityMoveSample const> moves) {
     if (moves.empty() || shouldInterruptCurrentTick()) return;
     for (auto const& s : moves) mEntityPoseStore->recordSample(s);
-    if (!game::client::capabilityBits(mContext).has(game::CapBit::EntityInterpolation) || mStreamer.hasPendingWork()) {
+    if (!mHost.clientSession().capabilityBits().has(game::CapBit::EntityInterpolation) || mStreamer.hasPendingWork()) {
         mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
         return;
     }
     auto const guard = activeGuard();
     while (!moves.empty()) {
         auto const& s      = moves.front();
-        auto        status = game::world::applyEntityMoveSample(mContext, guard, s);
+        auto        status = mHost.actors().applyEntityMoveSample(guard, s);
 
 
         if (!game::isOk(status)) {
@@ -869,8 +872,8 @@ void WorldDriver::setAudioListenerSample(AudioListenerSample const& sample) {
         std::lock_guard lock(mAudioListenerMutex);
         mAudioListenerSample = sample;
     }
-    auto const result = game::audio::setListener(
-        mContext, {sample.x, sample.y, sample.z, sample.valid, sample.followingRecorder}
+    auto const result = mHost.audio().setListener(
+        {sample.x, sample.y, sample.z, sample.valid, sample.followingRecorder}
     );
     if (game::isOk(result)) return;
 
@@ -898,7 +901,7 @@ void WorldDriver::dispatchMemorySound(ReplayMemorySoundEvent const& event) {
         std::lock_guard lock(mAudioListenerMutex);
         listener = mAudioListenerSample;
     }
-    bool const spatial = event.is3D && game::client::capabilityBits(mContext).has(game::CapBit::NativeSpatialAudio);
+    bool const spatial = event.is3D && mHost.clientSession().capabilityBits().has(game::CapBit::NativeSpatialAudio);
     bool const valid =
         listener.valid && std::isfinite(listener.x) && std::isfinite(listener.y) && std::isfinite(listener.z);
     bool const firstPerson = !event.is3D && mFollowingRecorderFirstPerson && (!valid || listener.followingRecorder);
@@ -933,8 +936,7 @@ void WorldDriver::dispatchMemorySound(ReplayMemorySoundEvent const& event) {
         resolveMemorySoundEffectiveVolume(volume, firstPerson, spatial, event.minDistance, event.maxDistance, distance);
     if (!effective) return;
     report(
-        game::audio::playMemorySound(
-            mContext,
+        mHost.audio().playMemorySound(
             {event.soundName,
              event.contentHash,
              event.is3D,
@@ -965,18 +967,18 @@ void WorldDriver::dispatchModRecord(ReplayModRecordEvent const& event) {
 }
 
 std::vector<WorldEntitySnapshot> WorldDriver::queryWorldEntities() const {
-    auto const session = game::client::sessionState(mContext);
+    auto const session = mHost.clientSession().sessionState();
     if (!session.inWorld) return {};
     bool const replay = hasJoinedReplayWorld();
     auto const guard  = replay ? activeGuard() : session.guard;
-    auto const result = game::world::enumerateActors(mContext, guard);
+    auto const result = mHost.actors().enumerateActors(guard);
     if (!game::isOk(result)) return {};
     auto const&                      actors = std::get<0>(result);
     auto const                       pose   = readLivePose();
     std::vector<WorldEntitySnapshot> entities;
     entities.reserve(actors.size());
     for (auto const& key : actors) {
-        auto sample = game::world::readActorState(mContext, guard, key, game::ActorDetail::Pose);
+        auto sample = mHost.actors().readActorState(guard, key, game::ActorDetail::Pose);
         if (!game::isOk(sample) || !std::get<0>(sample)) continue;
         auto const& actor = *std::get<0>(sample);
         if (actor.dimensionId != guard.dimensionId) continue;

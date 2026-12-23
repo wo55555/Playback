@@ -5,7 +5,7 @@
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/WorldDriverTypes.h"
-#include "playback/game/System.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/keyframe/CameraRenderState.h"
 
 #include <atomic>
@@ -77,6 +77,7 @@ public:
         std::vector<protocol::SubChunkCoord> subChunkCoords{};
     };
 
+    explicit PacketStreamer(game::IPlatformHost& host);
     explicit PacketStreamer(game::Context& context);
     ~PacketStreamer();
 
@@ -213,7 +214,7 @@ private:
         bool                                      snapTeleport
     );
 
-    game::Context&                         mContext;
+    game::IPlatformHost&                   mHost;
     ReplayConfigPacketFilter               mConfigFilter;
     bool                                   mCrossVersionMode{false};
     bool                                   mIncludeClientBiomeUpdate{false};

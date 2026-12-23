@@ -83,12 +83,20 @@ EditorRuntimeHost::EditorRuntimeHost(
     core::replay::Replayer& replayer,
     exporting::ExportSession& exportSession
 )
-: mContext(context), mRecorder(recorder), mReplayer(replayer), mExport(exportSession), mPreferences(context),
+: EditorRuntimeHost(game::host(context), recorder, replayer, exportSession) {}
+
+EditorRuntimeHost::EditorRuntimeHost(
+    game::IPlatformHost& host,
+    core::recording::Recorder& recorder,
+    core::replay::Replayer& replayer,
+    exporting::ExportSession& exportSession
+)
+: mHost(host), mRecorder(recorder), mReplayer(replayer), mExport(exportSession), mPreferences(mHost),
   mEditorContext(std::make_unique<state::EditorContext>(mReplayer)),
   mController(std::make_unique<state::EditorController>(*mEditorContext, mReplayer, mExport)),
   mRecordingVm(std::make_unique<state::recording::RecordingViewModel>(&mRecorder)),
   mBrowserVm(std::make_unique<state::browser::ReplayBrowserViewModel>()),
-  mEditorVm(std::make_unique<state::editor::EditorViewModel>(&mPreferences, &mContext)),
+  mEditorVm(std::make_unique<state::editor::EditorViewModel>(&mPreferences, mHost)),
   mBrowserScreen(std::make_unique<screen::select_replay::SelectReplayScreen>()),
   mEditorRootView(std::make_unique<ui::EditorRootView>()) {
     auto submit = [ctx = mEditorContext.get()](state::EditorAction action) { ctx->submit(std::move(action)); };
@@ -111,7 +119,7 @@ void EditorRuntimeHost::onCapabilitiesChanged(game::CapabilitySnapshot const& ca
     // WorldCapture checks async archive export independently of offline video rendering.
     mVideoExportReady = caps.offlineRender.available && caps.frameCapture.available && caps.exportClock.available;
     if (!mVideoExportReady && mExport.isExportActive()) {
-        log::warn(mContext, "Cancelling export after loss of render capabilities");
+        log::warn(mHost.context(), "Cancelling export after loss of render capabilities");
         mExport.cancelExport();
     }
 }

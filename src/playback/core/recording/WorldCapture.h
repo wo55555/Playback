@@ -6,6 +6,7 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/SessionCap.h"
 #include "playback/game/caps/WorldTypes.h"
@@ -33,7 +34,11 @@ namespace playback::core::recording {
 class WorldCapture final {
 public:
     using CapabilityReader = std::function<game::CapabilitySnapshot(game::Context&)>;
+    explicit WorldCapture(game::IPlatformHost& host, CapabilityReader readCapabilities = {});
     explicit WorldCapture(game::Context& context, CapabilityReader readCapabilities = {});
+
+    [[nodiscard]] game::IPlatformHost& host() noexcept { return mHost; }
+    [[nodiscard]] game::Context& context() noexcept { return mHost.context(); }
 
     [[nodiscard]] RecordingCapabilities        capabilities() const noexcept;
     [[nodiscard]] static RecordingCapabilities capabilitiesFrom(game::CapabilitySnapshot const& snapshot) noexcept;
@@ -133,7 +138,7 @@ private:
         std::vector<std::string>&,
         game::SessionState const&
     );
-    game::Context&                               mContext;
+    game::IPlatformHost&                         mHost;
     CapabilityReader                             mReadCapabilities;
     SnapshotStepper                              mSnapshots;
     TerrainReconstruction                        mTerrain;

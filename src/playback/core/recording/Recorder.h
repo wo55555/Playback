@@ -10,6 +10,7 @@
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/WorldCapture.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/game/caps/RenderAudioCap.h"
 #include "playback/game/caps/SessionCap.h"
@@ -44,6 +45,7 @@ public:
     static constexpr int THUMBNAIL_SETTLE_TICKS  = 10;
     static constexpr int kMaxPendingCatchupTicks = 200;
 
+    explicit Recorder(game::IPlatformHost& host, std::filesystem::path replaysDirOverride = {});
     explicit Recorder(game::Context& context, std::filesystem::path replaysDirOverride = {});
     ~Recorder();
 
@@ -178,7 +180,7 @@ private:
     void resetActiveRecordingStateLocked();
     void logRecordedGamePacketSummaryLocked() const;
 
-    game::Context&                     mContext;
+    game::IPlatformHost&               mHost;
     WorldCapture                       mCapture;
     std::shared_ptr<std::atomic<bool>> mAlive;
 

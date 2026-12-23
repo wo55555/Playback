@@ -50,7 +50,7 @@ void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverrid
         state.weatherMode    = cmd.weatherOverride;
     }
 
-    auto const bits = game::client::capabilityBits(mContext);
+    auto const bits = mHost.clientSession().capabilityBits();
     if (mSolidSky && bits.has(game::CapBit::SolidSky)) {
         auto const channel = [this](unsigned shift) {
             return static_cast<float>((mSolidSkyColor >> shift) & 255u) / 255.0f;
@@ -89,7 +89,7 @@ void WorldDriver::setSolidSky(bool enabled, uint32_t color) {
 void WorldDriver::resetEnvironment() {
     auto const guard = activeGuard();
     if (guard != game::WorldGuard{}) {
-        if (!mLiveSession) report(game::view::clearParticles(mContext, guard));
+        if (!mLiveSession) report(mHost.camera().clearParticles(guard));
         report(present(guard, {}));
     }
     mEnvironment.reset();

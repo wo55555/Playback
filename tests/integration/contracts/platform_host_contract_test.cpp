@@ -1,4 +1,5 @@
 #include "playback/configuration/ConfigStore.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/game/System.h"
 #include "playback/io/FilePublication.h"
 #include "playback/ui/HostUi.h"
@@ -12,6 +13,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "fakes/FakeGame.h"
 #include "testing/scoped_temp_dir.h"
@@ -117,6 +119,9 @@ TEST(PlatformHostContractTest, StorageVersionAndLoggingUseTheSuppliedContext) {
     paths.root    = temp.path().string();
     paths.replays = temp.child("replays").string();
     paths.config  = temp.child("config").string();
+    paths.cache = temp.child("cache").string();
+    paths.worldsRoot = temp.child("worlds").string();
+    paths.exports = temp.child("exports").string();
     game::fake::setStoragePaths(ctx, paths);
     game::fake::setGameVersion(ctx, "1.26.60");
     game::fake::setRecordingInputs(ctx, {.protocolVersion = 944});
@@ -135,6 +140,32 @@ TEST(PlatformHostContractTest, StorageVersionAndLoggingUseTheSuppliedContext) {
         game::fake::logMessages(ctx),
         (std::vector<std::string>{"plain message", "debug 1", "warn alpha", "err 99"})
     );
+
+    game::ISystemCap& system = game::host(ctx).system();
+    game::PlatformHost const platform(game::host(ctx));
+    EXPECT_EQ(&platform.system(), &system);
+    auto const messages = game::fake::logMessages(ctx);
+    auto expected = messages;
+    for (auto* cap : {&system, &platform.system()}) {
+        auto const actual = cap->storagePaths();
+        ASSERT_TRUE(game::isOk(actual));
+        auto const& observed = std::get<0>(actual);
+        auto const& forwarded = std::get<0>(result);
+        EXPECT_EQ(observed.root, forwarded.root);
+        EXPECT_EQ(observed.replays, forwarded.replays);
+        EXPECT_EQ(observed.config, forwarded.config);
+        EXPECT_EQ(observed.cache, forwarded.cache);
+        EXPECT_EQ(observed.worldsRoot, forwarded.worldsRoot);
+        EXPECT_EQ(observed.exports, forwarded.exports);
+        EXPECT_EQ(cap->gameVersion(), game::system::gameVersion(ctx));
+        EXPECT_EQ(cap->protocolVersion(), game::system::protocolVersion(ctx));
+        cap->log(game::LogLevel::Info, "plain message");
+        cap->log(game::LogLevel::Debug, "debug 1");
+        cap->log(game::LogLevel::Warn, "warn alpha");
+        cap->log(game::LogLevel::Error, "err 99");
+        expected.insert(expected.end(), messages.begin(), messages.end());
+        EXPECT_EQ(game::fake::logMessages(ctx), expected);
+    }
 }
 
 TEST(PlatformHostContractTest, TraitsFilePickerRevealAndDeferredClose) {

@@ -4,10 +4,6 @@
 #include "playback/core/replay/Replayer.h"
 #include "playback/editor/EditorRuntimeHost.h"
 #include "playback/exporting/ExportSession.h"
-#include "playback/game/System.h"
-#include "playback/game/caps/PacketBridgeCap.h"
-#include "playback/game/caps/RenderAudioCap.h"
-#include "playback/game/caps/SessionCap.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/utils/Log.h"
 
@@ -50,8 +46,10 @@ private:
     core::recording::Recorder* mRecorder{};
 };
 
-Playback::Playback(game::Context& context)
-: mContext(context), mCompatRecorderAdapter(std::make_unique<CompatRecorderAdapter>()) {}
+Playback::Playback(game::Context& context) : Playback(game::host(context)) {}
+
+Playback::Playback(game::IPlatformHost& host)
+: mHost(host), mCompatRecorderAdapter(std::make_unique<CompatRecorderAdapter>()) {}
 
 Playback::~Playback() {
     bool abrupt;
@@ -184,10 +182,10 @@ game::Status Playback::start() {
     };
     game::Status status;
     try {
-        mRecorder = std::make_unique<core::recording::Recorder>(mContext);
-        mReplayer = std::make_unique<core::replay::Replayer>(mContext);
-        mExport = std::make_unique<exporting::ExportSession>(mContext, *mReplayer);
-        mEditor = std::make_unique<editor::EditorRuntimeHost>(mContext, *mRecorder, *mReplayer, *mExport);
+        mRecorder = std::make_unique<core::recording::Recorder>(mHost);
+        mReplayer = std::make_unique<core::replay::Replayer>(mHost);
+        mExport = std::make_unique<exporting::ExportSession>(mHost, *mReplayer);
+        mEditor = std::make_unique<editor::EditorRuntimeHost>(mHost, *mRecorder, *mReplayer, *mExport);
         {
             std::lock_guard lock(mMutex);
             if (mAbruptExit) {
@@ -205,7 +203,7 @@ game::Status Playback::start() {
             .sessionChanged = [this, gate](auto const& v) { if (*gate) mLifecycleBus.publishSessionChanged(v); },
             .capabilitiesChanged = [this, gate](auto const& v) {
                 if (!gate->load(std::memory_order_acquire)) return;
-                (void)mCapabilityTracker.update(game::client::capabilityBits(mContext));
+                (void)mCapabilityTracker.update(mHost.clientSession().capabilityBits());
                 if (!gate->load(std::memory_order_acquire)) return;
                 mLifecycleBus.publishCapabilitiesChanged(v);
             },
@@ -213,14 +211,14 @@ game::Status Playback::start() {
             .localViewSample = [this, gate](float v) { if (*gate) mGameBus.publishLocalViewSample(v); },
             .memorySound = [this, gate](auto const& v) { if (*gate) mGameBus.publishMemorySound(v); },
         };
-        status = game::client::installEvents(mContext, std::move(events));
+        status = mHost.clientPackets().installEvents(std::move(events));
         installed = game::isOk(status);
         if (installed) {
             mCompatRecorderAdapter->bind(mRecorder.get());
             integration::setCompatRecorderSource(mCompatRecorderAdapter.get());
-            (void)mCapabilityTracker.update(game::client::capabilityBits(mContext));
-            mLifecycleBus.publishCapabilitiesChanged(game::client::capabilities(mContext));
-            mLifecycleBus.publishSessionChanged(game::client::sessionState(mContext));
+            (void)mCapabilityTracker.update(mHost.clientSession().capabilityBits());
+            mLifecycleBus.publishCapabilitiesChanged(mHost.clientSession().capabilities());
+            mLifecycleBus.publishSessionChanged(mHost.clientSession().sessionState());
             status = updateCaptureMode(mRecorder->captureMode());
         }
     } catch (...) {
@@ -255,7 +253,7 @@ void Playback::onTick(game::TickSample const& sample) {
 game::Status Playback::updateCaptureMode(game::PacketCaptureMode mode) {
     if (!mCaptureAvailable) mode = game::PacketCaptureMode::Off;
     if (mMode == mode) return game::okStatus();
-    auto status = game::client::setPacketCaptureMode(mContext, mode);
+    auto status = mHost.clientPackets().setPacketCaptureMode(mode);
     if (game::isOk(status)) mMode = mode;
     return status;
 }
@@ -267,7 +265,7 @@ void Playback::onClientUpdate(game::ClientUpdateSample const& sample) {
     mEditor->publish();
     auto status = updateCaptureMode(mReplayer->isActive() ? game::PacketCaptureMode::ReplayRequests
                                                          : mRecorder->captureMode());
-    if (auto error = game::errorOf(status)) log::warn(mContext, "Packet capture: {}", error->reason);
+    if (auto error = game::errorOf(status)) log::warn(mHost.context(), "Packet capture: {}", error->reason);
 }
 
 void Playback::onPacket(game::PacketView const& packet) {
@@ -279,7 +277,7 @@ void Playback::onSessionChanged(game::SessionState const& session) {
     mReplayer->onSessionChanged(session);
 }
 void Playback::onCapabilitiesChanged(game::CapabilitySnapshot const& caps) {
-    mFeatureHost.reconcile(mContext, caps);
+    mFeatureHost.reconcile(mHost.context(), caps);
     mCaptureAvailable = caps.packetCapture.available;
     mEditor->onCapabilitiesChanged(caps);
 }
@@ -366,7 +364,7 @@ game::Status Playback::advanceShutdown() {
     // uninstallEvents fences native callbacks, posted tasks and server work. Draws have a separate admission count.
     if (mStopStep == 1) {
         if (auto s = updateCaptureMode(game::PacketCaptureMode::Off); !game::isOk(s)) return s;
-        if (auto s = game::client::uninstallEvents(mContext); !game::isOk(s)) return s;
+        if (auto s = mHost.clientPackets().uninstallEvents(); !game::isOk(s)) return s;
         ++mStopStep;
     }
     if (mStopStep == 2) {
@@ -382,9 +380,9 @@ game::Status Playback::advanceShutdown() {
         ++mStopStep;
     }
     if (mStopStep == 4) {
-        if (auto s = game::audio::stopCapture(mContext); !game::isOk(s)) return s;
-        if (auto s = game::audio::drainReceipts(mContext); !game::isOk(s)) return s;
-        if (auto s = game::audio::setMasterGain(mContext, std::nullopt); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().stopCapture(); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().drainReceipts(); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().setMasterGain(std::nullopt); !game::isOk(s)) return s;
         ++mStopStep;
     }
     if (mStopStep == 5) {
@@ -406,7 +404,7 @@ game::Status Playback::advanceShutdown() {
                 return status;
             }
         }
-        if (auto s = game::audio::releaseAudioResources(mContext); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().releaseAudioResources(); !game::isOk(s)) return s;
         destroyOwners();
         std::lock_guard lock(mMutex);
         mRenderRequested = false;

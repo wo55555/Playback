@@ -1,8 +1,7 @@
 #include "ExportAudioCapture.h"
 
 #include "FmodMinimal.h"
-#include "playback/game/caps/RenderAudioCap.h"
-#include "playback/game/caps/SessionCap.h"
+#include "playback/game/PlatformHost.h"
 
 #include <array>
 #include <atomic>
@@ -320,9 +319,11 @@ bool uninstall() noexcept {
     }
 }
 
-bool isAvailable(game::Context& context) {
+bool isAvailable(game::Context& context) { return isAvailable(game::host(context)); }
+
+bool isAvailable(game::IPlatformHost& host) {
     auto lease = mixer ? mixer->lease(nullptr, 0) : nullptr;
-    if (!lease) return game::client::capabilityBits(context).has(game::CapBit::FmodCapture);
+    if (!lease) return host.clientSession().capabilityBits().has(game::CapBit::FmodCapture);
     auto const& api = mixer->api();
     void*       master{};
     return lease->soundSystem() && available(api) && api.getMasterChannelGroup(lease->system(), &master) == FMOD_OK
@@ -335,6 +336,14 @@ game::Result<game::Ticket> startCapture(
     std::function<void(game::AudioChunk)>   onChunk,
     std::function<void(game::AudioReceipt)> completion
 ) {
+    return startCapture(game::host(context), std::move(onChunk), std::move(completion));
+}
+
+game::Result<game::Ticket> startCapture(
+    game::IPlatformHost&                    host,
+    std::function<void(game::AudioChunk)>   onChunk,
+    std::function<void(game::AudioReceipt)> completion
+) {
     std::unique_lock lock(mutex);
     if (capture.receipt.ticket.sequence || !teardown())
         return game::makeError(game::ErrorCode::Busy, {}, "startCapture", "Audio capture still active");
@@ -343,8 +352,7 @@ game::Result<game::Ticket> startCapture(
     if (!lease) {
         ++pendingReceipts;
         lock.unlock();
-        auto result = game::audio::startCapture(
-            context,
+        auto result = host.audio().startCapture(
             std::move(onChunk),
             [done = std::move(completion)](game::AudioReceipt receipt) {
                 --pendingReceipts;
@@ -414,10 +422,14 @@ stepFrame(game::Ticket ticket, bool flush, double durationSeconds, std::function
 }
 
 game::Status stopCapture(game::Context& context, game::Ticket ticket) {
+    return stopCapture(game::host(context), ticket);
+}
+
+game::Status stopCapture(game::IPlatformHost& host, game::Ticket ticket) {
     std::unique_lock lock(mutex);
     if (!capture.receipt.ticket.sequence) {
         lock.unlock();
-        return game::audio::stopCapture(context);
+        return host.audio().stopCapture();
     }
     if (ticket != capture.receipt.ticket)
         return game::makeError(game::ErrorCode::StaleSession, {}, "stopCapture", "Audio ticket mismatch");

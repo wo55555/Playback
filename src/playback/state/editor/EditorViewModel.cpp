@@ -1,8 +1,5 @@
 #include "playback/state/editor/EditorViewModel.h"
 
-#include "playback/game/System.h"
-#include "playback/game/caps/SessionCap.h"
-#include "playback/game/caps/TerrainAccessCap.h"
 #include "playback/game/caps/WorldTypes.h"
 #include "playback/state/editing/ClipOps.h"
 
@@ -19,7 +16,7 @@ namespace playback::state::editor {
 namespace {
 
 BlockPickResult raycastBlock(
-    game::Context&              context,
+    game::ITerrainAccessCap&    terrain,
     game::WorldGuard            guard,
     std::array<float, 3> const& origin,
     std::array<float, 3> const& direction,
@@ -31,7 +28,7 @@ BlockPickResult raycastBlock(
         start.y + direction[1] * distance,
         start.z + direction[2] * distance
     };
-    auto const  result = game::world::pickBlock(context, guard, start, end);
+    auto const  result = terrain.pickBlock(guard, start, end);
     auto const* hit    = std::get_if<game::BlockPickResult>(&result);
     if (!hit || !hit->hit) return {};
     return {
@@ -104,7 +101,16 @@ EditorViewModel::EditorViewModel(
     SubmitDomainAction               submitDomainAction
 )
 : mPreferencesStore(prefsStore),
-  mGameContext(context),
+  mGameHost(context ? &game::host(*context) : nullptr),
+  mSubmitDomainAction(std::move(submitDomainAction)) {}
+
+EditorViewModel::EditorViewModel(
+    configuration::PreferencesStore* prefsStore,
+    game::IPlatformHost&             host,
+    SubmitDomainAction               submitDomainAction
+)
+: mPreferencesStore(prefsStore),
+  mGameHost(&host),
   mSubmitDomainAction(std::move(submitDomainAction)) {}
 
 void EditorViewModel::setPreferencesStore(configuration::PreferencesStore* prefsStore) {
@@ -112,8 +118,17 @@ void EditorViewModel::setPreferencesStore(configuration::PreferencesStore* prefs
 }
 
 void EditorViewModel::setGameContext(game::Context* context) {
+    setPlatformHost(context ? &game::host(*context) : nullptr);
+}
+
+void EditorViewModel::setPlatformHost(game::IPlatformHost* host) noexcept {
+    if (mPickCancelled) {
+        mPickCancelled->store(true, std::memory_order_release);
+        mPickCancelled.reset();
+    }
     mPendingPick = {};
-    mGameContext = context;
+    ++mPickToken;
+    mGameHost = host;
 }
 
 void EditorViewModel::setDomainSubmitter(SubmitDomainAction submitDomainAction) {
@@ -1081,9 +1096,9 @@ std::optional<std::array<int, 3>> EditorViewModel::pickBlock(
     std::array<float, 3> const& direction,
     float                       maxDistance
 ) const {
-    if (!mGameContext) return std::nullopt;
-    auto const guard  = game::client::sessionState(*mGameContext).guard;
-    auto const result = raycastBlock(*mGameContext, guard, origin, direction, maxDistance);
+    if (!mGameHost) return std::nullopt;
+    auto const guard  = mGameHost->clientSession().sessionState().guard;
+    auto const result = raycastBlock(mGameHost->terrain(), guard, origin, direction, maxDistance);
     if (result.state != BlockPickState::Hit) return std::nullopt;
     return result.blockPos;
 }
@@ -1093,21 +1108,29 @@ std::uint64_t EditorViewModel::requestBlockPick(
     std::array<float, 3> const& direction,
     float                       maxDistance
 ) {
-    if (!mGameContext) return 0;
-    auto const guard   = game::client::sessionState(*mGameContext).guard;
-    auto       promise = std::make_shared<std::promise<BlockPickResult>>();
-    auto const ticket  = game::client::postToGameThread(
-        *mGameContext,
+    if (!mGameHost) return 0;
+    auto const guard     = mGameHost->clientSession().sessionState().guard;
+    auto       promise   = std::make_shared<std::promise<BlockPickResult>>();
+    auto       cancelled = std::make_shared<std::atomic_bool>(false);
+    auto const ticket    = mGameHost->clientSession().postToGameThread(
         guard,
-        [context = mGameContext, guard, origin, direction, maxDistance, promise] {
-            promise->set_value(raycastBlock(*context, guard, origin, direction, maxDistance));
+        [host = mGameHost, guard, origin, direction, maxDistance, promise, cancelled] {
+            if (cancelled->load(std::memory_order_acquire)) {
+                promise->set_value({});
+                return;
+            }
+            promise->set_value(raycastBlock(host->terrain(), guard, origin, direction, maxDistance));
         },
         [promise](game::TaskOutcome outcome) {
             if (outcome != game::TaskOutcome::Executed) promise->set_value({});
         }
     );
     if (!game::isOk(ticket)) return 0;
-    mPendingPick = promise->get_future().share();
+    if (mPickCancelled) {
+        mPickCancelled->store(true, std::memory_order_release);
+    }
+    mPickCancelled = std::move(cancelled);
+    mPendingPick   = promise->get_future().share();
     return ++mPickToken;
 }
 

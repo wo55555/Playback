@@ -5,10 +5,7 @@
 #include "playback/core/events/HotPathCapabilityTracker.h"
 #include "playback/core/events/LifecycleBus.h"
 #include "playback/core/events/Subscription.h"
-#include "playback/game/System.h"
-#include "playback/game/caps/PacketBridgeCap.h"
-#include "playback/game/caps/RenderAudioCap.h"
-#include "playback/game/caps/SessionCap.h"
+#include "playback/game/PlatformHost.h"
 
 #include <atomic>
 #include <memory>
@@ -45,11 +42,13 @@ enum class LifecycleState : std::uint8_t { Stopped, Starting, Running, Stopping,
 class Playback final {
 public:
     // The host owns the context and must pump stop() to completion before unloading.
+    explicit Playback(game::IPlatformHost& host);
     explicit Playback(game::Context& context = game::activeContext());
     ~Playback();
     Playback(Playback const&)            = delete;
     Playback& operator=(Playback const&) = delete;
 
+    [[nodiscard]] game::IPlatformHost& platformHost() noexcept { return mHost; }
     [[nodiscard]] game::Status start();
     [[nodiscard]] core::events::LifecycleBusView lifecycleEvents() noexcept {
         return core::events::LifecycleBusView{mLifecycleBus};
@@ -86,7 +85,7 @@ private:
     void subscribeEvents();
     void destroyOwners() noexcept;
 
-    game::Context& mContext;
+    game::IPlatformHost& mHost;
     FeatureHost mFeatureHost;
     mutable std::mutex mMutex;
     LifecycleState mState{LifecycleState::Stopped};

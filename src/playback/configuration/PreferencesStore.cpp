@@ -16,10 +16,10 @@ using game::PreferenceFile;
 using Json = nlohmann::ordered_json;
 
 // A read error must never turn a read-modify-write into an overwrite with defaults.
-std::optional<Json> readExistingJsonObject(game::Context& ctx, PreferenceFile file) {
-    auto result = game::system::readPreference(ctx, file);
+std::optional<Json> readExistingJsonObject(game::IPlatformHost& host, PreferenceFile file) {
+    auto result = host.system().readPreference(file);
     if (auto error = game::errorOf(result)) {
-        log::warn(ctx, "Unable to read preferences: {}", error->reason);
+        log::warn(host.context(), "Unable to read preferences: {}", error->reason);
         return std::nullopt;
     }
     auto const& text = std::get<0>(result);
@@ -30,9 +30,9 @@ std::optional<Json> readExistingJsonObject(game::Context& ctx, PreferenceFile fi
     return Json::object();
 }
 
-void writePreferences(game::Context& ctx, PreferenceFile file, Json const& config) {
-    auto result = game::system::writePreference(ctx, file, config.dump(2));
-    if (auto error = game::errorOf(result)) log::warn(ctx, "Unable to write preferences: {}", error->reason);
+void writePreferences(game::IPlatformHost& host, PreferenceFile file, Json const& config) {
+    auto result = host.system().writePreference(file, config.dump(2));
+    if (auto error = game::errorOf(result)) log::warn(host.context(), "Unable to write preferences: {}", error->reason);
 }
 
 float readFiniteFloat(nlohmann::ordered_json const& object, char const* key, float fallback) {
@@ -53,7 +53,7 @@ EditorLayoutPreferences PreferencesStore::loadEditorLayout() {
     std::scoped_lock        lock(mMutex);
     EditorLayoutPreferences prefs;
 
-    auto const config     = readExistingJsonObject(mContext, PreferenceFile::EditorLayout).value_or(Json::object());
+    auto const config     = readExistingJsonObject(mHost, PreferenceFile::EditorLayout).value_or(Json::object());
     auto const cameraPath = config.find("showCameraPath");
     if (cameraPath != config.end() && cameraPath->is_boolean()) prefs.cameraPathVisible = cameraPath->get<bool>();
     prefs.infoOverlayVisible = readBool(config, "infoOverlay", prefs.infoOverlayVisible);
@@ -143,7 +143,7 @@ EditorLayoutPreferences PreferencesStore::loadEditorLayout() {
 
 void PreferencesStore::saveEditorLayout(EditorLayoutPreferences const& prefs) {
     std::scoped_lock lock(mMutex);
-    auto             document = readExistingJsonObject(mContext, PreferenceFile::EditorLayout);
+    auto             document = readExistingJsonObject(mHost, PreferenceFile::EditorLayout);
     if (!document) return;
     auto& config = *document;
 
@@ -199,12 +199,12 @@ void PreferencesStore::saveEditorLayout(EditorLayoutPreferences const& prefs) {
 
     config["timelineViews"] = std::move(timelineViews);
 
-    writePreferences(mContext, PreferenceFile::EditorLayout, config);
+    writePreferences(mHost, PreferenceFile::EditorLayout, config);
 }
 
 configuration::RecordingIndicatorPosition PreferencesStore::loadRecordingIndicator() {
     std::scoped_lock lock(mMutex);
-    auto const config = readExistingJsonObject(mContext, PreferenceFile::RecordingIndicator).value_or(Json::object());
+    auto const config = readExistingJsonObject(mHost, PreferenceFile::RecordingIndicator).value_or(Json::object());
     auto const pos    = config.find("recordingIndicatorPosition");
     if (pos != config.end() && pos->is_string()) {
         return configuration::recordingIndicatorPositionFromName(pos->get<std::string>());
@@ -214,17 +214,17 @@ configuration::RecordingIndicatorPosition PreferencesStore::loadRecordingIndicat
 
 void PreferencesStore::saveRecordingIndicator(configuration::RecordingIndicatorPosition position) {
     std::scoped_lock lock(mMutex);
-    auto             document = readExistingJsonObject(mContext, PreferenceFile::RecordingIndicator);
+    auto             document = readExistingJsonObject(mHost, PreferenceFile::RecordingIndicator);
     if (!document) return;
     auto& config                         = *document;
     config["recordingIndicatorPosition"] = std::string(configuration::recordingIndicatorPositionName(position));
-    writePreferences(mContext, PreferenceFile::RecordingIndicator, config);
+    writePreferences(mHost, PreferenceFile::RecordingIndicator, config);
 }
 
 ReplayPreferences PreferencesStore::loadReplayPreferences() {
     std::scoped_lock  lock(mMutex);
     ReplayPreferences prefs;
-    auto const        config = readExistingJsonObject(mContext, PreferenceFile::Replay).value_or(Json::object());
+    auto const        config = readExistingJsonObject(mHost, PreferenceFile::Replay).value_or(Json::object());
     prefs.disableServerResourcePacks = readBool(config, "disableServerResourcePacks", prefs.disableServerResourcePacks);
     auto const ignored               = config.find("ignoredCustomPackets");
     if (ignored != config.end() && ignored->is_array()) {
@@ -237,12 +237,12 @@ ReplayPreferences PreferencesStore::loadReplayPreferences() {
 
 void PreferencesStore::saveReplayPreferences(ReplayPreferences const& prefs) {
     std::scoped_lock lock(mMutex);
-    auto             document = readExistingJsonObject(mContext, PreferenceFile::Replay);
+    auto             document = readExistingJsonObject(mHost, PreferenceFile::Replay);
     if (!document) return;
     auto& config                         = *document;
     config["disableServerResourcePacks"] = prefs.disableServerResourcePacks;
     config["ignoredCustomPackets"]       = prefs.ignoredCustomPackets;
-    writePreferences(mContext, PreferenceFile::Replay, config);
+    writePreferences(mHost, PreferenceFile::Replay, config);
 }
 
 } // namespace playback::configuration

@@ -57,7 +57,7 @@ std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std
 } // namespace
 
 LivePoseSample WorldDriver::readLivePose() const {
-    auto result = game::view::readPlayerPose(mContext, activeGuard());
+    auto result = mHost.camera().readPlayerPose(activeGuard());
     if (auto pose = std::get_if<game::PlayerPose>(&result)) return *pose;
     return {};
 }
@@ -65,7 +65,7 @@ LivePoseSample WorldDriver::readLivePose() const {
 game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation const& value) {
     if (guard == game::WorldGuard{} || guard != activeGuard())
         return game::makeError(game::ErrorCode::StaleSession, {}, "applyPresentation", "Replay guard expired");
-    auto status = game::view::applyPresentation(mContext, guard, value);
+    auto status = mHost.camera().applyPresentation(guard, value);
     if (game::isOk(status)) {
         if (value.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) {
             mObserver->invalidate();
@@ -127,7 +127,7 @@ void WorldDriver::syncNativeFollowPresentation(
     bool                   thirdPerson
 ) {
     auto       next         = mPresentation;
-    auto const bits         = game::client::capabilityBits(mContext);
+    auto const bits         = mHost.clientSession().capabilityBits();
     auto const id           = followActive && subjectId ? runtimeIdFor(mStreamer.roster(), *subjectId) : 0;
     auto       policy       = evaluateFollowSubjectPolicy(followActive, thirdPerson);
     bool       mirror       = bits.has(game::CapBit::ObserverSkinHud) && followingRecorder && policy.hideSubject;
@@ -158,7 +158,7 @@ bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool 
     if (overrideCommitted) *overrideCommitted = false;
     if (shouldInterruptCurrentTick()) return false;
 
-    auto const             bits = game::client::capabilityBits(mContext);
+    auto const             bits = mHost.clientSession().capabilityBits();
     game::CameraPose const camera{
         {pose.x, pose.y, pose.z},
         pose.yaw,
@@ -196,10 +196,10 @@ bool WorldDriver::syncObserver(bool force) {
     );
     if (plan) {
         auto status = game::okStatus();
-        if (plan->correctionResetRequired) status = game::view::resetMovementCorrection(mContext, guard);
-        if (game::isOk(status)) status = game::view::setObserverFeet(mContext, guard, plan->feet, plan->yaw, plan->pitch);
+        if (plan->correctionResetRequired) status = mHost.camera().resetMovementCorrection(guard);
+        if (game::isOk(status)) status = mHost.camera().setObserverFeet(guard, plan->feet, plan->yaw, plan->pitch);
         if (!game::isOk(status) || mLiveSession
-            || !game::client::capabilityBits(mContext).has(game::CapBit::ServerObserverFeet)) {
+            || !mHost.clientSession().capabilityBits().has(game::CapBit::ServerObserverFeet)) {
             mObserver->complete(plan->generation, game::isOk(status));
             report(status);
             return game::isOk(status);
@@ -217,12 +217,11 @@ bool WorldDriver::flushServerObserver() {
         mPendingServerTarget.reset();
         return false;
     }
-    if (mLiveSession || !game::client::capabilityBits(mContext).has(game::CapBit::ServerObserverFeet)) return false;
+    if (mLiveSession || !mHost.clientSession().capabilityBits().has(game::CapBit::ServerObserverFeet)) return false;
     // Keep the latest plan alive until success or cancellation. A failed task releases
     // the server slot so the next tick can retry, even after the camera is cleared.
     mServerMove->store(true);
-    auto ticket = game::view::setServerObserverFeet(
-        mContext,
+    auto ticket = mHost.camera().setServerObserverFeet(
         target.guard,
         target.plan.feet,
         target.plan.yaw,
@@ -260,7 +259,7 @@ bool WorldDriver::flushServerObserver() {
 
 std::optional<CapturedCameraPose> WorldDriver::captureClientCamera() const {
     auto const guard  = activeGuard();
-    auto       result = game::view::readRenderedCamera(mContext, guard);
+    auto       result = mHost.camera().readRenderedCamera(guard);
     auto       frame  = std::get_if<game::RenderedCamera>(&result);
     if (!frame) return std::nullopt;
     auto const* pose = frame->sleepingView && !frame->foreignCamera ? &*frame->sleepingView : &frame->pose;
@@ -282,7 +281,7 @@ model::Vec3 WorldDriver::clipCameraRay(model::Vec3 const& anchor, model::Vec3 co
         target,
         keyframe::CameraWallMargin,
         [&](auto from, auto to) -> std::optional<model::Vec3> {
-            auto result = game::world::pickBlock(mContext, guard, from, to);
+            auto result = mHost.terrain().pickBlock(guard, from, to);
             auto hit    = std::get_if<game::BlockPickResult>(&result);
             if (hit && hit->hit && finitePosition(hit->hitPos)) return hit->hitPos;
             return std::nullopt;
@@ -300,7 +299,7 @@ void WorldDriver::applyEntityVisibility(model::SceneVisibility const& visibility
     });
     if (!update) return;
     auto const guard      = activeGuard();
-    auto const bits       = game::client::capabilityBits(mContext);
+    auto const bits       = mHost.clientSession().capabilityBits();
     auto       next       = mPresentation;
     next.visibility.scene = visibility;
     next.visibility.scene.normalize();
@@ -316,7 +315,7 @@ void WorldDriver::applyEntityVisibility(model::SceneVisibility const& visibility
         }
     }
     if (!unresolved.empty()) {
-        auto actors = game::world::enumerateActors(mContext, guard);
+        auto actors = mHost.actors().enumerateActors(guard);
         if (game::isOk(actors))
             for (auto const& key : std::get<0>(actors))
                 if (key.runtimeId && unresolved.contains(key.uniqueId)) ids.push_back(key.runtimeId);
@@ -410,7 +409,7 @@ bool WorldDriver::canOpenScreenPreview() const {
     return mFollowingRecorder && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
         && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !shouldInterruptCurrentTick()
         && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
-        && game::client::sessionState(mContext).inWorld && !game::client::sessionState(mContext).screenOpen;
+        && mHost.clientSession().sessionState().inWorld && !mHost.clientSession().sessionState().screenOpen;
 }
 
 void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
@@ -425,7 +424,7 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
     ActiveScreenPreview const
         preview{screen.packetId, screen.id, header->containerType, screen.openTick, header->entityUniqueId};
     if (preview.entityRaw != -1 && preview.entityRaw != 0) {
-        auto const actors = game::world::enumerateActors(mContext, guard);
+        auto const actors = mHost.actors().enumerateActors(guard);
         if (!game::isOk(actors) || !std::ranges::any_of(std::get<0>(actors), [&](auto const& actor) {
                 return actor.uniqueId == preview.entityRaw;
             }))
@@ -441,7 +440,7 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
 }
 
 bool WorldDriver::closeScreenPreview() {
-    auto const top = game::client::sessionState(mContext);
+    auto const top = mHost.clientSession().sessionState();
     if (auto const active = mScreenPreviewState.active()) {
         mScreenPreviewState.clearActive();
         setScreenPreview(false);
@@ -459,7 +458,7 @@ bool WorldDriver::closeScreenPreview() {
             auto const guard = activeGuard();
             // A snapshot or pending seek may discard the stream queue before the next pump.
             if (mInSnapshot || mStreamer.drainState().injectionQueuePending) {
-                report(game::world::applyPacket(mContext, guard, id, payload));
+                report(mHost.worldPackets().applyPacket(guard, id, payload));
 
 
             } else if (mStreamer.injectGamePacket(id, payload)) mStreamer.pumpOnGameThread(guard);
@@ -478,7 +477,7 @@ void WorldDriver::tickScreenPreview() {
     if (!mFollowingRecorder || shouldInterruptCurrentTick()) {
         closeScreenPreview();
     } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
-               && !game::client::sessionState(mContext).screenOpen) {
+               && !mHost.clientSession().sessionState().screenOpen) {
         setScreenPreview(false);
         mScreenPreviewState.clearActive();
     }

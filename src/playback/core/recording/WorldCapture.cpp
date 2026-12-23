@@ -87,8 +87,8 @@ constexpr bool isPersistentUpdatePacketId(uint16_t packetId) noexcept {
     }
 }
 
-bool embedServerPacksEnabled(game::Context& ctx) {
-    auto                  pref = game::system::readPreference(ctx, game::PreferenceFile::Config);
+bool embedServerPacksEnabled(game::ISystemCap& system) {
+    auto                  pref = system.readPreference(game::PreferenceFile::Config);
     auto const*           text = std::get_if<0>(&pref);
     configuration::Config config{};
     if (!text || (*text && !configuration::parseConfigJson(**text, config))) return false;
@@ -192,16 +192,16 @@ struct CaptureError {
 };
 
 TerrainReconstructCallbacks
-columnCallbacks(game::Context& ctx, game::WorldGuard guard, bool persistent, CaptureError& error) {
+columnCallbacks(game::ITerrainAccessCap& terrain, game::WorldGuard guard, bool persistent, CaptureError& error) {
     TerrainReconstructCallbacks cb;
-    cb.readColumnState = [&ctx, guard, &error](int32_t d, int32_t x, int32_t z) {
+    cb.readColumnState = [&terrain, guard, &error](int32_t d, int32_t x, int32_t z) {
         if (!error.matches(guard, d)) return ColumnState{};
-        return error.read(game::world::readColumnState(ctx, guard, {x, z}));
+        return error.read(terrain.readColumnState(guard, {x, z}));
     };
     cb.serializeColumn =
-        [&ctx, guard, persistent, &error](int32_t d, int32_t x, int32_t z) -> std::optional<SerializedColumn> {
+        [&terrain, guard, persistent, &error](int32_t d, int32_t x, int32_t z) -> std::optional<SerializedColumn> {
         if (!error.matches(guard, d)) return {};
-        auto column = error.read(game::world::serializeColumn(ctx, guard, {x, z}, persistent));
+        auto column = error.read(terrain.serializeColumn(guard, {x, z}, persistent));
         if (error.first) return {};
         if (persistent && column.persistentChunk.empty()) {
             error.fail("Missing persistent column");
@@ -212,8 +212,8 @@ columnCallbacks(game::Context& ctx, game::WorldGuard guard, bool persistent, Cap
     return cb;
 }
 
-protocol::NativeLocalPlayerRemapFn nativeRemap(game::Context& ctx) {
-    return [&ctx](auto id, auto payload, auto const& spec, auto mode) -> protocol::LocalPlayerRemapResult {
+protocol::NativeLocalPlayerRemapFn nativeRemap(game::IClientPacketCap& packets) {
+    return [&packets](auto id, auto payload, auto const& spec, auto mode) -> protocol::LocalPlayerRemapResult {
         game::LocalPlayerRemapSpec const gameSpec{
             spec.sourceUniqueId,
             spec.sourceRuntimeId,
@@ -222,7 +222,7 @@ protocol::NativeLocalPlayerRemapFn nativeRemap(game::Context& ctx) {
             spec.targetRuntimeId,
             spec.targetUuid,
         };
-        auto result = game::client::remapLocalPlayerPacket(ctx, id, payload, gameSpec, mode);
+        auto result = packets.remapLocalPlayerPacket(id, payload, gameSpec, mode);
         auto toProtocolStatus = [](game::LocalPlayerRemapStatus s) {
             using S = game::LocalPlayerRemapStatus;
             switch (s) {
@@ -239,12 +239,14 @@ protocol::NativeLocalPlayerRemapFn nativeRemap(game::Context& ctx) {
     };
 }
 
-bool remapActorPacket(game::Context& ctx, format::SerializedPacket& packet, Spec const& spec, CaptureError& error) {
-    auto result = protocol::remapLocalPlayerPacket(packet.packetId, packet.payload, spec, std::nullopt, nativeRemap(ctx));
+bool remapActorPacket(game::IPlatformHost& host, format::SerializedPacket& packet, Spec const& spec, CaptureError& error) {
+    auto result = protocol::remapLocalPlayerPacket(
+        packet.packetId, packet.payload, spec, std::nullopt, nativeRemap(host.clientPackets())
+    );
     if (result.failed() || result.sourceUnresolved() || result.unsupported()) {
         auto const* status = result.sourceUnresolved() ? "SourceUnresolved" : result.unsupported() ? "Unsupported" : "Failed";
         auto message = "Actor packet remap failed: packetId=" + std::to_string(packet.packetId) + " status=" + status;
-        game::system::log(ctx, game::LogLevel::Warn, message);
+        host.system().log(game::LogLevel::Warn, message);
         error.fail(std::move(message));
         return false;
     }
@@ -253,7 +255,7 @@ bool remapActorPacket(game::Context& ctx, format::SerializedPacket& packet, Spec
 }
 
 game::world::ActorCaptureBatch readActors(
-    game::Context&                     ctx,
+    game::IPlatformHost&               host,
     game::WorldGuard                   guard,
     Spec const&                        spec,
     std::vector<game::ActorKey> const* known,
@@ -266,12 +268,12 @@ game::world::ActorCaptureBatch readActors(
         .unknownDetail     = game::ActorDetail::WithSpawn,
     };
     if (known) options.knownActors = *known;
-    auto batch = error.read(game::world::captureActorStates(ctx, guard, options));
+    auto batch = error.read(host.actors().captureActorStates(guard, options));
     // Use the tracker's independent unique/runtime ID sets before remapping or remembering any spawns.
     batch.actors = filterAndNormalizeActors(batch.actors, guard.dimensionId, spec);
     std::erase_if(batch.actors, [&](auto const& actor) { return actor.uniqueId == spec.targetUniqueId; });
     for (auto& actor : batch.actors) {
-        if (actor.spawnPacket && !remapActorPacket(ctx, *actor.spawnPacket, spec, error)) return {};
+        if (actor.spawnPacket && !remapActorPacket(host, *actor.spawnPacket, spec, error)) return {};
     }
     // The snapshot's local player callback handles the local spawn separately.
     return batch;
@@ -296,12 +298,16 @@ CameraPose cameraPose(LivePoseSample const& p) {
 } // namespace
 
 WorldCapture::WorldCapture(game::Context& context, CapabilityReader readCapabilities)
-: mContext(context),
+: WorldCapture(game::host(context), std::move(readCapabilities)) {}
+
+WorldCapture::WorldCapture(game::IPlatformHost& host, CapabilityReader readCapabilities)
+: mHost(host),
   mReadCapabilities(std::move(readCapabilities)) {}
 
 game::CapabilityBits WorldCapture::refreshCapabilities() const {
-    auto const bits = mReadCapabilities ? game::capabilityBitsOf(mReadCapabilities(mContext))
-                                        : game::client::capabilityBits(mContext);
+    auto const bits = mReadCapabilities
+        ? game::capabilityBitsOf(mReadCapabilities(mHost.context()))
+        : mHost.clientSession().capabilityBits();
     mCaptureFlags.store({
         .mCachedPersistentBlocks = bits.has(game::CapBit::PersistentBlocks),
         .mCachedPersistentItems  = bits.has(game::CapBit::PersistentItems),
@@ -338,9 +344,9 @@ RecordingViewRotation WorldCapture::readLocalViewRotation() const {
     return {pose.pitch, pose.yaw, pose.rotationValid()};
 }
 RecordingDimensionInfo WorldCapture::currentDimension() const {
-    auto guard = game::client::sessionState(mContext).guard;
+    auto guard = mHost.clientSession().sessionState().guard;
     if (!guard.sessionId || guard.dimensionId < 0) return {};
-    auto  result = game::world::readDimensionProfile(mContext, guard);
+    auto  result = mHost.worldSession().readDimensionProfile(guard);
     auto* p      = std::get_if<0>(&result);
     if (!p || p->dimensionId != guard.dimensionId
         || !protocol::DimensionHeightBounds::validRange(p->bounds.minY, p->bounds.maxY))
@@ -349,7 +355,7 @@ RecordingDimensionInfo WorldCapture::currentDimension() const {
 }
 int64_t WorldCapture::currentLocalPlayerRuntimeId() const {
     std::lock_guard lock(mMutex);
-    auto const      state     = game::client::sessionState(mContext);
+    auto const      state     = mHost.clientSession().sessionState();
     auto const      sessionId = state.guard.sessionId;
     auto const      live      = localIdentity(state);
     bool const      verified  = live.uniqueId || live.runtimeId || live.uuid;
@@ -367,7 +373,7 @@ int64_t WorldCapture::currentLocalPlayerRuntimeId() const {
 }
 
 LivePoseSample WorldCapture::readLivePose() const {
-    auto result = game::view::readPlayerPose(mContext, game::client::sessionState(mContext).guard);
+    auto result = mHost.camera().readPlayerPose(mHost.clientSession().sessionState().guard);
     if (auto* pose = std::get_if<0>(&result)) return *pose;
     return {};
 }
@@ -432,7 +438,7 @@ void WorldCapture::onPassiveObservedPacket(
     std::string             payload,
     std::optional<uint32_t> serializationMode
 ) {
-    onPassiveObservedPacket(packetId, std::move(payload), serializationMode, game::client::sessionState(mContext));
+    onPassiveObservedPacket(packetId, std::move(payload), serializationMode, mHost.clientSession().sessionState());
 }
 
 void WorldCapture::onPassiveObservedPacket(
@@ -492,7 +498,7 @@ bool WorldCapture::filterObservedPacket(
     std::string&            payload,
     std::optional<uint32_t> serializationMode
 ) {
-    return filterObservedPacket(packetId, payload, serializationMode, game::client::sessionState(mContext));
+    return filterObservedPacket(packetId, payload, serializationMode, mHost.clientSession().sessionState());
 }
 
 bool WorldCapture::filterObservedPacket(
@@ -585,7 +591,7 @@ bool WorldCapture::filterObservedPacket(
     }
     auto&      queue       = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
     auto const beforeStats = queue.stats();
-    switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim, nativeRemap(mContext))) {
+    switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim, nativeRemap(mHost.clientPackets()))) {
     case SensitivePacketDecision::PassThrough:
     case SensitivePacketDecision::Remapped: {
         mEntities.observePacket(packetId, payload, mCurrentDimensionId, spec, stagedDim);
@@ -596,7 +602,7 @@ bool WorldCapture::filterObservedPacket(
                 auto const bit = items ? game::CapBit::PersistentItems : game::CapBit::PersistentBlocks;
                 if (!refreshCapabilities().has(bit)) return true;
             }
-            auto updates = game::world::readPersistentUpdates(mContext, state.guard, packetId, payload);
+            auto updates = mHost.persistentWorld().readPersistentUpdates(state.guard, packetId, payload);
             if (auto* err = game::errorOf(updates)) mFailure = err->primitive + ": " + err->reason;
             else {
                 auto& u = std::get<0>(updates);
@@ -615,8 +621,7 @@ bool WorldCapture::filterObservedPacket(
         return false;
     case SensitivePacketDecision::Drop: {
         auto const afterStats = queue.stats();
-        game::system::log(
-            mContext,
+        mHost.system().log(
             game::LogLevel::Warn,
             "Dropping packet during recording: packetId=" + std::to_string(packetId)
                 + " droppedFailed=" + std::to_string(afterStats.droppedFailedCount - beforeStats.droppedFailedCount)
@@ -667,7 +672,7 @@ bool WorldCapture::hasThumbnailProvider(bool refreshIfMissing) const noexcept {
 bool WorldCapture::requestThumbnailCapture(uint64_t sessionId) {
     if (!sessionId || !hasThumbnailProvider()) return false;
     auto const flags = mCaptureFlags.load(std::memory_order_relaxed);
-    auto const state = game::client::sessionState(mContext);
+    auto const state = mHost.clientSession().sessionState();
     if ((!state.inWorld && !state.inServer) || (flags.mCachedWorldSnapshot && !state.worldReady)) return false;
     auto capture = std::make_shared<ThumbnailCapture>();
     {
@@ -676,8 +681,7 @@ bool WorldCapture::requestThumbnailCapture(uint64_t sessionId) {
         mThumbnail          = capture;
     }
     // Each submission has its own lifetime, including repeated requests for the same session.
-    auto ticket = game::render::requestFrameCapture(
-        mContext,
+    auto ticket = mHost.render().requestFrameCapture(
         state.guard,
         {.purpose = game::CapturePurpose::Thumbnail, .targetWidth = 640, .targetHeight = 360,
          .frameIndex = sessionId, .alphaKey = std::nullopt},
@@ -808,10 +812,10 @@ void WorldCapture::onRecordingStarted(game::SessionState const& state, Recording
         syncWorldSessionLocked(state.guard);
         hasAnnouncements = !mAnnouncedPacks.empty();
     }
-    if (hasAnnouncements && bits.has(game::CapBit::PackEmbedding) && embedServerPacksEnabled(mContext)) {
-        auto packs = game::system::activeResourcePacks(mContext);
+    if (hasAnnouncements && bits.has(game::CapBit::PackEmbedding) && embedServerPacksEnabled(mHost.system())) {
+        auto packs = mHost.system().activeResourcePacks();
         if (auto* entries = std::get_if<0>(&packs)) active = std::move(*entries);
-        else log::warn(mContext, game::errorOf(packs)->reason);
+        else log::warn(mHost.context(), game::errorOf(packs)->reason);
     }
     std::lock_guard lock(mMutex);
     std::erase_if(active, [this](auto const& pack) {
@@ -868,8 +872,7 @@ void WorldCapture::finishRecording(bool aborted) {
         mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
     }
     if (dropped > 0) {
-        game::system::log(
-            mContext,
+        mHost.system().log(
             game::LogLevel::Warn,
             "Dropped " + std::to_string(dropped) + " unresolved sensitive packet(s) when recording stopped"
         );
@@ -955,7 +958,7 @@ void WorldCapture::flushDeferredTerrainBeforeTick(
     std::vector<core::format::SerializedPacket>& packets,
     std::vector<std::string>&                    persistentChunks
 ) {
-    flushDeferredTerrainBeforeTick(packets, persistentChunks, game::client::sessionState(mContext));
+    flushDeferredTerrainBeforeTick(packets, persistentChunks, mHost.clientSession().sessionState());
 }
 
 protocol::LocalPlayerRemapSpec WorldCapture::flushDeferredTerrainBeforeTick(
@@ -972,7 +975,7 @@ protocol::LocalPlayerRemapSpec WorldCapture::flushDeferredTerrainBeforeTick(
     }
     std::erase_if(mReconstructedTerrain, [this](auto const& entry) { return entry.first != mStagedDimensionId; });
     auto const spec = buildLocalPlayerRemapSpecLocked(state);
-    mDeferredSensitivePackets.drainResolved(spec, packets, nativeRemap(mContext));
+    mDeferredSensitivePackets.drainResolved(spec, packets, nativeRemap(mHost.clientPackets()));
     return spec;
 }
 
@@ -1004,13 +1007,13 @@ void WorldCapture::observeColumns(uint16_t id, std::string_view payload) {
 
 void WorldCapture::drainTerrain(bool finish) {
     if (!mTerrain.pendingCount()) return;
-    auto guard = game::client::sessionState(mContext).guard;
+    auto guard = mHost.clientSession().sessionState().guard;
     if (!guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
     CaptureError error;
     if (!mPersistent) mPersistent = refreshCapabilities().has(game::CapBit::PersistentChunks);
     auto ready = mTerrain.drainReconstructed(
         guard.dimensionId,
-        columnCallbacks(mContext, guard, mPersistent, error),
+        columnCallbacks(mHost.terrain(), guard, mPersistent, error),
         finish
     );
     if (error.first && !error.transient()) mFailure = error.message();
@@ -1025,12 +1028,12 @@ void WorldCapture::drainTerrain(bool finish) {
 
 std::optional<RecordingCameraSample>
 WorldCapture::sampleCamera(game::WorldGuard guard, LivePoseSample const* pin, bool snapshot) {
-    auto pose = game::view::readPlayerPose(mContext, guard);
+    auto pose = mHost.camera().readPlayerPose(guard);
     if (!game::isOk(pose)) return {};
-    auto camera = game::view::readRenderedCamera(mContext, guard);
+    auto camera = mHost.camera().readRenderedCamera(guard);
     if (!game::isOk(camera)) return {};
     auto const& rendered = std::get<0>(camera);
-    auto        fov      = game::view::readRenderedFov(mContext, guard, rendered.frameIndex);
+    auto        fov      = mHost.camera().readRenderedFov(guard, rendered.frameIndex);
     if (!game::isOk(fov) || !rendered.pose.valid) return {};
     auto                   live   = cameraPose(std::get<0>(pose));
     auto                   pinned = pin ? cameraPose(*pin) : CameraPose{};
@@ -1066,7 +1069,7 @@ WorldSnapshotStepResult WorldCapture::stepInitialSnapshot(bool finishNow, bool p
 }
 
 bool WorldCapture::beginRotationSnapshot(std::string* reason) {
-    auto const state = game::client::sessionState(mContext);
+    auto const state = mHost.clientSession().sessionState();
     if (!state.guard.sessionId) return false;
     if (mSnapshots.beginRotation(makeSnapshotRequest(state, false, false))) return true;
     if (reason) *reason = "Unable to begin snapshot rotation";
@@ -1081,8 +1084,7 @@ WorldSnapshotStepResult WorldCapture::stepRotationSnapshot(bool finalPass) {
 
 WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow, bool pending) {
     using Status                    = RecordingSnapshotStatus;
-    auto&                   ctx     = mContext;
-    auto                    session = game::client::sessionState(ctx);
+    auto                    session = mHost.clientSession().sessionState();
     auto                    guard   = session.guard;
     WorldSnapshotStepResult result;
     if (!session.inWorld || !guard.sessionId || session.loadingScreenVisible || session.waitingForDimensionAck
@@ -1101,48 +1103,48 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     CaptureError             error;
     SnapshotCaptureCallbacks cb;
     if (!mPersistent) mPersistent = refreshCapabilities().has(game::CapBit::PersistentChunks);
-    static_cast<TerrainReconstructCallbacks&>(cb) = columnCallbacks(ctx, guard, mPersistent, error);
-    cb.isWorldReady  = [&ctx, guard, &error] { return error.read(game::world::isWorldReady(ctx, guard)); };
-    cb.readLocalPose = [&ctx, guard, &error]() -> std::optional<LivePoseSample> {
-        return error.read(game::view::readPlayerPose(ctx, guard));
+    static_cast<TerrainReconstructCallbacks&>(cb) = columnCallbacks(mHost.terrain(), guard, mPersistent, error);
+    cb.isWorldReady  = [this, guard, &error] { return error.read(mHost.worldSession().isWorldReady(guard)); };
+    cb.readLocalPose = [this, guard, &error]() -> std::optional<LivePoseSample> {
+        return error.read(mHost.camera().readPlayerPose(guard));
     };
-    cb.readDimensionProfile = [&ctx, guard, &error](int32_t d) {
+    cb.readDimensionProfile = [this, guard, &error](int32_t d) {
         if (!error.matches(guard, d)) return protocol::DimensionProfile{};
-        return error.read(game::world::readDimensionProfile(ctx, guard));
+        return error.read(mHost.worldSession().readDimensionProfile(guard));
     };
     cb.readConfigurationPackets = [this, &seed, &request] {
         std::lock_guard lock(mMutex);
         seed = mPassiveCache.collectSnapshot(
-            request.remapSpec, request.dimensionId, activeTargetUuidLocked(), nativeRemap(mContext), false
+            request.remapSpec, request.dimensionId, activeTargetUuidLocked(), nativeRemap(mHost.clientPackets()), false
         );
         return std::move(seed.configurationPackets);
     };
-    cb.synthesizeItemRegistry = [&ctx, guard, &error]() -> std::optional<std::string> {
-        auto bytes = error.read(game::world::serializeItemRegistry(ctx, guard));
+    cb.synthesizeItemRegistry = [this, guard, &error]() -> std::optional<std::string> {
+        auto bytes = error.read(mHost.actors().serializeItemRegistry(guard));
         if (bytes.empty()) error.fail("Missing item registry");
         return bytes;
     };
-    cb.readDimensionDefinitions = [&ctx, guard, &error] {
-        return error.read(game::world::readDimensionDefinitions(ctx, guard));
+    cb.readDimensionDefinitions = [this, guard, &error] {
+        return error.read(mHost.worldSession().readDimensionDefinitions(guard));
     };
     auto const& extra         = mObservedColumns[guard.dimensionId];
-    cb.enumerateLoadedColumns = [&ctx, guard, &error, &extra](int32_t d, int32_t x, int32_t z) {
+    cb.enumerateLoadedColumns = [this, guard, &error, &extra](int32_t d, int32_t x, int32_t z) {
         if (!error.matches(guard, d)) return SnapshotCaptureCallbacks::Columns{};
-        auto keys = error.read(game::world::enumerateLoadedColumns(ctx, guard, {x, z}, 12));
+        auto keys = error.read(mHost.terrain().enumerateLoadedColumns(guard, {x, z}, 12));
         keys.insert(keys.end(), extra.begin(), extra.end());
         return keys;
     };
     Packets                        inventory;
     game::world::ActorCaptureBatch batch;
-    cb.captureActorSpawns = [&ctx, guard, &error, &batch](int32_t d, Spec const& spec) {
+    cb.captureActorSpawns = [this, guard, &error, &batch](int32_t d, Spec const& spec) {
         Packets packets;
         if (!error.matches(guard, d)) return packets;
-        batch = readActors(ctx, guard, spec, nullptr, error);
+        batch = readActors(mHost, guard, spec, nullptr, error);
         for (auto const& actor : batch.actors)
             if (hasActorSpawn(actor)) packets.push_back(*actor.spawnPacket);
         return packets;
     };
-    cb.captureLocalPlayer = [&ctx, guard, &error, &batch, &inventory, gameType = session.gameType](
+    cb.captureLocalPlayer = [this, guard, &error, &batch, &inventory, gameType = session.gameType](
                                 Spec const& spec
                             ) -> std::optional<std::string> {
         if (error.first) return {};
@@ -1159,7 +1161,7 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         }
         std::string payload;
         if (actor->spawnPacket && actor->spawnPacket->packetId == ids::AddPlayer) {
-            if (!remapActorPacket(ctx, *actor->spawnPacket, spec, error)) return {};
+            if (!remapActorPacket(mHost, *actor->spawnPacket, spec, error)) return {};
             payload = std::move(actor->spawnPacket->payload);
         } else {
             protocol::MinimalAddPlayerSpec local;
@@ -1181,18 +1183,18 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
             error.fail("Invalid recorded player spawn");
             return {};
         }
-        inventory = error.read(game::world::readInventoryAndHud(ctx, guard, {actor->uniqueId, actor->runtimeId}));
+        inventory = error.read(mHost.actors().readInventoryAndHud(guard, {actor->uniqueId, actor->runtimeId}));
         for (auto& packet : inventory)
-            if (!remapActorPacket(ctx, packet, spec, error)) return {};
+            if (!remapActorPacket(mHost, packet, spec, error)) return {};
         return payload;
     };
     result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);
     auto& passive = seed.snapshotGamePackets;
     if (result.status == Status::Ready && !error.first) {
-        auto const sample = error.read(game::world::sampleWorld(ctx, guard));
+        auto const sample = error.read(mHost.terrain().sampleWorld(guard));
         if (!error.first) appendWorldState(passive, sample);
     }
-    if (game::client::sessionState(ctx).guard != guard)
+    if (mHost.clientSession().sessionState().guard != guard)
         error.fail("World changed during snapshot", game::ErrorCode::StaleSession);
     if (error.first) {
         mSnapshots.discardRotation();
@@ -1238,7 +1240,7 @@ void WorldCapture::onChunkSnapshotCommitted(WorldSnapshotStepResult const& resul
 }
 
 void WorldCapture::collectPendingPacketsDelta(RecordingTickDelta& out) {
-    collectPendingPacketsDelta(out, game::client::sessionState(mContext));
+    collectPendingPacketsDelta(out, mHost.clientSession().sessionState());
 }
 
 protocol::LocalPlayerRemapSpec
@@ -1253,7 +1255,7 @@ WorldCapture::collectPendingPacketsDelta(RecordingTickDelta& out, game::SessionS
 }
 
 void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample const* pin) {
-    auto const state = game::client::sessionState(mContext);
+    auto const state = mHost.clientSession().sessionState();
     auto const spec  = collectPendingPacketsDelta(out, state);
     auto const guard = state.guard;
     std::unique_lock lock(mMutex);
@@ -1262,7 +1264,7 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     if (!out.failure.empty() || !guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
     CaptureError error;
     auto batch = cached && cached->guard == guard ? std::move(cached->batch)
-                                                 : readActors(mContext, guard, spec, &mKnownActorKeys, error);
+                                                 : readActors(mHost, guard, spec, &mKnownActorKeys, error);
     if (error.first) {
         if (!error.transient()) out.failure = error.message();
         return;
@@ -1291,7 +1293,7 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
 
 RecordingPackExportJob WorldCapture::takePackExportJob() {
     RecordingPackExportJob job;
-    if (mPacks.empty() || !embedServerPacksEnabled(mContext)) return job;
+    if (mPacks.empty() || !embedServerPacksEnabled(mHost.system())) return job;
     job.finalizeStagedPacks = [packs = mPacks](std::filesystem::path const& dir) {
         core::io::packs::ServerPackSnapshot snapshot;
         for (auto const& pack : packs) {

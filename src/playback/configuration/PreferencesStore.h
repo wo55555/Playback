@@ -3,7 +3,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/HostTypes.h"
-#include "playback/game/System.h"
+#include "playback/game/PlatformHost.h"
 
 #include <map>
 #include <mutex>
@@ -53,7 +53,8 @@ struct EditorLayoutPreferences {
 
 class PreferencesStore {
 public:
-    explicit PreferencesStore(game::Context& ctx) : mContext(ctx) {}
+    explicit PreferencesStore(game::IPlatformHost& host) : mHost(host) {}
+    explicit PreferencesStore(game::Context& context) : PreferencesStore(game::host(context)) {}
 
     [[nodiscard]] EditorLayoutPreferences                   loadEditorLayout();
     void                                                    saveEditorLayout(EditorLayoutPreferences const& prefs);
@@ -63,7 +64,7 @@ public:
     void                            saveReplayPreferences(ReplayPreferences const& prefs);
 
 private:
-    game::Context& mContext;
+    game::IPlatformHost& mHost;
     std::mutex     mMutex;
 };
 } // namespace playback::configuration

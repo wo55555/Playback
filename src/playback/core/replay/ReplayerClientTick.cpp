@@ -277,7 +277,7 @@ bool Replayer::tryRedirectClientTickSeek(bool duringChunkInjection) {
 
 void Replayer::onTick(game::TickSample const& sample) {
     std::unique_lock owner(mArchiveOwnerMutex);
-    if (!isActive() || mShuttingDown || sample.guard != game::client::sessionState(mContext).guard) return;
+    if (!isActive() || mShuttingDown || sample.guard != mHost.clientSession().sessionState().guard) return;
     if (!checkWorldLifecycleOwned(mDriver.worldState())) return;
     if (mPreExportPresentation && exportPhase() == ReplayExportTimelinePhase::Inactive) restorePresentationOwned();
     tickClientTickOwned();
@@ -411,7 +411,7 @@ void Replayer::tickClientTickOwned() {
         if (needWorldReady) {
             mDriver.onWorldReady();
             log::info(
-                mContext,
+                mHost.context(),
                 std::format("Replay ready at tick {} ({})", getCurrentTick(), isPaused() ? "paused" : "playing")
             );
         }

@@ -5,8 +5,7 @@
 #include "OfflineRenderRetryPolicy.h"
 #include "OfflineRenderWaitReason.h"
 #include "playback/core/replay/OfflineTickGate.h"
-#include "playback/game/caps/RenderAudioCap.h"
-#include "playback/game/caps/SessionCap.h"
+#include "playback/game/PlatformHost.h"
 
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"
@@ -66,7 +65,9 @@ struct OfflineRenderBoundaryStatus {
 
 class OfflineRenderBoundary {
 public:
-    OfflineRenderBoundary(game::Context&, core::replay::Replayer&);
+    OfflineRenderBoundary(game::IPlatformHost& host, core::replay::Replayer& replayer);
+    OfflineRenderBoundary(game::Context& context, core::replay::Replayer& replayer);
+    [[nodiscard]] game::IPlatformHost& host() noexcept { return mHost; }
     ~OfflineRenderBoundary();
 
     OfflineRenderBoundary(OfflineRenderBoundary const&)            = delete;
@@ -127,7 +128,7 @@ private:
         std::optional<game::RenderReceipt>       render;
         std::optional<game::FrameCaptureReceipt> capture;
     };
-    game::Context&                         mContext;
+    game::IPlatformHost&                   mHost;
     core::replay::Replayer&                mReplay;
     core::runtime::OfflineTickGate         mGate;
     std::optional<game::Ticket>            mStep, mArmedCapture;

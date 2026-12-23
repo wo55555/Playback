@@ -96,8 +96,11 @@ void setOptionalError(std::string* error, std::string message) {
 
 } // namespace
 Recorder::Recorder(game::Context& context, std::filesystem::path replaysDirOverride)
-: mContext(context),
-  mCapture(context),
+: Recorder(game::host(context), std::move(replaysDirOverride)) {}
+
+Recorder::Recorder(game::IPlatformHost& host, std::filesystem::path replaysDirOverride)
+: mHost(host),
+  mCapture(mHost),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mReplaysDirOverride(std::move(replaysDirOverride)) {}
 
@@ -342,7 +345,7 @@ void Recorder::drainIngress(std::optional<game::PacketCaptureMode> nextMode, std
                 if (dimension && *dimension != mGuard.dimensionId) continue;
             }
             auto const id = entry.packetId;
-            if (!session || changesPacketSession(id)) session = game::client::sessionState(mContext);
+            if (!session || changesPacketSession(id)) session = mHost.clientSession().sessionState();
             if (entry.mode == game::PacketCaptureMode::Paused || entry.mode == game::PacketCaptureMode::Passive) {
                 mCapture.onPassiveObservedPacket(id, std::move(payload), entry.serializationMode, *session);
                 continue;
@@ -363,7 +366,7 @@ void Recorder::drainIngress(std::optional<game::PacketCaptureMode> nextMode, std
 
 void Recorder::onTick(game::TickSample const& tick) {
     if (mShutdown) return;
-    if (tick.guard != mGuard) onSessionChanged(game::client::sessionState(mContext));
+    if (tick.guard != mGuard) onSessionChanged(mHost.clientSession().sessionState());
     int delta = 1;
     {
         std::lock_guard lock(mIngressMutex);
@@ -400,7 +403,7 @@ void Recorder::transitionSessionLocked(State state) {
 }
 
 bool Recorder::startRecording(std::string* error) {
-    auto const state = game::client::sessionState(mContext);
+    auto const state = mHost.clientSession().sessionState();
     if (!mGuard.sessionId) onSessionChanged(state);
     std::lock_guard opLock(mOpMutex);
     if (mShutdown) {
@@ -414,7 +417,7 @@ bool Recorder::startRecording(std::string* error) {
         setOptionalError(error, "Recording is already active");
         return false;
     }
-    auto const snapshot = game::client::capabilities(mContext);
+    auto const snapshot = mHost.clientSession().capabilities();
     bool       ready    = true;
     for (auto const* capability :
          {&snapshot.clientTick, &snapshot.packetCapture, &snapshot.packetCodec, &snapshot.worldSnapshot}) {
@@ -425,7 +428,7 @@ bool Recorder::startRecording(std::string* error) {
             capability->primitive,
             capability->reason
         );
-        log::error(mContext, message);
+        log::error(mHost.context(), message);
         if (ready) setOptionalError(error, std::move(message));
         ready = false;
     }
@@ -444,7 +447,7 @@ bool Recorder::startRecording(std::string* error) {
         std::string pendingErr;
         if (!savePendingRecordingImpl({}, nullptr, &pendingErr)) {
             log::error(
-                mContext,
+                mHost.context(),
                 std::format("Recorder: unable to save the finished recording before starting a new one: {}", pendingErr)
             );
             setOptionalError(
@@ -453,7 +456,7 @@ bool Recorder::startRecording(std::string* error) {
             );
             return false;
         }
-        log::info(mContext, "Recorder: saved unnamed finished recording before starting a new one");
+        log::info(mHost.context(), "Recorder: saved unnamed finished recording before starting a new one");
     }
 
     auto const caps = WorldCapture::capabilitiesFrom(snapshot);
@@ -464,8 +467,8 @@ bool Recorder::startRecording(std::string* error) {
 
     std::string const displayName     = formatTimestampName();
     std::string       worldName       = state.worldName;
-    std::string const gameVersion     = game::system::gameVersion(mContext);
-    int               protocolVersion = game::system::protocolVersion(mContext);
+    std::string const gameVersion     = mHost.system().gameVersion();
+    int               protocolVersion = mHost.system().protocolVersion();
     if (protocolVersion == 0) protocolVersion = core::format::PlaybackMeta::currentProtocolVersion();
 
     {
@@ -515,7 +518,7 @@ bool Recorder::startRecording(std::string* error) {
 
 
     log::info(
-        mContext,
+        mHost.context(),
         std::format("Recorder: started recording name={} passive_packet_cache={}", displayName, caps.passivePacketCache)
     );
     return true;
@@ -580,7 +583,7 @@ bool Recorder::stopAndSave(std::filesystem::path* outSavedPath, std::string* err
                 pendingPath = mPendingRecordPath;
             }
             log::error(
-                mContext,
+                mHost.context(),
                 std::format(
                     "Recorder: unsaved replay data left at {}: {}",
                     core::util::pathToUtf8(pendingPath),
@@ -646,7 +649,7 @@ bool Recorder::finishToPending(std::string* error) {
         mHasPendingRecording.store(true, std::memory_order_release);
     }
 
-    log::info(mContext, std::format("Recorder: staged pending recording name={}", resolvedName));
+    log::info(mHost.context(), std::format("Recorder: staged pending recording name={}", resolvedName));
     return true;
 }
 
@@ -662,7 +665,7 @@ void Recorder::discard() {
         ticks = mRecordedTicks.load(std::memory_order_acquire);
         abortRecordingLocked(/*discardStaging=*/true);
     }
-    log::info(mContext, std::format("Recorder: discarded recording (ticks={})", ticks));
+    log::info(mHost.context(), std::format("Recorder: discarded recording (ticks={})", ticks));
 }
 
 bool Recorder::savePendingRecording(std::string_view name) { return savePendingRecording(name, nullptr, nullptr); }
@@ -696,7 +699,7 @@ void Recorder::discardPendingRecording() {
     std::filesystem::remove_all(pendingPath, ec);
     if (ec) {
         log::error(
-            mContext,
+            mHost.context(),
             std::format(
                 "Recorder: failed to delete discarded pending recording {}: {}",
                 core::util::pathToUtf8(pendingPath),
@@ -705,7 +708,7 @@ void Recorder::discardPendingRecording() {
         );
     } else {
         log::info(
-            mContext,
+            mHost.context(),
             std::format("Recorder: deleted discarded pending recording {}", core::util::pathToUtf8(pendingPath))
         );
     }
@@ -725,7 +728,7 @@ void Recorder::onWorldExited() {
                 pendingPath = mPendingRecordPath;
             }
             log::error(
-                mContext,
+                mHost.context(),
                 std::format(
                     "Recorder: failed to auto-save pending recording on world exit (kept at {}): {}",
                     core::util::pathToUtf8(pendingPath),
@@ -846,7 +849,7 @@ void Recorder::recordLocalViewForSession(uint64_t generation, float alpha) {
     mLocalView.recordFrame(alpha, rotation.pitch, rotation.yaw);
 }
 
-bool Recorder::isReplayMode() const { return game::client::sessionState(mContext).replayPreview; }
+bool Recorder::isReplayMode() const { return mHost.clientSession().sessionState().replayPreview; }
 
 bool Recorder::isActive() const noexcept { return isRecording(); }
 
@@ -941,7 +944,7 @@ bool Recorder::closeRecording(std::string* error) {
 
         logRecordedGamePacketSummaryLocked();
         log::debug(
-            mContext,
+            mHost.context(),
             std::format(
                 "Recorder: local view samples rate={} ticks={}/{} samples={}",
                 mLocalView.sampleRate(),
@@ -989,7 +992,7 @@ std::filesystem::path Recorder::finishSaver(std::string* error) {
     auto                       replayPath = writer->finish();
     std::optional<std::string> saverError = writer->error();
     if (!saverError && !replayPath.empty() && mAwaitingCommit && mSnapshotWritten->load(std::memory_order_acquire)
-        && mSnapshotGuard == game::client::sessionState(mContext).guard)
+        && mSnapshotGuard == mHost.clientSession().sessionState().guard)
         mCapture.onChunkSnapshotCommitted(*mAwaitingCommit);
     writer.reset();
 
@@ -1013,7 +1016,7 @@ std::filesystem::path Recorder::finishSaver(std::string* error) {
     if (saverError.has_value() || replayPath.empty()) {
         mCapture.onPendingRecordingDiscarded();
         std::string const errText = saverError.value_or("The replay saver did not return a staging path");
-        log::error(mContext, std::format("Recorder: failed to finish staging archive: {}", errText));
+        log::error(mHost.context(), std::format("Recorder: failed to finish staging archive: {}", errText));
         setOptionalError(error, errText);
         return {};
     }
@@ -1022,7 +1025,7 @@ std::filesystem::path Recorder::finishSaver(std::string* error) {
         std::filesystem::path const iconPath = replayPath / "icon.png";
         if (!mCapture.saveCapturedThumbnailPng(sessionId, iconPath)) {
             log::warn(
-                mContext,
+                mHost.context(),
                 std::format("Recorder: unable to save replay thumbnail for {}", core::util::pathToUtf8(replayPath))
             );
         }
@@ -1056,7 +1059,7 @@ bool Recorder::exportRecording(
             mExportStatus = {RecordingExportState::Failed, {}, stagingDir, message};
         }
         log::error(
-            mContext,
+            mHost.context(),
             std::format("Recorder: failed to export {}: {}", core::util::pathToUtf8(stagingDir), message)
         );
         setOptionalError(error, std::move(message));
@@ -1065,7 +1068,7 @@ bool Recorder::exportRecording(
 
     try {
         if (replayDir.empty()) {
-            auto const paths = game::system::storagePaths(mContext);
+            auto const paths = mHost.system().storagePaths();
             if (auto const* failure = game::errorOf(paths)) {
                 return fail(
                     std::format(
@@ -1125,7 +1128,7 @@ bool Recorder::exportRecording(
                     *outSavedPath = outputPath;
                 }
                 log::info(
-                    mContext,
+                    mHost.context(),
                     std::format(
                         "Exported replay {} in {:.1f} ms",
                         core::util::pathToUtf8(outputPath.filename()),
@@ -1226,7 +1229,7 @@ void Recorder::advanceDimensionTransitionTimeoutLocked(int tickDelta) {
     int32_t const targetDim = mDimensionTransitionStaging.targetDimensionId();
     if (mDimensionTransitionStaging.advanceTickAndCheckTimeout(std::clamp(tickDelta, 1, 20))) {
         log::warn(
-            mContext,
+            mHost.context(),
             std::format(
                 "Recorder: dimension transition staging to dimension {} timed out; discarding staged packets",
                 targetDim
@@ -1443,7 +1446,7 @@ void Recorder::advanceLogicalTicksLocked(bool close, int tickDelta) {
                 if (mCapture.beginRotationSnapshot(&launchErr)) {
                     mRotationInProgress = true;
                 } else if (!launchErr.empty()) {
-                    log::error(mContext, std::format("Recorder: replay snapshot launch failed: {}", launchErr));
+                    log::error(mHost.context(), std::format("Recorder: replay snapshot launch failed: {}", launchErr));
                     failRecordingLocked(launchErr);
                     return;
                 }
@@ -1470,7 +1473,7 @@ void Recorder::advanceLogicalTicksLocked(bool close, int tickDelta) {
                     mRotationInProgress = false;
                     std::string const reason =
                         stepErr.empty() ? "Unable to prepare the replay chunk snapshot" : std::move(stepErr);
-                    log::error(mContext, std::format("Recorder: replay snapshot capture failed: {}", reason));
+                    log::error(mHost.context(), std::format("Recorder: replay snapshot capture failed: {}", reason));
                     failRecordingLocked(reason);
                     return;
                 }
@@ -1535,7 +1538,7 @@ RecordingSnapshotStatus Recorder::tryWriteInitialSnapshotLocked() {
         mSnapshotFailure = std::move(stepErr);
         std::string const reason =
             mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
-        log::error(mContext, std::format("Recorder: initial snapshot capture failed: {}", reason));
+        log::error(mHost.context(), std::format("Recorder: initial snapshot capture failed: {}", reason));
         failRecordingLocked(reason);
         return RecordingSnapshotStatus::Failed;
     }
@@ -1687,7 +1690,7 @@ bool Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
     if (!mRecordingDimension.has_value()) {
         mRecordingDimension = dimensionId;
     }
-    mSnapshotGuard      = game::client::sessionState(mContext).guard;
+    mSnapshotGuard      = mHost.clientSession().sessionState().guard;
     auto& pending       = mAwaitingCommit.emplace();
     pending.generation  = generation;
     pending.status      = status;
@@ -1697,7 +1700,7 @@ bool Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
 }
 void Recorder::pollSnapshotCommitLocked() {
     if (!mAwaitingCommit || !mSnapshotWritten->load(std::memory_order_acquire)) return;
-    if (mSnapshotGuard == game::client::sessionState(mContext).guard && mArchiveWriter && !mArchiveWriter->hasError())
+    if (mSnapshotGuard == mHost.clientSession().sessionState().guard && mArchiveWriter && !mArchiveWriter->hasError())
         mCapture.onChunkSnapshotCommitted(*mAwaitingCommit);
     mAwaitingCommit.reset();
     mSnapshotWritten.reset();
@@ -1725,7 +1728,7 @@ bool Recorder::flushCaptureDeltaLocked(bool packetsOnly, LivePoseSample const* p
     }
 
     if (!packetsOnly) {
-        auto const session = game::client::sessionState(mContext);
+        auto const session = mHost.clientSession().sessionState();
         if (session.guard == mSnapshotGuard && session.playerAvailable) {
             auto const mode = protocol::resolvePlayerGameType(session.gameType, mRecordedWorldDefaultGameType);
             if (mode != mLastRecordedGameType) {
@@ -1965,7 +1968,7 @@ void Recorder::failRecordingLocked(std::string_view reason) {
         mArchiveWriter ? mArchiveWriter->recordPath() : std::filesystem::path{},
         mLastError
     };
-    log::error(mContext, std::format("Recorder: recording failed: {}", reason));
+    log::error(mHost.context(), std::format("Recorder: recording failed: {}", reason));
     mCapture.onRecordingFailed(reason);
     abortRecordingLocked(/*discardStaging=*/false);
 }
@@ -2030,7 +2033,7 @@ void Recorder::logRecordedGamePacketSummaryLocked() const {
         return it == mRecordedGamePacketCounts.end() ? uint64_t{} : it->second;
     };
     log::debug(
-        mContext,
+        mHost.context(),
         std::format(
             "Recorded timeline packet summary: AddActor={}, AddItemActor={}, RemoveActor={}, TakeItemActor={}, "
             "ActorEvent={}, LevelEvent={}, MobEquipment={}, MobArmorEquipment={}, SetActorData={}, UpdateBlock={}, "

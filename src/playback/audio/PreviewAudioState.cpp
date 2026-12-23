@@ -1,7 +1,7 @@
 #include "playback/audio/PreviewAudio.h"
 
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/utils/Log.h"
 
 #include <algorithm>
@@ -88,7 +88,7 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
         }
         if (now < releaseAt) target = 1.0f;
     }
-    bool const applied = game::isOk(game::audio::setMasterGain(game::activeContext(), target));
+    bool const applied = game::isOk(game::host(game::activeContext()).audio().setMasterGain(target));
     if (!target) gReleaseAt.store(Clock::time_point::min());
     else if (applied && *target < 1.0f) gReleaseAt.store(Clock::time_point::max());
     checkGainResult(applied);
@@ -96,7 +96,7 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
 
 [[nodiscard]] bool reset() {
     resetPlaybackState();
-    if (!game::isOk(game::audio::setMasterGain(game::activeContext(), std::nullopt))) {
+    if (!game::isOk(game::host(game::activeContext()).audio().setMasterGain(std::nullopt))) {
         log::warn(game::activeContext(), "Preview audio: gain stage reset incomplete; retry before teardown");
         return false;
     }

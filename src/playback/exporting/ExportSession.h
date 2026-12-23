@@ -4,7 +4,7 @@
 #include "ExportPauseClock.h"
 #include "OfflineRenderBoundary.h"
 
-#include "playback/game/caps/SessionCap.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/state/editing/models/Track.h"
 
 #include <array>
@@ -21,7 +21,8 @@ namespace playback::exporting {
 
 class ExportSession final {
 public:
-    ExportSession(game::Context&, core::replay::Replayer&);
+    ExportSession(game::IPlatformHost& host, core::replay::Replayer& replayer);
+    ExportSession(game::Context& context, core::replay::Replayer& replayer);
     ~ExportSession();
 
     ExportSession(ExportSession const&)            = delete;
@@ -90,7 +91,7 @@ private:
     // Muxes the finished video's audio, or keeps the sidecar WAV when the container has no audio stream.
     [[nodiscard]] bool finalizeAudio();
 
-    game::Context&          mContext;
+    game::IPlatformHost&    mHost;
     core::replay::Replayer& mReplay;
     ExportCoordinator       mCoordinator;
     OfflineRenderBoundary   mBoundary;

@@ -270,9 +270,12 @@ struct ExportSession::AudioJob {
     }
 };
 
-ExportSession::ExportSession(game::Context& context, core::replay::Replayer& replay)
-: mContext(context),
-  mReplay(replay),
+ExportSession::ExportSession(game::Context& context, core::replay::Replayer& replayer)
+: ExportSession(game::host(context), replayer) {}
+
+ExportSession::ExportSession(game::IPlatformHost& host, core::replay::Replayer& replayer)
+: mHost(host),
+  mReplay(replayer),
   mCoordinator(
       ExportCoordinatorPorts{
           [](ExportFormat format) -> std::unique_ptr<IFrameWriter> {
@@ -286,7 +289,7 @@ ExportSession::ExportSession(game::Context& context, core::replay::Replayer& rep
           [this](uint64_t index, bool cut, bool muted) { frameAccepted(index, cut, muted); }
       }
   ),
-  mBoundary(context, replay) {
+  mBoundary(mHost, replayer) {
     mCoordinator.setDeferCompletionAck(true);
 }
 
@@ -295,7 +298,7 @@ ExportSession::~ExportSession() {
 }
 
 bool ExportSession::isGameAudioCaptureAvailable() const {
-    return audio::exportcap::isAvailable(mContext);
+    return audio::exportcap::isAvailable(mHost);
 }
 
 void ExportSession::frameAccepted(uint64_t index, bool cut, bool muted) {
@@ -387,7 +390,7 @@ bool ExportSession::beginAudioCapture() {
         return false;
     }
     mTemporaryAudioCapture = std::move(*scratch);
-    if (auto gain = game::audio::setMasterGain(mContext, std::nullopt); !game::isOk(gain)) {
+    if (auto gain = mHost.audio().setMasterGain(std::nullopt); !game::isOk(gain)) {
         failExport(ExportError::CaptureUnavailable, game::errorOf(gain)->reason);
         return false;
     }
@@ -399,7 +402,7 @@ bool ExportSession::beginAudioCapture() {
         return false;
     }
     auto ticket = audio::exportcap::startCapture(
-        mContext,
+        mHost,
         [job = mJob](game::AudioChunk chunk) { job->enqueue(std::move(chunk)); },
         [job = mJob](game::AudioReceipt receipt) {
             std::lock_guard lock(job->mutex);
@@ -464,7 +467,7 @@ bool ExportSession::startExport(
         stagedVideoPath = stageDirectory / std::format("video{}", containerExtension(settings.container));
     }
     if (!mCoordinator.start(std::move(settings), project, stagedVideoPath)) {
-        if (stagedVideoPath) discardVideoStage(mContext, *stagedVideoPath, outputDirectory, false);
+        if (stagedVideoPath) discardVideoStage(mHost.context(), *stagedVideoPath, outputDirectory, false);
         mPhase = Phase::Faulted;
         return false;
     }
@@ -472,7 +475,7 @@ bool ExportSession::startExport(
     mStagedVideoOwned = false;
     mPlan             = mCoordinator.plan();
     if (!mPlan) {
-        if (stagedVideoPath) discardVideoStage(mContext, *stagedVideoPath, outputDirectory, false);
+        if (stagedVideoPath) discardVideoStage(mHost.context(), *stagedVideoPath, outputDirectory, false);
         failExport(ExportError::InvalidSettings, "The export plan was not retained by the coordinator");
         return false;
     }
@@ -525,7 +528,7 @@ bool ExportSession::startExport(
                                        : "sidecar wav (" + channels + ")";
     }
     log::info(
-        mContext,
+        mHost.context(),
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
         "warmup={}, extraRenders={}, container={} codec={} backend={} encoder={} quality={} preset={} crf={}, "
         "hideHud={}, "
@@ -566,7 +569,7 @@ bool ExportSession::finalizeAudio() {
         if (!mJob || mJob->failed || !receipt || receipt->outcome != game::TaskOutcome::Executed
             || receipt->error.code != game::ErrorCode::None || !receipt->framesDelivered) {
             log::warn(
-                mContext,
+                mHost.context(),
                 "Game audio capture failed: hasJob={}, failed={}, invalid={}, observedRate={}, observedChannels={}, "
                 "hasReceipt={}, outcome={}, errorCode={}, errorReason={}, framesDelivered={}, queuedFrames={}, "
                 "wavFinalizeOk={}, ticketMatch={}",
@@ -651,7 +654,7 @@ bool ExportSession::finalizeAudio() {
         mStagedVideoOwned          = false;
         auto const stagedVideoPath = std::exchange(mPlan->outputPath, finalPath);
         discardAudioScratch();
-        discardVideoStage(mContext, stagedVideoPath, settings.outputDirectory, false);
+        discardVideoStage(mHost.context(), stagedVideoPath, settings.outputDirectory, false);
         return true;
     } else {
         // Publish only validated audio. Never replace an existing sidecar (it may itself be an input clip).
@@ -664,7 +667,7 @@ bool ExportSession::finalizeAudio() {
             return false;
         }
         wav.clear(); // Publication consumed this reservation; the scratch name can already be reused.
-        log::info(mContext, "Export audio written to {}", core::util::pathToUtf8(sidecar));
+        log::info(mHost.context(), "Export audio written to {}", core::util::pathToUtf8(sidecar));
     }
     discardAudioScratch();
     return true;
@@ -723,7 +726,7 @@ void ExportSession::onClientUpdate(game::ClientUpdateSample const&) try {
             updateExportActivity(false, mReplay);
             mPhase = Phase::Completed;
             log::info(
-                mContext,
+                mHost.context(),
                 "Video export completed: {} frames written to {} ({} bytes in {:.2f}s)",
                 mNextFrameIndex,
                 mPlan ? core::util::pathToUtf8(mPlan->outputPath) : std::string{},
@@ -844,7 +847,7 @@ void ExportSession::cancelExport() {
     if (!isExportActive() && mPhase != Phase::Faulted) return;
     if (mPhase == Phase::Cancelling) return;
     bool const preserveFailure = mPhase == Phase::Faulted || mCoordinator.status().state == ExportState::Faulted;
-    log::info(mContext, "Video export cancelled after {} frames", mNextFrameIndex);
+    log::info(mHost.context(), "Video export cancelled after {} frames", mNextFrameIndex);
     closeCapture(true);
     mCoordinator.cancel();
     (void)pollCleanup();
@@ -894,7 +897,7 @@ bool ExportSession::parkIfPaused(ExportState state) {
             mWaitCharged.reset();
             mParked = true;
             mPauseClock.setPaused(true, now);
-            log::info(mContext, "Video export paused before frame {}", mNextFrameIndex);
+            log::info(mHost.context(), "Video export paused before frame {}", mNextFrameIndex);
         }
         return true;
     }
@@ -902,14 +905,14 @@ bool ExportSession::parkIfPaused(ExportState state) {
         mParked        = false;
         mWaitChargedAt = now;
         mPauseClock.setPaused(false, now);
-        log::info(mContext, "Video export resumed at frame {}", mNextFrameIndex);
+        log::info(mHost.context(), "Video export resumed at frame {}", mNextFrameIndex);
     }
     return false;
 }
 
 bool ExportSession::isVideoExportAvailable() const {
     if (mStopping) return false;
-    auto const bits = game::client::capabilityBits(mContext);
+    auto const bits = mHost.clientSession().capabilityBits();
     return bits.has(game::CapBit::OfflineRender) && bits.has(game::CapBit::FrameCapture)
         && bits.has(game::CapBit::ExportClock);
 }
@@ -990,7 +993,7 @@ void ExportSession::reportWaitProfile() const {
         );
     }
     log::debug(
-        mContext,
+        mHost.context(),
         "Export wait profile: frames={}, clientUpdates={} ({:.2f}/frame), totalMs={:.0f} ({:.2f}/frame); {}",
         mNextFrameIndex,
         mClientUpdates,
@@ -1052,7 +1055,7 @@ void ExportSession::failExport(ExportError error, std::string message) {
         mPhase = Phase::Faulted;
         return;
     }
-    log::error(mContext, "Video export failed at frame {}: {}", mNextFrameIndex, message);
+    log::error(mHost.context(), "Video export failed at frame {}: {}", mNextFrameIndex, message);
     // Audio can reject a job before the replay or renderer has been touched, or after both were restored.
     if (mPreviousPaused) closeCapture(true);
     bool const awaitingAck = mPhase == Phase::Finalizing && mCoordinator.isWriterReadyForCompletionAck();
@@ -1080,7 +1083,7 @@ void ExportSession::discardAudioScratch() {
         std::filesystem::remove(*scratch, ec);
         if (ec) {
             log::warn(
-                mContext,
+                mHost.context(),
                 "Unable to remove export audio scratch {}: {}",
                 core::util::pathToUtf8(*scratch),
                 ec.message()
@@ -1093,7 +1096,7 @@ void ExportSession::discardAudioScratch() {
         && mCoordinator.status().state != ExportState::Cancelling) {
         // The writer can publish after cancellation starts, without ever becoming ready for acknowledgement.
         bool const owned = std::exchange(mStagedVideoOwned, false) || mCoordinator.hasWriterPublishedOutput();
-        discardVideoStage(mContext, mPlan->outputPath, mPlan->settings.outputDirectory, owned);
+        discardVideoStage(mHost.context(), mPlan->outputPath, mPlan->settings.outputDirectory, owned);
         mPlan->outputPath.clear();
     }
 }
@@ -1115,7 +1118,7 @@ void ExportSession::closeCapture(bool cancelled) {
         if (pacing.requests != 0) {
             double const claims = static_cast<double>(std::max<uint64_t>(pacing.claims, 1));
             log::debug(
-                mContext,
+                mHost.context(),
                 "Export native tick pacing: requests={}, claims={}, claimWait avg={:.2f}ms max={:.2f}ms",
                 pacing.requests,
                 pacing.claims,
@@ -1136,9 +1139,9 @@ game::Status ExportSession::pollCleanup() {
     // The replay timeline holds pause until the last render callback has retired.
     if (game::isOk(binding)) restoreReplayState();
     if (mAudio) {
-        auto stop = audio::exportcap::stopCapture(mContext, *mAudio);
+        auto stop = audio::exportcap::stopCapture(mHost, *mAudio);
         if (!game::isOk(stop)) return stop;
-        auto drain = game::audio::drainReceipts(mContext);
+        auto drain = mHost.audio().drainReceipts();
         if (!game::isOk(drain)) return drain;
         mJob->wavFinalizeOk = mJob->wav.finalize();
         mJob->ticketMatch   = mJob->receipt && mJob->receipt->ticket == *mAudio;
@@ -1153,7 +1156,7 @@ game::Status ExportSession::shutdown() {
     if (!std::exchange(mStopping, true)) cancelExport();
     auto result = pollCleanup();
     if (!game::isOk(result)) return result;
-    auto gain = game::audio::setMasterGain(mContext, std::nullopt);
+    auto gain = mHost.audio().setMasterGain(std::nullopt);
     if (!game::isOk(gain)) return gain;
     resetExport();
     mStopped = true;

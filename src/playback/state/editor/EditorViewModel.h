@@ -5,7 +5,7 @@
 #include "playback/core/ui/HostTypes.h"
 #include "playback/utils/StateStore.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/game/System.h"
+#include "playback/game/PlatformHost.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editor/EditorUiAction.h"
@@ -14,9 +14,11 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -58,9 +60,15 @@ public:
         game::Context*                   context            = nullptr,
         SubmitDomainAction               submitDomainAction = {}
     );
+    explicit EditorViewModel(
+        configuration::PreferencesStore* prefsStore,
+        game::IPlatformHost&             host,
+        SubmitDomainAction               submitDomainAction = {}
+    );
 
     void setPreferencesStore(configuration::PreferencesStore* prefsStore);
     void setGameContext(game::Context* context);
+    void setPlatformHost(game::IPlatformHost* host) noexcept;
     void setDomainSubmitter(SubmitDomainAction submitDomainAction);
     void setTimelineActionHandler(TimelineActionHandler handler);
     void setRuntimeCallbacks(RuntimeCallbacks callbacks);
@@ -90,8 +98,9 @@ public:
 
 private:
     configuration::PreferencesStore*      mPreferencesStore{nullptr};
-    game::Context*                        mGameContext{nullptr};
+    game::IPlatformHost*                  mGameHost{nullptr};
     std::uint64_t                         mPickToken{};
+    std::shared_ptr<std::atomic_bool>     mPickCancelled;
     std::shared_future<BlockPickResult>   mPendingPick;
     SubmitDomainAction                    mSubmitDomainAction;
     TimelineActionHandler                 mTimelineActionHandler;

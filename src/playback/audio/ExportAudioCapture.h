@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/audio/AudioHooks.h"
-#include "playback/game/caps/RenderAudioCap.h"
+#include "playback/game/PlatformHost.h"
 
 namespace playback::audio::exportcap {
 
@@ -9,8 +9,14 @@ namespace playback::audio::exportcap {
 bool               install() noexcept;
 [[nodiscard]] bool uninstall() noexcept;
 [[nodiscard]] bool hasRetainedState() noexcept;
+[[nodiscard]] bool isAvailable(game::IPlatformHost& host);
 [[nodiscard]] bool isAvailable(game::Context& context = game::activeContext());
 
+[[nodiscard]] game::Result<game::Ticket> startCapture(
+    game::IPlatformHost&                    host,
+    std::function<void(game::AudioChunk)>   onChunk,
+    std::function<void(game::AudioReceipt)> completion
+);
 [[nodiscard]] game::Result<game::Ticket> startCapture(
     game::Context&                          context,
     std::function<void(game::AudioChunk)>   onChunk,
@@ -21,6 +27,7 @@ enum class FrameStep { Buffered, Mixed, Failed };
 // The ledger owns excess block samples and applies mute after consuming the exact frame slice.
 [[nodiscard]] FrameStep
 stepFrame(game::Ticket ticket, bool flush, double durationSeconds, std::function<bool()> const& needsSamples);
+[[nodiscard]] game::Status stopCapture(game::IPlatformHost& host, game::Ticket ticket);
 [[nodiscard]] game::Status stopCapture(game::Context& context, game::Ticket ticket);
 
 namespace detail {

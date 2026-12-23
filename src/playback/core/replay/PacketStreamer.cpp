@@ -93,8 +93,10 @@ void observeRosterPacket(
 
 } // namespace
 
-PacketStreamer::PacketStreamer(game::Context& context)
-: mContext(context),
+PacketStreamer::PacketStreamer(game::Context& context) : PacketStreamer(game::host(context)) {}
+
+PacketStreamer::PacketStreamer(game::IPlatformHost& host)
+: mHost(host),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mStreamActive(std::make_shared<std::atomic<bool>>(false)),
   mStreamGeneration(std::make_shared<std::atomic<uint64_t>>(1)),
@@ -206,7 +208,7 @@ void PacketStreamer::configureArchive(ReplayArchiveContext const& archive) {
     reset();
     mCrossVersionMode         = archive.compatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
     mStorageVersion           = static_cast<uint8_t>(std::clamp(archive.meta.storageVersion, 0, 255));
-    mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(game::system::gameVersion(mContext), 60);
+    mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60);
     beginExternalStream();
 }
 
@@ -296,13 +298,13 @@ void PacketStreamer::dispatchInjectBatch(game::WorldGuard guard, bool canInject)
 }
 
 void PacketStreamer::dispatchInjectBatch(bool canInject) {
-    if (canInject && hasActiveStream()) dispatchInjectBatch(game::client::sessionState(mContext).guard);
+    if (canInject && hasActiveStream()) dispatchInjectBatch(mHost.clientSession().sessionState().guard);
 }
 
 void PacketStreamer::pumpOnGameThread(game::WorldGuard guard, bool canInject) { dispatchBatch(guard, canInject, true); }
 
 void PacketStreamer::pumpOnGameThread(bool canInject) {
-    if (canInject && hasActiveStream()) pumpOnGameThread(game::client::sessionState(mContext).guard);
+    if (canInject && hasActiveStream()) pumpOnGameThread(mHost.clientSession().sessionState().guard);
 }
 
 bool PacketStreamer::drain(float dtSeconds, bool canInject) {
@@ -445,8 +447,7 @@ void PacketStreamer::endExternalSnapshot() {
     mExternalSnapshotBuffer.clear();
     // Requests received while buffering the snapshot can only be resolved against the completed index.
     std::erase_if(mQueuedSubChunkRequests, [this](auto const& req) { return discardUnserviceableRequest(req); });
-    game::system::log(
-        mContext,
+    mHost.system().log(
         game::LogLevel::Info,
         std::format(
             "PacketStreamer: queued external snapshot packets count={} deferred_subchunks={} indexed_subchunks={}",
@@ -509,8 +510,7 @@ void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
         ++mDiscardedSubChunkRequests;
         if (!mSubChunkDecodeFailedLogged) {
             mSubChunkDecodeFailedLogged = true;
-            game::system::log(
-                mContext,
+            mHost.system().log(
                 game::LogLevel::Warn,
                 std::format("PacketStreamer: failed to decode SubChunkRequestPacket (size={})", rawReq.size())
             );
@@ -547,8 +547,7 @@ void PacketStreamer::tickSubChunkWaves(
         mSnapshotLevelChunksDone = true;
         if (!mPhase1DoneLogged) {
             mPhase1DoneLogged = true;
-            game::system::log(
-                mContext,
+            mHost.system().log(
                 game::LogLevel::Info,
                 std::format(
                     "PacketStreamer: phase1 levelChunks/snapshot done ok={} fail={} (holding {} subChunk packets, "
@@ -612,8 +611,7 @@ void PacketStreamer::tickSubChunkWaves(
             mPendingSubChunkQueue.push_back(std::move(packet));
             ++mSubChunkWaveCount;
             if (mSubChunkWaveCount <= 8 || (mSubChunkWaveCount % 20) == 0) {
-                game::system::log(
-                    mContext,
+                mHost.system().log(
                     game::LogLevel::Info,
                     std::format(
                         "PacketStreamer: queued SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={}",
@@ -646,8 +644,7 @@ void PacketStreamer::tickSubChunkWaves(
             for (auto& packet : mFallbackSubChunks) {
                 mPendingSubChunkQueue.push_back(std::move(packet));
             }
-            game::system::log(
-                mContext,
+            mHost.system().log(
                 game::LogLevel::Info,
                 std::format(
                     "PacketStreamer: fallback subChunk dispatch once (reqCount={}, packets={})",
@@ -796,7 +793,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
         inFlight->fetch_sub(1, std::memory_order_acq_rel);
     };
     auto task = [this,
-                 &context = mContext,
+                 &host = mHost,
                  guard,
                  alive,
                  streamActive,
@@ -823,7 +820,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                     continue;
                 }
             }
-            auto const      status   = game::world::applyPacket(context, guard, pkt.packetId, pkt.payload);
+            auto const      status   = host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload);
             bool const      accepted = game::isOk(status);
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
             if (!alive->load(std::memory_order_acquire)) break;
@@ -861,7 +858,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
     if (direct) {
         task();
         completion(game::TaskOutcome::Executed);
-    } else if (!game::isOk(game::client::postToGameThread(mContext, guard, std::move(task), completion))) {
+    } else if (!game::isOk(mHost.clientSession().postToGameThread(guard, std::move(task), completion))) {
         // Synchronous rejection transfers neither callback to the context.
         completion(game::TaskOutcome::Rejected);
     }
@@ -988,8 +985,7 @@ void PacketStreamer::logUnmatchedSubChunkRequest(
         }
     }
 
-    game::system::log(
-        mContext,
+    mHost.system().log(
         game::LogLevel::Info,
         std::format(
             "[SubDiag] #{} base=({},{},{}) dim={} firstOff=({},{},{}) key=({},{},{},{}) indexed={} sameColumn={} "
