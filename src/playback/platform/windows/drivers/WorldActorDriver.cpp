@@ -195,11 +195,15 @@ void pinMotion(
     }
 }
 
+Packet mainHandPacket(Actor& actor, int slot) {
+    return encode(MobEquipmentPacket(actor.getRuntimeID(), actor.getCarriedItem(), slot, slot, ContainerID::Inventory));
+}
+
 void appendEquipment(std::vector<Packet>& out, Actor& actor) {
     if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
     auto const runtime = actor.getRuntimeID();
     int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
-    out.push_back(encode(MobEquipmentPacket(runtime, actor.getCarriedItem(), slot, slot, ContainerID::Inventory)));
+    out.push_back(mainHandPacket(actor, slot));
     out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
 
     using Slot = SharedTypes::Legacy::EquipmentSlot;
@@ -340,6 +344,10 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
         }
         out.actors.push_back(std::move(state));
     });
+    if (out.localActor && options.previousLocalSlot) {
+        int const slot = p->getSelectedItemSlot();
+        if (options.needsLocalMainHand(slot)) out.localMainHand = mainHandPacket(*p, slot);
+    }
     return out;
 } catch (...) {
     return failed(__func__);
@@ -361,6 +369,8 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     auto* a = resolve(k);
     if (!a || !a->isPlayer()) return invalid(__func__);
     auto&               p = static_cast<Player&>(*a);
+    int const           selected = p.getSelectedItemSlot();
+    if (selected < 0 || selected >= 9) return invalid(__func__);
     std::vector<Packet> out;
     for (int i = 0; i < 36; ++i)
         out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
@@ -370,7 +380,7 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
         ));
     out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
     PlayerHotbarPacket bar;
-    bar.mSelectedSlot     = p.getSelectedItemSlot();
+    bar.mSelectedSlot     = selected;
     bar.mShouldSelectSlot = true;
     bar.mContainerId      = ContainerID::Inventory;
     out.push_back(encode(bar));

@@ -14,11 +14,19 @@ struct ActorCaptureOptions {
     bool                      includeLocalActor{false};
     ActorDetail               localDetail{ActorDetail::Pose};
     ActorDetail               unknownDetail{ActorDetail::WithSpawn};
+    // Omitted for snapshots and non-recording callers. -1 requests the first valid selection.
+    std::optional<int> previousLocalSlot{};
+
+    [[nodiscard]] bool needsLocalMainHand(int slot) const noexcept {
+        return previousLocalSlot && slot >= 0 && slot < 9 && slot != *previousLocalSlot;
+    }
 };
 
 struct ActorCaptureBatch {
     std::vector<ActorState>   actors;
     std::optional<ActorState> localActor;
+    // Native PlayerEquipment (inventory hand only), including an explicit air stack on empty slots.
+    std::optional<Packet> localMainHand;
 };
 
 }

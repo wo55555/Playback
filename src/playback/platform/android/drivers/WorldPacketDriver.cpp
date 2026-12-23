@@ -1,5 +1,24 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 
+namespace playback::game {
+// The capture callback runs before forward(); replay must also look up the actor before injecting the removal.
+core::protocol::ActorSpawnIds resolveEquipmentRemoval(Context& c, WorldGuard guard, std::string_view payload) {
+    using namespace platform::android::detail;
+    if (payload.size() > 10 || !guard.sessionId || !runtime().isOnGameThread() || currentGuard(c) != guard) return {};
+    auto uid = core::protocol::parseRemoveActorUniqueId(payload);
+    if (!uid || !*uid || *uid == -1 || core::protocol::encodeRemoveActor(*uid) != payload) return {};
+    auto const& a     = runtime().anchors();
+    auto        level = world::internal::liveLevel(guard);
+    if (!isSanePtr(level) || !isCodePtrInImage(a.levelFetchEntityVa, a)) return {};
+    using Fetch = void* (*)(void*, int64_t, bool);
+    auto raw    = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, *uid, false);
+    if (!isSanePtr(raw)) return {};
+    auto const actor = mc::stripTag(raw);
+    if (probeEnttActorComponent<int64_t>(actor, kActorUniqueIdComponentId) != uid) return {};
+    return {*uid, probeEnttActorComponent<uint64_t>(actor, platform::android::kRuntimeIdComponentId).value_or(0)};
+}
+} // namespace playback::game
+
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world::internal;
@@ -22,7 +41,15 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
     return onGameThread(mContext, "applyPacket", g, [&](Runtime& rt) -> Status {
         if (!id || id == ids::FullChunkData || id == ids::SubChunkPacket) return invalid("applyPacket");
         if (!rt.isPacketReplayReady()) return unavailable("applyPacket");
-        return applied(rt.injectPacketOnGameThread(id, data), "applyPacket");
+        core::protocol::ActorSpawnIds removed{};
+        if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
+        bool const injected = rt.injectPacketOnGameThread(id, data);
+        if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
+            std::lock_guard lock(mContext.mutex);
+            auto&           state = mContext.observed;
+            if (state.session == g.sessionId) core::protocol::observeActorEquipment(state.equipment, id, data, removed);
+        }
+        return applied(injected, "applyPacket");
     });
 }
 

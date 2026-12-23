@@ -76,6 +76,35 @@ bool conflicts(protocol::LocalPlayerRemapSpec const& spec, LocalIdentity const& 
 }
 
 namespace ids = protocol::PacketIds;
+constexpr uint16_t kPlayerHotbar = 48;
+
+// The native codec owns the variable-size descriptor (including the version-specific air encoding).
+// Local equipment always ends in matching inventory and hotbar slots followed by ContainerID::Inventory.
+int mainHandSlot(format::SerializedPacket const& packet, uint64_t runtimeId) {
+    if (packet.packetId != ids::PlayerEquipment) return -1;
+    std::string_view bytes = packet.payload;
+    if (protocol::readVarUInt(bytes) != runtimeId || bytes.size() < 4 || bytes.back() != 0) return -1;
+    auto const tail = bytes.substr(bytes.size() - 3);
+    int const  slot = static_cast<uint8_t>(tail[1]);
+    return slot < 9 && tail[0] == tail[1] ? slot : -1;
+}
+
+void appendLocalSelection(
+    std::vector<format::SerializedPacket>& packets,
+    int                                    slot,
+    format::SerializedPacket               hand,
+    uint64_t                               runtimeId
+) {
+    // Only the last observation of each kind matters if the server echoed the selection this tick.
+    std::string bar{static_cast<char>(slot), char(0), char(1)};
+    auto const  lastBar =
+        std::find_if(packets.rbegin(), packets.rend(), [](auto const& p) { return p.packetId == kPlayerHotbar; });
+    auto const lastHand =
+        std::find_if(packets.rbegin(), packets.rend(), [&](auto const& p) { return mainHandSlot(p, runtimeId) >= 0; });
+    bool const writeHand = lastHand == packets.rend() || lastHand->payload != hand.payload;
+    if (lastBar == packets.rend() || lastBar->payload != bar) packets.push_back({kPlayerHotbar, std::move(bar)});
+    if (writeHand) packets.push_back(std::move(hand));
+}
 
 constexpr bool isPersistentUpdatePacketId(uint16_t packetId) noexcept {
     switch (packetId) {
@@ -260,13 +289,15 @@ game::world::ActorCaptureBatch readActors(
     game::WorldGuard                   guard,
     Spec const&                        spec,
     std::vector<game::ActorKey> const* known,
-    CaptureError&                      error
+    CaptureError&                      error,
+    std::optional<int>                 previousSlot = std::nullopt
 ) {
     game::world::ActorCaptureOptions options{
         .excludeActor      = {spec.sourceUniqueId.value_or(0), spec.sourceRuntimeId.value_or(0)},
         .includeLocalActor = true,
         .localDetail       = known ? game::ActorDetail::Pose : game::ActorDetail::WithSpawn,
         .unknownDetail     = game::ActorDetail::WithSpawn,
+        .previousLocalSlot = previousSlot,
     };
     if (known) options.knownActors = *known;
     auto batch = error.read(host.actors().captureActorStates(guard, options));
@@ -397,6 +428,7 @@ void WorldCapture::discardTickActorBatch() noexcept {
 void WorldCapture::resetCaptureCachesLocked() {
     mTerrain.clear();
     mEntities.clear();
+    mLocalSelection = {};
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
     mCamera.resetCache();
@@ -952,6 +984,7 @@ void WorldCapture::onDimensionChanged(int32_t, int32_t newDimensionId) {
     std::lock_guard lock(mMutex);
     mSnapshots.onDimensionChanged(newDimensionId);
     mCamera.resetCache();
+    mLocalSelection = {};
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
 }
@@ -1200,6 +1233,18 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         return payload;
     };
     result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);
+    int  snapshotSlot = -1;
+    auto snapshotHand = inventory.end();
+    if (result.status == Status::Ready && !error.first && !inventory.empty()) {
+        auto bar = std::ranges::find(inventory, kPlayerHotbar, &format::SerializedPacket::packetId);
+        if (bar != inventory.end() && bar->payload.size() == 3 && bar->payload[1] == 0 && bar->payload[2] == 1)
+            snapshotSlot = static_cast<uint8_t>(bar->payload[0]);
+        snapshotHand = std::ranges::find_if(inventory, [&](auto const& packet) {
+            return mainHandSlot(packet, request.remapSpec.targetRuntimeId) == snapshotSlot;
+        });
+        if (snapshotSlot < 0 || snapshotSlot >= 9 || snapshotHand == inventory.end())
+            error.fail("Invalid local snapshot selection or main hand");
+    }
     auto& passive = seed.snapshotGamePackets;
     if (result.status == Status::Ready && !error.first) {
         auto const sample = error.read(mHost.terrain().sampleWorld(guard));
@@ -1224,6 +1269,12 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
             for (auto const& packet : result.entityPackets)
                 mEntities.observePacket(packet.packetId, packet.payload, guard.dimensionId, request.remapSpec);
         }
+        // A rotation can close the previous chunk with this same batch, or finish without a delta
+        // during catch-up. Preserve the old chunk's transition before advancing the new baseline.
+        game::ActorKey const key{batch.localActor->uniqueId, batch.localActor->runtimeId};
+        if (rotation && snapshotHand != inventory.end() && snapshotSlot != mLocalSelection.previous(guard, key))
+            batch.localMainHand = *snapshotHand;
+        mLocalSelection = {guard, key, snapshotSlot};
         batch.localActor->spawnPacket.reset();
         mTickActorBatchCache.emplace(TickActorBatch{guard, std::move(batch)});
         appendMoved(passive, result.entityPackets);
@@ -1271,11 +1322,14 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     auto const guard = state.guard;
     std::unique_lock lock(mMutex);
     auto             cached = std::exchange(mTickActorBatchCache, std::nullopt);
+    game::ActorKey const localKey{spec.sourceUniqueId.value_or(0), spec.sourceRuntimeId.value_or(0)};
+    int const            previousSlot = mLocalSelection.previous(guard, localKey);
     lock.unlock();
     if (!out.failure.empty() || !guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
     CaptureError error;
-    auto batch = cached && cached->guard == guard ? std::move(cached->batch)
-                                                 : readActors(mHost, guard, spec, &mKnownActorKeys, error);
+    bool const   fromSnapshot = cached && cached->guard == guard;
+    auto         batch =
+        fromSnapshot ? std::move(cached->batch) : readActors(mHost, guard, spec, &mKnownActorKeys, error, previousSlot);
     if (error.first) {
         if (!error.transient()) out.failure = error.message();
         return;
@@ -1284,6 +1338,24 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     if (!local || local->dimensionId != guard.dimensionId || local->runtimeId != spec.sourceRuntimeId
         || local->uniqueId != spec.sourceUniqueId)
         return;
+    if (batch.localMainHand) {
+        auto&     hand = *batch.localMainHand;
+        int const slot = mainHandSlot(hand, fromSnapshot ? spec.targetRuntimeId : local->runtimeId);
+        if (slot < 0) {
+            out.failure = "Invalid local main hand packet";
+            return;
+        }
+        if (fromSnapshot || slot != previousSlot) {
+            if (!fromSnapshot
+                && (!remapActorPacket(mHost, hand, spec, error) || mainHandSlot(hand, spec.targetRuntimeId) != slot)) {
+                out.failure = error.first ? error.message() : "Local main hand remap mismatch";
+                return;
+            }
+            appendLocalSelection(out.packets, slot, std::move(hand), spec.targetRuntimeId);
+            std::lock_guard selectionLock(mMutex);
+            mLocalSelection = {guard, localKey, slot};
+        }
+    }
     // Suppress repeated snapshot spawns while tracking movement even without a synthetic spawn.
     std::unordered_map<int64_t, uint64_t> previous;
     previous.reserve(mKnownActorKeys.size());

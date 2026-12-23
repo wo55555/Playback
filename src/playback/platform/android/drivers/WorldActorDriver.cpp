@@ -1,5 +1,19 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 
+namespace playback::game::world::internal {
+namespace {
+bool captureLocalMainHand(
+    Context&,
+    WorldGuard,
+    Runtime&,
+    void*,
+    uint64_t,
+    ActorCaptureOptions const&,
+    ActorCaptureBatch&
+);
+}
+} // namespace playback::game::world::internal
+
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world;
@@ -170,6 +184,12 @@ Result<ActorCaptureBatch> AndroidWorldActorDriver::captureActorStates(WorldGuard
                                || (exclude.runtimeId && key.runtimeId == exclude.runtimeId);
             if (excluded && !captureLocal) return true;
 
+            if (captureLocal && options.previousLocalSlot
+                && !captureLocalMainHand(c, g, rt, raw, key.runtimeId, options, batch)) {
+                status = failure(ErrorCode::Failed, operation, "Unable to capture selected item");
+                return false;
+            }
+
             bool const unknown    = !excluded && !known.contains(key);
             bool const actorSpawn = unknown && options.unknownDetail == ActorDetail::WithSpawn;
             bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
@@ -268,15 +288,9 @@ Result<std::vector<Packet>> AndroidWorldActorDriver::readInventoryAndHud(WorldGu
                     for (auto const& [slot, packet] : c.observed.inventory)
                         if ((slot >> 8) == 119 || (slot >> 8) == 120) packets.push_back(packet);
                 }
-                // Retain the last offhand seen by a snapshot across subsequent main-hand updates.
-                // The observer writes the shared PlayerEquipment key; packet IDs never use the high bit.
+                // The shared observer separates hands and keeps the full merged attribute records for snapshots.
                 constexpr uint16_t offhandKey = ids::PlayerEquipment | 0x8000u;
-                auto& equipment = c.observed.equipment;
-                auto hand = equipment.find({ids::PlayerEquipment, key.runtimeId});
-                if (hand != equipment.end() && hand->second.payload.size() >= 5 && hand->second.payload.back() == 119) {
-                    equipment[{offhandKey, key.runtimeId}] = std::move(hand->second);
-                    equipment.erase(hand);
-                }
+                auto const&        equipment  = c.observed.equipment;
                 bool const hasOffhand = isLocal && (c.observed.inventory.contains(119u << 8)
                                                  || c.observed.inventory.contains((119u << 8) + 1));
                 for (auto const& [identity, packet] : equipment) {
@@ -335,25 +349,31 @@ std::string_view itemName(Context& c, WorldGuard g, int32_t id) {
 
 namespace {
 struct PlayerInventory {
+    void* supplies{};
     void* container{};
     void const* (*get)(void*, int){};
     int selected{-1};
 
-    bool resolve(Runtime& rt, void* player) {
+    bool readSelection(Runtime& rt, void* player) {
         auto const& a = rt.anchors();
-        void* supplies{};
+        return rt.isOnGameThread() && snapshotField(player, a.playerSuppliesOff, supplies) && isSanePtr(supplies)
+            && isCodePtrInImage(a.playerGetSuppliesVa, a)
+            && reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.playerGetSuppliesVa))(player) == supplies
+            && snapshotField(supplies, a.playerInventorySelectedOff, selected);
+    }
+
+    bool resolveContainer(Runtime& rt) {
+        auto const& a = rt.anchors();
         uintptr_t vt{};
-        if (!rt.isOnGameThread() || !snapshotField(player, a.playerSuppliesOff, supplies) || !isSanePtr(supplies)
-            || !isCodePtrInImage(a.playerGetSuppliesVa, a)
-            || reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.playerGetSuppliesVa))(player) != supplies
-            || !snapshotField(supplies, a.playerInventoryContainerOff, container)
+        if (selected < 0 || selected >= 9 || !snapshotField(supplies, a.playerInventoryContainerOff, container)
             || !snapshotField(container, 0, vt) || !isValidVtable(vt, a)
-            || mc::stripTag(vt) != mc::stripTag(a.vtableInventory) || a.inventoryGetItemSlot < 0
-            || !snapshotField(supplies, a.playerInventorySelectedOff, selected) || selected < 0 || selected >= 9)
+            || mc::stripTag(vt) != mc::stripTag(a.vtableInventory) || a.inventoryGetItemSlot < 0)
             return false;
         get = reinterpret_cast<decltype(get)>(resolveInstanceVtableFn(container, a.inventoryGetItemSlot, 0, a));
         return get != nullptr;
     }
+
+    bool resolve(Runtime& rt, void* player) { return readSelection(rt, player) && resolveContainer(rt); }
 };
 
 // Use the active version's empty descriptor and container fields. Never retain a native stack or its network ID.
@@ -638,6 +658,40 @@ std::string inventorySlotPrefix(Runtime& rt, bool fixedId) {
     throw BadUpdate{};
 }
 
+Packet mainHandPacket(Runtime& rt, uint64_t runtimeId, int slot, std::string_view descriptor) {
+    core::format::ByteBuffer wire;
+    wire.writeUnsignedVarInt64(runtimeId);
+    wire.mBuffer.append(descriptor);
+    wire.writeByte(static_cast<uint8_t>(slot));
+    wire.writeByte(static_cast<uint8_t>(slot));
+    wire.writeByte(0); // Inventory
+    if (!validSnapshotPacket(rt, ids::PlayerEquipment, wire.mBuffer)) throw BadUpdate{};
+    return {ids::PlayerEquipment, std::move(wire.mBuffer)};
+}
+
+bool captureLocalMainHand(
+    Context&                   c,
+    WorldGuard                 g,
+    Runtime&                   rt,
+    void*                      raw,
+    uint64_t                   runtimeId,
+    ActorCaptureOptions const& options,
+    ActorCaptureBatch&         batch
+) try {
+    PlayerInventory inventory;
+    if (!inventory.readSelection(rt, raw)) return false;
+    int const slot = inventory.selected;
+    if (!options.needsLocalMainHand(slot)) return true;
+    if (!inventory.resolveContainer(rt)) return false;
+    auto       item    = readStack(c, g, rt, inventory.get(inventory.container, slot));
+    bool const fixedId = fixedItemId(rt);
+    if (item.id) restoreBlockId(c, g, runtimeId, slot, fixedId, inventorySlotPrefix(rt, fixedId), item);
+    batch.localMainHand = mainHandPacket(rt, runtimeId, slot, item.encode(fixedId));
+    return true;
+} catch (BadUpdate const&) {
+    return false;
+}
+
 core::protocol::MinimalAddPlayerSpec playerSpec(Runtime& rt, WorldGuard g, void* raw, ActorState const& actor) {
     core::protocol::MinimalAddPlayerSpec spec;
     spec.uniqueId = actor.uniqueId;
@@ -815,16 +869,21 @@ bool appendLiveHud(
     }
     for (auto& slot : equipmentSlots) out.push_back(std::move(slot));
     // Empty offhand and armor slots may never receive an equipment or inventory packet.
+    std::string selectedItem;
     for (int slot = 0; slot < 36; ++slot) {
         step      = "readStack(slot=" + std::to_string(slot) + ")";
         auto item = readStack(c, g, rt, inventory.get(inventory.container, slot));
         if (localInventory) restoreBlockId(c, g, runtimeId, slot, fixedId, prefix, item);
-        out.push_back(slotPacket(0, slot, item.encode(fixedId)));
+        auto descriptor = item.encode(fixedId);
+        out.push_back(slotPacket(0, slot, descriptor));
+        if (slot == inventory.selected) selectedItem = std::move(descriptor);
     }
     step = "hotbar";
     std::string hotbar{static_cast<char>(inventory.selected), char(0), char(1)};
     if (!validSnapshotPacket(rt, hotbarId, hotbar)) return setFail("hotbar");
     out.push_back({hotbarId, std::move(hotbar)});
+    step = "mainHand";
+    out.push_back(mainHandPacket(rt, runtimeId, inventory.selected, selectedItem));
     step          = "duplicateDataItemType";
     bool dupType  = duplicateDataItemType(rt);
     step          = "playerMetadata";

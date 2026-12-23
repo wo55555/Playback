@@ -149,6 +149,15 @@ private:
     std::set<std::string>                        mAnnouncedPacks;
     std::map<int32_t, std::set<game::ColumnKey>> mObservedColumns;
     std::vector<game::ActorKey>                  mKnownActorKeys;
+    struct LocalSelection {
+        game::WorldGuard guard{};
+        game::ActorKey   actor{};
+        int              slot{-1};
+
+        int previous(game::WorldGuard world, game::ActorKey key) const noexcept {
+            return guard == world && actor == key ? slot : -1;
+        }
+    } mLocalSelection;
     struct TickActorBatch {
         game::WorldGuard               guard;
         game::world::ActorCaptureBatch batch;
