@@ -622,6 +622,13 @@ struct AndroidGameAnchors {
     uintptr_t itemInHandRendererOverlayRenderVa = 0;
     uintptr_t vanillaOffsetGetCameraPosVa         = 0; // Optional: Vec3 (Actor*, float alpha)
     uintptr_t actorIsOnFireVa                   = 0; // Optional: bool (Actor const*)
+    uintptr_t vanillaCameraApiTryGetPortalDataVa = 0; // Optional: PortalData (VanillaCameraAPI*)
+    uintptr_t togglePerspectiveVa                = 0; // Optional: void (ClientInstance*)
+    int32_t   mobEffectDurationOff               = -1; // Optional: MobEffectInstance::mDuration offset
+    int32_t   uiRenderContextFillRectSlot        = -1; // Optional: MinecraftUIRenderContext::fillRectangle vtable slot index
+    int32_t   clientGuiScaleSizeSlot             = -1; // Optional: ClientInstance screen-metrics getter vtable slot index
+    int32_t   screenMetricsOff                   = -1; // Optional: offset returned by screen metrics helper (e.g. 0x40)
+    int32_t   screenMetricsSizeOff               = -1; // Optional: Vec2 size offset loaded via ldp s0, s1 (e.g. 0x10)
     uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)

@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
@@ -45,6 +46,16 @@ thread_local bool     gDrivingFmodNrtUpdate = false;
 thread_local unsigned gLeaseDepth{};
 
 RuntimeDispatch& gDispatch = *new RuntimeDispatch;
+
+int64_t committedOverlayTick() {
+    auto& c = game::activeContext();
+    std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    {
+        std::lock_guard lock(c.mutex);
+        store = c.entityPoseSampler.store;
+    }
+    return store ? store->lastCommittedTick() : -1;
+}
 
 float rayDistance(game::Vec3 a, game::Vec3 b) noexcept {
     float const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
@@ -748,6 +759,64 @@ struct OverlayActors {
     void* subject{};
 };
 thread_local OverlayActors gOverlayActors{};
+thread_local core::replay::PortalDistortionState gPortalWarp;
+
+constexpr uint64_t fnv1a64(std::string_view text) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : text) hash = (hash ^ c) * 1099511628211ULL;
+    return hash;
+}
+
+bool insidePortal(void* subject) {
+    constexpr uint32_t insideBlockComponent = 0xc1c8fb69;
+    constexpr size_t kInsideBlockStride = 0x18;
+    constexpr auto portal = fnv1a64("minecraft:portal");
+    constexpr auto endPortal = fnv1a64("minecraft:end_portal");
+    uintptr_t block{}, type{};
+    uint64_t hash{};
+    auto const probe = probeEntityComponentBytes(
+        [](uintptr_t addr, size_t size, void* out) { return readProcessMemory(mc::stripTag(addr), size, out); },
+        mc::stripTag(subject), insideBlockComponent, kInsideBlockStride, 0, &block, sizeof(block)
+    );
+    return probe.stage == ProbeStage::ok && isSaneAddr(block)
+        && readProcessMemory(mc::stripTag(block) + 0x68, sizeof(type), &type) && isSaneAddr(type)
+        && readProcessMemory(mc::stripTag(type) + 0xc8, sizeof(hash), &hash) && (hash == portal || hash == endPortal);
+}
+
+uintptr_t overlayVirtual(void* object, int32_t slot, AndroidGameAnchors const& a) {
+    uintptr_t table{}, fn{};
+    if (slot < 0 || !isSanePtr(object) || !readProcessMemory(mc::stripTag(object), sizeof(table), &table)
+        || !isValidVtable(table, a)
+        || !readProcessMemory(mc::stripTag(table) + sizeof(fn) * static_cast<size_t>(slot), sizeof(fn), &fn)
+        || !isCodePtrInImage(fn, a)) return 0;
+    return mc::stripTag(fn);
+}
+
+void drawSleepVignette(void* ui, void* client, AndroidGameAnchors const& a, float alpha) {
+    if (a.uiRenderContextFillRectSlot < 0 || a.clientGuiScaleSizeSlot < 0 || a.screenMetricsOff < 0
+        || a.screenMetricsSizeOff < 0) return;
+    // AAPCS64 indirect result (x8): lifetime token followed by the borrowed GUI pointer.
+    struct GuiRef {
+        AndroidGameRuntime::RawSharedPtr token;
+        uintptr_t gui{};
+        ~GuiRef() { releaseMcSharedPtr(token); }
+    };
+    static_assert(offsetof(GuiRef, gui) == 0x10);
+    auto getGui = reinterpret_cast<GuiRef (*)(void*)>(overlayVirtual(client, a.clientGuiScaleSizeSlot, a));
+    if (!getGui) return;
+    auto const ref = getGui(client);
+    uint8_t alive{};
+    if (!isSanePtr(ref.token.ptr) || !readProcessMemory(mc::stripTag(ref.token.ptr), sizeof(alive), &alive)
+        || !(alive & 1u) || !isSaneAddr(ref.gui)) return;
+    struct Size { float w, h; } size{};
+    if (!readProcessMemory(mc::stripTag(ref.gui) + a.screenMetricsOff + a.screenMetricsSizeOff, sizeof(size), &size)
+        || !std::isfinite(size.w) || !std::isfinite(size.h) || size.w <= 0.f || size.h <= 0.f) return;
+    struct Rect { float left, right, top, bottom; };
+    struct Color { float r, g, b, a; };
+    using FillRect = void (*)(void*, Rect const&, Color const&, float);
+    auto fill = reinterpret_cast<FillRect>(overlayVirtual(ui, a.uiRenderContextFillRectSlot, a));
+    if (fill) fill(ui, {0.f, size.w, 0.f, size.h}, {16.f / 255.f, 16.f / 255.f, 32.f / 255.f, 1.f}, alpha);
+}
 
 struct ScopedOverlayActors {
     OverlayActors previous;
@@ -764,13 +833,13 @@ struct ScopedPortalTimes {
     uint32_t savedCurrent{};
     uint32_t savedPrevious{};
 
-    ScopedPortalTimes(void* player, AndroidGameAnchors const& a)
+    ScopedPortalTimes(void* player, AndroidGameAnchors const& a, float portal)
     : local(player), current(a.playerPortalEffectTimeOff), previous(a.playerOPortalEffectTimeOff) {
         if (current < 0 || previous < 0) return;
         savedCurrent  = readField<uint32_t>(local, current);
         savedPrevious = readField<uint32_t>(local, previous);
-        writeField(local, current, uint32_t{0});
-        writeField(local, previous, uint32_t{0});
+        writeField(local, current, portal);
+        writeField(local, previous, portal);
     }
 
     ~ScopedPortalTimes() {
@@ -780,6 +849,82 @@ struct ScopedPortalTimes {
     }
 };
 } // namespace
+
+void AndroidGameRuntime::HookOwner::togglePerspectiveDetour(void* client) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto orig = reinterpret_cast<decltype(&togglePerspectiveDetour)>(loadOrigPtr(rt.mHookOwner->origTogglePerspective));
+    if (!orig) return;
+    auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+    if (!rt.isStopping() && core::replay::shouldBlockTogglePerspective(true, state.following)) return;
+    orig(client);
+}
+
+void AndroidGameRuntime::HookOwner::hudVignetteRendererRenderDetour(
+    void* self, void* uiRenderContext, void* client, void* owner, int pass
+) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto orig = reinterpret_cast<decltype(&hudVignetteRendererRenderDetour)>(
+        loadOrigPtr(rt.mHookOwner->origHudVignetteRendererRender)
+    );
+    if (!orig) return;
+    auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+    if (!rt.isStopping() && core::replay::shouldRenderSleepVignette(
+            state.following, state.thirdPersonFollow, state.viewWeight)) {
+        auto const alpha = core::replay::computeSleepVignetteAlpha(state.sleepTicks);
+        if (alpha > 0.f) drawSleepVignette(uiRenderContext, client, rt.mDetourAnchors, alpha);
+    }
+    orig(self, uiRenderContext, client, owner, pass);
+}
+
+std::optional<core::replay::ScreenEffectSample>
+AndroidGameRuntime::HookOwner::sampleSubjectScreenEffect(void* subject, AndroidGameAnchors const& a) {
+    if (!isSanePtr(subject)) return std::nullopt;
+    auto const tick = committedOverlayTick();
+    if (tick < 0) return std::nullopt;
+    auto& rt = AndroidGameRuntime::instance();
+    auto hasEffect = reinterpret_cast<decltype(&actorHasEffectDetour)>(loadOrigPtr(rt.mHookOwner->origActorHasEffect));
+    constexpr int nausea = 9;
+    core::replay::ScreenEffectSample sample{};
+    sample.tick = tick;
+    sample.valid = true;
+    sample.nauseaPresent = hasEffect && hasEffect(subject, nausea);
+    sample.nauseaActive = sample.nauseaPresent;
+    if (sample.nauseaPresent && isCodePtrInImage(a.actorGetEffectVa, a) && a.mobEffectDurationOff >= 0) {
+        auto getEffect = reinterpret_cast<void const* (*)(void*, int)>(mc::stripTag(a.actorGetEffectVa));
+        auto const* effect = getEffect(subject, nausea);
+        int32_t duration{};
+        if (isSanePtr(effect) && readProcessMemory(mc::stripTag(effect) + a.mobEffectDurationOff, sizeof(duration), &duration))
+            sample.nauseaActive = core::replay::isNauseaEffectActive(true, duration);
+    }
+    sample.insidePortal = insidePortal(subject);
+    return sample;
+}
+
+AndroidGameRuntime::HookOwner::PortalData
+AndroidGameRuntime::HookOwner::vanillaCameraApiTryGetPortalDataDetour(void* self) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto orig = reinterpret_cast<decltype(&vanillaCameraApiTryGetPortalDataDetour)>(
+        loadOrigPtr(rt.mHookOwner->origVanillaCameraApiTryGetPortalData)
+    );
+    if (!orig) return {};
+    auto data = orig(self);
+    auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+    auto* subject = state.following ? resolveActiveFollowedSubjectActor() : nullptr;
+    auto const sample = sampleSubjectScreenEffect(subject, rt.mDetourAnchors);
+    if (!sample) {
+        gPortalWarp.reset();
+        return data;
+    }
+    auto const warp = gPortalWarp.advance(sample->tick, sample->nauseaPresent, sample->nauseaActive, sample->insidePortal);
+    if (warp.level > 0.f && (data.hasValue & 0xffu)) {
+        data.time = std::max(data.time, warp.level);
+        data.rotation = warp.rotation;
+    }
+    return data;
+}
 
 bool AndroidGameRuntime::HookOwner::playerIsScopingDetour(void* player) {
     auto& rt = AndroidGameRuntime::instance();
@@ -847,8 +992,11 @@ void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
 
     // Keep the overlay on the observer (PC ce3e9856d1). Reading LocalPlayer-only portal offsets
     // on a RemotePlayer, directly or via orig, can read out of bounds and turn the whole screen purple.
+    auto const sample = sampleSubjectScreenEffect(subject, rt.mDetourAnchors);
+    if (!sample) gPortalWarp.reset();
+    float const portal = sample ? gPortalWarp.advancePortal(sample->tick, sample->nauseaPresent, sample->insidePortal) : 0.f;
     ScopedOverlayActors scope(actor, subject);
-    ScopedPortalTimes portal(actor, rt.mDetourAnchors);
+    ScopedPortalTimes times(actor, rt.mDetourAnchors, portal);
     orig(self, screenCtx, arg2, actor, arg4, alpha);
 }
 
@@ -1330,6 +1478,36 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->itemInHandRendererOverlayHooked,
             "ItemInHandRenderer::overlayRender"
         );
+    if (viewAnchors.togglePerspectiveVa)
+        installDetour(
+            viewAnchors.togglePerspectiveVa,
+            viewAnchors,
+            hookEntry<&HookOwner::togglePerspectiveDetour>(),
+            mHookOwner->origTogglePerspective,
+            mHookOwner->togglePerspectiveHook,
+            mHookOwner->togglePerspectiveHooked,
+            "ClientInstance::togglePerspective"
+        );
+    if (viewAnchors.vanillaCameraApiTryGetPortalDataVa)
+        installDetour(
+            viewAnchors.vanillaCameraApiTryGetPortalDataVa,
+            viewAnchors,
+            hookEntry<&HookOwner::vanillaCameraApiTryGetPortalDataDetour>(),
+            mHookOwner->origVanillaCameraApiTryGetPortalData,
+            mHookOwner->vanillaCameraApiTryGetPortalDataHook,
+            mHookOwner->vanillaCameraApiTryGetPortalDataHooked,
+            "VanillaCameraAPI::tryGetPortalData"
+        );
+    if (viewAnchors.hudVignetteRendererRenderVa)
+        installDetour(
+            viewAnchors.hudVignetteRendererRenderVa,
+            viewAnchors,
+            hookEntry<&HookOwner::hudVignetteRendererRenderDetour>(),
+            mHookOwner->origHudVignetteRendererRender,
+            mHookOwner->hudVignetteRendererRenderHook,
+            mHookOwner->hudVignetteRendererRenderHooked,
+            "HudVignetteRenderer::render"
+        );
     if (viewAnchors.particleEngineTickVa)
         hooks.particle = installDetour(
             viewAnchors.particleEngineTickVa,
@@ -1624,6 +1802,9 @@ bool AndroidGameRuntime::shutdown() {
         mHookOwner->vanillaOffsetGetCameraPosHooked.store(false, std::memory_order_release);
         mHookOwner->actorIsOnFireHooked.store(false, std::memory_order_release);
         mHookOwner->itemInHandRendererOverlayHooked.store(false, std::memory_order_release);
+        mHookOwner->togglePerspectiveHooked.store(false, std::memory_order_release);
+        mHookOwner->vanillaCameraApiTryGetPortalDataHooked.store(false, std::memory_order_release);
+        mHookOwner->hudVignetteRendererRenderHooked.store(false, std::memory_order_release);
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);
         mTheEndDimensionTickHooked.store(false, std::memory_order_release);
@@ -1744,6 +1925,9 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mHookOwner->origPlayerIsScoping);
             clearOrigPtr(mHookOwner->origActorHasEffect);
             clearOrigPtr(mHookOwner->origItemInHandRendererOverlay);
+            clearOrigPtr(mHookOwner->origTogglePerspective);
+            clearOrigPtr(mHookOwner->origVanillaCameraApiTryGetPortalData);
+            clearOrigPtr(mHookOwner->origHudVignetteRendererRender);
             clearOrigPtr(mOrigDimensionGetTimeOfDay);
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);

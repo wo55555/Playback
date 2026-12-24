@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/io/ReplayPackArchive.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
@@ -47,6 +48,14 @@ inline void setReplayDefaultGameType(int32_t gameType) noexcept {
     mReplayDefaultGameType.store(gameType, std::memory_order_release);
 }
 
+struct alignas(16) OverlayFollowState {
+    bool  following{};
+    bool  thirdPersonFollow{};
+    float viewWeight{};
+    float sleepTicks{};
+};
+int64_t committedOverlayTick();
+
 // The runtime is a singleton. Trampolines use the same dispatch leases and
 // shutdown drain as HookOwner; only scalar presentation state crosses threads.
 struct PresentationHooks {
@@ -57,12 +66,14 @@ struct PresentationHooks {
     void*              particleRenderOriginal[3]{};
     std::atomic_bool   particleRenderInstalled[3]{}, particleRenderHooked{};
     std::atomic_bool   active{}, closing{};
+    std::atomic<OverlayFollowState> overlayFollow{};
     std::atomic_bool   restorePending{}, previewEnabled{};
     std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
     std::atomic<float> roll{}, partialTick{-1.f};
 
     bool frameReady() const noexcept { return frame && (renderLevel || alpha); }
     void reset() noexcept {
+        overlayFollow.store({}, std::memory_order_release);
         mHideFirstPersonHands = pauseParticles = false;
         roll                                   = 0.f;
         partialTick                            = -1.f;
@@ -1120,6 +1131,16 @@ struct AndroidGameRuntime::PackOwnership {
 };
 
 struct AndroidGameRuntime::HookOwner {
+    struct PortalData {
+        float time, rotation, option;
+        uint32_t hasValue;
+    };
+    static_assert(sizeof(PortalData) == 16);
+    static void togglePerspectiveDetour(void* client);
+    static PortalData vanillaCameraApiTryGetPortalDataDetour(void* self);
+    static void hudVignetteRendererRenderDetour(void* self, void* uiRenderContext, void* client, void* owner, int pass);
+    static std::optional<core::replay::ScreenEffectSample>
+    sampleSubjectScreenEffect(void* subject, AndroidGameAnchors const& a);
     struct OverlayVec3 {
         float x = 0.0f;
         float y = 0.0f;
@@ -1141,6 +1162,12 @@ struct AndroidGameRuntime::HookOwner {
     void*             origVanillaOffsetGetCameraPos{};
     void*             origActorIsOnFire{};
     void*             origItemInHandRendererOverlay{};
+    void*             origTogglePerspective{};
+    void*             origVanillaCameraApiTryGetPortalData{};
+    void*             origHudVignetteRendererRender{};
+    std::atomic<bool> togglePerspectiveHooked{false};
+    std::atomic<bool> vanillaCameraApiTryGetPortalDataHooked{false};
+    std::atomic<bool> hudVignetteRendererRenderHooked{false};
     std::atomic<bool> playerIsScopingHooked{false};
     std::atomic<bool> actorHasEffectHooked{false};
     std::atomic<bool> vanillaOffsetGetCameraPosHooked{false};
@@ -1162,6 +1189,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
+    detail::HookHandle togglePerspectiveHook, vanillaCameraApiTryGetPortalDataHook, hudVignetteRendererRenderHook;
     detail::HookHandle playerIsScopingHook, actorHasEffectHook, vanillaOffsetGetCameraPosHook, actorIsOnFireHook,
         itemInHandRendererOverlayHook;
     detail::HookHandle particleRenderHooks[3];

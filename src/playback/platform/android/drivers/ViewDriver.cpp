@@ -1,6 +1,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -637,8 +638,6 @@ struct SavedHud {
 
 // Game-thread only. Remember identities for comparison; re-resolve every native receiver before use.
 struct NativeBaseline {
-    char const*                        handError{};
-    std::optional<SubjectHandPass>     failedPass;
     std::optional<int>                 handMode;
     std::optional<McTagOwner>          handItem;
     int                                handSlot{};
@@ -733,16 +732,39 @@ void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a, char con
     return level;
 }
 
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-// The hook is installed on first follow and drained by HookOwner via gDispatch.installed.
-void* handRenderOriginal{};
-
 bool subjectSleeping(void* subject) {
     constexpr uint16_t extendedFlags = 92;
     constexpr uint64_t sleeping = uint64_t{1} << (76 - 64);
     auto flags = SynchedItems(subject).read<uint64_t>(extendedFlags);
     return flags && (*flags & sleeping);
 }
+
+void publishOverlayFollow(Context& c, void* subject, bool sleeping) {
+    static thread_local void* lastSubject{};
+    static thread_local int64_t lastTick{-1};
+    auto const& o = c.presentation.observer;
+    OverlayFollowState state{};
+    state.following = presentationHooks.active && o.followActive;
+    state.thirdPersonFollow = o.followActive && c.presentation.camera.thirdPerson;
+    if (state.following && subject) {
+        state.viewWeight = state.thirdPersonFollow ? 0.f : 1.f;
+        if (sleeping) {
+            auto const tick = committedOverlayTick();
+            auto const prev = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+            if (tick >= 0) {
+                bool const continued = prev.following && lastSubject == subject && lastTick >= 0 && tick >= lastTick;
+                state.sleepTicks = continued ? prev.sleepTicks + (tick != lastTick ? 1.f : 0.f) : 1.f;
+            }
+            lastTick = tick;
+        } else lastTick = -1;
+    }
+    lastSubject = state.following ? subject : nullptr;
+    presentationHooks.overlayFollow.store(state, std::memory_order_release);
+}
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+// The hook is installed on first follow and drained by HookOwner via gDispatch.installed.
+void* handRenderOriginal{};
 
 using platform::android::ProbeResult;
 using platform::android::ProbeStage;
@@ -864,6 +886,11 @@ struct ScopedHandPass {
     HandUse borrowedUse{};
     std::array<float, 4> savedHeights{};
     void* heightOwner{};
+    void* flagContext{};
+    void (*setFlag)(void*, int, bool){};
+    bool invisible{}, hiddenWhenInvisible{};
+    static constexpr int invisibleFlag = core::protocol::kActorFlagInvisible;
+    static constexpr int hiddenFlag = core::protocol::kActorFlagHiddenWhenInvisible;
 
     std::array<int32_t, 4> heightOffsets() const {
         return {anchors.itemInHandHeightOff, anchors.itemInHandOldHeightOff,
@@ -1012,10 +1039,13 @@ struct ScopedHandPass {
 
     char const* apply(void* subject, void const* carried, int mode, Anchors const& a) {
         // Snapshot values before native setters, which can themselves move or reset components.
+        std::optional<Swing> subjectSwing;
         if (a.mobSwingingOff >= 0 && a.mobSwingingHandOff >= 0 && a.mobSwingTimeOff >= 0
             && a.mobAttackAnimOff >= 0 && a.mobOAttackAnimOff >= 0) {
             savedSwing = readSwing(local.player);
-            if (!savedSwing) {
+            subjectSwing = mc::stripTag(subject) == mc::stripTag(local.player) ? savedSwing : readSwing(subject);
+            if (!savedSwing || !subjectSwing) {
+                savedSwing.reset();
                 saved.reset();
                 return "hand: swing snapshot";
             }
@@ -1038,14 +1068,9 @@ struct ScopedHandPass {
             }
         }
         borrowUse(subject);
-        if (savedSwing) {
-            Swing idle{};
-            idle.hand = savedSwing->hand;
-            auto swing = mc::stripTag(subject) != mc::stripTag(local.player) ? readSwing(subject) : std::nullopt;
-            writeSwing(swing.value_or(idle));
-        }
+        if (subjectSwing) writeSwing(*subjectSwing);
         auto const frame = keyframe::currentCameraTimelineRenderContext();
-        auto const time = frame ? frame->time : core::replay::ReplaySampleTime{-1, 1};
+        auto const time = frame ? frame->time : core::replay::ReplaySampleTime{committedOverlayTick(), 1};
         if (handAnimation.guard != guard || handAnimation.subject != subject || !time.isValid()) {
             handAnimation = {};
             handAnimation.guard = guard;
@@ -1083,11 +1108,26 @@ struct ScopedHandPass {
                 writeField(to, delta, v);
             }
         });
+        if (mc::stripTag(subject) != mc::stripTag(local.player) && isCodePtrInImage(a.entityGetStatusFlagVa, a)
+            && isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
+            auto getFlag = reinterpret_cast<bool (*)(void const*, int)>(mc::stripTag(a.entityGetStatusFlagVa));
+            setFlag = reinterpret_cast<decltype(setFlag)>(mc::stripTag(a.entitySetStatusFlagVa));
+            // The embedded EntityContext follows the Actor vptr, as in Entities.cpp.
+            flagContext = static_cast<std::byte*>(subject) + sizeof(void*);
+            invisible = getFlag(flagContext, invisibleFlag);
+            hiddenWhenInvisible = getFlag(flagContext, hiddenFlag);
+            setFlag(flagContext, invisibleFlag, false);
+            setFlag(flagContext, hiddenFlag, false);
+        }
         return nullptr;
     }
     ~ScopedHandPass() {
-        if (!runtime().isInWorld() || guard != currentGuard(context) || localPlayer(context, anchors) != local.player)
-            return;
+        if (!runtime().isInWorld() || guard != currentGuard(context)) return;
+        if (flagContext) {
+            setFlag(flagContext, hiddenFlag, hiddenWhenInvisible);
+            setFlag(flagContext, invisibleFlag, invisible);
+        }
+        if (localPlayer(context, anchors) != local.player) return;
         std::array<float, 4> current{};
         if (heightOwner && liveRenderer() == heightOwner && readHeights(heightOwner, current)) writeHeights(savedHeights);
         auto& baseline    = nativeBaseline();
@@ -1159,21 +1199,26 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
         RenderGuard() { mInFirstPersonHandPass = true; }
         ~RenderGuard() { mInFirstPersonHandPass = false; }
     } guard;
-    auto fail = [pass = c.presentation.subjectHandPass(*c.presentationGuard)](char const* reason) -> void* {
-        auto& baseline      = nativeBaseline();
-        baseline.failedPass = pass;
-        baseline.handError  = reason;
-        return nullptr;
+    auto fail = [&](char const* reason) -> void* {
+        static thread_local std::chrono::steady_clock::time_point nextWarning{};
+        auto const now = std::chrono::steady_clock::now();
+        if (now >= nextWarning) {
+            nextWarning = now + std::chrono::seconds(5);
+            __android_log_print(ANDROID_LOG_WARN, "Playback", "%s; using native hands", reason);
+        }
+        return orig(screen, context, player);
     };
     auto subject = subjectPlayer(presentationLevel(c, *c.presentationGuard, a), o, a);
-    if (subject && subjectSleeping(subject)) return nullptr;
+    bool const sleeping = subject && subjectSleeping(subject);
+    publishOverlayFollow(c, subject, sleeping);
+    if (sleeping) return nullptr;
     if (!subject) return fail("hand: subject identity");
     InventoryView local;
     if (!local.resolve(player, a)) return fail("hand: inventory");
     auto mode = subjectMode(subject, a, o.followingRecorder, false).value_or(local.mode);
     if (mode == kGameTypeSpectator) return nullptr;
     std::optional<NativeStack> recordedHand;
-    ScopedHandPass             pass(c, local, a);
+    std::optional<ScopedHandPass> pass(std::in_place, c, local, a);
     void const*                carried{};
     // The recorder uses the observer's packet-fed inventory and the confirmed HUD selection.
     if (!o.followingRecorder) {
@@ -1189,10 +1234,13 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
         }
         auto tag = saveStack(local.get(local.container, local.selected), a);
         if (!isSanePtr(carried) || !tag) return fail("hand: carried item");
-        pass.saved.emplace(a, tag);
-        pass.savedTag.emplace(std::move(tag));
+        pass->saved.emplace(a, tag);
+        pass->savedTag.emplace(std::move(tag));
     }
-    if (auto error = pass.apply(subject, carried, mode, a)) return fail(error);
+    if (auto error = pass->apply(subject, carried, mode, a)) {
+        pass.reset(); // Roll back any partial mode change before calling the native renderer.
+        return fail(error);
+    }
     return orig(screen, context, player);
 }
 #endif
@@ -1512,8 +1560,7 @@ void restorePresentationImpl(
         if (current.sessionId == guard.sessionId && current.dimensionId != guard.dimensionId) {
             // Only fog belongs to the outgoing dimension. Keep the original session baselines.
             saved.weather = nullptr;
-            saved.failedPass.reset();
-            saved.handError     = nullptr;
+            presentationHooks.overlayFollow.store({}, std::memory_order_release);
             c.presentationGuard = guard = current;
             if (dimensionChangeOnly && !presentationHooks.restorePending && !presentationHooks.closing) return;
         }
@@ -1763,11 +1810,8 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             c.baselineHud       = rt.isForceHideHud();
             c.presentationGuard = g;
         }
-        // Only presentation failures expire with the request. Native writes still need rollback on exit or switch.
+        // Native writes still need rollback on exit or switch.
         auto handError = saved.handRestoreError();
-        if (!handError && handPass && handPass == saved.failedPass) handError = saved.handError;
-        saved.failedPass.reset();
-        saved.handError = nullptr;
         auto error      = handError ? handError : mirrorObserver(c, o, a);
         if (error) {
             if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
@@ -1819,6 +1863,8 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         environmentVisuals(e);
         c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
         c.presentation = std::move(copy);
+        auto* subject = o.followActive ? subjectPlayer(c.level.load(), c.presentation.observer, a) : nullptr;
+        publishOverlayFollow(c, subject, subject && subjectSleeping(subject));
         if (cancelOnSuccess) cancelObserverTeleport(c);
         return okStatus();
     });

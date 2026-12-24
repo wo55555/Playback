@@ -383,6 +383,8 @@ namespace {
     X(itemInHandRendererOverlayRenderVa)                                                                               \
     X(vanillaOffsetGetCameraPosVa)                                                                                     \
     X(actorIsOnFireVa)                                                                                                 \
+    X(vanillaCameraApiTryGetPortalDataVa)                                                                              \
+    X(togglePerspectiveVa)                                                                                             \
     X(entityGetStatusFlagVa)                                                                                           \
     X(entitySetStatusFlagVa)                                                                                           \
     X(onGroundSetFlagVa)                                                                                               \
@@ -641,6 +643,11 @@ namespace {
     X(bgfxGlBackBufferFboOff)                                                                                          \
     X(bgfxGlMsaaBackBufferFboOff)                                                                                      \
     X(bgfxRenderFrameHeightOff)                                                                                        \
+    X(mobEffectDurationOff)                                                                                            \
+    X(uiRenderContextFillRectSlot)                                                                                     \
+    X(clientGuiScaleSizeSlot)                                                                                          \
+    X(screenMetricsOff)                                                                                                \
+    X(screenMetricsSizeOff)                                                                                            \
     X(sceneClearPassNameArgIndex)
 
 // Share the optional world fields across anchor counts, JSON sections and the text summary.
@@ -1102,7 +1109,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgSetUiSize\": " << mgSetUiSizeSlot << ",\n";
     os << "    \"ciGetViewportInfo\": " << ciGetViewportInfoSlot << ",\n";
     os << "    \"ciSetViewportInfo\": " << ciSetViewportInfoSlot << ",\n";
-    os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << "\n";
+    os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << ",\n";
+    os << "    \"uiRenderContextFillRect\": " << uiRenderContextFillRectSlot << ",\n";
+    os << "    \"clientGuiScaleSize\": " << clientGuiScaleSizeSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"dimBlockSourceOff\": " << formatSignedHex(dimBlockSourceOff) << ",\n";
@@ -1184,6 +1193,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"bgfxGlBackBufferFboOff\": " << formatSignedHex(bgfxGlBackBufferFboOff) << ",\n";
     os << "    \"bgfxGlMsaaBackBufferFboOff\": " << formatSignedHex(bgfxGlMsaaBackBufferFboOff) << ",\n";
     os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << ",\n";
+    os << "    \"mobEffectDurationOff\": " << formatSignedHex(mobEffectDurationOff) << ",\n";
+    os << "    \"screenMetricsOff\": " << formatSignedHex(screenMetricsOff) << ",\n";
+    os << "    \"screenMetricsSizeOff\": " << formatSignedHex(screenMetricsSizeOff) << ",\n";
     os << "    \"sceneClearPassNameArgIndex\": " << sceneClearPassNameArgIndex << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
@@ -1311,6 +1323,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"itemInHandRendererOverlayRender\": " << formatRvaHex(itemInHandRendererOverlayRenderVa, loadBias) << ",\n";
     os << "    \"vanillaOffsetGetCameraPos\": " << formatRvaHex(vanillaOffsetGetCameraPosVa, loadBias) << ",\n";
     os << "    \"actorIsOnFire\": " << formatRvaHex(actorIsOnFireVa, loadBias) << ",\n";
+    os << "    \"vanillaCameraApiTryGetPortalData\": " << formatRvaHex(vanillaCameraApiTryGetPortalDataVa, loadBias)
+       << ",\n";
+    os << "    \"togglePerspective\": " << formatRvaHex(togglePerspectiveVa, loadBias) << ",\n";
     os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
     os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
     os << "    \"onGroundSetFlag\": " << formatRvaHex(onGroundSetFlagVa, loadBias) << ",\n";

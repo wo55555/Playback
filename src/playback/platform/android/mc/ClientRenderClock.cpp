@@ -708,18 +708,19 @@ void detail::itemInHandRendererTickDetour(void* self) {
 
     auto& runtime = AndroidGameRuntime::instance();
     if (runtime.isStopping() || !presentationHooks.itemInHandRendererTickHooked || !isSanePtr(self)
-        || !core::runtime::shouldStepOfflineHandClock(inGrantedClientTick) || !runtime.isOnGameThread()) {
+        || !runtime.isOnGameThread()) {
         return orig(self);
     }
 
-    auto const lastOff = runtime.anchors().itemInHandLastTimeOff;
-    auto const base    = mc::stripTag(reinterpret_cast<uintptr_t>(self));
-    int64_t    last{};
-    if (lastOff < 0 || !readProcessMemory(base + lastOff, sizeof(last), &last)) return orig(self);
-
-    auto const lastTime = core::runtime::offlineHandClockLastTime(std::chrono::steady_clock::now());
-    auto const lastNs   = std::chrono::duration_cast<std::chrono::nanoseconds>(lastTime.time_since_epoch());
-    writeField<int64_t>(self, lastOff, lastNs.count());
+    if (core::runtime::shouldStepOfflineHandClock(inGrantedClientTick)) {
+        auto const lastOff = runtime.anchors().itemInHandLastTimeOff;
+        int64_t    last{};
+        if (lastOff >= 0 && readProcessMemory(mc::stripTag(self) + lastOff, sizeof(last), &last)) {
+            auto const lastTime = core::runtime::offlineHandClockLastTime(std::chrono::steady_clock::now());
+            auto const lastNs = std::chrono::duration_cast<std::chrono::nanoseconds>(lastTime.time_since_epoch());
+            writeField<int64_t>(self, lastOff, lastNs.count());
+        }
+    }
     orig(self);
     if (!runtime.isStopping()) detail::observeHandRendererTick(self);
 }
