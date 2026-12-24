@@ -367,8 +367,8 @@ std::optional<uint64_t> ReplayEntityRoster::resolveRuntimeId(int64_t uniqueId) c
 }
 
 bool ReplayEntityRoster::isKnownPlayer(int64_t uniqueId) const noexcept {
-    if (auto const it = mEntities.find(uniqueId); it != mEntities.end()) {
-        return it->second.isPlayer;
+    if (auto const it = mEntities.find(uniqueId); it != mEntities.end() && it->second.isPlayer) {
+        return true;
     }
     for (auto const& [uuid, entry] : mPlayerListByUuid) {
         (void)uuid;

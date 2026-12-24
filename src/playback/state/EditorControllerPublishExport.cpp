@@ -293,6 +293,7 @@ void EditorController::publishState(bool hudVisible) {
         }
     }
     state.previewFreeView               = mPreviewFreeView;
+    state.timelinePreviewActive         = mSession.timelinePreviewActive();
     state.canUndo                       = mCommandStack.canUndo();
     state.canRedo                       = mCommandStack.canRedo();
     state.undoCount                     = mCommandStack.undoCount();

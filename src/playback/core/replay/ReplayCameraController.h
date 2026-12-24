@@ -105,6 +105,7 @@ public:
         CameraRayClipFn const&                            clipRayFn = {}
     ) const noexcept;
 
+    [[nodiscard]] bool timelinePreviewActive() const noexcept;
     [[nodiscard]] bool wantsPreviewTimelineSample() const noexcept {
         return !mFollowingRecordedPlayer && !(mFullscreenNativeControl && mSuppressTimelinePreview);
     }

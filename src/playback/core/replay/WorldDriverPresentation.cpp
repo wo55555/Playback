@@ -88,10 +88,12 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
     if (guard == game::WorldGuard{} || guard != current)
         return game::makeError(game::ErrorCode::StaleSession, {}, "applyPresentation", "Replay guard expired");
     // Camera and environment updates can resubmit a presentation copied before the last packet pump.
-    auto const&                       observer = request.observer;
-    auto const                        slot = observer.followActive && observer.followingRecorder && observer.mirrorHud
-                                               ? mStreamer.recordedHotbarSlot()
-                                               : std::nullopt;
+    auto const&        observer = request.observer;
+    std::optional<int> slot;
+    if (observer.followActive && observer.mirrorHud) {
+        if (observer.followingRecorder) slot = mStreamer.recordedHotbarSlot();
+        else slot = mStreamer.hotbarSlotForRuntimeId(observer.followedRuntimeId);
+    }
     std::optional<game::Presentation> refreshed;
     if (observer.recordedHotbarSlot != slot) refreshed.emplace(request).observer.recordedHotbarSlot = slot;
     auto status = mHost.camera().applyPresentation(guard, refreshed ? *refreshed : request);

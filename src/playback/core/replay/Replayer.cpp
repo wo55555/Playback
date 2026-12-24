@@ -1154,6 +1154,12 @@ void Replayer::evaluateCameraPresentationOwned() {
         auto             resolveFollow = [&](std::string const& choice) {
             // Only the owned dispatch knows whether the empty recorder choice is bound.
             if (mPublishedSnapshot->isOpen) render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
+            if (!render.effectiveSubjectId && !choice.empty()) {
+                // Keep archive ownership, but release session state before taking the streamer's roster lock.
+                lock.unlock();
+                render.effectiveSubjectId = mDriver.streamer().resolveSubjectRawId(choice);
+                lock.lock();
+            }
             render.followingRecorder = choice.empty() || render.effectiveSubjectId == protocol::kRecordedPlayerUniqueId;
             if (entityTime) render.eyeAnchor = sampleEntityAnchorLocked(*entityTime, choice);
         };
@@ -1715,6 +1721,11 @@ uint64_t Replayer::entityBindingRevision() const {
         ++mBindingGeneration;
     }
     return mBindingGeneration;
+}
+
+bool Replayer::timelinePreviewActive() const {
+    std::lock_guard lock(mMutex);
+    return mCamera.timelinePreviewActive();
 }
 
 bool Replayer::isFollowingRecordedPlayer() const noexcept {

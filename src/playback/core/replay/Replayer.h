@@ -154,6 +154,7 @@ public:
     void                                            setReplaySubjectChoice(std::string choice);
     [[nodiscard]] std::optional<int64_t>            resolveReplaySubjectRawId(std::string const& choice) const;
     [[nodiscard]] uint64_t                          entityBindingRevision() const;
+    [[nodiscard]] bool                              timelinePreviewActive() const;
     [[nodiscard]] bool                              isFollowingRecordedPlayer() const noexcept;
     void                                            setFollowRecordedPlayer(bool follow);
     [[nodiscard]] bool                              isFollowThirdPerson() const noexcept;

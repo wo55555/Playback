@@ -12,7 +12,6 @@
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/ui/HostUi.h"
 #include "playback/ui/foundation/Context.h"
@@ -1234,7 +1233,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     bool const tickInputOpen = ctx.ui.tickInput.open;
     bool const exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
     bool const previewActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
-                            && keyframe::wasPreviewCameraApplied() && !modalOpen && !tickInputOpen
+                            && ctx.state.timelinePreviewActive && !modalOpen && !tickInputOpen
                             && !popupOpen && !ImGui::GetIO().WantTextInput && !exportActive
                             && !playback::ui::traits().hasDesktopWindow;
     // The root owns pause submission. Keep the returning controls inert through the initiating swipe.

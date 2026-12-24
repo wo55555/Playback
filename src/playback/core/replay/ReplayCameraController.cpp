@@ -161,6 +161,8 @@ void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppr
     mSuppressTimelinePreview = enabled && suppressTimelinePreview;
 }
 
+bool ReplayCameraController::timelinePreviewActive() const noexcept { return mPreviewTimelineApplied; }
+
 bool ReplayCameraController::isFullscreenNativeControl() const noexcept { return mFullscreenNativeControl; }
 
 void ReplayCameraController::syncFreeCameraFromLivePose(LivePose const& live) noexcept {

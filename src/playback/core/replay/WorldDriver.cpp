@@ -985,6 +985,7 @@ std::vector<WorldEntitySnapshot> WorldDriver::queryWorldEntities() const {
     if (!game::isOk(result)) return {};
     auto const&                      actors = std::get<0>(result);
     auto const                       pose   = readLivePose();
+    auto const                       roster = replay ? mStreamer.roster() : ReplayEntityRoster{};
     std::vector<WorldEntitySnapshot> entities;
     entities.reserve(actors.size());
     for (auto const& key : actors) {
@@ -1002,15 +1003,15 @@ std::vector<WorldEntitySnapshot> WorldDriver::queryWorldEntities() const {
         WorldEntitySnapshot entity;
         if (!recorder) entity.choice = makeEntityChoice(actor.uniqueId);
         entity.label = actor.displayName.empty() ? actor.typeId : actor.displayName;
-        entity.filter =
-            static_cast<uint8_t>(actor.isPlayer ? EntityFilterCategory::Players : EntityFilterCategory::Other);
+        bool const player = actor.isPlayer || (replay && roster.isKnownPlayer(actor.uniqueId));
+        entity.filter = static_cast<uint8_t>(player ? EntityFilterCategory::Players : EntityFilterCategory::Other);
         entity.x = pos.x;
         entity.y = pos.y;
         entity.z = pos.z;
         if (pose.positionValid()) entity.distance = std::hypot(pose.x - pos.x, pose.y - pos.y, pose.z - pos.z);
         entity.recorder = recorder;
-        entity.player   = actor.isPlayer;
-        entity.mob      = !actor.isPlayer;
+        entity.player   = player;
+        entity.mob      = !player;
         entities.push_back(std::move(entity));
     }
     return entities;

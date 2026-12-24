@@ -98,6 +98,7 @@ struct EditorState {
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
     bool                                                         previewFreeView{}; // the free camera covers the clips
+    bool                                                         timelinePreviewActive{};
     std::vector<ReplayPlayerView>                                replayPlayers;
     std::vector<ReplayEntityView>                                replayEntities;
     std::vector<ViewportEntityView>                              viewportEntities;

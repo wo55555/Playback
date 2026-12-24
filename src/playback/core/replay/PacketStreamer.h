@@ -107,6 +107,9 @@ public:
     [[nodiscard]] bool               hasInFlight() const noexcept;
     [[nodiscard]] ReplayEntityRoster roster() const;
     [[nodiscard]] std::optional<int> recordedHotbarSlot() const noexcept;
+    [[nodiscard]] std::optional<uint8_t> hotbarSlotForRuntimeId(uint64_t runtimeId) const noexcept;
+    // Native decoders report synchronously during applyPacket. Commit only after acceptance.
+    static void observeEntityHotbarSlot(uint64_t runtimeId, uint8_t slot) noexcept;
     [[nodiscard]] uint64_t           entityBindingRevision() const noexcept;
     void                             injectConfigurationPackets(std::span<format::SerializedPacket const> packets);
     // Starts a fresh generation. Pass snapshot configuration here to order it with the snapshot.
@@ -271,6 +274,7 @@ private:
     ReplayEntityRoster                       mAcceptedRoster;
     decltype(mPlayerUuidChoices)             mAcceptedPlayerUuidChoices;
     std::optional<int>                       mRecordedHotbarSlot;
+    std::unordered_map<uint64_t, uint8_t>    mEntityHotbarSlots;
     uint64_t                                 mNativeWorldGeneration{1};
 
     // Seek and movement encoding need the speculative roster before injection completes.

@@ -29,6 +29,16 @@ std::mutex streamerLifetimeMutex;
 
 constexpr uint16_t kPlayerHotbar = 48;
 
+// applyPacket is synchronous and may re-enter replay. Never expose a streamer pointer to the driver.
+struct EquipmentObservation {
+    static thread_local EquipmentObservation* current;
+    EquipmentObservation* previous = std::exchange(current, this);
+    uint64_t runtimeId{};
+    uint8_t  slot{};
+    ~EquipmentObservation() { current = previous; }
+};
+thread_local EquipmentObservation* EquipmentObservation::current = nullptr;
+
 // Offsets are checked for overflow once, when the request enters the queue.
 protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
@@ -716,6 +726,7 @@ void PacketStreamer::discardQueuedDispatches() noexcept {
 void PacketStreamer::clearPendingQueuesLocked() noexcept {
     mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
     mRecordedHotbarSlot.reset();
+    mEntityHotbarSlots.clear();
     mInExternalSnapshot   = false;
     mSnapshotOrSeekPrimed = false;
     mNextPostOrderSeq     = 0;
@@ -742,10 +753,25 @@ std::optional<int> PacketStreamer::recordedHotbarSlot() const noexcept {
     return mRecordedHotbarSlot;
 }
 
+std::optional<uint8_t> PacketStreamer::hotbarSlotForRuntimeId(uint64_t runtimeId) const noexcept {
+    std::lock_guard rosterLock(mRosterMutex);
+    auto const it = mEntityHotbarSlots.find(runtimeId);
+    if (it == mEntityHotbarSlots.end()) return std::nullopt;
+    return it->second;
+}
+
+void PacketStreamer::observeEntityHotbarSlot(uint64_t runtimeId, uint8_t slot) noexcept {
+    auto* observation = EquipmentObservation::current;
+    if (!observation || !runtimeId || slot >= 9) return;
+    observation->runtimeId = runtimeId;
+    observation->slot      = slot;
+}
+
 void PacketStreamer::clearAcceptedNativeEntities() noexcept {
     std::lock_guard rosterLock(mRosterMutex);
     ++mNativeWorldGeneration;
     mRecordedHotbarSlot.reset();
+    mEntityHotbarSlots.clear();
     mAcceptedRoster.clear();
     mAcceptedPlayerUuidChoices.clear();
 }
@@ -875,6 +901,8 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                     continue;
                 }
             }
+            std::optional<EquipmentObservation> equipment;
+            if (pkt.packetId == protocol::PacketIds::PlayerEquipment) equipment.emplace();
             auto const      status   = host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload);
             bool const      accepted = game::isOk(status);
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
@@ -894,6 +922,11 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 if (!streamIsStale()) finishRosterTicket(pkt.rosterTicket, accepted);
             }
             if (streamIsStale()) break;
+            if (accepted && equipment && equipment->runtimeId) {
+                std::lock_guard rosterLock(mRosterMutex);
+                if (worldGeneration == mNativeWorldGeneration)
+                    mEntityHotbarSlots.insert_or_assign(equipment->runtimeId, equipment->slot);
+            }
             // PlayerHotbar: a one-byte slot, Inventory container and an explicit selection request.
             if (accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
                 && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0 && pkt.payload[2] == 1) {

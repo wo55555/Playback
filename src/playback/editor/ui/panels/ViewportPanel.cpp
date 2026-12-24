@@ -1027,7 +1027,7 @@ void ViewportPanel::drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const&
     // pose keeps the camera's FOV field rather than the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
     bool const                                 useTimelineSample =
-        keyframe::wasPreviewCameraApplied() && !(ctx.ui.viewportMaximized && !ctx.ui.autoPreviewEnabled);
+        ctx.state.timelinePreviewActive && !(ctx.ui.viewportMaximized && !ctx.ui.autoPreviewEnabled);
     if (ctx.state.cameraTimeline && !ctx.state.followingRecordedPlayer && !ctx.state.previewFreeView
         && useTimelineSample) {
         if (!ctx.state.paused && ctx.cameraProjection && ctx.cameraProjection->sampledState) {

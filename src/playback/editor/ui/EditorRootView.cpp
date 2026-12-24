@@ -11,7 +11,6 @@
 #include "playback/editor/ui/panels/InspectorCards.h"
 #include "playback/editor/ui/shells/EditorShellPanels.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/TimelineNavigation.h"
 #include "playback/ui/HostUi.h"
 
@@ -305,7 +304,7 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     };
 
     bool const previewCameraActive = !ctx.state.paused && ctx.ui.autoPreviewEnabled && !ctx.state.previewFreeView
-                                  && keyframe::wasPreviewCameraApplied();
+                                  && ctx.state.timelinePreviewActive;
     bool pauseForTouchTakeover = false;
     if (!playback::ui::traits().hasDesktopWindow) {
         auto const touchSeq = input::gameTouchDownSeq();
