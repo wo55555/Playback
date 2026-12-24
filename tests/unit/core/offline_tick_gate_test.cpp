@@ -1,4 +1,5 @@
 #include "playback/core/replay/OfflineTickGate.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
 
 #include <chrono>
 
@@ -247,3 +248,88 @@ TEST(OfflineTickGateTest, HandClockStepsOnlyForGrantedOfflineTicks) {
 
 } // namespace
 } // namespace playback::core::runtime
+
+namespace playback::core::replay {
+namespace {
+
+TEST(ReplayHandPolicyTest, RefreshesSameStackAndSwapsOnlyAfterLowering) {
+    ReplayHandArm arm{2};
+    EXPECT_TRUE(arm.step(true, false, 2));
+    EXPECT_EQ(arm.height(1.0f), 1.0f);
+    EXPECT_FALSE(arm.step(false, false, 2));
+    EXPECT_NEAR(arm.height(0.5f), 0.8f, 1e-6f);
+    EXPECT_NEAR(arm.height(1.0f), 0.6f, 1e-6f);
+    EXPECT_FALSE(arm.step(false, false, 2));
+    EXPECT_NEAR(arm.height(1.0f), 0.2f, 1e-6f);
+    EXPECT_TRUE(arm.step(false, false, 2));
+    EXPECT_EQ(arm.height(1.0f), 0.0f);
+    EXPECT_TRUE(arm.step(true, false, 2));
+    EXPECT_NEAR(arm.height(0.5f), 0.2f, 1e-6f);
+    EXPECT_NEAR(arm.height(1.0f), 0.4f, 1e-6f);
+}
+
+TEST(ReplayHandPolicyTest, SlotChangesLowerOnlyNonemptyHands) {
+    ReplayHandArm arm{1};
+    EXPECT_FALSE(arm.step(true, false, 3));
+    EXPECT_EQ(arm.slot, 1);
+    EXPECT_FALSE(arm.step(true, false, 3));
+    EXPECT_TRUE(arm.step(true, false, 3));
+    EXPECT_EQ(arm.slot, 3);
+    arm.snap(1);
+    EXPECT_EQ(arm.height(0.0f), 1.0f);
+    EXPECT_TRUE(arm.step(true, true, 3));
+    EXPECT_EQ(arm.slot, 1);
+    EXPECT_EQ(arm.height(1.0f), 1.0f);
+}
+
+TEST(ReplayHandPolicyTest, SwayWrapsTurnsHoldsOnPauseAndSettles) {
+    HandSwayState sway;
+    stepHandSway(sway, &sway, 0, {179, 0});
+    stepHandSway(sway, &sway, 1, {-179, -90});
+    EXPECT_NEAR(sway.angleVel.x, 8.0f, 1e-5f);
+    EXPECT_EQ(sway.angleVel.y, -50.0f);
+    EXPECT_TRUE(sway.hand.x > 0 && sway.hand.y < 0);
+    auto const before = sway.hand;
+    stepHandSway(sway, &sway, 1, {});
+    EXPECT_EQ(sway.hand.x, before.x);
+    EXPECT_EQ(sway.rotation.x, -179.0f);
+    for (int tick = 2; tick <= 100; ++tick) stepHandSway(sway, &sway, tick, {-179, -90});
+    EXPECT_NEAR(sway.hand.x, 0.0f, 1e-5f);
+    EXPECT_NEAR(sway.hand.y, 0.0f, 1e-5f);
+}
+
+TEST(ReplayHandPolicyTest, CapsElapsedTimeAndResetsOnDiscontinuity) {
+    HandSwayState sway;
+    stepHandSway(sway, &sway, 0, {});
+    auto capped = sway;
+    stepHandSway(capped, &sway, 4, {10, 0});
+    stepHandSway(sway, &sway, 20, {10, 0});
+    EXPECT_TRUE(sway.hand.x > 0);
+    EXPECT_EQ(sway.hand.x, capped.hand.x);
+    for (auto const tick : {41, 19}) {
+        auto reset = sway;
+        stepHandSway(reset, &sway, tick, {20, 0});
+        EXPECT_EQ(reset.hand.x, 0.0f);
+        EXPECT_EQ(reset.vel.x, 0.0f);
+        EXPECT_EQ(reset.angleVel.x, 0.0f);
+        EXPECT_EQ(reset.rotation.x, 20.0f);
+    }
+    stepHandSway(capped, &capped, 5, {});
+    EXPECT_EQ(capped.hand.x, 0.0f);
+    sway.invalidate();
+    stepHandSway(sway, &sway, 21, {});
+    EXPECT_EQ(sway.hand.x, 0.0f);
+}
+
+TEST(ReplayHandPolicyTest, ExcessiveSpeedClearsBothVelocityAxesOnly) {
+    HandSwayState sway;
+    stepHandSway(sway, &sway, 0, {});
+    sway.vel = {2000, 1};
+    stepHandSway(sway, &sway, 0.1L, {});
+    EXPECT_EQ(sway.vel.x, 0.0f);
+    EXPECT_EQ(sway.vel.y, 0.0f);
+    EXPECT_TRUE(sway.hand.x > 0 && sway.hand.y > 0);
+}
+
+} // namespace
+} // namespace playback::core::replay

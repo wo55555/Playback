@@ -539,6 +539,7 @@ void WorldDriver::onTickAdvanced(int32_t currentTick, bool bulkSeek) {
 
 void WorldDriver::afterReplayTickAdvanced(bool bulkCatchUp) {
     mEntityPoseStore->commitTick(mCurrentTick);
+    report(mHost.actors().finishReplayActorTick(activeGuard(), bulkCatchUp));
     if (bulkCatchUp) return;
     syncLevelSimPause(shouldFreezeLevel());
     if (!mBulkSeekMode && !mInSnapshot && capabilities().supportsScreenPreview) tickScreenPreview();

@@ -752,6 +752,11 @@ public:
         c.actions.interpolationResets.push_back(id);
         return okStatus();
     }
+    Status finishReplayActorTick(WorldGuard g, bool /*bulkCatchUp*/) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;
+        return okStatus();
+    }
     Status holdItemUseBetweenTicks(WorldGuard g) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.clientTick, g)) return *e;

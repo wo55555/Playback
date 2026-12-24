@@ -5,6 +5,7 @@
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/io/ZipArchive.h"
@@ -756,6 +757,69 @@ TEST(EntityPoseInterpolationTest, PublishRidingAttachmentsUpdatesAndRemovesInBat
     EXPECT_FLOAT_EQ(freed2->position.y, 2.0f);
     EXPECT_FLOAT_EQ(freed3->position.x, 4.0f);
     EXPECT_FLOAT_EQ(freed3->position.y, 5.0f);
+}
+
+TEST(ReplayActorAnimPolicyTest, WalkUsesHorizontalDistanceAndDecaysOnceWhenIdle) {
+    WalkAnimTracker walk;
+    stepWalkAnimation(walk, -0.06f, 0.08f, false, 1);
+    EXPECT_NEAR(walk.speedNew, 0.16f, 1e-6f);
+    stepWalkAnimation(walk, 2, 0, false, 2);
+    EXPECT_NEAR(walk.speedOld, 0.16f, 1e-6f);
+    EXPECT_NEAR(walk.speedNew, 0.496f, 1e-6f);
+    EXPECT_NEAR(walk.pos, 0.656f, 1e-6f);
+    EXPECT_EQ(decayIdleWalkAnimation(walk, 2), WalkIdleResult::Skipped);
+    stepWalkAnimation(walk, 2, 0, true, 3);
+    EXPECT_NEAR(walk.speedNew, 0.2976f, 1e-6f);
+    walk.speedNew = 1e-4f;
+    EXPECT_EQ(decayIdleWalkAnimation(walk, 4), WalkIdleResult::Advanced);
+    EXPECT_EQ(decayIdleWalkAnimation(walk, 5), WalkIdleResult::Settled);
+    EXPECT_FLOAT_EQ(walk.speedOld, 0.0f);
+    EXPECT_FLOAT_EQ(walk.speedNew, 0.0f);
+    stepWalkAnimation(walk, 1, 0, false, 6);
+    walk.reset();
+    EXPECT_FLOAT_EQ(walk.speedNew, 0.0f);
+    EXPECT_FLOAT_EQ(walk.pos, 0.0f);
+    EXPECT_EQ(walk.lastTick, -1);
+}
+
+TEST(ReplayActorAnimPolicyTest, GlideSeekPreservesLongerFlightsAndStopAlwaysClears) {
+    EXPECT_EQ(stepFallFlyTicks(0, true, false), 1);
+    EXPECT_EQ(stepFallFlyTicks(2, true, true), 10);
+    EXPECT_EQ(stepFallFlyTicks(14, true, true), 14);
+    EXPECT_EQ(stepFallFlyTicks(14, false, true), 0);
+}
+
+TEST(ReplayActorAnimPolicyTest, ItemUseTicksOnlyRecordedPlayersAndRefreshesAfterEachTick) {
+    ItemUseTickTracker tracker;
+    int                item{};
+    tracker.beginTick(false);
+    EXPECT_EQ(tracker.step(1, false, &item, 8, true), 8);
+    EXPECT_EQ(tracker.holdBaseline(1, true, &item, 3), 3);
+    EXPECT_EQ(tracker.step(2, true, &item, 2, true), 1);
+    EXPECT_EQ(tracker.step(3, true, &item, 1, true), 1);
+    EXPECT_EQ(tracker.step(4, true, &item, 0, true), 0);
+    EXPECT_EQ(tracker.step(5, true, &item, 8, false), 8);
+    EXPECT_EQ(tracker.holdBaseline(5, true, &item, 6), 8);
+    tracker.beginTick(false);
+    EXPECT_EQ(tracker.holdBaseline(5, true, &item, 5), 5);
+    tracker.beginTick(true);
+    EXPECT_EQ(tracker.step(5, true, &item, 5, true), 4);
+    EXPECT_EQ(tracker.holdBaseline(5, true, &item, 2), 2);
+}
+
+TEST(ReplayActorAnimPolicyTest, ItemHoldMatchesPlayerAndItemAndReseedsOnRestart) {
+    ItemUseTickTracker tracker;
+    int                first{}, second{};
+    tracker.beginTick(false);
+    EXPECT_EQ(tracker.step(7, true, &first, 9, true), 8);
+    EXPECT_EQ(tracker.holdBaseline(7, false, &first, 3), 3);
+    EXPECT_EQ(tracker.holdBaseline(8, true, &first, 3), 3);
+    EXPECT_EQ(tracker.holdBaseline(7, true, &first, 3), 8);
+    EXPECT_EQ(tracker.holdBaseline(7, true, &second, 4), 4);
+    EXPECT_EQ(tracker.holdBaseline(7, true, &second, 10), 10);
+    EXPECT_EQ(tracker.holdBaseline(7, true, &second, 9), 10);
+    tracker.endUse(7);
+    EXPECT_EQ(tracker.holdBaseline(7, true, &second, 2), 2);
 }
 
 } // namespace

@@ -183,6 +183,7 @@ struct WorldPacketSpy final : CountingCap<IWorldPacketCap> {
 
 struct ActorSpy final : CountingCap<IActorAccessCap> {
     using CountingCap::CountingCap;
+    std::vector<std::pair<WorldGuard, bool>> finishedTicks;
     std::function<void(world::ActorCaptureOptions const&, world::ActorCaptureBatch&)> supplySelection;
     void setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept override {
         record().setEntityPoseSampler(std::move(sampler));
@@ -208,6 +209,10 @@ struct ActorSpy final : CountingCap<IActorAccessCap> {
     }
     Status resetEntityInterpolation(WorldGuard guard, std::uint64_t id) override {
         return record().resetEntityInterpolation(guard, id);
+    }
+    Status finishReplayActorTick(WorldGuard guard, bool bulkCatchUp) override {
+        finishedTicks.emplace_back(guard, bulkCatchUp);
+        return record().finishReplayActorTick(guard, bulkCatchUp);
     }
     Status holdItemUseBetweenTicks(WorldGuard guard) override { return record().holdItemUseBetweenTicks(guard); }
 };
@@ -982,6 +987,24 @@ TEST_F(LocalSelectionTest, RejectsOffhandAndMismatchedRemapWithoutWritingPartial
     capture.collectTickStateDelta(mismatch, nullptr);
     EXPECT_FALSE(mismatch.failure.empty());
     EXPECT_TRUE(mismatch.packets.empty());
+}
+
+TEST(CapabilitiesContractTest, WorldDriverFinishesActorTicksDuringPlaybackAndBulkCatchUp) {
+    FakeBackend backend;
+    RecordingSpyPlatformHost spy(backend.owner.host());
+    core::replay::WorldDriver driver(spy);
+    driver.enterLiveSession();
+    auto const guard = backend.advance();
+    auto const before = spy.calls.actorCalls;
+    driver.afterReplayTickAdvanced(false);
+    driver.afterReplayTickAdvanced(true);
+    EXPECT_EQ(spy.calls.actorCalls, before + 2);
+    auto const& ticks = spy.actors().finishedTicks;
+    ASSERT_EQ(ticks.size(), 2u);
+    EXPECT_EQ(ticks[0], std::make_pair(guard, false));
+    EXPECT_EQ(ticks[1], std::make_pair(guard, true));
+    backend.advance();
+    expectError(world::finishReplayActorTick(backend.ctx, guard, false));
 }
 
 TEST(CapabilitiesContractTest, DirectPlatformHostInjectionRoutesProductionConsumersThroughOverrides) {

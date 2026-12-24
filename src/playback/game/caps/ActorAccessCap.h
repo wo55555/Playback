@@ -44,6 +44,7 @@ public:
     [[nodiscard]] virtual Result<std::string> serializeItemRegistry(WorldGuard) = 0;
     [[nodiscard]] virtual Status applyEntityMoveSample(WorldGuard, core::format::EntityMoveSample const&) = 0;
     [[nodiscard]] virtual Status resetEntityInterpolation(WorldGuard, std::uint64_t runtimeId) = 0;
+    [[nodiscard]] virtual Status finishReplayActorTick(WorldGuard, bool bulkCatchUp) = 0;
     [[nodiscard]] virtual Status holdItemUseBetweenTicks(WorldGuard) = 0;
 };
 
@@ -80,6 +81,9 @@ inline void setEntityPoseSampler(Context& ctx, core::replay::EntityPoseSampler s
 }
 [[nodiscard]] inline Status resetEntityInterpolation(Context& ctx, WorldGuard guard, std::uint64_t runtimeId) {
     return actorAccessCap(ctx).resetEntityInterpolation(guard, runtimeId);
+}
+[[nodiscard]] inline Status finishReplayActorTick(Context& ctx, WorldGuard guard, bool bulkCatchUp) {
+    return actorAccessCap(ctx).finishReplayActorTick(guard, bulkCatchUp);
 }
 [[nodiscard]] inline Status holdItemUseBetweenTicks(Context& ctx, WorldGuard guard) {
     return actorAccessCap(ctx).holdItemUseBetweenTicks(guard);
