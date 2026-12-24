@@ -1028,9 +1028,15 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
             && !mRoster.resolveRuntimeId(move.actorUniqueId)) {
             mRoster.bumpBindingRevision();
         }
-        auto const seeded =
-            previous == mEntityPoses.end() ? poseFromAnchor(anchorPose) : poseFromAnchor(previous->second.anchorPose);
-        queueRecordedPose(move.actorUniqueId, seeded, poseFromAnchor(anchorPose));
+        // Keep the fallback anchor at eye level, but interpolate the original movement coordinates.
+        auto current       = poseFromAnchor(anchorPose);
+        current.position.y = move.y;
+        auto seeded        = current;
+        if (previous != mEntityPoses.end()) {
+            seeded            = poseFromAnchor(previous->second.anchorPose);
+            seeded.position.y = previous->second.y;
+        }
+        queueRecordedPose(move.actorUniqueId, seeded, current);
         mEntityPoses.insert_or_assign(
             move.actorUniqueId,
             TrackedEntityPose{
@@ -1093,15 +1099,16 @@ void ReplayArchiveDispatch::queueRecordedCamera(format::ReplayLocalCameraSample 
 
 std::optional<keyframe::CameraRenderState>
 ReplayArchiveDispatch::sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const {
-    auto const it     = mEntityPoses.find(actorUniqueId);
-    bool const player = it != mEntityPoses.end() ? it->second.isPlayer : recorder;
     // ReplayEntityInterpolator.cpp:1269 adds the camera offset to the actor pose, then fades the
     // recorded view in by viewWeight. sample() is that composition; sampleCamera also folds in the FOV.
     if (recorder) {
-        if (auto const camera = mPoseHistory.sampleCamera(renderKeyFor(actorUniqueId), time)) {
-            return camera;
-        }
-    } else if (auto const pose = mPoseHistory.sample(renderKeyFor(actorUniqueId), time, false, player, 0.0f, 0.0f)) {
+        return mPoseHistory.sampleCamera(renderKeyFor(actorUniqueId), time);
+    }
+    auto const it        = mEntityPoses.find(actorUniqueId);
+    bool const player    = it != mEntityPoses.end() && it->second.isPlayer;
+    // Movement frames contain neither player posture flags nor per-actor eye heights.
+    float const eyeHeight = player ? 0.0f : core::camera::kDefaultMobEyeHeight;
+    if (auto const pose = mPoseHistory.sample(renderKeyFor(actorUniqueId), time, false, player, eyeHeight, 0.0f)) {
         return keyframe::CameraRenderState{
             pose->position.x,
             pose->position.y,

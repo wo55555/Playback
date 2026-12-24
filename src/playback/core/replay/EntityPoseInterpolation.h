@@ -33,6 +33,29 @@ struct EntityRenderPose {
     float                bodyYaw{};
 };
 
+struct PlayerPosture {
+    bool sneaking{};
+    bool swimming{};
+    bool crawling{};
+    bool gliding{};
+};
+
+// Offset from standing eye level for a remote player, sampled between two posture observations.
+[[nodiscard]] float interpolatePostureOffsetY(PlayerPosture previous, PlayerPosture current, float amount) noexcept;
+
+// One per follow target. Clear on target changes or when leaving follow mode.
+class FollowHeldPose {
+public:
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+    update(int64_t tick, std::optional<keyframe::CameraRenderState> pose, bool seeking = false) noexcept;
+    void clear() noexcept { *this = {}; }
+
+private:
+    std::optional<keyframe::CameraRenderState> mPose;
+    int64_t                                    mLastTick{-1};
+    int                                        mMissingTicks{};
+};
+
 // Vehicle seat so a passenger stays locked to the interpolated vehicle position and yaw.
 struct ReplayRidingAttachment {
     EntityRenderKey      vehicleKey{};
@@ -99,6 +122,7 @@ public:
     [[nodiscard]] bool hasCommittedPoses() const noexcept;
     [[nodiscard]] std::optional<EntityRenderPose>
     sampleCommittedPose(EntityRenderKey key, ReplaySampleTime const& time) const;
+    // eyeHeight lifts non-players from their feet; postureOffsetY adjusts remote players only.
     [[nodiscard]] std::optional<EntityRenderPose> sample(
         EntityRenderKey         key,
         ReplaySampleTime const& time,

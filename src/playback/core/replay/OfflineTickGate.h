@@ -149,4 +149,17 @@ private:
     OfflineReplayTickPacing                    mPacing{};
 };
 
+// Match Windows: set the hand renderer's mLastTime to now - 50 ms only before a granted
+// offline tick, leaving mElapsed to the native renderer.
+inline constexpr std::chrono::milliseconds kOfflineHandClockStep{50};
+
+[[nodiscard]] constexpr bool shouldStepOfflineHandClock(bool inGrantedOfflineTick) noexcept {
+    return inGrantedOfflineTick;
+}
+
+[[nodiscard]] constexpr std::chrono::steady_clock::time_point
+offlineHandClockLastTime(std::chrono::steady_clock::time_point now) noexcept {
+    return now - kOfflineHandClockStep;
+}
+
 } // namespace playback::core::runtime

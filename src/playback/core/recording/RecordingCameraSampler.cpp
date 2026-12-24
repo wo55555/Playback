@@ -36,6 +36,9 @@ std::optional<RecordingCameraSample> RecordingCameraSampler::sample(
     auto const&           base = pinnedPose && validPose(*pinnedPose) ? pinnedPose->position : livePose.position;
     RecordingCameraSample next{rawEye->x - base.x, rawEye->y - base.y, rawEye->z - base.z, *rawFov};
     if (!foreignCamera && sleepingView && validPose(*sleepingView)) {
+        // The sleep view is absolute. Never blend a third-person displacement into it.
+        next.offsetX = next.offsetY = next.offsetZ = 0.0f;
+        next.fov       = sleepingView->fov;
         next.hasView   = true;
         next.viewX     = sleepingView->position.x;
         next.viewY     = sleepingView->position.y;

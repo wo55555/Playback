@@ -1,4 +1,6 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
@@ -421,6 +423,95 @@ TEST(ReplayArchiveDispatchTest, CameraDeltasSurviveOmittedTicksAndSeekUntilRepla
     check(at(0), 64, 70);
     ASSERT_TRUE(replay.dispatch.seekToTick(2, replay.driver, &replay.error)) << replay.error;
     check(at(2), 65.5f, 91);
+}
+
+TEST(ReplayArchiveDispatchTest, RemoteAnchorsApplyMobEyeHeightOnlyOnce) {
+    RecordedPoseArchive replay;
+    // MoveEntities omits player identity. Without a PlayerList, the roster uses the spawn runtime ID.
+    protocol::MinimalAddPlayerSpec spawn{};
+    spawn.uuid[0]   = 1;
+    spawn.name      = "Remote";
+    spawn.runtimeId = 43;
+    spawn.uniqueId  = 43;
+    replay.writer.writeGamePacket(protocol::PacketIds::AddPlayer, protocol::encodeMinimalAddPlayer(spawn));
+    format::EntityMoveSample moves[]{{.actorUniqueId = 42, .y = 64}, {.actorUniqueId = 43, .y = 64}};
+    replay.writer.writeMoveEntities(moves);
+    replay.writer.writeNextTick();
+    moves[0].y = moves[1].y = 66;
+    replay.writer.writeMoveEntities(moves);
+    replay.writer.writeNextTick();
+    ASSERT_TRUE(replay.open(2)) << replay.error;
+    ASSERT_TRUE(replay.dispatch.stepTicks(2, replay.driver, false, &replay.error)) << replay.error;
+    auto const mob    = replay.dispatch.sampleEntityAnchor(mid(1), "42");
+    auto const player = replay.dispatch.sampleEntityAnchor(mid(1), "43");
+    ASSERT_TRUE(mob && player);
+    EXPECT_FLOAT_EQ(mob->y, 66.5f);
+    EXPECT_FLOAT_EQ(player->y, 65.0f);
+}
+
+TEST(EntityPoseInterpolationTest, RemotePostureBlendsFromStandingThroughSneakingToSwimming) {
+    EntityPoseHistory history;
+    auto const        pose = poseAt(0, 64, 0, 0, 0);
+    history.queuePose(keyOf(1), pose, pose);
+    history.commit(2);
+    PlayerPosture const sneak{.sneaking = true};
+    PlayerPosture const swim{.sneaking = true, .swimming = true};
+    auto const check = [&](PlayerPosture from, PlayerPosture to, ReplaySampleTime time, float expected) {
+        float const offset = interpolatePostureOffsetY(from, to, time.partialTick());
+        auto const  view   = history.sample(keyOf(1), time, false, true, 1.62f, offset);
+        ASSERT_TRUE(view);
+        EXPECT_NEAR(view->position.y, expected, 1e-4f);
+    };
+    check({}, sneak, mid(1), 63.825f);
+    check({}, sneak, at(2), 63.65f);
+    check(sneak, swim, mid(1), 63.215f);
+    check(sneak, swim, at(2), 62.78f);
+    check(swim, {}, mid(1), 63.39f);
+    check({}, {.crawling = true}, at(2), 62.78f);
+    check({}, {.gliding = true}, at(2), 62.78f);
+}
+
+TEST(EntityPoseInterpolationTest, HeldPoseExpiresOnTwentiethMissingPlayedTick) {
+    FollowHeldPose held;
+    keyframe::CameraRenderState const pose{1, 2, 3, 4, 5, 6, 75};
+    ASSERT_TRUE(held.update(0, pose));
+    for (int tick = 1; tick < 20; ++tick) {
+        auto const sample = held.update(tick, std::nullopt);
+        ASSERT_TRUE(sample);
+        EXPECT_TRUE(*sample == pose);
+        EXPECT_TRUE(held.update(tick, std::nullopt));
+    }
+    EXPECT_TRUE(held.update(20, std::nullopt, true));
+    EXPECT_FALSE(held.update(20, std::nullopt));
+    EXPECT_FALSE(held.update(21, std::nullopt, true));
+    ASSERT_TRUE(held.update(22, pose));
+    auto invalid = pose;
+    invalid.y = std::numeric_limits<float>::quiet_NaN();
+    auto const recovered = held.update(23, invalid);
+    ASSERT_TRUE(recovered);
+    EXPECT_TRUE(*recovered == pose);
+    held.clear();
+    EXPECT_FALSE(held.update(24, std::nullopt));
+}
+
+TEST(EntityPoseInterpolationTest, RidingAcceptsSixteenLinksAndRejectsOverflowAndNestedCycles) {
+    EntityPoseHistory history;
+    for (uint32_t id = 1; id <= 18; ++id) {
+        auto const pose = poseAt(0, 64, 0, 0, 0);
+        history.queuePose(keyOf(id), pose, pose);
+        if (id <= 16) history.noteRidingAttachment(keyOf(id), ReplayRidingAttachment{keyOf(id + 1), {0, 1, 0}});
+    }
+    history.commit(1);
+    auto const check = [&](float y) {
+        auto const pose = history.sample(keyOf(1), at(1), false, true, 0, 0);
+        ASSERT_TRUE(pose);
+        EXPECT_FLOAT_EQ(pose->position.y, y);
+    };
+    check(80);
+    history.noteRidingAttachment(keyOf(17), ReplayRidingAttachment{keyOf(18), {0, 1, 0}});
+    check(64);
+    history.noteRidingAttachment(keyOf(4), ReplayRidingAttachment{keyOf(2), {0, 1, 0}});
+    check(64);
 }
 
 TEST(EntityPoseInterpolationTest, RidingChainRotatesSeatWithVehicleYaw) {

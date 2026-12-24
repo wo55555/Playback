@@ -234,5 +234,16 @@ TEST(OfflineTickGateTest, TokenIdsRemainMonotonicAcrossEndAndBeginCycles) {
     EXPECT_LT(second.id, third.id);
 }
 
+TEST(OfflineTickGateTest, HandClockStepsOnlyForGrantedOfflineTicks) {
+    EXPECT_EQ(kOfflineHandClockStep, std::chrono::milliseconds{50});
+    EXPECT_FALSE(shouldStepOfflineHandClock(false));
+    EXPECT_TRUE(shouldStepOfflineHandClock(true));
+
+    auto const now  = microsPoint(123'456);
+    auto const last = offlineHandClockLastTime(now);
+    EXPECT_EQ(last, microsPoint(73'456));
+    EXPECT_EQ(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count(), 50'000'000);
+}
+
 } // namespace
 } // namespace playback::core::runtime

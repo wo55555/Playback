@@ -667,7 +667,7 @@ TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToP
     };
     inputs.actors.push_back({.uniqueId = 91, .runtimeId = 191, .spawnPacket = game::Packet{ids::AddActor, "spawn"}});
     game::CameraPose view{{10,72,12},45,5,0,75,true};
-    inputs.camera=game::RenderedCamera{view,view};
+    inputs.camera = game::RenderedCamera{view, {}};
     inputs.playerPose=game::PlayerPose{10,72,12,45,5,75,true};
     addColumn();
     std::string cached(15,'\0');
@@ -697,9 +697,21 @@ TEST_F(WorldCaptureTest, DrainsTerrainAndPendingPacketsOnceAndSamplesRelativeToP
     EXPECT_FLOAT_EQ(local->yaw,pinned.yaw);
     EXPECT_TRUE(std::ranges::any_of(delta.entityMoves,[](auto const& m){return m.actorUniqueId==91;}));
     ASSERT_TRUE(delta.cameraSample);
+    EXPECT_FALSE(delta.cameraSample->hasView);
     EXPECT_FLOAT_EQ(delta.cameraSample->offsetX,2.f);
     EXPECT_FLOAT_EQ(delta.cameraSample->offsetY,3.f);
-    EXPECT_FLOAT_EQ(delta.cameraSample->viewYaw,45.f);
+
+    inputs.camera = game::RenderedCamera{view, view};
+    fake::setRecordingInputs(ctx, inputs);
+    RecordingTickDelta sleeping;
+    capture.collectTickStateDelta(sleeping, &pinned);
+    EXPECT_TRUE(sleeping.failure.empty());
+    ASSERT_TRUE(sleeping.cameraSample);
+    EXPECT_TRUE(sleeping.cameraSample->hasView);
+    EXPECT_FLOAT_EQ(sleeping.cameraSample->offsetX, 0.f);
+    EXPECT_FLOAT_EQ(sleeping.cameraSample->offsetY, 0.f);
+    EXPECT_FLOAT_EQ(sleeping.cameraSample->offsetZ, 0.f);
+    EXPECT_FLOAT_EQ(sleeping.cameraSample->viewYaw, 45.f);
 }
 
 TEST_F(WorldCaptureTest, TracksMovesWithoutSyntheticSpawnAndRejectsConflictingIdentities) {

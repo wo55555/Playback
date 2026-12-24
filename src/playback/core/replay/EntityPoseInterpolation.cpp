@@ -199,17 +199,22 @@ std::optional<EntityRenderPosition> resolveRidingPosition(
     AttachmentMap const&    attachments,
     ReplaySampleTime const& sample
 ) noexcept {
-    ReplayRidingAttachment const* chain[16]{};
+    constexpr size_t              maxDepth = 16;
+    ReplayRidingAttachment const* chain[maxDepth]{};
     size_t                        depth  = 0;
     EntityRenderKey               cursor = key;
-    while (depth < 16) {
+    while (depth < maxDepth) {
         auto const it = attachments.find(cursor);
         if (it == attachments.end()) break;
+        for (size_t i = 0; i < depth; ++i) {
+            if (chain[i] == &it->second) return std::nullopt;
+        }
         chain[depth++] = &it->second;
         cursor         = it->second.vehicleKey;
         if (cursor == key) return std::nullopt;
     }
-    if (depth == 0) return std::nullopt;
+    // A truncated chain has no root: fall back to the passenger's own pose.
+    if (depth == 0 || (depth == maxDepth && attachments.contains(cursor))) return std::nullopt;
     auto const rootHistory = poses.find(cursor);
     if (rootHistory == poses.end()) return std::nullopt;
 
@@ -268,6 +273,32 @@ struct EntityPoseHistory::State {
         });
     }
 };
+
+float interpolatePostureOffsetY(PlayerPosture previous, PlayerPosture current, float amount) noexcept {
+    auto const offset = [](PlayerPosture posture) {
+        if (posture.swimming || posture.crawling || posture.gliding) return -1.22f;
+        return posture.sneaking ? -0.35f : 0.0f;
+    };
+    return std::lerp(offset(previous), offset(current), std::isfinite(amount) ? std::clamp(amount, 0.0f, 1.0f) : 0.0f);
+}
+
+std::optional<keyframe::CameraRenderState>
+FollowHeldPose::update(int64_t tick, std::optional<keyframe::CameraRenderState> pose, bool seeking) noexcept {
+    constexpr int graceTicks = 20;
+    if (seeking) return mPose;
+    if (pose && std::isfinite(pose->x) && std::isfinite(pose->y) && std::isfinite(pose->z)
+        && std::isfinite(pose->yaw) && std::isfinite(pose->pitch) && std::isfinite(pose->roll)
+        && std::isfinite(pose->fov)) {
+        mPose         = pose;
+        mLastTick     = tick;
+        mMissingTicks = 0;
+    } else if (mPose && tick != mLastTick) {
+        // Only distinct played ticks count, regardless of render rate or seek distance.
+        mLastTick = tick;
+        if (++mMissingTicks >= graceTicks) clear();
+    }
+    return mPose;
+}
 
 float interpolateAngle(float previous, float current, float amount) noexcept {
     return previous + std::remainder(current - previous, 360.0f) * amount;
