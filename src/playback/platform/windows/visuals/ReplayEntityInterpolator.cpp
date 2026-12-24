@@ -1,6 +1,7 @@
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
@@ -83,8 +84,6 @@ std::optional<EntityRenderKey> subjectKey() noexcept {
     return EntityRenderKey{static_cast<uint32_t>(packed >> 32U), static_cast<uint32_t>(packed & 0xFFFFFFFFU)};
 }
 
-constexpr int64_t kNauseaFreshNs = 500'000'000;
-
 std::atomic_int64_t gNauseaStamp{0};
 std::atomic_bool    gNauseaPresent{false};
 std::atomic_bool    gNauseaActive{false};
@@ -103,7 +102,7 @@ void publishSubjectNausea(Actor const& subject, long double tick) {
     int const   duration  = effect ? game::compat::mobEffectDuration(*effect) : 0;
     gNauseaPresent.store(effect != nullptr, std::memory_order_relaxed);
     gNauseaDuration.store(duration, std::memory_order_relaxed);
-    gNauseaActive.store(effect && (duration == -1 || duration > 60), std::memory_order_relaxed);
+    gNauseaActive.store(core::replay::isNauseaEffectActive(effect != nullptr, duration), std::memory_order_relaxed);
     gNauseaTick.store(static_cast<double>(tick), std::memory_order_relaxed);
     gNauseaInsidePortal.store(game::compat::isActorInsidePortal(subject), std::memory_order_relaxed);
     gNauseaStamp.store(steadyNs(), std::memory_order_release);
@@ -314,19 +313,26 @@ bool isReplayEntityHiddenInScope(Actor const& actor) noexcept try {
         if (!subject) return false;
     }
 
-    // Check the actor itself, then up to 16 vehicles for passengers such as disguise blocks.
-    auto const* current = &actor;
-    for (int depth = 0; current; ++depth) {
-        if (state) {
-            if (current == state->hidden->actor) return true;
-        } else {
-            auto const& context = current->getEntityContext();
-            if (!context.mEntity.isNull() && EntityRenderKey{context.mRegistry.mId, context.mEntity.mRawId} == *subject) {
-                return true;
+    auto matches = [&](Actor const* current) {
+        if (state) return current == state->hidden->actor;
+        auto const& context = current->getEntityContext();
+        return !context.mEntity.isNull()
+            && EntityRenderKey{context.mRegistry.mId, context.mEntity.mRawId} == *subject;
+    };
+    auto const* slow = &actor;
+    auto const* fast = slow->getVehicle();
+    while (slow) {
+        if (matches(slow)) return true;
+        if (slow == fast) {
+            for (auto const* cursor = slow->getVehicle(); cursor && cursor != slow; cursor = cursor->getVehicle()) {
+                if (matches(cursor)) return true;
             }
+            break;
         }
-        if (depth == 16) break;
-        current = current->getVehicle();
+        slow = slow->getVehicle();
+        if (!fast) continue;
+        fast = fast->getVehicle();
+        if (fast) fast = fast->getVehicle();
     }
     return false;
 } catch (...) {
@@ -356,7 +362,11 @@ std::optional<SubjectNauseaSample> sampleReplaySubjectNausea() {
     auto const stamp = gNauseaStamp.load(std::memory_order_acquire);
     // An export pass can take longer than the freshness window, and it only ends by clearing the hide reason.
     bool const exporting = isReplaySubjectHiddenFor(SubjectHideReason::Export);
-    if (stamp == 0 || (!exporting && steadyNs() - stamp > kNauseaFreshNs)) return std::nullopt;
+    if (stamp == 0) return std::nullopt;
+    // Round elapsed time up so even one nanosecond past the inclusive millisecond limit expires.
+    auto const age   = std::chrono::nanoseconds{exporting ? 0 : steadyNs() - stamp};
+    auto const ageMs = std::chrono::ceil<std::chrono::milliseconds>(age).count();
+    if (!core::replay::isScreenEffectSampleFresh(0, ageMs, exporting)) return std::nullopt;
     return SubjectNauseaSample{
         gNauseaPresent.load(std::memory_order_relaxed),
         gNauseaDuration.load(std::memory_order_relaxed),

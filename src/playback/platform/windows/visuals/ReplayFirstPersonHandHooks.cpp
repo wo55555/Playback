@@ -873,7 +873,21 @@ LL_TYPE_INSTANCE_HOOK(
     // The scope overlay reads LocalPlayer-only members, which a remote subject lacks; it follows the observer via
     // isScoping.
     bool const usingItem = !subject->mItemInUse->mItem->isNull();
-    return !subject->isScoping() && !usingItem ? subject : actor;
+    return core::replay::shouldKeepObserverCameraTarget(subject->isScoping(), usingItem) ? actor : subject;
+}
+
+template <typename Rect = RectangleArea>
+Rect makeRectangleArea(float left, float right, float top, float bottom) {
+    if constexpr (requires { Rect{left, top, right, bottom, false}; }) {
+        return Rect{left, top, right, bottom, false};
+    } else {
+        Rect r{};
+        r._x0 = left;
+        r._x1 = right;
+        r._y0 = top;
+        r._y1 = bottom;
+        return r;
+    }
 }
 
 // Vanilla darkens a sleeping player's screen with PlayerSleepFadeEffectSystem::Fade, which runs the registry-context
@@ -903,22 +917,11 @@ LL_TYPE_INSTANCE_HOOK(
     float const w                 = size.x;
     float const h                 = size.y;
     bool const  thirdPersonFollow = isReplaySubjectThirdPerson() && isReplaySubjectFollowed();
-    if (isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven() && !thirdPersonFollow
-        && replaySubjectViewWeight() > 0.0f) {
+    bool const  following         = isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven();
+    if (core::replay::shouldRenderSleepVignette(following, thirdPersonFollow, replaySubjectViewWeight())) {
         float const alpha = core::replay::computeSleepVignetteAlpha(replaySubjectSleepTicks());
         if (alpha > 0.0f) {
-            auto const area = [&]<typename Rect>(std::type_identity<Rect>) {
-                if constexpr (requires { Rect{0.0f, 0.0f, w, h, false}; }) {
-                    return Rect{0.0f, 0.0f, w, h, false};
-                } else {
-                    Rect r{};
-                    r._x0 = 0.0f;
-                    r._x1 = w;
-                    r._y0 = 0.0f;
-                    r._y1 = h;
-                    return r;
-                }
-            }(std::type_identity<RectangleArea>{});
+            auto const area = makeRectangleArea(0.0f, w, 0.0f, h);
             renderContext.fillRectangle(area, mce::Color(SleepFadeRed, SleepFadeGreen, SleepFadeBlue, 1.0f), alpha);
         }
     }
@@ -936,7 +939,8 @@ LL_TYPE_STATIC_HOOK(
 ) {
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(client);
-    if (isReplayFirstPersonHandsInstalled() && isReplaySubjectFollowed()) return;
+    bool const installed = isReplayFirstPersonHandsInstalled();
+    if (core::replay::shouldBlockTogglePerspective(installed, isReplaySubjectFollowed())) return;
     origin(client);
 }
 
@@ -1086,8 +1090,10 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(screenContext, levelRenderer);
-    bool const firstPerson = (isReplaySubjectFollowed() || isReplaySubjectHiddenFor(SubjectHideReason::Export))
-                          && !isReplaySubjectThirdPerson();
+    bool const following    = isReplaySubjectFollowed();
+    bool const exportHidden = !following && isReplaySubjectHiddenFor(SubjectHideReason::Export);
+    bool const firstPerson  =
+        core::replay::shouldApplyTransparentOverlay(following, exportHidden, isReplaySubjectThirdPerson());
     auto* subject = firstPerson && isReplayFirstPersonHandsInstalled() ? replayHiddenActorInScope() : nullptr;
     if (!subject) {
         origin(screenContext, levelRenderer);

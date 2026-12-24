@@ -111,6 +111,9 @@ void repairReplayNametag(RemotePlayer& player, std::string_view name) {
     }
     static_assert(static_cast<uint32_t>(ActorFlags::CanShowName) == core::protocol::kActorFlagCanShowNametag);
     static_assert(static_cast<uint32_t>(ActorFlags::AlwaysShowName) == core::protocol::kActorFlagAlwaysShowNametag);
+    static_assert(static_cast<uint32_t>(ActorFlags::Invisible) == core::protocol::kActorFlagInvisible);
+    static_assert(static_cast<uint32_t>(ActorFlags::Gliding) == core::protocol::kActorFlagGliding);
+    static_assert(static_cast<uint32_t>(ActorFlags::HiddenWhenInvisible) == core::protocol::kActorFlagHiddenWhenInvisible);
     compat::setActorStatusFlag(player, ActorFlags::CanShowName, true);
     compat::setActorStatusFlag(player, ActorFlags::AlwaysShowName, true);
 }
