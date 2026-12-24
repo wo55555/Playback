@@ -2854,8 +2854,8 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
                                "hudVignetteRendererRenderVa unresolved");
         return;
     }
-    constexpr size_t kScanLimit      = 64u;
-    constexpr size_t kPostBlrWindow  = 25u;
+    constexpr size_t kScanLimit      = 96u;
+    constexpr size_t kPostBlrWindow  = 64u;
     constexpr size_t kPostHelperInsn = 64u;
     auto const [size, code, count] =
         img.getFuncInsns(out.hudVignetteRendererRenderVa, kScanLimit + kPostBlrWindow + kPostHelperInsn);
