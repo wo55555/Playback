@@ -15,6 +15,10 @@
 #include <thread>
 #include <utility>
 
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include <sys/resource.h>
+#endif
+
 namespace playback::platform::android {
 
 namespace {
@@ -327,8 +331,9 @@ void prefetchAndroidGameAnchorsAsync() {
         return;
     }
 
+    // Cap prefetch workers to avoid starving UI/render threads during Android startup.
     unsigned int const hw = std::thread::hardware_concurrency();
-    img.maxWorkerThreads  = std::max<size_t>(1u, hw > 2u ? hw - 1u : 1u);
+    img.maxWorkerThreads  = (hw > 4u) ? 2u : 1u;
 
     std::lock_guard lock(state.mutex);
     if (state.active || state.ready) {
@@ -341,6 +346,9 @@ void prefetchAndroidGameAnchorsAsync() {
     state.ready  = false;
     state.result = AndroidGameAnchors{};
     state.worker = std::thread([img = std::move(img)]() mutable {
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+        ::setpriority(PRIO_PROCESS, 0, 10);
+#endif
         AndroidGameAnchors resolved = resolveFromRuntimeImage(img, /*emitLogs=*/false);
         auto&              st       = anchorPrefetchState();
         std::lock_guard    wlock(st.mutex);
