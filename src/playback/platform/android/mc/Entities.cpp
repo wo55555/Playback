@@ -1119,6 +1119,33 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
     return core::replay::isEntityFilteredOut(s, false, false, uniqueId, typeOpt, categoriesOpt);
 }
 
+namespace {
+struct ActorRenderDispatcherSample {
+    uint64_t session{};
+    void*    dispatcher{};
+};
+std::mutex                  gActorRenderDispatcherMutex;
+ActorRenderDispatcherSample gActorRenderDispatcherSample{};
+
+void recordActorRenderDispatcher(void* self, bool stopping, bool inWorld, uint64_t session) noexcept {
+    if (!inWorld) {
+        std::lock_guard<std::mutex> lock(gActorRenderDispatcherMutex);
+        gActorRenderDispatcherSample = {};
+        return;
+    }
+    if (!stopping && isSanePtr(self) && session != 0) {
+        std::lock_guard<std::mutex> lock(gActorRenderDispatcherMutex);
+        gActorRenderDispatcherSample = {session, self};
+    }
+}
+} // namespace
+
+void* detail::cachedActorRenderDispatcher(uint64_t session) noexcept {
+    if (session == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(gActorRenderDispatcherMutex);
+    return gActorRenderDispatcherSample.session == session ? gActorRenderDispatcherSample.dispatcher : nullptr;
+}
+
 void AndroidGameRuntime::onActorRenderDispatcherRender6(
     void*       self,
     void*       ctx,
@@ -1130,7 +1157,11 @@ void AndroidGameRuntime::onActorRenderDispatcherRender6(
 ) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+    bool const stopping = mStopping.load(std::memory_order_acquire);
+    bool const inWorld  = isInWorld();
+    recordActorRenderDispatcher(self, stopping, inWorld, inWorld ? worldSessionId() : 0);
+    bool const filt     = !stopping && isActorFilteredOut(actor);
+    if (filt) {
         return;
     }
 
@@ -1150,7 +1181,11 @@ void AndroidGameRuntime::onActorRenderDispatcherRender5(
 ) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+    bool const stopping = mStopping.load(std::memory_order_acquire);
+    bool const inWorld  = isInWorld();
+    recordActorRenderDispatcher(self, stopping, inWorld, inWorld ? worldSessionId() : 0);
+    bool const filt     = !stopping && isActorFilteredOut(actor);
+    if (filt) {
         return;
     }
 

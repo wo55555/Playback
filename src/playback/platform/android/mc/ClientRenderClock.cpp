@@ -694,6 +694,25 @@ struct ScopedGrantedClientTick {
     bool previous = std::exchange(inGrantedClientTick, true);
     ~ScopedGrantedClientTick() { inGrantedClientTick = previous; }
 };
+
+[[nodiscard]] void* resolveHandRendererState(void* self, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(self) || a.itemInHandStateOwnerOff < 0 || a.itemInHandStateVtableOff < 0) return nullptr;
+    void* owner = nullptr;
+    if (!readProcessMemory(mc::stripTag(self) + a.itemInHandStateOwnerOff, sizeof(owner), &owner) || !isSanePtr(owner)) {
+        return nullptr;
+    }
+    uintptr_t vtable = 0;
+    if (!readProcessMemory(mc::stripTag(owner), sizeof(vtable), &vtable) || !isSaneAddr(vtable)) {
+        return nullptr;
+    }
+    uintptr_t fn = 0;
+    if (!readProcessMemory(mc::stripTag(vtable) + a.itemInHandStateVtableOff, sizeof(fn), &fn)
+        || !isCodePtrInImage(fn, a)) {
+        return nullptr;
+    }
+    auto* target = reinterpret_cast<void* (*)(void*)>(mc::stripTag(fn))(owner);
+    return isSanePtr(target) ? target : nullptr;
+}
 } // namespace
 
 namespace detail {
@@ -713,16 +732,18 @@ void detail::itemInHandRendererTickDetour(void* self) {
     }
 
     if (core::runtime::shouldStepOfflineHandClock(inGrantedClientTick)) {
-        auto const lastOff = runtime.anchors().itemInHandLastTimeOff;
-        int64_t    last{};
-        if (lastOff >= 0 && readProcessMemory(mc::stripTag(self) + lastOff, sizeof(last), &last)) {
+        auto const& anchors = runtime.anchors();
+        auto const  lastOff = anchors.itemInHandLastTimeOff;
+        auto*       state   = resolveHandRendererState(self, anchors);
+        int64_t     last{};
+        if (state && lastOff >= 0 && readProcessMemory(mc::stripTag(state) + lastOff, sizeof(last), &last)) {
             auto const lastTime = core::runtime::offlineHandClockLastTime(std::chrono::steady_clock::now());
             auto const lastNs = std::chrono::duration_cast<std::chrono::nanoseconds>(lastTime.time_since_epoch());
-            writeField<int64_t>(self, lastOff, lastNs.count());
+            writeField<int64_t>(state, lastOff, lastNs.count());
         }
     }
     orig(self);
-    if (!runtime.isStopping()) detail::observeHandRendererTick(self);
+    if (!runtime.isStopping()) detail::observeHandRendererTick(resolveHandRendererState(self, runtime.anchors()));
 }
 
 void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick) {

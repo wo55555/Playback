@@ -373,6 +373,9 @@ namespace {
     X(actorRenderDispatcherRender5Va)                                                                                  \
     X(actorRenderDispatcherRender3Va)                                                                                  \
     X(actorRenderDispatcherGetRendererVa)                                                                              \
+    X(actorSetActorRendererIdVa)                                                                                       \
+    X(hashedStringMoveAssignVa)                                                                                        \
+    X(hashedStringCopyAssignVa)                                                                                        \
     X(fullScreenEffectRendererRenderVa)                                                                                \
     X(playerIsScopingVa)                                                                                               \
     X(actorGetEffectVa)                                                                                                \
@@ -431,6 +434,8 @@ namespace {
     X(mobOAttackAnimOff)                                                                                               \
     X(mobOTiltOff)                                                                                                     \
     X(mobTiltOff)                                                                                                      \
+    X(itemInHandStateOwnerOff)                                                                                         \
+    X(itemInHandStateVtableOff)                                                                                        \
     X(itemInHandLastTimeOff)                                                                                           \
     X(itemInHandElapsedOff)                                                                                            \
     X(itemInHandHeightOff)                                                                                             \
@@ -622,6 +627,8 @@ namespace {
     X(ssfLoadFromMemorySlot)                                                                                           \
     X(actorSpatialNetworkDataOff)                                                                                      \
     X(actorCategoriesOff)                                                                                              \
+    X(actorGetRendererIdSlot)                                                                                          \
+    X(actorRendererIdOff)                                                                                              \
     X(subChunkStride)                                                                                                  \
     X(mgGetResourcePackRepoSlot)                                                                                       \
     X(mgResourcePackRepoOff)                                                                                           \
@@ -1115,7 +1122,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << ",\n";
     os << "    \"uiRenderContextFillRect\": " << uiRenderContextFillRectSlot << ",\n";
     os << "    \"clientGuiScaleSize\": " << clientGuiScaleSizeSlot << ",\n";
-    os << "    \"levelGetMapSavedData\": " << levelGetMapSavedDataSlot << "\n";
+    os << "    \"levelGetMapSavedData\": " << levelGetMapSavedDataSlot << ",\n";
+    os << "    \"actorGetRendererId\": " << actorGetRendererIdSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"dimBlockSourceOff\": " << formatSignedHex(dimBlockSourceOff) << ",\n";
@@ -1177,6 +1185,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << ",\n";
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
     os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
+    os << "    \"actorRendererIdOff\": " << formatSignedHex(actorRendererIdOff) << ",\n";
 #define PLAYBACK_JSON_ANIMATION_OFFSET(field) os << "    \"" #field "\": " << field << ",\n";
     PLAYBACK_ANIMATION_OFFSETS(PLAYBACK_JSON_ANIMATION_OFFSET)
 #undef PLAYBACK_JSON_ANIMATION_OFFSET
@@ -1318,6 +1327,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRenderDispatcherRender5\": " << formatRvaHex(actorRenderDispatcherRender5Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherGetRenderer\": " << formatRvaHex(actorRenderDispatcherGetRendererVa, loadBias) << ",\n";
+    os << "    \"actorSetActorRendererId\": " << formatRvaHex(actorSetActorRendererIdVa, loadBias) << ",\n";
+    os << "    \"hashedStringMoveAssign\": " << formatRvaHex(hashedStringMoveAssignVa, loadBias) << ",\n";
+    os << "    \"hashedStringCopyAssign\": " << formatRvaHex(hashedStringCopyAssignVa, loadBias) << ",\n";
     os << "    \"fullScreenEffectRendererRender\": " << formatRvaHex(fullScreenEffectRendererRenderVa, loadBias) << ",\n";
     os << "    \"playerIsScoping\": " << formatRvaHex(playerIsScopingVa, loadBias) << ",\n";
     os << "    \"actorGetEffect\": " << formatRvaHex(actorGetEffectVa, loadBias) << ",\n";

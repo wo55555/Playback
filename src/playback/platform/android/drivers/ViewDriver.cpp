@@ -22,6 +22,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -940,7 +941,7 @@ struct ScopedHandPass {
 
     void applyHeights(void* subject, core::replay::ReplaySampleTime time) {
         auto* renderer = liveRenderer();
-        if (!readHeights(renderer, savedHeights)) return;
+        if (!renderer || !readHeights(renderer, savedHeights)) return;
         auto const& observer = context.presentation.observer;
         int slot = observer.recordedHotbarSlot.value_or(local.selected);
         if (!observer.followingRecorder && !observer.recordedHotbarSlot) {
@@ -949,7 +950,7 @@ struct ScopedHandPass {
             slot = remote.selected;
         }
         if (slot < 0 || slot >= 9) return;
-        auto const rid = actorRuntimeId(subject);
+        uint64_t const rid = actorRuntimeId(subject);
         if (!rid) return;
         std::string mainItem, offItem;
         {
@@ -966,23 +967,33 @@ struct ScopedHandPass {
                 offItem = equipmentItemPayload(it->second.payload, 119);
         }
         auto& state = handAnimation;
-        auto const tick = time.requiredAppliedTick();
         constexpr auto offSlot = core::replay::HandOffhandSlot;
-        if (state.tick < 0 || tick < state.tick || tick - state.tick > core::replay::HandSwayResetTicks) {
-            state.tick = tick;
+        float main = 1.0f, off = 1.0f;
+        if (!time.isValid()) {
+            state.tick = -1;
             state.main.snap(slot);
             state.off.snap(offSlot);
             state.mainItem = mainItem;
             state.offItem = offItem;
-        }
-        while (state.tick < tick) {
-            ++state.tick;
-            if (state.main.step(state.mainItem == mainItem, isEmptyEquipmentItem(mainItem), slot))
+        } else {
+            auto const tick = time.requiredAppliedTick();
+            if (state.tick < 0 || tick < state.tick || tick - state.tick > core::replay::HandSwayResetTicks) {
+                state.tick = tick;
+                state.main.snap(slot);
+                state.off.snap(offSlot);
                 state.mainItem = mainItem;
-            if (state.off.step(state.offItem == offItem, isEmptyEquipmentItem(offItem), offSlot))
                 state.offItem = offItem;
+            }
+            while (state.tick < tick) {
+                ++state.tick;
+                if (state.main.step(state.mainItem == mainItem, isEmptyEquipmentItem(mainItem), slot))
+                    state.mainItem = mainItem;
+                if (state.off.step(state.offItem == offItem, isEmptyEquipmentItem(offItem), offSlot))
+                    state.offItem = offItem;
+            }
+            main = state.main.height(time.partialTick());
+            off = state.off.height(time.partialTick());
         }
-        auto const main = state.main.height(time.partialTick()), off = state.off.height(time.partialTick());
         heightOwner = renderer;
         writeHeights({main, main, off, off});
     }
@@ -1104,7 +1115,7 @@ struct ScopedHandPass {
             handAnimation.guard = guard;
             handAnimation.subject = subject;
         }
-        if (time.isValid()) applyHeights(subject, time);
+        applyHeights(subject, time);
         // Feed native sway and bob with subject angles and motion, leaving camera position untouched.
         auto borrow = [&](int32_t offset, auto&& copy) {
             auto to = actorComponent(local.player, offset);
@@ -1212,19 +1223,193 @@ struct ScopedHandPass {
     }
 };
 
+struct NativeHashedString {
+    uint64_t                hash{};
+    std::array<uint8_t, 24> str{};
+    void const*             lastMatch{};
+};
+static_assert(sizeof(NativeHashedString) == 40);
+static_assert(std::is_trivially_copyable_v<NativeHashedString>);
+
+constexpr uint64_t fnv1HashedString64(std::string_view s) noexcept {
+    if (s.empty()) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (char c : s) {
+        h *= 0x100000001b3ULL;
+        h ^= static_cast<uint8_t>(c);
+    }
+    return h;
+}
+static_assert(fnv1HashedString64("") == 0);
+static_assert(fnv1HashedString64("minecraft:player") == 0xa4b5dc4b6c37981bULL);
+
+NativeHashedString makeDefaultPlayerRendererId() noexcept {
+    constexpr std::string_view kId{"minecraft:player"};
+    static_assert(kId.size() <= 22);
+    NativeHashedString out{};
+    out.hash   = fnv1HashedString64(kId);
+    out.str[0] = static_cast<uint8_t>(kId.size() << 1);
+    std::memcpy(out.str.data() + 1, kId.data(), kId.size());
+    return out;
+}
+
+static_assert(sizeof(ScopedMcSharedPtr) == 16);
+static_assert(!std::is_trivially_destructible_v<ScopedMcSharedPtr>);
+
+class ScopedObserverHandRenderer {
+public:
+    ScopedObserverHandRenderer(void* disp, void* player, void* subject, Anchors const& a) : mPlayer(player) {
+        if (!isSanePtr(disp) || !isSanePtr(player) || !isSanePtr(subject)
+            || !isCodePtrInImage(a.actorRenderDispatcherGetRendererVa, a) || a.actorRendererIdOff < 0) {
+            return;
+        }
+        auto const getRenderer = reinterpret_cast<Runtime::RawSharedPtr (*)(void*, void*)>(
+            mc::stripTag(a.actorRenderDispatcherGetRendererVa)
+        );
+        auto const hasRenderer = [getRenderer](void* d, void* actor) {
+            ScopedMcSharedPtr renderer(getRenderer(d, actor));
+            return isSanePtr(renderer.sp.ptr);
+        };
+        bool const subjectHas  = hasRenderer(disp, subject);
+        bool const observerHas = hasRenderer(disp, player);
+        if (!subjectHas && observerHas) return;
+
+        auto const        off        = static_cast<size_t>(a.actorRendererIdOff);
+        auto* const       observerId = reinterpret_cast<NativeHashedString*>(static_cast<uint8_t*>(player) + off);
+        auto const* const subjectId =
+            reinterpret_cast<NativeHashedString const*>(static_cast<uint8_t const*>(subject) + off);
+        if (!isSanePtr(observerId)) return;
+
+        uint64_t obsHash = 0;
+        if (!readProcessMemory(mc::stripTag(observerId), sizeof(obsHash), &obsHash)) return;
+
+        uint64_t   subHash = 0;
+        bool const subOk =
+            isSanePtr(subjectId) && readProcessMemory(mc::stripTag(subjectId), sizeof(subHash), &subHash);
+
+        NativeHashedString target{};
+        bool const         useNativeSetter =
+            isCodePtrInImage(a.actorSetActorRendererIdVa, a) && isCodePtrInImage(a.hashedStringMoveAssignVa, a);
+        if (useNativeSetter) {
+            if (subjectHas && isCodePtrInImage(a.hashedStringCopyAssignVa, a)) {
+                if (!subOk || obsHash == subHash) return;
+                auto const copyAssign =
+                    reinterpret_cast<NativeHashedString* (*)(NativeHashedString*, NativeHashedString const*)>(
+                        mc::stripTag(a.hashedStringCopyAssignVa)
+                    );
+                copyAssign(&target, subjectId);
+            } else {
+                target = makeDefaultPlayerRendererId();
+                if (obsHash == target.hash) return;
+            }
+            auto const moveAssign =
+                reinterpret_cast<NativeHashedString* (*)(NativeHashedString*, NativeHashedString*)>(
+                    mc::stripTag(a.hashedStringMoveAssignVa)
+                );
+            mSetActorRendererId = reinterpret_cast<SetActorRendererIdFn>(mc::stripTag(a.actorSetActorRendererIdVa));
+            moveAssign(&mSaved, observerId);
+            mSetActorRendererId(mPlayer, &target);
+            mSwapped = true;
+            return;
+        }
+
+        // Legacy 1.26.10.4-33.1 fallback where HashedString move-assign / setter are inlined:
+        // zero-allocation 40-byte raw swap restored verbatim across the synchronous hand render call.
+        if (subjectHas) {
+            if (!subOk || obsHash == subHash) return;
+            if (!readProcessMemory(mc::stripTag(subjectId), sizeof(target), &target)) return;
+        } else if (!observerHas) {
+            target = makeDefaultPlayerRendererId();
+            if (obsHash == target.hash) return;
+        } else {
+            return;
+        }
+        std::memcpy(&mSaved, observerId, sizeof(NativeHashedString));
+        std::memcpy(observerId, &target, sizeof(NativeHashedString));
+        mObserverId = observerId;
+        mRawSwap    = true;
+        mSwapped    = true;
+    }
+
+    ~ScopedObserverHandRenderer() {
+        if (!mSwapped) return;
+        if (mRawSwap) {
+            if (mObserverId) std::memcpy(mObserverId, &mSaved, sizeof(NativeHashedString));
+        } else if (mSetActorRendererId) {
+            mSetActorRendererId(mPlayer, &mSaved);
+        }
+    }
+
+    ScopedObserverHandRenderer(ScopedObserverHandRenderer const&)            = delete;
+    ScopedObserverHandRenderer& operator=(ScopedObserverHandRenderer const&) = delete;
+
+private:
+    using SetActorRendererIdFn = void (*)(void*, NativeHashedString*);
+
+    void*                mPlayer{};
+    NativeHashedString*  mObserverId{};
+    SetActorRendererIdFn mSetActorRendererId{};
+    NativeHashedString   mSaved{};
+    bool                 mSwapped{};
+    bool                 mRawSwap{};
+};
+
+// Bare-handed AnimationComponent updates early-return in 1.26.66.1 when Level::isSimPaused() is true,
+// leaving a freshly rebound player skin invisible until playback resumes and freezing mid-swing poses.
+// Temporarily clear mSimPaused only across _renderItemInHand; Level's setter/getter pair is resolved
+// dynamically via levelSetSimPausedSlot / slot+1 and verified as the exact 2-insn byte accessor pair.
+class ScopedLevelHandSimUnpause {
+public:
+    ScopedLevelHandSimUnpause(void* level, Anchors const& a) : mLevel(level) {
+        if (!isSanePtr(level) || !a.hasLevelSimPauseHooks() || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) return;
+        uintptr_t const vt = readField<uintptr_t>(level, 0);
+        if (!isSaneAddr(vt)) return;
+        auto const setFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot) * 8));
+        auto const getFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8));
+        if (!isCodePtrInImage(setFn, a) || !isCodePtrInImage(getFn, a)) return;
+        uint32_t setInsn[2]{}, getInsn[2]{};
+        if (!readProcessMemory(setFn, sizeof(setInsn), setInsn)
+            || !readProcessMemory(getFn, sizeof(getInsn), getInsn)) return;
+        constexpr uint32_t kRet = 0xD65F03C0u;
+        // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
+        if (setInsn[1] != kRet || getInsn[1] != kRet) return;
+        if ((setInsn[0] & 0xFFC003FFu) != 0x39000001u || (getInsn[0] & 0xFFC003FFu) != 0x39400000u) return;
+        if (((setInsn[0] >> 10) & 0xFFFu) != ((getInsn[0] >> 10) & 0xFFFu)) return;
+        auto const getter = reinterpret_cast<bool (*)(void const*)>(getFn);
+        if (!getter(level)) return;
+        mSetter = reinterpret_cast<void (*)(void*, bool)>(setFn);
+        mSetter(level, false);
+    }
+    ~ScopedLevelHandSimUnpause() {
+        if (mSetter && mLevel) mSetter(mLevel, true);
+    }
+    ScopedLevelHandSimUnpause(ScopedLevelHandSimUnpause const&)            = delete;
+    ScopedLevelHandSimUnpause& operator=(ScopedLevelHandSimUnpause const&) = delete;
+
+private:
+    void* mLevel{};
+    void (*mSetter)(void*, bool){};
+};
+
 void* renderHandsDetour(void* screen, void* context, void* arg2) {
     auto orig = reinterpret_cast<decltype(&renderHandsDetour)>(loadOrigPtr(handRenderOriginal));
     if (!orig) return nullptr;
     auto& rt = runtime();
-    if (mInFirstPersonHandPass || !presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
-        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(screen) || !isSanePtr(context))
+    if (mInFirstPersonHandPass || !presentationHooks.active || presentationHooks.closing
+        || presentationHooks.restorePending || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()
+        || !isSanePtr(screen) || !isSanePtr(context)) {
         return orig(screen, context, arg2);
-    auto& c = activeContext();
-    auto const& a = rt.anchors();
-    auto const& o = c.presentation.observer;
+    }
+    auto&       c      = activeContext();
+    auto const& a      = rt.anchors();
+    auto const& o      = c.presentation.observer;
     void* const player = localPlayer(c, a);
     if (!c.presentationGuard || !o.followActive || c.presentation.camera.thirdPerson || !observerBindingsReady(a)
-        || !isSanePtr(player) || *c.presentationGuard != currentGuard(c)) return orig(screen, context, arg2);
+        || !isSanePtr(player) || *c.presentationGuard != currentGuard(c)) {
+        return orig(screen, context, arg2);
+    }
     if (presentationHooks.mHideFirstPersonHands) return nullptr;
     struct RenderGuard {
         RenderGuard() { mInFirstPersonHandPass = true; }
@@ -1239,7 +1424,8 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
         }
         return orig(screen, context, arg2);
     };
-    auto subject = subjectPlayer(presentationLevel(c, *c.presentationGuard, a), o, a);
+    void* const level = presentationLevel(c, *c.presentationGuard, a);
+    auto subject = subjectPlayer(level, o, a);
     bool const sleeping = subject && subjectSleeping(subject);
     publishOverlayFollow(c, subject, sleeping);
     if (sleeping) return nullptr;
@@ -1248,9 +1434,9 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     if (!local.resolve(player, a)) return fail("hand: inventory");
     auto mode = subjectMode(subject, a, o.followingRecorder, false).value_or(local.mode);
     if (mode == kGameTypeSpectator) return nullptr;
-    std::optional<NativeStack> recordedHand;
+    std::optional<NativeStack>    recordedHand;
     std::optional<ScopedHandPass> pass(std::in_place, c, local, a);
-    void const*                carried{};
+    void const*                   carried{};
     // The recorder uses the observer's packet-fed inventory and the confirmed HUD selection.
     if (!o.followingRecorder) {
         if (!local.setCarried) return fail("hand: carried setter");
@@ -1272,6 +1458,10 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
         pass.reset(); // Roll back any partial mode change before calling the native renderer.
         return fail(error);
     }
+    ScopedObserverHandRenderer handRendererGuard(
+        cachedActorRenderDispatcher(c.presentationGuard->sessionId), player, subject, a
+    );
+    ScopedLevelHandSimUnpause simUnpauseGuard(level, a);
     return orig(screen, context, arg2);
 }
 #endif

@@ -402,6 +402,8 @@ struct AndroidGameAnchors {
     // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
     // from the main vtable at +0x5C8. Optional.
     uintptr_t itemInHandRendererTickVa = 0;
+    int32_t   itemInHandStateOwnerOff       = -1;
+    int32_t   itemInHandStateVtableOff      = -1;
     int32_t   itemInHandLastTimeOff         = -1;
     int32_t   itemInHandElapsedOff          = -1;
     int32_t   itemInHandHeightOff           = -1;
@@ -608,6 +610,11 @@ struct AndroidGameAnchors {
     uintptr_t actorRenderDispatcherRender5Va = 0;
     uintptr_t actorRenderDispatcherRender3Va = 0;
     uintptr_t actorRenderDispatcherGetRendererVa = 0;
+    int32_t   actorGetRendererIdSlot             = -1;
+    int32_t   actorRendererIdOff                 = -1;
+    uintptr_t actorSetActorRendererIdVa          = 0;
+    uintptr_t hashedStringMoveAssignVa           = 0;
+    uintptr_t hashedStringCopyAssignVa           = 0;
 
     // Optional first-person effects and map rendering.
     uintptr_t fullScreenEffectRendererRenderVa  = 0;

@@ -87,6 +87,7 @@ void                     renderLevelAlphaDetour(void*, void*, void const*);
 float                    frameAlphaDetour(void*);
 bool                     observerBindingsReady(AndroidGameAnchors const&) noexcept;
 void*                    liveWeather(void* level, int32_t dimension, AndroidGameAnchors const&) noexcept;
+void*                    cachedActorRenderDispatcher(uint64_t session) noexcept;
 
 struct EnvApplyResult {
     AndroidGameRuntime::EnvApplyCallback const& onComplete;
