@@ -725,6 +725,34 @@ struct ScopedHandPass {
         int32_t duration;
     };
     std::optional<Use> use;
+    struct Swing {
+        uint8_t swinging{};
+        uint8_t hand{};
+        int32_t time{};
+        float attack{};
+        float oldAttack{};
+    };
+    std::optional<Swing> savedSwing;
+
+    std::optional<Swing> readSwing(void* player) const {
+        if (!isSanePtr(player)) return std::nullopt;
+        auto read = [&](int32_t offset, auto& value) {
+            return readProcessMemory(mc::stripTag(player) + offset, sizeof(value), &value);
+        };
+        Swing s;
+        if (!read(anchors.mobSwingingOff, s.swinging) || !read(anchors.mobSwingingHandOff, s.hand)
+            || !read(anchors.mobSwingTimeOff, s.time) || !read(anchors.mobAttackAnimOff, s.attack)
+            || !read(anchors.mobOAttackAnimOff, s.oldAttack)) return std::nullopt;
+        return s;
+    }
+
+    void writeSwing(Swing const& s) const {
+        writeField(local.player, anchors.mobSwingingOff, s.swinging);
+        writeField(local.player, anchors.mobSwingingHandOff, s.hand);
+        writeField(local.player, anchors.mobSwingTimeOff, s.time);
+        writeField(local.player, anchors.mobAttackAnimOff, s.attack);
+        writeField(local.player, anchors.mobOAttackAnimOff, s.oldAttack);
+    }
 
     ScopedHandPass(Context& c, InventoryView const& inventory, Anchors const& a)
     : context(c),
@@ -732,8 +760,16 @@ struct ScopedHandPass {
       anchors(a),
       local(inventory) {}
 
-    bool apply(void* subject, void const* carried, int mode, Anchors const& a) {
+    char const* apply(void* subject, void const* carried, int mode, Anchors const& a) {
         // Snapshot values before native setters, which can themselves move or reset components.
+        if (a.mobSwingingOff >= 0 && a.mobSwingingHandOff >= 0 && a.mobSwingTimeOff >= 0
+            && a.mobAttackAnimOff >= 0 && a.mobOAttackAnimOff >= 0) {
+            savedSwing = readSwing(local.player);
+            if (!savedSwing) {
+                saved.reset();
+                return "hand: swing snapshot";
+            }
+        }
         auto saveUse = [&](void* dst) {
             // Keep the native item value intact for restoration; it is never dereferenced here.
             use = Use{readField<uintptr_t>(dst, a.itemInUseItemOff), readField<int32_t>(dst, a.itemInUseDurationOff)};
@@ -744,7 +780,7 @@ struct ScopedHandPass {
             auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
             changedMode  = local.setMode && getMode(local.player) != local.mode;
             saved.reset();
-            return false;
+            return "hand: mode";
         }
         changedMode = local.mode != mode;
         if (carried && saved) local.setCarried(local.player, carried);
@@ -767,6 +803,12 @@ struct ScopedHandPass {
                 writeField(dst, a.itemInUseDurationOff, active ? duration : int32_t{});
             }
         }
+        if (savedSwing) {
+            Swing idle{};
+            idle.hand = savedSwing->hand;
+            auto swing = mc::stripTag(subject) != mc::stripTag(local.player) ? readSwing(subject) : std::nullopt;
+            writeSwing(swing.value_or(idle));
+        }
         // Feed native sway and bob with subject angles and motion, leaving camera position untouched.
         auto borrow = [&](int32_t offset, auto&& copy) {
             auto to = actorComponent(local.player, offset);
@@ -788,7 +830,7 @@ struct ScopedHandPass {
                 writeField(to, delta, v);
             }
         });
-        return true;
+        return nullptr;
     }
     ~ScopedHandPass() {
         if (!runtime().isInWorld() || guard != currentGuard(context) || localPlayer(context, anchors) != local.player)
@@ -818,6 +860,7 @@ struct ScopedHandPass {
                 }
             }
         }
+        if (savedSwing) writeSwing(*savedSwing);
         // Reacquire each component after both native rendering and all restoring setters.
         if (velocity) {
             if (auto dst = actorComponent(local.player, anchors.actorStateVectorOff))
@@ -885,7 +928,7 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
         pass.saved.emplace(a, tag);
         pass.savedTag.emplace(std::move(tag));
     }
-    if (!pass.apply(subject, carried, mode, a)) return fail("hand: mode");
+    if (auto error = pass.apply(subject, carried, mode, a)) return fail(error);
     return orig(screen, context, player);
 }
 #endif

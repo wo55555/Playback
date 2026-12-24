@@ -203,12 +203,18 @@ Result<ActorCaptureBatch> AndroidWorldActorDriver::captureActorStates(WorldGuard
                 status = buildSpawn(c, g, rt, raw, actor, operation);
                 if (!isOk(status)) return false;
             }
-            if (excluded) {
-                batch.localActor = std::move(actor);
-                return true;
-            }
             if (captureLocal) {
-                batch.localActor = actor;
+                if (excluded) batch.localActor = std::move(actor);
+                else batch.localActor = actor;
+                auto const& a = rt.anchors();
+                uint8_t swinging{};
+                int32_t swingTime{};
+                if (a.mobSwingingOff >= 0 && a.mobSwingTimeOff >= 0
+                    && snapshotField(raw, a.mobSwingingOff, swinging) && snapshotField(raw, a.mobSwingTimeOff, swingTime)) {
+                    batch.localActor->swinging  = swinging != 0;
+                    batch.localActor->swingTime = swingTime;
+                }
+                if (excluded) return true;
                 if (!localSpawn) batch.localActor->spawnPacket.reset();
                 if (!actorSpawn) actor.spawnPacket.reset();
             }

@@ -374,6 +374,8 @@ namespace {
     X(actorRenderDispatcherRender3Va)                                                                                  \
     X(entityGetStatusFlagVa)                                                                                           \
     X(entitySetStatusFlagVa)                                                                                           \
+    X(onGroundSetFlagVa)                                                                                               \
+    X(levelRendererPlayerBobViewVa)                                                                                    \
     X(actorGetSpatialNetworkDataVa)                                                                                    \
     X(subChunkResetLightsVa)                                                                                           \
     X(subChunkResetVa)                                                                                                 \
@@ -399,7 +401,23 @@ namespace {
     X(bgfxGlSubmitVa)                                                                                                  \
     X(itemInUseTypeHash)
 
+#define PLAYBACK_ANIMATION_OFFSETS(X)                                                                                  \
+    X(mobSwingingOff)                                                                                                  \
+    X(mobSwingingHandOff)                                                                                              \
+    X(mobSwingTimeOff)                                                                                                 \
+    X(mobAttackAnimOff)                                                                                                \
+    X(mobOAttackAnimOff)                                                                                               \
+    X(mobOTiltOff)                                                                                                     \
+    X(mobTiltOff)                                                                                                      \
+    X(itemInHandLastTimeOff)                                                                                           \
+    X(itemInHandElapsedOff)                                                                                            \
+    X(itemInHandHeightOff)                                                                                             \
+    X(itemInHandOldHeightOff)                                                                                          \
+    X(itemInHandOffHandHeightOff)                                                                                      \
+    X(itemInHandOldOffHandHeightOff)
+
 #define PLAYBACK_ANCHOR_INT_FIELDS(X)                                                                                  \
+    PLAYBACK_ANIMATION_OFFSETS(X)                                                                                      \
     X(ciUpdateSlot)                                                                                                    \
     X(ciGetLocalPlayerSlot)                                                                                            \
     X(ciGetMinecraftGameSlot)                                                                                          \
@@ -1124,6 +1142,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << ",\n";
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
     os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
+#define PLAYBACK_JSON_ANIMATION_OFFSET(field) os << "    \"" #field "\": " << field << ",\n";
+    PLAYBACK_ANIMATION_OFFSETS(PLAYBACK_JSON_ANIMATION_OFFSET)
+#undef PLAYBACK_JSON_ANIMATION_OFFSET
+#undef PLAYBACK_ANIMATION_OFFSETS
     os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
 #define PLAYBACK_JSON_OFFSET(field) os << "    \"" #field "\": " << formatSignedHex(field) << ",\n";
     PLAYBACK_WORLD_OFFSETS(PLAYBACK_JSON_OFFSET)
@@ -1258,6 +1280,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";
     os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
     os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
+    os << "    \"onGroundSetFlag\": " << formatRvaHex(onGroundSetFlagVa, loadBias) << ",\n";
+    os << "    \"levelRendererPlayerBobView\": " << formatRvaHex(levelRendererPlayerBobViewVa, loadBias) << ",\n";
     os << "    \"actorGetSpatialNetworkData\": " << formatRvaHex(actorGetSpatialNetworkDataVa, loadBias) << ",\n";
     os << "    \"subChunkResetLights\": " << formatRvaHex(subChunkResetLightsVa, loadBias) << ",\n";
     os << "    \"subChunkReset\": " << formatRvaHex(subChunkResetVa, loadBias) << ",\n";

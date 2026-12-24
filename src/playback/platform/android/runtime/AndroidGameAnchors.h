@@ -402,6 +402,12 @@ struct AndroidGameAnchors {
     // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
     // from the main vtable at +0x5C8. Optional.
     uintptr_t itemInHandRendererTickVa = 0;
+    int32_t   itemInHandLastTimeOff         = -1;
+    int32_t   itemInHandElapsedOff          = -1;
+    int32_t   itemInHandHeightOff           = -1;
+    int32_t   itemInHandOldHeightOff        = -1;
+    int32_t   itemInHandOffHandHeightOff    = -1;
+    int32_t   itemInHandOldOffHandHeightOff = -1;
 
     // Frame interpolation and camera roll
     // Inline scalar: valid alpha offset, index offset -1 and both accessor VAs zero.
@@ -603,6 +609,15 @@ struct AndroidGameAnchors {
     uintptr_t actorRenderDispatcherRender3Va = 0;
     uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
+    uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)
+    uintptr_t levelRendererPlayerBobViewVa   = 0;
+    int32_t   mobSwingingOff                 = -1;
+    int32_t   mobSwingingHandOff             = -1;
+    int32_t   mobSwingTimeOff                = -1;
+    int32_t   mobAttackAnimOff               = -1;
+    int32_t   mobOAttackAnimOff              = -1;
+    int32_t   mobOTiltOff                    = -1;
+    int32_t   mobTiltOff                     = -1;
     uintptr_t actorGetSpatialNetworkDataVa   = 0;
     int32_t   actorSpatialNetworkDataOff     = -1;
     int32_t   actorCategoriesOff             = -1;

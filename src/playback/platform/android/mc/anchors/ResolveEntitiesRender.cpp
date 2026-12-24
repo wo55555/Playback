@@ -2269,6 +2269,233 @@ void resolveEntityStatusFlags(ResolveContext& ctx, std::set<uintptr_t> const& ta
     else out.notes.push_back("Entity setStatusFlag: expected 1 candidate, got " + std::to_string(setters.size()));
 }
 
+bool matchesAttackAnim(uint32_t const* p) {
+    // The caller already matched ldrb wN, [x0, #swinging]. Check the two byte tests,
+    // then the wraparound correction and interpolation through the leaf's return.
+    return (p[1] & 0xff00001fu) == (0x34000000u | (p[0] & 31u)) && (p[2] & 0xffc003e0u) == 0x39400000u
+        && p[3] == (0x6b21001fu | ((p[2] & 31u) << 5)) && (p[4] & 0xff00001fu) == 0x54000001u
+        && (p[5] & 0xffc003ffu) == 0xbd400002u && (p[6] & 0xffc003ffu) == 0xbd400001u
+        && p[7] == 0x1e2203e3u && p[8] == 0x1e213842u && p[9] == 0x1e232050u
+        && (p[10] & 0xff00001fu) == 0x54000005u && (p[11] & 0xffffffe0u) == 0x52800020u
+        && p[12] == (0x1e220003u | ((p[11] & 31u) << 5)) && p[13] == 0x1e232842u
+        && p[14] == 0x1e200840u && p[15] == 0x1e202820u && p[16] == kInsnRet;
+}
+
+void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses const& ticks) {
+    auto& out = ctx.out;
+    if (getters.size() != 1) {
+        out.notes.push_back("Mob getAttackAnim: expected 1 candidate, got " + std::to_string(getters.size()));
+        return;
+    }
+    auto const [g, count] = ctx.img.getInsns(getters.front(), 17);
+    if (count != 17) {
+        out.notes.push_back("Mob getAttackAnim: truncated body");
+        return;
+    }
+    out.mobSwingingOff     = decLdrbUimm(g[0])->off;
+    out.mobSwingingHandOff = decLdrbUimm(g[2])->off;
+    out.mobAttackAnimOff   = decLdrSUimm(g[5])->off;
+    out.mobOAttackAnimOff  = decLdrSUimm(g[6])->off;
+
+    std::set<int32_t> times;
+    for (auto pc : ticks) {
+        auto const [fn, end] = ctx.img.funcBounds(pc);
+        if (fn > pc || end <= pc) continue;
+        auto const [p, n] = ctx.img.getInsns(pc, (end - pc) / 4);
+        if (n < 9 || decLdrbUimm(p[0])->off != out.mobSwingingOff || !arm64decode::isBl(p[8])) continue;
+        auto const time = decLdrWUimm(p[3]);
+        auto const hand = decLdrbUimm(p[4]);
+        auto const save = decStrWUimm(p[7]);
+        if (!time || time->rn != 19 || !hand || hand->rn != 19 || hand->rt != 1 || hand->off != out.mobSwingingHandOff
+            || p[5] != 0xaa1303e0u || !save || save->rn != 19 || save->off != time->off
+            || p[6] != (0x11000400u | (time->rt << 5) | save->rt)) continue;
+        for (size_t j = 9; j < n; ++j) {
+            auto const st = decStrSUimm(p[j]);
+            if (st && st->rn == 19 && st->rt == 0 && st->off == out.mobAttackAnimOff) times.insert(time->off);
+        }
+    }
+    if (times.size() == 1) out.mobSwingTimeOff = *times.begin();
+    else out.notes.push_back("Mob swingTick: expected 1 time offset, got " + std::to_string(times.size()));
+}
+
+constexpr uint32_t kOnGroundFlagHash = 0xc29078a0u;
+
+void resolveOnGroundSetFlag(ResolveContext& ctx, std::set<uintptr_t> const& candidates) {
+    Addresses matches;
+    for (auto fn : candidates) {
+        auto const [bytes, p, n] = ctx.img.getFuncInsns(fn, 160);
+        if (bytes != n * 4 || !hasImm32Insn(p, n, kOnGroundFlagHash)) continue;
+        bool registry = false, entity = false, call = false, test = false;
+        bool saved = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (auto mv = decMovWReg(p[i]); !call && mv && mv->src == 1 && mv->dst >= 19 && mv->dst <= 28)
+                saved = true;
+            if ((p[i] & 0xffffffe0u) == 0xf9400400u) registry = true; // ldr xN, [x0, #8]
+            if ((p[i] & 0xffffffe0u) == 0xb9401000u) entity = true;   // ldr wN, [x0, #16]
+            if (arm64decode::isBl(p[i])) call = true;
+            if ((p[i] & 0xfff80000u) == 0x36000000u) test = true;
+        }
+        if (saved && registry && entity && call && test) matches.push_back(fn);
+    }
+    if (matches.size() == 1) ctx.out.onGroundSetFlagVa = matches.front();
+    else ctx.out.notes.push_back("OnGround setFlag: expected 1 candidate, got " + std::to_string(matches.size()));
+}
+
+// Clock and float constants may be assembled in either a W or X register.
+bool hasAnimationConstant(uint32_t const* p, size_t n, uint32_t value) {
+    auto const low = (value & 0xffffu) << 5;
+    auto const high = (value >> 16) << 5;
+    for (size_t i = 0; i < n; ++i) {
+        auto const op = p[i] & 0x7fffffe0u;
+        bool const lowFirst = op == (0x52800000u | low);
+        if (!lowFirst && op != (0x52a00000u | high)) continue;
+        auto const next = (lowFirst ? (0x72a00000u | high) : (0x72800000u | low)) | (p[i] & 31u);
+        for (size_t j = i + 1; j < std::min(n, i + 17); ++j) {
+            if ((p[j] & 0x7fffffffu) == next) return true;
+            if (arm64decode::isBl(p[j]) || decBrBlr(p[j]) || p[j] == kInsnRet) break;
+        }
+    }
+    return false;
+}
+
+using AnimationPair = std::pair<int32_t, int32_t>;
+
+std::set<AnimationPair> handClockOffsets(uint32_t const* p, size_t n) {
+    std::set<AnimationPair> clocks;
+    for (size_t i = 0; i < n; ++i) {
+        auto const last = decLdrXUimm(p[i]);
+        if (!last || last->rn != 19) continue;
+        auto const begin = i - std::min<size_t>(i, 16);
+        auto const end = std::min(n, i + 40);
+        if (!hasAnimationConstant(p + begin, end - begin, 0x3b9aca00u)) continue;
+        bool stamped = false;
+        int32_t accumulated = -1;
+        for (size_t j = i + 1; j < end; ++j) {
+            if (auto st = decStrXUimm(p[j]); st && st->rn == 19 && st->rt == 0 && st->off == last->off) stamped = true;
+            auto const elapsed = decLdrDUimm(p[j]);
+            if (!elapsed || elapsed->rn != 19 || elapsed->off + 8 != last->off) continue;
+            uint32_t sum = 32;
+            for (size_t k = j + 1; k < end; ++k) {
+                if ((p[k] & 0xffe0fc00u) == 0x1e602800u // fadd Dd, Dn, Dm
+                    && (((p[k] >> 5) & 31u) == elapsed->rt || ((p[k] >> 16) & 31u) == elapsed->rt))
+                    sum = p[k] & 31u;
+                if (auto st = decStrDUimm(p[k]); st && st->rn == 19 && st->off == elapsed->off) {
+                    if (st->rt == sum) accumulated = elapsed->off;
+                    break;
+                }
+            }
+        }
+        if (stamped && accumulated >= 0) clocks.emplace(last->off, accumulated);
+    }
+    return clocks;
+}
+
+std::vector<AnimationPair> handHeightOffsets(uint32_t const* p, size_t n) {
+    std::vector<AnimationPair> pairs;
+    for (size_t i = 0; i < n; ++i) {
+        auto const height = decLdrSUimm(p[i]);
+        if (!height || height->rn != 19 || height->rt != 0) continue;
+        // A copy to oldHeight must precede the clamped update of this same height.
+        int32_t old = -1;
+        size_t copy = 0;
+        for (size_t j = i + 1; j < std::min(n, i + 13); ++j) {
+            if (arm64decode::isBl(p[j]) || decBrBlr(p[j]) || (p[j] & 0xffc0001fu) == 0xbd400000u) break;
+            auto const st = decStrSUimm(p[j]);
+            if (!st || st->rn != 19 || st->rt != 0) continue;
+            if (st->off != height->off) {
+                old = st->off;
+                copy = j;
+            }
+            break;
+        }
+        if (old < 0) continue;
+        for (size_t j = copy + 1; j < n; ++j) {
+            auto const st = decStrSUimm(p[j]);
+            if (!st || st->rn != 19 || st->off != height->off) continue;
+            auto const begin = j - std::min<size_t>(j, 40);
+            bool reload = false;
+            for (size_t k = std::max(begin, i); k < j; ++k) {
+                auto const ld = decLdrSUimm(p[k]);
+                if (ld && ld->rn == 19 && ld->off == height->off) reload = true;
+            }
+            if (reload && hasAnimationConstant(p + begin, j - begin, 0x3ecccccdu)
+                && hasAnimationConstant(p + begin, j - begin, 0xbecccccdu))
+                pairs.emplace_back(height->off, old);
+            break;
+        }
+    }
+    return pairs;
+}
+
+void resolveItemInHandOffsets(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    if (!out.itemInHandRendererTickVa) {
+        out.notes.push_back("ItemInHandRenderer offsets: missing tick");
+        return;
+    }
+    auto const [bytes, p, n] = ctx.img.getFuncInsns(out.itemInHandRendererTickVa, 512);
+    auto const clocks = handClockOffsets(p, n);
+    if (clocks.size() == 1) std::tie(out.itemInHandLastTimeOff, out.itemInHandElapsedOff) = *clocks.begin();
+    else out.notes.push_back("ItemInHandRenderer clock: expected 1 pair, got " + std::to_string(clocks.size()));
+    auto const heights = handHeightOffsets(p, n);
+    if (heights.size() == 2
+        && std::set<int32_t>{heights[0].first, heights[0].second, heights[1].first, heights[1].second}.size() == 4) {
+        std::tie(out.itemInHandHeightOff, out.itemInHandOldHeightOff) = heights[0];
+        std::tie(out.itemInHandOffHandHeightOff, out.itemInHandOldOffHandHeightOff) = heights[1];
+    } else {
+        out.notes.push_back("ItemInHandRenderer heights: expected 2 disjoint pairs, got " + std::to_string(heights.size()));
+    }
+}
+
+constexpr uint32_t kBobScale = 0x3f266666u;
+
+void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) {
+    std::set<std::tuple<uintptr_t, int32_t, int32_t>> matches;
+    for (auto fn : candidates) {
+        auto const [bytes, p, n] = ctx.img.getFuncInsns(fn);
+        if (bytes != n * 4 || !hasAnimationConstant(p, n, kBobScale) || !hasAnimationConstant(p, n, 0x3f19999au)
+            || !hasAnimationConstant(p, n, 0x40490fdbu) || !hasAnimationConstant(p, n, 0x3e4ccccdu)) continue;
+        bool walk = false;
+        size_t bobCalls = 0, second = 0;
+        for (size_t i = 0; i < n; ++i) {
+            auto const br = decBBl(p[i], fn + i * 4);
+            if (!br || !br->isBl) continue;
+            auto const target = ctx.img.resolveCallTarget(br->target);
+            auto const [size, body, count] = ctx.img.getFuncInsns(target, 512);
+            if (hasImm32Insn(body, count, 0xcf59bfcfu)) walk = true; // WalkDistComponent
+            if (hasImm32Insn(body, count, 0x21ab4526u) && ++bobCalls == 2) second = i; // PlayerBobComponent
+        }
+        if (!walk || bobCalls != 2) continue;
+        for (size_t i = second + 1; i + 4 < n && i <= second + 32; ++i) {
+            if (arm64decode::isBl(p[i]) || p[i] == kInsnRet) break;
+            auto const old = decLdrSUimm(p[i]);
+            auto const tilt = decLdrSUimm(p[i + 1]);
+            if (!old || !tilt || old->rn == 31 || old->rn != tilt->rn || old->rt != 1 || tilt->rt != 2
+                || old->off == tilt->off) continue;
+            int stage = 0;
+            size_t const winEnd = std::min(n, i + 16);
+            for (size_t j = i + 2; j < winEnd; ++j) {
+                uint32_t const insn = p[j];
+                if (arm64decode::isBl(insn) || insn == kInsnRet) break;
+                if (stage == 0 && insn == 0x1e213842u) {
+                    stage = 1;
+                } else if (stage == 1 && (insn & 0xffe0fc00u) == 0x1e200800u
+                    && (insn & 0x1fu) == 2 && ((insn >> 5) & 0x1fu) == 2) {
+                    stage = 2;
+                } else if (stage == 2 && (insn & 0xffe0fc00u) == 0x1e202800u
+                    && ((insn >> 5) & 0x1fu) == 1 && ((insn >> 16) & 0x1fu) == 2) {
+                    matches.emplace(fn, old->off, tilt->off);
+                    break;
+                }
+            }
+        }
+    }
+    auto& out = ctx.out;
+    if (matches.size() == 1)
+        std::tie(out.levelRendererPlayerBobViewVa, out.mobOTiltOff, out.mobTiltOff) = *matches.begin();
+    else out.notes.push_back("LevelRendererPlayer bobView: expected 1 tilt match, got " + std::to_string(matches.size()));
+}
+
 void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
@@ -2276,11 +2503,29 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     auto const words = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
     auto const [p, n] = img.getInsns(range.start, words);
     Addresses elementArgs;
+    Addresses attackGetters, swingTicks;
+    std::set<uintptr_t> groundFns, bobFns;
     std::set<uintptr_t> contextTargets;
     std::set<ItemLayout> layouts;
     bool lookup = false;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0x52800061u) elementArgs.push_back(range.start + i * 4); // mov w1, #3
+        if ((p[i] & 0xffc003e0u) == 0x39400000u && i + 8 < n) {
+            if (i + 16 < n && matchesAttackAnim(p + i)) attackGetters.push_back(range.start + i * 4);
+            if (p[i + 1] == 0xaa0003f3u && (p[i + 2] & 0xfff8001fu) == (0x36000000u | (p[i] & 31u)))
+                swingTicks.push_back(range.start + i * 4);
+        }
+        if ((p[i] & 0x7fc00000u) == 0x52800000u) {
+            auto const half = (p[i] >> 5) & 0xffffu;
+            auto const shift = (p[i] & (1u << 21)) ? 16u : 0u;
+            bool const ground = half == ((kOnGroundFlagHash >> shift) & 0xffffu);
+            if ((ground || half == ((kBobScale >> shift) & 0xffffu))
+                && hasAnimationConstant(p + i, std::min<size_t>(n - i, 17), ground ? kOnGroundFlagHash : kBobScale)) {
+                auto const pc = range.start + i * 4;
+                auto const [fn, end] = img.funcBounds(pc);
+                if (fn <= pc && pc < end) (ground ? groundFns : bobFns).insert(fn);
+            }
+        }
         if (p[i] == 0x91002000u && i + 1 < n) { // add x0, x0, #8; b <EntityContext helper>
             auto const br = decBBl(p[i + 1], range.start + (i + 1) * 4);
             if (br && !br->isBl && img.isText(br->target)) contextTargets.insert(br->target);
@@ -2301,6 +2546,10 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     }
     resolveHudTouchControls(ctx, elementArgs);
     resolveEntityStatusFlags(ctx, contextTargets);
+    resolveMobSwing(ctx, attackGetters, swingTicks);
+    resolveOnGroundSetFlag(ctx, groundFns);
+    resolveItemInHandOffsets(ctx);
+    resolveBobView(ctx, bobFns);
     if (!lookup) return;
     ctx.out.itemInUseTypeHash = hash;
     constexpr std::string_view storage = "N4entt13basic_storageI18ItemInUseComponent";

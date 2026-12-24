@@ -108,7 +108,41 @@ public:
     Status markChunkDirty(WorldGuard, ColumnKey) override;
     Result<ColumnLease> retainColumn(WorldGuard, ColumnKey) override;
     Status releaseColumn(ColumnLease const&) override;
+    std::optional<bool> hasBlockEntity(WorldGuard, int x, int y, int z) override;
 };
+
+std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int x, int y, int z) try {
+    auto result = onGameThread<bool>(mContext, __func__, g, [&](Runtime& rt) -> Result<bool> {
+        auto const& a = rt.anchors();
+        if (g.dimensionId < 0 || rt.isDimensionTransitionScreenVisible() || a.blockSourceGetBlockEntitySlot < 0
+            || a.blockSourceGetBlockEntitySlot >= a.blockSourceSlotCount
+            || !isCodePtrInImage(a.blockSourceGetBlockEntityVa, a) || !isCodePtrInImage(a.dimGetBlockSourceVa, a))
+            return unavailable("hasBlockEntity");
+        auto pin = ready(mContext, g, {x >> 4, z >> 4});
+        if (auto e = errorOf(pin)) return *e;
+        auto level = liveLevel(g);
+        if (!isSanePtr(level)) return unavailable("hasBlockEntity");
+        auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+            resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+        );
+        if (!lookup) return unavailable("getDimension");
+        auto dimension = lookup(level, g.dimensionId);
+        if (!isSanePtr(dimension.ptr)) return unavailable("getDimension");
+        auto source = reinterpret_cast<CiPtrFn>(mc::stripTag(a.dimGetBlockSourceVa))(dimension.ptr);
+        if (!isSanePtr(source)) return unavailable("hasBlockEntity");
+        using GetBlockEntity = void* (*)(void*, BlockPosData const*);
+        auto const fn = resolveInstanceVtableFn(source, a.blockSourceGetBlockEntitySlot, 0, a);
+        if (!fn || fn != mc::stripTag(a.blockSourceGetBlockEntityVa)) return unavailable("hasBlockEntity");
+        BlockPosData const pos{x, y, z};
+        auto entity = reinterpret_cast<GetBlockEntity>(fn)(source, &pos);
+        if (entity && !isSanePtr(entity)) return failed("hasBlockEntity");
+        return entity != nullptr;
+    });
+    if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return std::nullopt;
+    return std::get<bool>(result);
+} catch (...) {
+    return std::nullopt;
+}
 
 Result<std::vector<ColumnKey>> AndroidWorldTerrainDriver::enumerateLoadedColumns(
     WorldGuard g, ColumnKey center, std::int32_t radius

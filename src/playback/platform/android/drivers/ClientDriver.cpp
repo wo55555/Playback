@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -35,6 +36,7 @@ public:
     CapabilityBits capabilityBits() noexcept override;
     CapabilitySnapshot capabilities() override;
     SessionState sessionState() override;
+    bool popTopScreenIfExpected(std::span<std::string_view const> expected) override;
 };
 
 class AndroidClientPacketDriver final : public game::IClientPacketCap {
@@ -203,6 +205,17 @@ Result<Ticket> AndroidClientSessionDriver::postToGameThread(
     });
     return id;
 }
+bool AndroidClientSessionDriver::popTopScreenIfExpected(std::span<std::string_view const> expected) {
+    auto& rt = runtime();
+    if (expected.empty() || !rt.isInitialized() || rt.isStopping()) return false;
+    // Off-thread the runtime accepts a single name for deferred validation.
+    if (!rt.isOnGameThread()) {
+        auto const top = rt.currentTopScreen();
+        return !top.empty() && std::ranges::find(expected, top) != expected.end() && rt.popTopScreenIfExpected(top);
+    }
+    return std::ranges::any_of(expected, [&](auto name) { return rt.popTopScreenIfExpected(name); });
+}
+
 CapabilityBits AndroidClientSessionDriver::capabilityBits() noexcept {
     auto& c = mContext;
     CapabilityBits bits{};
