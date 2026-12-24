@@ -5,6 +5,7 @@
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraProjectionMath.h"
@@ -654,6 +655,22 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(flags);
 }
 
+std::optional<float> resolveOverrideFovDegrees() {
+    // Follow and parked poses are already resolved overrides. Preserve their exact values.
+    if (gFollowCamera) return gFollowCamera->fov;
+    auto const context = keyframe::currentCameraTimelineRenderContext();
+    auto const* state  = context && context->sample ? &context->sample->state : nullptr;
+    // Zero denotes no override so CameraAPI can keep its native radians unchanged.
+    float const fov = core::replay::selectReplayFov(
+        state && core::camera::isFiniteCameraState(*state),
+        state ? state->fov : 0.0f,
+        0.0f
+    );
+    if (fov != 0.0f) return fov;
+    if (gParkedObserverCamera && observerStillParked()) return gParkedObserverCamera->fov;
+    return std::nullopt;
+}
+
 LL_TYPE_INSTANCE_HOOK(
     ReplayCameraFovHook,
     ll::memory::HookPriority::Lowest,
@@ -664,25 +681,9 @@ LL_TYPE_INSTANCE_HOOK(
     bool  enableVariableFov
 ) {
     float const native = origin(amount, enableVariableFov);
-    // The followed player's recorded FOV carries the spyglass zoom the observer never has.
-    if (gFollowCamera) return enableVariableFov ? gFollowCamera->fov : native;
     // The hand projection takes getFov(false), a fixed 70 in vanilla; the timeline FOV would shrink the hands.
     if (!enableVariableFov) return native;
-    auto const context = keyframe::currentCameraTimelineRenderContext();
-    if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
-        return context->sample->state.fov;
-    }
-    return gParkedObserverCamera && observerStillParked() ? gParkedObserverCamera->fov : native;
-}
-
-std::optional<float> resolveOverrideFovDegrees() {
-    if (gFollowCamera) return gFollowCamera->fov;
-    auto const context = keyframe::currentCameraTimelineRenderContext();
-    if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
-        return context->sample->state.fov;
-    }
-    if (gParkedObserverCamera && observerStillParked()) return gParkedObserverCamera->fov;
-    return std::nullopt;
+    return resolveOverrideFovDegrees().value_or(native);
 }
 
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& camera) noexcept {

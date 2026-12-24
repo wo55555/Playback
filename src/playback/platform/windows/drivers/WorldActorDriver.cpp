@@ -503,6 +503,9 @@ struct ReplayAnimations {
     void finish(int tick, bool bulkCatchUp, bool atTickBoundary) {
         itemUse.beginTick(bulkCatchUp);
         auto& level = local()->getLevel();
+        bool const followPlayer = visuals::hasReplaySubject() && visuals::isReplaySubjectPlayer()
+                               && !visuals::isReplaySubjectRecorder();
+        visuals::ReplaySubjectPosture posture{};
         for (auto it = tracks.begin(); it != tracks.end();) {
             auto& [id, track] = *it;
             auto* a = level.fetchEntity(ActorUniqueID{id}, false);
@@ -527,6 +530,15 @@ struct ReplayAnimations {
                 }
             }
             if (!track.recordedPlayer || !a->isPlayer()) continue;
+            // Sleeping and sneaking can change on ticks without a movement sample.
+            if (followPlayer && visuals::isReplaySubject(track.key)) {
+                posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
+                posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
+                posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
+                posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
+                posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
+                posture.actorSleeping = a->isSleeping();
+            }
             if (!moved || bulkCatchUp) stepGlide(*a, bulkCatchUp);
             if (!atTickBoundary) continue;
             auto& ctx = a->getEntityContext();
@@ -536,6 +548,10 @@ struct ReplayAnimations {
                     ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
                 );
             }
+        }
+        if (followPlayer) {
+            bool const snap = bulkCatchUp || committed < 0 || tick - committed != 1;
+            visuals::noteReplaySubjectPosture(tick, snap, posture);
         }
         visuals::commitReplayEntityPoses(tick);
         committed = tick;

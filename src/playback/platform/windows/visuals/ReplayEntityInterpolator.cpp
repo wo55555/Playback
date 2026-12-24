@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 
 #include "mc/deps/core/math/Vec3.h"
@@ -46,6 +47,18 @@ struct EntityRenderKeyHash {
 core::replay::EntityPoseHistory& history() {
     static auto* const instance = new core::replay::EntityPoseHistory();
     return *instance;
+}
+
+std::optional<core::replay::CameraOffsetSample> sampleRecorderCamera(core::replay::ReplaySampleTime const& sample) {
+    // Preview and export sample the sleep fade before creating the entity render scope.
+    auto& context = game::activeContext();
+    core::replay::EntityPoseSampler sampler;
+    {
+        std::lock_guard lock(context.mutex);
+        sampler = context.entityPoseSampler;
+    }
+    if (sampler) return sampler.store->sampleCameraOffset(sample);
+    return history().sampleCameraOffset(sample);
 }
 
 constexpr uint64_t   kNoSubject = std::numeric_limits<uint64_t>::max();
@@ -668,11 +681,15 @@ void removeReplayEntityPose(EntityRenderKey key) { history().remove(key); }
 void clearReplayEntityPoses() { history().clear(); }
 
 void setReplaySubject(std::optional<EntityRenderKey> key) {
+    if (!key || !isReplaySubject(*key)) {
+        resetPosture();
+        gSubjectViewWeight.store(0.0f, std::memory_order_relaxed);
+        gSubjectSleepTicks.store(0.0f, std::memory_order_relaxed);
+    }
     if (!key) {
         gSubjectIsRecorder.store(true, std::memory_order_release);
         gSubjectIsPlayer.store(true, std::memory_order_release);
         gSubjectEyeHeight.store(0.0f, std::memory_order_relaxed);
-        resetPosture();
     }
     gSubject.store(
         key ? (static_cast<uint64_t>(key->registryId) << 32U) | key->entityId : kNoSubject,
@@ -812,7 +829,7 @@ float sampleReplaySubjectViewWeight(core::replay::ReplaySampleTime const& sample
         gSubjectSleepTicks.store(replaySubjectPostureSleepTicks(), std::memory_order_relaxed);
         return weight;
     }
-    auto const  camera = history().sampleCameraOffset(sample);
+    auto const  camera = sampleRecorderCamera(sample);
     float const weight = camera && camera->view ? camera->viewWeight : 0.0f;
     gSubjectViewWeight.store(weight, std::memory_order_relaxed);
     gSubjectSleepTicks.store(camera && camera->view ? camera->sleepTicks : 0.0f, std::memory_order_relaxed);
@@ -821,7 +838,7 @@ float sampleReplaySubjectViewWeight(core::replay::ReplaySampleTime const& sample
 
 std::optional<float> sampleReplaySubjectFov(core::replay::ReplaySampleTime const& sample) {
     if (!isReplaySubjectRecorder()) return 70.0f;
-    auto const camera = history().sampleCameraOffset(sample);
+    auto const camera = sampleRecorderCamera(sample);
     if (camera && camera->fov > 0.0f) return camera->fov;
     return std::nullopt;
 }

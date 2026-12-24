@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -880,12 +881,9 @@ LL_TYPE_INSTANCE_HOOK(
 // 0 to 0.863 over 5 s and holds while the player sleeps; PlayerSleepFadeEffectSystem::Wakeup clears it instantly.
 // The observer never sleeps, so that component stays idle during a replay. The recorded sleep ticks drive the same
 // curve here, drawn as a full-screen fill from the HUD vignette pass.
-constexpr float SleepFadeSeconds  = 5.0f;
-constexpr float SleepFadeTargetA  = 0.863f;
-constexpr float SleepFadeTickRate = 20.0f;
-constexpr float SleepFadeRed      = 16.0f / 255.0f;
-constexpr float SleepFadeGreen    = 16.0f / 255.0f;
-constexpr float SleepFadeBlue     = 32.0f / 255.0f;
+constexpr float SleepFadeRed   = 16.0f / 255.0f;
+constexpr float SleepFadeGreen = 16.0f / 255.0f;
+constexpr float SleepFadeBlue  = 32.0f / 255.0f;
 
 LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
@@ -907,9 +905,7 @@ LL_TYPE_INSTANCE_HOOK(
     bool const  thirdPersonFollow = isReplaySubjectThirdPerson() && isReplaySubjectFollowed();
     if (isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven() && !thirdPersonFollow
         && replaySubjectViewWeight() > 0.0f) {
-        float const progress =
-            std::clamp(replaySubjectSleepTicks() / (SleepFadeSeconds * SleepFadeTickRate), 0.0f, 1.0f);
-        float const alpha = SleepFadeTargetA * progress;
+        float const alpha = core::replay::computeSleepVignetteAlpha(replaySubjectSleepTicks());
         if (alpha > 0.0f) {
             auto const area = [&]<typename Rect>(std::type_identity<Rect>) {
                 if constexpr (requires { Rect{0.0f, 0.0f, w, h, false}; }) {
@@ -949,57 +945,16 @@ LL_TYPE_INSTANCE_HOOK(PlayerIsScopingHook, ll::memory::HookPriority::High, Playe
     if (!lease) return origin();
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
-    auto* subject = subjectPlayer();
-    return scoping || !subject || subject == this ? scoping : subject->isScoping();
+    auto*      subject   = subjectPlayer();
+    bool const following = subject && subject != this;
+    return scoping || core::replay::shouldRenderSpyglassScope(following, following && subject->isScoping());
 }
 
-// Vanilla grows the distortion 0.0066667 per tick while nausea lasts over 60 ticks and fades it 0.05 per tick.
-struct NauseaRamp {
-    bool        valid{};
-    bool        active{};
-    long double tick{};
-    float       level{};
-};
-
-// A nether portal adds 0.0125 per tick and fades 0.05. It is not the nausea effect.
-struct PortalRamp {
-    bool        valid{};
-    long double tick{};
-    float       level{};
-};
-
-NauseaRamp       gNausea;
-PortalRamp       gPortal;
-std::atomic_bool gNauseaDistorting{false};
-
-float advanceNausea(SubjectNauseaSample const& sample) {
-    auto& ramp = gNausea;
-    if (ramp.valid) {
-        float const ticks = static_cast<float>(std::clamp<long double>(sample.tick - ramp.tick, 0.0L, 8.0L));
-        ramp.level        = std::clamp(ramp.level + (sample.active ? 0.0066667f : -0.05f) * ticks, 0.0f, 1.0f);
-    }
-    ramp.valid  = true;
-    ramp.tick   = sample.tick;
-    ramp.active = sample.active;
-    return ramp.level;
-}
-
-float advancePortal(SubjectNauseaSample const& sample) {
-    auto& ramp = gPortal;
-    // A seek backwards must not keep a warp that belongs to a later tick.
-    if (!ramp.valid || sample.tick < ramp.tick) ramp.level = 0.0f;
-    else {
-        float const ticks = static_cast<float>(std::clamp<long double>(sample.tick - ramp.tick, 0.0L, 8.0L));
-        ramp.level        = std::clamp(ramp.level + (sample.insidePortal ? 0.0125f : -0.05f) * ticks, 0.0f, 1.0f);
-    }
-    ramp.valid = true;
-    ramp.tick  = sample.tick;
-    return ramp.level;
-}
+core::replay::PortalDistortionState gWarp;
+std::atomic_bool                    gNauseaDistorting{false};
 
 void resetWarp() {
-    gNausea = NauseaRamp{};
-    gPortal = PortalRamp{};
+    gWarp.reset();
     gNauseaDistorting.store(false, std::memory_order_release);
 }
 
@@ -1020,16 +975,14 @@ LL_TYPE_INSTANCE_HOOK(
         resetWarp();
         return data;
     }
-    float const nausea = advanceNausea(*sample);
-    float const portal = sample->present ? 0.0f : advancePortal(*sample);
-    float const level  = std::max(nausea, portal);
+    auto const  warp  = gWarp.advance(sample->tick, sample->present, sample->active, sample->insidePortal);
+    float const level = warp.level;
     gNauseaDistorting.store(level > 0.0f && data.has_value(), std::memory_order_release);
     if (level <= 0.0f || !data) return data;
     data->mTime = std::max(data->mTime, level);
     // The game spins by speed * (frame alpha + client tick), a clock that keeps running while the replay is paused.
     // Confusion keeps the slow wobble for the whole effect, including its fade. A portal alone spins faster.
-    float const speed = sample->present ? 7.0f : 20.0f;
-    data->mRotation   = static_cast<float>(static_cast<long double>(speed) * sample->tick);
+    data->mRotation = warp.rotation;
     return data;
 }
 
@@ -1090,7 +1043,8 @@ LL_TYPE_STATIC_HOOK(
 ) {
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(actor, alpha);
-    if (gOverlaySample && &actor == gOverlayLocal) {
+    // Vanilla tests the block after sampling the eye, so keep that test open here.
+    if (core::replay::shouldRenderSuffocationOverlay(gOverlaySample && &actor == gOverlayLocal, true)) {
         if (auto* subject = subjectPlayer()) return origin(*subject, alpha);
     }
     return origin(actor, alpha);
@@ -1112,9 +1066,10 @@ struct ScopedOverlaySample {
 LL_TYPE_INSTANCE_HOOK(OverlayOnFireHook, ll::memory::HookPriority::High, Actor, &Actor::$isOnFire, bool) {
     auto lease = handHooks().tryEnter();
     if (!lease) return origin();
-    if (gOverlaySample && this == gOverlayLocal) {
+    bool const following = gOverlaySample && this == gOverlayLocal;
+    if (following) {
         if (auto* subject = subjectPlayer(); subject && static_cast<Actor*>(subject) != this)
-            return game::compat::isActorOnFire(*subject);
+            return core::replay::shouldRenderFireOverlay(following, game::compat::isActorOnFire(*subject));
     }
     return origin();
 }
@@ -1144,7 +1099,7 @@ LL_TYPE_INSTANCE_HOOK(
         origin(screenContext, levelRenderer);
         return;
     }
-    float const portal = sample->present ? 0.0f : advancePortal(*sample);
+    float const portal = gWarp.advancePortal(sample->tick, sample->present, sample->insidePortal);
     auto        client = playback::game::clientInstance();
     auto*       local  = client ? client->getLocalPlayer() : nullptr;
     if (!local) {
