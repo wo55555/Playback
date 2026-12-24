@@ -1017,7 +1017,8 @@ struct ScopedHandPass {
             return readProcessMemory(mc::stripTag(player) + offset, sizeof(value), &value);
         };
         Swing s;
-        if (!read(anchors.mobSwingingOff, s.swinging) || !read(anchors.mobSwingingHandOff, s.hand)
+        bool const hasHand = anchors.mobSwingingHandOff >= 0;
+        if (!read(anchors.mobSwingingOff, s.swinging) || (hasHand && !read(anchors.mobSwingingHandOff, s.hand))
             || !read(anchors.mobSwingTimeOff, s.time) || !read(anchors.mobAttackAnimOff, s.attack)
             || !read(anchors.mobOAttackAnimOff, s.oldAttack)) return std::nullopt;
         return s;
@@ -1025,7 +1026,8 @@ struct ScopedHandPass {
 
     void writeSwing(Swing const& s) const {
         writeField(local.player, anchors.mobSwingingOff, s.swinging);
-        writeField(local.player, anchors.mobSwingingHandOff, s.hand);
+        bool const hasHand = anchors.mobSwingingHandOff >= 0;
+        if (hasHand) writeField(local.player, anchors.mobSwingingHandOff, s.hand);
         writeField(local.player, anchors.mobSwingTimeOff, s.time);
         writeField(local.player, anchors.mobAttackAnimOff, s.attack);
         writeField(local.player, anchors.mobOAttackAnimOff, s.oldAttack);
@@ -1040,7 +1042,7 @@ struct ScopedHandPass {
     char const* apply(void* subject, void const* carried, int mode, Anchors const& a) {
         // Snapshot values before native setters, which can themselves move or reset components.
         std::optional<Swing> subjectSwing;
-        if (a.mobSwingingOff >= 0 && a.mobSwingingHandOff >= 0 && a.mobSwingTimeOff >= 0
+        if (a.mobSwingingOff >= 0 && a.mobSwingTimeOff >= 0
             && a.mobAttackAnimOff >= 0 && a.mobOAttackAnimOff >= 0) {
             savedSwing = readSwing(local.player);
             subjectSwing = mc::stripTag(subject) == mc::stripTag(local.player) ? savedSwing : readSwing(subject);

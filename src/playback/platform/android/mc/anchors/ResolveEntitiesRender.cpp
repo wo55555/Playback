@@ -2307,6 +2307,78 @@ void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses co
         }
         out.mobAttackAnimOff  = decLdrSUimm(g[0])->off;
         out.mobOAttackAnimOff = decLdrSUimm(g[1])->off;
+
+        std::set<std::pair<int32_t, int32_t>> pairs;
+        for (auto pc : ticks) {
+            auto const [fn, end] = ctx.img.funcBounds(pc);
+            if (fn > pc || end <= pc) continue;
+            auto const [p, n] = ctx.img.getInsns(pc, (end - pc) / 4);
+            if (n < 8) continue;
+            auto const sw = decLdrbUimm(p[0]);
+            if (!sw || sw->rn != 0 || p[1] != 0xaa0003f3u || (p[2] & 0xfff8001fu) != (0x36000000u | sw->rt)) continue;
+
+            // Allow 0..3 extra or reordered instructions across the ldr/add/str/mov/bl sequence.
+            size_t const windowEnd = std::min(n, size_t(11));
+            size_t blIdx = 0;
+            size_t movIdx = 0;
+            for (size_t k = 3; k < windowEnd; ++k) {
+                if (p[k] == kInsnRet || decBrBlr(p[k])) break;
+                if (auto const br = decBBl(p[k], pc + k * 4); br && !br->isBl) break;
+                if (arm64decode::isBl(p[k])) {
+                    blIdx = k;
+                    break;
+                }
+                if (p[k] == 0xaa1303e0u) movIdx = k;
+                else if (movIdx && overwritesReg(p[k], 0)) movIdx = 0;
+            }
+            if (!blIdx || !movIdx) continue;
+
+            std::set<int32_t> tickTimes;
+            for (size_t i = 3; i < blIdx; ++i) {
+                auto const time = decLdrWUimm(p[i]);
+                if (!time || time->rn != 19 || time->rt >= 31) continue;
+                for (size_t a = i + 1; a < blIdx; ++a) {
+                    if (p[a] == (0x11000400u | (time->rt << 5) | (p[a] & 31u))) {
+                        uint32_t const saveReg = p[a] & 31u;
+                        if (saveReg >= 31) break;
+                        for (size_t s = a + 1; s < blIdx; ++s) {
+                            auto const save = decStrWUimm(p[s]);
+                            if (save && save->rn == 19 && save->rt == saveReg && save->off == time->off) {
+                                tickTimes.insert(time->off);
+                                break;
+                            }
+                            if (overwritesReg(p[s], saveReg)) break;
+                        }
+                        break;
+                    }
+                    if (overwritesReg(p[a], time->rt)) break;
+                }
+            }
+            if (tickTimes.size() != 1) continue;
+            int32_t const timeOff = *tickTimes.begin();
+
+            bool hasAttackAnim = false, hasClearSwinging = false, hasClearTime = false;
+            for (size_t j = blIdx + 1; j < n; ++j) {
+                if (auto const st = decStrSUimm(p[j]);
+                    st && st->rn == 19 && st->rt == 0 && st->off == out.mobAttackAnimOff)
+                    hasAttackAnim = true;
+                if (auto const st = decStrbUimm(p[j]); st && st->rn == 19 && st->rt == 31 && st->off == sw->off)
+                    hasClearSwinging = true;
+                if (auto const st = decStrWUimm(p[j]); st && st->rn == 19 && st->rt == 31 && st->off == timeOff)
+                    hasClearTime = true;
+                if (hasAttackAnim && hasClearSwinging && hasClearTime) {
+                    pairs.emplace(sw->off, timeOff);
+                    break;
+                }
+            }
+        }
+        if (pairs.size() == 1) {
+            out.mobSwingingOff  = pairs.begin()->first;
+            out.mobSwingTimeOff = pairs.begin()->second;
+        } else {
+            out.notes.push_back("Mob swingTick (bare): expected 1 (swinging, time) pair, got "
+                                + std::to_string(pairs.size()));
+        }
         return;
     }
     if (getters.size() != 1) {
