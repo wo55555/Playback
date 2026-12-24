@@ -1548,6 +1548,20 @@ RecordingSnapshotStatus Recorder::tryWriteInitialSnapshotLocked() {
         return RecordingSnapshotStatus::Failed;
     }
 
+    log::info(
+        mHost.context(),
+        std::format(
+            "Recorder: initial snapshot ready finishNow={} persistentChunks={} levelChunks={} subChunks={} entities={} pendingDim={} needsInit={}",
+            finishNow,
+            bundle.persistentChunks.size(),
+            bundle.levelChunkPackets.size(),
+            bundle.subChunkPackets.size(),
+            bundle.entityPackets.size(),
+            mPendingDimensionSnapshot,
+            mNeedsInitialSnapshot.load(std::memory_order_acquire)
+        )
+    );
+
     if (mPendingDimensionSnapshot) {
         mCurrentChunkForcePlaySnapshot = true;
         mPendingDimensionSnapshot      = false;

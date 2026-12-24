@@ -295,13 +295,14 @@ struct WorldCaptureTest : ::testing::Test {
         EXPECT_TRUE(sawRain);
         EXPECT_TRUE(sawThunder);
     }
-    void addColumn(int x = 0) {
+    void addColumn(int x = 0, int z = 0) {
         format::PersistentChunkColumn column;
         column.chunkX = x;
+        column.chunkZ = z;
         column.biomesAndBorders = "biomes";
         column.subChunks.emplace_back().allAir = true;
         auto packets = protocol::encodePersistentChunkPackets(column);
-        auto& col = inputs.columns[{x,0}];
+        auto& col = inputs.columns[{x, z}];
         col.state.fingerprint=1;
         col.data.level={ids::FullChunkData,packets.levelChunkPayload};
         col.data.subs={{ids::SubChunkPacket,packets.subChunkPayload}};
@@ -376,7 +377,8 @@ TEST_F(WorldCaptureTest, WaitsForLoadingAndDimensionAckBeforeRequestingSnapshot)
 
 TEST_F(WorldCaptureTest, ReenumeratesColumnsAfterLoadingInterruptsInitialSnapshot) {
     start();
-    for (int x = 0; x < 5; ++x) addColumn(x);
+    for (int x = 0; x < 6; ++x)
+        for (int z = 0; z < 6; ++z) addColumn(x, z);
     ASSERT_EQ(capture.stepInitialSnapshot(false, false).status, Status::Pending);
     ASSERT_GT(std::ranges::count(fake::traceSnapshot(ctx), "serializeColumn"), 0);
 

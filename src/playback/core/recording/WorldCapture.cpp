@@ -1142,6 +1142,10 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
     }
     PassiveWorldSnapshot seed;
     auto                 request = makeSnapshotRequest(session, finishNow, pending);
+    if (!rotation) {
+        request.timeBudget         = std::chrono::milliseconds(16);
+        request.maxColumnsPerSlice = 32;
+    }
     std::string          localSourceName;
     {
         std::lock_guard lock(mMutex);
