@@ -6,6 +6,7 @@
 #include "playback/core/recording/LocalPlayerRemap.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -251,6 +252,118 @@ std::optional<int32_t> extractUpdatePlayerGameType(
     if (targetUniqueIdOut) *targetUniqueIdOut = static_cast<int64_t>(*target >> 1) ^ -static_cast<int64_t>(*target & 1);
     if (tickOut) *tickOut = *tick;
     return static_cast<int32_t>(*mode >> 1) ^ -static_cast<int32_t>(*mode & 1);
+}
+
+namespace {
+std::optional<uint32_t> readEquipmentVarUInt32(std::string_view& bytes) noexcept {
+    auto const raw = readVarUInt(bytes);
+    if (!raw || *raw > UINT32_MAX) return {};
+    return static_cast<uint32_t>(*raw);
+}
+
+std::optional<int32_t> readZigZagVarInt32(std::string_view& bytes) noexcept {
+    auto const v = readEquipmentVarUInt32(bytes);
+    if (!v) return {};
+    return static_cast<int32_t>(*v >> 1) ^ -static_cast<int32_t>(*v & 1u);
+}
+
+struct EquipmentNbtReader {
+    std::string_view bytes;
+
+    template <typename T>
+    bool fixed(T& value) noexcept {
+        static_assert(std::endian::native == std::endian::little);
+        if (bytes.size() < sizeof(T)) return false;
+        std::memcpy(&value, bytes.data(), sizeof(T));
+        bytes.remove_prefix(sizeof(T));
+        return true;
+    }
+
+    bool skip(size_t length) noexcept {
+        if (length > bytes.size()) return false;
+        bytes.remove_prefix(length);
+        return true;
+    }
+
+    bool string(std::string_view& text) noexcept {
+        uint16_t length;
+        if (!fixed(length) || length > bytes.size()) return false;
+        text = bytes.substr(0, length);
+        return skip(length);
+    }
+
+    bool skipTag(uint8_t type, unsigned depth) noexcept {
+        if (depth > 16) return false;
+        std::string_view name;
+        switch (type) {
+        case 1: return skip(1);
+        case 2: return skip(2);
+        case 3:
+        case 5: return skip(4);
+        case 4:
+        case 6: return skip(8);
+        case 7:
+        case 11:
+        case 12: {
+            size_t const width = type == 7 ? 1 : type == 11 ? 4 : 8;
+            int32_t      count;
+            if (!fixed(count) || count < 0 || static_cast<size_t>(count) > bytes.size() / width) return false;
+            return skip(static_cast<size_t>(count) * width);
+        }
+        case 8: return string(name);
+        case 9: {
+            uint8_t element;
+            int32_t count;
+            if (!fixed(element) || element > 12 || !fixed(count) || count < 0 || (!element && count)) return false;
+            if (static_cast<size_t>(count) > bytes.size()) return false;
+            for (int32_t i = 0; i < count; ++i) {
+                if (!skipTag(element, depth + 1)) return false;
+            }
+            return true;
+        }
+        case 10: {
+            uint8_t child;
+            while (fixed(child)) {
+                if (!child) return true;
+                if (!string(name) || !skipTag(child, depth + 1)) return false;
+            }
+            return false;
+        }
+        default: return false;
+        }
+    }
+};
+} // namespace
+
+std::optional<std::int64_t> readEquipmentMapId(std::string_view payload) noexcept {
+    if (!readVarUInt(payload)) return {};
+    auto const itemId = readZigZagVarInt32(payload);
+    if (!itemId || !*itemId || payload.size() < 2) return {};
+    payload.remove_prefix(2); // Stack size.
+    if (!readEquipmentVarUInt32(payload) || payload.empty()) return {};
+    bool const includeNetId = payload.front() != 0;
+    payload.remove_prefix(1);
+    if (includeNetId && !readEquipmentVarUInt32(payload)) return {};
+    if (!readEquipmentVarUInt32(payload)) return {}; // Block runtime ID.
+    auto const length = readEquipmentVarUInt32(payload);
+    if (!length || *length > payload.size()) return {};
+
+    EquipmentNbtReader reader{payload.substr(0, *length)};
+    int16_t            marker;
+    uint8_t            version, type;
+    std::string_view   name;
+    if (!reader.fixed(marker) || marker != -1 || !reader.fixed(version) || version != 1) return {};
+    if (!reader.fixed(type) || type != 10 || !reader.string(name)) return {};
+    while (reader.fixed(type) && type != 0) {
+        if (!reader.string(name)) return {};
+        if (type == 4 && name == "map_uuid") {
+            int64_t id;
+            if (!reader.fixed(id)) return {};
+            return id;
+        }
+        if (!reader.skipTag(type, 1)) return {};
+    }
+    return {};
 }
 
 namespace {

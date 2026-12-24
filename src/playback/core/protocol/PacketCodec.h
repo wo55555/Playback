@@ -57,6 +57,10 @@ extendHudRestorePacket(std::string_view previousRestore, std::string_view observ
 
 using ActorEquipmentCache = std::map<std::pair<uint16_t, uint64_t>, format::SerializedPacket>;
 
+// Parses Bedrock PlayerEquipment wire payload (NetworkItemStackDescriptor)
+// and returns the NBT Int64 "map_uuid" tag value when present.
+[[nodiscard]] std::optional<std::int64_t> readEquipmentMapId(std::string_view payload) noexcept;
+
 [[nodiscard]] bool isActorEquipmentEvent(uint16_t id) noexcept;
 // Resolve RemoveActor's unique ID before native dispatch; all other events carry a runtime ID.
 void observeActorEquipment(

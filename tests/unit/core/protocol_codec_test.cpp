@@ -560,6 +560,101 @@ TEST(PacketCodecTest, Deduplicates117RecordsTo14NamesBeforeHudRewriteAndDeltaMer
     EXPECT_EQ(cache.at({id, actor}).payload, snapshot(14, 8, 44));
 }
 
+namespace equipment {
+
+constexpr auto root = std::string_view("\xff\xff\x01\x0a\x01\0R", 7);
+constexpr auto map  = std::string_view("\x04\x08\0map_uuid\x08\x07\x06\x05\x04\x03\x02\x81", 19);
+constexpr auto end  = std::string_view("\0", 1);
+
+std::string packet(std::string_view data, bool includeNetId = false, int32_t itemId = 358) {
+    ByteBuffer out;
+    out.writeUnsignedVarInt64(0x100000001ULL);
+    out.writeVarInt(itemId);
+    out.writeByte(1);
+    out.writeByte(0);
+    out.writeUnsignedVarInt(257);
+    out.writeBool(includeNetId);
+    if (includeNetId) out.writeVarInt(1234);
+    out.writeVarInt(-321);
+    out.writeString(data);
+    return out.mBuffer;
+}
+
+TEST(PacketCodecTest, EquipmentMapIdSkipsOtherTagsWithAndWithoutNetId) {
+    std::string data(root);
+    data += std::string_view("\x01\0\0\x01\x02\0\0\0\0\x03\0\0\0\0\0\0", 16);
+    data += std::string_view("\x05\0\0\0\0\0\0\x06\0\0\0\0\0\0\0\0\0\0", 18);
+    data += std::string_view("\x07\0\0\x02\0\0\0xy\x08\0\0\x03\0abc", 17);
+    data += std::string_view("\x09\0\0\x0a\x01\0\0\0", 8); // One compound with a different nested ID.
+    data += std::string_view("\x04\x08\0map_uuid\x01\0\0\0\0\0\0\0\0", 20);
+    data += std::string_view("\x0b\0\0\x01\0\0\0\0\0\0\0", 11);
+    data += std::string_view("\x0c\0\0\x01\0\0\0\0\0\0\0\0\0\0\0", 15);
+    data += map;
+    data += end;
+    for (bool includeNetId : {false, true}) {
+        auto const id = readEquipmentMapId(packet(data, includeNetId));
+        ASSERT_TRUE(id.has_value());
+        EXPECT_EQ(*id, -0x7efdfcfbfaf9f8f8LL);
+    }
+}
+
+TEST(PacketCodecTest, EquipmentMapIdRejectsAirAndEmptyUserData) {
+    std::string data(root);
+    data += map;
+    data += end;
+    EXPECT_FALSE(readEquipmentMapId(packet(data, false, 0)).has_value());
+    EXPECT_FALSE(readEquipmentMapId(packet("")).has_value());
+}
+
+TEST(PacketCodecTest, EquipmentMapIdRequiresTopLevelLong) {
+    std::string data(root);
+    data += std::string_view("\x0a\0\0", 3);
+    data += map;
+    data += end;
+    data += std::string_view("\x03\x08\0map_uuid\x01\0\0\0", 15);
+    data += end;
+    EXPECT_FALSE(readEquipmentMapId(packet(data)).has_value());
+    EXPECT_FALSE(readEquipmentMapId(packet(std::string(root).append(end))).has_value());
+}
+
+TEST(PacketCodecTest, EquipmentMapIdRejectsTruncatedMalformedAndDeepData) {
+    std::string data(root);
+    data += map;
+    data += end;
+    auto const full = packet(data, true);
+    for (size_t n = 0; n < full.size(); ++n) {
+        EXPECT_FALSE(readEquipmentMapId(std::string_view(full).substr(0, n)).has_value());
+    }
+    auto shortData = packet(std::string_view(data).substr(0, data.size() - 2));
+    shortData += std::string_view("\x81\0", 2); // Slot bytes must not complete the truncated Long.
+    EXPECT_FALSE(readEquipmentMapId(shortData).has_value());
+    for (size_t index : {0u, 2u, 3u, 4u}) {
+        auto bad = data;
+        bad[index] = 42;
+        EXPECT_FALSE(readEquipmentMapId(packet(bad)).has_value());
+    }
+    for (auto prefix : {
+             std::string_view("\x0d\0\0", 3),
+             std::string_view("\x0c\0\0\xff\xff\xff\x7f", 7),
+             std::string_view("\x09\0\0\x01\xff\xff\xff\xff", 8),
+         }) {
+        std::string bad(root);
+        bad += prefix;
+        bad += map;
+        bad += end;
+        EXPECT_FALSE(readEquipmentMapId(packet(bad)).has_value());
+    }
+    for (unsigned depth : {16u, 17u}) {
+        std::string nested(root);
+        for (unsigned i = 0; i < depth; ++i) nested += std::string_view("\x0a\0\0", 3);
+        nested.append(depth, '\0');
+        nested += map;
+        nested += end;
+        EXPECT_EQ(readEquipmentMapId(packet(nested)).has_value(), depth == 16);
+    }
+}
+} // namespace equipment
+
 TEST(PacketCodecTest, IndependentDeltasStayIsolatedAcrossRemovalRespawnAndSnapshotRecreation) {
     constexpr auto      id = PacketIds::UpdateAttributes;
     ActorEquipmentCache cache;
