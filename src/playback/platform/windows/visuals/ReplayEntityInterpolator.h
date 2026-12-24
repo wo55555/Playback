@@ -120,8 +120,8 @@ void setReplaySubjectThirdPerson(bool thirdPerson);
 // True while the subject's view drives the camera: follow preview or a first-person segment (preview or export).
 [[nodiscard]] bool isReplaySubjectViewDriven();
 
-// True for the actor the active render scope on this thread is hiding.
-[[nodiscard]] bool isReplayEntityHiddenInScope(Actor const& actor);
+// Match the hidden subject and its passengers by pointer in scope, or by first-person subject key without a scope.
+[[nodiscard]] bool isReplayEntityHiddenInScope(Actor const& actor) noexcept;
 
 // The actor the active render scope on this thread is hiding, or null.
 [[nodiscard]] Actor* replayHiddenActorInScope();
@@ -206,7 +206,7 @@ private:
         core::replay::ReplaySampleTime const&,
         core::replay::EntityPoseSampler
     );
-    friend bool   isReplayEntityHiddenInScope(Actor const&);
+    friend bool   isReplayEntityHiddenInScope(Actor const&) noexcept;
     friend Actor* replayHiddenActorInScope();
 };
 

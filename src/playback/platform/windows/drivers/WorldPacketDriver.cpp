@@ -1,7 +1,10 @@
 #include "WorldInternal.h"
 #include "playback/game/caps/PacketBridgeCap.h"
+#include "mc/deps/nbt/CompoundTag.h"
+#include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
+#include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #include "mc/network/packet/PlayerListPacketType.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
@@ -10,10 +13,14 @@
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
 #include "mc/world/actor/player/TrustedSkinFlag.h"
+#include "mc/world/ContainerID.h"
+#include "mc/world/item/ItemStack.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
+#include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/network/MinecraftPackets.h"
@@ -109,6 +116,7 @@ void repairReplayNametag(RemotePlayer& player, std::string_view name) {
 }
 
 using SkinCache = core::protocol::ReplaySkinCache<std::shared_ptr<SerializedSkinRef>>;
+using MapTracker = core::replay::HeldMapBackfillTracker;
 
 core::protocol::PlayerUuid skinKey(mce::UUID const& uuid) {
     return std::bit_cast<core::protocol::PlayerUuid>(uuid);
@@ -122,6 +130,7 @@ std::string nameKey(mce::UUID const& uuid) {
 struct ReplayPlayerCache {
     SkinCache                                    skins;
     std::unordered_map<std::string, std::string> names;
+    std::unordered_map<uint64_t, MapTracker>     heldMaps;
 
     std::string lookupName(mce::UUID const& uuid) const {
         auto const it = names.find(nameKey(uuid));
@@ -135,16 +144,24 @@ struct ReplayPlayerCache {
     }
 };
 
-// Only the game thread accesses entries. Detach on reset so a dispatch in progress cannot
+// Only the game thread accesses skins and names. Detach on reset so a dispatch in progress cannot
 // publish its batch into the next world, and never hold a lock across native callbacks.
 std::mutex                 skinCacheMutex;
 WorldGuard                 skinCacheGuard;
 // Release native references at session boundaries, never during process teardown.
 auto& playerCache = *new std::shared_ptr<ReplayPlayerCache>();
 
+void resetPlayerCacheLocked() {
+    if (playerCache) {
+        for (auto& [_, tracker] : playerCache->heldMaps) tracker.reset();
+        playerCache.reset();
+    }
+}
+
 std::shared_ptr<ReplayPlayerCache> replayPlayers(WorldGuard guard) {
     std::lock_guard lock(skinCacheMutex);
     if (!playerCache || skinCacheGuard != guard) {
+        resetPlayerCacheLocked();
         playerCache    = std::make_shared<ReplayPlayerCache>();
         skinCacheGuard = guard;
     }
@@ -183,6 +200,9 @@ void applyReplaySkin(Player& player, SerializedSkinRef const& skin) {
 }
 
 void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCache const& cache) {
+    // A resolved Persona can contain appearance data absent from the list's fallback image.
+    auto const& live = player.getSkin();
+    if (hasUsableReplaySkin(live) && live.mSkinImpl->mObject.mIsPersona) return;
     auto const& entries = level.getPlayerList();
     auto const  entry   = entries.find(uuid);
     if (entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin)) {
@@ -265,6 +285,51 @@ void restoreReplayMap(Level& level, Map& map, bool afterDispatch) {
         for (auto const& id : *map.mCreationMapIds) restore(id);
     }
 }
+
+MapTracker::MapId heldMapId(ItemStack const& item) {
+    if (item.isNull() || !item.mUserData || !item.mUserData->contains("map_uuid")) return std::nullopt;
+    auto const& tag = item.mUserData->at("map_uuid");
+    if (!tag.hold(::Tag::Int64)) return std::nullopt;
+    return tag.get<::Int64Tag>().data;
+}
+
+template <class Saved>
+std::shared_ptr<::Packet> fullMapPacket(Saved& saved) {
+    if constexpr (requires { saved.getFullDataPacket(); }) return saved.getFullDataPacket();
+    else return {};
+}
+
+void backfillHeldMaps(
+    Context& c, WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache, Player& player, bool spawned = false
+) {
+    auto const runtimeId = player.getRuntimeID().rawID;
+    auto const mainHand  = heldMapId(player.getCarriedItem());
+    auto const offHand   = heldMapId(player.getOffhandSlot());
+    MapTracker::Hands requests;
+    {
+        std::lock_guard lock(skinCacheMutex);
+        if (skinCacheGuard != g || playerCache != cache) return;
+        if (spawned || (!mainHand && !offHand)) cache->heldMaps.erase(runtimeId);
+        if (!mainHand && !offHand) return;
+        requests = cache->heldMaps[runtimeId].update(mainHand, offHand);
+    }
+    for (auto id : requests) {
+        if (!id) continue;
+        if (check(c, g, __func__).code != ErrorCode::None) return;
+        auto* self = replayLocalAfterDispatch(g, cache);
+        if (!self) return;
+        auto* saved = self->getLevel().getMapSavedData(ActorUniqueID{*id});
+        // A later MapData packet will populate a missing map through restoreReplayMap.
+        if (!saved || needsMapPixels(*saved)) continue;
+        auto full = fullMapPacket(*saved);
+        if (!full || full->getId() != MinecraftPacketIds::MapData) continue;
+        if (!isOk(dispatch(c, full))) continue;
+        if (check(c, g, __func__).code != ErrorCode::None) return;
+        self = replayLocalAfterDispatch(g, cache);
+        if (!self) return;
+        restoreReplayMap(self->getLevel(), static_cast<ClientboundMapItemDataPacket&>(*full), true);
+    }
+}
 } // namespace
 
 namespace {
@@ -272,7 +337,7 @@ namespace packet {
 void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
     // WorldDriver calls this on archive open, StartGame, lifecycle reset and session release.
     std::lock_guard lock(skinCacheMutex);
-    playerCache.reset();
+    resetPlayerCacheLocked();
     replayDefaultGameType.store(gameType);
 }
 
@@ -284,6 +349,28 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     auto packet = decode(type, payload);
     if (!packet) return invalid(__func__);
     switch (type) {
+    case MinecraftPacketIds::PlayerEquipment:
+    case MinecraftPacketIds::InventorySlot:
+    case MinecraftPacketIds::InventoryContent:
+    case MinecraftPacketIds::PlayerHotbar: {
+        auto const cache = replayPlayers(g);
+        std::optional<ActorRuntimeID> target;
+        if (type == MinecraftPacketIds::PlayerEquipment) {
+            auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
+            target = *equipment.mRuntimeId;
+            int const slot = equipment.mSelectedSlot;
+            if (equipment.mContainerId == ContainerID::Inventory && slot >= 0 && slot < 9)
+                core::replay::PacketStreamer::observeEntityHotbarSlot(target->rawID, static_cast<uint8_t>(slot));
+        }
+        auto const status = dispatch(c, std::move(packet));
+        if (!isOk(status)) return status;
+        WORLD_GUARD();
+        auto* self = replayLocalAfterDispatch(g, cache);
+        if (!self) return stale(__func__);
+        auto* actor = target ? self->getLevel().getRuntimeEntity(*target, false) : self;
+        if (actor && actor->isPlayer()) backfillHeldMaps(c, g, cache, static_cast<Player&>(*actor));
+        return status;
+    }
     case MinecraftPacketIds::AddPlayer: {
         auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
         sanitizeReplayPlayer(addPlayer);
@@ -304,6 +391,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             if (player.getUuid() == uuid) {
                 if (&player != self) repairReplayNametag(player, name);
                 applyListedSkin(level, player, uuid, cache->skins);
+                backfillHeldMaps(c, g, cache, player, true);
             }
         }
         return status;

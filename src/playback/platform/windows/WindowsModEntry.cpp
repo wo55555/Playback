@@ -20,6 +20,7 @@
 #include "playback/platform/windows/runtime/command/Command.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/platform/windows/visuals/ReplayHudHooks.h"
+#include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -160,6 +161,9 @@ private:
         if (!graphics::hookSeekFreeze(true)) log::warn(mContext, "Seek freeze unavailable");
         if (!exporting::hookGuiScale(true)) log::warn(mContext, "GUI scale override unavailable");
         if (!exporting::hookIdleDetection(true)) log::warn(mContext, "Idle detection guard unavailable");
+        if (!visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Session)) {
+            log::warn(mContext, "Replay subject hide hooks unavailable");
+        }
         if (!exporting::hookOfflineRenderClock(true)) log::warn(mContext, "Offline render clock unavailable");
         if (!audio::hooks::install()) log::warn(mContext, "FMOD capture unavailable");
         if (!audio::hookMemorySounds(true)) log::warn(mContext, "Memory sound capture unavailable");
@@ -170,6 +174,7 @@ private:
         bool ok = audio::hookMemorySounds(false);
         ok &= tryUnhookWindowsAudioHooks();
         ok &= exporting::hookOfflineRenderClock(false);
+        ok &= visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);
         ok &= tryUnhookOfflineRenderTime();
         ok &= exporting::hookIdleDetection(false);
         ok &= exporting::hookGuiScale(false);

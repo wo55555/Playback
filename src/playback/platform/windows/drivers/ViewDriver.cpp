@@ -171,14 +171,11 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     }
 }
 
-void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, ReplayHotbarStore const* store) {
+void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, int subjectSlot) {
     ReplayHotbar const* hotbar = nullptr;
-    if (store) {
-        auto const tracked = store->entries.find(subject.getRuntimeID().rawID);
-        if (tracked != store->entries.end()) hotbar = &tracked->second;
-    }
-    int const selected =
-        std::clamp(hotbar && hotbar->selected >= 0 ? hotbar->selected : subject.getSelectedItemSlot(), 0, 8);
+    auto const tracked = mirror.hotbars.entries.find(subject.getRuntimeID().rawID);
+    if (tracked != mirror.hotbars.entries.end()) hotbar = &tracked->second;
+    int const selected = std::clamp(subjectSlot, 0, 8);
     auto&     inventory        = observer.getInventory();
     auto&     subjectInventory = subject.getInventory();
     int const liveSelected     = observer.getSelectedItemSlot();
@@ -379,12 +376,12 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
         } else {
             // Retain slots observed while following, even if the native remote inventory drops them.
-            auto const slot = subject.getSelectedItemSlot();
+            int const slot = state.recordedHotbarSlot ? *state.recordedHotbarSlot : subject.getSelectedItemSlot();
             if (slot >= 0 && slot < 9) {
                 auto& bar = hud->hotbars.entries[subject.getRuntimeID().rawID];
                 bar.items[slot] = subject.getCarriedItem();
             }
-            syncHotbar(observer, subject, *hud, &hud->hotbars);
+            syncHotbar(observer, subject, *hud, slot);
         }
         hud->forceWrite = false;
         for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));

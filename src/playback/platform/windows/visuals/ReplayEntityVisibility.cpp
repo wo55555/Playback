@@ -539,7 +539,7 @@ void clearEntityVisibility() {
 }
 
 bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
-    // The hand pass draws the camera's arm. Scoped subject hiding also applies without editor filters.
+    // The hand pass draws the camera's arm. Subject hiding also applies without a pose scope or editor filters.
     if (isReplayFirstPersonHandPass()) return false;
     if (isReplayEntityHiddenInScope(actor)) return true;
     if (!gFiltersActors.load(std::memory_order_acquire)) return false;

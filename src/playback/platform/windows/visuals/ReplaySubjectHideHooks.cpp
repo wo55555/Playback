@@ -25,7 +25,7 @@ using RenderCamera =
     void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec3 const&, Vec2 const&, bool);
 
 bool shouldHideReplaySubject(Actor& entity) {
-    return isSubjectHideHooksInstalled() && isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass();
+    return isSubjectHideHooksInstalled() && !isReplayFirstPersonHandPass() && isReplayEntityHiddenInScope(entity);
 }
 
 template <typename T>

@@ -7,6 +7,7 @@
 
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/ecs/gamerefs_entity/EntityRegistry.h"
 #include "mc/deps/vanilla_components/AABBShapeComponent.h"
 #include "mc/deps/vanilla_components/ActorDataSeatOffsetComponent.h"
 #include "mc/deps/vanilla_components/OffsetsComponent.h"
@@ -302,15 +303,33 @@ ScopedReplayEntityPose::ScopedReplayEntityPose(std::unique_ptr<State> state) noe
 
 ScopedReplayEntityPose::~ScopedReplayEntityPose() = default;
 
-bool isReplayEntityHiddenInScope(Actor const& actor) {
+bool isReplayEntityHiddenInScope(Actor const& actor) noexcept try {
     auto const* state = ScopedReplayEntityPose::State::gActiveState;
-    if (!state || !state->hidden) return false;
-    if (state->hidden->actor == &actor) return true;
-    // Hide passengers (such as server disguise blocks) riding the first-person subject.
-    int depth = 0;
-    for (auto const* vehicle = actor.getVehicle(); vehicle && depth < 16; vehicle = vehicle->getVehicle(), ++depth) {
-        if (vehicle == state->hidden->actor) return true;
+    std::optional<EntityRenderKey> subject;
+    if (state) {
+        if (!state->hidden || !state->hidden->actor) return false;
+    } else {
+        if (!activeSubjectHiddenMask() || isReplaySubjectThirdPerson()) return false;
+        subject = subjectKey();
+        if (!subject) return false;
     }
+
+    // Check the actor itself, then up to 16 vehicles for passengers such as disguise blocks.
+    auto const* current = &actor;
+    for (int depth = 0; current; ++depth) {
+        if (state) {
+            if (current == state->hidden->actor) return true;
+        } else {
+            auto const& context = current->getEntityContext();
+            if (!context.mEntity.isNull() && EntityRenderKey{context.mRegistry.mId, context.mEntity.mRawId} == *subject) {
+                return true;
+            }
+        }
+        if (depth == 16) break;
+        current = current->getVehicle();
+    }
+    return false;
+} catch (...) {
     return false;
 }
 
