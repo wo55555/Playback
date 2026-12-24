@@ -104,6 +104,121 @@ int resolveField(RuntimeImage const& img, uintptr_t fn, Writer const& w, Layout 
         if (a.off > 0 && a.off != base) return -1;
     return base;
 }
+
+uintptr_t resolveCodeTarget(RuntimeImage const& img, uintptr_t ownerFn, uintptr_t pc) {
+    uint32_t const w = word(img, pc);
+    if ((w & 0x9F000000u) == 0x10000000u) {
+        int64_t const disp   = signExt((((w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u), 21);
+        auto const    target = static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp);
+        if (img.isText(target)) return img.resolveVeneer(target);
+    }
+    if (auto const va = materialized(img, ownerFn, pc); va && img.isText(va)) return img.resolveVeneer(va);
+    return 0;
+}
+
+int decodeSetterPayloadOff(RuntimeImage const& img, uintptr_t leaf, bool selectedSlot) {
+    if (!leaf || !img.isText(leaf)) return -1;
+    auto [lo, hi] = img.funcBounds(leaf);
+    if (lo != leaf || hi <= lo || hi - lo > 8u * 4u) return -1;
+    std::set<int> hits;
+    for (auto pc = lo; pc + 4 < hi; pc += 4) {
+        uint32_t const lw = word(img, pc);
+        int            rt = -1;
+        if (selectedSlot) {
+            // ldrsb wRt, [x1]
+            if ((lw & 0xFFFFFFE0u) == 0x39C00020u && (lw & 0x1Fu) < 31u) rt = int(lw & 0x1Fu);
+        } else {
+            // ldrb wRt, [x1]
+            if (auto ld = decLdrbUimm(lw); ld && ld->rn == 1 && ld->off == 0 && ld->rt < 31) rt = ld->rt;
+        }
+        if (rt < 0) continue;
+        uint32_t const sw = word(img, pc + 4);
+        if (selectedSlot) {
+            // str wRt, [x0, #off]
+            if (auto st = decStrWUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
+        } else {
+            // strb wRt, [x0, #off]
+            if (auto st = decStrbUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
+        }
+    }
+    return hits.size() == 1 ? *hits.begin() : -1;
+}
+
+int resolveSetterPayloadOff(
+    RuntimeImage const& img,
+    uintptr_t           fn,
+    uintptr_t           fnEnd,
+    uintptr_t           ref,
+    uintptr_t           stopRef,
+    bool                selectedSlot
+) {
+    if (!ref) return -1;
+    uintptr_t limit = std::min(fnEnd, ref + 48u * 4u);
+    if (stopRef > ref && stopRef < limit) limit = stopRef;
+    std::set<int>       matches;
+    std::set<uintptr_t> visited;
+    for (auto pc = ref; pc < limit; pc += 4) {
+        auto const cb = resolveCodeTarget(img, fn, pc);
+        if (!cb || cb == fn || !visited.insert(cb).second) continue;
+        auto [cbLo, cbHi] = img.funcBounds(cb);
+        if (cbLo != cb || cbHi <= cbLo) continue;
+        if (int off = decodeSetterPayloadOff(img, cb, selectedSlot); off >= 0) {
+            matches.insert(off);
+            continue;
+        }
+        uintptr_t const cbLimit = std::min(cbHi, cbLo + 64u * 4u);
+        for (auto cbPc = cbLo; cbPc < cbLimit; cbPc += 4) {
+            auto const leaf = resolveCodeTarget(img, cbLo, cbPc);
+            if (!leaf || leaf == cbLo || leaf == fn) continue;
+            if (int off = decodeSetterPayloadOff(img, leaf, selectedSlot); off >= 0) matches.insert(off);
+        }
+    }
+    return matches.size() == 1 ? *matches.begin() : -1;
+}
+
+void resolveMobEquipmentExtraOffsets(RuntimeImage const& img, Packet& p) {
+    if (p.mobEquipmentRuntimeIdOff < 0) return;
+    auto const exact = img.findRodataCstrExactBatch({"MobEquipmentPacketPayload", "Selected Slot", "Container ID"});
+    auto const payloadIt = exact.find("MobEquipmentPacketPayload");
+    if (payloadIt == exact.end() || payloadIt->second.empty()) return;
+    std::vector<uintptr_t> targets;
+    for (auto const& [name, vas] : exact)
+        for (auto va : vas) targets.push_back(va);
+    auto refs = img.findAdrpAddXrefsBatch(targets);
+
+    std::set<uintptr_t> payloadFns;
+    for (auto va : payloadIt->second) {
+        for (auto pc : refs[va]) {
+            if (!img.isText(pc)) continue;
+            auto [lo, hi] = img.funcBounds(pc);
+            if (lo && hi > lo) payloadFns.insert(lo);
+        }
+    }
+    if (payloadFns.size() != 1) return;
+    auto [fn, fnEnd] = img.funcBounds(*payloadFns.begin());
+
+    auto uniqueRefInFn = [&](std::string_view key) -> uintptr_t {
+        auto const it = exact.find(key);
+        if (it == exact.end()) return 0;
+        std::set<uintptr_t> hits;
+        for (auto va : it->second) {
+            for (auto pc : refs[va]) {
+                if (pc >= fn && pc < fnEnd) hits.insert(pc);
+            }
+        }
+        return hits.size() == 1 ? *hits.begin() : 0;
+    };
+
+    uintptr_t const selectedRef  = uniqueRefInFn("Selected Slot");
+    uintptr_t const containerRef = uniqueRefInFn("Container ID");
+    int const       selectedOff  = resolveSetterPayloadOff(img, fn, fnEnd, selectedRef, containerRef, true);
+    int const       containerOff = resolveSetterPayloadOff(img, fn, fnEnd, containerRef, selectedRef, false);
+    int const       selectedAbs  = selectedOff >= 0 ? p.mobEquipmentRuntimeIdOff + selectedOff : -1;
+    int const       containerAbs = containerOff >= 0 ? p.mobEquipmentRuntimeIdOff + containerOff : -1;
+    if (selectedAbs >= 0 && containerAbs >= 0 && selectedAbs == containerAbs) return;
+    if (selectedAbs >= 0 && (selectedAbs % int(sizeof(int32_t))) == 0) p.mobEquipmentSelectedSlotOff = selectedAbs;
+    if (containerAbs >= 0) p.mobEquipmentContainerIdOff = containerAbs;
+}
 } // namespace remapExt
 
 void resolveRemapExtPacketAnchors(RuntimeImage const& img, AndroidGameAnchors& out) {
@@ -126,4 +241,5 @@ void resolveRemapExtPacketAnchors(RuntimeImage const& img, AndroidGameAnchors& o
             break;
         }
     }
+    remapExt::resolveMobEquipmentExtraOffsets(img, out.packets);
 }

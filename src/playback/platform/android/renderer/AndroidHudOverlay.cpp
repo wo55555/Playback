@@ -452,7 +452,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .recordDialogVisible = frame.dialogVisible,
         .modalOpen           = surfaces.modalOpen,
         .expandedSheetOpen   = surfaces.expandedSheetOpen,
-        .previewCameraActive = !snap.paused && !snap.previewFreeView && keyframe::wasPreviewCameraApplied(),
+        .previewCameraActive = !snap.paused && !snap.previewFreeView && snap.timelinePreviewActive,
         .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
     });
     frame.consumeAllInput = decision.consumeAllInput;

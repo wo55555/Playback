@@ -1,4 +1,5 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include "playback/core/replay/PacketStreamer.h"
 
 namespace playback::game {
 // The capture callback runs before forward(); replay must also look up the actor before injecting the removal.
@@ -44,6 +45,25 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
         core::protocol::ActorSpawnIds removed{};
         if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
         bool const injected = rt.injectPacketOnGameThread(id, data);
+        if (injected && id == ids::PlayerEquipment && currentGuard(mContext) == g && rt.isPacketCodecReady()) {
+            auto const& p = rt.anchors().packets;
+            if (p.mobEquipmentRuntimeIdOff >= 0 && p.mobEquipmentSelectedSlotOff >= 0
+                && p.mobEquipmentContainerIdOff >= 0) {
+                ScopedMcSharedPtr pktGuard(rt.createNativePacket(ids::PlayerEquipment));
+                if (isSanePtr(pktGuard.sp.ptr) && rt.readNativePacket(pktGuard.sp.ptr, data)) {
+                    auto const* base         = static_cast<std::uint8_t const*>(pktGuard.sp.ptr);
+                    auto const  runtimeId    = readField<std::uint64_t>(base, p.mobEquipmentRuntimeIdOff);
+                    auto const  selectedSlot = readField<std::int32_t>(base, p.mobEquipmentSelectedSlotOff);
+                    auto const  containerId  = readField<std::uint8_t>(base, p.mobEquipmentContainerIdOff);
+                    if (containerId == 0 && selectedSlot >= 0 && selectedSlot <= 8) {
+                        core::replay::PacketStreamer::observeEntityHotbarSlot(
+                            runtimeId,
+                            static_cast<std::uint8_t>(selectedSlot)
+                        );
+                    }
+                }
+            }
+        }
         if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
             std::lock_guard lock(mContext.mutex);
             auto&           state = mContext.observed;

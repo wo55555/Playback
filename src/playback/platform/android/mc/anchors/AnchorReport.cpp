@@ -372,6 +372,15 @@ namespace {
     X(actorRenderDispatcherRender6Va)                                                                                  \
     X(actorRenderDispatcherRender5Va)                                                                                  \
     X(actorRenderDispatcherRender3Va)                                                                                  \
+    X(actorRenderDispatcherGetRendererVa)                                                                              \
+    X(fullScreenEffectRendererRenderVa)                                                                                \
+    X(playerIsScopingVa)                                                                                               \
+    X(actorGetEffectVa)                                                                                                \
+    X(actorHasEffectVa)                                                                                                \
+    X(hudVignetteRendererRenderVa)                                                                                     \
+    X(mapItemGetMapIdVa)                                                                                               \
+    X(onScreenEffectRenderVa)                                                                                          \
+    X(itemInHandRendererOverlayRenderVa)                                                                               \
     X(entityGetStatusFlagVa)                                                                                           \
     X(entitySetStatusFlagVa)                                                                                           \
     X(onGroundSetFlagVa)                                                                                               \
@@ -408,6 +417,8 @@ namespace {
     X(itemInUseTypeHash)
 
 #define PLAYBACK_ANIMATION_OFFSETS(X)                                                                                  \
+    X(playerPortalEffectTimeOff)                                                                                       \
+    X(playerOPortalEffectTimeOff)                                                                                      \
     X(mobSwingingOff)                                                                                                  \
     X(mobSwingingHandOff)                                                                                              \
     X(mobSwingTimeOff)                                                                                                 \
@@ -876,6 +887,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"levelSettingsDisablePlayerInteractionsOff\": " << packets.levelSettingsDisablePlayerInteractionsOff
        << ",\n";
     os << "  \"levelSettingsDefaultSpawnOff\": " << packets.levelSettingsDefaultSpawnOff << ",\n";
+    os << "  \"mobEquipmentRuntimeIdOff\": " << packets.mobEquipmentRuntimeIdOff << ",\n";
+    os << "  \"mobEquipmentSelectedSlotOff\": " << packets.mobEquipmentSelectedSlotOff << ",\n";
+    os << "  \"mobEquipmentContainerIdOff\": " << packets.mobEquipmentContainerIdOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
@@ -1284,6 +1298,15 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRenderDispatcherRender6\": " << formatRvaHex(actorRenderDispatcherRender6Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender5\": " << formatRvaHex(actorRenderDispatcherRender5Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";
+    os << "    \"actorRenderDispatcherGetRenderer\": " << formatRvaHex(actorRenderDispatcherGetRendererVa, loadBias) << ",\n";
+    os << "    \"fullScreenEffectRendererRender\": " << formatRvaHex(fullScreenEffectRendererRenderVa, loadBias) << ",\n";
+    os << "    \"playerIsScoping\": " << formatRvaHex(playerIsScopingVa, loadBias) << ",\n";
+    os << "    \"actorGetEffect\": " << formatRvaHex(actorGetEffectVa, loadBias) << ",\n";
+    os << "    \"actorHasEffect\": " << formatRvaHex(actorHasEffectVa, loadBias) << ",\n";
+    os << "    \"hudVignetteRendererRender\": " << formatRvaHex(hudVignetteRendererRenderVa, loadBias) << ",\n";
+    os << "    \"mapItemGetMapId\": " << formatRvaHex(mapItemGetMapIdVa, loadBias) << ",\n";
+    os << "    \"onScreenEffectRender\": " << formatRvaHex(onScreenEffectRenderVa, loadBias) << ",\n";
+    os << "    \"itemInHandRendererOverlayRender\": " << formatRvaHex(itemInHandRendererOverlayRenderVa, loadBias) << ",\n";
     os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
     os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
     os << "    \"onGroundSetFlag\": " << formatRvaHex(onGroundSetFlagVa, loadBias) << ",\n";
@@ -1408,6 +1431,9 @@ std::string AndroidGameAnchors::summaryString() const {
     );
     std::ostringstream os;
     os << buf;
+    os << " mobEquipmentRuntimeIdOff=" << packets.mobEquipmentRuntimeIdOff;
+    os << " mobEquipmentSelectedSlotOff=" << packets.mobEquipmentSelectedSlotOff;
+    os << " mobEquipmentContainerIdOff=" << packets.mobEquipmentContainerIdOff;
 #define PLAYBACK_TEXT_READY(method) os << " " #method "=" << (method() ? 1 : 0);
 #define PLAYBACK_TEXT_INT(field)    os << " " #field "=" << field;
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;

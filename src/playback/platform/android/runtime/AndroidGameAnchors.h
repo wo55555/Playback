@@ -607,6 +607,19 @@ struct AndroidGameAnchors {
     uintptr_t actorRenderDispatcherRender6Va = 0;
     uintptr_t actorRenderDispatcherRender5Va = 0;
     uintptr_t actorRenderDispatcherRender3Va = 0;
+    uintptr_t actorRenderDispatcherGetRendererVa = 0;
+
+    // Optional first-person effects and map rendering.
+    uintptr_t fullScreenEffectRendererRenderVa  = 0;
+    uintptr_t playerIsScopingVa                 = 0;
+    uintptr_t actorGetEffectVa                  = 0;
+    uintptr_t actorHasEffectVa                  = 0;
+    int       playerPortalEffectTimeOff         = -1;
+    int       playerOPortalEffectTimeOff        = -1;
+    uintptr_t hudVignetteRendererRenderVa       = 0;
+    uintptr_t mapItemGetMapIdVa                 = 0;
+    uintptr_t onScreenEffectRenderVa            = 0;
+    uintptr_t itemInHandRendererOverlayRenderVa = 0;
     uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)

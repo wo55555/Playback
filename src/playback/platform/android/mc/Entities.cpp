@@ -920,6 +920,33 @@ void* AndroidGameRuntime::findActorByHiddenIdentity(void* ci, HiddenIdentity id)
     return found;
 }
 
+void* AndroidGameRuntime::HookOwner::resolveActiveFollowedSubjectActor() {
+    auto& rt = AndroidGameRuntime::instance();
+    if (rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()) return nullptr;
+    auto const id = rt.hiddenSubject();
+    if (!id.uniqueId && !id.runtimeId) return nullptr;
+    auto* ci = rt.mClientInstance.load(std::memory_order_acquire);
+    return isSanePtr(ci) ? rt.findActorByHiddenIdentity(ci, id) : nullptr;
+}
+
+bool AndroidGameRuntime::HookOwner::isPlayerActorPointer(void* actor) {
+    if (!isSanePtr(actor)) return false;
+    auto const& a = AndroidGameRuntime::instance().mDetourAnchors;
+    auto const vt = mc::stripTag(*static_cast<uintptr_t const*>(actor));
+    return vt && (vt == mc::stripTag(a.vtablePlayer) || vt == mc::stripTag(a.vtableRemotePlayer)
+                  || vt == mc::stripTag(a.vtableLocalPlayer));
+}
+
+bool AndroidGameRuntime::HookOwner::isLocalPlayerActor(void* actor) {
+    auto& rt = AndroidGameRuntime::instance();
+    if (!isSanePtr(actor) || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()) return false;
+    auto const& a = rt.mDetourAnchors;
+    auto* ci = rt.mClientInstance.load(std::memory_order_acquire);
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return false;
+    auto* local = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+    return mc::stripTag(actor) == mc::stripTag(local);
+}
+
 namespace {
 constexpr int kInvisible = 7;
 constexpr int kHiddenWhenInvisible = 89;
@@ -946,6 +973,7 @@ AndroidGameRuntime::ScopedHiddenSubjectFlags::ScopedHiddenSubjectFlags(AndroidGa
     auto getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
     setFlag = reinterpret_cast<decltype(setFlag)>(mc::stripTag(a.entitySetStatusFlagVa));
     context = actorContext(actor);
+    if (!context) return;
     invisible = getFlag(context, kInvisible);
     hiddenWhenInvisible = getFlag(context, kHiddenWhenInvisible);
     setFlag(context, kInvisible, true);

@@ -688,30 +688,7 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
         return native;
     }
 
-    float effective = native;
-    if (!mStopping.load(std::memory_order_acquire) && mCameraRenderEnabled.load(std::memory_order_acquire)) {
-        bool overridden = false;
-        if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
-            ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
-            if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ctx->sample->state.fov)) {
-                effective  = *clampedFov;
-                overridden = true;
-            }
-        }
-        if (!overridden && mCameraOverrideActive.load(std::memory_order_acquire)) {
-            CameraOverrideState ov{};
-            {
-                std::lock_guard lock(mOverrideMutex);
-                ov = mCameraOverride;
-            }
-            if (ov.active) {
-                if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ov.fov)) {
-                    effective = *clampedFov;
-                }
-            }
-        }
-    }
-
+    float const effective = HookOwner::selectFov(*this, native);
     if (core::camera::isValidCameraFov(effective)) {
         mLastEffectiveFov.store(effective, std::memory_order_release);
     }

@@ -313,6 +313,9 @@ struct AndroidPacketAnchors {
     int32_t mobEffectRuntimeIdOff             = -1;
     int32_t updateAttributesRuntimeIdOff      = -1;
     int32_t mobEquipmentRuntimeIdOff          = -1;
+    // Optional MobEquipmentPacket fields (default -1; do not gate older layouts).
+    int32_t mobEquipmentSelectedSlotOff       = -1;
+    int32_t mobEquipmentContainerIdOff        = -1;
     int32_t mobArmorEquipmentRuntimeIdOff     = -1;
     int32_t setActorDataRuntimeIdOff          = -1;
     int32_t setActorMotionRuntimeIdOff        = -1;

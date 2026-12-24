@@ -742,6 +742,87 @@ float AndroidGameRuntime::HookOwner::lrpGetFovWithoutGameplayDetour(void* self) 
     return selectFov(runtime, orig ? orig(self) : core::camera::kDefaultCameraFov);
 }
 
+namespace {
+struct OverlayActors {
+    void* local{};
+    void* subject{};
+};
+thread_local OverlayActors gOverlayActors{};
+
+struct ScopedOverlayActors {
+    OverlayActors previous;
+
+    ScopedOverlayActors(void* local, void* subject)
+    : previous(std::exchange(gOverlayActors, OverlayActors{local, subject})) {}
+    ~ScopedOverlayActors() { gOverlayActors = previous; }
+};
+
+struct ScopedPortalTimes {
+    void*    local;
+    int      current;
+    int      previous;
+    uint32_t savedCurrent{};
+    uint32_t savedPrevious{};
+
+    ScopedPortalTimes(void* player, void* subject, AndroidGameAnchors const& a)
+    : local(player), current(a.playerPortalEffectTimeOff), previous(a.playerOPortalEffectTimeOff) {
+        if (current < 0 || previous < 0) return;
+        savedCurrent  = readField<uint32_t>(local, current);
+        savedPrevious = readField<uint32_t>(local, previous);
+        writeField(local, current, readField<uint32_t>(subject, current));
+        writeField(local, previous, readField<uint32_t>(subject, previous));
+    }
+
+    ~ScopedPortalTimes() {
+        if (current < 0 || previous < 0) return;
+        writeField(local, current, savedCurrent);
+        writeField(local, previous, savedPrevious);
+    }
+};
+} // namespace
+
+bool AndroidGameRuntime::HookOwner::playerIsScopingDetour(void* player) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const orig = reinterpret_cast<decltype(&playerIsScopingDetour)>(loadOrigPtr(rt.mHookOwner->origPlayerIsScoping));
+    if (!orig) return false;
+    bool const scoping = orig(player);
+    if (scoping || !isLocalPlayerActor(player)) return scoping;
+    auto* subject = resolveActiveFollowedSubjectActor();
+    if (!subject || subject == player || !isPlayerActorPointer(subject)) return scoping;
+    return scoping || core::replay::shouldRenderSpyglassScope(true, orig(subject));
+}
+
+bool AndroidGameRuntime::HookOwner::actorHasEffectDetour(void* actor, int effectId) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const orig = reinterpret_cast<decltype(&actorHasEffectDetour)>(loadOrigPtr(rt.mHookOwner->origActorHasEffect));
+    constexpr int kConfusion = 9;
+    if (effectId == kConfusion && gOverlayActors.subject && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local))
+        actor = gOverlayActors.subject;
+    return orig && orig(actor, effectId);
+}
+
+void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
+    void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
+) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const orig = reinterpret_cast<decltype(&itemInHandRendererOverlayDetour)>(
+        loadOrigPtr(rt.mHookOwner->origItemInHandRendererOverlay)
+    );
+    if (!orig) return;
+    auto* subject = isLocalPlayerActor(actor) ? resolveActiveFollowedSubjectActor() : nullptr;
+    if (!subject || subject == actor) return orig(self, screenCtx, arg2, actor, arg4, alpha);
+
+    ScopedOverlayActors scope(actor, subject);
+    if (!isPlayerActorPointer(subject)) return orig(self, screenCtx, arg2, actor, arg4, alpha);
+    ScopedPortalTimes portal(actor, subject, rt.mDetourAnchors);
+    if (core::replay::shouldRenderFireOverlay(true, true) || core::replay::shouldRenderSuffocationOverlay(true, true))
+        actor = subject;
+    orig(self, screenCtx, arg2, actor, arg4, alpha);
+}
+
 bool AndroidGameRuntime::HookOwner::tryUnhook() {
     std::unique_lock lock(gDispatch.mutex);
     if (!gDispatch.admitting.exchange(false)) return false;
@@ -1170,6 +1251,36 @@ bool AndroidGameRuntime::initialize() {
             hooks.itemInHandRendererTickHooked,
             "ItemInHandRenderer::tick"
         );
+    if (viewAnchors.playerIsScopingVa)
+        installDetour(
+            viewAnchors.playerIsScopingVa,
+            viewAnchors,
+            hookEntry<&HookOwner::playerIsScopingDetour>(),
+            mHookOwner->origPlayerIsScoping,
+            mHookOwner->playerIsScopingHook,
+            mHookOwner->playerIsScopingHooked,
+            "Player::isScoping"
+        );
+    if (viewAnchors.actorHasEffectVa)
+        installDetour(
+            viewAnchors.actorHasEffectVa,
+            viewAnchors,
+            hookEntry<&HookOwner::actorHasEffectDetour>(),
+            mHookOwner->origActorHasEffect,
+            mHookOwner->actorHasEffectHook,
+            mHookOwner->actorHasEffectHooked,
+            "Actor::hasEffect"
+        );
+    if (viewAnchors.itemInHandRendererOverlayRenderVa)
+        installDetour(
+            viewAnchors.itemInHandRendererOverlayRenderVa,
+            viewAnchors,
+            hookEntry<&HookOwner::itemInHandRendererOverlayDetour>(),
+            mHookOwner->origItemInHandRendererOverlay,
+            mHookOwner->itemInHandRendererOverlayHook,
+            mHookOwner->itemInHandRendererOverlayHooked,
+            "ItemInHandRenderer::overlayRender"
+        );
     if (viewAnchors.particleEngineTickVa)
         hooks.particle = installDetour(
             viewAnchors.particleEngineTickVa,
@@ -1459,6 +1570,9 @@ bool AndroidGameRuntime::shutdown() {
         mParticleEngineTickHooked = false;
         mLrpGetFovHooked.store(false, std::memory_order_release);
         mHookOwner->lrpGetFovWithoutGameplayHooked.store(false, std::memory_order_release);
+        mHookOwner->playerIsScopingHooked.store(false, std::memory_order_release);
+        mHookOwner->actorHasEffectHooked.store(false, std::memory_order_release);
+        mHookOwner->itemInHandRendererOverlayHooked.store(false, std::memory_order_release);
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);
         mTheEndDimensionTickHooked.store(false, std::memory_order_release);
@@ -1576,6 +1690,9 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigLrcCameraPosUpdater);
             clearOrigPtr(mOrigLrpGetFov);
             clearOrigPtr(mHookOwner->origLrpGetFovWithoutGameplay);
+            clearOrigPtr(mHookOwner->origPlayerIsScoping);
+            clearOrigPtr(mHookOwner->origActorHasEffect);
+            clearOrigPtr(mHookOwner->origItemInHandRendererOverlay);
             clearOrigPtr(mOrigDimensionGetTimeOfDay);
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);

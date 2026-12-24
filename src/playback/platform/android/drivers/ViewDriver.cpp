@@ -903,7 +903,7 @@ struct ScopedHandPass {
         if (!readHeights(renderer, savedHeights)) return;
         auto const& observer = context.presentation.observer;
         int slot = observer.recordedHotbarSlot.value_or(local.selected);
-        if (!observer.followingRecorder) {
+        if (!observer.followingRecorder && !observer.recordedHotbarSlot) {
             InventoryView remote;
             if (!remote.resolve(subject, anchors)) return;
             slot = remote.selected;
@@ -1274,7 +1274,7 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
             if (!targetOffhand) saved.hud->offhand.reset();
         }
         if (auto error = saved.hud->mirrorEquipment(c, local, subject, a)) return error;
-        if (!local.syncSelection(a, saved.hud->selection, o.followingRecorder ? o.recordedHotbarSlot : std::nullopt))
+        if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot))
             return "inventory: selection rejected";
     }
     return nullptr;

@@ -2592,16 +2592,209 @@ bool matchesFovWithoutGameplay(uint32_t const* code, size_t count) {
     return hasScale && direct >= 3 && indirect >= 2;
 }
 
-void resolveItemInUseAndVisibility(ResolveContext& ctx) {
+// Require the null path to return false and the non-null path to tail-call with w2 cleared.
+bool scopingPredicate(RuntimeImage const& img, uintptr_t fn) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 0x80 / 4);
+    if (size > 0x80 || n < 6 || n * 4 != size) return false;
+    for (size_t i = 1; i + 4 < n; ++i) {
+        auto const tb = decTbzBit0W(p[i], fn + i * 4, false);
+        if (!tb || tb->reg || tb->target <= fn + i * 4 || tb->target >= fn + size || !renderCall(img, fn, p, i - 1))
+            continue;
+        auto const nonNull = (tb->target - fn) / 4;
+        bool zero = false, returned = false, cleared = false;
+        for (size_t j = i + 1; j < nonNull; ++j) {
+            if (decMovWWzr(p[j]) == 0 || p[j] == 0x52800000u) zero = true;
+            else if (p[j] == kInsnRet) {
+                returned = zero;
+                break;
+            }
+            else if (overwritesReg(p[j], 0) || decBBl(p[j], fn + j * 4) || decBrBlr(p[j])) break;
+        }
+        if (!returned) continue;
+        for (size_t j = nonNull; j < n; ++j) {
+            if (auto b = decBBl(p[j], fn + j * 4))
+                return cleared && !b->isBl && img.isText(b->target) && (b->target < fn || b->target >= fn + size);
+            if (decBrBlr(p[j]) || p[j] == kInsnRet) break;
+            if (decMovWWzr(p[j]) == 2 || p[j] == 0x52800002u) cleared = true;
+            else if (overwritesReg(p[j], 2)) cleared = false;
+        }
+    }
+    return false;
+}
+
+uintptr_t effectLookup(RuntimeImage const& img, uintptr_t wrapper) {
+    auto const [size, p, n] = img.getFuncInsns(wrapper, 0x30 / 4);
+    if (size > 0x30 || size != n * 4) return 0;
+    for (size_t i = 0; i + 2 < n; ++i) {
+        if (p[i + 1] != 0xf100001fu || p[i + 2] != 0x1a9f07e0u) continue; // cmp x0,#0; cset w0,ne
+        auto const get = renderCall(img, wrapper, p, i);
+        if (!get) continue;
+        auto const [bytes, code, count] = img.getFuncInsns(get);
+        if (bytes == count * 4 && hasImm32Insn(code, count, componentHash("MobEffectsComponent"))) return get;
+    }
+    return 0;
+}
+
+// Only accept a pair when the two getter results feed (current - previous) * alpha + previous.
+void collectPortalTimes(RuntimeImage const& img, uintptr_t pc, std::set<AnimationPair>& pairs) {
+    auto const [fn, end] = img.funcBounds(pc);
+    if (pc < fn || pc >= end) return;
+    auto const maxWords = static_cast<size_t>((end - pc) / 4);
+    auto const [p, n] = img.getInsns(pc, std::min<size_t>((0x80 + 0x60) / 4, maxWords));
+    auto const searchEnd = std::min<size_t>(n, 0x80 / 4);
+    auto const portalGetterOff = [&](size_t idx) -> int32_t {
+        if (!arm64decode::isBl(p[idx])) return -1;
+        auto const target = renderCall(img, pc, p, idx);
+        if (!target || img.funcSize(target) != 8 || img.funcBounds(target).first != target) return -1;
+        auto const [g, count] = img.getInsns(target, 2);
+        if (count != 2 || g[1] != kInsnRet) return -1;
+        auto const ld = decLdrSUimm(g[0]);
+        return ld && !ld->rn && !ld->rt ? ld->off : -1;
+    };
+    auto const isCalleeReceiver = [](uint32_t insn) -> unsigned {
+        if ((insn & 0xffe0ffffu) != 0xaa0003e0u) return 0; // mov x0,Xn
+        auto const reg = (insn >> 16) & 31u;
+        return (reg >= 19 && reg <= 28) ? reg : 0;
+    };
+    for (size_t i = 1; i + 2 < searchEnd; ++i) {
+        if (p[i] == kInsnRet) return;
+        auto const first = portalGetterOff(i);
+        if (first < 0) continue;
+        unsigned receiverReg = 0;
+        for (size_t back = 1; back <= 3 && back <= i; ++back) {
+            if (auto const r = isCalleeReceiver(p[i - back])) {
+                receiverReg = r;
+                break;
+            }
+            if (arm64decode::isBl(p[i - back]) || decBrBlr(p[i - back]) || overwritesReg(p[i - back], 0)) break;
+        }
+        if (!receiverReg) continue;
+        unsigned saved = 0;
+        size_t secondIdx = 0;
+        int32_t second = -1;
+        for (size_t j = i + 1; j < std::min(n, i + 6); ++j) {
+            if (p[j] == kInsnRet || decBrBlr(p[j]) || (p[j] & 0xfc000000u) == 0x14000000u) break;
+            if (!saved && (p[j] & 0xffffffe0u) == 0x1e204000u) { // fmov Sd,s0
+                auto const rd = p[j] & 31u;
+                if (rd >= 8 && rd <= 15) {
+                    saved = rd;
+                    continue;
+                }
+                break;
+            }
+            if (arm64decode::isBl(p[j])) {
+                if (!saved) break;
+                second = portalGetterOff(j);
+                secondIdx = j;
+                break;
+            }
+        }
+        if (!saved || second < 0 || second == first) continue;
+        bool reloaded = false;
+        for (size_t k = i + 1; k < secondIdx; ++k) {
+            if (isCalleeReceiver(p[k]) == receiverReg) {
+                reloaded = true;
+                break;
+            }
+        }
+        if (!reloaded) continue;
+        auto const interpEnd = std::min(n, secondIdx + 1 + 0x60 / 4);
+        for (size_t k = secondIdx + 1; k < interpEnd; ++k) {
+            auto const sub = p[k];
+            if ((sub & 0xffe0fc00u) != 0x1e203800u) continue; // fsub sD,sN,sM
+            auto const cur = (sub >> 5) & 31u;
+            auto const prev = (sub >> 16) & 31u;
+            auto const diff = sub & 31u;
+            if (diff == prev) continue;
+            int32_t curOff = -1, prevOff = -1;
+            if (cur == saved && !prev) {
+                curOff = first;
+                prevOff = second;
+            } else if (!cur && prev == saved) {
+                curOff = second;
+                prevOff = first;
+            } else {
+                continue;
+            }
+            bool matched = false;
+            for (size_t m = k + 1; m < interpEnd && !matched; ++m) {
+                auto const w = p[m];
+                if ((w & 0xffe08000u) == 0x1f000000u) { // fmadd sD,sN,sM,sA
+                    if (((w >> 10) & 31u) == prev
+                        && (((w >> 5) & 31u) == diff || ((w >> 16) & 31u) == diff)) {
+                        matched = true;
+                    }
+                } else if ((w & 0xffe0fc00u) == 0x1e200800u) { // fmul sProd,sN,sM
+                    if (((w >> 5) & 31u) != diff && ((w >> 16) & 31u) != diff) continue;
+                    auto const prod = w & 31u;
+                    for (size_t a = m + 1; a < interpEnd; ++a) {
+                        auto const add = p[a];
+                        if ((add & 0xffe0fc00u) != 0x1e202800u) continue; // fadd sD,sN,sM
+                        auto const arn = (add >> 5) & 31u;
+                        auto const arm = (add >> 16) & 31u;
+                        if ((arn == prev && arm == prod) || (arn == prod && arm == prev)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched) {
+                pairs.emplace(curOff, prevOff);
+                return;
+            }
+        }
+    }
+}
+
+void resolveEffects(ResolveContext& ctx, Addresses const& effectArgs, auto const& unique) {
+    auto const& img = ctx.img;
+    auto& out = ctx.out;
+    std::set<uintptr_t> wrappers, lookups, scopes;
+    std::set<AnimationPair> times;
+    for (auto pc : effectArgs) {
+        auto const [fn, end] = img.funcBounds(pc);
+        if (pc < fn || pc >= end) continue;
+        auto const [p, n] = img.getInsns(pc, std::min<size_t>(8, (end - pc) / 4));
+        for (size_t i = 1; i < n; ++i) {
+            if (auto wrapper = renderCall(img, pc, p, i)) {
+                if (auto get = effectLookup(img, wrapper)) {
+                    wrappers.insert(wrapper);
+                    lookups.insert(get);
+                    collectPortalTimes(img, pc + i * 4, times);
+                }
+                break;
+            }
+            if (overwritesReg(p[i], 1) || decBBl(p[i], pc + i * 4) || decBrBlr(p[i]) || p[i] == kInsnRet) break;
+        }
+    }
+    unique("actorHasEffectVa", wrappers, out.actorHasEffectVa);
+    unique("actorGetEffectVa", lookups, out.actorGetEffectVa);
+    if (out.actorHasEffectVa && out.actorGetEffectVa && times.size() == 1) {
+        std::tie(out.playerPortalEffectTimeOff, out.playerOPortalEffectTimeOff) = *times.begin();
+    } else {
+        out.notes.emplace_back("playerPortalEffectTimeOff/playerOPortalEffectTimeOff: "
+                               "no unique current/previous interpolation after hasEffect(9)");
+    }
+    if (out.fullScreenEffectRendererRenderVa) {
+        for (auto fn : renderCallees(img, out.fullScreenEffectRendererRenderVa)) {
+            if (scopingPredicate(img, fn)) scopes.insert(fn);
+        }
+    }
+    unique("playerIsScopingVa", scopes, out.playerIsScopingVa);
+}
+
+void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
     auto const range = img.textRange;
     auto const words = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
     auto const [p, n] = img.getInsns(range.start, words);
-    Addresses elementArgs;
+    Addresses elementArgs, effectArgs;
     Addresses attackGetters, swingTicks;
     std::set<uintptr_t> groundFns, bobFns;
     std::set<uintptr_t> fovFns;
+    std::set<uintptr_t> overlayCands;
     std::set<uintptr_t> contextTargets;
     std::set<ItemLayout> layouts;
     PoseComponentCalls fallFly, movement, item;
@@ -2611,6 +2804,17 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     bool lookup = false;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0x52800061u) elementArgs.push_back(range.start + i * 4); // mov w1, #3
+        if (p[i] == 0x52800121u) effectArgs.push_back(range.start + i * 4); // mov w1, #9
+        if (ctx.out.actorGetDimensionBlockSourceVa && arm64decode::isBl(p[i])) {
+            auto const pc = range.start + i * 4;
+            if (auto const b = decBBl(p[i], pc); b && b->isBl && b->target == ctx.out.actorGetDimensionBlockSourceVa) {
+                auto const [fn, end] = img.funcBounds(pc);
+                if (range.start <= fn && fn <= pc && pc < end && end <= range.start + n * 4
+                    && end - fn >= 0x600 && end - fn <= 0x1000 && ctx.concreteEntry(fn)) {
+                    overlayCands.insert(fn);
+                }
+            }
+        }
         if (p[i] == 0x528005e1u) { // mov w1, #0x2f
             auto const pc = range.start + i * 4;
             auto const [fn, end] = img.funcBounds(pc);
@@ -2661,15 +2865,36 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
         lookup = true;
         collectItemLayout(p, limit, i, layouts);
     }
-    auto unique = [&](char const* name, std::set<uintptr_t> const& targets, uintptr_t& va, bool ready = true) {
-        va = ready && targets.size() == 1 ? *targets.begin() : 0;
-        if (!va) {
-            auto note = std::string(name) + ": expected 1 target, got " + std::to_string(targets.size());
-            if (!ready) note += "; prerequisite assure target unresolved";
-            ctx.out.notes.push_back(std::move(note));
-        }
-    };
+    resolveEffects(ctx, effectArgs, unique);
     auto& anchors = ctx.out;
+    std::erase_if(overlayCands, [&](uintptr_t fn) {
+        auto const [size, code, count] = img.getFuncInsns(fn, 0x1000 / 4);
+        if (size != count * 4) return true;
+        for (size_t i = 0; i < count; ++i) {
+            auto const br = decBrBlr(code[i]);
+            if (br && br->isBlr && virtualSlot(code, i) == 0x180 / 8) return false;
+        }
+        return true;
+    });
+    if (overlayCands.size() > 1 && anchors.fullScreenEffectRendererRenderVa) {
+        std::set<uintptr_t> fsHelpers;
+        for (auto callee : renderCallees(img, anchors.fullScreenEffectRendererRenderVa)) {
+            if (img.funcSize(callee) >= 0x200) fsHelpers.insert(callee);
+        }
+        if (!fsHelpers.empty()) {
+            std::set<uintptr_t> shared;
+            for (auto fn : overlayCands) {
+                for (auto callee : renderCallees(img, fn)) {
+                    if (fsHelpers.count(callee)) {
+                        shared.insert(fn);
+                        break;
+                    }
+                }
+            }
+            if (!shared.empty()) overlayCands = std::move(shared);
+        }
+    }
+    unique("itemInHandRendererOverlayRenderVa", overlayCands, anchors.itemInHandRendererOverlayRenderVa);
     unique("levelRendererPlayerGetFovWithoutGameplayVa", fovFns, anchors.levelRendererPlayerGetFovWithoutGameplayVa);
     unique("fallFlyTicksAssureVa", fallFly.assure, anchors.fallFlyTicksAssureVa);
     unique("fallFlyTicksEmplaceRawVa", fallFly.emplace, anchors.fallFlyTicksEmplaceRawVa,
@@ -2993,16 +3218,45 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
     if (custom.size() == 1) out.particleEngineRenderCustomParticlesVa = *custom.begin();
 }
 
+uintptr_t adjacentRenderer(RuntimeImage const& img, uintptr_t render6) {
+    auto const& starts = img.ehStarts;
+    auto it = std::lower_bound(starts.begin(), starts.end(), render6);
+    if (!render6 || it == starts.end() || *it != render6 || std::next(it) == starts.end()) return 0;
+    auto const fn = *std::next(it);
+    if (fn != img.funcBounds(render6).second || img.isPltStub(fn)) return 0;
+    auto const [size, p, n] = img.getFuncInsns(fn, 0x200 / 4);
+    if (size < 0x60 || size > 0x200 || n * 4 != size) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (renderCall(img, fn, p, i)) return fn;
+        if (auto br = decBrBlr(p[i]); br && br->isBlr && virtualSlot(p, i) >= 0) return fn;
+    }
+    return 0;
+}
+
 void resolveScreenAndObserver(ResolveContext& ctx) {
     auto const& img = ctx.img;
+    auto& out = ctx.out;
+    auto unique = [&](char const* name, std::set<uintptr_t> const& targets, uintptr_t& va, bool ready = true) {
+        va = ready && targets.size() == 1 ? *targets.begin() : 0;
+        if (!va) {
+            auto note = std::string(name) + ": expected 1 target, got " + std::to_string(targets.size());
+            if (!ready) note += "; prerequisite assure target unresolved";
+            out.notes.push_back(std::move(note));
+        }
+    };
     constexpr std::string_view render = "Game play screen - Render";
     constexpr std::string_view workaround = "Game Play Screen - Render 1st person objects workaround";
     constexpr std::string_view skin = "variable.use_blinking_animation";
-    auto cache = img.findRodataCstrTailBatch({render, workaround, skin, "16InGamePlayScreen"});
+    constexpr std::string_view mesh = "Fullscreen Effect Mesh", opacity = "opacity_override", mapId = "map_uuid";
+    constexpr std::string_view onScreenEffect = "on_screen_effect";
+    constexpr std::string_view vignette = "19HudVignetteRenderer";
+    auto cache = img.findRodataCstrTailBatch(
+        {render, workaround, skin, mesh, opacity, mapId, onScreenEffect, vignette, "16InGamePlayScreen"}
+    );
     Addresses targets;
-    for (auto key : {render, workaround, skin}) {
+    for (auto key : {render, workaround, skin, mesh, opacity, mapId, onScreenEffect}) {
         auto& hits = cache[key];
-        if (key != skin) {
+        if (key == render || key == workaround) {
             Addresses scopes;
             for (auto va : hits) {
                 for (auto ref : img.findRelroRefs(va)) {
@@ -3023,6 +3277,100 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
         }
         return pcs;
     };
+    auto functions = [&](std::string_view key, size_t minSize, size_t maxSize) {
+        std::set<uintptr_t> result;
+        for (auto pc : references(key)) {
+            auto const [fn, end] = img.funcBounds(pc);
+            if (fn <= pc && pc < end && end - fn >= minSize && end - fn <= maxSize && img.isText(fn)
+                && !img.isPltStub(fn) && std::binary_search(img.ehStarts.begin(), img.ehStarts.end(), fn))
+                result.insert(fn);
+        }
+        return result;
+    };
+    auto const meshRefs = references(mesh);
+    auto fullScreen = functions(mesh, 0x400, 0x1500);
+    if (fullScreen.size() > 1) {
+        std::set<uintptr_t> multi;
+        for (auto fn : fullScreen) {
+            auto const count = std::count_if(meshRefs.begin(), meshRefs.end(), [&](uintptr_t pc) {
+                return img.funcBounds(pc).first == fn;
+            });
+            if (count >= 2) multi.insert(fn);
+        }
+        if (!multi.empty()) fullScreen = std::move(multi);
+    }
+    if (fullScreen.size() > 1) {
+        std::set<uintptr_t> narrowed;
+        for (auto fn : fullScreen) {
+            auto const [size, p, n] = img.getFuncInsns(fn, 0x1500 / 4);
+            bool hasHalf = false, hasScoping = false;
+            for (size_t i = 0; i < n; ++i) {
+                if ((p[i] & 0xffffffe0u) == 0x1e2c1000u       // fmov sD, #0.5
+                    || (p[i] & 0xffffffe0u) == 0x52a7e000u    // movz wD, #0x3f00, lsl #16
+                    || (p[i] & 0xffffffe0u) == 0x72a7e000u) { // movk wD, #0x3f00, lsl #16
+                    hasHalf = true;
+                }
+                if (auto const target = renderCall(img, fn, p, i); target && scopingPredicate(img, target)) {
+                    hasScoping = true;
+                }
+            }
+            if (size >= 0x800 && hasHalf && hasScoping) narrowed.insert(fn);
+        }
+        if (!narrowed.empty()) fullScreen = std::move(narrowed);
+    }
+    unique("fullScreenEffectRendererRenderVa", fullScreen, out.fullScreenEffectRendererRenderVa);
+    auto hud = functions(opacity, 0x300, 0x1000);
+    auto const tables = img.resolvePrimaryVtable(vignette, &cache, false);
+    if (tables.size() == 1 && !tables.front().slots.empty()) {
+        auto const& slots = tables.front().slots;
+        std::erase_if(hud, [&](uintptr_t fn) { return std::find(slots.begin(), slots.end(), fn) == slots.end(); });
+    }
+    unique("hudVignetteRendererRenderVa", hud, out.hudVignetteRendererRenderVa);
+    auto maps = functions(mapId, 0x20, 0xa0);
+    std::erase_if(maps, [&](uintptr_t fn) {
+        auto const [size, p, n] = img.getFuncInsns(fn);
+        if (size != n * 4 || std::find(p, p + n, 0x52800102u) == p + n) return true; // mov w2,#8
+        bool invalid = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] == 0x92800000u) invalid = true; // mov x0,#-1
+            else if (invalid && p[i] == kInsnRet) return false;
+            else if (overwritesReg(p[i], 0) || decBBl(p[i], fn + 4 * i) || decBrBlr(p[i])) invalid = false;
+        }
+        return true;
+    });
+    unique("mapItemGetMapIdVa", maps, out.mapItemGetMapIdVa);
+    std::set<uintptr_t> onScreenCands;
+    auto const onScreenCtors = functions(onScreenEffect, 0x20, 0x20000);
+    if (onScreenCtors.size() == 1) {
+        auto const ctor = *onScreenCtors.begin();
+        auto const& starts = img.ehStarts;
+        auto const it = std::lower_bound(starts.begin(), starts.end(), ctor);
+        if (it != starts.end() && *it == ctor && std::next(it) != starts.end()) {
+            auto const nextFn = *std::next(it);
+            if (nextFn == img.funcBounds(ctor).second && ctx.concreteEntry(nextFn)) {
+                auto const [size, code, count] = img.getFuncInsns(nextFn, 0x180 / 4);
+                if (size >= 0x80 && size <= 0x180 && size == count * 4) {
+                    bool hasMov78NearBl = false;
+                    for (size_t i = 0; i < count && !hasMov78NearBl; ++i) {
+                        if (code[i] != 0x52800f01u) continue; // mov w1, #0x78
+                        auto const limit = std::min(count, i + 5);
+                        for (size_t j = i + 1; j < limit; ++j) {
+                            if (arm64decode::isBl(code[j])) {
+                                hasMov78NearBl = true;
+                                break;
+                            }
+                            if (overwritesReg(code[j], 1) || decBBl(code[j], nextFn + j * 4) || decBrBlr(code[j])
+                                || code[j] == kInsnRet) {
+                                break;
+                            }
+                        }
+                    }
+                    if (hasMov78NearBl) onScreenCands.insert(nextFn);
+                }
+            }
+        }
+    }
+    unique("onScreenEffectRenderVa", onScreenCands, out.onScreenEffectRenderVa);
     auto const screens = img.resolvePrimaryVtable("16InGamePlayScreen", &cache, false);
     Addresses const empty;
     auto const& igpsSlots = screens.size() == 1 ? screens.front().slots : empty;
@@ -3033,7 +3381,7 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
     resolveObserverSkin(ctx, references(skin), observerHandler(ctx, "Dispatcher_PlayerSkinPacket"));
     resolveInventory(ctx, observerHandler(ctx, "Dispatcher_PlayerHotbarPacket"), ctx.getSlots("Inventory"));
     resolveGameType(ctx, observerHandler(ctx, "Dispatcher_SetPlayerGameTypePacket"));
-    resolveItemInUseAndVisibility(ctx);
+    resolveItemInUseAndVisibility(ctx, unique);
 }
 
 } // namespace
@@ -3136,6 +3484,10 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
                 "ActorRenderDispatcher::render6: expected 1 candidate, got " + std::to_string(r6Fns.size())
             );
         }
+
+        out.actorRenderDispatcherGetRendererVa = adjacentRenderer(img, out.actorRenderDispatcherRender6Va);
+        if (!out.actorRenderDispatcherGetRendererVa)
+            out.notes.emplace_back("actorRenderDispatcherGetRendererVa: no confirmed function immediately after render6");
 
         if (cnhHandleAddItemActorVa != 0) {
             auto const [hSz, hIns, hCnt] = img.getFuncInsns(cnhHandleAddItemActorVa, 1024u);

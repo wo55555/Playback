@@ -1120,6 +1120,22 @@ struct AndroidGameRuntime::PackOwnership {
 };
 
 struct AndroidGameRuntime::HookOwner {
+    static void* resolveActiveFollowedSubjectActor();
+    static bool  isPlayerActorPointer(void* actor);
+    static bool  isLocalPlayerActor(void* actor);
+    static bool  playerIsScopingDetour(void* player);
+    static bool  actorHasEffectDetour(void* actor, int effectId);
+    static void  itemInHandRendererOverlayDetour(
+        void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
+    );
+
+    void*             origPlayerIsScoping{};
+    void*             origActorHasEffect{};
+    void*             origItemInHandRendererOverlay{};
+    std::atomic<bool> playerIsScopingHooked{false};
+    std::atomic<bool> actorHasEffectHooked{false};
+    std::atomic<bool> itemInHandRendererOverlayHooked{false};
+
     static float selectFov(AndroidGameRuntime& runtime, float nativeFov);
     static float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects);
     static float lrpGetFovWithoutGameplayDetour(void* self);
@@ -1135,6 +1151,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
+    detail::HookHandle playerIsScopingHook, actorHasEffectHook, itemInHandRendererOverlayHook;
     detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;
