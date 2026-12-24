@@ -1125,6 +1125,16 @@ bool AndroidGameRuntime::initialize() {
             hooks.hands,
             "InGamePlayScreen::_shouldRenderItemInHand"
         );
+    if (viewAnchors.itemInHandRendererTickVa)
+        installDetour(
+            viewAnchors.itemInHandRendererTickVa,
+            viewAnchors,
+            hookEntry<&itemInHandRendererTickDetour>(),
+            hooks.mOrigItemInHandRendererTick,
+            mHookOwner->itemInHandRendererTickHook,
+            hooks.itemInHandRendererTickHooked,
+            "ItemInHandRenderer::tick"
+        );
     if (viewAnchors.particleEngineTickVa)
         hooks.particle = installDetour(
             viewAnchors.particleEngineTickVa,
@@ -1392,6 +1402,7 @@ bool AndroidGameRuntime::shutdown() {
         mHscTickHooked.store(false, std::memory_order_release);
         mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
         presentationHooks.setup = presentationHooks.hands = presentationHooks.particle = false;
+        presentationHooks.itemInHandRendererTickHooked = false;
         presentationHooks.particleRenderHooked = false;
         for (auto& installed : presentationHooks.particleRenderInstalled) installed = false;
         presentationHooks.frame = presentationHooks.renderLevel = presentationHooks.alpha = false;
@@ -1527,6 +1538,7 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigMcUpdateGraphics);
             clearOrigPtr(mOrigTimerAdvanceTime);
             clearOrigPtr(mOrigClientInstanceOnTick);
+            clearOrigPtr(presentationHooks.mOrigItemInHandRendererTick);
             clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
             clearOrigPtr(mOrigRenderChunkEndRebuild);
             clearOrigPtr(mOrigSsfUpdate);

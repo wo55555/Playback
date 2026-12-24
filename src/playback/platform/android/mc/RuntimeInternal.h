@@ -51,6 +51,8 @@ inline void setReplayDefaultGameType(int32_t gameType) noexcept {
 // shutdown drain as HookOwner; only scalar presentation state crosses threads.
 struct PresentationHooks {
     void *             setupOriginal{}, *handsOriginal{}, *renderLevelOriginal{}, *alphaOriginal{};
+    void*              mOrigItemInHandRendererTick{};
+    std::atomic_bool   itemInHandRendererTickHooked{};
     std::atomic_bool   setup{}, hands{}, particle{}, frame{}, renderLevel{}, alpha{};
     void*              particleRenderOriginal[3]{};
     std::atomic_bool   particleRenderInstalled[3]{}, particleRenderHooked{};
@@ -69,6 +71,7 @@ struct PresentationHooks {
 inline PresentationHooks presentationHooks;
 void                     setupCameraDetour(void*, void*, float);
 bool                     shouldRenderHandsDetour(void*);
+void                     itemInHandRendererTickDetour(void*);
 void                     renderLevelAlphaDetour(void*, void*, void const*);
 float                    frameAlphaDetour(void*);
 bool                     observerBindingsReady(AndroidGameAnchors const&) noexcept;
@@ -1123,6 +1126,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle hudTouchControlsVisibleHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
+    detail::HookHandle itemInHandRendererTickHook;
     detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;

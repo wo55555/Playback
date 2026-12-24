@@ -69,6 +69,31 @@ void* localPlayer(Context& c, Anchors const& a) {
     return matches(player, a.vtableLocalPlayer) ? player : nullptr;
 }
 
+bool playerSleeping(void* player) {
+    // As in actorOnGround, stop after sparse membership: empty tags have no dense payload.
+    constexpr auto id = fnv1a32("PlayerIsSleepingFlagComponent");
+    bool entityIdRead = false, matched = false, slotRead = false;
+    auto reader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (slotRead) {
+            if (bytes != sizeof(uint64_t)) return false;
+            *static_cast<uint64_t*>(out) = 0;
+            return true;
+        }
+        if (!readComponentMemory(address, bytes, out)) return false;
+        if (bytes == sizeof(uint32_t)) {
+            if (!entityIdRead) entityIdRead = true;
+            else if (matched) slotRead = true;
+            else matched = *static_cast<uint32_t*>(out) == id;
+        }
+        return true;
+    };
+    uint8_t unused{};
+    auto const result = platform::android::probeEntityComponentBytes(
+        reader, mc::stripTag(reinterpret_cast<uintptr_t>(player)), id, 1, 0, &unused, 1
+    );
+    return slotRead && result.stage == platform::android::ProbeStage::denseNull;
+}
+
 void* subjectPlayer(void* level, ObserverState const& o, Anchors const& a) {
     if (!isSanePtr(level) || (o.subjectActorId && (!*o.subjectActorId || *o.subjectActorId == -1))
         || o.followedRuntimeId == UINT64_MAX)
@@ -1582,18 +1607,23 @@ Result<PlayerPose> AndroidViewDriver::readPlayerPose(WorldGuard g) {
 }
 Result<RenderedCamera> AndroidViewDriver::readRenderedCamera(WorldGuard g) {
     auto& c = mContext;
-    return onGameThread<RenderedCamera>(c, "readRenderedCamera", g, [](Runtime& rt) -> Result<RenderedCamera> {
+    return onGameThread<RenderedCamera>(c, "readRenderedCamera", g, [&c](Runtime& rt) -> Result<RenderedCamera> {
         auto& overlay = platform::android::AndroidEglOverlay::instance();
         auto  frame   = overlay.frameCount();
         auto  v       = rt.currentRendererCameraState();
         if (!v) return unavailable("readRenderedCamera");
-        if (frame != overlay.frameCount()) return failure(ErrorCode::Busy, "readRenderedCamera", "Frame changed");
-        return RenderedCamera{
+        auto const& a      = rt.anchors();
+        auto*       player = localPlayer(c, a);
+        auto*       camera = actorComponent(c.clientInstance.load(), a.ciCameraEntityOff);
+        RenderedCamera result{
             {{v->x, v->y, v->z}, v->yaw, v->pitch, v->roll, v->fov, true},
             {},
-            false,
+            player && camera && camera != checkedPointer(reinterpret_cast<uintptr_t>(player)),
             frame
         };
+        if (player && !result.foreignCamera && playerSleeping(player)) result.sleepingView = result.pose;
+        if (frame != overlay.frameCount()) return failure(ErrorCode::Busy, "readRenderedCamera", "Frame changed");
+        return result;
     });
 }
 Result<float> AndroidViewDriver::readRenderedFov(WorldGuard g, uint64_t frame) {

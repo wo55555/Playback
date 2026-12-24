@@ -1,6 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -686,6 +687,38 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
     }
 }
 
+namespace {
+thread_local bool inGrantedClientTick{};
+
+struct ScopedGrantedClientTick {
+    bool previous = std::exchange(inGrantedClientTick, true);
+    ~ScopedGrantedClientTick() { inGrantedClientTick = previous; }
+};
+} // namespace
+
+void detail::itemInHandRendererTickDetour(void* self) {
+    auto const orig = reinterpret_cast<decltype(&itemInHandRendererTickDetour)>(
+        loadOrigPtr(presentationHooks.mOrigItemInHandRendererTick)
+    );
+    if (!orig) return;
+
+    auto& runtime = AndroidGameRuntime::instance();
+    if (runtime.isStopping() || !presentationHooks.itemInHandRendererTickHooked || !isSanePtr(self)
+        || !core::runtime::shouldStepOfflineHandClock(inGrantedClientTick) || !runtime.isOnGameThread()) {
+        return orig(self);
+    }
+
+    auto const lastOff = runtime.anchors().itemInHandLastTimeOff;
+    auto const base    = mc::stripTag(reinterpret_cast<uintptr_t>(self));
+    int64_t    last{};
+    if (lastOff < 0 || !readProcessMemory(base + lastOff, sizeof(last), &last)) return orig(self);
+
+    auto const lastTime = core::runtime::offlineHandClockLastTime(std::chrono::steady_clock::now());
+    auto const lastNs   = std::chrono::duration_cast<std::chrono::nanoseconds>(lastTime.time_since_epoch());
+    writeField<int64_t>(self, lastOff, lastNs.count());
+    orig(self);
+}
+
 void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
@@ -715,8 +748,12 @@ void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick
         return;
     }
     if (!claim.token) return;
-    if (external) {
+    auto const runGrantedTick = [&] {
+        ScopedGrantedClientTick scope;
         if (orig) orig(ci, nTick, maxTick);
+    };
+    if (external) {
+        runGrantedTick();
         bool const delivered = emitClientTick(true);
         std::lock_guard lock(context.mutex);
         if (context.claimedGrant == claim.token) {
@@ -734,7 +771,7 @@ void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick
     }
     int const tickBefore =
         tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
-    if (orig) orig(ci, nTick, maxTick);
+    runGrantedTick();
     // Level ticks are suppressed for the entire gate. The token covers the
     // synchronous replay tick even when the paused level did no work.
     if (!emitClientTick(true)) return;
