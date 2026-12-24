@@ -2284,6 +2284,16 @@ bool matchesAttackAnimBody(uint32_t const* p) {
         && p[9] == 0x1e200840u && p[10] == 0x1e202820u && p[11] == kInsnRet;
 }
 
+bool matchesAttackAnimFcselBody(uint32_t const* p) {
+    // ldr s1, [x1, #attackAnim]; ldr s2, [x1, #oAttackAnim]; fmov s3, #1.0;
+    // fsub s1, s1, s2; fadd s3, s1, s3; fcmp s1, #0.0;
+    // fcsel s1, s3, s1, lt; fmadd s0, s1, s0, s2; ret
+    return (p[0] & 0xffc003ffu) == 0xbd400021u && (p[1] & 0xffc003ffu) == 0xbd400022u
+        && p[2] == 0x1e2e1003u && p[3] == 0x1e223821u && p[4] == 0x1e232823u
+        && p[5] == 0x1e202028u && p[6] == 0x1e21bc61u && p[7] == 0x1f000820u
+        && p[8] == kInsnRet;
+}
+
 bool matchesAttackAnim(uint32_t const* p) {
     // The caller already matched ldrb wN, [x0, #swinging]. Check the two byte tests,
     // then the wraparound correction and interpolation through the leaf's return.
@@ -2293,7 +2303,7 @@ bool matchesAttackAnim(uint32_t const* p) {
 }
 
 void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses const& bareGetters,
-                     Addresses const& ticks) {
+                     Addresses const& ticks, Addresses const& hoistedTicks = {}) {
     auto& out = ctx.out;
     if (getters.empty()) {
         if (bareGetters.size() != 1) {
@@ -2302,7 +2312,7 @@ void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses co
             return;
         }
         auto const [g, count] = ctx.img.getInsns(bareGetters.front(), 12);
-        if (count != 12) {
+        if (count < 9 || !(matchesAttackAnimFcselBody(g) || (count == 12 && matchesAttackAnimBody(g)))) {
             out.notes.push_back("Mob getAttackAnim: truncated bare body");
             return;
         }
@@ -2370,6 +2380,43 @@ void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses co
                 if (hasAttackAnim && hasClearSwinging && hasClearTime) {
                     pairs.emplace(sw->off, timeOff);
                     break;
+                }
+            }
+        }
+        if (pairs.empty()) {
+            for (auto pc : hoistedTicks) {
+                auto const [fn, end] = ctx.img.funcBounds(pc);
+                if (fn > pc || end <= pc) continue;
+                auto const [p, n] = ctx.img.getInsns(pc, (end - pc) / 4);
+                if (n < 8) continue;
+                auto const sw = decLdrbUimm(p[0]);
+                if (!sw || sw->rn != 19 || (p[1] & 0xff00001fu) != (0x34000000u | sw->rt)) continue;
+                auto const time = decLdrWUimm(p[2]);
+                if (!time || time->rn != 19 || time->rt >= 31) continue;
+                uint32_t const saveReg = p[3] & 31u;
+                if (saveReg >= 31 || p[3] != (0x11000400u | (time->rt << 5) | saveReg)) continue;
+                uint32_t const cmpInsn = 0x6b00001fu | (saveReg << 5);
+                auto const isStrTime = [&](uint32_t insn) {
+                    auto const st = decStrWUimm(insn);
+                    return st && st->rn == 19 && st->rt == saveReg && st->off == time->off;
+                };
+                if (!((isStrTime(p[4]) && p[5] == cmpInsn) || (p[4] == cmpInsn && isStrTime(p[5])))) continue;
+
+                int32_t const timeOff = time->off;
+                bool hasAttackAnim = false, hasClearSwinging = false, hasClearTime = false;
+                size_t const scanEnd = std::min(n, size_t(26));
+                for (size_t j = 6; j < scanEnd; ++j) {
+                    if (auto const st = decStrSUimm(p[j]);
+                        st && st->rn == 19 && st->rt == 0 && st->off == out.mobAttackAnimOff)
+                        hasAttackAnim = true;
+                    if (auto const st = decStrbUimm(p[j]); st && st->rn == 19 && st->rt == 31 && st->off == sw->off)
+                        hasClearSwinging = true;
+                    if (auto const st = decStrWUimm(p[j]); st && st->rn == 19 && st->rt == 31 && st->off == timeOff)
+                        hasClearTime = true;
+                    if (hasAttackAnim && hasClearSwinging && hasClearTime) {
+                        pairs.emplace(sw->off, timeOff);
+                        break;
+                    }
                 }
             }
         }
@@ -2590,13 +2637,46 @@ void resolveItemInHandOffsets(ResolveContext& ctx) {
         out.notes.push_back("ItemInHandRenderer offsets: missing tick");
         return;
     }
-    auto const [bytes, p, n] = ctx.img.getFuncInsns(out.itemInHandRendererTickVa, 512);
-    auto const clocks = handClockOffsets(ctx.img, out.itemInHandRendererTickVa, p, n);
+    auto const tickVa = out.itemInHandRendererTickVa;
+    auto const [bytes, p, n] = ctx.img.getFuncInsns(tickVa, 512);
+    auto clocks = handClockOffsets(ctx.img, tickVa, p, n);
+    auto heights = handHeightOffsets(p, n);
+    auto const validHeights = [](std::vector<AnimationPair> const& h) {
+        return h.size() == 2
+            && std::set<int32_t>{h[0].first, h[0].second, h[1].first, h[1].second}.size() == 4;
+    };
+    if (clocks.empty() && heights.empty()) {
+        std::set<uintptr_t> callees;
+        for (size_t i = 0; i < n; ++i) {
+            auto const br = decBBl(p[i], tickVa + i * 4);
+            if (!br || !br->isBl) continue;
+            auto const target = ctx.img.resolveCallTarget(br->target);
+            if (target != tickVa && ctx.img.isText(target)) callees.insert(target);
+        }
+        std::set<AnimationPair> matchedClocks;
+        std::vector<AnimationPair> matchedHeights;
+        size_t matches = 0;
+        for (auto const target : callees) {
+            auto const [sb, sp, sn] = ctx.img.getFuncInsns(target, 512);
+            auto subClocks = handClockOffsets(ctx.img, target, sp, sn);
+            auto subHeights = handHeightOffsets(sp, sn);
+            if (subClocks.size() == 1 && validHeights(subHeights)) {
+                if (++matches == 1) {
+                    matchedClocks = std::move(subClocks);
+                    matchedHeights = std::move(subHeights);
+                } else {
+                    break;
+                }
+            }
+        }
+        if (matches == 1) {
+            clocks = std::move(matchedClocks);
+            heights = std::move(matchedHeights);
+        }
+    }
     if (clocks.size() == 1) std::tie(out.itemInHandLastTimeOff, out.itemInHandElapsedOff) = *clocks.begin();
     else out.notes.push_back("ItemInHandRenderer clock: expected 1 pair, got " + std::to_string(clocks.size()));
-    auto const heights = handHeightOffsets(p, n);
-    if (heights.size() == 2
-        && std::set<int32_t>{heights[0].first, heights[0].second, heights[1].first, heights[1].second}.size() == 4) {
+    if (validHeights(heights)) {
         std::tie(out.itemInHandHeightOff, out.itemInHandOldHeightOff) = heights[0];
         std::tie(out.itemInHandOffHandHeightOff, out.itemInHandOldOffHandHeightOff) = heights[1];
     } else {
@@ -2610,8 +2690,10 @@ void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) 
     std::set<std::tuple<uintptr_t, int32_t, int32_t>> matches;
     for (auto fn : candidates) {
         auto const [bytes, p, n] = ctx.img.getFuncInsns(fn);
-        if (bytes != n * 4 || !hasAnimationConstant(p, n, kBobScale) || !hasAnimationConstant(p, n, 0x3f19999au)
-            || !hasAnimationConstant(p, n, 0x40490fdbu) || !hasAnimationConstant(p, n, 0x3e4ccccdu)) continue;
+        bool const hasOrig = hasAnimationConstant(p, n, 0x3f19999au) && hasAnimationConstant(p, n, 0x40490fdbu);
+        bool const hasLut = hasAnimationConstant(p, n, 0xc699999au) && hasAnimationConstant(p, n, 0x46800000u);
+        if (bytes != n * 4 || !hasAnimationConstant(p, n, kBobScale) || !hasAnimationConstant(p, n, 0x3e4ccccdu)
+            || (!hasOrig && !hasLut)) continue;
         bool walk = false;
         size_t bobCalls = 0, second = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -2623,6 +2705,7 @@ void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) 
             if (hasImm32Insn(body, count, 0x21ab4526u) && ++bobCalls == 2) second = i; // PlayerBobComponent
         }
         if (!walk || bobCalls != 2) continue;
+        bool matched = false;
         for (size_t i = second + 1; i + 4 < n && i <= second + 32; ++i) {
             if (arm64decode::isBl(p[i]) || p[i] == kInsnRet) break;
             auto const old = decLdrSUimm(p[i]);
@@ -2641,6 +2724,39 @@ void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) 
                     stage = 2;
                 } else if (stage == 2 && (insn & 0xffe0fc00u) == 0x1e202800u
                     && ((insn >> 5) & 0x1fu) == 1 && ((insn >> 16) & 0x1fu) == 2) {
+                    matches.emplace(fn, old->off, tilt->off);
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            size_t const kEnd = std::min(n, second + 48);
+            for (size_t k = second + 1; k < kEnd; ++k) {
+                if (p[k] == kInsnRet) break;
+                if (p[k] != 0x1e213842u) continue;
+                bool hasFmadd = false;
+                size_t const jEnd = std::min(n, k + 10);
+                for (size_t j = k + 1; j < jEnd; ++j) {
+                    uint32_t const w = p[j];
+                    if (w == kInsnRet) break;
+                    if ((w & 0xffe08000u) == 0x1f000000u && ((w >> 5) & 31u) == 2u && ((w >> 10) & 31u) == 1u) {
+                        hasFmadd = true;
+                        break;
+                    }
+                }
+                if (!hasFmadd) continue;
+                decltype(decLdrSUimm(0)) old, tilt;
+                size_t const floorIdx = std::max(second + 1, k > 24 ? k - 24 : size_t{0});
+                for (size_t b = k; b-- > floorIdx; ) {
+                    if (arm64decode::isBl(p[b]) || p[b] == kInsnRet) break;
+                    auto const ldr = decLdrSUimm(p[b]);
+                    if (!ldr) continue;
+                    if (!tilt && ldr->rt == 2) tilt = ldr;
+                    else if (!old && ldr->rt == 1) old = ldr;
+                    if (old && tilt) break;
+                }
+                if (old && tilt && old->rn != 31 && old->rn == tilt->rn && old->off != tilt->off) {
                     matches.emplace(fn, old->off, tilt->off);
                     break;
                 }
@@ -3193,7 +3309,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     auto const words = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
     auto const [p, n] = img.getInsns(range.start, words);
     Addresses elementArgs, effectArgs;
-    Addresses attackGetters, bareAttackGetters, swingTicks;
+    Addresses attackGetters, bareAttackGetters, swingTicks, hoistedSwingTicks;
     std::vector<std::tuple<uintptr_t, uintptr_t, int32_t>> effectDurationCands;
     std::set<uintptr_t> groundFns, bobFns;
     std::set<uintptr_t> fovFns;
@@ -3262,8 +3378,13 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
             if (p[i + 1] == 0xaa0003f3u && (p[i + 2] & 0xfff8001fu) == (0x36000000u | (p[i] & 31u)))
                 swingTicks.push_back(range.start + i * 4);
         }
-        if ((p[i] & 0xffc003ffu) == 0xbd400002u && i + 11 < n && matchesAttackAnimBody(p + i)
-            && p[i + 5] == 0x54000085u) {
+        if (i >= 2 && (p[i] & 0xffc003e0u) == 0x39400260u && p[i - 2] == 0xaa0003f3u && arm64decode::isBl(p[i - 1])
+            && i + 8 < n && (p[i + 1] & 0xff00001fu) == (0x34000000u | (p[i] & 31u))) {
+            hoistedSwingTicks.push_back(range.start + i * 4);
+        }
+        if (((p[i] & 0xffc003ffu) == 0xbd400002u && i + 11 < n && matchesAttackAnimBody(p + i)
+             && p[i + 5] == 0x54000085u)
+            || ((p[i] & 0xffc003ffu) == 0xbd400021u && i + 8 < n && matchesAttackAnimFcselBody(p + i))) {
             bareAttackGetters.push_back(range.start + i * 4);
         }
         if ((p[i] & 0x7fc00000u) == 0x52800000u) {
@@ -3441,7 +3562,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     unique("itemInUseEmplaceRawVa", item.emplace, anchors.itemInUseEmplaceRawVa, anchors.itemInUseAssureVa != 0);
     resolveHudTouchControls(ctx, elementArgs);
     resolveEntityStatusFlags(ctx, contextTargets);
-    resolveMobSwing(ctx, attackGetters, bareAttackGetters, swingTicks);
+    resolveMobSwing(ctx, attackGetters, bareAttackGetters, swingTicks, hoistedSwingTicks);
     resolveOnGroundSetFlag(ctx, groundFns);
     resolveItemInHandOffsets(ctx);
     resolveBobView(ctx, bobFns);
