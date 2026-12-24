@@ -1212,18 +1212,19 @@ struct ScopedHandPass {
     }
 };
 
-void* renderHandsDetour(void* screen, void* context, void* player) {
+void* renderHandsDetour(void* screen, void* context, void* arg2) {
     auto orig = reinterpret_cast<decltype(&renderHandsDetour)>(loadOrigPtr(handRenderOriginal));
     if (!orig) return nullptr;
     auto& rt = runtime();
     if (mInFirstPersonHandPass || !presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
-        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(screen) || !isSanePtr(context)
-        || !isSanePtr(player)) return orig(screen, context, player);
+        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(screen) || !isSanePtr(context))
+        return orig(screen, context, arg2);
     auto& c = activeContext();
     auto const& a = rt.anchors();
     auto const& o = c.presentation.observer;
+    void* const player = localPlayer(c, a);
     if (!c.presentationGuard || !o.followActive || c.presentation.camera.thirdPerson || !observerBindingsReady(a)
-        || player != localPlayer(c, a) || *c.presentationGuard != currentGuard(c)) return orig(screen, context, player);
+        || !isSanePtr(player) || *c.presentationGuard != currentGuard(c)) return orig(screen, context, arg2);
     if (presentationHooks.mHideFirstPersonHands) return nullptr;
     struct RenderGuard {
         RenderGuard() { mInFirstPersonHandPass = true; }
@@ -1236,7 +1237,7 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
             nextWarning = now + std::chrono::seconds(5);
             __android_log_print(ANDROID_LOG_WARN, "Playback", "%s; using native hands", reason);
         }
-        return orig(screen, context, player);
+        return orig(screen, context, arg2);
     };
     auto subject = subjectPlayer(presentationLevel(c, *c.presentationGuard, a), o, a);
     bool const sleeping = subject && subjectSleeping(subject);
@@ -1271,7 +1272,7 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
         pass.reset(); // Roll back any partial mode change before calling the native renderer.
         return fail(error);
     }
-    return orig(screen, context, player);
+    return orig(screen, context, arg2);
 }
 #endif
 
