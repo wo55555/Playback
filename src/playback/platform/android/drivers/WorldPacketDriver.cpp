@@ -1,5 +1,7 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/PacketStreamer.h"
+#include <type_traits>
 
 namespace playback::game {
 // The capture callback runs before forward(); replay must also look up the actor before injecting the removal.
@@ -23,6 +25,104 @@ core::protocol::ActorSpawnIds resolveEquipmentRemoval(Context& c, WorldGuard gua
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world::internal;
+
+namespace {
+// Non-trivial return selects the AAPCS64 indirect result register (x8) for unique_ptr<Packet>.
+struct RawUniquePtr {
+    void* ptr = nullptr;
+    RawUniquePtr() noexcept = default;
+    ~RawUniquePtr() noexcept {}
+};
+static_assert(!std::is_trivially_destructible_v<RawUniquePtr>);
+using GetFullPacketFn = RawUniquePtr (*)(void const*);
+
+uintptr_t checkedVirtual(void const* object, int slot, AndroidGameAnchors const& a, uintptr_t expectedTable = 0) {
+    uintptr_t table{}, fn{};
+    if (slot < 0 || !isSanePtr(object) || !readProcessMemory(mc::stripTag(object), sizeof(table), &table)
+        || !isSaneAddr(table) || (expectedTable && mc::stripTag(table) != mc::stripTag(expectedTable)))
+        return 0;
+    if (!readProcessMemory(mc::stripTag(table) + sizeof(uintptr_t) * slot, sizeof(fn), &fn) || !isCodePtrInImage(fn, a))
+        return 0;
+    return mc::stripTag(fn);
+}
+
+bool hasMapPixels(void const* saved, int32_t colorsOff) {
+    constexpr size_t bytes = 128u * 128u * 4u;
+    uintptr_t bounds[2]{};
+    if (!readProcessMemory(mc::stripTag(saved) + colorsOff, sizeof(bounds), bounds)) return false;
+    auto const begin = mc::stripTag(bounds[0]);
+    auto const end   = mc::stripTag(bounds[1]);
+    if (!isSaneAddr(begin) || end <= begin || end - begin != bytes) return false;
+    auto pixels = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+    return readProcessMemory(begin, bytes, pixels.get())
+        && std::any_of(pixels.get(), pixels.get() + bytes, [](uint8_t b) { return b != 0; });
+}
+
+void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId) {
+    static thread_local bool backfilling = false;
+    if (backfilling || !rt.isPacketReplayReady() || currentGuard(c) != g) return;
+    struct ScopedFlag {
+        ScopedFlag() { backfilling = true; }
+        ~ScopedFlag() { backfilling = false; }
+    } guard;
+
+    auto const& a = rt.anchors();
+    if (!a.textStart || a.textEnd <= a.textStart) return;
+    if (a.levelGetMapSavedDataSlot < 0 || !isCodePtrInImage(a.mapItemSavedDataGetFullDataPacketVa, a)
+        || a.mapItemSavedDataColorsOff < 0 || !isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0)
+        return;
+    auto* ci = c.clientInstance.load();
+    if (!isSanePtr(ci) || c.levelSession.load() != g.sessionId) return;
+    auto getLevel = mc::stripTag(a.ciGetLevelVa);
+    if (isSaneAddr(a.vtableClientInstance)) {
+        if (auto fn = checkedVirtual(ci, a.ciGetLevelSlot, a, a.vtableClientInstance)) getLevel = fn;
+    }
+    auto* level = reinterpret_cast<CiPtrFn>(getLevel)(ci);
+    if (!isSanePtr(level) || level != c.level.load()) return;
+
+    core::replay::HeldMapBackfillTracker::Hands reqs{};
+    {
+        std::lock_guard lock(c.mutex);
+        auto&           state = c.observed;
+        if (state.session != g.sessionId) return;
+        auto hand = [&](uint16_t key) -> std::optional<int64_t> {
+            auto it = state.equipment.find({key, runtimeId});
+            if (it == state.equipment.end()) return {};
+            return core::protocol::readEquipmentMapId(it->second.payload);
+        };
+        auto const mainHand = hand(ids::PlayerEquipment);
+        auto const offHand  = hand(uint16_t(ids::PlayerEquipment | 0x8000u));
+        if (!mainHand && !offHand) {
+            state.heldMaps.erase(runtimeId);
+            return;
+        }
+        if (state.heldMaps.size() >= 256 && !state.heldMaps.contains(runtimeId)) return;
+        reqs = state.heldMaps[runtimeId].update(mainHand, offHand);
+    }
+
+    using GetSavedDataFn = void* (*)(void*, int64_t);
+    auto getFullPacket = reinterpret_cast<GetFullPacketFn>(mc::stripTag(a.mapItemSavedDataGetFullDataPacketVa));
+    for (auto const& mapId : reqs) {
+        if (!mapId) continue;
+        if (currentGuard(c) != g) return;
+        auto getSaved = reinterpret_cast<GetSavedDataFn>(checkedVirtual(level, a.levelGetMapSavedDataSlot, a));
+        if (!getSaved) return;
+        auto* saved = getSaved(level, *mapId);
+        if (!isSanePtr(saved) || !hasMapPixels(saved, a.mapItemSavedDataColorsOff)) continue;
+        auto raw = getFullPacket(saved);
+        if (!isSanePtr(raw.ptr)) continue;
+        // Itanium virtual destructor pair at the Packet vtable address point: D1 followed by D0.
+        enum PacketDestructor { Complete, Deleting };
+        using DeletePacket = void (*)(void*);
+        auto destroy = reinterpret_cast<DeletePacket>(checkedVirtual(raw.ptr, Deleting, a));
+        if (!destroy) continue;
+        std::unique_ptr<void, DeletePacket> packet(raw.ptr, destroy);
+        auto wire = rt.writeNativePacket(packet.get());
+        packet.reset();
+        if (!wire.empty() && currentGuard(c) == g) rt.injectPacketOnGameThread(ids::MapData, wire);
+    }
+}
+} // namespace
 
 class AndroidWorldPacketDriver final : public game::IWorldPacketCap {
     game::Context& mContext;
@@ -65,9 +165,20 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
             }
         }
         if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
-            std::lock_guard lock(mContext.mutex);
-            auto&           state = mContext.observed;
-            if (state.session == g.sessionId) core::protocol::observeActorEquipment(state.equipment, id, data, removed);
+            {
+                std::lock_guard lock(mContext.mutex);
+                auto&           state = mContext.observed;
+                if (state.session != g.sessionId) {
+                    state.heldMaps.clear();
+                    return applied(injected, "applyPacket");
+                }
+                core::protocol::observeActorEquipment(state.equipment, id, data, removed);
+                if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
+            }
+            if (id == ids::PlayerEquipment) {
+                auto bytes = data;
+                if (auto runtimeId = core::protocol::readVarUInt(bytes)) backfillHeldMaps(rt, mContext, g, *runtimeId);
+            }
         }
         return applied(injected, "applyPacket");
     });

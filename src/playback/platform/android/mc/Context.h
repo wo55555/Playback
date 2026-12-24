@@ -2,6 +2,7 @@
 
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
@@ -19,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace playback::state {
 class EditorContext;
@@ -119,6 +121,7 @@ struct WorldObservations {
     std::map<uint32_t, Packet> inventory;
     std::optional<Packet> hotbar;
     core::protocol::ActorEquipmentCache equipment;
+    std::unordered_map<uint64_t, core::replay::HeldMapBackfillTracker> heldMaps;
     // Session-scoped deltas by runtime ID; never cache a whole flags word for HUD writes.
     std::map<uint64_t, core::protocol::ActorAir> air;
 };
