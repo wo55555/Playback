@@ -107,6 +107,7 @@ using OptionsSetViewPerspFn    = void (*)(void* options, int perspective);
 using OptionsGetBoolFn         = bool (*)(void* options);
 using LrcCameraPosUpdaterFn    = void (*)(void* lrc, void* camState);
 using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEffects);
+using LrpGetFovWithoutGameplayFn = float (*)(void* self);
 using DimensionGetTimeOfDayFn  = float (*)(void* dim, int32_t time, float alpha);
 using LrpTickRainFn            = void (*)(void* lrp);
 using TheEndDimensionTickFn    = void (*)(void* dim);
@@ -854,7 +855,6 @@ uint32_t hudScreenControllerTickDetour(void* ctrl);
 
 void lrcCameraPosUpdaterDetour(void* lrc, void* camState);
 
-float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects);
 
 float dimensionGetTimeOfDayDetour(void* dim, int32_t time, float alpha);
 
@@ -1120,11 +1120,19 @@ struct AndroidGameRuntime::PackOwnership {
 };
 
 struct AndroidGameRuntime::HookOwner {
+    static float selectFov(AndroidGameRuntime& runtime, float nativeFov);
+    static float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects);
+    static float lrpGetFovWithoutGameplayDetour(void* self);
+    static_assert(std::is_same_v<decltype(&lrpGetFovWithoutGameplayDetour), detail::LrpGetFovWithoutGameplayFn>);
+
+    void*             origLrpGetFovWithoutGameplay{};
+    std::atomic<bool> lrpGetFovWithoutGameplayHooked{false};
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
     detail::HookHandle hudTouchControlsVisibleHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
+    detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
     detail::HookHandle particleRenderHooks[3];

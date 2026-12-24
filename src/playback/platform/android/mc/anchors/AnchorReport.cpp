@@ -381,6 +381,7 @@ namespace {
     X(itemInUseAssureVa)                                                                                               \
     X(itemInUseEmplaceRawVa)                                                                                           \
     X(levelRendererPlayerBobViewVa)                                                                                    \
+    X(levelRendererPlayerGetFovWithoutGameplayVa)                                                                      \
     X(actorGetSpatialNetworkDataVa)                                                                                    \
     X(subChunkResetLightsVa)                                                                                           \
     X(subChunkResetVa)                                                                                                 \
@@ -1293,6 +1294,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"itemInUseAssure\": " << formatRvaHex(itemInUseAssureVa, loadBias) << ",\n";
     os << "    \"itemInUseEmplaceRaw\": " << formatRvaHex(itemInUseEmplaceRawVa, loadBias) << ",\n";
     os << "    \"levelRendererPlayerBobView\": " << formatRvaHex(levelRendererPlayerBobViewVa, loadBias) << ",\n";
+    os << "    \"levelRendererPlayerGetFovWithoutGameplay\": "
+       << formatRvaHex(levelRendererPlayerGetFovWithoutGameplayVa, loadBias) << ",\n";
     os << "    \"actorGetSpatialNetworkData\": " << formatRvaHex(actorGetSpatialNetworkDataVa, loadBias) << ",\n";
     os << "    \"subChunkResetLights\": " << formatRvaHex(subChunkResetLightsVa, loadBias) << ",\n";
     os << "    \"subChunkReset\": " << formatRvaHex(subChunkResetVa, loadBias) << ",\n";

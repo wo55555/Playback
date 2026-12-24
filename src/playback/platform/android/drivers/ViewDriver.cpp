@@ -1,3 +1,4 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
@@ -1639,7 +1640,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         if (!nativeFree) {
             auto const& pose = *camera.pose;
             if (!pose.valid || !positionValid(pose.position, pose.yaw, pose.pitch) || !std::isfinite(pose.roll)
-                || !(pose.fov > 1 && pose.fov < 179))
+                || !core::camera::isValidCameraFov(pose.fov))
                 return invalid("camera.pose");
             if (pose.roll != 0 && !presentationHooks.setup) return unavailable("cameraRoll");
             if (!rt.isCameraRenderInstalled()) return unavailable("observerPose");

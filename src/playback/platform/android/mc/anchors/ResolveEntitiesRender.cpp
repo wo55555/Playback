@@ -2569,6 +2569,29 @@ void collectPoseCalls(
     }
 }
 
+bool matchesFovWithoutGameplay(uint32_t const* code, size_t count) {
+    constexpr std::array<uint32_t, 5> scale = {
+        0x1e201820u, // fdiv s0, s1, s0
+        0x1e2e1001u, // fmov s1, #1.0
+        0x1e202030u, // fcmpe s1, s0
+        0x1e204c20u, // fcsel s0, s1, s0, mi
+        0x1e200900u, // fmul s0, s8, s0
+    };
+    size_t direct = 0, indirect = 0;
+    bool hasScale = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (arm64decode::isBl(code[i])) ++direct;
+        if (auto br = decBrBlr(code[i]); br && br->isBlr) ++indirect;
+        if (hasScale || code[i] != scale.front()) continue;
+        size_t next = 1;
+        for (size_t j = i + 1; j < std::min(count, i + 8) && next < scale.size(); ++j) {
+            if (code[j] == scale[next]) ++next;
+        }
+        hasScale = next == scale.size();
+    }
+    return hasScale && direct >= 3 && indirect >= 2;
+}
+
 void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
@@ -2578,6 +2601,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     Addresses elementArgs;
     Addresses attackGetters, swingTicks;
     std::set<uintptr_t> groundFns, bobFns;
+    std::set<uintptr_t> fovFns;
     std::set<uintptr_t> contextTargets;
     std::set<ItemLayout> layouts;
     PoseComponentCalls fallFly, movement, item;
@@ -2587,6 +2611,15 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     bool lookup = false;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0x52800061u) elementArgs.push_back(range.start + i * 4); // mov w1, #3
+        if (p[i] == 0x528005e1u) { // mov w1, #0x2f
+            auto const pc = range.start + i * 4;
+            auto const [fn, end] = img.funcBounds(pc);
+            if (range.start <= fn && fn <= pc && pc < end && end <= range.start + n * 4
+                && end - fn >= 0x60 && end - fn <= 0x100
+                && matchesFovWithoutGameplay(p + (fn - range.start) / 4, (end - fn) / 4)) {
+                fovFns.insert(fn);
+            }
+        }
         if ((p[i] & 0xffc003e0u) == 0x39400000u && i + 8 < n) {
             if (i + 16 < n && matchesAttackAnim(p + i)) attackGetters.push_back(range.start + i * 4);
             if (p[i + 1] == 0xaa0003f3u && (p[i + 2] & 0xfff8001fu) == (0x36000000u | (p[i] & 31u)))
@@ -2637,6 +2670,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
         }
     };
     auto& anchors = ctx.out;
+    unique("levelRendererPlayerGetFovWithoutGameplayVa", fovFns, anchors.levelRendererPlayerGetFovWithoutGameplayVa);
     unique("fallFlyTicksAssureVa", fallFly.assure, anchors.fallFlyTicksAssureVa);
     unique("fallFlyTicksEmplaceRawVa", fallFly.emplace, anchors.fallFlyTicksEmplaceRawVa,
            anchors.fallFlyTicksAssureVa != 0);

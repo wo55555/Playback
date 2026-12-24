@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
@@ -504,10 +505,6 @@ void lrcCameraPosUpdaterDetour(void* lrc, void* camState) {
     AndroidGameRuntime::instance().onLrcCameraPosUpdater(lrc, camState);
 }
 
-float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects) {
-    return AndroidGameRuntime::instance().onLrpGetFov(lrp, alpha, applyEffects);
-}
-
 float dimensionGetTimeOfDayDetour(void* dim, int32_t time, float alpha) {
     auto& rt = AndroidGameRuntime::instance();
     if (rt.isOnGameThread() && rt.isInWorld() && !rt.isStopping()) {
@@ -706,6 +703,44 @@ bool installDetour(
 namespace playback::platform::android {
 
 using namespace detail;
+
+float AndroidGameRuntime::HookOwner::selectFov(AndroidGameRuntime& runtime, float nativeFov) {
+    if (runtime.isStopping() || !runtime.mCameraRenderEnabled.load(std::memory_order_acquire)) return nativeFov;
+
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
+        return core::replay::selectReplayFov(true, ctx->sample->state.fov, nativeFov);
+    }
+    CameraOverrideState ov{};
+    if (runtime.mCameraOverrideActive.load(std::memory_order_acquire)) {
+        std::lock_guard lock(runtime.mOverrideMutex);
+        ov = runtime.mCameraOverride;
+    }
+    return core::replay::selectReplayFov(ov.active, ov.fov, nativeFov);
+}
+
+float AndroidGameRuntime::HookOwner::lrpGetFovDetour(void* lrp, float alpha, bool applyEffects) {
+    auto& runtime = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(runtime.mActiveDetours);
+    auto const orig = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(runtime.mOrigLrpGetFov));
+    float const native = orig ? orig(lrp, alpha, applyEffects) : core::camera::kDefaultCameraFov;
+    if (!applyEffects) return native;
+
+    float const effective = selectFov(runtime, native);
+    if (core::camera::isValidCameraFov(effective)) {
+        runtime.mLastEffectiveFov.store(effective, std::memory_order_release);
+    }
+    return effective;
+}
+
+float AndroidGameRuntime::HookOwner::lrpGetFovWithoutGameplayDetour(void* self) {
+    auto& runtime = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(runtime.mActiveDetours);
+    auto const orig = reinterpret_cast<LrpGetFovWithoutGameplayFn>(
+        loadOrigPtr(runtime.mHookOwner->origLrpGetFovWithoutGameplay)
+    );
+    return selectFov(runtime, orig ? orig(self) : core::camera::kDefaultCameraFov);
+}
 
 bool AndroidGameRuntime::HookOwner::tryUnhook() {
     std::unique_lock lock(gDispatch.mutex);
@@ -1209,13 +1244,26 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.lrpGetFovVa,
             mDetourAnchors,
-            hookEntry<&lrpGetFovDetour>(),
+            hookEntry<&HookOwner::lrpGetFovDetour>(),
             mOrigLrpGetFov,
             mHookOwner->lrpGetFovHook,
             mLrpGetFovHooked,
             "LevelRendererPlayer::getFov"
         )) {
         playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked LevelRendererPlayer::getFov");
+    }
+
+    if (mDetourAnchors.levelRendererPlayerGetFovWithoutGameplayVa != 0
+        && installDetour(
+            mDetourAnchors.levelRendererPlayerGetFovWithoutGameplayVa,
+            mDetourAnchors,
+            hookEntry<&HookOwner::lrpGetFovWithoutGameplayDetour>(),
+            mHookOwner->origLrpGetFovWithoutGameplay,
+            mHookOwner->lrpGetFovWithoutGameplayHook,
+            mHookOwner->lrpGetFovWithoutGameplayHooked,
+            "LevelRendererPlayer::getFovWithoutGameplay"
+        )) {
+        playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked LevelRendererPlayer::getFovWithoutGameplay");
     }
 
     if (installDetour(
@@ -1410,6 +1458,7 @@ bool AndroidGameRuntime::shutdown() {
         mGameRendererRenderCurrentFrameHooked = false;
         mParticleEngineTickHooked = false;
         mLrpGetFovHooked.store(false, std::memory_order_release);
+        mHookOwner->lrpGetFovWithoutGameplayHooked.store(false, std::memory_order_release);
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);
         mTheEndDimensionTickHooked.store(false, std::memory_order_release);
@@ -1526,6 +1575,7 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigHscTick);
             clearOrigPtr(mOrigLrcCameraPosUpdater);
             clearOrigPtr(mOrigLrpGetFov);
+            clearOrigPtr(mHookOwner->origLrpGetFovWithoutGameplay);
             clearOrigPtr(mOrigDimensionGetTimeOfDay);
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);

@@ -611,6 +611,7 @@ struct AndroidGameAnchors {
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)
     uintptr_t levelRendererPlayerBobViewVa   = 0;
+    uintptr_t levelRendererPlayerGetFovWithoutGameplayVa = 0; // Optional
     int32_t   mobSwingingOff                 = -1;
     int32_t   mobSwingingHandOff             = -1;
     int32_t   mobSwingTimeOff                = -1;
