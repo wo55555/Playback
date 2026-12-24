@@ -8,6 +8,52 @@
 
 namespace playback::core::replay {
 
+struct ScreenEffectSample {
+    long double  tick{};
+    bool         valid{};
+    bool         nauseaPresent{};
+    bool         nauseaActive{};
+    bool         insidePortal{};
+    bool         onFire{};
+    bool         inBlock{};
+    bool         scoping{};
+    std::int64_t sampledAtMs{};
+};
+
+inline constexpr std::int64_t kScreenEffectSampleMaxAgeMs = 500;
+
+[[nodiscard]] constexpr bool isNauseaEffectActive(bool effectPresent, int duration) noexcept {
+    return effectPresent && (duration == -1 || duration > 60);
+}
+
+[[nodiscard]] constexpr bool isScreenEffectSampleFresh(
+    std::int64_t sampledAtMs,
+    std::int64_t nowMs,
+    bool         exportExempt
+) noexcept {
+    return exportExempt || (nowMs >= sampledAtMs && (nowMs - sampledAtMs) <= kScreenEffectSampleMaxAgeMs);
+}
+
+[[nodiscard]] constexpr bool shouldRenderSleepVignette(bool following, bool thirdPersonFollow, float viewWeight) noexcept {
+    return following && !thirdPersonFollow && viewWeight > 0.0f;
+}
+
+[[nodiscard]] constexpr bool shouldBlockTogglePerspective(bool hooksInstalled, bool following) noexcept {
+    return hooksInstalled && following;
+}
+
+[[nodiscard]] constexpr bool shouldApplyTransparentOverlay(
+    bool following,
+    bool exportHidden,
+    bool thirdPersonFollow
+) noexcept {
+    return (following || exportHidden) && !thirdPersonFollow;
+}
+
+[[nodiscard]] constexpr bool shouldKeepObserverCameraTarget(bool subjectScoping, bool subjectUsingItem) noexcept {
+    return subjectScoping || subjectUsingItem;
+}
+
 // The caller resolves first-person follow/export eligibility and keeps native effects separately.
 [[nodiscard]] constexpr bool shouldRenderSpyglassScope(bool following, bool subjectScoping) noexcept {
     return following && subjectScoping;

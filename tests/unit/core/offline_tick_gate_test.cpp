@@ -333,6 +333,58 @@ TEST(ReplayHandPolicyTest, ExcessiveSpeedClearsBothVelocityAxesOnly) {
     EXPECT_TRUE(sway.hand.x > 0 && sway.hand.y > 0);
 }
 
+TEST(ReplayScreenEffectPolicyTest, NauseaRequiresPresentEffectWithInfiniteDurationOrOverSixtyTicks) {
+    EXPECT_FALSE(isNauseaEffectActive(false, -1));
+    EXPECT_FALSE(isNauseaEffectActive(false, 61));
+    EXPECT_FALSE(isNauseaEffectActive(true, -2));
+    EXPECT_TRUE(isNauseaEffectActive(true, -1));
+    EXPECT_FALSE(isNauseaEffectActive(true, 0));
+    EXPECT_FALSE(isNauseaEffectActive(true, 60));
+    EXPECT_TRUE(isNauseaEffectActive(true, 61));
+}
+
+TEST(ReplayScreenEffectPolicyTest, SampleFreshThroughFiveHundredMillisecondsUnlessExportExempt) {
+    EXPECT_FALSE(isScreenEffectSampleFresh(1000, 999, false));
+    EXPECT_TRUE(isScreenEffectSampleFresh(1000, 1000, false));
+    EXPECT_TRUE(isScreenEffectSampleFresh(1000, 1500, false));
+    EXPECT_FALSE(isScreenEffectSampleFresh(1000, 1501, false));
+    EXPECT_TRUE(isScreenEffectSampleFresh(1000, 1501, true));
+    EXPECT_TRUE(isScreenEffectSampleFresh(1000, 999, true));
+}
+
+TEST(ReplayScreenEffectPolicyTest, SleepVignetteRequiresFirstPersonFollowAndPositiveWeight) {
+    EXPECT_FALSE(shouldRenderSleepVignette(false, false, 1.0f));
+    EXPECT_FALSE(shouldRenderSleepVignette(true, true, 1.0f));
+    EXPECT_FALSE(shouldRenderSleepVignette(true, false, -1.0f));
+    EXPECT_FALSE(shouldRenderSleepVignette(true, false, 0.0f));
+    EXPECT_TRUE(shouldRenderSleepVignette(true, false, 0.5f));
+}
+
+TEST(ReplayScreenEffectPolicyTest, PerspectiveToggleBlockedOnlyWithHooksAndFollow) {
+    EXPECT_FALSE(shouldBlockTogglePerspective(false, false));
+    EXPECT_FALSE(shouldBlockTogglePerspective(false, true));
+    EXPECT_FALSE(shouldBlockTogglePerspective(true, false));
+    EXPECT_TRUE(shouldBlockTogglePerspective(true, true));
+}
+
+TEST(ReplayScreenEffectPolicyTest, TransparentOverlayAllowsFollowOrHiddenExportExceptInThirdPerson) {
+    EXPECT_FALSE(shouldApplyTransparentOverlay(false, false, false));
+    EXPECT_TRUE(shouldApplyTransparentOverlay(true, false, false));
+    EXPECT_TRUE(shouldApplyTransparentOverlay(false, true, false));
+    EXPECT_TRUE(shouldApplyTransparentOverlay(true, true, false));
+    EXPECT_FALSE(shouldApplyTransparentOverlay(false, false, true));
+    EXPECT_FALSE(shouldApplyTransparentOverlay(true, false, true));
+    EXPECT_FALSE(shouldApplyTransparentOverlay(false, true, true));
+    EXPECT_FALSE(shouldApplyTransparentOverlay(true, true, true));
+}
+
+TEST(ReplayScreenEffectPolicyTest, ObserverCameraKeepsTargetWhileScopingOrUsingItem) {
+    EXPECT_FALSE(shouldKeepObserverCameraTarget(false, false));
+    EXPECT_TRUE(shouldKeepObserverCameraTarget(true, false));
+    EXPECT_TRUE(shouldKeepObserverCameraTarget(false, true));
+    EXPECT_TRUE(shouldKeepObserverCameraTarget(true, true));
+}
+
 TEST(ReplayScreenEffectPolicyTest, SubjectOverlaysRequireFollowAndSubjectCondition) {
     for (auto enabled : {shouldRenderSpyglassScope, shouldRenderFireOverlay, shouldRenderSuffocationOverlay}) {
         EXPECT_FALSE(enabled(false, false));

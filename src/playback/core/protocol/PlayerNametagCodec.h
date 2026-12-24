@@ -10,6 +10,9 @@ namespace playback::core::protocol {
 
 inline constexpr std::uint32_t kActorFlagCanShowNametag    = 14;
 inline constexpr std::uint32_t kActorFlagAlwaysShowNametag = 15;
+inline constexpr std::uint32_t kActorFlagInvisible           = 5;
+inline constexpr std::uint32_t kActorFlagGliding             = 32;
+inline constexpr std::uint32_t kActorFlagHiddenWhenInvisible = 89;
 inline constexpr std::uint64_t kActorFlagBreathingMask     = std::uint64_t{1} << 35;
 inline constexpr std::uint64_t kActorFlagNametagMask =
     (std::uint64_t{1} << kActorFlagCanShowNametag) | (std::uint64_t{1} << kActorFlagAlwaysShowNametag);
