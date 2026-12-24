@@ -803,6 +803,36 @@ bool AndroidGameRuntime::HookOwner::actorHasEffectDetour(void* actor, int effect
     return orig && orig(actor, effectId);
 }
 
+AndroidGameRuntime::HookOwner::OverlayVec3
+AndroidGameRuntime::HookOwner::vanillaOffsetGetCameraPosDetour(void* actor, float alpha) {
+    auto&            rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const       orig = reinterpret_cast<decltype(&vanillaOffsetGetCameraPosDetour)>(
+        loadOrigPtr(rt.mHookOwner->origVanillaOffsetGetCameraPos)
+    );
+    if (!orig) return {};
+    bool const following = gOverlayActors.local && gOverlayActors.subject
+                        && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local);
+    if (core::replay::shouldRenderSuffocationOverlay(following, true)) {
+        return orig(gOverlayActors.subject, alpha);
+    }
+    return orig(actor, alpha);
+}
+
+bool AndroidGameRuntime::HookOwner::actorIsOnFireDetour(void* actor) {
+    auto&            rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const       orig = reinterpret_cast<decltype(&actorIsOnFireDetour)>(loadOrigPtr(rt.mHookOwner->origActorIsOnFire));
+    if (!orig) return false;
+    bool const following = gOverlayActors.local && gOverlayActors.subject
+                        && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local)
+                        && mc::stripTag(gOverlayActors.subject) != mc::stripTag(actor);
+    if (following) {
+        return core::replay::shouldRenderFireOverlay(true, orig(gOverlayActors.subject));
+    }
+    return orig(actor);
+}
+
 void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
     void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
 ) {
@@ -1270,6 +1300,26 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->actorHasEffectHooked,
             "Actor::hasEffect"
         );
+    if (viewAnchors.vanillaOffsetGetCameraPosVa)
+        installDetour(
+            viewAnchors.vanillaOffsetGetCameraPosVa,
+            viewAnchors,
+            hookEntry<&HookOwner::vanillaOffsetGetCameraPosDetour>(),
+            mHookOwner->origVanillaOffsetGetCameraPos,
+            mHookOwner->vanillaOffsetGetCameraPosHook,
+            mHookOwner->vanillaOffsetGetCameraPosHooked,
+            "VanillaOffsetSystem::getCameraPosition"
+        );
+    if (viewAnchors.actorIsOnFireVa)
+        installDetour(
+            viewAnchors.actorIsOnFireVa,
+            viewAnchors,
+            hookEntry<&HookOwner::actorIsOnFireDetour>(),
+            mHookOwner->origActorIsOnFire,
+            mHookOwner->actorIsOnFireHook,
+            mHookOwner->actorIsOnFireHooked,
+            "Actor::isOnFire"
+        );
     if (viewAnchors.itemInHandRendererOverlayRenderVa)
         installDetour(
             viewAnchors.itemInHandRendererOverlayRenderVa,
@@ -1571,6 +1621,8 @@ bool AndroidGameRuntime::shutdown() {
         mHookOwner->lrpGetFovWithoutGameplayHooked.store(false, std::memory_order_release);
         mHookOwner->playerIsScopingHooked.store(false, std::memory_order_release);
         mHookOwner->actorHasEffectHooked.store(false, std::memory_order_release);
+        mHookOwner->vanillaOffsetGetCameraPosHooked.store(false, std::memory_order_release);
+        mHookOwner->actorIsOnFireHooked.store(false, std::memory_order_release);
         mHookOwner->itemInHandRendererOverlayHooked.store(false, std::memory_order_release);
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);

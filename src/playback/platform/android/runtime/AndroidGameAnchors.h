@@ -620,6 +620,8 @@ struct AndroidGameAnchors {
     uintptr_t mapItemGetMapIdVa                 = 0;
     uintptr_t onScreenEffectRenderVa            = 0;
     uintptr_t itemInHandRendererOverlayRenderVa = 0;
+    uintptr_t vanillaOffsetGetCameraPosVa         = 0; // Optional: Vec3 (Actor*, float alpha)
+    uintptr_t actorIsOnFireVa                   = 0; // Optional: bool (Actor const*)
     uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)

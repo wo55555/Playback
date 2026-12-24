@@ -1,3 +1,4 @@
+#include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/anchors/ResolveInternal.h"
 
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
@@ -2895,6 +2896,79 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
         }
     }
     unique("itemInHandRendererOverlayRenderVa", overlayCands, anchors.itemInHandRendererOverlayRenderVa);
+    if (anchors.itemInHandRendererOverlayRenderVa) {
+        auto const [size, code, count] = img.getFuncInsns(anchors.itemInHandRendererOverlayRenderVa, 0x1000 / 4);
+        if (size == count * 4 && code && count > 0) {
+            if (anchors.actorGetDimensionBlockSourceVa) {
+                std::set<uintptr_t> cameraPosCands;
+                for (size_t i = 0; i < count; ++i) {
+                    if (!arm64decode::isBl(code[i])) continue;
+                    auto const pc   = anchors.itemInHandRendererOverlayRenderVa + i * 4;
+                    auto const call = decBBl(code[i], pc);
+                    if (!call || !call->isBl || img.resolveVeneer(call->target) != anchors.actorGetDimensionBlockSourceVa)
+                        continue;
+                    size_t const callEnd = std::min(count, i + 10u);
+                    for (size_t j = i + 1u; j < callEnd; ++j) {
+                        if (!arm64decode::isBl(code[j])) continue;
+                        auto const tgtBr = decBBl(code[j], anchors.itemInHandRendererOverlayRenderVa + j * 4);
+                        if (!tgtBr || !tgtBr->isBl) continue;
+                        uintptr_t const tgt = img.resolveVeneer(tgtBr->target);
+                        if (!img.isText(tgt) || !ctx.concreteEntry(tgt)) continue;
+                        bool         hasStp   = false;
+                        bool         hasStr   = false;
+                        size_t const storeEnd = std::min(count, j + 5u);
+                        for (size_t k = j + 1u; k < storeEnd; ++k) {
+                            if (arm64decode::isBl(code[k]) || decBrBlr(code[k])) break;
+                            // stp s0, s1, [sp, #imm7*4] (opc=00, V=1, L=0, Rt2=1, Rn=31, Rt=0)
+                            if ((code[k] & 0xFFC07FFFu) == 0x2D0007E0u) hasStp = true;
+                            if (auto const st = decStrSUimm(code[k]); st && st->rt == 2 && st->rn == 31) hasStr = true;
+                        }
+                        if (hasStp && hasStr) {
+                            cameraPosCands.insert(tgt);
+                            break;
+                        }
+                    }
+                }
+                unique("vanillaOffsetGetCameraPosVa", cameraPosCands, anchors.vanillaOffsetGetCameraPosVa);
+            }
+            if (anchors.vtableLocalPlayer && anchors.vtableRemotePlayer) {
+                constexpr uint32_t kOnFireComponentHash = 0x7e613ff3u;
+                auto const&        lpSlots              = ctx.getSlots("LocalPlayer");
+                auto const&        rpSlots              = ctx.getSlots("RemotePlayer");
+                std::set<uintptr_t> onFireCands;
+                std::set<int>       seenSlots;
+                auto const          readSlotFn = [&](uintptr_t vt, uintptr_t slotOff) -> uintptr_t {
+                    uintptr_t const addr = mc::stripTag(vt) + slotOff;
+                    if (addr < img.relroRange.start || addr > img.relroRange.end
+                        || img.relroRange.end - addr < sizeof(uint64_t)) {
+                        return 0;
+                    }
+                    return img.resolveVeneer(mc::stripTag(img.readRelroU64(addr)));
+                };
+                for (size_t i = 0; i < count; ++i) {
+                    auto const br = decBrBlr(code[i]);
+                    if (!br || !br->isBlr) continue;
+                    int const slot = virtualSlot(code, i);
+                    if (slot < 0 || !seenSlots.insert(slot).second) continue;
+                    if ((anchors.lpSlotCount > 0 && slot >= anchors.lpSlotCount)
+                        || (!lpSlots.empty() && static_cast<size_t>(slot) >= lpSlots.size())
+                        || (!rpSlots.empty() && static_cast<size_t>(slot) >= rpSlots.size())) {
+                        continue;
+                    }
+                    uintptr_t const slotOff = static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+                    uintptr_t const lpFn    = readSlotFn(anchors.vtableLocalPlayer, slotOff);
+                    uintptr_t const rpFn    = readSlotFn(anchors.vtableRemotePlayer, slotOff);
+                    if (!lpFn || lpFn != rpFn || !img.isText(lpFn) || !ctx.concreteEntry(lpFn)) continue;
+                    auto const [fnSize, fnCode, fnCount] = img.getFuncInsns(lpFn, 0x200u / 4);
+                    if (fnCode && fnCount > 0 && fnSize == fnCount * 4
+                        && hasImm32Insn(fnCode, fnCount, kOnFireComponentHash)) {
+                        onFireCands.insert(lpFn);
+                    }
+                }
+                unique("actorIsOnFireVa", onFireCands, anchors.actorIsOnFireVa);
+            }
+        }
+    }
     unique("levelRendererPlayerGetFovWithoutGameplayVa", fovFns, anchors.levelRendererPlayerGetFovWithoutGameplayVa);
     unique("fallFlyTicksAssureVa", fallFly.assure, anchors.fallFlyTicksAssureVa);
     unique("fallFlyTicksEmplaceRawVa", fallFly.emplace, anchors.fallFlyTicksEmplaceRawVa,

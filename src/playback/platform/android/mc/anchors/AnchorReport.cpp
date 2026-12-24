@@ -381,6 +381,8 @@ namespace {
     X(mapItemGetMapIdVa)                                                                                               \
     X(onScreenEffectRenderVa)                                                                                          \
     X(itemInHandRendererOverlayRenderVa)                                                                               \
+    X(vanillaOffsetGetCameraPosVa)                                                                                     \
+    X(actorIsOnFireVa)                                                                                                 \
     X(entityGetStatusFlagVa)                                                                                           \
     X(entitySetStatusFlagVa)                                                                                           \
     X(onGroundSetFlagVa)                                                                                               \
@@ -1307,6 +1309,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mapItemGetMapId\": " << formatRvaHex(mapItemGetMapIdVa, loadBias) << ",\n";
     os << "    \"onScreenEffectRender\": " << formatRvaHex(onScreenEffectRenderVa, loadBias) << ",\n";
     os << "    \"itemInHandRendererOverlayRender\": " << formatRvaHex(itemInHandRendererOverlayRenderVa, loadBias) << ",\n";
+    os << "    \"vanillaOffsetGetCameraPos\": " << formatRvaHex(vanillaOffsetGetCameraPosVa, loadBias) << ",\n";
+    os << "    \"actorIsOnFire\": " << formatRvaHex(actorIsOnFireVa, loadBias) << ",\n";
     os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
     os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
     os << "    \"onGroundSetFlag\": " << formatRvaHex(onGroundSetFlagVa, loadBias) << ",\n";

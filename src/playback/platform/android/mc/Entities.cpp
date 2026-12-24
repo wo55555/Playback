@@ -5,6 +5,7 @@
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
@@ -256,7 +257,7 @@ void syncFallFlyTicks(void* actor, AndroidGameAnchors const& a, bool snap) {
         || !isCodePtrInImage(a.fallFlyTicksEmplaceRawVa, a)) return;
     auto* context = actorContext(actor);
     if (!context) return;
-    constexpr int glidingFlag = 32; // Bedrock EntityDataFlagGliding
+    constexpr int glidingFlag = static_cast<int>(core::protocol::kActorFlagGliding);
     using GetFlag = bool (*)(EntityContext const*, int);
     bool const gliding = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa))(context, glidingFlag);
     constexpr auto hash = fnv1a32("FallFlyTicksComponent");
@@ -948,8 +949,8 @@ bool AndroidGameRuntime::HookOwner::isLocalPlayerActor(void* actor) {
 }
 
 namespace {
-constexpr int kInvisible = 7;
-constexpr int kHiddenWhenInvisible = 89;
+constexpr int kInvisible           = static_cast<int>(core::protocol::kActorFlagInvisible);
+constexpr int kHiddenWhenInvisible = static_cast<int>(core::protocol::kActorFlagHiddenWhenInvisible);
 } // namespace
 
 AndroidGameRuntime::ScopedHiddenSubjectFlags::ScopedHiddenSubjectFlags(AndroidGameRuntime& rt, void* ci) {

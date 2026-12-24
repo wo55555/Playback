@@ -1120,20 +1120,31 @@ struct AndroidGameRuntime::PackOwnership {
 };
 
 struct AndroidGameRuntime::HookOwner {
-    static void* resolveActiveFollowedSubjectActor();
-    static bool  isPlayerActorPointer(void* actor);
-    static bool  isLocalPlayerActor(void* actor);
-    static bool  playerIsScopingDetour(void* player);
-    static bool  actorHasEffectDetour(void* actor, int effectId);
-    static void  itemInHandRendererOverlayDetour(
+    struct OverlayVec3 {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+    };
+    static void*       resolveActiveFollowedSubjectActor();
+    static bool        isPlayerActorPointer(void* actor);
+    static bool        isLocalPlayerActor(void* actor);
+    static bool        playerIsScopingDetour(void* player);
+    static bool        actorHasEffectDetour(void* actor, int effectId);
+    static OverlayVec3 vanillaOffsetGetCameraPosDetour(void* actor, float alpha);
+    static bool        actorIsOnFireDetour(void* actor);
+    static void        itemInHandRendererOverlayDetour(
         void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
     );
 
     void*             origPlayerIsScoping{};
     void*             origActorHasEffect{};
+    void*             origVanillaOffsetGetCameraPos{};
+    void*             origActorIsOnFire{};
     void*             origItemInHandRendererOverlay{};
     std::atomic<bool> playerIsScopingHooked{false};
     std::atomic<bool> actorHasEffectHooked{false};
+    std::atomic<bool> vanillaOffsetGetCameraPosHooked{false};
+    std::atomic<bool> actorIsOnFireHooked{false};
     std::atomic<bool> itemInHandRendererOverlayHooked{false};
 
     static float selectFov(AndroidGameRuntime& runtime, float nativeFov);
@@ -1151,7 +1162,8 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
-    detail::HookHandle playerIsScopingHook, actorHasEffectHook, itemInHandRendererOverlayHook;
+    detail::HookHandle playerIsScopingHook, actorHasEffectHook, vanillaOffsetGetCameraPosHook, actorIsOnFireHook,
+        itemInHandRendererOverlayHook;
     detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;
