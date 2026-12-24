@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -2458,15 +2459,48 @@ bool hasAnimationConstant(uint32_t const* p, size_t n, uint32_t value) {
 
 using AnimationPair = std::pair<int32_t, int32_t>;
 
-std::set<AnimationPair> handClockOffsets(uint32_t const* p, size_t n) {
+std::set<AnimationPair>
+handClockOffsets(RuntimeImage const& img, uintptr_t fnBase, uint32_t const* p, size_t n) {
+    auto const isOneNano = [&](uintptr_t addr, bool allowText) noexcept {
+        if (!addr || !(img.isRodata(addr) || (allowText && img.isText(addr)))
+            || !img.isReadableAddr(addr, sizeof(double)))
+            return false;
+        uint64_t const bits = img.readRelroU64(addr);
+        double         val  = 0.0;
+        std::memcpy(&val, &bits, sizeof(val));
+        return std::abs(val - 1e-9) < 1e-15;
+    };
+
     std::set<AnimationPair> clocks;
     for (size_t i = 0; i < n; ++i) {
         auto const last = decLdrXUimm(p[i]);
         if (!last || last->rn != 19) continue;
         auto const begin = i - std::min<size_t>(i, 16);
-        auto const end = std::min(n, i + 40);
-        if (!hasAnimationConstant(p + begin, end - begin, 0x3b9aca00u)) continue;
-        bool stamped = false;
+        auto const end   = std::min(n, i + 40);
+        bool const hasIntConst = hasAnimationConstant(p + begin, end - begin, 0x3b9aca00u);
+        uint32_t   nanoRegMask = 0;
+        for (size_t m = begin; m < end; ++m) {
+            uint32_t const w  = p[m];
+            uintptr_t const pc = fnBase + m * 4u;
+            if ((w & 0xff000000u) == 0x5c000000u) { // ldr Dt, [pc + lit]
+                auto const addr = static_cast<uintptr_t>(
+                    static_cast<int64_t>(pc) + (signExt((w >> 5) & 0x7ffffu, 19) << 2)
+                );
+                if (isOneNano(addr, true)) nanoRegMask |= 1u << (w & 31u);
+            } else if (auto const adrp = decAdrp(w, pc)) {
+                for (size_t q = m + 1; q < end; ++q) {
+                    if (auto const ld = decLdrDUimm(p[q]); ld && ld->rn == adrp->rd) {
+                        if (isOneNano(adrp->page + static_cast<uintptr_t>(ld->off), false))
+                            nanoRegMask |= 1u << ld->rt;
+                    }
+                    if (overwritesReg(p[q], adrp->rd) || arm64decode::isBl(p[q]) || decBrBlr(p[q])
+                        || p[q] == kInsnRet)
+                        break;
+                }
+            }
+        }
+        if (!hasIntConst && nanoRegMask == 0u) continue;
+        bool    stamped     = false;
         int32_t accumulated = -1;
         for (size_t j = i + 1; j < end; ++j) {
             if (auto st = decStrXUimm(p[j]); st && st->rn == 19 && st->rt == 0 && st->off == last->off) stamped = true;
@@ -2474,9 +2508,16 @@ std::set<AnimationPair> handClockOffsets(uint32_t const* p, size_t n) {
             if (!elapsed || elapsed->rn != 19 || elapsed->off + 8 != last->off) continue;
             uint32_t sum = 32;
             for (size_t k = j + 1; k < end; ++k) {
-                if ((p[k] & 0xffe0fc00u) == 0x1e602800u // fadd Dd, Dn, Dm
-                    && (((p[k] >> 5) & 31u) == elapsed->rt || ((p[k] >> 16) & 31u) == elapsed->rt))
-                    sum = p[k] & 31u;
+                uint32_t const w = p[k];
+                if ((w & 0xffe0fc00u) == 0x1e602800u // fadd Dd, Dn, Dm
+                    && (((w >> 5) & 31u) == elapsed->rt || ((w >> 16) & 31u) == elapsed->rt)) {
+                    sum = w & 31u;
+                } else if ((w & 0xffe08000u) == 0x1f400000u // fmadd Dd, Dn, Dm, Da
+                           && ((w >> 10) & 31u) == elapsed->rt) {
+                    uint32_t const dn = (w >> 5) & 31u;
+                    uint32_t const dm = (w >> 16) & 31u;
+                    if (hasIntConst || ((nanoRegMask & ((1u << dn) | (1u << dm))) != 0u)) sum = w & 31u;
+                }
                 if (auto st = decStrDUimm(p[k]); st && st->rn == 19 && st->off == elapsed->off) {
                     if (st->rt == sum) accumulated = elapsed->off;
                     break;
@@ -2550,7 +2591,7 @@ void resolveItemInHandOffsets(ResolveContext& ctx) {
         return;
     }
     auto const [bytes, p, n] = ctx.img.getFuncInsns(out.itemInHandRendererTickVa, 512);
-    auto const clocks = handClockOffsets(p, n);
+    auto const clocks = handClockOffsets(ctx.img, out.itemInHandRendererTickVa, p, n);
     if (clocks.size() == 1) std::tie(out.itemInHandLastTimeOff, out.itemInHandElapsedOff) = *clocks.begin();
     else out.notes.push_back("ItemInHandRenderer clock: expected 1 pair, got " + std::to_string(clocks.size()));
     auto const heights = handHeightOffsets(p, n);
