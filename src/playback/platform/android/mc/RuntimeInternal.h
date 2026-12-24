@@ -286,8 +286,9 @@ using OnSubChunkLoadedFn =
     void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t subChunkOffset, bool isInitialLoad);
 using LevelChunkRecomputeHeightMapFn = void (*)(void* levelChunk, bool isClient);
 using GetRenderChunkCoordinatorFn    = AndroidGameRuntime::RawSharedPtr (*)(void* levelRenderer, int32_t dimId);
-using RenderChunkSetDirtyFn =
-    void (*)(void* coordinator, BlockPosData const* minPos, BlockPosData const* maxPos, bool flag3, bool flag4);
+using RenderChunkSetDirtyFn = void (*)(
+    void* coordinator, BlockPosData const* minPos, BlockPosData const* maxPos, bool flag3, bool flag4, bool flag5
+);
 using SubChunkSerializeFn                = void (*)(void const* subChunk, void* dataOutput, bool network);
 using SubChunkBoolFn                     = bool (*)(void const* subChunk);
 using LevelChunkSerializeBiomesFn        = void (*)(void const* levelChunk, void* dataOutput);

@@ -1,4 +1,5 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include <vector>
 
 namespace playback::game::world {
 using namespace internal;
@@ -350,7 +351,51 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
             pins.emplace(key, std::get<Pin>(pin));
         }
         if (pins.empty()) return okStatus();
-        return applied(rt.injectPacketOnGameThread(ids::SubChunkPacket, data), "applySubChunk");
+        auto const& a = rt.anchors();
+        auto const getState = [&](void* sub) -> int32_t {
+            if (isCodePtrInImage(a.subChunkStateGetVa, a))
+                return reinterpret_cast<int32_t (*)(void const*)>(mc::stripTag(a.subChunkStateGetVa))(sub);
+            return readField<int32_t>(sub, a.subChunkStateOff);
+        };
+        auto const setState = [&](void* sub, int32_t state) {
+            if (isCodePtrInImage(a.subChunkStateSetVa, a))
+                reinterpret_cast<void (*)(void*, int32_t)>(mc::stripTag(a.subChunkStateSetVa))(sub, state);
+            else
+                writeField<int32_t>(sub, a.subChunkStateOff, state);
+        };
+        std::vector<std::pair<void*, int32_t>> savedStates;
+        if (a.subChunkStateOff >= 0 && subChunkAccessReady(a) && columnStateReady(rt)) {
+            for (auto const& e : packet->entries) {
+                if (e.result != core::protocol::kSubChunkResultSuccess
+                    && e.result != core::protocol::kSubChunkResultSuccessAllAir)
+                    continue;
+                auto const x = int64_t(packet->originX) + e.dx;
+                auto const z = int64_t(packet->originZ) + e.dz;
+                auto* chunkPtr = static_cast<uint8_t*>(pins.at(ColumnKey{x, z})->sp.ptr);
+                if (!isSanePtr(chunkPtr)
+                    || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                        != a.levelChunkStateLoadedVal)
+                    continue;
+                auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(int64_t(packet->originY) + e.dy));
+                if (!sub) continue;
+                auto const state = getState(sub);
+                if (state != 0 && state != 7) continue;
+                bool seen = false;
+                for (auto const& [savedSub, _] : savedStates) {
+                    if (savedSub == sub) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) savedStates.emplace_back(sub, state);
+                setState(sub, 2);
+            }
+        }
+        bool const ok = rt.injectPacketOnGameThread(ids::SubChunkPacket, data);
+        if (!ok) {
+            for (auto const& [sub, prevState] : savedStates) setState(sub, prevState);
+        }
+        return applied(ok, "applySubChunk");
     });
 }
 Status AndroidWorldTerrainDriver::notifySubChunkLoaded(WorldGuard g, ColumnKey k, std::int8_t y) {

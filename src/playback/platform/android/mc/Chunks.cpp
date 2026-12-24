@@ -101,7 +101,7 @@ bool AndroidGameRuntime::notifySubChunkRequestManager(int32_t dim, int32_t x, in
         source,
         chunk.sp.ptr,
         sy,
-        false
+        true
     );
     return true;
 }
@@ -120,7 +120,7 @@ bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
     if (!isSanePtr(chunk.sp.ptr)) return false;
     reinterpret_cast<LevelChunkRecomputeHeightMapFn>(mc::stripTag(a.levelChunkRecomputeHeightMapVa))(
         chunk.sp.ptr,
-        true
+        false
     );
     void* const renderer = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelRendererVa))(ci);
     if (!isSanePtr(renderer)) return false;
@@ -132,14 +132,15 @@ bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
     };
     if (!isSanePtr(coordinator.sp.ptr)) return false;
     auto const [minY, maxY] = readDimensionHeightRange(dim);
-    if (maxY < minY) return false;
+    if (maxY <= minY) return false;
     BlockPosData const lo{x * 16, minY, z * 16};
-    BlockPosData const hi{lo.x + 15, maxY, lo.z + 15};
+    BlockPosData const hi{lo.x + 15, maxY - 1, lo.z + 15};
     reinterpret_cast<RenderChunkSetDirtyFn>(mc::stripTag(a.renderChunkCoordinatorSetDirtyVa))(
         coordinator.sp.ptr,
         &lo,
         &hi,
-        false,
+        true,
+        true,
         false
     );
     return true;
