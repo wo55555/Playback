@@ -764,13 +764,13 @@ struct ScopedPortalTimes {
     uint32_t savedCurrent{};
     uint32_t savedPrevious{};
 
-    ScopedPortalTimes(void* player, void* subject, AndroidGameAnchors const& a)
+    ScopedPortalTimes(void* player, AndroidGameAnchors const& a)
     : local(player), current(a.playerPortalEffectTimeOff), previous(a.playerOPortalEffectTimeOff) {
         if (current < 0 || previous < 0) return;
         savedCurrent  = readField<uint32_t>(local, current);
         savedPrevious = readField<uint32_t>(local, previous);
-        writeField(local, current, readField<uint32_t>(subject, current));
-        writeField(local, previous, readField<uint32_t>(subject, previous));
+        writeField(local, current, uint32_t{0});
+        writeField(local, previous, uint32_t{0});
     }
 
     ~ScopedPortalTimes() {
@@ -815,11 +815,10 @@ void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
     auto* subject = isLocalPlayerActor(actor) ? resolveActiveFollowedSubjectActor() : nullptr;
     if (!subject || subject == actor) return orig(self, screenCtx, arg2, actor, arg4, alpha);
 
+    // Keep the overlay on the observer (PC ce3e9856d1). Reading LocalPlayer-only portal offsets
+    // on a RemotePlayer, directly or via orig, can read out of bounds and turn the whole screen purple.
     ScopedOverlayActors scope(actor, subject);
-    if (!isPlayerActorPointer(subject)) return orig(self, screenCtx, arg2, actor, arg4, alpha);
-    ScopedPortalTimes portal(actor, subject, rt.mDetourAnchors);
-    if (core::replay::shouldRenderFireOverlay(true, true) || core::replay::shouldRenderSuffocationOverlay(true, true))
-        actor = subject;
+    ScopedPortalTimes portal(actor, rt.mDetourAnchors);
     orig(self, screenCtx, arg2, actor, arg4, alpha);
 }
 
