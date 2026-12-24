@@ -1008,6 +1008,17 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
+    auto const touchVisible = mDetourAnchors.hudTouchControlsVisibleVa;
+    if (touchVisible && (!isCodePtrInImage(touchVisible, mDetourAnchors)
+                         || !mHookOwner->hudTouchControlsVisibleHook.install(
+                             reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(touchVisible)),
+                             hookEntry<&hudTouchControlsVisibleDetour>(),
+                             &mOrigHudTouchControlsVisible,
+                             pl::memory::HookPriority::Normal
+                         ))) {
+        playback::log::warn(game::activeContext(), "AndroidGameRuntime: failed to hook HUD touch controls visibility");
+    }
+
     if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {
         if (mHookOwner->scHandleEventHook.install(
                 reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.scHandleEventVa)),
@@ -1498,6 +1509,7 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigSmscTick);
             clearOrigPtr(mOrigCreatePacket);
             clearOrigPtr(mOrigOptionsGetHideHud);
+            clearOrigPtr(mOrigHudTouchControlsVisible);
             clearOrigPtr(mOrigScHandleEvent);
             clearOrigPtr(mOrigScBind4);
             clearOrigPtr(mOrigHscTick);

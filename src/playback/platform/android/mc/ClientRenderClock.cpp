@@ -646,6 +646,7 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             ScopedEntityRenderPose
                 entityPoseScope(*this, ci, samples.entityTime, samples.worldPaused, entityPoseSampler);
             ScopedObserverRenderPose observerPoseScope(*this, ci, renderCameraPose);
+            ScopedHiddenSubjectFlags hiddenSubjectScope(*this, ci);
             bool const captureProjection = active && onGame && mCameraRenderEnabled.load(std::memory_order_acquire);
             if (captureProjection) {
                 // Only a projection published during this scene can enter the submission queue.

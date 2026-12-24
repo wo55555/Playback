@@ -426,6 +426,7 @@ struct AndroidGameAnchors {
     int32_t   optIdHideHud                        = -1;
     int       optionsGetHideHudSlot               = -1;
     uintptr_t optionsGetHideHudVa                 = 0;
+    uintptr_t hudTouchControlsVisibleVa           = 0; // Optional: 1=visible, 0=hidden.
     int       optionsSetHideHudSlot               = -1;
     uintptr_t optionsSetHideHudVa                 = 0;
 
@@ -600,6 +601,8 @@ struct AndroidGameAnchors {
     uintptr_t actorRenderDispatcherRender6Va = 0;
     uintptr_t actorRenderDispatcherRender5Va = 0;
     uintptr_t actorRenderDispatcherRender3Va = 0;
+    uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
+    uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t actorGetSpatialNetworkDataVa   = 0;
     int32_t   actorSpatialNetworkDataOff     = -1;
     int32_t   actorCategoriesOff             = -1;

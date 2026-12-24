@@ -467,7 +467,7 @@ public:
     void                clearEntityVisibility();
     void                setExportSubjectProvider(std::function<std::optional<int64_t>()> provider);
     void                setExportSubjectHidden(bool hidden);
-    void                setFollowedSubjectHidden(int64_t uniqueId, uint64_t runtimeId);
+    void                setFollowedSubjectHidden(int64_t uniqueId, uint64_t runtimeId, bool exportingNow = false);
     [[nodiscard]] bool  areReplayParticlesHidden() const noexcept;
     [[nodiscard]] void* getActorSpatialNetworkData(void const* actor) const noexcept;
 
@@ -548,6 +548,7 @@ public:
     RawSharedPtr onCreatePacket(int packetId);
     void         onProxyHandle(void const* dispatcher, void const* netId, void* callback, RawSharedPtr* pktSp);
     bool         onOptionsGetHideHud(void* self);
+    bool         onHudTouchControlsVisible(void* self);
     uint32_t     onScreenControllerHandleEvent(void* ctrl, void* screenEvent);
     bool         onScreenControllerBind4(
                 void*       ctrl,
@@ -750,6 +751,23 @@ private:
     bool               installContainerKeepOpenLocked();
     void               releaseContainerKeepOpenLocked();
     [[nodiscard]] bool isActorFilteredOut(void const* actor) const noexcept;
+    struct HiddenIdentity {
+        int64_t  uniqueId{};
+        uint64_t runtimeId{};
+    };
+    [[nodiscard]] HiddenIdentity hiddenSubject() const noexcept;
+    [[nodiscard]] void* findActorByHiddenIdentity(void* ci, HiddenIdentity id);
+    struct ScopedHiddenSubjectFlags {
+        ScopedHiddenSubjectFlags(AndroidGameRuntime& rt, void* ci);
+        ~ScopedHiddenSubjectFlags();
+        ScopedHiddenSubjectFlags(ScopedHiddenSubjectFlags const&) = delete;
+        ScopedHiddenSubjectFlags& operator=(ScopedHiddenSubjectFlags const&) = delete;
+
+        void* context{};
+        void (*setFlag)(void*, int, bool){};
+        bool invisible{};
+        bool hiddenWhenInvisible{};
+    };
     [[nodiscard]] bool isSpectatorPlayer(uintptr_t actorAddr) const noexcept;
     [[nodiscard]] bool
          applyWorldResourcePacksOnGameThread(std::string_view worldPath, bool refreshPacks) const noexcept;
@@ -809,6 +827,7 @@ private:
     void*                                   mOrigSmscTick{nullptr};
     void*                                   mOrigCreatePacket{nullptr};
     void*                                   mOrigOptionsGetHideHud{nullptr};
+    void*                                   mOrigHudTouchControlsVisible{nullptr};
     void*                                   mOrigScHandleEvent{nullptr};
     void*                                   mOrigScBind4{nullptr};
     void*                                   mOrigHscTick{nullptr};
@@ -1097,6 +1116,8 @@ private:
     void*                                   mOrigActorRenderDispatcherRender3{nullptr};
     mutable std::shared_mutex               mEntityVisibilityMutex;
     std::function<std::optional<int64_t>()> mExportSubjectProvider;
+    uint64_t                                mExportSubjectRevision{};
+    bool                                    mExportPresentationActive{};
     std::atomic<int64_t>                    mExportHiddenUniqueId{0};
     std::atomic<uint64_t>                   mExportHiddenRuntimeId{0};
     std::atomic<int64_t>                    mFollowedHiddenUniqueId{0};

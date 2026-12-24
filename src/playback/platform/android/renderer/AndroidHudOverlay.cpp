@@ -346,8 +346,14 @@ NativeUiCallbacks makeHudCallbacks() {
         .onRecordFinish = [] { submit(Action::Finish); },
         .onRecordCancel = [] { submit(Action::Cancel); },
         .querySnapshot = [] {
-            std::lock_guard lock(hudMutex);
-            return published.native;
+            NativeUiSnapshot snapshot;
+            {
+                std::lock_guard lock(hudMutex);
+                snapshot = published.native;
+            }
+            snapshot.touchMovementHidden |=
+                exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+            return snapshot;
         },
     };
 }

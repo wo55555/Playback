@@ -296,6 +296,7 @@ namespace {
     X(optionsSetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetHideHudVa)                                                                                             \
+    X(hudTouchControlsVisibleVa)                                                                                       \
     X(optionsSetHideHudVa)                                                                                             \
     X(vtableMinecraftScreenController)                                                                                 \
     X(vtableStartMenuScreenController)                                                                                 \
@@ -371,6 +372,8 @@ namespace {
     X(actorRenderDispatcherRender6Va)                                                                                  \
     X(actorRenderDispatcherRender5Va)                                                                                  \
     X(actorRenderDispatcherRender3Va)                                                                                  \
+    X(entityGetStatusFlagVa)                                                                                           \
+    X(entitySetStatusFlagVa)                                                                                           \
     X(actorGetSpatialNetworkDataVa)                                                                                    \
     X(subChunkResetLightsVa)                                                                                           \
     X(subChunkResetVa)                                                                                                 \
@@ -1188,6 +1191,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgGetServerInstance\": " << formatRvaHex(mgGetServerInstanceVa, loadBias) << ",\n";
     os << "    \"mgIsInServer\": " << formatRvaHex(mgIsInServerVa, loadBias) << ",\n";
     os << "    \"optionsGetHideHud\": " << formatRvaHex(optionsGetHideHudVa, loadBias) << ",\n";
+    os << "    \"hudTouchControlsVisible\": " << formatRvaHex(hudTouchControlsVisibleVa, loadBias) << ",\n";
     os << "    \"optionsSetHideHud\": " << formatRvaHex(optionsSetHideHudVa, loadBias) << ",\n";
     os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
     os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
@@ -1252,6 +1256,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRenderDispatcherRender6\": " << formatRvaHex(actorRenderDispatcherRender6Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender5\": " << formatRvaHex(actorRenderDispatcherRender5Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";
+    os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
+    os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
     os << "    \"actorGetSpatialNetworkData\": " << formatRvaHex(actorGetSpatialNetworkDataVa, loadBias) << ",\n";
     os << "    \"subChunkResetLights\": " << formatRvaHex(subChunkResetLightsVa, loadBias) << ",\n";
     os << "    \"subChunkReset\": " << formatRvaHex(subChunkResetVa, loadBias) << ",\n";

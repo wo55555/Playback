@@ -2213,15 +2213,78 @@ void collectItemLayout(uint32_t const* p, size_t n, size_t start, std::set<ItemL
     }
 }
 
-void resolveItemInUse(ResolveContext& ctx) {
+void resolveHudTouchControls(ResolveContext& ctx, Addresses const& elementArgs) {
+    auto const& img = ctx.img;
+    std::set<uintptr_t> callers;
+    for (auto arg : elementArgs) {
+        // Follow mov w1, #3 to its first call and match isHudElementVisible at the BL target.
+        auto const [p, n] = img.getInsns(arg, 9);
+        for (size_t i = 1; i < n; ++i) {
+            auto const pc = arg + i * 4;
+            if (auto br = decBBl(p[i], pc)) {
+                if (!br->isBl) break;
+                auto const [body, count] = img.getInsns(br->target, 5);
+                if (count != 5 || body[0] != 0x8b21c808u || (body[1] & 0xffc003ffu) != 0xb9400108u
+                    || body[2] != 0x7100011fu || body[3] != 0x1a9f07e0u || body[4] != kInsnRet)
+                    break;
+                auto const [fn, end] = img.funcBounds(pc);
+                if (fn > arg || end <= pc || callers.count(fn)) break;
+                auto const [code, length] = img.getInsns(fn, (end - fn) / 4);
+                if (hasImm32Insn(code, length, 0xdeadc0deu)) {
+                    callers.insert(fn);
+                    break;
+                }
+                for (size_t j = 0; j < length; ++j) {
+                    if (auto call = decBrBlr(code[j]); call && call->isBlr && virtualSlot(code, j) >= 0) {
+                        callers.insert(fn);
+                        break;
+                    }
+                }
+                break;
+            }
+            if (p[i] == kInsnRet || decBrBlr(p[i]) || overwritesReg(p[i], 1)) break;
+        }
+    }
+    if (callers.size() == 1) ctx.out.hudTouchControlsVisibleVa = *callers.begin();
+    else ctx.out.notes.push_back("HUD touch controls: expected 1 caller, got " + std::to_string(callers.size()));
+}
+
+void resolveEntityStatusFlags(ResolveContext& ctx, std::set<uintptr_t> const& targets) {
+    constexpr uint32_t kActorDataFlagComponent = 0xc67426f3u;
+    constexpr uint32_t kActorDataDirtyFlagsComponent = 0xc131f6a8u;
+    auto const& img = ctx.img;
+    Addresses getters, setters;
+    for (auto fn : targets) {
+        // Require a known entry and the entire body: truncation could hide the setter's dirty flag hash.
+        if (!std::binary_search(img.ehStarts.begin(), img.ehStarts.end(), fn)) continue;
+        auto const [bytes, code, count] = img.getFuncInsns(fn, 512);
+        if (count < 4 || bytes != count * 4 || !hasImm32Insn(code, count, kActorDataFlagComponent)) continue;
+        auto& matches = hasImm32Insn(code, count, kActorDataDirtyFlagsComponent) ? setters : getters;
+        matches.push_back(fn);
+    }
+    auto& out = ctx.out;
+    if (getters.size() == 1) out.entityGetStatusFlagVa = getters.front();
+    else out.notes.push_back("Entity getStatusFlag: expected 1 candidate, got " + std::to_string(getters.size()));
+    if (setters.size() == 1) out.entitySetStatusFlagVa = setters.front();
+    else out.notes.push_back("Entity setStatusFlag: expected 1 candidate, got " + std::to_string(setters.size()));
+}
+
+void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
     auto const range = img.textRange;
-    if (!range.start || range.start >= range.end) return;
-    auto const [p, n] = img.getInsns(range.start, (range.end - range.start) / 4);
+    auto const words = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
+    auto const [p, n] = img.getInsns(range.start, words);
+    Addresses elementArgs;
+    std::set<uintptr_t> contextTargets;
     std::set<ItemLayout> layouts;
     bool lookup = false;
     for (size_t i = 0; i < n; ++i) {
+        if (p[i] == 0x52800061u) elementArgs.push_back(range.start + i * 4); // mov w1, #3
+        if (p[i] == 0x91002000u && i + 1 < n) { // add x0, x0, #8; b <EntityContext helper>
+            auto const br = decBBl(p[i + 1], range.start + (i + 1) * 4);
+            if (br && !br->isBl && img.isText(br->target)) contextTargets.insert(br->target);
+        }
         if ((p[i] & 0xffffffe0u) != (0x52800000u | ((hash & 0xffffu) << 5)) || !loadsHash(p, n, i, hash)) continue;
         auto const pc = range.start + i * 4;
         auto const [fn, end] = img.funcBounds(pc);
@@ -2236,6 +2299,8 @@ void resolveItemInUse(ResolveContext& ctx) {
         lookup = true;
         collectItemLayout(p, limit, i, layouts);
     }
+    resolveHudTouchControls(ctx, elementArgs);
+    resolveEntityStatusFlags(ctx, contextTargets);
     if (!lookup) return;
     ctx.out.itemInUseTypeHash = hash;
     constexpr std::string_view storage = "N4entt13basic_storageI18ItemInUseComponent";
@@ -2586,7 +2651,7 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
     resolveObserverSkin(ctx, references(skin), observerHandler(ctx, "Dispatcher_PlayerSkinPacket"));
     resolveInventory(ctx, observerHandler(ctx, "Dispatcher_PlayerHotbarPacket"), ctx.getSlots("Inventory"));
     resolveGameType(ctx, observerHandler(ctx, "Dispatcher_SetPlayerGameTypePacket"));
-    resolveItemInUse(ctx);
+    resolveItemInUseAndVisibility(ctx);
 }
 
 } // namespace

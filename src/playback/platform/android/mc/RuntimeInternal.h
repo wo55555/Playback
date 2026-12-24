@@ -36,6 +36,7 @@ namespace playback::platform::android::detail {
 
 inline std::atomic<int32_t> mLevelDefaultGameType{0};
 inline std::atomic<int32_t> mReplayDefaultGameType{0};
+inline thread_local bool mInFirstPersonHandPass{};
 
 inline int32_t levelDefaultGameType() noexcept { return mLevelDefaultGameType.load(std::memory_order_acquire); }
 inline void setLevelDefaultGameType(int32_t gameType) noexcept {
@@ -834,6 +835,7 @@ constexpr uint32_t fnv1a32(std::string_view s) noexcept {
 }
 
 bool optionsGetHideHudDetour(void* self);
+bool hudTouchControlsVisibleDetour(void* self);
 
 uint32_t screenControllerHandleEventDetour(void* ctrl, void* screenEvent);
 
@@ -1118,6 +1120,7 @@ struct AndroidGameRuntime::HookOwner {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
+    detail::HookHandle hudTouchControlsVisibleHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle particleRenderHooks[3];

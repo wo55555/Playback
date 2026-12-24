@@ -1,6 +1,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
@@ -838,8 +839,7 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
     auto orig = reinterpret_cast<decltype(&renderHandsDetour)>(loadOrigPtr(handRenderOriginal));
     if (!orig) return nullptr;
     auto& rt = runtime();
-    static thread_local bool rendering{};
-    if (rendering || !presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
+    if (mInFirstPersonHandPass || !presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
         || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(screen) || !isSanePtr(context)
         || !isSanePtr(player)) return orig(screen, context, player);
     auto& c = activeContext();
@@ -849,8 +849,8 @@ void* renderHandsDetour(void* screen, void* context, void* player) {
         || player != localPlayer(c, a) || *c.presentationGuard != currentGuard(c)) return orig(screen, context, player);
     if (presentationHooks.mHideFirstPersonHands) return nullptr;
     struct RenderGuard {
-        RenderGuard() { rendering = true; }
-        ~RenderGuard() { rendering = false; }
+        RenderGuard() { mInFirstPersonHandPass = true; }
+        ~RenderGuard() { mInFirstPersonHandPass = false; }
     } guard;
     auto fail = [pass = c.presentation.subjectHandPass(*c.presentationGuard)](char const* reason) -> void* {
         auto& baseline      = nativeBaseline();
@@ -1494,9 +1494,12 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             saved.perspective.reset();
         }
         rt.setEntityVisibility(std::move(visibility));
+        bool const exportingNow = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+        bool const hideSubject  = v.hideSubject && !camera.thirdPerson;
         rt.setFollowedSubjectHidden(
-            v.hideSubject ? o.subjectActorId.value_or(0) : 0,
-            v.hideSubject ? o.followedRuntimeId : 0
+            hideSubject ? o.subjectActorId.value_or(0) : 0,
+            hideSubject ? o.followedRuntimeId : 0,
+            exportingNow
         );
         visuals::setHudHiddenForExport(v.hideHud);
         rt.setForceHideHud(visuals::isWholeHudHiddenNow() || c.baselineHud);

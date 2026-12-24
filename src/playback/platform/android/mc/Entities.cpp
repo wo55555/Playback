@@ -7,6 +7,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
@@ -706,19 +707,36 @@ bool AndroidGameRuntime::isSubjectHidingInstalled() const noexcept { return isEn
 void AndroidGameRuntime::setExportSubjectProvider(std::function<std::optional<int64_t>()> provider) {
     std::unique_lock lock(mEntityVisibilityMutex);
     mExportSubjectProvider = std::move(provider);
+    ++mExportSubjectRevision;
+    if (mExportPresentationActive) return;
     mExportHiddenRuntimeId.store(0, std::memory_order_release);
     mExportHiddenUniqueId.store(0, std::memory_order_release);
 }
 
-void AndroidGameRuntime::setFollowedSubjectHidden(int64_t uniqueId, uint64_t runtimeId) {
+void AndroidGameRuntime::setFollowedSubjectHidden(int64_t uniqueId, uint64_t runtimeId, bool exportingNow) {
+    // Publish a single shot under the same lock used by dispatcher and scene readers.
+    std::unique_lock lock(mEntityVisibilityMutex);
+    ++mExportSubjectRevision;
+    mExportPresentationActive = exportingNow;
+    mExportHiddenRuntimeId.store(exportingNow ? runtimeId : 0, std::memory_order_release);
+    mExportHiddenUniqueId.store(exportingNow ? uniqueId : 0, std::memory_order_release);
     mFollowedHiddenRuntimeId.store(runtimeId, std::memory_order_release);
     mFollowedHiddenUniqueId.store(uniqueId, std::memory_order_release);
 }
 
 void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
     std::function<std::optional<int64_t>()> provider;
-    if (hidden && isSubjectHidingInstalled()) {
-        std::shared_lock lock(mEntityVisibilityMutex);
+    uint64_t revision;
+    {
+        std::unique_lock lock(mEntityVisibilityMutex);
+        if (hidden && mExportPresentationActive) return;
+        revision = ++mExportSubjectRevision;
+        if (!hidden || !isSubjectHidingInstalled()) {
+            mExportPresentationActive = false;
+            mExportHiddenRuntimeId.store(0, std::memory_order_release);
+            mExportHiddenUniqueId.store(0, std::memory_order_release);
+            return;
+        }
         provider = mExportSubjectProvider;
     }
     // Never call into the session under a render lock. A shot may change on consecutive hidden frames.
@@ -726,7 +744,8 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
     bool const recorded = id == core::protocol::kRecordedPlayerUniqueId;
     {
         std::unique_lock lock(mEntityVisibilityMutex);
-        if (!hidden || !id || !mExportSubjectProvider || !isSubjectHidingInstalled()) {
+        if (revision != mExportSubjectRevision) return;
+        if (!id || !mExportSubjectProvider || !isSubjectHidingInstalled()) {
             mExportHiddenRuntimeId.store(0, std::memory_order_release);
             mExportHiddenUniqueId.store(0, std::memory_order_release);
             return;
@@ -741,7 +760,7 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
 
     // Session IDs are unique IDs, not runtime IDs. Keep the unique ID usable for the very first
     // render while a request from the render thread is waiting for the next client update.
-    auto resolve = [this, id](void*) {
+    auto resolve = [this, id, revision](void*) {
         if (!isSubjectHidingInstalled() || mExportHiddenUniqueId.load() != id) return;
         auto* const level = mClientLevel.load(std::memory_order_acquire);
         if (!isSanePtr(level)) return;
@@ -753,11 +772,95 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
         if (!isSanePtr(actor)) return;
         auto const       runtimeId = readComponent<uint64_t>(mc::stripTag(actor), kRuntimeIdComponentId);
         std::unique_lock lock(mEntityVisibilityMutex);
-        if (isSubjectHidingInstalled() && mExportHiddenUniqueId.load() == id)
+        if (revision == mExportSubjectRevision && isSubjectHidingInstalled() && mExportHiddenUniqueId.load() == id)
             mExportHiddenRuntimeId.store(runtimeId.value_or(0));
     };
     if (isOnGameThread()) resolve(nullptr);
     else enqueueGameTask(std::move(resolve));
+}
+
+AndroidGameRuntime::HiddenIdentity AndroidGameRuntime::hiddenSubject() const noexcept {
+    if (mInFirstPersonHandPass) return {};
+    std::shared_lock lock(mEntityVisibilityMutex);
+    if (mExportPresentationActive || mExportHiddenUniqueId.load() || mExportHiddenRuntimeId.load())
+        return {mExportHiddenUniqueId.load(), mExportHiddenRuntimeId.load()};
+    return {mFollowedHiddenUniqueId.load(), mFollowedHiddenRuntimeId.load()};
+}
+
+void* AndroidGameRuntime::findActorByHiddenIdentity(void* ci, HiddenIdentity id) {
+    auto const& a = mDetourAnchors;
+    auto* level = clientLevel(ci, a);
+    if (!level || !isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return nullptr;
+    auto* local = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+    if (!isSanePtr(local)) return nullptr;
+    auto const dimension = readLocalDimensionId();
+    auto matches = [&](uintptr_t addr, ActorTransform const& t) {
+        if (!t.alive || addr == mc::stripTag(local) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return false;
+        return (id.uniqueId && readComponent<int64_t>(addr, kActorUniqueIdComponentId) == id.uniqueId)
+            || (id.runtimeId && readComponent<uint64_t>(addr, kRuntimeIdComponentId) == id.runtimeId);
+    };
+    auto check = [&](void* actor) {
+        ActorTransform t;
+        return liveTransform(actor, a, dimension, t) && matches(mc::stripTag(actor), t);
+    };
+    if (id.uniqueId) {
+        auto const fn = resolveInstanceVtableFn(level, a.levelFetchEntitySlot, a.levelFetchEntityVa, a);
+        if (fn) {
+            using Fetch = void* (*)(void*, int64_t, bool);
+            auto* actor = reinterpret_cast<Fetch>(fn)(level, id.uniqueId, false);
+            if (check(actor)) return actor;
+        }
+    }
+    if (id.runtimeId && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)) {
+        using GetRuntime = void* (*)(void*, uint64_t, bool);
+        auto* actor = reinterpret_cast<GetRuntime>(mc::stripTag(a.levelGetRuntimeEntityVa))(level, id.runtimeId, false);
+        if (check(actor)) return actor;
+    }
+    void* found{};
+    visitActorTransforms(level, a, mcDeleteFn(), dimension, [&](void* actor, uintptr_t addr, ActorTransform const& t) {
+        if (!matches(addr, t)) return true;
+        found = actor;
+        return false;
+    });
+    return found;
+}
+
+namespace {
+constexpr int kInvisible = 7;
+constexpr int kHiddenWhenInvisible = 89;
+} // namespace
+
+AndroidGameRuntime::ScopedHiddenSubjectFlags::ScopedHiddenSubjectFlags(AndroidGameRuntime& rt, void* ci) {
+    if (mInFirstPersonHandPass || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()) return;
+    if (!exporting::isExportActivityActive() && !exporting::isOfflineRenderActivityActive()) {
+        std::unique_lock lock(rt.mEntityVisibilityMutex);
+        if (rt.mExportPresentationActive) {
+            ++rt.mExportSubjectRevision;
+            rt.mExportPresentationActive = false;
+            rt.mExportHiddenUniqueId.store(0, std::memory_order_release);
+            rt.mExportHiddenRuntimeId.store(0, std::memory_order_release);
+        }
+    }
+    auto const& a = rt.mDetourAnchors;
+    if (!isCodePtrInImage(a.entityGetStatusFlagVa, a) || !isCodePtrInImage(a.entitySetStatusFlagVa, a)) return;
+    auto const id = rt.hiddenSubject();
+    if (!id.uniqueId && !id.runtimeId) return;
+    auto* actor = rt.findActorByHiddenIdentity(ci, id);
+    if (!actor || rt.isStopping()) return;
+    using GetFlag = bool (*)(void const*, int);
+    auto getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
+    setFlag = reinterpret_cast<decltype(setFlag)>(mc::stripTag(a.entitySetStatusFlagVa));
+    context = static_cast<std::byte*>(actor) + 8;
+    invisible = getFlag(context, kInvisible);
+    hiddenWhenInvisible = getFlag(context, kHiddenWhenInvisible);
+    setFlag(context, kInvisible, true);
+    setFlag(context, kHiddenWhenInvisible, true);
+}
+
+AndroidGameRuntime::ScopedHiddenSubjectFlags::~ScopedHiddenSubjectFlags() {
+    if (!context) return;
+    setFlag(context, kHiddenWhenInvisible, hiddenWhenInvisible);
+    setFlag(context, kInvisible, invisible);
 }
 
 void AndroidGameRuntime::setEntityVisibility(core::replay::EntityVisibilityState state) {
@@ -815,17 +918,13 @@ bool AndroidGameRuntime::isSpectatorPlayer(uintptr_t actorAddr) const noexcept {
 
 bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
     if (!isSanePtr(actor)) return false;
-    int64_t const  exportUid  = mExportHiddenUniqueId.load(std::memory_order_acquire);
-    uint64_t const exportRid  = mExportHiddenRuntimeId.load(std::memory_order_acquire);
-    int64_t const  followUid  = mFollowedHiddenUniqueId.load(std::memory_order_acquire);
-    uint64_t const followRid  = mFollowedHiddenRuntimeId.load(std::memory_order_acquire);
-    bool const     exportHide = exportUid != 0 || exportRid != 0;
-    bool const     followHide = followUid != 0 || followRid != 0;
-    if (!exportHide && !followHide && !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+    auto const subject = hiddenSubject();
+    bool const hideSubjects = (subject.uniqueId || subject.runtimeId) && isSubjectHidingInstalled();
+    if (!hideSubjects && !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
         return false;
     }
     bool const hudActive = visuals::isReplayHudContextActive();
-    if (!exportHide && !followHide && !hudActive) {
+    if (!hideSubjects && !hudActive) {
         return false;
     }
 
@@ -845,15 +944,14 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
             || (mDetourAnchors.vtablePlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtablePlayer)));
 
     std::optional<int64_t> uniqueId;
-    bool const             hideSubjects = (exportHide || followHide) && isSubjectHidingInstalled();
-    if (hideSubjects && (exportRid || followRid)) {
+    if (hideSubjects && subject.runtimeId) {
         auto const runtimeId = readComponent<uint64_t>(actorAddr, kRuntimeIdComponentId);
-        if ((exportRid && runtimeId == exportRid) || (followRid && runtimeId == followRid)) return true;
+        if (runtimeId == subject.runtimeId) return true;
     }
-    bool const probedUniqueId = hideSubjects && (exportUid || followUid);
+    bool const probedUniqueId = hideSubjects && subject.uniqueId;
     if (probedUniqueId) {
         uniqueId = readComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
-        if ((exportUid && uniqueId == exportUid) || (followUid && uniqueId == followUid)) return true;
+        if (uniqueId == subject.uniqueId) return true;
     }
     if (!hudActive || !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
         return false;

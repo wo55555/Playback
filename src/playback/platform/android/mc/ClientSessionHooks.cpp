@@ -3,6 +3,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/ui/RecordingHudModel.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
@@ -30,6 +31,26 @@
 namespace playback::platform::android {
 
 using namespace detail;
+
+bool detail::hudTouchControlsVisibleDetour(void* self) {
+    return AndroidGameRuntime::instance().onHudTouchControlsVisible(self);
+}
+
+bool AndroidGameRuntime::onHudTouchControlsVisible(void* self) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    if (!isStopping()) {
+        bool const exportingNow = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+        if (exportingNow) return false;
+        std::function<NativeUiSnapshot()> query;
+        {
+            std::lock_guard lock(mNativeUiCallbacksMutex);
+            query = mNativeUiCallbacks.querySnapshot;
+        }
+        if (query && query().touchMovementHidden && !isStopping()) return false;
+    }
+    auto orig = reinterpret_cast<decltype(&hudTouchControlsVisibleDetour)>(loadOrigPtr(mOrigHudTouchControlsVisible));
+    return orig && orig(self);
+}
 
 namespace {
 // Protected by mDimensionMutex. Keep the token after callback delivery so a subsequent
