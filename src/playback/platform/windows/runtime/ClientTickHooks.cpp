@@ -1,6 +1,7 @@
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
+#include "playback/core/replay/OfflineTickGate.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
@@ -92,8 +93,9 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
             tOfflineRealTick = true;
             for (int index = 0; index < owed; ++index) {
                 // The held item's sway runs on a timer each of those ticks moves by the real time since the last.
-                if (auto* const hand = self.getItemInHandRenderer()) {
-                    hand->mLastTime = std::chrono::steady_clock::now() - std::chrono::milliseconds{50};
+                if (auto* const hand = self.getItemInHandRenderer();
+                    hand && core::runtime::shouldStepOfflineHandClock(tOfflineRealTick)) {
+                    hand->mLastTime = core::runtime::offlineHandClockLastTime(std::chrono::steady_clock::now());
                 }
                 target->$onTick(index, owed);
             }

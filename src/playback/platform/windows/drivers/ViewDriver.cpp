@@ -30,6 +30,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/Context.h"
