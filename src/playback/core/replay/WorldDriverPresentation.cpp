@@ -103,17 +103,19 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
         auto const& view = refreshed ? *refreshed : request;
         if (error->code != game::ErrorCode::Unavailable || !view.observer.followActive || view.camera.thirdPerson)
             break;
-        bool const mirror = error->primitive == "observerSkinHud" && (view.observer.mirrorSkin || view.observer.mirrorHud);
-        bool const hands  = mHost.clientSession().capabilityBits().has(game::CapBit::FirstPersonHands);
-        if (!mirror && !(hands && error->primitive == "firstPersonHands" && view.visibility.firstPersonHandsVisible))
-            break;
+        bool const mirrorError =
+            error->primitive == "observerSkinHud" && (view.observer.mirrorSkin || view.observer.mirrorHud);
+        bool const handsCap = mHost.clientSession().capabilityBits().has(game::CapBit::FirstPersonHands);
+        bool const handsError =
+            handsCap && error->primitive == "firstPersonHands" && view.visibility.firstPersonHandsVisible;
+        if (!mirrorError && !handsError) break;
         report(status);
         if (!refreshed) refreshed.emplace(request);
-        if (mirror) {
+        if (mirrorError) {
             refreshed->observer.mirrorSkin = refreshed->observer.mirrorHud = false;
             refreshed->observer.recordedHotbarSlot.reset();
         }
-        if (hands) refreshed->visibility.firstPersonHandsVisible = false;
+        if (handsError) refreshed->visibility.firstPersonHandsVisible = false;
         status = mHost.camera().applyPresentation(guard, *refreshed);
     }
     if (game::isOk(status)) {

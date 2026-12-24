@@ -693,6 +693,26 @@ struct FollowHost final : game::IPlatformHost, game::ICameraPresentationCap {
 
 using FollowPreviewTest = BasicWorldDriverTest<FollowHost>;
 
+TEST_F(FollowPreviewTest, PresentationRetryDisablesOnlyTheUnavailableFeature) {
+    join();
+    auto const bits = game::client::capabilityBits(ctx);
+    ASSERT_TRUE(bits.has(game::CapBit::ObserverSkinHud));
+    ASSERT_TRUE(bits.has(game::CapBit::FirstPersonHands));
+    driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+    auto const full = driver.presentation();
+    ASSERT_TRUE(full.observer.mirrorSkin && full.observer.mirrorHud && full.visibility.firstPersonHandsVisible);
+    for (std::string const primitive : {"observerSkinHud", "firstPersonHands"}) {
+        platform.attempts.clear();
+        platform.failure = game::makeError(game::ErrorCode::Unavailable, {}, primitive, "preview failed");
+        ASSERT_TRUE(game::isOk(driver.present(driver.sync().activeGuard(), full)));
+        ASSERT_EQ(platform.attempts.size(), 2u);
+        auto const& retry = platform.attempts.back();
+        EXPECT_EQ(retry.observer.mirrorSkin, primitive == "firstPersonHands");
+        EXPECT_EQ(retry.observer.mirrorHud, primitive == "firstPersonHands");
+        EXPECT_EQ(retry.visibility.firstPersonHandsVisible, primitive == "observerSkinHud");
+    }
+}
+
 TEST_F(FollowPreviewTest, RecorderPreviewKeepsCameraAndSubjectThenRequestsFullPresentationAgain) {
     join();
     driver.injectGamePacket(48, std::string{3, 0, 1});
@@ -716,12 +736,12 @@ TEST_F(FollowPreviewTest, RecorderPreviewKeepsCameraAndSubjectThenRequestsFullPr
             view.observer.recordedHotbarSlot,
             primitive == "firstPersonHands" ? std::optional<int>{3} : std::nullopt
         );
-        EXPECT_FALSE(view.visibility.firstPersonHandsVisible);
+        EXPECT_EQ(view.visibility.firstPersonHandsVisible, primitive == "observerSkinHud");
         EXPECT_TRUE(view.visibility.hideSubject);
         EXPECT_EQ(view.camera.mode, game::CameraMode::Override);
         ASSERT_TRUE(view.camera.pose);
         EXPECT_FLOAT_EQ(view.camera.pose->position.x, 2.0f);
-        EXPECT_FALSE(driver.presentation().visibility.firstPersonHandsVisible);
+        EXPECT_EQ(driver.presentation().visibility.firstPersonHandsVisible, primitive == "observerSkinHud");
         EXPECT_TRUE(std::ranges::any_of(fake::logMessages(ctx), [&](std::string const& message) {
             return message.find(primitive + ": preview failed") != std::string::npos;
         }));
@@ -835,7 +855,7 @@ TEST_F(FollowPreviewTest, RemotePlayerMirrorsInPreviewAndKeepsBodyHiddenOnExport
         auto const reduced = fake::replayState(ctx).view;
         EXPECT_EQ(reduced.observer.followedRuntimeId, 5001u);
         EXPECT_TRUE(reduced.visibility.hideSubject);
-        EXPECT_FALSE(reduced.visibility.firstPersonHandsVisible);
+        EXPECT_EQ(reduced.visibility.firstPersonHandsVisible, primitive == "observerSkinHud");
         EXPECT_EQ(reduced.observer.mirrorHud, primitive == "firstPersonHands");
     }
 }
