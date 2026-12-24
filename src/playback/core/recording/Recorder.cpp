@@ -35,6 +35,11 @@ struct CaptureTickScope {
     ~CaptureTickScope() { capture.discardTickActorBatch(); }
 };
 
+bool hasValidPacketPayload(uint32_t id, std::string_view payload) noexcept {
+    // A missing native packet can yield an empty payload. CloseScreen has no fields on the wire.
+    return !payload.empty() || id == protocol::PacketIds::ClientboundCloseScreen;
+}
+
 bool changesPacketSession(uint16_t id) noexcept {
     using namespace protocol::PacketIds;
     return id == ChangeDimension || id == Respawn || id == Disconnect || id == Transfer
@@ -178,7 +183,8 @@ bool Recorder::reserveIngressLocked(size_t bytes) {
 }
 
 void Recorder::onPacket(game::PacketView const& p) {
-    if (p.synthetic || p.direction != game::PacketDirection::Inbound || p.packetId > UINT16_MAX || p.payload.empty())
+    if (p.synthetic || p.direction != game::PacketDirection::Inbound || p.packetId > UINT16_MAX
+        || !hasValidPacketPayload(p.packetId, p.payload))
         return;
     std::lock_guard lock(mIngressMutex);
     auto            mode = mAdmissionOverride.value_or(captureMode());
@@ -350,8 +356,7 @@ void Recorder::drainIngress(std::optional<game::PacketCaptureMode> nextMode, std
                 mCapture.onPassiveObservedPacket(id, std::move(payload), entry.serializationMode, *session);
                 continue;
             }
-            // A platform reports an empty payload when the native packet object is gone.
-            if (payload.empty()) continue;
+            if (!hasValidPacketPayload(id, payload)) continue;
             std::lock_guard lock(mMutex);
             if (!isRecordingSession(entry.generation)) continue;
             if (id == protocol::PacketIds::ChangeDimension) {

@@ -106,6 +106,17 @@ void appendLocalSelection(
     if (writeHand) packets.push_back(std::move(hand));
 }
 
+format::SerializedPacket encodeLocalSwing(uint64_t runtimeId, bool includeHand) {
+    format::ByteBuffer payload;
+    payload.writeByte(1); // Animate::Swing
+    payload.writeUnsignedVarInt64(runtimeId);
+    payload.writeFloat(0.0f);
+    payload.writeBool(true); // Explicit ActorSwingSource::None
+    payload.writeString("none");
+    if (includeHand) payload.writeByte(0); // Main hand since 26.60
+    return {ids::Animate, std::move(payload.mBuffer)};
+}
+
 constexpr bool isPersistentUpdatePacketId(uint16_t packetId) noexcept {
     switch (packetId) {
     case ids::PlayerEquipment:
@@ -429,6 +440,7 @@ void WorldCapture::resetCaptureCachesLocked() {
     mTerrain.clear();
     mEntities.clear();
     mLocalSelection = {};
+    mLastLocalPlayerSwingTime.reset();
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
     mCamera.resetCache();
@@ -985,6 +997,7 @@ void WorldCapture::onDimensionChanged(int32_t, int32_t newDimensionId) {
     mSnapshots.onDimensionChanged(newDimensionId);
     mCamera.resetCache();
     mLocalSelection = {};
+    mLastLocalPlayerSwingTime.reset();
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
 }
@@ -1355,6 +1368,20 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
             std::lock_guard selectionLock(mMutex);
             mLocalSelection = {guard, localKey, slot};
         }
+    }
+    bool startedSwing = false;
+    {
+        std::lock_guard swingLock(mMutex);
+        if (!local->swinging) {
+            mLastLocalPlayerSwingTime.reset();
+        } else {
+            startedSwing = !mLastLocalPlayerSwingTime || local->swingTime < *mLastLocalPlayerSwingTime;
+            mLastLocalPlayerSwingTime = local->swingTime;
+        }
+    }
+    if (startedSwing) {
+        bool const includeHand = protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60);
+        out.packets.push_back(encodeLocalSwing(spec.targetRuntimeId, includeHand));
     }
     // Suppress repeated snapshot spawns while tracking movement even without a synthetic spawn.
     std::unordered_map<int64_t, uint64_t> previous;

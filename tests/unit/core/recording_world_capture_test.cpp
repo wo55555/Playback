@@ -48,10 +48,11 @@ struct SnapshotStepperTest : ::testing::Test {
             scanned.push_back(x);
             return ColumnState{.loaded = true, .fingerprint = 1};
         };
-        callbacks.serializeColumn = [this](int, int x, int) {
+        callbacks.serializeColumn = [this](int, int x, int z) {
             serialized.push_back(x);
             format::PersistentChunkColumn column;
             column.chunkX = x;
+            column.chunkZ = z;
             column.biomesAndBorders = "biomes";
             column.subChunks.emplace_back().allAir = true;
             auto packets = protocol::encodePersistentChunkPackets(column);
@@ -117,6 +118,39 @@ TEST_F(SnapshotStepperTest, BudgetsCacheHitsAndRevisitsDirtyColumnsWithoutRestar
     EXPECT_EQ(enumerations, 2);
     EXPECT_EQ(serialized, std::vector<int>{0});
     EXPECT_EQ(result.levelChunkPackets.size(), 6u);
+}
+
+TEST_F(SnapshotStepperTest, ChestLidTileEventRefreshesOnlyCenterAndFourNeighbors) {
+    using Columns = SnapshotCaptureCallbacks::Columns;
+    callbacks.enumerateLoadedColumns = [](int, int, int) {
+        return Columns{{0, 0}, {-1, 0}, {0, -1}, {0, 1}, {1, 0}, {1, 1}};
+    };
+    Columns refreshed;
+    callbacks.serializeColumn = [&, serialize = callbacks.serializeColumn](int dim, int x, int z) {
+        refreshed.emplace_back(x, z);
+        return serialize(dim, x, z);
+    };
+    request.finishNow = true;
+    auto initial = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(initial.status, Status::Ready) << initial.error;
+    stepper.notifyCommitted(initial);
+    refreshed.clear();
+    // Block (8, 64, 8), type 1, data 1: away from every chunk edge.
+    stepper.markColumnsDirtyFromPacket(ids::TileEvent, "\x10\x40\x10\x02\x02", 0);
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Ready);
+    std::ranges::sort(refreshed);
+    EXPECT_EQ(refreshed, (Columns{{-1, 0}, {0, -1}, {0, 0}, {0, 1}, {1, 0}}));
+}
+
+TEST_F(SnapshotStepperTest, TruncatedTileEventInvalidatesAllCachedColumns) {
+    request.finishNow = true;
+    auto initial = stepper.stepInitial(request, callbacks);
+    ASSERT_EQ(initial.status, Status::Ready) << initial.error;
+    stepper.notifyCommitted(initial);
+    serialized.clear();
+    stepper.markColumnsDirtyFromPacket(ids::TileEvent, "\x10\x40\x10\x02\x80", 0); // Incomplete data varint.
+    ASSERT_EQ(stepper.stepInitial(request, callbacks).status, Status::Ready);
+    EXPECT_EQ(serialized, (std::vector<int>{0, 1, 2, 3, 4, 5}));
 }
 
 TEST_F(SnapshotStepperTest, VerifiesUnloadedChangedAndNewlyReadyColumnsWithoutNotifications) {
@@ -401,6 +435,13 @@ TEST_F(WorldCaptureTest, CachesIdleAndPausedPacketsAndForwardsCaptureControls) {
     recorder.onPacket({.guard = session.guard, .packetId = ids::SetTime, .payload = time.mBuffer, .synthetic = true});
     recorder.onTick({3, 0.05, 150'000'000, session.guard, {}});
     EXPECT_EQ(recorder.recordedPacketCount(), baseline + 1);
+
+    recorder.onPacket({.guard = session.guard, .packetId = ids::SetTime, .payload = {}});
+    recorder.onTick({4, 0.05, 200'000'000, session.guard, {}});
+    EXPECT_EQ(recorder.recordedPacketCount(), baseline + 1);
+    recorder.onPacket({.guard = session.guard, .packetId = ids::ClientboundCloseScreen, .payload = {}});
+    recorder.onTick({5, 0.05, 250'000'000, session.guard, {}});
+    EXPECT_EQ(recorder.recordedPacketCount(), baseline + 2);
     recorder.discard();
     EXPECT_EQ(recorder.captureMode(),game::PacketCaptureMode::Passive);
     cache.onWorldSessionChanged({1,43,0});

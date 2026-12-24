@@ -79,6 +79,8 @@ struct LiveActorSnapshot {
     bool                 alive{true};
     // Uses native identity on read; core remaps it before passing it to the tracker.
     std::optional<format::SerializedPacket> spawnPacket;
+    bool                                   swinging{false};
+    int                                    swingTime{0};
 };
 
 } // namespace playback::core::recording

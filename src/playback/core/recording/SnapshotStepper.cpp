@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <optional>
 
 
 namespace playback::core::recording {
@@ -27,6 +28,27 @@ bool sameSession(RecordingSessionIdentity const& a, RecordingSessionIdentity con
 }
 
 int32_t chunkCoord(double block) { return static_cast<int32_t>(std::floor(block / 16.0)); }
+
+struct TileEvent {
+    int32_t  x;
+    uint32_t y;
+    int32_t  z, type, data;
+};
+
+std::optional<TileEvent> parseTileEvent(std::string_view bytes) {
+    auto readInt = [&bytes](int32_t& value) {
+        auto const raw = protocol::readVarUInt(bytes);
+        if (!raw || *raw > UINT32_MAX) return false;
+        value = static_cast<int32_t>(*raw >> 1) ^ -static_cast<int32_t>(*raw & 1u);
+        return true;
+    };
+    TileEvent event;
+    if (!readInt(event.x)) return {};
+    auto const y = protocol::readVarUInt(bytes);
+    if (!y || *y > UINT32_MAX || !readInt(event.z) || !readInt(event.type) || !readInt(event.data)) return {};
+    event.y = static_cast<uint32_t>(*y);
+    return event;
+}
 } // namespace
 
 void SnapshotStepper::invalidateCache() {
@@ -64,12 +86,24 @@ void SnapshotStepper::markColumnDirty(int32_t dim, int32_t x, int32_t z) {
 
 void SnapshotStepper::markColumnsDirtyFromPacket(uint16_t id, std::string_view payload, int32_t dim) {
     if (id != ids::FullChunkData && id != ids::SubChunkPacket && id != ids::UpdateBlock && id != ids::UpdateBlockSynced
-        && id != ids::BlockActorData && id != ids::UpdateSubChunkBlocks)
+        && id != ids::BlockActorData && id != ids::UpdateSubChunkBlocks && id != ids::TileEvent)
         return;
 
     if (id == ids::FullChunkData || id == ids::SubChunkPacket) {
         if (auto packet = decodeTerrainPacket(id, payload)) {
             for (auto const& [d, x, z] : packet->columns) markColumnDirty(d, x, z);
+            return;
+        }
+    } else if (id == ids::TileEvent) {
+        if (auto event = parseTileEvent(payload)) {
+            int32_t const cx = event->x >> 4, cz = event->z >> 4;
+            // A chest lid event can affect the other half of a double chest.
+            bool const lid = event->type == 1;
+            markColumnDirty(dim, cx, cz);
+            if (lid || (event->x & 15) == 0) markColumnDirty(dim, cx - 1, cz);
+            if (lid || (event->x & 15) == 15) markColumnDirty(dim, cx + 1, cz);
+            if (lid || (event->z & 15) == 0) markColumnDirty(dim, cx, cz - 1);
+            if (lid || (event->z & 15) == 15) markColumnDirty(dim, cx, cz + 1);
             return;
         }
     } else if (auto key = protocol::parseBlockUpdateColumn(id, payload)) {

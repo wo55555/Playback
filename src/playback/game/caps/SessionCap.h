@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,6 +47,8 @@ public:
     [[nodiscard]] virtual CapabilityBits capabilityBits() noexcept = 0;
     [[nodiscard]] virtual CapabilitySnapshot capabilities() = 0;
     [[nodiscard]] virtual SessionState sessionState() = 0;
+    // Pop only if the current top screen name matches one of the supplied names.
+    [[nodiscard]] virtual bool popTopScreenIfExpected(std::span<std::string_view const>) = 0;
 };
 [[nodiscard]] IClientSessionCap& clientSessionCap(Context&) noexcept;
 
@@ -73,6 +76,9 @@ namespace client {
 [[nodiscard]] inline CapabilityBits capabilityBits(Context& ctx) noexcept { return clientSessionCap(ctx).capabilityBits(); }
 [[nodiscard]] inline CapabilitySnapshot capabilities(Context& ctx) { return clientSessionCap(ctx).capabilities(); }
 [[nodiscard]] inline SessionState sessionState(Context& ctx) { return clientSessionCap(ctx).sessionState(); }
+[[nodiscard]] inline bool popTopScreenIfExpected(Context& ctx, std::span<std::string_view const> names) {
+    return clientSessionCap(ctx).popTopScreenIfExpected(names);
+}
 }
 namespace world {
 [[nodiscard]] inline Result<bool> isWorldReady(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).isWorldReady(guard); }

@@ -124,6 +124,7 @@ void setLiveCameraPose(Context&, CameraPose);
 void setClientCameraCapture(Context&, CameraPose);
 void setLiveActors(Context&, std::vector<ActorState>);
 void setNextBlockPickResult(Context&, BlockPickResult);
+void setBlockEntityPresence(Context&, int x, int y, int z, bool present);
 void setMountFailures(Context&, std::vector<Error>);
 void setPersistentCodecReady(Context&, bool);
 void setLaunchWorldStatus(Context&, LaunchStatus);

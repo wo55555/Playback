@@ -15,6 +15,7 @@
 #include <new>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #ifndef PLAYBACK_UI_PREVIEW_REPO_ROOT
@@ -75,6 +76,7 @@ struct State {
     std::size_t maxTasks{64};
     fake::RecordingInputs inputs;
     std::set<std::pair<ColumnKey, std::int8_t>> residentSubChunks;
+    std::map<std::tuple<int, int, int>, bool> blockEntities;
     std::optional<CameraPose> livePose;
     fake::ReplayState replay;
     fake::Actions actions;
@@ -129,6 +131,7 @@ struct State {
             replay.serverObserver.reset();
             replay.leases.clear();
             residentSubChunks.clear();
+            blockEntities.clear();
             presented = false;
             nextPick = {};
         }
@@ -369,6 +372,14 @@ public:
     }
     CapabilitySnapshot capabilities() override { Lock lock(c.mutex); return c.caps; }
     SessionState sessionState() override { Lock lock(c.mutex); return c.session; }
+    bool popTopScreenIfExpected(std::span<std::string_view const> names) override {
+        Lock lock(c.mutex);
+        if (c.check(__func__) || c.session.screenName.empty()) return false;
+        if (std::find(names.begin(), names.end(), c.session.screenName) == names.end()) return false;
+        c.session.screenName.clear();
+        c.session.screenOpen = false;
+        return true;
+    }
 };
 
 class FakeWorldSessionCap final : public IWorldSessionCap {
@@ -753,6 +764,14 @@ class FakeTerrainAccessCap final : public ITerrainAccessCap {
 
 public:
     explicit FakeTerrainAccessCap(Context& context) noexcept : c(context) {}
+
+    std::optional<bool> hasBlockEntity(WorldGuard g, int x, int y, int z) override {
+        Lock lock(c.mutex);
+        if (c.check(__func__, nullptr, g)) return std::nullopt;
+        auto const it = c.blockEntities.find({x, y, z});
+        if (it == c.blockEntities.end()) return std::nullopt;
+        return it->second;
+    }
 
     Result<WorldSample> sampleWorld(WorldGuard g) override {
         Lock lock(c.mutex);
@@ -1318,6 +1337,10 @@ void setClientCameraCapture(Context& c, CameraPose pose) {
 }
 void setLiveActors(Context& c, std::vector<ActorState> actors) { Lock lock(c.mutex); c.inputs.actors = std::move(actors); }
 void setNextBlockPickResult(Context& c, BlockPickResult result) { Lock lock(c.mutex); c.nextPick = result; }
+void setBlockEntityPresence(Context& c, int x, int y, int z, bool present) {
+    Lock lock(c.mutex);
+    c.blockEntities[{x, y, z}] = present;
+}
 void setMountFailures(Context& c, std::vector<Error> failures) { Lock lock(c.mutex); c.mountFailures = std::move(failures); }
 void setPersistentCodecReady(Context& c, bool ready) { Lock lock(c.mutex); c.codec = ready; }
 void setLaunchWorldStatus(Context& c, LaunchStatus status) { Lock lock(c.mutex); c.launch = std::move(status); }

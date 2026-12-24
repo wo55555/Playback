@@ -158,6 +158,7 @@ private:
             return guard == world && actor == key ? slot : -1;
         }
     } mLocalSelection;
+    std::optional<int> mLastLocalPlayerSwingTime;
     struct TickActorBatch {
         game::WorldGuard               guard;
         game::world::ActorCaptureBatch batch;

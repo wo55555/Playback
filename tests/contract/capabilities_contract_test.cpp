@@ -41,6 +41,7 @@ struct FakeBackend {
     void report(CapabilityReport value) { fake::setCapabilities(ctx, std::move(value)); }
     WorldGuard advance(int dimension = 1) { return fake::advanceWorldGuard(ctx, dimension); }
     void session(SessionState state) { fake::setSessionState(ctx, std::move(state)); }
+    void blockEntity(int x, int y, int z, bool present) { fake::setBlockEntityPresence(ctx, x, y, z, present); }
     void definitions(std::string bytes) {
         fake::RecordingInputs inputs;
         inputs.dimensionDefinitions = std::move(bytes);
@@ -86,7 +87,7 @@ public:
     CountingCap(Cap& target, int& count) : target_(target), count_(count) {}
 
 protected:
-    Cap& record() noexcept {
+    Cap& record() const noexcept {
         ++count_;
         return target_;
     }
@@ -130,6 +131,9 @@ struct ClientSessionSpy final : CountingCap<IClientSessionCap> {
     CapabilityBits capabilityBits() noexcept override { return record().capabilityBits(); }
     CapabilitySnapshot capabilities() override { return record().capabilities(); }
     SessionState sessionState() override { return record().sessionState(); }
+    bool popTopScreenIfExpected(std::span<std::string_view const> names) override {
+        return record().popTopScreenIfExpected(names);
+    }
 };
 
 struct WorldSessionSpy final : CountingCap<IWorldSessionCap> {
@@ -210,6 +214,9 @@ struct ActorSpy final : CountingCap<IActorAccessCap> {
 
 struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     using CountingCap::CountingCap;
+    std::optional<bool> hasBlockEntity(WorldGuard guard, int x, int y, int z) override {
+        return record().hasBlockEntity(guard, x, y, z);
+    }
     Result<WorldSample> sampleWorld(WorldGuard guard) override { return record().sampleWorld(guard); }
     Result<BlockPickResult> pickBlock(WorldGuard guard, Vec3 start, Vec3 end) override {
         return record().pickBlock(guard, start, end);
@@ -371,6 +378,40 @@ template <class T>
 void expectError(Result<T> const& result, ErrorCode code = ErrorCode::StaleSession) {
     ASSERT_NE(errorOf(result), nullptr);
     EXPECT_EQ(errorOf(result)->code, code);
+}
+
+TEST(CapabilitiesContractTest, BlockEntityPresenceDistinguishesUnknownFromAbsence) {
+    runBothBackends({.terrainCalls = 5}, [](IPlatformHost& host, FakeBackend& backend) {
+        auto& terrain = host.terrain();
+        auto const guard = backend.advance();
+        backend.blockEntity(-3, 64, 7, true);
+        backend.blockEntity(-3, 65, 7, false);
+        EXPECT_EQ(terrain.hasBlockEntity(guard, -3, 64, 7), std::optional<bool>{true});
+        EXPECT_EQ(terrain.hasBlockEntity(guard, -3, 65, 7), std::optional<bool>{false});
+        EXPECT_FALSE(terrain.hasBlockEntity(guard, -3, 64, 8).has_value());
+        auto const next = backend.advance();
+        EXPECT_FALSE(terrain.hasBlockEntity(next, -3, 64, 7).has_value());
+        backend.blockEntity(-3, 64, 7, true);
+        EXPECT_FALSE(terrain.hasBlockEntity(guard, -3, 64, 7).has_value());
+    });
+}
+
+TEST(CapabilitiesContractTest, OnlyExpectedTopScreenIsPopped) {
+    runBothBackends({.clientSessionCalls = 6}, [](IPlatformHost& host, FakeBackend& backend) {
+        auto& client = host.clientSession();
+        SessionState session;
+        session.guard = backend.advance();
+        session.screenOpen = true;
+        session.screenName = "pause_screen";
+        backend.session(session);
+        constexpr std::string_view names[]{"inventory_screen", "pause_screen"};
+        EXPECT_FALSE(client.popTopScreenIfExpected({}));
+        EXPECT_FALSE(client.popTopScreenIfExpected(std::span{names}.first(1)));
+        EXPECT_EQ(client.sessionState().screenName, "pause_screen");
+        EXPECT_TRUE(client.popTopScreenIfExpected(names));
+        EXPECT_FALSE(client.sessionState().screenOpen);
+        EXPECT_FALSE(client.popTopScreenIfExpected(names));
+    });
 }
 
 void checkSession(IPlatformHost& host, FakeBackend& backend) {

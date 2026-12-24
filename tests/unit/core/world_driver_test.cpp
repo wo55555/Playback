@@ -1451,7 +1451,67 @@ TEST_F(WorldDriverTest, MissingParticleSupportStillAppliesPlayerVisibilityByRunt
     EXPECT_FALSE(view.visibility.scene.hideParticles);
 }
 
-TEST_F(WorldDriverTest, SnapshotWaitsForAnOpenRecorderPreviewToClose) {
+TEST_F(WorldDriverTest, MissingPreviewEntityLogsOncePerIntervalAndRetriesWhenAvailable) {
+    join();
+    driver.setFollowingRecorder(true);
+    format::ByteBuffer open;
+    open.writeByte(2);
+    open.writeByte(0);
+    open.writeVarInt(1);
+    open.writeVarInt(64);
+    open.writeVarInt(3);
+    open.writeVarInt64(42);
+    auto const missingLogs = [&] {
+        return std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
+            return message.find("action=skip:entityMissing") != std::string::npos;
+        });
+    };
+    driver.injectGamePacket(ids::ContainerOpen, open.view());
+    for (int tick = 1; tick <= 3; ++tick) {
+        driver.onTickAdvanced(tick, false);
+        driver.afterReplayTickAdvanced(false);
+        EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    }
+    EXPECT_EQ(missingLogs(), 1);
+    driver.injectGamePacket(ids::ContainerOpen, open.view());
+    EXPECT_EQ(missingLogs(), 2);
+    game::ActorState actor;
+    actor.uniqueId  = 42;
+    actor.runtimeId = 73;
+    fake::setLiveActors(ctx, {actor});
+    driver.onTickAdvanced(4, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(missingLogs(), 2);
+}
+
+TEST_F(WorldDriverTest, MissingBlockEntityLogsOnceAndRetriesPreviewWhenAvailable) {
+    join();
+    driver.setFollowingRecorder(true);
+    fake::setBlockEntityPresence(ctx, -3, 64, 7, false);
+    format::ByteBuffer open;
+    open.writeByte(2);
+    open.writeByte(0);
+    open.writeVarInt(-3);
+    open.writeVarInt(64);
+    open.writeVarInt(7);
+    open.writeVarInt64(-1);
+    driver.injectGamePacket(ids::ContainerOpen, open.view());
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    driver.onTickAdvanced(1, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
+        return message.find("action=skip:blockEntityMissing") != std::string::npos;
+    }), 1);
+
+    fake::setBlockEntityPresence(ctx, -3, 64, 7, true);
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+}
+
+TEST_F(WorldDriverTest, UnknownBlockEntityAllowsPreviewAndSnapshotPopsResidualScreen) {
     join();
     driver.setFollowingRecorder(true);
     EXPECT_FALSE(driver.isWaitingForScreenClose());
@@ -1471,9 +1531,8 @@ TEST_F(WorldDriverTest, SnapshotWaitsForAnOpenRecorderPreviewToClose) {
     EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
     EXPECT_TRUE(driver.isWaitingForScreenClose());
     session = game::client::sessionState(ctx);
-    session.screenOpen = false;
-    session.screenName.clear();
-    fake::setSessionState(ctx, session);
+    EXPECT_FALSE(session.screenOpen);
+    EXPECT_TRUE(session.screenName.empty());
     EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Ready);
     EXPECT_FALSE(driver.isWaitingForScreenClose());
     EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);

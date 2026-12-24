@@ -2,6 +2,7 @@
 #include "playback/game/System.h"
 #include "playback/game/caps/WorldTypes.h"
 
+#include <optional>
 #include <string_view>
 
 namespace playback::game {
@@ -26,11 +27,16 @@ public:
     [[nodiscard]] virtual Status markChunkDirty(WorldGuard, ColumnKey) = 0;
     [[nodiscard]] virtual Result<ColumnLease> retainColumn(WorldGuard, ColumnKey) = 0;
     [[nodiscard]] virtual Status releaseColumn(ColumnLease const&) = 0;
+    // nullopt means unknown or unsupported; false confirms absence.
+    [[nodiscard]] virtual std::optional<bool> hasBlockEntity(WorldGuard, int /*x*/, int /*y*/, int /*z*/) = 0;
 };
 
 [[nodiscard]] ITerrainAccessCap& terrainAccessCap(Context&) noexcept;
 
 namespace world {
+[[nodiscard]] inline std::optional<bool> hasBlockEntity(Context& ctx, WorldGuard guard, int x, int y, int z) {
+    return terrainAccessCap(ctx).hasBlockEntity(guard, x, y, z);
+}
 [[nodiscard]] inline Result<WorldSample> sampleWorld(Context& ctx, WorldGuard guard) {
     return terrainAccessCap(ctx).sampleWorld(guard);
 }
