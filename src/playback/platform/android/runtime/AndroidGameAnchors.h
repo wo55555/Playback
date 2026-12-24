@@ -858,7 +858,8 @@ struct AndroidGameAnchors {
             && lrpViewMatrixOff >= 0 && lrpCameraForwardOff >= 0 && lrpCameraUpOff >= 0;
     }
     [[nodiscard]] bool hasFirstPersonHandsAnchors() const noexcept {
-        return inGamePlayScreenShouldRenderItemInHandVa != 0 || inGamePlayScreenRenderItemInHandVa != 0;
+        return inGamePlayScreenShouldRenderItemInHandVa != 0 && inGamePlayScreenRenderItemInHandVa != 0
+            && inGamePlayScreenRenderItemInHandVa != inGamePlayScreenShouldRenderItemInHandVa;
     }
     [[nodiscard]] bool hasObserverSkinHudAnchors() const noexcept {
         return playerSkinOff >= 0 && playerUpdateSkinVa != 0 && playerSuppliesOff >= 0
