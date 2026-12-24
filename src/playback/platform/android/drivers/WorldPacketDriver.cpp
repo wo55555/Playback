@@ -27,6 +27,10 @@ using namespace game;
 using namespace game::world::internal;
 
 namespace {
+constexpr uint16_t kPlayerHotbarId     = 48;
+constexpr uint16_t kInventoryContentId = 49;
+constexpr uint16_t kInventorySlotId    = 50;
+
 // Non-trivial return selects the AAPCS64 indirect result register (x8) for unique_ptr<Packet>.
 struct RawUniquePtr {
     void* ptr = nullptr;
@@ -58,7 +62,35 @@ bool hasMapPixels(void const* saved, int32_t colorsOff) {
         && std::any_of(pixels.get(), pixels.get() + bytes, [](uint8_t b) { return b != 0; });
 }
 
-void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId) {
+void* checkedLevel(AndroidGameAnchors const& a, Context& c, WorldGuard g, void* ci) {
+    if (!isSanePtr(ci) || c.levelSession.load() != g.sessionId) return nullptr;
+    if (!isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0) return nullptr;
+    auto getLevel = mc::stripTag(a.ciGetLevelVa);
+    if (isSaneAddr(a.vtableClientInstance)) {
+        if (auto fn = checkedVirtual(ci, a.ciGetLevelSlot, a, a.vtableClientInstance)) getLevel = fn;
+    }
+    auto* level = reinterpret_cast<CiPtrFn>(getLevel)(ci);
+    return isSanePtr(level) && level == c.level.load() ? level : nullptr;
+}
+
+uint64_t localPlayerRuntimeId(Runtime& rt, Context& c, WorldGuard g) {
+    auto const& a = rt.anchors();
+    if (!a.textStart || a.textEnd <= a.textStart || currentGuard(c) != g) return 0;
+    if (!isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return 0;
+    auto* ci = c.clientInstance.load();
+    if (!checkedLevel(a, c, g, ci)) return 0;
+    auto getLocal = mc::stripTag(a.ciGetLocalPlayerVa);
+    if (isSaneAddr(a.vtableClientInstance) && a.ciGetLocalPlayerSlot >= 0) {
+        if (auto fn = checkedVirtual(ci, a.ciGetLocalPlayerSlot, a, a.vtableClientInstance)) getLocal = fn;
+    }
+    auto* player = reinterpret_cast<CiGetLocalPlayerFn>(getLocal)(ci);
+    if (!isSanePtr(player)) return 0;
+    auto const id =
+        probeEnttActorComponent<uint64_t>(mc::stripTag(player), platform::android::kRuntimeIdComponentId).value_or(0);
+    return id && id != UINT64_MAX ? id : 0;
+}
+
+void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId, bool reset = false) {
     static thread_local bool backfilling = false;
     if (backfilling || !rt.isPacketReplayReady() || currentGuard(c) != g) return;
     struct ScopedFlag {
@@ -69,16 +101,10 @@ void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId)
     auto const& a = rt.anchors();
     if (!a.textStart || a.textEnd <= a.textStart) return;
     if (a.levelGetMapSavedDataSlot < 0 || !isCodePtrInImage(a.mapItemSavedDataGetFullDataPacketVa, a)
-        || a.mapItemSavedDataColorsOff < 0 || !isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0)
+        || a.mapItemSavedDataColorsOff < 0)
         return;
-    auto* ci = c.clientInstance.load();
-    if (!isSanePtr(ci) || c.levelSession.load() != g.sessionId) return;
-    auto getLevel = mc::stripTag(a.ciGetLevelVa);
-    if (isSaneAddr(a.vtableClientInstance)) {
-        if (auto fn = checkedVirtual(ci, a.ciGetLevelSlot, a, a.vtableClientInstance)) getLevel = fn;
-    }
-    auto* level = reinterpret_cast<CiPtrFn>(getLevel)(ci);
-    if (!isSanePtr(level) || level != c.level.load()) return;
+    auto* level = checkedLevel(a, c, g, c.clientInstance.load());
+    if (!level) return;
 
     core::replay::HeldMapBackfillTracker::Hands reqs{};
     {
@@ -92,10 +118,8 @@ void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId)
         };
         auto const mainHand = hand(ids::PlayerEquipment);
         auto const offHand  = hand(uint16_t(ids::PlayerEquipment | 0x8000u));
-        if (!mainHand && !offHand) {
-            state.heldMaps.erase(runtimeId);
-            return;
-        }
+        if (reset || (!mainHand && !offHand)) state.heldMaps.erase(runtimeId);
+        if (!mainHand && !offHand) return;
         if (state.heldMaps.size() >= 256 && !state.heldMaps.contains(runtimeId)) return;
         reqs = state.heldMaps[runtimeId].update(mainHand, offHand);
     }
@@ -165,6 +189,12 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
             }
         }
         if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
+            std::optional<uint64_t> addPlayerRuntimeId;
+            if (id == ids::AddPlayer) {
+                if (auto player = core::protocol::parseAddPlayerHeader(data);
+                    player && player->runtimeId && player->runtimeId != UINT64_MAX)
+                    addPlayerRuntimeId = player->runtimeId;
+            }
             {
                 std::lock_guard lock(mContext.mutex);
                 auto&           state = mContext.observed;
@@ -174,11 +204,17 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
                 }
                 core::protocol::observeActorEquipment(state.equipment, id, data, removed);
                 if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
+                if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
             }
             if (id == ids::PlayerEquipment) {
                 auto bytes = data;
                 if (auto runtimeId = core::protocol::readVarUInt(bytes)) backfillHeldMaps(rt, mContext, g, *runtimeId);
+            } else if (addPlayerRuntimeId) {
+                backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, true);
             }
+        } else if (injected && (id == kPlayerHotbarId || id == kInventoryContentId || id == kInventorySlotId)
+                   && currentGuard(mContext) == g) {
+            if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
         }
         return applied(injected, "applyPacket");
     });

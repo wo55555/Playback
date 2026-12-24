@@ -859,6 +859,18 @@ bool eraseUse(void* storage, UseSnapshot const& use, Anchors const& a) {
     return true;
 }
 
+std::string_view equipmentItemPayload(std::string_view payload, uint8_t containerId) {
+    if (payload.size() < 4 || static_cast<uint8_t>(payload.back()) != containerId) return {};
+    if (!core::protocol::readVarUInt(payload) || payload.size() < 3) return {};
+    payload.remove_suffix(3); // Inventory slot, hotbar slot, container ID.
+    return payload;
+}
+
+bool isEmptyEquipmentItem(std::string_view item) {
+    // ManualOnly encodes an empty NetworkItemStackDescriptor as 1 zero byte; CerealOnly uses 8 zero bytes.
+    return item == std::string_view("\0", 1) || item == std::string_view("\0\0\0\0\0\0\0\0", 8);
+}
+
 struct HandAnimation {
     WorldGuard guard{};
     void* subject{};
@@ -883,6 +895,7 @@ struct ScopedHandPass {
     std::optional<Vec3Data> velocity;
     UseSnapshot originalUse{};
     void* createdStorage{};
+    bool erasedOriginal{};
     HandUse borrowedUse{};
     std::array<float, 4> savedHeights{};
     void* heightOwner{};
@@ -945,11 +958,12 @@ struct ScopedHandPass {
             constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
             auto const& items = context.observed.equipment;
             if (auto it = items.find({equipment, rid}); it != items.end() && !it->second.payload.empty()) {
-                if (it->second.payload.back() == 0) mainItem = it->second.payload;
-                if (it->second.payload.back() == 119) offItem = it->second.payload;
+                if (it->second.payload.back() == 0) mainItem = equipmentItemPayload(it->second.payload, 0);
+                if (it->second.payload.back() == 119) offItem = equipmentItemPayload(it->second.payload, 119);
             }
-            if (auto it = items.find({equipment | 0x8000u, rid}); offItem.empty() && it != items.end())
-                offItem = it->second.payload;
+            if (auto it = items.find({equipment | 0x8000u, rid});
+                offItem.empty() && it != items.end() && !it->second.payload.empty() && it->second.payload.back() == 119)
+                offItem = equipmentItemPayload(it->second.payload, 119);
         }
         auto& state = handAnimation;
         auto const tick = time.requiredAppliedTick();
@@ -963,8 +977,10 @@ struct ScopedHandPass {
         }
         while (state.tick < tick) {
             ++state.tick;
-            if (state.main.step(state.mainItem == mainItem, false, slot)) state.mainItem = mainItem;
-            if (state.off.step(state.offItem == offItem, false, offSlot)) state.offItem = offItem;
+            if (state.main.step(state.mainItem == mainItem, isEmptyEquipmentItem(mainItem), slot))
+                state.mainItem = mainItem;
+            if (state.off.step(state.offItem == offItem, isEmptyEquipmentItem(offItem), offSlot))
+                state.offItem = offItem;
         }
         auto const main = state.main.height(time.partialTick()), off = state.off.height(time.partialTick());
         heightOwner = renderer;
@@ -998,9 +1014,19 @@ struct ScopedHandPass {
         auto dst = useComponent(local.player, anchors);
         if (!originalUse.sameEntity(dst) || (!originalUse.component && !originalUse.missing())) return;
         if (src.component && isSaneAddr(src.value.item) && src.value.duration > 0) borrowedUse = src.value;
-        if (borrowedUse.item) ensureUse(dst);
-        if ((originalUse.component || createdStorage) && originalUse.sameEntity(dst) && dst.component)
-            dst.write(anchors, borrowedUse);
+        if (borrowedUse.item) {
+            ensureUse(dst);
+            if ((originalUse.component || createdStorage) && originalUse.sameEntity(dst) && dst.component)
+                dst.write(anchors, borrowedUse);
+        } else if (originalUse.component && dst.component) {
+            auto* storage = assureUse(dst, anchors);
+            if (storage && eraseUse(storage, dst, anchors)) {
+                erasedOriginal = true;
+            } else {
+                __android_log_write(ANDROID_LOG_WARN, "Playback", "Hand pass: unverified ItemInUse erase; zeroing fallback");
+                dst.write(anchors, borrowedUse);
+            }
+        }
     }
     struct Swing {
         uint8_t swinging{};
@@ -1180,6 +1206,8 @@ struct ScopedHandPass {
             auto dst = useComponent(local.player, anchors);
             ensureUse(dst);
             if (originalUse.sameEntity(dst) && dst.component) dst.write(anchors, originalUse.value);
+            else if (erasedOriginal)
+                __android_log_write(ANDROID_LOG_WARN, "Playback", "Hand pass: failed to restore erased ItemInUse");
         }
     }
 };
