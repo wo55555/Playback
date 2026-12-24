@@ -2690,10 +2690,15 @@ void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) 
     std::set<std::tuple<uintptr_t, int32_t, int32_t>> matches;
     for (auto fn : candidates) {
         auto const [bytes, p, n] = ctx.img.getFuncInsns(fn);
-        bool const hasOrig = hasAnimationConstant(p, n, 0x3f19999au) && hasAnimationConstant(p, n, 0x40490fdbu);
-        bool const hasLut = hasAnimationConstant(p, n, 0xc699999au) && hasAnimationConstant(p, n, 0x46800000u);
-        if (bytes != n * 4 || !hasAnimationConstant(p, n, kBobScale) || !hasAnimationConstant(p, n, 0x3e4ccccdu)
-            || (!hasOrig && !hasLut)) continue;
+        bool const hasOrig = hasAnimationConstant(p, n, 0x3e4ccccdu)
+            && hasAnimationConstant(p, n, 0x3f19999au) && hasAnimationConstant(p, n, 0x40490fdbu);
+        bool hasLutScale = hasAnimationConstant(p, n, 0x46800000u);
+        for (size_t i = 0; !hasLutScale && i < n; ++i) {
+            uint32_t const w = p[i];
+            if ((w & 0x7fe00000u) == 0x52a00000u && ((w >> 5) & 0xffffu) == 0x4680u) hasLutScale = true;
+        }
+        bool const hasLut = hasAnimationConstant(p, n, 0xc699999au) && hasLutScale;
+        if (bytes != n * 4 || !hasAnimationConstant(p, n, kBobScale) || !(hasOrig || hasLut)) continue;
         bool walk = false;
         size_t bobCalls = 0, second = 0;
         for (size_t i = 0; i < n; ++i) {
