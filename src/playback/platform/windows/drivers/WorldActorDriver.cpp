@@ -344,6 +344,19 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
         }
         out.actors.push_back(std::move(state));
     });
+    if (out.localActor && p) {
+        auto& snapshot = *out.localActor;
+        snapshot.swinging = [](auto& player) -> bool {
+            if constexpr (requires { player.mSwingingHand.get(); }) {
+                return player.mSwingingHand.get().has_value();
+            } else if constexpr (requires { player.mSwingingHand; }) {
+                return player.mSwingingHand.has_value();
+            } else {
+                return player.mSwinging;
+            }
+        }(*p);
+        snapshot.swingTime = p->mSwingTime;
+    }
     if (out.localActor && options.previousLocalSlot) {
         int const slot = p->getSelectedItemSlot();
         if (options.needsLocalMainHand(slot)) out.localMainHand = mainHandPacket(*p, slot);

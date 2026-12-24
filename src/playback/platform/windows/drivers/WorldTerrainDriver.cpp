@@ -7,6 +7,7 @@
 #include "mc/world/phys/HitResultType.h"
 #include "playback/platform/windows/game/compat/SubChunkCompat.h"
 #include "mc/deps/core/utility/BinaryStream.h"
+#include "mc/deps/game_refs/OwnerPtr.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
@@ -122,6 +123,17 @@ ColumnState stateOf(std::shared_ptr<LevelChunk> const& chunk) {
 
 namespace {
 namespace terrain {
+std::optional<bool> hasBlockEntity(Context& c, WorldGuard g, int x, int y, int z) try {
+    if (check(c, g, __func__).code != ErrorCode::None) return std::nullopt;
+    auto* player = local();
+    if (!player || !player->hasDimension()) return std::nullopt;
+    BlockSource const* source = player->getDimension().mBlockSource->get();
+    if (!source) return std::nullopt;
+    return source->getBlockEntity({x, y, z}) != nullptr;
+} catch (...) {
+    return std::nullopt;
+}
+
 SubChunkPresence readSubChunkPresence(Context& c, WorldGuard g, ColumnKey key, int8_t y) try {
     if (check(c, g, __func__).code != ErrorCode::None || !local()->getDimension().mChunkSource) return {};
     auto chunk = column(key);
@@ -469,6 +481,9 @@ public:
 
     game::Result<game::WorldSample> sampleWorld(game::WorldGuard guard) override {
         return game::world::terrain::sampleWorld(mContext, guard);
+    }
+    std::optional<bool> hasBlockEntity(game::WorldGuard guard, int x, int y, int z) override {
+        return game::world::terrain::hasBlockEntity(mContext, guard, x, y, z);
     }
     game::Result<game::BlockPickResult> pickBlock(game::WorldGuard guard, game::Vec3 start, game::Vec3 end) override {
         return game::world::terrain::pickBlock(mContext, guard, start, end);

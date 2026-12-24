@@ -1,6 +1,7 @@
 #include "playback/platform/windows/mc/Context.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/deps/core/file/PathView.h"
@@ -30,7 +31,12 @@
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
+#include <algorithm>
 #include <bit>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace playback::game {
 namespace native {
@@ -229,9 +235,11 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     bool sessionChanged = change || s.worldReady != old.worldReady || s.networkReady != old.networkReady
                        || s.screenName != old.screenName || s.waitingForDimensionAck != old.waitingForDimensionAck
                        || s.leaveDone != old.leaveDone || s.localRuntimeId != old.localRuntimeId;
-    bool announce;
+    bool announce, recordFormClose;
     {
         std::lock_guard l(c.mutex);
+        recordFormClose = c.captureMode == PacketCaptureMode::Recording && !change && ci && player
+                       && old.screenName == "third_party_server_screen" && s.screenName != old.screenName;
         announce = forceProbe || sessionChanged || !c.caps.revision
                 || next.fmodCapture.available != c.caps.fmodCapture.available
                 || next.frameCapture.available != c.caps.frameCapture.available
@@ -241,6 +249,13 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         c.session     = s;
         c.caps        = next;
         c.capBits     = capabilityBitsOf(c.caps);
+    }
+    if (recordFormClose) {
+        // Local form responses have no server echo. ClientboundCloseScreen has an empty body.
+        PacketView close{};
+        close.connectionId = s.connectionId;
+        close.packetId     = core::protocol::PacketIds::ClientboundCloseScreen;
+        dispatchPacket(c, close, nullptr);
     }
     if (announce) emit(c, &Events::capabilitiesChanged, next);
     if (sessionChanged) emit(c, &Events::sessionChanged, s);
@@ -443,6 +458,7 @@ public:
     CapabilityBits capabilityBits() noexcept override;
     CapabilitySnapshot capabilities() override;
     SessionState sessionState() override;
+    bool popTopScreenIfExpected(std::span<std::string_view const> names) override;
 };
 
 Status WindowsClientPacketDriver::installEvents(Events events) {
@@ -533,6 +549,18 @@ SessionState WindowsClientSessionDriver::sessionState() {
     auto& c = mContext;
     std::lock_guard l(c.mutex);
     return c.session;
+}
+bool WindowsClientSessionDriver::popTopScreenIfExpected(std::span<std::string_view const> names) {
+    if (!mContext.onOwner() || names.empty()) return false;
+    auto ci = clientInstance();
+    if (!ci) return false;
+    auto const name = ci->getTopScreenName();
+    if (std::find(names.begin(), names.end(), name) == names.end()) return false;
+    auto         holder = ci->getCurrentSceneStack();
+    ISceneStack* stack  = holder.get();
+    if (!stack || stack->getScheduledPopCount() > 0) return false;
+    stack->schedulePopScreenWithExpectedNames(std::vector<std::string>{name});
+    return true;
 }
 } // namespace
 } // namespace client

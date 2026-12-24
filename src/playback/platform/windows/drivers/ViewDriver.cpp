@@ -17,8 +17,13 @@
 #include "mc/entity/components/MovementInterpolatorComponent.h"
 #include "mc/entity/components/MovementWasCorrectedComponent.h"
 #include "mc/entity/components/RenderPositionComponent.h"
+#include "mc/entity/components/SynchedActorDataComponent.h"
 #include "mc/platform/UUID.h"
+#include "mc/world/actor/ActorDataIDs.h"
+#include "mc/world/actor/ActorFlags.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
+#include "mc/world/actor/DataItem.h"
+#include "mc/world/actor/SynchedActorData.h"
 #include "mc/world/actor/player/SerializedSkinRef.h"
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/dimension/Dimension.h"
@@ -266,12 +271,46 @@ float entityEyeHeight(Actor const& actor) {
     return std::isfinite(height) && height > 0.0f ? height * 0.85f : 0.0f;
 }
 
+struct HudAir {
+    short air, maxAir;
+    bool  breathing;
+};
+
+// getShort is unavailable on 26.60. Borrow the typed slots only for the current HUD update.
+struct HudAirSlots {
+    short& air;
+    short& maxAir;
+
+    static std::optional<HudAirSlots> find(Player& player) {
+        auto* component = player.getEntityContext().tryGetComponent<SynchedActorDataComponent>().as_ptr();
+        if (!component) return std::nullopt;
+        auto& items = component->mData->mItemsArray.get();
+        auto  slot  = [&](ActorDataIDs key) -> short* {
+            auto const i = static_cast<size_t>(key);
+            if (i >= items.size() || !items[i] || items[i]->getId() != i) return nullptr;
+            return items[i]->getData<short>().as_ptr();
+        };
+        auto* air    = slot(ActorDataIDs::AirSupply);
+        auto* maxAir = slot(ActorDataIDs::AirSupplyMax);
+        if (!air || !maxAir) return std::nullopt;
+        return HudAirSlots{*air, *maxAir};
+    }
+
+    void apply(Player& player, HudAir value) const {
+        air    = value.air;
+        maxAir = value.maxAir;
+        if (player.getStatusFlag(ActorFlags::Breathing) != value.breathing)
+            compat::setActorStatusFlag(player, ActorFlags::Breathing, value.breathing);
+    }
+};
+
 struct MirrorRestore {
     int64_t                            subjectId;
     std::shared_ptr<FollowedHudMirror> hud;
     std::shared_ptr<SerializedSkinRef> skin;
     bool                               recorder{};
     RecorderHotbarOverride             selection;
+    std::optional<HudAir>              savedAir;
 
     bool syncRecorderSelection(LocalPlayer& player, std::optional<int> slot) {
         return selection.sync(player.getSelectedItemSlot(), slot, [&](int target) {
@@ -298,6 +337,9 @@ struct MirrorRestore {
         for (size_t i = 0; i < 4; ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
         p.setOffhandSlot(hud->savedOffhand);
         for (auto& attr : hud->savedAttributes) writeHudAttribute(p, attr);
+        if (savedAir) {
+            if (auto slots = HudAirSlots::find(p)) slots->apply(p, *savedAir);
+        }
         visuals::setReplayHudGameType(static_cast<int>(p.getPlayerGameType()));
     }
 };
@@ -341,6 +383,16 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         observer.setOffhandSlot(subject.getOffhandSlot());
         for (auto* attr : hudAttributes())
             if (auto value = readHudAttribute(subject, *attr)) writeHudAttribute(observer, *value);
+        if (auto slots = HudAirSlots::find(observer)) {
+            if (auto source = HudAirSlots::find(subject)) {
+                if (!saved->savedAir)
+                    saved->savedAir = HudAir{slots->air, slots->maxAir, observer.getStatusFlag(ActorFlags::Breathing)};
+                slots->apply(observer, {source->air, source->maxAir, subject.getStatusFlag(ActorFlags::Breathing)});
+            } else if (saved->savedAir) {
+                slots->apply(observer, *saved->savedAir);
+                saved->savedAir.reset();
+            }
+        }
         visuals::setReplayHudGameType(static_cast<int>(subject.getPlayerGameType()));
     }
     return true;
