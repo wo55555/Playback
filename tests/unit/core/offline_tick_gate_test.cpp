@@ -1,7 +1,9 @@
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 
 #include <chrono>
+#include <limits>
 
 #include "testing/test_framework.h"
 
@@ -329,6 +331,86 @@ TEST(ReplayHandPolicyTest, ExcessiveSpeedClearsBothVelocityAxesOnly) {
     EXPECT_EQ(sway.vel.x, 0.0f);
     EXPECT_EQ(sway.vel.y, 0.0f);
     EXPECT_TRUE(sway.hand.x > 0 && sway.hand.y > 0);
+}
+
+TEST(ReplayScreenEffectPolicyTest, SubjectOverlaysRequireFollowAndSubjectCondition) {
+    for (auto enabled : {shouldRenderSpyglassScope, shouldRenderFireOverlay, shouldRenderSuffocationOverlay}) {
+        EXPECT_FALSE(enabled(false, false));
+        EXPECT_FALSE(enabled(false, true));
+        EXPECT_FALSE(enabled(true, false));
+        EXPECT_TRUE(enabled(true, true));
+    }
+}
+
+TEST(ReplayScreenEffectPolicyTest, SleepFadeClampsAtFiveSeconds) {
+    EXPECT_EQ(computeSleepVignetteAlpha(-1), 0.0f);
+    EXPECT_EQ(computeSleepVignetteAlpha(0), 0.0f);
+    EXPECT_EQ(computeSleepVignetteAlpha(50), 0.4315f);
+    EXPECT_EQ(computeSleepVignetteAlpha(100), 0.863f);
+    EXPECT_EQ(computeSleepVignetteAlpha(101), 0.863f);
+}
+
+TEST(ReplayScreenEffectPolicyTest, PortalCapsElapsedTimeAndResetsOnRewind) {
+    PortalDistortionState state;
+    EXPECT_EQ(state.advance(1, false, false, true).level, 0.0f);
+    EXPECT_EQ(state.advancePortal(20, false, true), 0.1f);
+    auto const same = state.advance(20, false, false, true);
+    EXPECT_EQ(same.level, 0.1f);
+    EXPECT_EQ(same.rotation, 400.0f);
+    EXPECT_NEAR(state.advancePortal(20.5L, false, false), 0.075f, 1e-6f);
+    EXPECT_EQ(state.advancePortal(2, false, true), 0.0f);
+    for (int i = 1; i <= 12; ++i) state.advancePortal(2 + i * 8, false, true);
+    EXPECT_EQ(state.advancePortal(98, false, true), 1.0f);
+    state.reset();
+    EXPECT_EQ(state.advancePortal(99, false, true), 0.0f);
+}
+
+TEST(ReplayScreenEffectPolicyTest, NauseaFreezesPortalAndResidualWarpUsesMaximum) {
+    PortalDistortionState state;
+    state.advance(0, false, false, true);
+    auto const nausea = state.advance(8, true, true, true);
+    EXPECT_NEAR(nausea.level, 8 * 0.0066667f, 1e-6f);
+    EXPECT_EQ(nausea.portalOverlay, 0.0f);
+    EXPECT_EQ(nausea.rotation, 56.0f);
+    EXPECT_EQ(state.advance(7, true, true, true).level, nausea.level);
+    auto const fade = state.advance(8, true, false, true);
+    EXPECT_NEAR(fade.level, nausea.level - 0.05f, 1e-6f);
+    EXPECT_EQ(fade.portalOverlay, 0.0f);
+    auto const resumed = state.advance(8, false, false, true);
+    EXPECT_EQ(resumed.portalOverlay, 0.1f);
+    EXPECT_EQ(resumed.level, resumed.portalOverlay);
+    state.reset();
+    EXPECT_EQ(state.advance(9, true, true, false).level, 0.0f);
+    EXPECT_EQ(state.advance(10, false, false, false).level, 0.0f);
+}
+
+TEST(ReplayScreenEffectPolicyTest, FovRequiresAvailableFiniteDegreesInsideOpenRange) {
+    EXPECT_EQ(selectReplayFov(false, 10, 70), 70.0f);
+    EXPECT_EQ(selectReplayFov(true, 10, 70), 10.0f);
+    using Limits = std::numeric_limits<float>;
+    for (float fov : {1.0f, 179.0f, Limits::quiet_NaN(), Limits::infinity()}) {
+        EXPECT_EQ(selectReplayFov(true, fov, 70), 70.0f);
+    }
+}
+
+TEST(ReplayScreenEffectPolicyTest, PersonaPrefersLiveSkin) {
+    EXPECT_EQ(selectSkinSource(true, true), SkinSource::LiveEntity);
+    EXPECT_EQ(selectSkinSource(true, false), SkinSource::LiveEntity);
+    EXPECT_EQ(selectSkinSource(false, true), SkinSource::PlayerListCache);
+    EXPECT_EQ(selectSkinSource(false, false), SkinSource::None);
+}
+
+TEST(ReplayScreenEffectPolicyTest, MapBackfillTracksChangesPerHandIncludingReleaseAndSwap) {
+    HeldMapBackfillTracker tracker;
+    using Hands = HeldMapBackfillTracker::Hands;
+    EXPECT_EQ(tracker.update(0, 7), (Hands{0, 7}));
+    EXPECT_EQ(tracker.update(0, 7), Hands{});
+    EXPECT_EQ(tracker.update(7, 0), (Hands{7, 0}));
+    EXPECT_EQ(tracker.update(7, 7), (Hands{std::nullopt, 7}));
+    EXPECT_EQ(tracker.update(std::nullopt, 7), Hands{});
+    EXPECT_EQ(tracker.update(7, 7), (Hands{7, std::nullopt}));
+    tracker.reset();
+    EXPECT_EQ(tracker.update(7, 7), (Hands{7, 7}));
 }
 
 } // namespace

@@ -80,6 +80,18 @@ void setOptionalError(std::string* error, std::string message) {
     return (std::isfinite(value) && value > 10.0f) ? value : 70.0f;
 }
 
+[[nodiscard]] std::optional<EntityRenderPose> recordedCameraView(format::ReplayLocalCameraSample const& camera) {
+    if (!camera.hasView) return std::nullopt;
+    float const yaw = sanitizeAngle(camera.viewYaw);
+    return EntityRenderPose{
+        EntityRenderPosition{camera.viewX, camera.viewY, camera.viewZ},
+        sanitizePitch(camera.viewPitch),
+        yaw,
+        yaw,
+        yaw,
+    };
+}
+
 // Actor unique ids are not render keys. The low 32 bits stay unique for the ids this dispatch records.
 [[nodiscard]] EntityRenderKey renderKeyFor(int64_t actorUniqueId) noexcept {
     return EntityRenderKey{
@@ -696,6 +708,10 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
     applySnapshotContext(snap.context);
 
     driver.beginSnapshot(chunkIndex, snap.context);
+    // The pending seed still includes the snapshot view; mRecordedCamera may already be reset for fade-out.
+    if (auto const seed = mPoseHistory.sampleCameraOffset(ReplaySampleTime{mCurrentTick, 1})) {
+        driver.queueRecordedCamera(seed->offset, seed->fov, seed->view);
+    }
     mTerrainCoverage.reset();
 
     bool localPlayerApplied = false;
@@ -748,6 +764,12 @@ void ReplayArchiveDispatch::dispatchTickBatch(
     mAppliedTick = postTick;
 
     applyTickPose(batch);
+    auto const& camera = mRecordedCamera;
+    driver.queueRecordedCamera(
+        EntityRenderPosition{camera.offsetX, camera.offsetY, camera.offsetZ},
+        camera.fov,
+        recordedCameraView(camera)
+    );
     // The recorder flushes these frames before NextTick, inside [postTick - 1, postTick].
     if (!batch.localViewSamples.empty()) {
         std::vector<LocalViewSample> recorded;
@@ -1080,20 +1102,10 @@ void ReplayArchiveDispatch::queueRecordedPose(
 }
 
 void ReplayArchiveDispatch::queueRecordedCamera(format::ReplayLocalCameraSample const& camera) {
-    std::optional<EntityRenderPose> view;
-    if (camera.hasView) {
-        view = EntityRenderPose{
-            EntityRenderPosition{camera.viewX, camera.viewY, camera.viewZ},
-            sanitizePitch(camera.viewPitch),
-            sanitizeAngle(camera.viewYaw),
-            sanitizeAngle(camera.viewYaw),
-            sanitizeAngle(camera.viewYaw),
-        };
-    }
     mPoseHistory.queueCameraOffset(
         EntityRenderPosition{camera.offsetX, camera.offsetY, camera.offsetZ},
         camera.fov,
-        std::move(view)
+        recordedCameraView(camera)
     );
 }
 

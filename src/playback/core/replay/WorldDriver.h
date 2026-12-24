@@ -125,6 +125,7 @@ public:
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry);
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry);
     void               applyEntityMoves(std::span<format::EntityMoveSample const> moves);
+    void               queueRecordedCamera(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view);
     void               commitEntityPoses(int64_t tick);
     void               onEntityRemoved(int64_t actorUniqueId);
     void               setAudioListenerSample(AudioListenerSample const& sample);

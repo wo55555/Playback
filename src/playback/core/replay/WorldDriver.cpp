@@ -847,6 +847,10 @@ void WorldDriver::flushPendingPersistentOps() {
     }
 }
 
+void WorldDriver::queueRecordedCamera(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view) {
+    mEntityPoseStore->queueCameraOffset(offset, fov, view);
+}
+
 void WorldDriver::commitEntityPoses(int64_t tick) { mEntityPoseStore->commitTick(tick); }
 
 void WorldDriver::onEntityRemoved(int64_t actorUniqueId) { mEntityPoseStore->removeActor(actorUniqueId); }

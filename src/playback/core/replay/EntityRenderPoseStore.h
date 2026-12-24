@@ -37,6 +37,12 @@ public:
         mHasPending = true;
     }
 
+    void queueCameraOffset(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view = std::nullopt) {
+        std::lock_guard lock(mMutex);
+        mHistory.queueCameraOffset(offset, fov, view);
+        mHasPending = true;
+    }
+
     void commitTick(std::int64_t tick) {
         std::lock_guard lock(mMutex);
         if (tick < 0 || (tick == mLastCommittedTick && !mHasPending)) return;
@@ -64,6 +70,11 @@ public:
         auto const pose = mHistory.sampleCommittedPose(keyForActor(uid), time);
         if (!pose || !isFinitePose(*pose)) return std::nullopt;
         return pose;
+    }
+
+    [[nodiscard]] std::optional<CameraOffsetSample> sampleCameraOffset(ReplaySampleTime const& time) const {
+        std::lock_guard lock(mMutex);
+        return mHistory.sampleCameraOffset(time);
     }
 
     [[nodiscard]] bool hasCommittedPoses() const noexcept {
