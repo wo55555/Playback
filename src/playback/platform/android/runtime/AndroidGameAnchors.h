@@ -628,7 +628,10 @@ struct AndroidGameAnchors {
     int32_t   uiRenderContextFillRectSlot        = -1; // Optional: MinecraftUIRenderContext::fillRectangle vtable slot index
     int32_t   clientGuiScaleSizeSlot             = -1; // Optional: ClientInstance screen-metrics getter vtable slot index
     int32_t   screenMetricsOff                   = -1; // Optional: offset returned by screen metrics helper (e.g. 0x40)
-    int32_t   screenMetricsSizeOff               = -1; // Optional: Vec2 size offset loaded via ldp s0, s1 (e.g. 0x10)
+    int32_t   screenMetricsSizeOff                = -1; // Optional: Vec2 size offset loaded via ldp s0, s1 (e.g. 0x10)
+    int32_t   levelGetMapSavedDataSlot            = -1; // Optional: Level::getMapSavedData(ActorUniqueID) vtable slot
+    uintptr_t mapItemSavedDataGetFullDataPacketVa = 0;  // Optional: unique_ptr<Packet> MapItemSavedData::getFullDataPacket() const
+    int32_t   mapItemSavedDataColorsOff           = -1; // Optional: MapItemSavedData::mColors vector offset
     uintptr_t entityGetStatusFlagVa          = 0; // Optional: bool (EntityContext const&, int)
     uintptr_t entitySetStatusFlagVa          = 0; // Optional: void (EntityContext&, int, bool)
     uintptr_t onGroundSetFlagVa              = 0; // Optional: void (EntityContext&, bool add)

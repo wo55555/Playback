@@ -379,6 +379,7 @@ namespace {
     X(actorHasEffectVa)                                                                                                \
     X(hudVignetteRendererRenderVa)                                                                                     \
     X(mapItemGetMapIdVa)                                                                                               \
+    X(mapItemSavedDataGetFullDataPacketVa)                                                                             \
     X(onScreenEffectRenderVa)                                                                                          \
     X(itemInHandRendererOverlayRenderVa)                                                                               \
     X(vanillaOffsetGetCameraPosVa)                                                                                     \
@@ -648,6 +649,8 @@ namespace {
     X(clientGuiScaleSizeSlot)                                                                                          \
     X(screenMetricsOff)                                                                                                \
     X(screenMetricsSizeOff)                                                                                            \
+    X(levelGetMapSavedDataSlot)                                                                                        \
+    X(mapItemSavedDataColorsOff)                                                                                       \
     X(sceneClearPassNameArgIndex)
 
 // Share the optional world fields across anchor counts, JSON sections and the text summary.
@@ -1111,7 +1114,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ciSetViewportInfo\": " << ciSetViewportInfoSlot << ",\n";
     os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << ",\n";
     os << "    \"uiRenderContextFillRect\": " << uiRenderContextFillRectSlot << ",\n";
-    os << "    \"clientGuiScaleSize\": " << clientGuiScaleSizeSlot << "\n";
+    os << "    \"clientGuiScaleSize\": " << clientGuiScaleSizeSlot << ",\n";
+    os << "    \"levelGetMapSavedData\": " << levelGetMapSavedDataSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"dimBlockSourceOff\": " << formatSignedHex(dimBlockSourceOff) << ",\n";
@@ -1196,6 +1200,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mobEffectDurationOff\": " << formatSignedHex(mobEffectDurationOff) << ",\n";
     os << "    \"screenMetricsOff\": " << formatSignedHex(screenMetricsOff) << ",\n";
     os << "    \"screenMetricsSizeOff\": " << formatSignedHex(screenMetricsSizeOff) << ",\n";
+    os << "    \"mapItemSavedDataColorsOff\": " << formatSignedHex(mapItemSavedDataColorsOff) << ",\n";
     os << "    \"sceneClearPassNameArgIndex\": " << sceneClearPassNameArgIndex << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
@@ -1319,6 +1324,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorHasEffect\": " << formatRvaHex(actorHasEffectVa, loadBias) << ",\n";
     os << "    \"hudVignetteRendererRender\": " << formatRvaHex(hudVignetteRendererRenderVa, loadBias) << ",\n";
     os << "    \"mapItemGetMapId\": " << formatRvaHex(mapItemGetMapIdVa, loadBias) << ",\n";
+    os << "    \"mapItemSavedDataGetFullDataPacket\": "
+       << formatRvaHex(mapItemSavedDataGetFullDataPacketVa, loadBias) << ",\n";
     os << "    \"onScreenEffectRender\": " << formatRvaHex(onScreenEffectRenderVa, loadBias) << ",\n";
     os << "    \"itemInHandRendererOverlayRender\": " << formatRvaHex(itemInHandRendererOverlayRenderVa, loadBias) << ",\n";
     os << "    \"vanillaOffsetGetCameraPos\": " << formatRvaHex(vanillaOffsetGetCameraPosVa, loadBias) << ",\n";

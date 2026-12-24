@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <optional>
@@ -3656,6 +3657,318 @@ uintptr_t adjacentRenderer(RuntimeImage const& img, uintptr_t render6) {
     return 0;
 }
 
+void resolveMapDataAnchors(
+    ResolveContext&                                              ctx,
+    uintptr_t                                                    mapPacketVptr,
+    std::unordered_map<uintptr_t, Addresses> const&              refs
+) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+
+    std::set<uintptr_t> mapPacketCtors;
+    if (mapPacketVptr == 0) {
+        out.notes.emplace_back(
+            "mapItemSavedDataGetFullDataPacketVa/ColorsOff: ClientboundMapItemDataPacket vtable not unique"
+        );
+    } else if (auto it = refs.find(mapPacketVptr); it != refs.end()) {
+        for (uintptr_t pc : it->second) {
+            auto const [insns, cnt] = img.getInsns(pc, 28u);
+            if (!insns || cnt < 2u) continue;
+            auto const adrp = decAdrp(insns[0], pc);
+            if (!adrp) continue;
+            uint8_t vptrReg = 31u;
+            size_t  addIdx  = 0u;
+            for (size_t i = 1u; i < std::min<size_t>(cnt, 17u); ++i) {
+                if (auto const add = decAddXUimm(insns[i]);
+                    add && add->rn == adrp->rd
+                    && (adrp->page + static_cast<uintptr_t>(add->imm)) == mapPacketVptr) {
+                    vptrReg = add->rd;
+                    addIdx  = i;
+                    break;
+                }
+                if (overwritesReg(insns[i], adrp->rd)) break;
+            }
+            if (vptrReg == 31u) continue;
+            bool         storesVptr = false;
+            size_t const storeEnd   = std::min<size_t>(cnt, addIdx + 12u);
+            for (size_t i = addIdx + 1u; i < storeEnd; ++i) {
+                uint32_t const w = insns[i];
+                if (auto const st = decStrXUimm(w);
+                    st && st->rt == vptrReg && (st->rn == 0u || st->rn == 19u) && st->off == 0) {
+                    storesVptr = true;
+                    break;
+                }
+                if (w == kInsnRet || arm64decode::isBl(w) || decBrBlr(w) || overwritesReg(w, vptrReg)) break;
+            }
+            if (!storesVptr) continue;
+            uintptr_t const fn = img.funcBounds(pc).first;
+            if (fn != 0 && img.isText(fn) && !img.isPltStub(fn) && ctx.concreteEntry(fn)) {
+                mapPacketCtors.insert(fn);
+            }
+        }
+    }
+
+    Addresses branchTargets;
+    if (out.mapItemGetMapIdVa != 0) branchTargets.push_back(out.mapItemGetMapIdVa);
+    for (uintptr_t ctor : mapPacketCtors) branchTargets.push_back(ctor);
+    if (branchTargets.empty()) return;
+    auto const branchCallers = img.findBranchCallersBatch(branchTargets);
+
+    if (out.mapItemGetMapIdVa != 0) {
+        std::set<int32_t>  slotCands;
+        constexpr uint32_t kCalleeSavedMask = 0x1FF80000u; // x19..x28
+        if (auto it = branchCallers.find(out.mapItemGetMapIdVa); it != branchCallers.end()) {
+            for (auto const& hit : it->second) {
+                if (!hit.isBl) continue;
+                uintptr_t const fnEnd    = img.funcBounds(hit.pc).second;
+                size_t          maxCount = 32u;
+                if (fnEnd > hit.pc + 4u) {
+                    maxCount = std::min<size_t>(maxCount, static_cast<size_t>((fnEnd - (hit.pc + 4u)) / 4u));
+                }
+                auto const [code, cnt] = img.getInsns(hit.pc + 4u, maxCount);
+                if (!code || cnt == 0u) continue;
+                uint32_t mapIdMask = 1u << 0; // return value in x0
+                bool     wroteArg2 = false;
+                for (size_t j = 0u; j < cnt; ++j) {
+                    uint32_t const w = code[j];
+                    if (w == kInsnRet) break;
+                    if (auto const br = decBrBlr(w)) {
+                        if (br->isBlr) {
+                            if (!wroteArg2 && (mapIdMask & (1u << 1)) != 0u) {
+                                int const slot = virtualSlot(code, j);
+                                if (slot >= 32) slotCands.insert(slot);
+                            }
+                            mapIdMask &= kCalleeSavedMask;
+                            wroteArg2  = false;
+                            continue;
+                        }
+                        break; // tail-call br
+                    }
+                    if (auto const bt = decBBl(w, hit.pc + 4u + j * 4u)) {
+                        if (bt->isBl) {
+                            mapIdMask &= kCalleeSavedMask;
+                            wroteArg2  = false;
+                            continue;
+                        }
+                        break; // unconditional b
+                    }
+                    if (overwritesReg(w, 2)) wroteArg2 = true;
+                    if (auto const mv = decMovXReg(w)) {
+                        if (mv->dst < 31u) {
+                            if (mv->src < 31u && (mapIdMask & (1u << mv->src)) != 0u) {
+                                mapIdMask |= (1u << mv->dst);
+                            } else {
+                                mapIdMask &= ~(1u << mv->dst);
+                            }
+                        }
+                        continue;
+                    }
+                    for (uint32_t reg = 0u; reg < 29u; ++reg) {
+                        if ((mapIdMask & (1u << reg)) != 0u && overwritesReg(w, reg)) {
+                            mapIdMask &= ~(1u << reg);
+                        }
+                    }
+                    if (mapIdMask == 0u) break;
+                }
+            }
+        }
+        if (slotCands.size() == 1u) {
+            out.levelGetMapSavedDataSlot = *slotCands.begin();
+        } else {
+            out.notes.push_back(
+                "levelGetMapSavedDataSlot: expected 1 candidate, got " + std::to_string(slotCands.size())
+            );
+        }
+    }
+
+    if (mapPacketVptr != 0 && !mapPacketCtors.empty()) {
+        std::set<uintptr_t> wrappers;
+        for (uintptr_t ctor : mapPacketCtors) {
+            auto it = branchCallers.find(ctor);
+            if (it == branchCallers.end()) continue;
+            for (auto const& hit : it->second) {
+                if (!hit.isBl) continue;
+                uintptr_t const wfn = img.funcBounds(hit.pc).first;
+                if (wfn != 0 && img.isText(wfn) && !img.isPltStub(wfn) && ctx.concreteEntry(wfn)
+                    && mapPacketCtors.count(wfn) == 0u) {
+                    wrappers.insert(wfn);
+                }
+            }
+        }
+
+        std::unordered_map<uintptr_t, std::set<uintptr_t>> targetToWrappers;
+        for (uintptr_t wfn : wrappers) {
+            auto const [sz, ins, cnt] = img.getFuncInsns(wfn, 256u);
+            (void)sz;
+            if (!ins) continue;
+            for (size_t i = 0u; i < cnt; ++i) {
+                auto const bt = decBBl(ins[i], wfn + i * 4u);
+                if (!bt || !bt->isBl) continue;
+                uintptr_t const tgt = img.resolveVeneer(bt->target);
+                if (mapPacketCtors.count(tgt) != 0u) break;
+                if (!img.isText(tgt) || tgt != bt->target || img.isPltStub(tgt) || tgt == wfn) continue;
+                targetToWrappers[tgt].insert(wfn);
+            }
+        }
+
+        std::set<std::pair<uintptr_t, uintptr_t>> wrapperPairs;
+        for (auto const& [tgt, ws] : targetToWrappers) {
+            (void)tgt;
+            if (ws.size() == 2u) {
+                auto            it = ws.begin();
+                uintptr_t const w1 = *it++;
+                uintptr_t const w2 = *it;
+                wrapperPairs.emplace(w1, w2);
+            }
+        }
+
+        if (wrapperPairs.empty()) {
+            out.notes.push_back("mapItemSavedDataGetFullDataPacketVa: no wrapper pair sharing fullCtor");
+            return;
+        }
+
+        std::set<uintptr_t> allWrapperSet;
+        for (auto const& [w1, w2] : wrapperPairs) {
+            allWrapperSet.insert(w1);
+            allWrapperSet.insert(w2);
+        }
+        std::vector<uintptr_t> const             allWrappers(allWrapperSet.begin(), allWrapperSet.end());
+        auto const                               wCallers = img.findBranchCallersBatch(allWrappers);
+        std::unordered_map<uintptr_t, uintptr_t> uniqueBlCaller;
+        for (uintptr_t wfn : allWrappers) {
+            std::set<uintptr_t> blCallerFns;
+            if (auto it = wCallers.find(wfn); it != wCallers.end()) {
+                for (auto const& hit : it->second) {
+                    if (!hit.isBl) continue;
+                    uintptr_t const cfn = img.funcBounds(hit.pc).first;
+                    if (cfn != 0 && img.isText(cfn) && !img.isPltStub(cfn) && ctx.concreteEntry(cfn)) {
+                        blCallerFns.insert(cfn);
+                    }
+                }
+            }
+            if (blCallerFns.size() == 1u) {
+                uniqueBlCaller[wfn] = *blCallerFns.begin();
+            }
+        }
+        std::set<std::pair<uintptr_t, uintptr_t>> packetFns;
+        for (auto const& [w1, w2] : wrapperPairs) {
+            auto const it1 = uniqueBlCaller.find(w1);
+            auto const it2 = uniqueBlCaller.find(w2);
+            if (it1 == uniqueBlCaller.end() || it2 == uniqueBlCaller.end()) continue;
+            packetFns.emplace(it1->second, w1);
+            packetFns.emplace(it2->second, w2);
+        }
+
+        std::set<std::pair<uintptr_t, int32_t>> fullDataCands;
+        for (auto const& [cfn, wfn] : packetFns) {
+            auto const [sz, ins, cnt] = img.getFuncInsns(cfn, 256u);
+            (void)sz;
+            if (!ins || cnt == 0u) continue;
+            uint32_t                  selfMask = 1u << 0;
+            std::array<uintptr_t, 32> adrpPage{};
+            std::array<bool, 32>      hasAdrpPage{};
+            std::array<uintptr_t, 32> rodataPtr{};
+            int32_t                   x4SelfOff = -1;
+            for (size_t i = 0u; i < cnt; ++i) {
+                uint32_t const  w  = ins[i];
+                uintptr_t const pc = cfn + i * 4u;
+                if (auto const bt = decBBl(w, pc); bt && bt->isBl) {
+                    if (img.resolveVeneer(bt->target) == wfn) {
+                        uintptr_t const x7Va = rodataPtr[7];
+                        if (x7Va != 0 && img.isRodata(x7Va) && img.isReadableAddr(x7Va, sizeof(int32_t))
+                            && x4SelfOff > 0) {
+                            int32_t x7Val = 0;
+                            std::memcpy(&x7Val, reinterpret_cast<void const*>(x7Va), sizeof(x7Val));
+                            if (x7Val == 128) {
+                                fullDataCands.emplace(cfn, x4SelfOff);
+                            }
+                        }
+                        break;
+                    }
+                    selfMask &= 0x1FF80000u;
+                    for (uint32_t r = 0u; r < 19u; ++r) {
+                        hasAdrpPage[r] = false;
+                        rodataPtr[r]   = 0;
+                    }
+                    x4SelfOff = -1;
+                    continue;
+                }
+                if (auto const br = decBrBlr(w)) {
+                    if (br->isBlr) {
+                        selfMask &= 0x1FF80000u;
+                        for (uint32_t r = 0u; r < 19u; ++r) {
+                            hasAdrpPage[r] = false;
+                            rodataPtr[r]   = 0;
+                        }
+                        x4SelfOff = -1;
+                    }
+                    continue;
+                }
+                if (auto const adrp = decAdrp(w, pc)) {
+                    if (adrp->rd < 31u) {
+                        adrpPage[adrp->rd]    = adrp->page;
+                        hasAdrpPage[adrp->rd] = true;
+                        rodataPtr[adrp->rd]   = 0;
+                        selfMask             &= ~(1u << adrp->rd);
+                        if (adrp->rd == 4u) x4SelfOff = -1;
+                    }
+                    continue;
+                }
+                if (auto const add = decAddXUimm(w)) {
+                    if (add->rd < 31u) {
+                        if (add->rn < 31u && hasAdrpPage[add->rn]) {
+                            rodataPtr[add->rd]   = adrpPage[add->rn] + static_cast<uintptr_t>(add->imm);
+                            hasAdrpPage[add->rd] = false;
+                        } else {
+                            rodataPtr[add->rd]   = 0;
+                            hasAdrpPage[add->rd] = false;
+                        }
+                        if (add->rd == 4u) {
+                            if (add->rn < 31u && (selfMask & (1u << add->rn)) != 0u && add->imm > 0) {
+                                x4SelfOff = add->imm;
+                            } else {
+                                x4SelfOff = -1;
+                            }
+                        }
+                        selfMask &= ~(1u << add->rd);
+                    }
+                    continue;
+                }
+                if (auto const mv = decMovXReg(w)) {
+                    if (mv->dst < 31u) {
+                        if (mv->src < 31u && (selfMask & (1u << mv->src)) != 0u) {
+                            selfMask |= (1u << mv->dst);
+                        } else {
+                            selfMask &= ~(1u << mv->dst);
+                        }
+                        rodataPtr[mv->dst]   = (mv->src < 31u) ? rodataPtr[mv->src] : 0;
+                        hasAdrpPage[mv->dst] = (mv->src < 31u) ? hasAdrpPage[mv->src] : false;
+                        if (mv->dst == 4u) x4SelfOff = -1;
+                    }
+                    continue;
+                }
+                for (uint32_t r = 0u; r < 29u; ++r) {
+                    if (overwritesReg(w, r)) {
+                        selfMask       &= ~(1u << r);
+                        hasAdrpPage[r]  = false;
+                        rodataPtr[r]    = 0;
+                        if (r == 4u) x4SelfOff = -1;
+                    }
+                }
+            }
+        }
+        if (fullDataCands.size() == 1u) {
+            out.mapItemSavedDataGetFullDataPacketVa = fullDataCands.begin()->first;
+            out.mapItemSavedDataColorsOff           = fullDataCands.begin()->second;
+        } else {
+            out.notes.push_back(
+                "mapItemSavedDataGetFullDataPacketVa/ColorsOff: expected 1 candidate, got "
+                + std::to_string(fullDataCands.size())
+            );
+        }
+    }
+}
+
 void resolveScreenAndObserver(ResolveContext& ctx) {
     auto const& img = ctx.img;
     auto& out = ctx.out;
@@ -3675,9 +3988,10 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
     constexpr std::string_view vignette          = "19HudVignetteRenderer";
     constexpr std::string_view uiRenderCtx       = "24MinecraftUIRenderContext";
     constexpr std::string_view perspectiveLocked = "commands.camera.perspective.locked";
+    constexpr std::string_view mapPacket         = "28ClientboundMapItemDataPacket";
     auto cache = img.findRodataCstrTailBatch(
         {render, workaround, skin, mesh, opacity, mapId, onScreenEffect, vignette, "16InGamePlayScreen",
-         uiRenderCtx, perspectiveLocked}
+         uiRenderCtx, perspectiveLocked, mapPacket}
     );
     Addresses targets;
     for (auto key : {render, workaround, skin, mesh, opacity, mapId, onScreenEffect, perspectiveLocked}) {
@@ -3694,6 +4008,14 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
             hits.insert(hits.end(), scopes.begin(), scopes.end());
         }
         targets.insert(targets.end(), hits.begin(), hits.end());
+    }
+    uintptr_t mapPacketVptr = 0;
+    {
+        auto const mapPacketTables = img.resolvePrimaryVtable(mapPacket, &cache, false);
+        if (mapPacketTables.size() == 1u && mapPacketTables.front().vtable != 0) {
+            mapPacketVptr = mapPacketTables.front().vtable;
+            targets.push_back(mapPacketVptr);
+        }
     }
     auto const refs = img.findAdrpAddXrefsBatch(targets);
     auto references = [&](std::string_view key) {
@@ -3785,6 +4107,7 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
         return true;
     });
     unique("mapItemGetMapIdVa", maps, out.mapItemGetMapIdVa);
+    resolveMapDataAnchors(ctx, mapPacketVptr, refs);
     std::set<uintptr_t> onScreenCands;
     auto const onScreenCtors = functions(onScreenEffect, 0x20, 0x20000);
     if (onScreenCtors.size() == 1) {
