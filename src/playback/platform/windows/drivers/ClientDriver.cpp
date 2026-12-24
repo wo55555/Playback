@@ -26,6 +26,7 @@
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
+#include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
@@ -116,7 +117,7 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.hideParticles       = leaf(visuals::isReplayParticleHideHooked(), "view.hideParticles");
     a.solidSky =
         leaf(visuals::areReplaySolidSkyHooksReady() && visuals::isReplaySolidSkyRendererSupported(), "view.solidSky");
-    a.subjectHidden      = leaf(live, "view.hideSubject");
+    a.subjectHidden      = leaf(live && visuals::isSubjectHideHooksInstalled(), "view.hideSubject");
     a.firstPersonHands   = leaf(visuals::isReplayFirstPersonHandsInstalled(), "view.firstPersonHands");
     a.observerSkinHud    = leaf(live, "view.mirror");
     auto* levelRenderer  = live ? clientInstance()->getLevelRenderer() : nullptr;

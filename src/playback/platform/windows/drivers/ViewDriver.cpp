@@ -565,7 +565,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
         }
         visuals::setReplaySubject(key);
         visuals::setReplaySubjectRecorder(o.followingRecorder);
-        visuals::setReplaySubjectThirdPerson(cam.thirdPerson || !v.firstPersonHandsVisible);
+        visuals::setReplaySubjectThirdPerson(cam.thirdPerson);
         visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Follow, v.hideSubject);
         visuals::setHudHiddenForExport(v.hideHud || c.baseline->hud);
         visuals::setEntityVisibility(std::move(*visible));

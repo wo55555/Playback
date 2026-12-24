@@ -3,6 +3,7 @@
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
@@ -54,11 +55,6 @@ std::atomic<std::shared_ptr<VisibilityState const>> gState;
 // Mirrors gState so the per-actor check can skip the shared_ptr load when nothing is hidden.
 std::atomic_bool gFiltersActors{false};
 std::atomic_bool gHideParticles{false};
-
-[[nodiscard]] bool isFilteredOut(Actor const& actor) {
-    // The first-person hand pass draws the camera's own arm, not a replayed body.
-    return isReplayEntityFilteredOut(actor) && !isReplayFirstPersonHandPass();
-}
 
 template <typename CompT>
 [[nodiscard]] int64_t readActorUniqueIdRaw(CompT const& comp) noexcept {
@@ -116,7 +112,7 @@ struct EntityVisibilityRenderBasicHook : game::MemberHookBase<
     static auto identifier() { return static_cast<Fn>(&DispatcherT::render); }
 
     void detour(::BaseActorRenderContext& context, ::Actor& entity, bool ignoreLighting) {
-        if (isFilteredOut(entity)) return;
+        if (isReplayEntityFilteredOut(entity)) return;
         this->origin(context, entity, ignoreLighting);
     }
 };
@@ -139,7 +135,7 @@ struct EntityVisibilityRenderPosRotHook
         ::Vec2 const&             rot,
         bool                      ignoreLighting
     ) {
-        if (isFilteredOut(entity)) return;
+        if (isReplayEntityFilteredOut(entity)) return;
         this->origin(context, entity, pos, rot, ignoreLighting);
     }
 };
@@ -164,7 +160,7 @@ struct EntityVisibilityRenderCameraHook
         ::Vec2 const&             rot,
         bool                      ignoreLighting
     ) {
-        if (isFilteredOut(entity)) return;
+        if (isReplayEntityFilteredOut(entity)) return;
         this->origin(context, entity, cameraTargetPos, pos, rot, ignoreLighting);
     }
 };
@@ -177,7 +173,7 @@ struct EntityVisibilityBatchAddHook : game::StaticHookBase<
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::ActorBatchAdd); }
 
     static bool detour(void* batch, ::Actor& actor, void* key, bool flag) {
-        if (isFilteredOut(actor)) return false;
+        if (isReplayEntityFilteredOut(actor)) return false;
         return EntityVisibilityBatchAddHook::origin(batch, actor, key, flag);
     }
 };
@@ -207,7 +203,9 @@ struct EntityShadowExtractHook
     ::ActorShadowRenderObjectCollection*
     detour(::ActorShadowRenderObjectCollection* out, ::ScreenContext& screenContext) const {
         auto* const result = this->origin(out, screenContext);
-        if (!gFiltersActors.load(std::memory_order_acquire) || !isReplayHudContextActive() || result == nullptr) {
+        if (!result || isReplayFirstPersonHandPass()) return result;
+        if (!replayHiddenActorInScope()
+            && (!gFiltersActors.load(std::memory_order_acquire) || !isReplayHudContextActive())) {
             return result;
         }
         auto& shadows = result->mEntityShadows.get();
@@ -217,7 +215,7 @@ struct EntityShadowExtractHook
         std::vector<::Vec3> hidden;
         for (auto const& [actorPtr, _] : this->mActorRenderQueue.get()) {
             auto* actor = actorPtr.get();
-            if (actor == nullptr || !isFilteredOut(*actor)) continue;
+            if (actor == nullptr || !isReplayEntityFilteredOut(*actor)) continue;
             auto const& ctx = actor->getEntityContext();
             hidden.push_back(RendererT::getActorShadowPosition(ctx, alpha));
             if (alpha != 0.0f) {
@@ -247,7 +245,7 @@ struct EntityVisibilityEffectsHook : game::MemberHookBase<
     static auto identifier() { return static_cast<Fn>(&DispatcherT::renderEffects); }
 
     void detour(::BaseActorRenderContext& context, ::Actor& actor) {
-        if (isFilteredOut(actor)) return;
+        if (isReplayEntityFilteredOut(actor)) return;
         this->origin(context, actor);
     }
 };
@@ -260,7 +258,7 @@ struct EntityVisibilityEffectsSigHook : game::StaticHookBase<
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::ActorRenderEffects); }
 
     static void detour(void* self, ::BaseActorRenderContext& context, ::Actor& actor) {
-        if (isFilteredOut(actor)) return;
+        if (isReplayEntityFilteredOut(actor)) return;
         EntityVisibilityEffectsSigHook::origin(self, context, actor);
     }
 };
@@ -300,7 +298,7 @@ struct EntityVisibilityNameTagHook : game::MemberHookBase<
         float                a,
         ::mce::Color         color
     ) {
-        if (isFilteredOut(actor)) return {};
+        if (isReplayEntityFilteredOut(actor)) return {};
         return this->origin(font, tessellator, actor, str, camTargetPos, a, color);
     }
 };
@@ -541,6 +539,9 @@ void clearEntityVisibility() {
 }
 
 bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
+    // The hand pass draws the camera's arm. Scoped subject hiding also applies without editor filters.
+    if (isReplayFirstPersonHandPass()) return false;
+    if (isReplayEntityHiddenInScope(actor)) return true;
     if (!gFiltersActors.load(std::memory_order_acquire)) return false;
     auto const state = gState.load(std::memory_order_acquire);
     if (!state || !state->filtersActors) return false;

@@ -1,5 +1,6 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
@@ -29,8 +30,9 @@ namespace playback::visuals {
 
 namespace {
 
-constexpr uint32_t WholeHudBit = 1u << HudElementCount;
-constexpr uint32_t UnknownMask = ~0u;
+constexpr uint32_t WholeHudBit      = 1u << HudElementCount;
+constexpr uint32_t TouchMovementBit = 1u << (HudElementCount + 1);
+constexpr uint32_t UnknownMask      = ~0u;
 
 constexpr HudElement kHudScreenElements[] = {
     HudElement::Chat,
@@ -44,12 +46,17 @@ constexpr HudElement kHudScreenElements[] = {
 screen::detail::ScreenCallbackGate gHudVisibilityCallbacks;
 std::atomic<uint32_t>              gLastHiddenMask{UnknownMask};
 
+[[nodiscard]] bool touchMovementHiddenNow() noexcept {
+    return exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+}
+
 [[nodiscard]] uint32_t hudScreenHiddenMaskNow() {
     uint32_t mask = 0;
     for (auto elem : kHudScreenElements) {
         if (isHudElementHiddenNow(elem)) mask |= 1u << static_cast<uint32_t>(elem);
     }
     if (isWholeHudHiddenNow()) mask |= WholeHudBit;
+    if (touchMovementHiddenNow()) mask |= TouchMovementBit;
     return mask;
 }
 
@@ -64,6 +71,7 @@ void registerBindings(HudScreenController& ctrl) {
         ctrl.bindBool(name, gHudVisibilityCallbacks.wrap(getter), gHudVisibilityCallbacks.wrap([] { return true; }));
     };
     bind(StringHash("#playback_hud_hidden"), [] { return isWholeHudHiddenNow(); });
+    bind(StringHash("#playback_hud_touch_movement_hidden"), [] { return touchMovementHiddenNow(); });
     bind(StringHash("#playback_hud_chat_hidden"), [] { return isHudElementHiddenNow(HudElement::Chat); });
     bind(StringHash("#playback_hud_boss_bar_hidden"), [] { return isHudElementHiddenNow(HudElement::BossBar); });
     bind(StringHash("#playback_hud_title_hidden"), [] { return isHudElementHiddenNow(HudElement::Title); });

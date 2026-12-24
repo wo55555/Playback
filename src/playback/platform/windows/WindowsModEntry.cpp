@@ -19,6 +19,7 @@
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/command/Command.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -151,8 +152,9 @@ private:
             return rollback();
         }
         screen::setRecordingIndicatorPosition(mConfig.record.indicatorPosition);
-        // Both optional installers return void and warn separately for each unavailable control.
+        // These installers warn separately for each unavailable control.
         screen::hookRecordControls(true);
+        visuals::installReplayHudHooks();
         visuals::hookReplayHudVisibility(true);
         if (!graphics::hookCameraRender(true)) log::warn(mContext, "Camera render hooks unavailable");
         if (!graphics::hookSeekFreeze(true)) log::warn(mContext, "Seek freeze unavailable");

@@ -244,9 +244,7 @@ LL_TYPE_INSTANCE_HOOK(
                 policy.hideSubject && isOfflineRenderClockInstalled()
             );
             auto const view = game::activeContext().presentation.load();
-            visuals::setReplaySubjectThirdPerson(
-                policy.thirdPerson || (view && (view->camera.thirdPerson || !view->visibility.firstPersonHandsVisible))
-            );
+            visuals::setReplaySubjectThirdPerson(policy.thirdPerson || (view && view->camera.thirdPerson));
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
             if (visuals::isReplaySubjectHiddenFor(visuals::SubjectHideReason::Export)) {
                 (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
@@ -591,7 +589,7 @@ void clearOfflineRenderClockSample(OfflineRenderClockToken token) {
 void resetOfflineRenderClock() {
     visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, false);
     auto const view = game::activeContext().presentation.load();
-    visuals::setReplaySubjectThirdPerson(view && (view->camera.thirdPerson || !view->visibility.firstPersonHandsVisible));
+    visuals::setReplaySubjectThirdPerson(view && view->camera.thirdPerson);
     auto const cleared = gClockState.reset();
     if (cleared.captureGeneration != 0) {
         (void)invalidateOfflineRenderSceneSampleIfCurrent(cleared.captureGeneration);
