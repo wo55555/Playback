@@ -178,7 +178,8 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept;
     void               setExportCameraViewpoint(std::optional<keyframe::CameraRenderState> viewpoint) noexcept;
-    void               updateExportObserver(keyframe::CameraRenderState const& viewpoint);
+    // True once this pose and its subject are committed; server movement settles separately.
+    bool               updateExportObserver(keyframe::CameraRenderState const& viewpoint);
     void               setExportCompatCamera(core::model::CameraKeyframeMode mode, std::optional<std::string> subject);
     [[nodiscard]] bool beginExportTimeline(int startTick);
     [[nodiscard]] bool beginExportCutSeek(int targetTick, bool forceSnapshot = true);
@@ -262,7 +263,6 @@ private:
     // Publish under mMutex without moving the clock. Only the archive owner can start the drain.
     void               queueArchiveSeekLocked(int tick, bool pauseOnLanding, bool exportSeek);
     void               queueExportSeekLocked(int tick, bool forceSnapshot);
-    [[nodiscard]] bool exportFollowsRecorderLocked() const;
     [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawIdLocked(std::string_view choice) const;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
                        sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;

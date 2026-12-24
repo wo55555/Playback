@@ -5414,14 +5414,16 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     ASSERT_EQ(fake::replayState(ctx).view.camera.mode, game::CameraMode::ExportDriven);
     ASSERT_TRUE(fake::activeCameraOverride(ctx));
     EXPECT_FLOAT_EQ(fake::activeCameraOverride(ctx)->position.x, exportPose.x);
+    // World time: tick entry, advances to ticks 1 and 2 after snapshot reload, seek landing, then post-seek sync.
+    EXPECT_EQ(calls(ctx, "applyPresentation"), 5);
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
     auto const beforeTick = calls(ctx, "applyPresentation");
-    // Seek, landing, drain and initialization publish time and follow state without preview poses.
-    EXPECT_EQ(beforeTick, 8);
+    // Finishing initialization runs the post-seek time sync once more.
+    EXPECT_EQ(beforeTick, 6);
     driveTick(engine);
     EXPECT_EQ(entitySamplerCalls, before);
-    // Only time and native follow state are published. The preview must not submit a pose.
-    EXPECT_EQ(calls(ctx, "applyPresentation"), beforeTick + 2);
+    // Only tick-entry time changes. The export observer already committed pose and follow state together.
+    EXPECT_EQ(calls(ctx, "applyPresentation"), beforeTick + 1);
     EXPECT_FALSE(engine.observerRenderSnapshot().evaluatedCamera);
     EXPECT_EQ(fake::replayState(ctx).view.camera.mode, game::CameraMode::ExportDriven);
     auto const pose = fake::activeCameraOverride(ctx);

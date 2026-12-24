@@ -28,27 +28,26 @@ uint64_t runtimeIdFor(ReplayEntityRoster const& roster, int64_t id) {
 }
 
 std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
-    using namespace protocol::PacketIds;
-    if (packetId == ContainerOpen) {
+    if (packetId == protocol::PacketIds::ContainerOpen) {
         auto const open = protocol::parseContainerOpenHeader(payload);
         if (!open || open->containerType == -1) return std::nullopt;
         return open;
     }
     protocol::ContainerOpenHeader header{};
     header.containerType = -1;
-    if (packetId == UpdateTrade) {
+    if (packetId == protocol::PacketIds::UpdateTrade) {
         auto const trade = protocol::parseUpdateTradeHeader(payload);
         if (!trade) return std::nullopt;
         header.containerId    = trade->containerId;
         header.containerType  = trade->containerType;
         header.entityUniqueId = trade->entityUniqueId;
-    } else if (packetId == UpdateEquip) {
+    } else if (packetId == protocol::PacketIds::UpdateEquip) {
         auto const equip = protocol::parseUpdateEquipHeader(payload);
         if (!equip) return std::nullopt;
         header.containerId    = equip->containerId;
         header.containerType  = equip->containerType;
         header.entityUniqueId = equip->entityUniqueId;
-    } else if (packetId != ShowModalForm) return std::nullopt;
+    } else if (packetId != protocol::PacketIds::ShowModalForm) return std::nullopt;
     return header;
 }
 
@@ -79,12 +78,30 @@ game::Status WorldDriver::present(game::WorldGuard guard, game::Presentation con
                                                : std::nullopt;
     std::optional<game::Presentation> refreshed;
     if (observer.recordedHotbarSlot != slot) refreshed.emplace(request).observer.recordedHotbarSlot = slot;
-    auto const& value  = refreshed ? *refreshed : request;
-    auto        status = mHost.camera().applyPresentation(guard, value);
+    auto status = mHost.camera().applyPresentation(guard, refreshed ? *refreshed : request);
+    // A copied presentation can also lose a mirror between the sample and capture. Each retry
+    // removes a requested feature, keeping the camera and independent body hide intact.
+    while (auto const* error = game::errorOf(status)) {
+        auto const& view = refreshed ? *refreshed : request;
+        if (error->code != game::ErrorCode::Unavailable || !view.observer.followActive || view.camera.thirdPerson)
+            break;
+        bool const mirror = error->primitive == "observerSkinHud" && (view.observer.mirrorSkin || view.observer.mirrorHud);
+        bool const hands  = mHost.clientSession().capabilityBits().has(game::CapBit::FirstPersonHands);
+        if (!mirror && !(hands && error->primitive == "firstPersonHands" && view.visibility.firstPersonHandsVisible))
+            break;
+        report(status);
+        if (!refreshed) refreshed.emplace(request);
+        if (mirror) {
+            refreshed->observer.mirrorSkin = refreshed->observer.mirrorHud = false;
+            refreshed->observer.recordedHotbarSlot.reset();
+        }
+        if (hands) refreshed->visibility.firstPersonHandsVisible = false;
+        status = mHost.camera().applyPresentation(guard, *refreshed);
+    }
     if (game::isOk(status)) {
-        if (value.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) resetObserver(guard);
+        if (request.camera.clearMode == game::ClearCameraMode::RestoreAndCancel) resetObserver(guard);
         if (refreshed) mPresentation = std::move(*refreshed);
-        else mPresentation = value;
+        else mPresentation = request;
         // A clear is a one-shot request, even when later updates copy this presentation.
         mPresentation.camera.clearMode = game::ClearCameraMode::ParkAtPose;
     }
@@ -137,58 +154,42 @@ void WorldDriver::syncNativeFollowPresentation(
     bool                   followingRecorder,
     bool                   thirdPerson
 ) {
-    auto       next         = mPresentation;
-    auto const bits         = mHost.clientSession().capabilityBits();
-    auto const id           = followActive && subjectId ? runtimeIdFor(mStreamer.roster(), *subjectId) : 0;
-    auto       policy       = evaluateFollowSubjectPolicy(followActive, thirdPerson);
-    bool       mirror       = bits.has(game::CapBit::ObserverSkinHud) && followingRecorder && policy.hideSubject;
-    next.observer           = {
-        subjectId,
-        id,
-        followActive,
-        followingRecorder,
-        mirror,
-        mirror,
-        mirror ? mPresentation.observer.recordedHotbarSlot : std::nullopt
-    };
+    if (followActive && followingRecorder && !subjectId) subjectId = protocol::kRecordedPlayerUniqueId;
+    applyFollowPresentation(mPresentation, subjectId, followActive, thirdPerson);
+}
+
+WorldDriver::SubjectBinding WorldDriver::resolveSubjectBinding(std::optional<int64_t> subjectId) const {
+    auto const kind = classifyCameraSubject(subjectId, false);
+    if (kind == CameraSubjectKind::None) return {kind, 0};
+    if (kind == CameraSubjectKind::Recorder) return {kind, protocol::kRecordedPlayerRuntimeId};
+    auto const roster = mStreamer.roster();
+    return {classifyCameraSubject(subjectId, roster.isKnownPlayer(*subjectId)), runtimeIdFor(roster, *subjectId)};
+}
+
+bool WorldDriver::applyFollowPresentation(
+    game::Presentation next, std::optional<int64_t> subjectId, bool followActive, bool thirdPerson
+) {
+    auto const bits = mHost.clientSession().capabilityBits();
+    if (!followActive) subjectId.reset();
+    auto const [kind, id] = resolveSubjectBinding(subjectId);
+    auto const policy     = evaluateFollowSubjectPolicy(followActive, thirdPerson);
+    bool const playerView = policy.hideSubject && isPlayerSubject(kind);
+    bool const mirror     = bits.has(game::CapBit::ObserverSkinHud) && playerView;
+    next.observer = {subjectId, id, followActive, kind == CameraSubjectKind::Recorder, mirror, mirror, std::nullopt};
     next.camera.thirdPerson = thirdPerson;
     if (next.camera.pose)
         next.camera.mode = mExportTimelineActive ? game::CameraMode::ExportDriven
                          : policy.thirdPerson    ? game::CameraMode::FollowThirdPerson
                                                  : game::CameraMode::Override;
     // An explicit actor choice can resolve before the roster has its runtime ID.
-    bool const hasSubject       = (subjectId && *subjectId != 0 && *subjectId != -1) || (id != 0 && id != UINT64_MAX);
-    next.visibility.hideSubject = bits.has(game::CapBit::SubjectHidden) && policy.hideSubject && hasSubject;
+    next.visibility.hideSubject = bits.has(game::CapBit::SubjectHidden) && policy.hideSubject
+                               && kind != CameraSubjectKind::None;
+    // True is the native default: platforms without the hand hook reject an explicit suppression.
     next.visibility.firstPersonHandsVisible =
-        !bits.has(game::CapBit::FirstPersonHands) || !followActive || (followingRecorder && !thirdPerson);
-    bool const recorderPreview = policy.hideSubject && followingRecorder && hasSubject && !mLiveSession
-                              && !mExportTimelineActive && !mSeekIsExport;
-    if (!recorderPreview) {
-        if (commit(std::move(next))) publishCompatSnapshot();
-        return;
-    }
-
-    // Keep the full request transactional. Only recorder preview may submit a second, reduced presentation.
-    auto const guard  = activeGuard();
-    auto const status = present(guard, next);
-    report(status);
-    if (auto const* error = game::errorOf(status)) {
-        if (error->code != game::ErrorCode::Unavailable) return;
-        bool const mirrorFailed = error->primitive == "observerSkinHud" && mirror;
-        bool const handsFailed  = error->primitive == "firstPersonHands" && bits.has(game::CapBit::FirstPersonHands)
-                              && next.visibility.firstPersonHandsVisible;
-        if (!mirrorFailed && !handsFailed) return;
-        if (mirrorFailed) {
-            next.observer.mirrorSkin = next.observer.mirrorHud = false;
-            next.observer.recordedHotbarSlot.reset();
-        }
-        // Without the subject's skin or hand renderer, the observer's own hands would be misleading.
-        next.visibility.firstPersonHandsVisible = false;
-        auto const reduced                      = present(guard, next);
-        report(reduced);
-        if (!game::isOk(reduced)) return;
-    }
+        !bits.has(game::CapBit::FirstPersonHands) || !followActive || playerView;
+    if (!commit(std::move(next))) return false;
     publishCompatSnapshot();
+    return true;
 }
 void WorldDriver::resetNativeFollowPresentation() {
     if (mPresentation.observer.followActive || mPresentation.observer.subjectActorId)
@@ -202,12 +203,9 @@ void WorldDriver::onExportCompatCameraChanged(model::CameraKeyframeMode mode, st
     publishCompatSnapshot();
 }
 
-bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force, bool* overrideCommitted) {
-    if (overrideCommitted) *overrideCommitted = false;
-    if (shouldInterruptCurrentTick()) return false;
-
-    auto const             bits = mHost.clientSession().capabilityBits();
-    game::CameraPose const camera{
+game::CameraPose WorldDriver::cameraPose(keyframe::CameraRenderState const& pose) const {
+    auto const bits = mHost.clientSession().capabilityBits();
+    return {
         {pose.x, pose.y, pose.z},
         pose.yaw,
         pose.pitch,
@@ -215,8 +213,27 @@ bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool 
         pose.fov,
         true
     };
+}
+
+game::Presentation WorldDriver::pausedPreviewPresentation(
+    keyframe::CameraRenderState const& pose, float frozenPartial
+) const {
+    auto next = mPresentation;
+    if (!next.observer.followActive || next.camera.thirdPerson) {
+        next.observer                           = {};
+        next.visibility.hideSubject             = false;
+        next.visibility.firstPersonHandsVisible = true;
+    }
+    next.camera                          = {game::CameraMode::Override, cameraPose(pose), false};
+    next.environment.partialTickOverride = frozenPartial;
+    return next;
+}
+
+bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force, bool* overrideCommitted) {
+    if (overrideCommitted) *overrideCommitted = false;
+    if (shouldInterruptCurrentTick()) return false;
     auto next        = mPresentation;
-    next.camera.pose = camera;
+    next.camera.pose = cameraPose(pose);
     next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
                      : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
                                                                              : game::CameraMode::Override;
@@ -369,7 +386,26 @@ model::Vec3 WorldDriver::clipCameraRay(model::Vec3 const& anchor, model::Vec3 co
     return keyframe::clippedCameraPosition(anchor, target, distance, clipped);
 }
 
-void WorldDriver::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
+bool WorldDriver::moveExportObserver(keyframe::CameraRenderState const& pose) {
+    if (!mExportTimelineActive) return setObserverPose(pose);
+    auto const subject = mExportCameraMode == model::CameraKeyframeMode::Interpolated
+                           ? std::nullopt : mStreamer.resolveSubjectRawId(mExportCameraSubject.value_or(""));
+    return moveExportObserver(pose, mExportCameraMode, subject);
+}
+
+bool WorldDriver::moveExportObserver(
+    keyframe::CameraRenderState const& pose, model::CameraKeyframeMode mode, std::optional<int64_t> subjectId
+) {
+    if (!mExportTimelineActive || shouldInterruptCurrentTick()) return false;
+    auto next        = mPresentation;
+    next.camera.pose = cameraPose(pose);
+    bool const follow = mode != model::CameraKeyframeMode::Interpolated;
+    if (!applyFollowPresentation(std::move(next), subjectId, follow, mode == model::CameraKeyframeMode::ThirdPerson))
+        return false;
+    // The camera is already committed even if the server move is pending or no move was needed.
+    syncObserver(false, false);
+    return true;
+}
 
 void WorldDriver::applyEntityVisibility(model::SceneVisibility const& visibility, uint64_t subjectGeneration) {
     if (shouldInterruptCurrentTick()) return;

@@ -537,9 +537,13 @@ void EditorRootView::drawExportModal(EditorFrameContext const& ctx) {
     auto const&  status      = ctx.state.exportStatus;
     ImVec2 const displaySize = ImGui::GetIO().DisplaySize;
 
-    auto* const background = ImGui::GetBackgroundDrawList();
-    background->AddRectFilled({0.0f, 0.0f}, displaySize, IM_COL32(0, 0, 0, 255));
-    if (auto const texture = mViewportPanel.gameTexture()) {
+    auto* const background         = ImGui::GetBackgroundDrawList();
+    auto const  texture            = mViewportPanel.gameTexture();
+    bool const  overlayPassthrough = !texture && playback::ui::traits().usesOverlayViewport;
+    if (!overlayPassthrough) {
+        background->AddRectFilled({0.0f, 0.0f}, displaySize, IM_COL32(0, 0, 0, 255));
+    }
+    if (texture) {
         background->AddImage(ImTextureRef(texture), {0.0f, 0.0f}, displaySize);
     }
 

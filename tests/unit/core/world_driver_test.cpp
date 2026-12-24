@@ -1,12 +1,16 @@
+#include "playback/CompatApi.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraClearPolicy.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -90,6 +94,16 @@ struct BasicWorldDriverTest : ::testing::Test {
         EXPECT_FALSE(driver.hasJoinedReplayWorld());
         driver.tickWorldLifecycle(0.25f);
         ASSERT_TRUE(driver.hasJoinedReplayWorld());
+    }
+
+    void spawnRemotePlayer() {
+        protocol::MinimalAddPlayerSpec player{};
+        player.uuid      = {1, 2, 3, 4};
+        player.name      = "Alice";
+        player.runtimeId = 5001;
+        player.uniqueId  = 5001;
+        driver.injectGamePacket(ids::AddPlayer, protocol::encodeMinimalAddPlayer(player));
+        driver.streamer().pumpOnGameThread();
     }
 
     void makeColumnReady() {
@@ -738,7 +752,7 @@ TEST_F(FollowPreviewTest, FailedSecondPresentationLeavesPreviousStateAndReportsB
     EXPECT_NE(logs[before + 1].find("second attempt failed"), std::string::npos);
 }
 
-TEST_F(FollowPreviewTest, OnlyRetriesUnavailableRequestedFeaturesDuringPreview) {
+TEST_F(FollowPreviewTest, OnlyRetriesUnavailableRequestedFeatures) {
     join();
     auto expectSingleAttempt = [&](game::ErrorCode code, std::string primitive, bool thirdPerson = false) {
         platform.attempts.clear();
@@ -758,12 +772,132 @@ TEST_F(FollowPreviewTest, OnlyRetriesUnavailableRequestedFeaturesDuringPreview) 
     fake::setCapabilities(ctx, caps);
     expectSingleAttempt(Code::Unavailable, "observerSkinHud");
     expectSingleAttempt(Code::Unavailable, "firstPersonHands");
-    fake::setAllCapabilitiesAvailable(ctx, true);
+}
+
+TEST_F(FollowPreviewTest, ExportCommitsFirstFrameAndCutsWithTheMatchingSubject) {
+    join();
+    using Camera = model::CameraKeyframeMode;
     driver.onExportTimeline(true);
-    expectSingleAttempt(Code::Unavailable, "observerSkinHud");
-    driver.onExportTimeline(false);
+    platform.attempts.clear();
+    keyframe::CameraRenderState pose{1, 2, 3, 30, 10, 0, 70};
+    ASSERT_TRUE(driver.moveExportObserver(pose, Camera::FirstPerson, protocol::kRecordedPlayerUniqueId));
+    ASSERT_EQ(platform.attempts.size(), 1u);
+    auto const first = platform.attempts.front();
+    ASSERT_TRUE(first.camera.pose);
+    EXPECT_EQ(first.camera.mode, game::CameraMode::ExportDriven);
+    EXPECT_FLOAT_EQ(first.camera.pose->position.x, 1.f);
+    EXPECT_TRUE(first.observer.followActive && first.observer.followingRecorder);
+    EXPECT_EQ(first.observer.followedRuntimeId, protocol::kRecordedPlayerRuntimeId);
+    EXPECT_TRUE(first.visibility.hideSubject && first.visibility.firstPersonHandsVisible);
+
+    pose.x = 9;
+    ASSERT_TRUE(driver.moveExportObserver(pose, Camera::FirstPerson, -42));
+    ASSERT_EQ(platform.attempts.size(), 2u);
+    auto const cut = fake::replayState(ctx).view;
+    ASSERT_TRUE(cut.camera.pose);
+    EXPECT_FLOAT_EQ(cut.camera.pose->position.x, 9.f);
+    EXPECT_EQ(cut.observer.subjectActorId, -42);
+    EXPECT_EQ(cut.observer.followedRuntimeId, 0u);
+    EXPECT_FALSE(cut.observer.followingRecorder);
+    EXPECT_TRUE(cut.visibility.hideSubject);
+    EXPECT_FALSE(cut.visibility.firstPersonHandsVisible);
+    EXPECT_FALSE(cut.observer.mirrorSkin || cut.observer.mirrorHud);
+
+    ASSERT_TRUE(driver.moveExportObserver(pose, Camera::ThirdPerson, -42));
+    EXPECT_TRUE(driver.presentation().camera.thirdPerson);
+    EXPECT_FALSE(driver.presentation().visibility.hideSubject);
+    ASSERT_TRUE(driver.moveExportObserver(pose, Camera::Interpolated, std::nullopt));
+    EXPECT_FALSE(driver.presentation().observer.followActive);
+    EXPECT_FALSE(driver.presentation().observer.subjectActorId);
+    EXPECT_FALSE(driver.presentation().camera.thirdPerson);
+    platform.failure = game::makeError(game::ErrorCode::StaleSession, {}, "applyPresentation", "expired");
+    EXPECT_FALSE(driver.moveExportObserver(pose, Camera::FirstPerson, -42));
+    EXPECT_FALSE(driver.presentation().observer.followActive);
+}
+
+TEST_F(FollowPreviewTest, RemotePlayerMirrorsInPreviewAndKeepsBodyHiddenOnExportMirrorFailure) {
+    join();
+    spawnRemotePlayer();
+    ASSERT_TRUE(driver.streamer().roster().isKnownPlayer(5001));
+    driver.syncNativeFollowPresentation(5001, true, false, false);
+    auto const view = fake::replayState(ctx).view;
+    EXPECT_TRUE(view.visibility.hideSubject && view.visibility.firstPersonHandsVisible);
+    EXPECT_TRUE(view.observer.mirrorSkin && view.observer.mirrorHud);
+    EXPECT_FALSE(view.observer.followingRecorder);
+    EXPECT_FALSE(view.observer.recordedHotbarSlot);
+    driver.onExportTimeline(true);
     driver.onSeekRequested(40, true, false);
-    expectSingleAttempt(Code::Unavailable, "firstPersonHands");
+    for (std::string const primitive : {"observerSkinHud", "firstPersonHands"}) {
+        platform.attempts.clear();
+        platform.failure = game::makeError(game::ErrorCode::Unavailable, {}, primitive, "export failed");
+        ASSERT_TRUE(driver.moveExportObserver({1, 2, 3, 30, 10, 0, 70}, model::CameraKeyframeMode::FirstPerson, 5001));
+        ASSERT_EQ(platform.attempts.size(), 2u);
+        auto const reduced = fake::replayState(ctx).view;
+        EXPECT_EQ(reduced.observer.followedRuntimeId, 5001u);
+        EXPECT_TRUE(reduced.visibility.hideSubject);
+        EXPECT_FALSE(reduced.visibility.firstPersonHandsVisible);
+        EXPECT_EQ(reduced.observer.mirrorHud, primitive == "firstPersonHands");
+    }
+}
+
+TEST_F(WorldDriverTest, PausedFirstPersonParkKeepsSubjectHiddenThroughNativeHandoff) {
+    join();
+    keyframe::CameraRenderState const eye{1, 2, 3, 30, 10, 0, 70};
+    driver.syncNativeFollowPresentation(-42, true, false, false);
+    auto const paused = driver.pausedPreviewPresentation(eye, 0.5f);
+    ASSERT_TRUE(game::isOk(driver.present(driver.sync().activeGuard(), paused)));
+    EXPECT_TRUE(driver.presentation().visibility.hideSubject);
+    EXPECT_EQ(driver.presentation().observer.subjectActorId, -42);
+    EXPECT_EQ(driver.presentation().environment.partialTickOverride, 0.5f);
+    driver.onPausedChanged(true);
+    ASSERT_TRUE(driver.setObserverPose(eye, true));
+    ASSERT_TRUE(driver.clearCameraOverride(game::ClearCameraMode::ParkAtPose));
+    auto const view = fake::replayState(ctx).view;
+    EXPECT_EQ(view.observer.subjectActorId, -42);
+    EXPECT_TRUE(view.visibility.hideSubject);
+    LivePose live{1, 2, 3, 90, 10, 70, true, true, true};
+    EXPECT_TRUE(stillAtParkedEye(live, eye));
+    live.x += 1.f;
+    EXPECT_FALSE(stillAtParkedEye(live, eye));
+    driver.syncNativeFollowPresentation({}, false, false, false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.hideSubject);
+}
+
+TEST_F(WorldDriverTest, CompatModHudRequiresFirstPersonPlayerAndVisibleHotbarAndHud) {
+    join();
+    auto const* api = playback_acquire_api(PLAYBACK_API_VERSION);
+    ASSERT_NE(api, nullptr);
+    auto const hotbar = visuals::HudElement::Hotbar;
+    bool const shown = visuals::isHudElementShown(hotbar);
+    bool const active = visuals::isReplayHudContextActive();
+    visuals::setReplayHudContextActive(true);
+    visuals::setHudElementShown(hotbar, true);
+    auto visible = [&] {
+        PlaybackState state{};
+        EXPECT_TRUE(api->getState(&state));
+        return (state.flags & PLAYBACK_STATE_SHOW_MOD_HUD) != 0;
+    };
+    driver.syncNativeFollowPresentation(protocol::kRecordedPlayerUniqueId, true, true, false);
+    EXPECT_TRUE(visible());
+    visuals::setHudElementShown(hotbar, false);
+    driver.publishCompatSnapshot();
+    EXPECT_FALSE(visible());
+    visuals::setHudElementShown(hotbar, true);
+    driver.setHudHidden(true);
+    EXPECT_FALSE(visible());
+    driver.setHudHidden(false);
+    EXPECT_TRUE(visible());
+    driver.setThirdPerson(true);
+    EXPECT_FALSE(visible());
+    driver.syncNativeFollowPresentation(-42, true, false, false);
+    EXPECT_FALSE(visible());
+    spawnRemotePlayer();
+    driver.onExportTimeline(true);
+    driver.onExportCompatCameraChanged(model::CameraKeyframeMode::FirstPerson, "entity:5001");
+    EXPECT_TRUE(driver.moveExportObserver({1, 2, 3, 30, 10, 0, 70}));
+    EXPECT_TRUE(visible());
+    visuals::setHudElementShown(hotbar, shown);
+    visuals::setReplayHudContextActive(active);
 }
 
 TEST_F(WorldDriverTest, SameColumnMovementRotationHeightAndSnapbackStayLocal) {

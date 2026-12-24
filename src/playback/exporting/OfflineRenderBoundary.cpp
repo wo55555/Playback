@@ -60,9 +60,9 @@ OfflineRenderBoundary::OfflineRenderBoundary(game::IPlatformHost& host, core::re
 OfflineRenderBoundary::~OfflineRenderBoundary() { close(); }
 
 std::chrono::steady_clock::time_point OfflineRenderBoundary::now() const {
-    using namespace std::chrono;
+    using std::chrono::steady_clock;
     return steady_clock::time_point{
-        duration_cast<steady_clock::duration>(nanoseconds{mHost.system().steadyNowNs()})
+        std::chrono::duration_cast<steady_clock::duration>(std::chrono::nanoseconds{mHost.system().steadyNowNs()})
     };
 }
 
@@ -206,6 +206,9 @@ bool OfflineRenderBoundary::open(
         return reject("Replay export timeline could not start");
     }
     mTimelineOpen = true;
+    if (cameraSample) mReplay.setExportCompatCamera(cameraSample->mode, cameraSample->subject);
+    else mReplay.setExportCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt);
+    if (cameraViewpoint) mReplay.updateExportObserver(*cameraViewpoint);
 
     mTimelineInitialized          = false;
     mInitializationTickObserved   = false;
@@ -1005,10 +1008,18 @@ OfflineRenderBoundary::Step OfflineRenderBoundary::render(ExportFramePlan const&
         sample->wholeTicks = 0;
     }
     applyExportWorldEnv(static_cast<double>(sample->replayTime.value()), sample->clientTime.partialTick());
+    if (pass == game::RenderPass::Capture) {
+        // Snapshot injection or a cut can replace the binding after the initial observer move.
+        // Rebind against the settled roster before arming this frame, including on capture retries.
+        auto const viewpoint = mReplay.exportCameraViewpoint();
+        if (!viewpoint || !mReplay.updateExportObserver(*viewpoint))
+            return failed("Could not apply the export camera and subject before capture");
+    }
     auto presentation                = mReplay.presentation();
     presentation.visibility.hideHud |= mHideHud;
     if (auto result = mReplay.present(mGuard, presentation); !game::isOk(result))
         return admission(*game::errorOf(result));
+    mReplay.publishCompatSnapshot();
 
     if (pass == game::RenderPass::Capture) {
         if (!mArmedCapture) {
@@ -1093,7 +1104,7 @@ std::optional<std::pair<int, int>> OfflineRenderBoundary::currentExportChunk() c
 }
 
 bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
-    using namespace std::chrono_literals;
+    using std::chrono::milliseconds;
     if (!mChunks && !mReplay.observerSyncPending() && !mChunkSettleStartedAt) {
         mChunkSettleComplete = true;
         return true;
@@ -1123,7 +1134,7 @@ bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
     auto step = render(frame, game::RenderPass::Settle);
     if (step == Step::Failed) return false;
     if (step == Step::Pending) return true;
-    auto const maxTime = isMajorBoundary ? 20000ms : 4000ms;
+    auto const maxTime = milliseconds{isMajorBoundary ? 20000 : 4000};
     auto const elapsed = now - *mChunkSettleStartedAt;
     auto const finish  = [&] {
         if (curChunk) mLastSettledChunk = curChunk;
@@ -1154,10 +1165,10 @@ bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
 
     // The async culler can publish several queue updates after geometry builds finish.
     bool const awaitingInitialQueue =
-        isMajorBoundary && snap.builtChunks > 0 && snap.chunkQueueSize == 0 && elapsed < 2500ms;
-    bool const   queueQuiet        = now - mChunkSettleLastQueueChangeAt >= 650ms;
+        isMajorBoundary && snap.builtChunks > 0 && snap.chunkQueueSize == 0 && elapsed < milliseconds{2500};
+    bool const   queueQuiet        = now - mChunkSettleLastQueueChangeAt >= milliseconds{650};
     size_t const inFlight          = snap.inFlight;
-    auto const   pendingSyncWindow = isMajorBoundary ? 1500ms : 300ms;
+    auto const   pendingSyncWindow = milliseconds{isMajorBoundary ? 1500 : 300};
     bool const   pendingSync       = mReplay.observerSyncPending() && elapsed < pendingSyncWindow;
     if (inFlight == 0) {
         mChunkSettleBestInFlight   = std::numeric_limits<size_t>::max();
@@ -1178,7 +1189,7 @@ bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
     bool const     settled            = mChunkSettleZeroStreak >= requiredZeroStreak;
     bool const     hitCap             = mChunkSettlePasses >= maxPasses || elapsed >= maxTime;
     bool const     stalled            = inFlight > 0 && !madeProgress && inFlight >= mChunkSettleBestInFlight
-                      && now - mChunkSettleLastProgressAt >= 1500ms;
+                      && now - mChunkSettleLastProgressAt >= milliseconds{1500};
     if (settled || hitCap || stalled) {
         if (!settled) {
             log::debug(

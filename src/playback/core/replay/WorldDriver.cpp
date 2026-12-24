@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
@@ -21,6 +22,7 @@
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/utils/Log.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include <stdexcept>
 
 #include <algorithm>
@@ -687,9 +689,9 @@ void WorldDriver::applyLocalPlayerPayload(std::string_view payload) {
 }
 
 void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer) {
-    using namespace protocol::PacketIds;
+    namespace ids = protocol::PacketIds;
     if (isLocalPlayer) {
-        if (packetId != AddPlayer || (mInSnapshot && mSnapshotLocalPlayerApplied)
+        if (packetId != ids::AddPlayer || (mInSnapshot && mSnapshotLocalPlayerApplied)
             || !protocol::parseAddPlayerHeader(payload)) {
             addDrops(mDroppedPackets, 1);
             return;
@@ -700,11 +702,11 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
         if (capabilities().supportsScreenPreview) trackScreenPacket(packetId, payload);
         return;
     }
-    if (packetId == RemoveActor && mScreenPreviewState.active()) {
+    if (packetId == ids::RemoveActor && mScreenPreviewState.active()) {
         auto const actor = protocol::parseRemoveActorUniqueId(payload);
         if (actor && mScreenPreviewState.shouldCloseForRemovedActor(*actor)) closeScreenPreview();
     }
-    if (packetId == ChangeDimension) {
+    if (packetId == ids::ChangeDimension) {
         if (auto const target = protocol::parseChangeDimension(payload)) {
             auto pose = readLivePose();
             if (target->hasPosition) {
@@ -721,7 +723,7 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
     if (PacketStreamer::isChunkPacketId(packetId) && nativeChunksAvailable()) {
 
         std::optional<std::string> adapted;
-        if (mCrossVersionMode && packetId == FullChunkData) {
+        if (mCrossVersionMode && packetId == ids::FullChunkData) {
             adapted = protocol::adaptLevelChunkClientBiomeUpdate(
                 payload,
                 protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60)
@@ -736,8 +738,8 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
         return;
     }
     std::string rewrittenMode;
-    if (packetId == StartGame) observeStartGameType(payload);
-    if (packetId == UpdatePlayerGameType) {
+    if (packetId == ids::StartGame) observeStartGameType(payload);
+    if (packetId == ids::UpdatePlayerGameType) {
         int64_t    target{};
         uint64_t   tick{};
         auto const mode = protocol::extractUpdatePlayerGameType(payload, &target, &tick);
@@ -748,7 +750,7 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
             payload = rewrittenMode;
         }
     }
-    bool const checkInjection = !mInSnapshot && (packetId == GameRulesChanged || packetId == LevelEvent);
+    bool const checkInjection = !mInSnapshot && (packetId == ids::GameRulesChanged || packetId == ids::LevelEvent);
     auto const observed =
         mEnvironmentObserver
             .observe(packetId, payload, mInSnapshot, checkInjection && chunkInjectionHoldsReplay(), false);
@@ -1028,14 +1030,19 @@ void WorldDriver::publishCompatSnapshot() const {
         snapshot.catchingUp              = mSeekTargetTick >= 0 || mBulkSeekMode;
         snapshot.firstPersonFollow       = mFollowingRecorderFirstPerson;
         snapshot.thirdPersonFollow       = mFollowingRecorder && !mFollowingRecorderFirstPerson;
-        snapshot.wholeHudHidden          = mPresentation.visibility.hideHud;
+        snapshot.wholeHudHidden          = mPresentation.visibility.hideHud || visuals::isWholeHudHiddenNow();
         snapshot.currentTick             = mCurrentTick;
         snapshot.totalTicks              = mTotalTicks;
         snapshot.playbackSpeed           = mPlaybackSpeed;
         snapshot.replayTimeSeconds       = mCurrentTick / 20.0;
         snapshot.recordedPlayerRuntimeId = protocol::kRecordedPlayerRuntimeId;
         std::optional<int64_t> subject;
-        if (mExportTimelineActive) {
+        if (mExportTimelineActive && mPresentation.camera.mode == game::CameraMode::ExportDriven) {
+            auto const& observer = mPresentation.observer;
+            snapshot.firstPersonFollow = observer.followActive && !mPresentation.camera.thirdPerson;
+            snapshot.thirdPersonFollow = observer.followActive && mPresentation.camera.thirdPerson;
+            if (observer.followActive) subject = observer.subjectActorId;
+        } else if (mExportTimelineActive) {
             snapshot.firstPersonFollow = mExportCameraMode == model::CameraKeyframeMode::FirstPerson;
             snapshot.thirdPersonFollow = mExportCameraMode == model::CameraKeyframeMode::ThirdPerson;
             if (snapshot.firstPersonFollow || snapshot.thirdPersonFollow) {
@@ -1047,15 +1054,15 @@ void WorldDriver::publishCompatSnapshot() const {
             subject                    = mPresentation.observer.subjectActorId;
             snapshot.firstPersonFollow = !mPresentation.camera.thirdPerson;
             snapshot.thirdPersonFollow = mPresentation.camera.thirdPerson;
-
-
         } else if (mFollowingRecorder) {
             subject = protocol::kRecordedPlayerUniqueId;
         }
         if (subject) {
-            snapshot.followedActorRuntimeId = *subject == protocol::kRecordedPlayerUniqueId
-                                                ? protocol::kRecordedPlayerRuntimeId
-                                                : mStreamer.roster().resolveRuntimeId(*subject).value_or(0);
+            auto const binding              = resolveSubjectBinding(subject);
+            snapshot.followedActorRuntimeId = binding.runtimeId;
+            snapshot.firstPersonModHudVisible = snapshot.firstPersonFollow && isPlayerSubject(binding.kind)
+                                             && !snapshot.wholeHudHidden
+                                             && visuals::isHudElementShown(visuals::HudElement::Hotbar);
         }
     }
     integration::publishCompatSessionSnapshot(snapshot);

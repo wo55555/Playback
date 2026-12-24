@@ -1250,7 +1250,19 @@ void Replayer::evaluateCameraPresentationOwned() {
                 return;
             }
             bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
-            if (pausedNative) {
+            auto const& parked = mObserverRenderSnapshot;
+            bool const atFirstPersonEye = pausedNative && effectiveMode == CameraMode::FirstPerson
+                && (camOut.applyOverride || (parked.followViewActive && !parked.thirdPerson
+                    && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
+            if (atFirstPersonEye) {
+                // Clearing the override hands input back to the user. Keep the eye position fixed
+                // for subsequent movement checks, including when only the view direction changes.
+                if (!camOut.applyOverride) render.evaluatedCamera = parked.evaluatedCamera;
+                if (!render.effectiveSubjectId && parked.followViewActive && !parked.thirdPerson) {
+                    render.effectiveSubjectId = parked.effectiveSubjectId;
+                    render.followingRecorder  = parked.followingRecorder;
+                }
+            } else if (pausedNative) {
                 effectiveMode = CameraMode::Interpolated;
                 render.effectiveSubjectId.reset();
                 render.eyeAnchor.reset();
@@ -1266,7 +1278,8 @@ void Replayer::evaluateCameraPresentationOwned() {
                        && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
                 mPendingObserverPark = render.evaluatedCamera;
             }
-            if (!camOut.clearOverride && mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
+            if (!camOut.clearOverride && mPendingObserverPark
+                && (effectiveMode == CameraMode::Interpolated || atFirstPersonEye)) {
                 render.parkPending     = true;
                 render.evaluatedCamera = mPendingObserverPark;
             }
@@ -1276,13 +1289,14 @@ void Replayer::evaluateCameraPresentationOwned() {
         mObserverRenderSnapshot = render;
     }
     publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
+    // The offline sample owns the whole presentation. A client tick must not replace just its subject.
+    if (exportActive) return;
     mDriver.syncNativeFollowPresentation(
         render.effectiveSubjectId,
         render.followViewActive,
         render.followingRecorder,
         render.thirdPerson
     );
-    if (exportActive) return;
     if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
     // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
     if (camOut.setThirdPerson)
@@ -1447,16 +1461,7 @@ void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float 
     // Publish the frame before freezing the level. The next owned tick moves the observer.
     auto const guard = mLiveSessionAtomic.load(std::memory_order_acquire) ? mHost.clientSession().sessionState().guard
                                                                           : mDriver.sync().activeGuard();
-    auto next = mDriver.presentation();
-    next.camera = {game::CameraMode::Override,
-                   game::CameraPose{{p.x, p.y, p.z}, p.yaw, p.pitch,
-                                    mDriver.capabilities().supportsCameraRoll ? p.roll : 0.0f, p.fov, true},
-                   false};
-    next.observer                           = {};
-    next.visibility.hideSubject             = false;
-    next.visibility.firstPersonHandsVisible = true;
-    next.environment.partialTickOverride    = frozenPartial;
-    auto const status = present(guard, next);
+    auto const status = present(guard, mDriver.pausedPreviewPresentation(p, frozenPartial));
     if (auto error = game::errorOf(status)) log::warn(mHost.context(), "Failed to publish paused camera: {}", error->reason);
 }
 
@@ -1964,30 +1969,33 @@ void Replayer::setExportCameraViewpoint(std::optional<keyframe::CameraRenderStat
     mExport.setCameraViewpoint(std::move(viewpoint));
 }
 
-bool Replayer::exportFollowsRecorderLocked() const {
-    if (mExport.shotMode() == CameraMode::Interpolated) return false;
-    auto const choice = mExport.shotSubject().value_or(mCamera.effectiveSubjectChoice());
-    return choice.empty()
-        || mPublishedSnapshot->poses->resolveSubjectRawId(choice) == protocol::kRecordedPlayerUniqueId;
-}
-
-void Replayer::updateExportObserver(keyframe::CameraRenderState const& viewpoint) {
-    auto const world = mDriver.worldState();
-    CameraMode mode;
-    bool       followingRecorder;
+bool Replayer::updateExportObserver(keyframe::CameraRenderState const& viewpoint) {
+    auto const             world = mDriver.worldState();
+    CameraMode             mode;
+    std::optional<int64_t> subjectId;
+    std::string            choice;
     {
         std::lock_guard lock(mMutex);
         bool const      joined = mLiveSession || world.joined || world.ready;
         if (mExport.phase() == ReplayExportTimelinePhase::Inactive || !joined || world.dimensionTransitionPending
             || !std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y) || !std::isfinite(viewpoint.z)
-            || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
-            return;
+            || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)
+            || !std::isfinite(viewpoint.roll) || !std::isfinite(viewpoint.fov)) {
+            return false;
         }
-        mode              = mExport.shotMode();
-        followingRecorder = exportFollowsRecorderLocked();
+        mode = mExport.shotMode();
+        if (mode != CameraMode::Interpolated) {
+            choice    = mExport.shotSubject().value_or(mCamera.effectiveSubjectChoice());
+            subjectId = resolveReplaySubjectRawIdLocked(choice);
+        }
     }
-    publishCameraFeedback(mDriver, mode, followingRecorder, {viewpoint.x, viewpoint.y, viewpoint.z, true});
-    mDriver.moveExportObserver(viewpoint);
+    if (mode != CameraMode::Interpolated && !subjectId) subjectId = mDriver.streamer().resolveSubjectRawId(choice);
+    if (!mDriver.moveExportObserver(viewpoint, mode, subjectId)) return false;
+    publishCameraFeedback(
+        mDriver, mode, subjectId == protocol::kRecordedPlayerUniqueId, {viewpoint.x, viewpoint.y, viewpoint.z, true}
+    );
+    // During preparation the observer can move before a UUID is bound. Capture must wait for a valid identity.
+    return mode == CameraMode::Interpolated || classifyCameraSubject(subjectId, false) != CameraSubjectKind::None;
 }
 
 void Replayer::setExportCompatCamera(core::model::CameraKeyframeMode mode, std::optional<std::string> subject) {
@@ -2006,7 +2014,6 @@ void Replayer::setExportCompatCamera(core::model::CameraKeyframeMode mode, std::
             subjectView = *storedSubject;
         }
         mDriver.onExportCompatCameraChanged(mode, subjectView);
-        mDriver.publishCompatSnapshot();
     }
 }
 

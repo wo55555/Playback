@@ -2,6 +2,7 @@
 
 #include "playback/core/model/CameraKeyframeMode.h"
 
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
@@ -148,9 +149,14 @@ public:
                             );
     void onExportCompatCameraChanged(model::CameraKeyframeMode mode, std::optional<std::string_view> subject);
     bool setObserverPose(keyframe::CameraRenderState const& pose, bool force = false, bool* overrideCommitted = nullptr);
+    [[nodiscard]] game::Presentation
+    pausedPreviewPresentation(keyframe::CameraRenderState const& pose, float frozenPartial) const;
     [[nodiscard]] std::optional<CapturedCameraPose> captureClientCamera() const;
     [[nodiscard]] model::Vec3 clipCameraRay(model::Vec3 const& anchor, model::Vec3 const& target) const;
-    void                      moveExportObserver(keyframe::CameraRenderState const& pose);
+    bool moveExportObserver(keyframe::CameraRenderState const& pose);
+    bool moveExportObserver(
+        keyframe::CameraRenderState const& pose, model::CameraKeyframeMode mode, std::optional<int64_t> subjectId
+    );
     void               applyEntityVisibility(model::SceneVisibility const& visibility, uint64_t subjectGeneration);
     void               clearEntityVisibility();
     void               invalidateEntityVisibility() noexcept;
@@ -169,6 +175,15 @@ private:
 
     // WorldDriverPresentation.cpp: synchronous game-thread preview helpers.
     void               resetNativeFollowPresentation();
+    struct SubjectBinding {
+        CameraSubjectKind kind;
+        uint64_t          runtimeId;
+    };
+    [[nodiscard]] SubjectBinding resolveSubjectBinding(std::optional<int64_t> subjectId) const;
+    [[nodiscard]] game::CameraPose cameraPose(keyframe::CameraRenderState const& pose) const;
+    bool applyFollowPresentation(
+        game::Presentation next, std::optional<int64_t> subjectId, bool followActive, bool thirdPerson
+    );
     void               resetScreenPreview();
     void               trackScreenPacket(uint16_t packetId, std::string_view payload);
     [[nodiscard]] bool canOpenScreenPreview() const;
