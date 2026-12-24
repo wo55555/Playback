@@ -6,6 +6,7 @@
 
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/utils/Log.h"
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -185,10 +187,9 @@ float actorYaw(uintptr_t actor, uint32_t component, float yaw) {
     return yaw;
 }
 
-std::optional<bool> actorOnGround(uintptr_t actor) {
+std::optional<bool> hasActorTag(uintptr_t actor, uint32_t id) {
     // Empty EnTT tags have sparse membership but no dense payload. Once the type key matches,
     // the next 32-bit load is the sparse slot. Stop there so the probe never reads past the pool.
-    constexpr auto id = fnv1a32("OnGroundFlagComponent");
     bool entityIdRead = false, matched = false, slotRead = false;
     auto reader = [&](uintptr_t address, size_t bytes, void* out) {
         if (slotRead) {
@@ -212,6 +213,84 @@ std::optional<bool> actorOnGround(uintptr_t actor) {
         || result.stage == ProbeStage::pageNull || result.stage == ProbeStage::versionMismatch)
         return false;
     return std::nullopt;
+}
+
+std::optional<bool> actorOnGround(uintptr_t actor) {
+    return hasActorTag(actor, fnv1a32("OnGroundFlagComponent"));
+}
+
+struct EntityContext;
+
+// The embedded context immediately follows the Actor vptr (see EntityComponentProbe.h).
+EntityContext* actorContext(void* actor) {
+    return isSanePtr(actor) ? reinterpret_cast<EntityContext*>(static_cast<std::byte*>(actor) + sizeof(void*)) : nullptr;
+}
+
+void setOnGroundFlag(EntityContext* context, bool grounded) {
+    auto const& a = AndroidGameRuntime::instance().anchors();
+    if (!isSanePtr(context) || !a.onGroundSetFlagVa || !isCodePtrInImage(a.onGroundSetFlagVa, a)) return;
+    using Set = void (*)(EntityContext*, bool);
+    reinterpret_cast<Set>(mc::stripTag(a.onGroundSetFlagVa))(context, grounded);
+}
+
+// A failed sparse read is not evidence of absence. Recheck the actual pool returned by assure.
+bool vacantSlot(void* storage, uint32_t id, AndroidGameAnchors const& a) {
+    struct Header { uintptr_t table, begin, end; } header{};
+    if (!isSanePtr(storage) || mc::stripTag(storage) % alignof(Header) || !a.imageSize
+        || !readActorMemory(mc::stripTag(storage), sizeof(header), &header) || !isValidVtable(header.table, a)) return false;
+    auto const begin = mc::stripTag(header.begin), end = mc::stripTag(header.end);
+    if (!begin && !end) return true;
+    if (!isSaneAddr(begin) || end < begin || begin % alignof(uintptr_t) || end % alignof(uintptr_t)) return false;
+    auto const pageIndex = (id >> 11) & 0x7fu;
+    if (pageIndex >= (end - begin) / sizeof(uintptr_t)) return true;
+    uintptr_t page{};
+    if (!readActorMemory(begin + pageIndex * sizeof(page), sizeof(page), &page)) return false;
+    if (!page) return true;
+    uint32_t slot{};
+    return !(page % alignof(uint32_t)) && readActorMemory(mc::stripTag(page) + (id & 0x7ffu) * sizeof(slot), sizeof(slot), &slot)
+        && slot == UINT32_MAX;
+}
+
+void syncFallFlyTicks(void* actor, AndroidGameAnchors const& a, bool snap) {
+    if (!isCodePtrInImage(a.entityGetStatusFlagVa, a) || !isCodePtrInImage(a.fallFlyTicksAssureVa, a)
+        || !isCodePtrInImage(a.fallFlyTicksEmplaceRawVa, a)) return;
+    auto* context = actorContext(actor);
+    if (!context) return;
+    constexpr int glidingFlag = 32; // Bedrock EntityDataFlagGliding
+    using GetFlag = bool (*)(EntityContext const*, int);
+    bool const gliding = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa))(context, glidingFlag);
+    constexpr auto hash = fnv1a32("FallFlyTicksComponent");
+    uint32_t ticks{};
+    uint32_t* dst{};
+    auto reader = [&](uintptr_t address, size_t size, void* out) {
+        if (!readActorMemory(address, size, out)) return false;
+        if (out == &ticks) dst = reinterpret_cast<uint32_t*>(address);
+        return true;
+    };
+    auto probe = [&] {
+        return probeEntityComponentBytes(reader, mc::stripTag(actor), hash, sizeof(ticks), 0, &ticks, sizeof(ticks));
+    };
+    auto const before = probe();
+    if (before.stage != ProbeStage::ok) {
+        if (!gliding || (before.stage != ProbeStage::typeNotRegistered && before.stage != ProbeStage::pageNull
+            && before.stage != ProbeStage::pageOutOfRange && before.stage != ProbeStage::versionMismatch)) return;
+        uint64_t runtimeId{};
+        auto const live = probeEntityComponentBytes(readActorMemory, mc::stripTag(actor), kRuntimeIdComponentId,
+                                                     sizeof(runtimeId), 0, &runtimeId, sizeof(runtimeId));
+        if (live.stage != ProbeStage::ok || live.registry != before.registry || live.entityId != before.entityId
+            || !isSaneAddr(live.registry) || !runtimeId || runtimeId == UINT64_MAX) return;
+        using Assure = void* (*)(void*, uint32_t);
+        using Emplace = void* (*)(void*, uint32_t*, uint32_t);
+        auto* storage = reinterpret_cast<Assure>(mc::stripTag(a.fallFlyTicksAssureVa))(
+            reinterpret_cast<void*>(live.registry), hash);
+        if (!vacantSlot(storage, live.entityId, a)) return;
+        auto id = live.entityId;
+        reinterpret_cast<Emplace>(mc::stripTag(a.fallFlyTicksEmplaceRawVa))(storage, &id, 0);
+        auto const after = probe();
+        if (after.stage != ProbeStage::ok || after.registry != live.registry || after.entityId != live.entityId) return;
+    }
+    if (!isSanePtr(dst) || mc::stripTag(dst) % alignof(uint32_t) || ticks >= std::numeric_limits<int>::max()) return;
+    *dst = static_cast<uint32_t>(core::replay::stepFallFlyTicks(static_cast<int>(ticks), gliding, snap));
 }
 
 struct ActorTransform {
@@ -393,6 +472,21 @@ std::optional<game::ActorState> actorPose(
 
 } // namespace
 
+namespace mc {
+bool vacantReplaySlot(void* storage, uint32_t id, AndroidGameAnchors const& a) {
+    return vacantSlot(storage, id, a);
+}
+
+void syncReplayPoseFlags(void* actor, std::optional<bool> grounded, bool stepGlide, bool snap) {
+    if (grounded) setOnGroundFlag(actorContext(actor), *grounded);
+    if (stepGlide) syncFallFlyTicks(actor, AndroidGameRuntime::instance().anchors(), snap);
+}
+
+std::optional<bool> itemUseTicksDuringMovement(uintptr_t actor) {
+    return hasActorTag(actor, fnv1a32("ItemInUseTicksDuringMovementComponent"));
+}
+} // namespace mc
+
 struct AndroidGameRuntime::ScopedEntityRenderPose::SavedPoses {
     std::vector<ActorMotion> actors;
 
@@ -519,7 +613,7 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     using Fetch = void* (*)(void*, int64_t, bool);
     auto* actor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, sample.actorUniqueId, false);
     ActorTransform t;
-    if (!liveTransform(actor, a, readLocalDimensionId(), t)) return false;
+    if (!liveTransform(actor, a, readLocalDimensionId(), t) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return false;
     Vec3Data const pos{sample.x, sample.y, sample.z};
     Vec2Data const rot{sample.pitch, sample.yaw};
     ActorMotion motion;
@@ -534,6 +628,7 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
     motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw);
     motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
+    setOnGroundFlag(actorContext(actor), sample.onGround);
     return true;
 }
 
@@ -850,7 +945,7 @@ AndroidGameRuntime::ScopedHiddenSubjectFlags::ScopedHiddenSubjectFlags(AndroidGa
     using GetFlag = bool (*)(void const*, int);
     auto getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
     setFlag = reinterpret_cast<decltype(setFlag)>(mc::stripTag(a.entitySetStatusFlagVa));
-    context = static_cast<std::byte*>(actor) + 8;
+    context = actorContext(actor);
     invisible = getFlag(context, kInvisible);
     hiddenWhenInvisible = getFlag(context, kHiddenWhenInvisible);
     setFlag(context, kInvisible, true);

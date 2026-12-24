@@ -696,6 +696,10 @@ struct ScopedGrantedClientTick {
 };
 } // namespace
 
+namespace detail {
+void observeHandRendererTick(void* renderer) noexcept;
+} // namespace detail
+
 void detail::itemInHandRendererTickDetour(void* self) {
     auto const orig = reinterpret_cast<decltype(&itemInHandRendererTickDetour)>(
         loadOrigPtr(presentationHooks.mOrigItemInHandRendererTick)
@@ -717,6 +721,7 @@ void detail::itemInHandRendererTickDetour(void* self) {
     auto const lastNs   = std::chrono::duration_cast<std::chrono::nanoseconds>(lastTime.time_since_epoch());
     writeField<int64_t>(self, lastOff, lastNs.count());
     orig(self);
+    if (!runtime.isStopping()) detail::observeHandRendererTick(self);
 }
 
 void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick) {

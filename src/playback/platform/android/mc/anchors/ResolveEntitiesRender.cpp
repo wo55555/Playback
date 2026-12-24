@@ -2496,6 +2496,79 @@ void resolveBobView(ResolveContext& ctx, std::set<uintptr_t> const& candidates) 
     else out.notes.push_back("LevelRendererPlayer bobView: expected 1 tilt match, got " + std::to_string(matches.size()));
 }
 
+struct PoseComponentCalls {
+    std::set<uintptr_t> assure;
+    std::set<uintptr_t> emplace;
+};
+
+// B.cond and CB[N]Z use imm19; TB[N]Z uses imm14. Offsets are in instructions.
+unsigned poseBranchBits(uint32_t w) {
+    if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) return 19;
+    return (w & 0x7e000000u) == 0x36000000u ? 14 : 0;
+}
+
+void collectPoseCalls(
+    ResolveContext const& ctx, uint32_t const* p, size_t n, size_t i, uint32_t hash, uint32_t zeroStore,
+    PoseComponentCalls& calls
+) {
+    auto const& img = ctx.img;
+    auto const base = img.textRange.start;
+    auto const reg = p[i] & 31u;
+    if (reg == 31 || !loadsHash(p, n, i, hash)) return;
+    auto const pc = base + i * 4;
+    auto const [fn, end] = img.funcBounds(pc);
+    if (!fn || fn > pc || end <= pc) return;
+    auto const limit = std::min(n, size_t((end - base) / 4));
+    auto const high = 0x72a00000u | ((hash >> 16) << 5) | reg;
+    size_t call = i + 1;
+    bool complete = false;
+    for (; call < std::min(limit, i + 13); ++call) {
+        auto const w = p[call];
+        if (arm64decode::isBl(w)) break;
+        if (w == kInsnRet || decBrBlr(w) || decBBl(w, base + call * 4) || poseBranchBits(w)) return;
+        if (w == high) complete = true;
+        else if ((w & 31u) == reg) return; // Do not follow a potentially clobbered hash.
+    }
+    if (!complete || call >= std::min(limit, i + 13)) return;
+    auto const assure = renderCall(img, base, p, call);
+    if (!ctx.concreteEntry(assure)) return;
+    if (img.funcSize(assure) >= 0x40) calls.assure.insert(assure);
+    if (!zeroStore) return;
+
+    // Inspect both successors of sparse-set checks, including out-of-line miss blocks.
+    auto inspect = [&](size_t first) {
+        for (size_t j = first; j < first + 8 && j < limit; ++j) {
+            auto const br = decBBl(p[j], base + j * 4);
+            if (p[j] == kInsnRet || decBrBlr(p[j]) || (br && !br->isBl) || poseBranchBits(p[j])) break;
+            if (!arm64decode::isBl(p[j])) continue;
+            bool hasStr = false, hasX1 = false, hasW2Z = false;
+            size_t const winStart = j > first ? std::max(first, j - std::min<size_t>(j, 6)) : first;
+            for (size_t k = winStart; k < j; ++k) {
+                auto const w = p[k];
+                if ((w & 0xffc003e0u) == 0xb90003e0u && (w & 31u) != 31u) hasStr = true;
+                else if ((w & 0xffc003ffu) == 0x910003e1u) hasX1 = true;
+                else if (w == 0x2a1f03e2u) hasW2Z = true;
+            }
+            if (!hasStr || !hasX1 || !hasW2Z) continue;
+            auto const target = renderCall(img, base, p, j);
+            if (!ctx.concreteEntry(target)) continue;
+            auto const [bytes, body, count] = img.getFuncInsns(target, img.funcSize(target) / 4);
+            if (body && std::find(body, body + count, zeroStore) != body + count) calls.emplace.insert(target);
+        }
+    };
+    for (size_t j = call + 1; j < std::min(limit, call + 65); ++j) {
+        auto const w = p[j];
+        if (w == kInsnRet || decBrBlr(w) || decBBl(w, base + j * 4)) break;
+        auto const bits = poseBranchBits(w);
+        if (!bits) continue;
+        auto const delta = static_cast<int32_t>(w << (27 - bits)) >> (32 - bits);
+        auto const dest = static_cast<int64_t>(j) + delta;
+        if (dest < 0 || size_t(dest) >= limit || base + size_t(dest) * 4 < fn) continue;
+        inspect(size_t(dest));
+        inspect(j + 1);
+    }
+}
+
 void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
@@ -2507,6 +2580,10 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
     std::set<uintptr_t> groundFns, bobFns;
     std::set<uintptr_t> contextTargets;
     std::set<ItemLayout> layouts;
+    PoseComponentCalls fallFly, movement, item;
+    constexpr uint32_t fallFlyHash = 0x488c0df4u, movementHash = 0x9b80c0c9u, itemHash = 0x05b90aefu;
+    constexpr uint32_t clearTicks = 0xb900001fu; // str wzr,[x0]
+    constexpr uint32_t clearItem  = 0xa9007c1fu; // stp xzr,xzr,[x0]
     bool lookup = false;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0x52800061u) elementArgs.push_back(range.start + i * 4); // mov w1, #3
@@ -2518,6 +2595,13 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
         if ((p[i] & 0x7fc00000u) == 0x52800000u) {
             auto const half = (p[i] >> 5) & 0xffffu;
             auto const shift = (p[i] & (1u << 21)) ? 16u : 0u;
+            if (!shift && !(p[i] >> 31)) {
+                switch (half) {
+                case fallFlyHash & 0xffffu: collectPoseCalls(ctx, p, n, i, fallFlyHash, clearTicks, fallFly); break;
+                case movementHash & 0xffffu: collectPoseCalls(ctx, p, n, i, movementHash, 0, movement); break;
+                case itemHash & 0xffffu: collectPoseCalls(ctx, p, n, i, itemHash, clearItem, item); break;
+                }
+            }
             bool const ground = half == ((kOnGroundFlagHash >> shift) & 0xffffu);
             if ((ground || half == ((kBobScale >> shift) & 0xffffu))
                 && hasAnimationConstant(p + i, std::min<size_t>(n - i, 17), ground ? kOnGroundFlagHash : kBobScale)) {
@@ -2544,6 +2628,21 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx) {
         lookup = true;
         collectItemLayout(p, limit, i, layouts);
     }
+    auto unique = [&](char const* name, std::set<uintptr_t> const& targets, uintptr_t& va, bool ready = true) {
+        va = ready && targets.size() == 1 ? *targets.begin() : 0;
+        if (!va) {
+            auto note = std::string(name) + ": expected 1 target, got " + std::to_string(targets.size());
+            if (!ready) note += "; prerequisite assure target unresolved";
+            ctx.out.notes.push_back(std::move(note));
+        }
+    };
+    auto& anchors = ctx.out;
+    unique("fallFlyTicksAssureVa", fallFly.assure, anchors.fallFlyTicksAssureVa);
+    unique("fallFlyTicksEmplaceRawVa", fallFly.emplace, anchors.fallFlyTicksEmplaceRawVa,
+           anchors.fallFlyTicksAssureVa != 0);
+    unique("itemInUseTicksDuringMovementAssureVa", movement.assure, anchors.itemInUseTicksDuringMovementAssureVa);
+    unique("itemInUseAssureVa", item.assure, anchors.itemInUseAssureVa);
+    unique("itemInUseEmplaceRawVa", item.emplace, anchors.itemInUseEmplaceRawVa, anchors.itemInUseAssureVa != 0);
     resolveHudTouchControls(ctx, elementArgs);
     resolveEntityStatusFlags(ctx, contextTargets);
     resolveMobSwing(ctx, attackGetters, swingTicks);

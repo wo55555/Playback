@@ -622,6 +622,13 @@ struct AndroidGameAnchors {
     int32_t   actorSpatialNetworkDataOff     = -1;
     int32_t   actorCategoriesOff             = -1;
 
+    // Optional EnTT component access for live pose playback.
+    uintptr_t fallFlyTicksAssureVa                 = 0;
+    uintptr_t fallFlyTicksEmplaceRawVa             = 0;
+    uintptr_t itemInUseTicksDuringMovementAssureVa = 0;
+    uintptr_t itemInUseAssureVa                    = 0;
+    uintptr_t itemInUseEmplaceRawVa                = 0;
+
     // SubChunk reset & LevelChunk deserializer anchors (A5.4b, optional)
     uintptr_t subChunkResetLightsVa               = 0;
     uintptr_t subChunkResetVa                     = 0;

@@ -1,4 +1,11 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
+
+namespace playback::platform::android::mc {
+void syncReplayPoseFlags(void* actor, std::optional<bool> grounded, bool stepGlide, bool snap);
+std::optional<bool> itemUseTicksDuringMovement(uintptr_t actor);
+}
 
 namespace playback::game::world::internal {
 namespace {
@@ -21,6 +28,18 @@ using namespace game::world::internal;
 
 class AndroidWorldActorDriver final : public game::IActorAccessCap {
     game::Context& mContext;
+    core::replay::ItemUseTickTracker mItemUse;
+    WorldGuard mUseGuard{};
+    std::weak_ptr<core::replay::EntityRenderPoseStore const> mUseStore;
+    int64_t mUseTick{-1};
+    struct Track {
+        uint64_t runtimeId{}, registry{};
+        uint32_t entity{};
+        bool recordedPlayer{}, grounded{}, moved{};
+    };
+    std::unordered_map<int64_t, Track> mTracks;
+    bool syncAnimations(Runtime&, WorldGuard, std::optional<bool> bulk, bool hold);
+    void syncUse(Runtime&, void*, int64_t, bool hold);
 
 public:
     explicit AndroidWorldActorDriver(game::Context& c) : mContext(c) {}
@@ -35,6 +54,7 @@ public:
     Status applyEntityMoveSample(WorldGuard, core::format::EntityMoveSample const&) override;
     Status resetEntityInterpolation(WorldGuard, std::uint64_t runtimeId) override;
     Status holdItemUseBetweenTicks(WorldGuard) override;
+    Status finishReplayActorTick(WorldGuard, bool bulkCatchUp) override;
 };
 
 Result<std::string> AndroidWorldActorDriver::serializeItemRegistry(WorldGuard g) {
@@ -935,72 +955,153 @@ void AndroidWorldActorDriver::setEntityPoseSampler(core::replay::EntityPoseSampl
     c.entityPoseSampler = sampler;
 }
 
+namespace {
+struct ItemUsePayload {
+    uintptr_t item;
+    int32_t duration;
+};
+
+void* replayActor(Runtime& rt, WorldGuard g, int64_t id, uint64_t& rid, ProbeResult& key, bool& player) {
+    auto const& a = rt.anchors();
+    auto* level = liveLevel(g);
+    if (!isSanePtr(level) || !isCodePtrInImage(a.levelFetchEntityVa, a)) return nullptr;
+    using Fetch = void* (*)(void*, int64_t, bool);
+    auto* actor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, id, false);
+    if (!isSanePtr(actor)) return nullptr;
+    auto const address = mc::stripTag(actor);
+    uintptr_t vt{};
+    auto reader = [](uintptr_t at, size_t size, void* out) { return readProcessMemory(mc::stripTag(at), size, out); };
+    key = probeEntityComponentBytes(reader, address, kRuntimeIdComponentId, sizeof(rid), 0, &rid, sizeof(rid));
+    if (key.stage != ProbeStage::ok || !rid || rid == UINT64_MAX || !reader(address, sizeof(vt), &vt)
+        || !isValidVtable(vt, a) || mc::stripTag(vt) == mc::stripTag(a.vtableLocalPlayer)
+        || probeEnttActorComponent<int64_t>(address, kActorUniqueIdComponentId) != id
+        || probeEnttActorComponent<int32_t>(address, kDimensionTypeComponentId) != g.dimensionId) return nullptr;
+    player = mc::stripTag(vt) == mc::stripTag(a.vtablePlayer) || mc::stripTag(vt) == mc::stripTag(a.vtableRemotePlayer);
+    return actor;
+}
+} // namespace
+
 Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format::EntityMoveSample const& move) {
     auto& c = mContext;
     return onGameThread(c, "applyEntityMoveSample", g, [&](Runtime& rt) -> Status {
         if (!core::protocol::isValidMoveSample(move)) return invalid("applyEntityMoveSample");
-        return applied(rt.applyEntityMoveSampleOnGameThread(move), "applyEntityMoveSample");
+        syncAnimations(rt, g, {}, false);
+        if (!rt.applyEntityMoveSampleOnGameThread(move)) return failed("applyEntityMoveSample");
+        uint64_t rid{};
+        ProbeResult key{};
+        bool player{};
+        auto* actor = replayActor(rt, g, move.actorUniqueId, rid, key, player);
+        if (!actor) {
+            mTracks.erase(move.actorUniqueId);
+            mItemUse.endUse(move.actorUniqueId);
+            return okStatus();
+        }
+        auto& track = mTracks[move.actorUniqueId];
+        if (track.runtimeId != rid || track.registry != key.registry || track.entity != key.entityId) {
+            mItemUse.endUse(move.actorUniqueId);
+            track = {rid, key.registry, key.entityId};
+        }
+        track.grounded = move.onGround;
+        track.recordedPlayer = move.isPlayer && player;
+        if (!std::exchange(track.moved, true) && track.recordedPlayer)
+            mc::syncReplayPoseFlags(actor, std::nullopt, true, false);
+        return okStatus();
     });
 }
 Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint64_t id) {
     auto& c = mContext;
     return onGameThread(c, "resetEntityInterpolation", g, [&](Runtime& rt) {
+        std::erase_if(mTracks, [&](auto const& entry) {
+            if (entry.second.runtimeId != id) return false;
+            mItemUse.endUse(entry.first);
+            return true;
+        });
         return applied(rt.resetEntityInterpolationOnGameThread(id), "resetEntityInterpolation");
     });
 }
-Status AndroidWorldActorDriver::holdItemUseBetweenTicks(WorldGuard g) {
-    auto& c = mContext;
-    return onGameThread(c, "holdItemUseBetweenTicks", g, [&](Runtime& rt) -> Status {
-        auto const& a = rt.anchors();
-        auto level = liveLevel(g);
-        if (!rt.hasActorEnumerationBinding() || !a.hasItemInUseComponentAnchors() || a.itemInUsePayloadOff != 0x50
-            || a.itemInUseStride != 0x10 || a.itemInUseItemOff != 0 || a.itemInUseDurationOff != 8
-            || !isCodePtrInImage(a.levelFetchEntityVa, a) || !isSanePtr(level))
-            return unavailable("holdItemUseBetweenTicks");
-        auto local = rt.readLocalIdentity();
-        if (local.worldSessionId != g.sessionId || !local.isValid()) return unavailable("holdItemUseBetweenTicks");
-        using Fetch = void* (*)(void*, int64_t, bool);
-        auto fetchActor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa));
-        struct Use {
-            uint64_t runtimeId;
-            uintptr_t item;
-            int32_t duration;
-        };
-        using Uses = std::unordered_map<int64_t, Use>;
-        static thread_local WorldGuard previousGuard{};
-        static thread_local Uses previous;
-        Uses next;
-        for (auto const& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId)) {
-            if (!actor.isPlayer || actor.runtimeId == *local.runtimeId || actor.uniqueId == *local.uniqueId
-                || actor.dimensionId != g.dimensionId) continue;
-            auto raw = fetchActor(level, actor.uniqueId, false);
-            if (!isSanePtr(raw)) continue;
-            auto address = mc::stripTag(reinterpret_cast<uintptr_t>(raw));
-            if (probeEnttActorComponent<uint64_t>(address, platform::android::kRuntimeIdComponentId) != actor.runtimeId)
-                continue;
-            uint8_t bytes[0x10]{};
-            void* component{};
-            auto reader = [&](uintptr_t at, size_t size, void* out) {
-                if (!readProcessMemory(at, size, out)) return false;
-                if (out == bytes) component = reinterpret_cast<void*>(at);
-                return true;
-            };
-            auto probe = platform::android::probeEntityComponentBytes(
-                reader, address, a.itemInUseTypeHash, a.itemInUseStride, 0, bytes, sizeof(bytes)
-            );
-            if (probe.stage != platform::android::ProbeStage::ok || !isSanePtr(component)) continue;
-            Use use{actor.runtimeId, 0, 0};
-            std::memcpy(&use.item, bytes + a.itemInUseItemOff, sizeof(use.item));
-            std::memcpy(&use.duration, bytes + a.itemInUseDurationOff, sizeof(use.duration));
-            if (auto it = previous.find(actor.uniqueId); previousGuard == g && it != previous.end()
-                && it->second.runtimeId == use.runtimeId && it->second.item == use.item && use.duration < it->second.duration) {
-                use.duration = it->second.duration;
-                writeField(component, a.itemInUseDurationOff, use.duration);
-            }
-            next.emplace(actor.uniqueId, use);
+void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool hold) {
+    auto const& a = rt.anchors();
+    ItemUsePayload use{};
+    void* component{};
+    auto reader = [&](uintptr_t at, size_t size, void* out) {
+        if (!readProcessMemory(mc::stripTag(at), size, out)) return false;
+        if (out == &use) component = reinterpret_cast<void*>(at);
+        return true;
+    };
+    auto const address = mc::stripTag(actor);
+    auto probe = probeEntityComponentBytes(reader, address, a.itemInUseTypeHash, a.itemInUseStride, 0, &use, sizeof(use));
+    if (probe.stage != ProbeStage::ok || !isSanePtr(component) || !isSaneAddr(use.item) || use.duration <= 0) {
+        mItemUse.endUse(id);
+        return;
+    }
+    auto* item = reinterpret_cast<void const*>(use.item);
+    bool const movement = !hold && isCodePtrInImage(a.itemInUseTicksDuringMovementAssureVa, a)
+        && mc::itemUseTicksDuringMovement(address).value_or(false);
+    auto const duration = hold ? mItemUse.holdBaseline(id, true, item, use.duration)
+                               : mItemUse.step(id, true, item, use.duration, movement);
+    if (duration != use.duration) writeField(component, a.itemInUseDurationOff, static_cast<int32_t>(duration));
+}
+
+bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::optional<bool> bulk, bool hold) {
+    std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    {
+        std::lock_guard lock(mContext.mutex);
+        store = mContext.entityPoseSampler.store;
+    }
+    auto const tick = store ? store->lastCommittedTick() : -1;
+    if (mUseGuard != g || mUseStore.lock() != store || tick < mUseTick) {
+        mTracks.clear();
+        mItemUse.beginTick(false);
+        mUseGuard = g;
+        mUseStore = store;
+        mUseTick = -1;
+    }
+    auto const& a = rt.anchors();
+    bool const ready = a.hasItemInUseComponentAnchors() && a.itemInUseTypeHash == fnv1a32("ItemInUseComponent")
+        && a.itemInUseStride == sizeof(ItemUsePayload) && a.itemInUseItemOff == offsetof(ItemUsePayload, item)
+        && a.itemInUseDurationOff == offsetof(ItemUsePayload, duration);
+    bool const changed = tick != mUseTick;
+    if (!changed && !hold) return ready;
+    if (changed) mItemUse.beginTick(bulk.value_or(false));
+    for (auto it = mTracks.begin(); it != mTracks.end();) {
+        auto& [id, track] = *it;
+        if (!changed && !track.recordedPlayer) {
+            ++it;
+            continue;
         }
-        previousGuard = g;
-        previous.swap(next);
+        uint64_t rid{};
+        ProbeResult key{};
+        bool player{};
+        auto* actor = replayActor(rt, g, id, rid, key, player);
+        if (!actor || rid != track.runtimeId || key.registry != track.registry || key.entityId != track.entity) {
+            mItemUse.endUse(id);
+            it = mTracks.erase(it);
+            continue;
+        }
+        ++it;
+        bool const recorded = player && track.recordedPlayer;
+        if (changed) {
+            bool const moved = std::exchange(track.moved, false);
+            bool const snap = bulk.value_or(false);
+            mc::syncReplayPoseFlags(actor, track.grounded, recorded && (!moved || snap), snap);
+        }
+        // A late observation of a commit invalidates the baseline, but never consumes a tick.
+        if (ready && recorded && (hold || (changed && bulk.has_value()))) syncUse(rt, actor, id, hold);
+    }
+    mUseTick = tick;
+    return ready;
+}
+
+Status AndroidWorldActorDriver::finishReplayActorTick(WorldGuard g, bool bulkCatchUp) {
+    return onGameThread(mContext, "finishReplayActorTick", g, [&](Runtime& rt) -> Status {
+        if (!syncAnimations(rt, g, bulkCatchUp, false)) return unavailable("finishReplayActorTick");
+        return okStatus();
+    });
+}
+
+Status AndroidWorldActorDriver::holdItemUseBetweenTicks(WorldGuard g) {
+    return onGameThread(mContext, "holdItemUseBetweenTicks", g, [&](Runtime& rt) -> Status {
+        if (!syncAnimations(rt, g, {}, true)) return unavailable("holdItemUseBetweenTicks");
         return okStatus();
     });
 }

@@ -1,6 +1,8 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
@@ -21,8 +23,32 @@
 #include <mutex>
 #include <utility>
 
+namespace playback::platform::android::mc {
+bool vacantReplaySlot(void* storage, uint32_t id, AndroidGameAnchors const& a);
+}
+
 namespace playback::platform::android::detail {
 bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept;
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+// Only the owner of ItemInHandRenderer::tick may publish its receiver, after the native tick.
+struct HandRendererSample {
+    void* renderer{};
+    uint64_t session{}, tick{};
+    int64_t stamp{};
+};
+static thread_local HandRendererSample handRenderer;
+
+void observeHandRendererTick(void* renderer) noexcept {
+    auto& rt = AndroidGameRuntime::instance();
+    handRenderer = {};
+    auto const off = rt.anchors().itemInHandLastTimeOff;
+    int64_t stamp{};
+    if (off < 0 || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(renderer)
+        || !readProcessMemory(mc::stripTag(renderer) + off, sizeof(stamp), &stamp)) return;
+    handRenderer = {renderer, rt.worldSessionId(), game::activeContext().clientTick.load(), stamp};
+}
+#endif
 } // namespace playback::platform::android::detail
 
 namespace playback::game {
@@ -717,22 +743,109 @@ bool subjectSleeping(void* subject) {
     return flags && (*flags & sleeping);
 }
 
-void* useComponent(void* actor, Anchors const& a) {
-    auto base = checkedPointer(reinterpret_cast<uintptr_t>(actor));
-    if (!base) return nullptr;
-    std::array<uint8_t, 16> bytes{};
+using platform::android::ProbeResult;
+using platform::android::ProbeStage;
+
+struct HandUse {
+    uintptr_t item{};
+    int32_t duration{};
+    bool operator==(HandUse const&) const = default;
+};
+
+struct UseSnapshot {
+    ProbeResult probe;
+    HandUse value{};
     void* component{};
+
+    bool missing() const {
+        return probe.stage == ProbeStage::typeNotRegistered || probe.stage == ProbeStage::pageNull
+            || probe.stage == ProbeStage::pageOutOfRange || probe.stage == ProbeStage::versionMismatch;
+    }
+    bool sameEntity(UseSnapshot const& other) const {
+        return isSaneAddr(probe.registry) && probe.registry == other.probe.registry && probe.entityId == other.probe.entityId;
+    }
+    void write(Anchors const& a, HandUse const& use) const {
+        writeField(component, a.itemInUseItemOff, use.item);
+        writeField(component, a.itemInUseDurationOff, use.duration);
+    }
+};
+
+UseSnapshot useComponent(void* actor, Anchors const& a) {
+    UseSnapshot result{};
+    if (!isSanePtr(actor) || !a.hasItemInUseComponentAnchors() || a.itemInUseTypeHash != fnv1a32("ItemInUseComponent")
+        || a.itemInUseStride != sizeof(HandUse) || a.itemInUseItemOff != offsetof(HandUse, item)
+        || a.itemInUseDurationOff != offsetof(HandUse, duration)) return result;
     auto reader = [&](uintptr_t address, size_t size, void* out) {
         if (!readComponentMemory(address, size, out)) return false;
-        if (out == bytes.data()) component = checkedPointer(address);
+        if (out == &result.value && mc::stripTag(address) % alignof(HandUse) == 0)
+            result.component = reinterpret_cast<void*>(address);
         return true;
     };
-    auto probe = platform::android::probeEntityComponentBytes(
-        reader, reinterpret_cast<uintptr_t>(base), a.itemInUseTypeHash,
-        a.itemInUseStride, 0, bytes.data(), bytes.size()
+    result.probe = platform::android::probeEntityComponentBytes(
+        reader, mc::stripTag(actor), a.itemInUseTypeHash, a.itemInUseStride, 0, &result.value, sizeof(result.value)
     );
-    return probe.stage == platform::android::ProbeStage::ok && isSanePtr(component) ? component : nullptr;
+    return result;
 }
+
+// 1.26.66.1 sparse_set header. Iterators reference the packed vector itself.
+struct UseStorage {
+    uintptr_t table, pages, pagesEnd, reserved, packed;
+};
+using EraseFn = void (*)(void*, void*, std::size_t, void*, std::size_t);
+
+EraseFn readErase(void* storage, Anchors const& a, UseStorage& header) {
+    uintptr_t fn{};
+    if (!a.imageSize || !a.textStart || a.textEnd <= a.textStart || !isSanePtr(storage)
+        || mc::stripTag(storage) % alignof(UseStorage) || !readComponentMemory(mc::stripTag(storage), sizeof(header), &header)
+        || !isValidVtable(header.table, a) || !readComponentMemory(mc::stripTag(header.table) + 2 * sizeof(fn), sizeof(fn), &fn)
+        || !isCodePtrInImage(fn, a) || mc::stripTag(fn) % alignof(uint32_t)) return nullptr;
+    return reinterpret_cast<EraseFn>(mc::stripTag(fn));
+}
+
+void* assureUse(UseSnapshot const& use, Anchors const& a) {
+    if (!a.textStart || a.textEnd <= a.textStart || !a.imageSize
+        || !isCodePtrInImage(a.itemInUseAssureVa, a) || !isCodePtrInImage(a.itemInUseEmplaceRawVa, a)
+        || !isSaneAddr(use.probe.registry) || use.probe.registry % alignof(void*)) return nullptr;
+    using Assure = void* (*)(void*, uint32_t);
+    return reinterpret_cast<Assure>(mc::stripTag(a.itemInUseAssureVa))(
+        reinterpret_cast<void*>(use.probe.registry), a.itemInUseTypeHash);
+}
+
+bool eraseUse(void* storage, UseSnapshot const& use, Anchors const& a) {
+    if (!use.component || use.probe.stage != ProbeStage::ok || assureUse(use, a) != storage) return false;
+    UseStorage header{};
+    auto erase = readErase(storage, a, header);
+    auto const begin = mc::stripTag(header.pages), end = mc::stripTag(header.pagesEnd);
+    if (!erase || !isSaneAddr(begin) || end <= begin || begin % alignof(uintptr_t) || end % alignof(uintptr_t)
+        || use.probe.pageCount != (end - begin) / sizeof(uintptr_t) || use.probe.pageIndex >= use.probe.pageCount)
+        return false;
+    uintptr_t page{};
+    uint32_t raw{}, entity{};
+    auto const id = use.probe.entityId;
+    constexpr uint32_t indexMask = 0x3ffffu;
+    if (!readComponentMemory(begin + use.probe.pageIndex * sizeof(page), sizeof(page), &page)
+        || !isSaneAddr(page) || page % alignof(uint32_t)
+        || !readComponentMemory(mc::stripTag(page) + (id & 0x7ffu) * sizeof(raw), sizeof(raw), &raw)
+        || raw != use.probe.raw || ((raw ^ id) & ~indexMask) != 0 || (raw & indexMask) == indexMask) return false;
+    size_t const index = raw & indexMask;
+    if (!isSaneAddr(header.packed) || header.packed % alignof(uint32_t)
+        || !readComponentMemory(mc::stripTag(header.packed) + index * sizeof(entity), sizeof(entity), &entity)
+        || entity != id) return false;
+    auto* base = static_cast<std::byte*>(storage) + offsetof(UseStorage, packed);
+    erase(storage, base, index + 1, base, index);
+    return true;
+}
+
+struct HandAnimation {
+    WorldGuard guard{};
+    void* subject{};
+    int64_t tick{-1};
+    core::replay::HandSwayState sway;
+    core::replay::ReplayHandArm main, off;
+    std::string mainItem, offItem;
+};
+
+thread_local HandAnimation handAnimation;
 
 struct ScopedHandPass {
     Context& context;
@@ -745,11 +858,122 @@ struct ScopedHandPass {
     bool changedMode{};
     std::optional<ActorRotationData> rotation;
     std::optional<Vec3Data> velocity;
-    struct Use {
-        uintptr_t item;
-        int32_t duration;
-    };
-    std::optional<Use> use;
+    UseSnapshot originalUse{};
+    void* createdStorage{};
+    HandUse borrowedUse{};
+    std::array<float, 4> savedHeights{};
+    void* heightOwner{};
+
+    std::array<int32_t, 4> heightOffsets() const {
+        return {anchors.itemInHandHeightOff, anchors.itemInHandOldHeightOff,
+                anchors.itemInHandOffHandHeightOff, anchors.itemInHandOldOffHandHeightOff};
+    }
+
+    void* liveRenderer() const {
+        auto const& sample = handRenderer;
+        auto const tick = context.clientTick.load();
+        int64_t stamp{};
+        if (!isSanePtr(sample.renderer) || sample.session != guard.sessionId || tick < sample.tick || tick - sample.tick > 1
+            || anchors.itemInHandLastTimeOff < 0 || !presentationHooks.itemInHandRendererTickHooked
+            || !readProcessMemory(mc::stripTag(sample.renderer) + anchors.itemInHandLastTimeOff, sizeof(stamp), &stamp)
+            || stamp != sample.stamp) return nullptr;
+        return sample.renderer;
+    }
+
+    bool readHeights(void* renderer, std::array<float, 4>& values) const {
+        if (!isSanePtr(renderer)) return false;
+        auto const offsets = heightOffsets();
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            auto const offset = offsets[i];
+            if (offset < 0 || offset % alignof(float) || std::count(offsets.begin(), offsets.end(), offset) != 1
+                || !readProcessMemory(mc::stripTag(renderer) + offset, sizeof(float), &values[i])
+                || !std::isfinite(values[i]) || values[i] < 0.f || values[i] > 1.f) return false;
+        }
+        return true;
+    }
+
+    void writeHeights(std::array<float, 4> const& values) const {
+        auto const offsets = heightOffsets();
+        for (size_t i = 0; i < offsets.size(); ++i) writeField(heightOwner, offsets[i], values[i]);
+    }
+
+    void applyHeights(void* subject, core::replay::ReplaySampleTime time) {
+        auto* renderer = liveRenderer();
+        if (!readHeights(renderer, savedHeights)) return;
+        auto const& observer = context.presentation.observer;
+        int slot = observer.recordedHotbarSlot.value_or(local.selected);
+        if (!observer.followingRecorder) {
+            InventoryView remote;
+            if (!remote.resolve(subject, anchors)) return;
+            slot = remote.selected;
+        }
+        if (slot < 0 || slot >= 9) return;
+        auto const rid = actorRuntimeId(subject);
+        if (!rid) return;
+        std::string mainItem, offItem;
+        {
+            std::lock_guard lock(context.mutex);
+            if (context.observed.session != guard.sessionId) return;
+            constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
+            auto const& items = context.observed.equipment;
+            if (auto it = items.find({equipment, rid}); it != items.end() && !it->second.payload.empty()) {
+                if (it->second.payload.back() == 0) mainItem = it->second.payload;
+                if (it->second.payload.back() == 119) offItem = it->second.payload;
+            }
+            if (auto it = items.find({equipment | 0x8000u, rid}); offItem.empty() && it != items.end())
+                offItem = it->second.payload;
+        }
+        auto& state = handAnimation;
+        auto const tick = time.requiredAppliedTick();
+        constexpr auto offSlot = core::replay::HandOffhandSlot;
+        if (state.tick < 0 || tick < state.tick || tick - state.tick > core::replay::HandSwayResetTicks) {
+            state.tick = tick;
+            state.main.snap(slot);
+            state.off.snap(offSlot);
+            state.mainItem = mainItem;
+            state.offItem = offItem;
+        }
+        while (state.tick < tick) {
+            ++state.tick;
+            if (state.main.step(state.mainItem == mainItem, false, slot)) state.mainItem = mainItem;
+            if (state.off.step(state.offItem == offItem, false, offSlot)) state.offItem = offItem;
+        }
+        auto const main = state.main.height(time.partialTick()), off = state.off.height(time.partialTick());
+        heightOwner = renderer;
+        writeHeights({main, main, off, off});
+    }
+
+    void ensureUse(UseSnapshot& dst) {
+        if (!originalUse.sameEntity(dst) || !dst.missing()) return;
+        uint64_t rid{};
+        auto const live = platform::android::probeEntityComponentBytes(
+            readComponentMemory, mc::stripTag(local.player), platform::android::kRuntimeIdComponentId,
+            sizeof(rid), 0, &rid, sizeof(rid));
+        if (live.stage != ProbeStage::ok || !rid || rid == UINT64_MAX || live.registry != dst.probe.registry
+            || live.entityId != dst.probe.entityId) return;
+        auto* storage = assureUse(dst, anchors);
+        UseStorage header{};
+        if (!readErase(storage, anchors, header) || !mc::vacantReplaySlot(storage, live.entityId, anchors)) return;
+        dst = useComponent(local.player, anchors);
+        if (!originalUse.sameEntity(dst) || !dst.missing() || dst.probe.stage == ProbeStage::typeNotRegistered) return;
+        using Emplace = void* (*)(void*, uint32_t*, uint32_t);
+        auto id = live.entityId;
+        reinterpret_cast<Emplace>(mc::stripTag(anchors.itemInUseEmplaceRawVa))(storage, &id, 0);
+        if (originalUse.missing()) createdStorage = storage;
+        dst = useComponent(local.player, anchors);
+    }
+
+    void borrowUse(void* subject) {
+        if (mc::stripTag(subject) == mc::stripTag(local.player)) return;
+        auto const src = useComponent(subject, anchors);
+        if (!src.component && !src.missing()) return;
+        auto dst = useComponent(local.player, anchors);
+        if (!originalUse.sameEntity(dst) || (!originalUse.component && !originalUse.missing())) return;
+        if (src.component && isSaneAddr(src.value.item) && src.value.duration > 0) borrowedUse = src.value;
+        if (borrowedUse.item) ensureUse(dst);
+        if ((originalUse.component || createdStorage) && originalUse.sameEntity(dst) && dst.component)
+            dst.write(anchors, borrowedUse);
+    }
     struct Swing {
         uint8_t swinging{};
         uint8_t hand{};
@@ -795,11 +1019,7 @@ struct ScopedHandPass {
                 return "hand: swing snapshot";
             }
         }
-        auto saveUse = [&](void* dst) {
-            // Keep the native item value intact for restoration; it is never dereferenced here.
-            use = Use{readField<uintptr_t>(dst, a.itemInUseItemOff), readField<int32_t>(dst, a.itemInUseDurationOff)};
-        };
-        if (auto dst = useComponent(local.player, a)) saveUse(dst);
+        originalUse = useComponent(local.player, a);
         if (!local.driveMode(a, mode)) {
             // A rejected change may also have failed to roll back. Retry it through the same cleanup path.
             auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
@@ -816,24 +1036,21 @@ struct ScopedHandPass {
                 if (offhand) applyOffhand(local, a, *target);
             }
         }
-        // Only borrow an existing component. Creating one needs the native ECS lifecycle.
-        if (auto dst = useComponent(local.player, a)) {
-            auto src = useComponent(subject, a);
-            if (src != dst) {
-                if (!use) saveUse(dst);
-                auto item = src ? checkedPointer(readField<uintptr_t>(src, a.itemInUseItemOff)) : nullptr;
-                auto duration = src ? readField<int32_t>(src, a.itemInUseDurationOff) : 0;
-                bool const active = item && duration > 0;
-                writeField(dst, a.itemInUseItemOff, active ? reinterpret_cast<uintptr_t>(item) : uintptr_t{});
-                writeField(dst, a.itemInUseDurationOff, active ? duration : int32_t{});
-            }
-        }
+        borrowUse(subject);
         if (savedSwing) {
             Swing idle{};
             idle.hand = savedSwing->hand;
             auto swing = mc::stripTag(subject) != mc::stripTag(local.player) ? readSwing(subject) : std::nullopt;
             writeSwing(swing.value_or(idle));
         }
+        auto const frame = keyframe::currentCameraTimelineRenderContext();
+        auto const time = frame ? frame->time : core::replay::ReplaySampleTime{-1, 1};
+        if (handAnimation.guard != guard || handAnimation.subject != subject || !time.isValid()) {
+            handAnimation = {};
+            handAnimation.guard = guard;
+            handAnimation.subject = subject;
+        }
+        if (time.isValid()) applyHeights(subject, time);
         // Feed native sway and bob with subject angles and motion, leaving camera position untouched.
         auto borrow = [&](int32_t offset, auto&& copy) {
             auto to = actorComponent(local.player, offset);
@@ -844,9 +1061,19 @@ struct ScopedHandPass {
             auto r = readField<ActorRotationData>(from, 0);
             if (std::isfinite(r.pitch) && std::isfinite(r.yaw) && std::isfinite(r.prevPitch) && std::isfinite(r.prevYaw)) {
                 rotation = readField<ActorRotationData>(to, 0);
+                if (time.isValid()) {
+                    auto& sway = handAnimation.sway;
+                    core::replay::stepHandSway(sway, subject, time.value(), {r.pitch, r.yaw});
+                    // Keep the native screen clock authoritative. Only borrow the verified rotation fields.
+                    if (std::isfinite(sway.hand.x) && std::isfinite(sway.hand.y)) {
+                        r.prevPitch = r.pitch - sway.hand.x;
+                        r.prevYaw = r.yaw - sway.hand.y;
+                    } else sway.invalidate();
+                }
                 writeField(to, 0, r);
             }
         });
+        if (!rotation) handAnimation.sway.invalidate();
         borrow(a.actorStateVectorOff, [&](void* to, void* from) {
             constexpr auto delta = offsetof(StateVectorData, posDelta);
             auto v = readField<Vec3Data>(from, delta);
@@ -860,11 +1087,23 @@ struct ScopedHandPass {
     ~ScopedHandPass() {
         if (!runtime().isInWorld() || guard != currentGuard(context) || localPlayer(context, anchors) != local.player)
             return;
+        std::array<float, 4> current{};
+        if (heightOwner && liveRenderer() == heightOwner && readHeights(heightOwner, current)) writeHeights(savedHeights);
         auto& baseline    = nativeBaseline();
         auto  retainOwner = [&] {
             baseline.discardReplacedPlayer(local.player);
             baseline.player = local.player;
         };
+        if (createdStorage) {
+            auto const dst = useComponent(local.player, anchors);
+            if (originalUse.sameEntity(dst) && dst.component && dst.value == borrowedUse
+                && !eraseUse(createdStorage, dst, anchors)) {
+                auto const currentUse = useComponent(local.player, anchors);
+                if (dst.sameEntity(currentUse) && currentUse.component && currentUse.value == borrowedUse)
+                    currentUse.write(anchors, {});
+                __android_log_write(ANDROID_LOG_WARN, "Playback", "Hand pass: unverified ItemInUse erase; skipped");
+            }
+        }
         if (changedMode) {
             local.setMode(local.player, local.mode);
             if (reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(local.player)
@@ -894,11 +1133,10 @@ struct ScopedHandPass {
         if (rotation) {
             if (auto dst = actorComponent(local.player, anchors.actorRotationOff)) writeField(dst, 0, *rotation);
         }
-        if (use) {
-            if (auto dst = useComponent(local.player, anchors)) {
-                writeField(dst, anchors.itemInUseItemOff, use->item);
-                writeField(dst, anchors.itemInUseDurationOff, use->duration);
-            }
+        if (originalUse.component) {
+            auto dst = useComponent(local.player, anchors);
+            ensureUse(dst);
+            if (originalUse.sameEntity(dst) && dst.component) dst.write(anchors, originalUse.value);
         }
     }
 };

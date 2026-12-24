@@ -375,6 +375,11 @@ namespace {
     X(entityGetStatusFlagVa)                                                                                           \
     X(entitySetStatusFlagVa)                                                                                           \
     X(onGroundSetFlagVa)                                                                                               \
+    X(fallFlyTicksAssureVa)                                                                                            \
+    X(fallFlyTicksEmplaceRawVa)                                                                                        \
+    X(itemInUseTicksDuringMovementAssureVa)                                                                            \
+    X(itemInUseAssureVa)                                                                                               \
+    X(itemInUseEmplaceRawVa)                                                                                           \
     X(levelRendererPlayerBobViewVa)                                                                                    \
     X(actorGetSpatialNetworkDataVa)                                                                                    \
     X(subChunkResetLightsVa)                                                                                           \
@@ -1281,6 +1286,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"entityGetStatusFlag\": " << formatRvaHex(entityGetStatusFlagVa, loadBias) << ",\n";
     os << "    \"entitySetStatusFlag\": " << formatRvaHex(entitySetStatusFlagVa, loadBias) << ",\n";
     os << "    \"onGroundSetFlag\": " << formatRvaHex(onGroundSetFlagVa, loadBias) << ",\n";
+    os << "    \"fallFlyTicksAssure\": " << formatRvaHex(fallFlyTicksAssureVa, loadBias) << ",\n";
+    os << "    \"fallFlyTicksEmplaceRaw\": " << formatRvaHex(fallFlyTicksEmplaceRawVa, loadBias) << ",\n";
+    os << "    \"itemInUseTicksDuringMovementAssure\": " << formatRvaHex(itemInUseTicksDuringMovementAssureVa, loadBias)
+       << ",\n";
+    os << "    \"itemInUseAssure\": " << formatRvaHex(itemInUseAssureVa, loadBias) << ",\n";
+    os << "    \"itemInUseEmplaceRaw\": " << formatRvaHex(itemInUseEmplaceRawVa, loadBias) << ",\n";
     os << "    \"levelRendererPlayerBobView\": " << formatRvaHex(levelRendererPlayerBobViewVa, loadBias) << ",\n";
     os << "    \"actorGetSpatialNetworkData\": " << formatRvaHex(actorGetSpatialNetworkDataVa, loadBias) << ",\n";
     os << "    \"subChunkResetLights\": " << formatRvaHex(subChunkResetLightsVa, loadBias) << ",\n";
