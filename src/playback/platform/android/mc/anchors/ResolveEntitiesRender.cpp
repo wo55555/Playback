@@ -2270,20 +2270,44 @@ void resolveEntityStatusFlags(ResolveContext& ctx, std::set<uintptr_t> const& ta
     else out.notes.push_back("Entity setStatusFlag: expected 1 candidate, got " + std::to_string(setters.size()));
 }
 
+bool matchesAttackAnimBody(uint32_t const* p) {
+    // Wraparound correction and interpolation through the leaf's return:
+    // ldr s2, [x0, #attackAnim]; ldr s1, [x0, #oAttackAnim]; scvtf s3, wzr;
+    // fsub s2, s2, s1; fcmpe s2, s3; b.pl; mov wN, #1; scvtf s3, wN;
+    // fadd s2, s2, s3; fmul s0, s2, s0; fadd s0, s1, s0; ret
+    return (p[0] & 0xffc003ffu) == 0xbd400002u && (p[1] & 0xffc003ffu) == 0xbd400001u
+        && p[2] == 0x1e2203e3u && p[3] == 0x1e213842u && p[4] == 0x1e232050u
+        && (p[5] & 0xff00001fu) == 0x54000005u && (p[6] & 0xffffffe0u) == 0x52800020u
+        && p[7] == (0x1e220003u | ((p[6] & 31u) << 5)) && p[8] == 0x1e232842u
+        && p[9] == 0x1e200840u && p[10] == 0x1e202820u && p[11] == kInsnRet;
+}
+
 bool matchesAttackAnim(uint32_t const* p) {
     // The caller already matched ldrb wN, [x0, #swinging]. Check the two byte tests,
     // then the wraparound correction and interpolation through the leaf's return.
     return (p[1] & 0xff00001fu) == (0x34000000u | (p[0] & 31u)) && (p[2] & 0xffc003e0u) == 0x39400000u
         && p[3] == (0x6b21001fu | ((p[2] & 31u) << 5)) && (p[4] & 0xff00001fu) == 0x54000001u
-        && (p[5] & 0xffc003ffu) == 0xbd400002u && (p[6] & 0xffc003ffu) == 0xbd400001u
-        && p[7] == 0x1e2203e3u && p[8] == 0x1e213842u && p[9] == 0x1e232050u
-        && (p[10] & 0xff00001fu) == 0x54000005u && (p[11] & 0xffffffe0u) == 0x52800020u
-        && p[12] == (0x1e220003u | ((p[11] & 31u) << 5)) && p[13] == 0x1e232842u
-        && p[14] == 0x1e200840u && p[15] == 0x1e202820u && p[16] == kInsnRet;
+        && matchesAttackAnimBody(p + 5);
 }
 
-void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses const& ticks) {
+void resolveMobSwing(ResolveContext& ctx, Addresses const& getters, Addresses const& bareGetters,
+                     Addresses const& ticks) {
     auto& out = ctx.out;
+    if (getters.empty()) {
+        if (bareGetters.size() != 1) {
+            out.notes.push_back("Mob getAttackAnim: expected 1 candidate, got 0 (bare fallback: "
+                                + std::to_string(bareGetters.size()) + ")");
+            return;
+        }
+        auto const [g, count] = ctx.img.getInsns(bareGetters.front(), 12);
+        if (count != 12) {
+            out.notes.push_back("Mob getAttackAnim: truncated bare body");
+            return;
+        }
+        out.mobAttackAnimOff  = decLdrSUimm(g[0])->off;
+        out.mobOAttackAnimOff = decLdrSUimm(g[1])->off;
+        return;
+    }
     if (getters.size() != 1) {
         out.notes.push_back("Mob getAttackAnim: expected 1 candidate, got " + std::to_string(getters.size()));
         return;
@@ -2391,18 +2415,36 @@ std::set<AnimationPair> handClockOffsets(uint32_t const* p, size_t n) {
     return clocks;
 }
 
+bool overwritesFpReg(uint32_t w, uint32_t reg) {
+    bool const rd = (w & 31u) == reg;
+    if ((w & 0x3e400000u) == 0x2c400000u) return rd || ((w >> 10) & 31u) == reg; // LDP (SIMD&FP)
+    if ((w & 0x3e400000u) == 0x0c400000u) return ((reg - (w & 31u)) & 31u) < 4u; // LD1-LD4
+    if ((w & 0x3e400000u) == 0x3c400000u) return rd;                            // LDR (SIMD&FP)
+    if ((w & 0x3f000000u) == 0x1c000000u) return rd;                            // LDR literal (SIMD&FP)
+    if ((w & 0x0e000000u) != 0x0e000000u) return false;
+    if ((w & 0x7f203c00u) == 0x1e202000u) return false;                         // FCMP / FCMPE
+    if ((w & 0x7f200c10u) == 0x1e200400u) return false;                         // FCCMP / FCCMPE
+    if ((w & 0x7f20fc00u) == 0x1e200000u) {                                     // FP <-> int
+        uint32_t const op = (w >> 16) & 7u;
+        return (op == 2u || op == 3u || op == 7u) && rd;
+    }
+    return rd;
+}
+
 std::vector<AnimationPair> handHeightOffsets(uint32_t const* p, size_t n) {
     std::vector<AnimationPair> pairs;
     for (size_t i = 0; i < n; ++i) {
         auto const height = decLdrSUimm(p[i]);
-        if (!height || height->rn != 19 || height->rt != 0) continue;
+        if (!height || height->rn != 19) continue;
         // A copy to oldHeight must precede the clamped update of this same height.
         int32_t old = -1;
         size_t copy = 0;
         for (size_t j = i + 1; j < std::min(n, i + 13); ++j) {
-            if (arm64decode::isBl(p[j]) || decBrBlr(p[j]) || (p[j] & 0xffc0001fu) == 0xbd400000u) break;
+            if (arm64decode::isBl(p[j]) || decBrBlr(p[j]) || p[j] == kInsnRet
+                || overwritesReg(p[j], 19) || overwritesFpReg(p[j], height->rt))
+                break;
             auto const st = decStrSUimm(p[j]);
-            if (!st || st->rn != 19 || st->rt != 0) continue;
+            if (!st || st->rn != 19 || st->rt != height->rt) continue;
             if (st->off != height->off) {
                 old = st->off;
                 copy = j;
@@ -3037,7 +3079,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     auto const words = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
     auto const [p, n] = img.getInsns(range.start, words);
     Addresses elementArgs, effectArgs;
-    Addresses attackGetters, swingTicks;
+    Addresses attackGetters, bareAttackGetters, swingTicks;
     std::vector<std::tuple<uintptr_t, uintptr_t, int32_t>> effectDurationCands;
     std::set<uintptr_t> groundFns, bobFns;
     std::set<uintptr_t> fovFns;
@@ -3105,6 +3147,10 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
             if (i + 16 < n && matchesAttackAnim(p + i)) attackGetters.push_back(range.start + i * 4);
             if (p[i + 1] == 0xaa0003f3u && (p[i + 2] & 0xfff8001fu) == (0x36000000u | (p[i] & 31u)))
                 swingTicks.push_back(range.start + i * 4);
+        }
+        if ((p[i] & 0xffc003ffu) == 0xbd400002u && i + 11 < n && matchesAttackAnimBody(p + i)
+            && p[i + 5] == 0x54000085u) {
+            bareAttackGetters.push_back(range.start + i * 4);
         }
         if ((p[i] & 0x7fc00000u) == 0x52800000u) {
             auto const half = (p[i] >> 5) & 0xffffu;
@@ -3281,7 +3327,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     unique("itemInUseEmplaceRawVa", item.emplace, anchors.itemInUseEmplaceRawVa, anchors.itemInUseAssureVa != 0);
     resolveHudTouchControls(ctx, elementArgs);
     resolveEntityStatusFlags(ctx, contextTargets);
-    resolveMobSwing(ctx, attackGetters, swingTicks);
+    resolveMobSwing(ctx, attackGetters, bareAttackGetters, swingTicks);
     resolveOnGroundSetFlag(ctx, groundFns);
     resolveItemInHandOffsets(ctx);
     resolveBobView(ctx, bobFns);
