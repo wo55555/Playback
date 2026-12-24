@@ -12,7 +12,20 @@
 
 namespace playback::platform::windows::replay {
 
+// MobEquipment exposes only the remote player's held item and slot. Retain observed slots by runtime id.
+struct ReplayHotbar {
+    std::array<::ItemStack, 9> items{};
+    int                        selected{-1};
+};
+
+struct ReplayHotbarStore {
+    std::unordered_map<uint64_t, ReplayHotbar> entries;
+
+    void clear() noexcept { entries.clear(); }
+};
+
 struct FollowedHudMirror {
+    ReplayHotbarStore          hotbars;
     bool                       active{};
     ::ActorUniqueID            subjectId{};
     int                        savedSelected{};
@@ -38,26 +51,6 @@ struct FollowedHudMirror {
     std::vector<SavedAttribute> savedAttributes;
     // Set when the mirror starts or the followed player changes, so every slot is written once.
     bool forceWrite{};
-};
-
-// MobEquipment exposes only the remote player's held item and slot. Retain observed slots by runtime id.
-struct ReplayHotbar {
-    std::array<::ItemStack, 9> items{};
-    int                        selected{-1};
-};
-
-struct ReplayHotbarStore {
-    std::unordered_map<uint64_t, ReplayHotbar> entries;
-
-    void clear() noexcept { entries.clear(); }
-};
-
-// Advance once per replay tick so native ticks cannot zero limb swing during slow motion or pause.
-struct ReplayWalkAnimationState {
-    float speedOld{0.0f};
-    float speedNew{0.0f};
-    float pos{0.0f};
-    int   lastTick{-1};
 };
 
 } // namespace playback::platform::windows::replay

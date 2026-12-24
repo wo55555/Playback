@@ -2,20 +2,26 @@
 
 #include "mc/world/item/ItemStack.h"
 
-#include <algorithm>
+#include "playback/core/replay/ReplayHandPolicy.h"
 
 namespace playback::visuals {
 
-inline constexpr float HandMaxHeightStep = 0.4f;
-inline constexpr float HandSwapHeight    = 0.1f;
-inline constexpr int   HandOffhandSlot   = 0;
+using core::replay::HandMaxHeightStep;
+using core::replay::HandOffhandSlot;
+using core::replay::HandSwapHeight;
 
-// One hand's raise/lower state, stepped once per tick like the native ItemInHandRenderer::tick.
+// Keep the renderer-facing height field names used by the Windows hook.
 struct HandArm {
     ItemStack item;
     int       slot{-1};
     float     height{1.0f};
     float     oldHeight{1.0f};
+
+    void apply(core::replay::ReplayHandArm const& state) {
+        slot      = state.slot;
+        height    = state.currentHeight;
+        oldHeight = state.oldHeight;
+    }
 };
 
 inline bool sameHandItem(ItemStack const& a, ItemStack const& b) {
@@ -24,24 +30,14 @@ inline bool sameHandItem(ItemStack const& a, ItemStack const& b) {
 }
 
 inline void snapHandArm(HandArm& arm, ItemStack const& item, int slot) {
-    arm.item      = item;
-    arm.slot      = slot;
-    arm.height    = 1.0f;
-    arm.oldHeight = 1.0f;
+    arm.item = item;
+    arm.apply(core::replay::ReplayHandArm{slot});
 }
 
 inline void stepHandArm(HandArm& arm, ItemStack const& item, int slot) {
-    arm.oldHeight = arm.height;
-    // An empty hand ignores the slot, as the native renderer does.
-    bool const  same    = sameHandItem(arm.item, item) && (item.isNull() || arm.slot == slot);
-    float const target  = same ? 1.0f : 0.0f;
-    arm.height         += std::clamp(target - arm.height, -HandMaxHeightStep, HandMaxHeightStep);
-    // The comparator ignores NBT, durability and blocking state; keep the rendered stack current.
-    if (same) arm.item = item;
-    if (arm.height < HandSwapHeight) {
-        arm.item = item;
-        arm.slot = slot;
-    }
+    core::replay::ReplayHandArm state{arm.slot, arm.height, arm.oldHeight};
+    if (state.step(sameHandItem(arm.item, item), item.isNull(), slot)) arm.item = item;
+    arm.apply(state);
 }
 
 } // namespace playback::visuals

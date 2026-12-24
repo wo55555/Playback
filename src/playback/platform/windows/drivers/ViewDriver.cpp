@@ -327,6 +327,7 @@ struct MirrorRestore {
             p.mFirstPersonAnimationComponent.reset();
         }
         if (!hud) return;
+        hud->hotbars.clear();
         if (recorder) {
             (void)syncRecorderSelection(p, std::nullopt);
         } else {
@@ -377,7 +378,13 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         if (saved->recorder) {
             if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
         } else {
-            syncHotbar(observer, subject, *hud, nullptr);
+            // Retain slots observed while following, even if the native remote inventory drops them.
+            auto const slot = subject.getSelectedItemSlot();
+            if (slot >= 0 && slot < 9) {
+                auto& bar = hud->hotbars.entries[subject.getRuntimeID().rawID];
+                bar.items[slot] = subject.getCarriedItem();
+            }
+            syncHotbar(observer, subject, *hud, &hud->hotbars);
         }
         hud->forceWrite = false;
         for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
