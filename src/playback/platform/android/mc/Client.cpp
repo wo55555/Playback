@@ -2038,6 +2038,7 @@ bool AndroidGameRuntime::shutdown() {
     {
         std::lock_guard slock(mScreenMutex);
         mTopScreen.clear();
+        mTopScreenFlags.store(0, std::memory_order_release);
     }
     {
         std::lock_guard wlock(mWorldsPathMutex);

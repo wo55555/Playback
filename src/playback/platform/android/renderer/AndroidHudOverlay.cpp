@@ -512,12 +512,12 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     if (replayer) frame.banner = replayer->replayWorldStatusBanner();
     else if (simulation.isolated && !simulation.joined)
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
-    auto& runtime = AndroidGameRuntime::instance();
-    auto const topScreen = runtime.currentTopScreen();
-    bool const nonHudGameScreen = session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
+    auto&                  runtime   = AndroidGameRuntime::instance();
+    std::string_view const topScreen = session.screenName;
+    bool const nonHudGameScreen = replay && session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
     bool const replayScreenPreview =
-        frame.screenPreview && core::replay::isReplayPoppableScreen(topScreen);
-    bool const nativeMenuOpen = replay && nonHudGameScreen && !replayScreenPreview && !frame.dialogVisible;
+        nonHudGameScreen && frame.screenPreview && core::replay::isReplayPoppableScreen(topScreen);
+    bool const nativeMenuOpen = nonHudGameScreen && !replayScreenPreview && !frame.dialogVisible;
     bool const pauseScreenOpen = replay && session.inWorld && topScreen == "pause_screen";
     bool pauseEdge = false;
     {
@@ -622,15 +622,15 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
 bool suppressOverlayForGameScreen() {
     auto const& runtime = AndroidGameRuntime::instance();
     if (!runtime.isInWorld()) return false;
-    auto const screen = runtime.currentTopScreen();
-    if (screen.empty() || screen == "hud_screen") return false;
+    uint8_t const flags = runtime.topScreenFlags();
+    if ((flags & AndroidGameRuntime::kTopScreenFlagNonHud) == 0) return false;
     if (exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive()) return false;
 
     auto const sessionId = runtime.worldSessionId();
     std::lock_guard lock(hudMutex);
     if (published.guard.sessionId != sessionId) return true;
     if (published.dialogVisible) return false;
-    return !(published.screenPreview && core::replay::isReplayPoppableScreen(screen));
+    return !(published.screenPreview && (flags & AndroidGameRuntime::kTopScreenFlagReplayPoppable) != 0);
 }
 
 void drawHudOverlay(int width, int height, float scale) {

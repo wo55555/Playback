@@ -877,6 +877,12 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
 
 AndroidGameRuntime::HiddenIdentity AndroidGameRuntime::hiddenSubject() const noexcept {
     if (mInFirstPersonHandPass) return {};
+    if (!mExportHiddenUniqueId.load(std::memory_order_acquire)
+        && !mExportHiddenRuntimeId.load(std::memory_order_acquire)
+        && !mFollowedHiddenUniqueId.load(std::memory_order_acquire)
+        && !mFollowedHiddenRuntimeId.load(std::memory_order_acquire)) {
+        return {};
+    }
     std::shared_lock lock(mEntityVisibilityMutex);
     if (mExportPresentationActive || mExportHiddenUniqueId.load() || mExportHiddenRuntimeId.load())
         return {mExportHiddenUniqueId.load(), mExportHiddenRuntimeId.load()};
@@ -1042,9 +1048,17 @@ bool AndroidGameRuntime::isSpectatorPlayer(uintptr_t actorAddr) const noexcept {
 
 bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
     if (!isSanePtr(actor)) return false;
-    auto const subject = hiddenSubject();
+    bool const filtersActors = mEntityVisibilityFiltersActors.load(std::memory_order_acquire);
+    bool const hasHiddenId   = mExportHiddenUniqueId.load(std::memory_order_acquire) != 0
+                          || mExportHiddenRuntimeId.load(std::memory_order_acquire) != 0
+                          || mFollowedHiddenUniqueId.load(std::memory_order_acquire) != 0
+                          || mFollowedHiddenRuntimeId.load(std::memory_order_acquire) != 0;
+    if (!filtersActors && !hasHiddenId) {
+        return false;
+    }
+    auto const subject      = hasHiddenId ? hiddenSubject() : HiddenIdentity{};
     bool const hideSubjects = (subject.uniqueId || subject.runtimeId) && isSubjectHidingInstalled();
-    if (!hideSubjects && !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+    if (!hideSubjects && !filtersActors) {
         return false;
     }
     bool const hudActive = visuals::isReplayHudContextActive();

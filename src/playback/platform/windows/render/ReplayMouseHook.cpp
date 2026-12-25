@@ -90,10 +90,14 @@ std::condition_variable gActiveCallbacksChanged;
 thread_local uint32_t   gCallbackDepth{};
 
 std::mutex gOwnershipMutex;
+bool       gLastInWorldNoMenu{true}; // Protected by gOwnershipMutex.
+bool       gCachedClientMenuOpen{};  // Protected by gOwnershipMutex.
 
 std::mutex                  gGestureMutex;
 core::ui::GestureRecognizer gGestureRecognizer;
 std::atomic<float>          gWindowDpiScale{1.0f};
+std::atomic<HWND>           gCachedDpiWindow{};
+std::atomic<float>          gCachedDpiScale{1.0f};
 std::atomic_bool            gLastCursorVisible{true};
 
 // ImGui picks the cursor on the render thread, but SetCursor only takes effect on the window's own thread.
@@ -124,6 +128,17 @@ float queryWindowDpiScale(HWND window) noexcept {
     UINT const dpi = GetDpiForWindow(window);
     if (dpi == 0) return 1.0f;
     return std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 4.0f);
+}
+
+float cachedWindowDpiScale(HWND window) noexcept {
+    if (!window) return 1.0f;
+    if (gCachedDpiWindow.load(std::memory_order_acquire) == window) {
+        return gCachedDpiScale.load(std::memory_order_acquire);
+    }
+    float const scale = queryWindowDpiScale(window);
+    gCachedDpiScale.store(scale, std::memory_order_release);
+    gCachedDpiWindow.store(window, std::memory_order_release);
+    return scale;
 }
 
 void resetTouchAndKeyboardState() {
@@ -430,11 +445,20 @@ std::optional<LRESULT> handleCursorMessage(HWND window, UINT message, WPARAM wPa
         }
         break;
     }
+    case WM_DPICHANGED: {
+        if (UINT const dpi = LOWORD(wParam); dpi != 0 && window == gCursorWindow.load(std::memory_order_acquire)) {
+            gCachedDpiScale.store(std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 4.0f), std::memory_order_release);
+            gCachedDpiWindow.store(window, std::memory_order_release);
+        } else {
+            gCachedDpiWindow.store(nullptr, std::memory_order_release);
+        }
+        break;
+    }
     case WM_MOUSEMOVE: {
         int const x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         int const y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         if (!isTouchSynthesizedMouseMessage() && gHasLastMousePos) {
-            float const dpiScale = queryWindowDpiScale(window);
+            float const dpiScale = cachedWindowDpiScale(window);
             float const dxDp     = static_cast<float>(x - gLastMouseX) / dpiScale;
             float const dyDp     = static_cast<float>(y - gLastMouseY) / dpiScale;
             core::ui::globalInputModeTracker().onPointerMove(dxDp, dyDp, monotonicNowMs());
@@ -789,6 +813,13 @@ bool hookReplayMouse(bool enable) {
     if (grabHookInstalled && ReplayMouseGrabHook::unhook()) grabHookInstalled = false;
     if (grabHookInstalled) playback::log::error(game::activeContext(), "Failed to remove ReplayMouseGrabHook (ClientInstance::grabMouse)");
     gNativeMenuOpen.store(false, std::memory_order_release);
+    gCachedDpiWindow.store(nullptr, std::memory_order_release);
+    gCachedDpiScale.store(1.0f, std::memory_order_release);
+    {
+        std::scoped_lock lock(gOwnershipMutex);
+        gLastInWorldNoMenu    = true;
+        gCachedClientMenuOpen = false;
+    }
     input::resetInputState();
     return cursorRemoved && drained && !grabHookInstalled;
 }
@@ -867,7 +898,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     }
 
     HWND const  dpiWindow = (focused && foreground) ? foreground : gCursorWindow.load(std::memory_order_acquire);
-    float const dpiScale  = queryWindowDpiScale(dpiWindow);
+    float const dpiScale  = cachedWindowDpiScale(dpiWindow);
     gWindowDpiScale.store(dpiScale, std::memory_order_release);
 
     core::ui::GestureOutput gesture{};
@@ -985,9 +1016,22 @@ void updateReplayMouseOwnership(ClientInstance& client) {
     bool const touchMode =
         core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
     bool const grabbedBefore = client.getMouseGrabbed();
-    bool const inputActive   = replayUiOwnsMouse();
-    bool const clientMenuOpen = owner == MouseOwner::GameCaptured && !client.isInWorldAndNotShowingAnyMenuScreens()
-                             && !core::replay::isReplayPoppableScreen(client.getTopScreenName());
+    bool const inputActive = replayUiOwnsMouse();
+    bool       clientMenuOpen{};
+    if (owner == MouseOwner::GameCaptured) {
+        bool const inWorldNoMenu = client.isInWorldAndNotShowingAnyMenuScreens();
+        if (inWorldNoMenu) {
+            gLastInWorldNoMenu    = true;
+            gCachedClientMenuOpen = false;
+        } else if (gLastInWorldNoMenu) {
+            gLastInWorldNoMenu    = false;
+            gCachedClientMenuOpen = !core::replay::isReplayPoppableScreen(client.getTopScreenName());
+        }
+        clientMenuOpen = gCachedClientMenuOpen;
+    } else {
+        gLastInWorldNoMenu    = true;
+        gCachedClientMenuOpen = false;
+    }
     bool const nativeMenuOpen = gNativeMenuOpen.load(std::memory_order_acquire) || clientMenuOpen;
     if (!inputActive && nativeMenuOpen && owner == MouseOwner::GameCaptured && grabbedBefore) {
         client.releaseMouse();

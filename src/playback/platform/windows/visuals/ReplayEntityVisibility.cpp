@@ -539,10 +539,13 @@ void clearEntityVisibility() {
 }
 
 bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
+    bool const filtersActors = gFiltersActors.load(std::memory_order_acquire);
+    // Subject hiding can be active without editor filters (gFiltersActors == false).
+    if (!filtersActors && !isReplaySubjectViewDriven() && !replayHiddenActorInScope()) return false;
     // The hand pass draws the camera's arm. Subject hiding also applies without a pose scope or editor filters.
     if (isReplayFirstPersonHandPass()) return false;
     if (isReplayEntityHiddenInScope(actor)) return true;
-    if (!gFiltersActors.load(std::memory_order_acquire)) return false;
+    if (!filtersActors) return false;
     auto const state = gState.load(std::memory_order_acquire);
     if (!state || !state->filtersActors) return false;
     if (!isReplayHudContextActive()) return false;

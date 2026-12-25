@@ -652,5 +652,34 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
     EXPECT_TRUE(shown.consumeAllInput);
 }
 
+TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurface) {
+    OverlaySessionQueryInputs idle{};
+    EXPECT_FALSE(shouldQueryFrameSessionState(idle));
+
+    OverlaySessionQueryInputs editor{};
+    editor.editorVisible = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(editor));
+
+    OverlaySessionQueryInputs browser{};
+    browser.browserVisible = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(browser));
+
+    OverlaySessionQueryInputs dialog{};
+    dialog.recordDialogVisible = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(dialog));
+
+    OverlaySessionQueryInputs exporting{};
+    exporting.exportActive = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(exporting));
+
+    OverlaySessionQueryInputs forced{};
+    forced.forceExportOverlay = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(forced));
+
+    OverlaySessionQueryInputs capture{};
+    capture.frameCaptureArmed = true;
+    EXPECT_TRUE(shouldQueryFrameSessionState(capture));
+}
+
 } // namespace
 } // namespace playback::core::ui

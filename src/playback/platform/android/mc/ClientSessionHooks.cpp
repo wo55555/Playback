@@ -2,6 +2,7 @@
 
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ObserverSync.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/mc/AddressNorm.h"
@@ -405,8 +406,21 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
         reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa))(ss);
     std::string name = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
 
+    uint8_t flags = 0;
+    if (!name.empty()) {
+        flags |= kTopScreenFlagNonEmpty;
+        if (name == "pause_screen") flags |= kTopScreenFlagPause;
+        if (name != "hud_screen") flags |= kTopScreenFlagNonHud;
+        if (core::replay::isReplayPoppableScreen(name)) flags |= kTopScreenFlagReplayPoppable;
+    }
+
     std::lock_guard lock(mScreenMutex);
-    mTopScreen = std::move(name);
+    if (mTopScreen != name) {
+        mTopScreen = std::move(name);
+    }
+    if (mTopScreenFlags.load(std::memory_order_relaxed) != flags) {
+        mTopScreenFlags.store(flags, std::memory_order_release);
+    }
     return ss;
 }
 

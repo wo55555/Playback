@@ -1698,7 +1698,15 @@ bool ImGuiRenderer::renderInternal(
     bool const recordDialogVisible = p.recordingVm && p.recordingVm->isDialogVisible();
     bool       nativeMenuOpen      = false;
     bool       nonSpectatorMode    = false;
-    if (allowUi) {
+    bool const needsSessionState = core::ui::shouldQueryFrameSessionState({
+        .editorVisible       = state.editorVisible,
+        .browserVisible      = state.browser.visible,
+        .recordDialogVisible = recordDialogVisible,
+        .exportActive        = exportActive,
+        .forceExportOverlay  = forceExportOverlay,
+        .frameCaptureArmed   = allowFrameCapture && p.frameTap.hasArmedCapture(),
+    });
+    if (allowUi && needsSessionState) {
         auto const session = game::client::sessionState(game::activeContext());
         bool const pauseScreenOpen =
             state.editorVisible && session.inWorld && session.screenName == "pause_screen";
@@ -1714,6 +1722,8 @@ bool ImGuiRenderer::renderInternal(
             p.editorContext->submit(std::move(pauseAction));
         }
         p.wasPauseScreenOpen = pauseScreenOpen;
+    } else if (allowUi) {
+        p.wasPauseScreenOpen = false;
     }
     core::ui::OverlayFrameInputs frameInputs{};
     frameInputs.allowUi             = allowUi && p.editorContext;

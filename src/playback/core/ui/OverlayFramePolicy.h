@@ -65,4 +65,18 @@ struct OverlayFrameDecision {
     return d;
 }
 
+struct OverlaySessionQueryInputs {
+    bool editorVisible{false};
+    bool browserVisible{false};
+    bool recordDialogVisible{false};
+    bool exportActive{false};
+    bool forceExportOverlay{false};
+    bool frameCaptureArmed{false};
+};
+
+[[nodiscard]] constexpr bool shouldQueryFrameSessionState(OverlaySessionQueryInputs const& in) noexcept {
+    return in.editorVisible || in.browserVisible || in.recordDialogVisible || in.exportActive
+        || in.forceExportOverlay || in.frameCaptureArmed;
+}
+
 } // namespace playback::core::ui

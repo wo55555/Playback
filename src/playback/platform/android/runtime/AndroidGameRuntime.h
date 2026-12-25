@@ -322,7 +322,21 @@ public:
     [[nodiscard]] bool                  hasIndependentClientTick() const noexcept {
         return mClientInstanceOnTickHooked.load(std::memory_order_acquire);
     }
-    [[nodiscard]] std::string               currentTopScreen() const;
+    static constexpr uint8_t kTopScreenFlagPause          = 1u << 0;
+    static constexpr uint8_t kTopScreenFlagNonHud         = 1u << 1;
+    static constexpr uint8_t kTopScreenFlagNonEmpty       = 1u << 2;
+    static constexpr uint8_t kTopScreenFlagReplayPoppable = 1u << 3;
+
+    [[nodiscard]] std::string currentTopScreen() const;
+    [[nodiscard]] uint8_t     topScreenFlags() const noexcept {
+        return mTopScreenFlags.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool isTopScreenPause() const noexcept {
+        return (topScreenFlags() & kTopScreenFlagPause) != 0;
+    }
+    [[nodiscard]] bool shouldSuppressOverlayForGameScreen() const noexcept {
+        return (topScreenFlags() & kTopScreenFlagNonHud) != 0;
+    }
     [[nodiscard]] bool                      hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool                      isOnGameThread() const noexcept;
     bool                                    popTopScreenIfExpected(std::string_view expected);
@@ -931,8 +945,9 @@ private:
     float    mTurnTrackTargetYaw{0.0f};
     float    mTurnTrackTargetPitch{0.0f};
 
-    mutable std::mutex mScreenMutex;
-    std::string        mTopScreen;
+    mutable std::mutex   mScreenMutex;
+    std::string          mTopScreen;
+    std::atomic<uint8_t> mTopScreenFlags{0};
 
     mutable std::mutex                    mRayMutex;
     mutable std::optional<CameraRay>      mPendingRay;
