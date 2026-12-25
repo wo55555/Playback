@@ -10,10 +10,12 @@ namespace playback::core::protocol {
 
 inline constexpr std::uint32_t kActorFlagCanShowNametag    = 14;
 inline constexpr std::uint32_t kActorFlagAlwaysShowNametag = 15;
+inline constexpr std::uint32_t kActorFlagUsingItem           = 4;
 inline constexpr std::uint32_t kActorFlagInvisible           = 5;
 inline constexpr std::uint32_t kActorFlagGliding             = 32;
 inline constexpr std::uint32_t kActorFlagHiddenWhenInvisible = 89;
-inline constexpr std::uint64_t kActorFlagBreathingMask     = std::uint64_t{1} << 35;
+inline constexpr std::uint64_t kActorFlagUsingItemMask       = std::uint64_t{1} << kActorFlagUsingItem;
+inline constexpr std::uint64_t kActorFlagBreathingMask       = std::uint64_t{1} << 35;
 inline constexpr std::uint64_t kActorFlagNametagMask =
     (std::uint64_t{1} << kActorFlagCanShowNametag) | (std::uint64_t{1} << kActorFlagAlwaysShowNametag);
 
@@ -46,6 +48,7 @@ struct ActorAirUpdate {
 };
 
 [[nodiscard]] std::optional<ActorAirUpdate> parseActorAir(std::string_view payload, bool duplicateDataItemType = false);
+[[nodiscard]] std::optional<std::uint64_t> parseActorFlags(std::string_view payload, bool duplicateDataItemType = false);
 // Key 0 is a whole word. Only emit it with a fresh flags word from the destination actor.
 [[nodiscard]] std::string buildActorAirSetActorData(
     std::uint64_t runtimeId, ActorAir air, bool duplicateDataItemType = false,

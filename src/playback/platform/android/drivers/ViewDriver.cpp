@@ -901,8 +901,14 @@ struct ScopedHandPass {
     std::array<float, 4> savedHeights{};
     void* heightOwner{};
     void* flagContext{};
+    void* localFlagContext{};
     void (*setFlag)(void*, int, bool){};
     bool invisible{}, hiddenWhenInvisible{};
+    bool savedUsingItem{}, changedUsingItem{};
+    void* swappedUseSubject{};
+    uint64_t swappedUseRuntimeId{};
+    std::array<std::byte, 0xa0> savedLocalUse{}, savedSubjectUse{};
+    static constexpr int usingItemFlag = 4;
     static constexpr int invisibleFlag = core::protocol::kActorFlagInvisible;
     static constexpr int hiddenFlag = core::protocol::kActorFlagHiddenWhenInvisible;
 
@@ -1038,7 +1044,137 @@ struct ScopedHandPass {
                 dst.write(anchors, borrowedUse);
             }
         }
+        if (borrowedUse.item != 0 && borrowedUse.duration > 0
+            && anchors.playerItemInUseOff >= 0 && (anchors.playerItemInUseOff % alignof(uintptr_t)) == 0
+            && anchors.vtableItemStack != 0
+            && matches(local.player, anchors.vtableLocalPlayer)
+            && (matches(subject, anchors.vtableRemotePlayer) || matches(subject, anchors.vtablePlayer))) {
+            auto const off = static_cast<size_t>(anchors.playerItemInUseOff);
+            auto* const localUse = checkedPointer(mc::stripTag(local.player) + off);
+            auto* const subjectUse = checkedPointer(mc::stripTag(subject) + off);
+            auto const expectedVptr = mc::stripTag(anchors.vtableItemStack);
+            uintptr_t localVptr{}, subjectVptr{};
+            if (localUse && subjectUse && localUse != subjectUse
+                && readProcessMemory(mc::stripTag(localUse), savedLocalUse.size(), savedLocalUse.data())
+                && readProcessMemory(mc::stripTag(subjectUse), savedSubjectUse.size(), savedSubjectUse.data())) {
+                std::memcpy(&localVptr, savedLocalUse.data(), sizeof(localVptr));
+                std::memcpy(&subjectVptr, savedSubjectUse.data(), sizeof(subjectVptr));
+                if (mc::stripTag(localVptr) == expectedVptr && mc::stripTag(subjectVptr) == expectedVptr) {
+                    swappedUseSubject = subject;
+                    swappedUseRuntimeId = actorRuntimeId(subject);
+                    std::memcpy(localUse, savedSubjectUse.data(), savedSubjectUse.size());
+                    std::memcpy(subjectUse, savedLocalUse.data(), savedLocalUse.size());
+                }
+            }
+        }
     }
+
+    std::pair<int, int> invalidateFirstPersonChildAnims(void* player, Anchors const& a) const {
+        if (!a.hasAnimCompInvalidateAnchors() || !isSanePtr(player) || !matches(player, a.vtableLocalPlayer)) {
+            return {};
+        }
+        if (a.actorGetAnimCompSlotOff < 0 || a.animCompChildrenOff < 0
+            || a.animCompChildStride <= 0 || a.animCompChildPtrOff < 0) {
+            return {};
+        }
+        uintptr_t vptr{};
+        uintptr_t getAnimFn{};
+        if (!readProcessMemory(mc::stripTag(player), sizeof(vptr), &vptr) || !isSaneAddr(vptr)
+            || !readProcessMemory(
+                mc::stripTag(vptr) + static_cast<size_t>(a.actorGetAnimCompSlotOff), sizeof(getAnimFn), &getAnimFn
+            )
+            || !isCodePtrInImage(getAnimFn, a)) {
+            return {};
+        }
+        auto const getAnim = reinterpret_cast<void* (*)(void*)>(mc::stripTag(getAnimFn));
+            auto const setAnimFlagFn = isCodePtrInImage(a.playerSetFirstPersonAnimFlagVa, a)
+            ? reinterpret_cast<void (*)(void*, bool)>(mc::stripTag(a.playerSetFirstPersonAnimFlagVa))
+            : nullptr;
+        auto const hasAnimFlagOff = !setAnimFlagFn && a.playerFirstPersonAnimFlagOff >= 0;
+        auto const canToggleAnimFlag = (setAnimFlagFn != nullptr) || hasAnimFlagOff;
+        auto const setAnimFlag = [&](bool want) {
+            if (setAnimFlagFn) {
+                setAnimFlagFn(player, want);
+            } else if (hasAnimFlagOff) {
+                uint8_t cur{};
+                if (readProcessMemory(
+                        mc::stripTag(player) + static_cast<size_t>(a.playerFirstPersonAnimFlagOff), sizeof(cur), &cur
+                    )) {
+                    uint8_t const v = want ? uint8_t{1} : uint8_t{0};
+                    writeField(reinterpret_cast<void*>(mc::stripTag(player)), a.playerFirstPersonAnimFlagOff, v);
+                }
+            }
+        };
+        auto const invalidateFn = isCodePtrInImage(a.animCompInvalidateVa, a)
+            ? reinterpret_cast<void (*)(void*)>(mc::stripTag(a.animCompInvalidateVa))
+            : nullptr;
+        struct Vec {
+            uintptr_t begin{};
+            uintptr_t end{};
+        };
+        size_t const stride = static_cast<size_t>(a.animCompChildStride);
+        size_t const ptrOff = static_cast<size_t>(a.animCompChildPtrOff);
+
+        auto invalidateRoot = [&](void* rootAnim) -> int {
+            if (!isSanePtr(rootAnim)) return 0;
+            Vec vec{};
+            if (!readProcessMemory(
+                    mc::stripTag(rootAnim) + static_cast<size_t>(a.animCompChildrenOff), sizeof(vec), &vec
+                )) {
+                return 0;
+            }
+            auto const begin = mc::stripTag(vec.begin);
+            auto const end = mc::stripTag(vec.end);
+            if (begin == 0 || end < begin) return 0;
+            size_t const bytes = end - begin;
+            if (bytes == 0 || (bytes % stride) != 0 || bytes / stride > 32) return 0;
+
+            size_t const count = bytes / stride;
+            int invalidated = 0;
+            for (size_t i = 0; i < count; ++i) {
+                uintptr_t childAddr{};
+                if (!readProcessMemory(begin + i * stride + ptrOff, sizeof(childAddr), &childAddr)) continue;
+                void* const childPtr = checkedPointer(childAddr);
+                if (!childPtr) continue;
+                if (invalidateFn) {
+                    uint8_t probe{};
+                    if (readProcessMemory(mc::stripTag(childPtr), sizeof(probe), &probe)) {
+                        invalidateFn(childPtr);
+                        ++invalidated;
+                    }
+                } else if (a.animCompStampOff >= 0) {
+                    uint64_t cur{};
+                    if (readProcessMemory(
+                            mc::stripTag(childPtr) + static_cast<size_t>(a.animCompStampOff), sizeof(cur), &cur
+                        )) {
+                        writeField(childPtr, a.animCompStampOff, uint64_t{0});
+                        ++invalidated;
+                    }
+                }
+            }
+            return invalidated;
+        };
+
+        int g0Count = 0;
+        int g5Count = 0;
+        uintptr_t seenRoot = 0;
+        if (canToggleAnimFlag) setAnimFlag(false);
+        void* const root0 = getAnim(player);
+        if (isSanePtr(root0)) {
+            seenRoot = mc::stripTag(root0);
+            g0Count = invalidateRoot(root0);
+        }
+        if (canToggleAnimFlag) {
+            setAnimFlag(true);
+            void* const root5 = getAnim(player);
+            setAnimFlag(false);
+            if (isSanePtr(root5) && mc::stripTag(root5) != seenRoot) {
+                g5Count = invalidateRoot(root5);
+            }
+        }
+        return {g0Count, g5Count};
+    }
+
     struct Swing {
         uint8_t swinging{};
         uint8_t hand{};
@@ -1107,6 +1243,7 @@ struct ScopedHandPass {
             }
         }
         borrowUse(subject);
+        invalidateFirstPersonChildAnims(local.player, a);
         if (subjectSwing) writeSwing(*subjectSwing);
         auto const frame = keyframe::currentCameraTimelineRenderContext();
         auto const time = frame ? frame->time : core::replay::ReplaySampleTime{committedOverlayTick(), 1};
@@ -1147,6 +1284,7 @@ struct ScopedHandPass {
                 writeField(to, delta, v);
             }
         });
+        bool wantUsing = false;
         if (mc::stripTag(subject) != mc::stripTag(local.player) && isCodePtrInImage(a.entityGetStatusFlagVa, a)
             && isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
             auto getFlag = reinterpret_cast<bool (*)(void const*, int)>(mc::stripTag(a.entityGetStatusFlagVa));
@@ -1157,6 +1295,14 @@ struct ScopedHandPass {
             hiddenWhenInvisible = getFlag(flagContext, hiddenFlag);
             setFlag(flagContext, invisibleFlag, false);
             setFlag(flagContext, hiddenFlag, false);
+            localFlagContext = static_cast<std::byte*>(local.player) + sizeof(void*);
+            savedUsingItem = getFlag(localFlagContext, usingItemFlag);
+            wantUsing = (borrowedUse.item != 0 && borrowedUse.duration > 0)
+                || getFlag(flagContext, usingItemFlag);
+            if (wantUsing != savedUsingItem) {
+                setFlag(localFlagContext, usingItemFlag, wantUsing);
+                changedUsingItem = true;
+            }
         }
         return nullptr;
     }
@@ -1167,6 +1313,32 @@ struct ScopedHandPass {
             setFlag(flagContext, invisibleFlag, invisible);
         }
         if (localPlayer(context, anchors) != local.player) return;
+        if (changedUsingItem && localFlagContext) {
+            setFlag(localFlagContext, usingItemFlag, savedUsingItem);
+        }
+        if (swappedUseSubject && anchors.playerItemInUseOff >= 0 && (anchors.playerItemInUseOff % alignof(uintptr_t)) == 0
+            && anchors.vtableItemStack != 0) {
+            auto const off = static_cast<size_t>(anchors.playerItemInUseOff);
+            auto const expectedVptr = mc::stripTag(anchors.vtableItemStack);
+            auto const matchesItemStack = [expectedVptr](void* ptr) {
+                uintptr_t vptr{};
+                return ptr && readProcessMemory(mc::stripTag(ptr), sizeof(vptr), &vptr)
+                    && mc::stripTag(vptr) == expectedVptr;
+            };
+            if (auto* const localUse = checkedPointer(mc::stripTag(local.player) + off);
+                matchesItemStack(localUse)) {
+                std::memcpy(localUse, savedLocalUse.data(), savedLocalUse.size());
+            }
+            bool const sameSubject = (matches(swappedUseSubject, anchors.vtableRemotePlayer)
+                || matches(swappedUseSubject, anchors.vtablePlayer))
+                && (!swappedUseRuntimeId || actorRuntimeId(swappedUseSubject) == swappedUseRuntimeId);
+            if (sameSubject) {
+                if (auto* const subjectUse = checkedPointer(mc::stripTag(swappedUseSubject) + off);
+                    matchesItemStack(subjectUse)) {
+                    std::memcpy(subjectUse, savedSubjectUse.data(), savedSubjectUse.size());
+                }
+            }
+        }
         std::array<float, 4> current{};
         if (heightOwner && liveRenderer() == heightOwner && readHeights(heightOwner, current)) writeHeights(savedHeights);
         auto& baseline    = nativeBaseline();
@@ -1220,6 +1392,8 @@ struct ScopedHandPass {
             else if (erasedOriginal)
                 __android_log_write(ANDROID_LOG_WARN, "Playback", "Hand pass: failed to restore erased ItemInUse");
         }
+        if (localPlayer(context, anchors) == local.player)
+            invalidateFirstPersonChildAnims(local.player, anchors);
     }
 };
 

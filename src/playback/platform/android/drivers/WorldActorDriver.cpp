@@ -1021,6 +1021,141 @@ Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint
 }
 void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool hold) {
     auto const& a = rt.anchors();
+    auto const address = mc::stripTag(actor);
+    if (!hold && a.hasPlayerUseSyncAnchors()) {
+        uintptr_t vptr{};
+        bool const hasIsUsing = isCodePtrInImage(a.playerIsUsingItemVa, a)
+            || (isCodePtrInImage(a.itemStackIsNullVa, a) && a.playerItemInUseOff >= 0);
+        bool const hasSupplies = isCodePtrInImage(a.playerGetSuppliesVa, a) || a.playerSuppliesOff >= 0;
+        bool const hasSelected = isCodePtrInImage(a.playerInvGetSelectedItemVa, a)
+            || (a.suppliesContainerOff >= 0 && a.suppliesSelectedSlotOff >= 0 && a.containerGetItemSlotOff >= 0);
+        bool const hasMaxDur = isCodePtrInImage(a.itemStackGetMaxUseDurationVa, a)
+            || a.itemGetMaxUseDurationSlotOff >= 0;
+        if (readProcessMemory(address, sizeof(vptr), &vptr) && isValidVtable(vptr, a)
+            && mc::stripTag(vptr) == mc::stripTag(a.vtableRemotePlayer)
+            && isCodePtrInImage(a.entityGetStatusFlagVa, a) && hasIsUsing && hasSupplies && hasSelected && hasMaxDur
+            && isCodePtrInImage(a.playerStartUsingItemVa, a) && isCodePtrInImage(a.playerStopUsingItemVa, a)) {
+            using GetFlag = bool (*)(void const*, int);
+            using IsUsing = bool (*)(void const*);
+            using ItemStackIsNull = bool (*)(void const*);
+            using GetSupplies = void* (*)(void*);
+            using GetSelected = void const* (*)(void const*);
+            using ContainerGetItem = void const* (*)(void const*, int);
+            using GetMaxDur = int (*)(void const*);
+            using ItemGetMaxDur = int (*)(void const*, void const*);
+            using StartUsing4 = void (*)(void*, void const*, int, uint8_t);
+            using StartUsing3 = void (*)(void*, void const*, int);
+            using StopUsing = void (*)(void*);
+            auto const getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
+            void* const ctxPtr = static_cast<std::byte*>(actor) + sizeof(void*);
+            constexpr int kUsingItemFlag = 4;
+            bool const usingFlag = getFlag(ctxPtr, kUsingItemFlag);
+            bool isUsing = false;
+            if (isCodePtrInImage(a.playerIsUsingItemVa, a)) {
+                isUsing = reinterpret_cast<IsUsing>(mc::stripTag(a.playerIsUsingItemVa))(actor);
+            } else {
+                auto const isNull = reinterpret_cast<ItemStackIsNull>(mc::stripTag(a.itemStackIsNullVa));
+                isUsing = !isNull(reinterpret_cast<void const*>(address + static_cast<size_t>(a.playerItemInUseOff)));
+            }
+            if (usingFlag && !isUsing) {
+                void* supplies = nullptr;
+                if (isCodePtrInImage(a.playerGetSuppliesVa, a)) {
+                    supplies = reinterpret_cast<GetSupplies>(mc::stripTag(a.playerGetSuppliesVa))(actor);
+                } else {
+                    uintptr_t supAddr{};
+                    if (readProcessMemory(address + static_cast<size_t>(a.playerSuppliesOff), sizeof(supAddr), &supAddr)) {
+                        supplies = reinterpret_cast<void*>(mc::stripTag(supAddr));
+                    }
+                }
+                if (isSanePtr(supplies)) {
+                    void const* selected = nullptr;
+                    if (isCodePtrInImage(a.playerInvGetSelectedItemVa, a)) {
+                        selected = reinterpret_cast<GetSelected>(mc::stripTag(a.playerInvGetSelectedItemVa))(supplies);
+                    } else {
+                        auto const supBase = mc::stripTag(reinterpret_cast<uintptr_t>(supplies));
+                        bool skip = false;
+                        if (a.suppliesGateOff >= 0) {
+                            uint8_t gate{};
+                            if (!readProcessMemory(supBase + static_cast<size_t>(a.suppliesGateOff), sizeof(gate), &gate)) {
+                                skip = true;
+                            } else if (a.suppliesGateSkipIfNonZero ? (gate != 0) : (gate == 0)) {
+                                skip = true;
+                            }
+                        }
+                        if (!skip) {
+                            uintptr_t containerAddr{};
+                            int32_t slot = -1;
+                            uintptr_t cVt{};
+                            uintptr_t getItemFn{};
+                            if (readProcessMemory(
+                                    supBase + static_cast<size_t>(a.suppliesContainerOff),
+                                    sizeof(containerAddr),
+                                    &containerAddr
+                                )
+                                && isSaneAddr(containerAddr)
+                                && readProcessMemory(
+                                    supBase + static_cast<size_t>(a.suppliesSelectedSlotOff), sizeof(slot), &slot
+                                )
+                                && slot >= 0
+                                && readProcessMemory(mc::stripTag(containerAddr), sizeof(cVt), &cVt)
+                                && isValidVtable(cVt, a)
+                                && readProcessMemory(
+                                    mc::stripTag(cVt) + static_cast<size_t>(a.containerGetItemSlotOff),
+                                    sizeof(getItemFn),
+                                    &getItemFn
+                                )
+                                && isCodePtrInImage(getItemFn, a)) {
+                                selected = reinterpret_cast<ContainerGetItem>(mc::stripTag(getItemFn))(
+                                    reinterpret_cast<void const*>(mc::stripTag(containerAddr)), slot
+                                );
+                            }
+                        }
+                    }
+                    if (isSanePtr(selected)) {
+                        int maxDur = 0;
+                        if (isCodePtrInImage(a.itemStackGetMaxUseDurationVa, a)) {
+                            maxDur = reinterpret_cast<GetMaxDur>(mc::stripTag(a.itemStackGetMaxUseDurationVa))(selected);
+                        } else {
+                            auto const selBase = mc::stripTag(reinterpret_cast<uintptr_t>(selected));
+                            uintptr_t ctrlAddr{};
+                            uintptr_t itemAddr{};
+                            uintptr_t itemVt{};
+                            uintptr_t getDurFn{};
+                            if (readProcessMemory(selBase + 8u, sizeof(ctrlAddr), &ctrlAddr)
+                                && isSaneAddr(ctrlAddr)
+                                && readProcessMemory(mc::stripTag(ctrlAddr), sizeof(itemAddr), &itemAddr)
+                                && isSaneAddr(itemAddr)
+                                && readProcessMemory(mc::stripTag(itemAddr), sizeof(itemVt), &itemVt)
+                                && isValidVtable(itemVt, a)
+                                && readProcessMemory(
+                                    mc::stripTag(itemVt) + static_cast<size_t>(a.itemGetMaxUseDurationSlotOff),
+                                    sizeof(getDurFn),
+                                    &getDurFn
+                                )
+                                && isCodePtrInImage(getDurFn, a)) {
+                                maxDur = reinterpret_cast<ItemGetMaxDur>(mc::stripTag(getDurFn))(
+                                    reinterpret_cast<void const*>(mc::stripTag(itemAddr)), selected
+                                );
+                            }
+                        }
+                        if (maxDur > 0) {
+                            if (a.playerStartUsingItemHasSource) {
+                                reinterpret_cast<StartUsing4>(mc::stripTag(a.playerStartUsingItemVa))(
+                                    actor, selected, maxDur, uint8_t{0}
+                                );
+                            } else {
+                                reinterpret_cast<StartUsing3>(mc::stripTag(a.playerStartUsingItemVa))(
+                                    actor, selected, maxDur
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if (!usingFlag && isUsing) {
+                reinterpret_cast<StopUsing>(mc::stripTag(a.playerStopUsingItemVa))(actor);
+            }
+        }
+    }
     ItemUsePayload use{};
     void* component{};
     auto reader = [&](uintptr_t at, size_t size, void* out) {
@@ -1028,15 +1163,13 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
         if (out == &use) component = reinterpret_cast<void*>(at);
         return true;
     };
-    auto const address = mc::stripTag(actor);
     auto probe = probeEntityComponentBytes(reader, address, a.itemInUseTypeHash, a.itemInUseStride, 0, &use, sizeof(use));
     if (probe.stage != ProbeStage::ok || !isSanePtr(component) || !isSaneAddr(use.item) || use.duration <= 0) {
         mItemUse.endUse(id);
         return;
     }
     auto* item = reinterpret_cast<void const*>(use.item);
-    bool const movement = !hold && isCodePtrInImage(a.itemInUseTicksDuringMovementAssureVa, a)
-        && mc::itemUseTicksDuringMovement(address).value_or(false);
+    bool const movement = !hold && mc::itemUseTicksDuringMovement(address).value_or(false);
     auto const duration = hold ? mItemUse.holdBaseline(id, true, item, use.duration)
                                : mItemUse.step(id, true, item, use.duration, movement);
     if (duration != use.duration) writeField(component, a.itemInUseDurationOff, static_cast<int32_t>(duration));
@@ -1044,9 +1177,11 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
 
 bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::optional<bool> bulk, bool hold) {
     std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    std::optional<int64_t> subjectId;
     {
         std::lock_guard lock(mContext.mutex);
         store = mContext.entityPoseSampler.store;
+        subjectId = (mContext.presentationGuard == g) ? mContext.presentation.observer.subjectActorId : std::nullopt;
     }
     auto const tick = store ? store->lastCommittedTick() : -1;
     if (mUseGuard != g || mUseStore.lock() != store || tick < mUseTick) {
@@ -1060,12 +1195,14 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
     bool const ready = a.hasItemInUseComponentAnchors() && a.itemInUseTypeHash == fnv1a32("ItemInUseComponent")
         && a.itemInUseStride == sizeof(ItemUsePayload) && a.itemInUseItemOff == offsetof(ItemUsePayload, item)
         && a.itemInUseDurationOff == offsetof(ItemUsePayload, duration);
-    bool const changed = tick != mUseTick;
+    bool const changed = bulk.has_value() && tick != mUseTick;
     if (!changed && !hold) return ready;
     if (changed) mItemUse.beginTick(bulk.value_or(false));
+    bool syncedSubject = false;
     for (auto it = mTracks.begin(); it != mTracks.end();) {
         auto& [id, track] = *it;
-        if (!changed && !track.recordedPlayer) {
+        bool const isSubject = subjectId && id == *subjectId;
+        if (!changed && !track.recordedPlayer && !isSubject) {
             ++it;
             continue;
         }
@@ -1079,16 +1216,26 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
             continue;
         }
         ++it;
-        bool const recorded = player && track.recordedPlayer;
+        bool const recorded = player && (track.recordedPlayer || isSubject);
         if (changed) {
             bool const moved = std::exchange(track.moved, false);
             bool const snap = bulk.value_or(false);
             mc::syncReplayPoseFlags(actor, track.grounded, recorded && (!moved || snap), snap);
         }
         // A late observation of a commit invalidates the baseline, but never consumes a tick.
-        if (ready && recorded && (hold || (changed && bulk.has_value()))) syncUse(rt, actor, id, hold);
+        if (ready && recorded && (hold || changed)) {
+            syncUse(rt, actor, id, hold);
+            if (isSubject) syncedSubject = true;
+        }
     }
-    mUseTick = tick;
+    if (ready && !syncedSubject && subjectId && *subjectId && *subjectId != -1 && (hold || changed)) {
+        uint64_t rid{};
+        ProbeResult key{};
+        bool player{};
+        auto* actor = replayActor(rt, g, *subjectId, rid, key, player);
+        if (actor && player) syncUse(rt, actor, *subjectId, hold);
+    }
+    if (changed) mUseTick = tick;
     return ready;
 }
 

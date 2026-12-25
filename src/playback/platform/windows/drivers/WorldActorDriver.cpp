@@ -497,7 +497,7 @@ struct ReplayAnimations {
             source = sampler.store;
             guard = g;
         }
-        if (tick != committed) finish(tick, bulkCatchUp.value_or(false), bulkCatchUp.has_value());
+        if (bulkCatchUp.has_value() && tick != committed) finish(tick, *bulkCatchUp, true);
     }
 
     void finish(int tick, bool bulkCatchUp, bool atTickBoundary) {

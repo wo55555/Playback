@@ -40,6 +40,76 @@ struct MetadataWriter {
     }
 };
 
+struct ParsedActorData {
+    std::uint64_t                runtimeId{};
+    ActorAir                     air;
+    std::optional<std::uint64_t> flags;
+};
+
+std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, bool duplicateDataItemType) {
+    auto var32 = [&]() -> std::optional<std::uint32_t> {
+        auto n = readVarUInt(bytes);
+        if (!n || *n > UINT32_MAX) return {};
+        return static_cast<std::uint32_t>(*n);
+    };
+    auto skip = [&](std::size_t n) {
+        if (n > bytes.size()) return false;
+        bytes.remove_prefix(n);
+        return true;
+    };
+    auto id = readVarUInt(bytes);
+    auto count = var32();
+    if (!id || !count || *count > bytes.size() / 3) return {};
+    ParsedActorData result{*id, {}, std::nullopt};
+    for (std::uint32_t i = 0; i < *count; ++i) {
+        auto key = var32();
+        auto type = var32();
+        if (!key || !type || *type > static_cast<unsigned>(ItemType::Vector)
+            || (duplicateDataItemType && var32() != type)) return {};
+        switch (static_cast<ItemType>(*type)) {
+        case ItemType::Byte: if (!skip(1)) return {}; break;
+        case ItemType::Short: {
+            if (bytes.size() < 2) return {};
+            auto value = static_cast<std::int16_t>(static_cast<std::uint8_t>(bytes[0])
+                         | (static_cast<std::uint8_t>(bytes[1]) << 8));
+            bytes.remove_prefix(2);
+            if (*key == kActorDataKeyAirSupply) result.air.airSupply = value;
+            if (*key == kActorDataKeyAirSupplyMax) result.air.airSupplyMax = value;
+            break;
+        }
+        case ItemType::Int: if (!var32()) return {}; break;
+        case ItemType::Float: if (!skip(4)) return {}; break;
+        case ItemType::String: {
+            auto length = var32();
+            if (!length || !skip(*length)) return {};
+            break;
+        }
+        case ItemType::Compound: return {}; // No length prefix: never guess the next item boundary.
+        case ItemType::Pos: if (!var32() || !var32() || !var32()) return {}; break;
+        case ItemType::Long: {
+            auto encoded = readVarUInt(bytes);
+            if (!encoded) return {};
+            if (*key == kActorDataKeyFlags) {
+                auto const flags = (*encoded >> 1) ^ (std::uint64_t{0} - (*encoded & 1));
+                result.flags = flags;
+                result.air.breathing = (flags & kActorFlagBreathingMask) != 0;
+            }
+            break;
+        }
+        case ItemType::Vector: if (!skip(12)) return {}; break;
+        }
+    }
+    // Validate both property arrays and the tick before publishing even the first field.
+    for (bool floats : {false, true}) {
+        auto size = var32();
+        if (!size || *size > bytes.size() / 2) return {};
+        for (std::uint32_t i = 0; i < *size; ++i)
+            if (!var32() || !(floats ? skip(4) : var32().has_value())) return {};
+    }
+    if (!readVarUInt(bytes) || !bytes.empty()) return {};
+    return result;
+}
+
 } // namespace
 
 bool isLegacyPlaybackPlaceholderName(std::string_view name) noexcept {
@@ -105,66 +175,15 @@ std::string buildPlayerNametagSetActorData(std::uint64_t runtimeId, std::string_
 }
 
 std::optional<ActorAirUpdate> parseActorAir(std::string_view bytes, bool duplicateDataItemType) {
-    auto var32 = [&]() -> std::optional<std::uint32_t> {
-        auto n = readVarUInt(bytes);
-        if (!n || *n > UINT32_MAX) return {};
-        return static_cast<std::uint32_t>(*n);
-    };
-    auto skip = [&](std::size_t n) {
-        if (n > bytes.size()) return false;
-        bytes.remove_prefix(n);
-        return true;
-    };
-    auto id = readVarUInt(bytes);
-    auto count = var32();
-    if (!id || !count || *count > bytes.size() / 3) return {};
-    ActorAirUpdate result{*id, {}};
-    for (std::uint32_t i = 0; i < *count; ++i) {
-        auto key = var32();
-        auto type = var32();
-        if (!key || !type || *type > static_cast<unsigned>(ItemType::Vector)
-            || (duplicateDataItemType && var32() != type)) return {};
-        switch (static_cast<ItemType>(*type)) {
-        case ItemType::Byte: if (!skip(1)) return {}; break;
-        case ItemType::Short: {
-            if (bytes.size() < 2) return {};
-            auto value = static_cast<std::int16_t>(static_cast<std::uint8_t>(bytes[0])
-                         | (static_cast<std::uint8_t>(bytes[1]) << 8));
-            bytes.remove_prefix(2);
-            if (*key == kActorDataKeyAirSupply) result.air.airSupply = value;
-            if (*key == kActorDataKeyAirSupplyMax) result.air.airSupplyMax = value;
-            break;
-        }
-        case ItemType::Int: if (!var32()) return {}; break;
-        case ItemType::Float: if (!skip(4)) return {}; break;
-        case ItemType::String: {
-            auto length = var32();
-            if (!length || !skip(*length)) return {};
-            break;
-        }
-        case ItemType::Compound: return {}; // No length prefix: never guess the next item boundary.
-        case ItemType::Pos: if (!var32() || !var32() || !var32()) return {}; break;
-        case ItemType::Long: {
-            auto encoded = readVarUInt(bytes);
-            if (!encoded) return {};
-            if (*key == kActorDataKeyFlags) {
-                auto const flags = (*encoded >> 1) ^ (std::uint64_t{0} - (*encoded & 1));
-                result.air.breathing = (flags & kActorFlagBreathingMask) != 0;
-            }
-            break;
-        }
-        case ItemType::Vector: if (!skip(12)) return {}; break;
-        }
-    }
-    // Validate both property arrays and the tick before publishing even the first field.
-    for (bool floats : {false, true}) {
-        auto size = var32();
-        if (!size || *size > bytes.size() / 2) return {};
-        for (std::uint32_t i = 0; i < *size; ++i)
-            if (!var32() || !(floats ? skip(4) : var32().has_value())) return {};
-    }
-    if (!readVarUInt(bytes) || !bytes.empty() || result.air == ActorAir{}) return {};
-    return result;
+    auto parsed = parseSetActorDataFields(bytes, duplicateDataItemType);
+    if (!parsed || parsed->air == ActorAir{}) return {};
+    return ActorAirUpdate{parsed->runtimeId, parsed->air};
+}
+
+std::optional<std::uint64_t> parseActorFlags(std::string_view bytes, bool duplicateDataItemType) {
+    auto parsed = parseSetActorDataFields(bytes, duplicateDataItemType);
+    if (!parsed) return std::nullopt;
+    return parsed->flags;
 }
 
 std::string buildActorAirSetActorData(

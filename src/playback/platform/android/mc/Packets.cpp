@@ -658,6 +658,17 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         auto* level = mClientLevel.load(std::memory_order_acquire);
         auto const [player, uuid] = findLiveReplayRemotePlayer(*this, level, metadataRuntimeId, a);
         if (player) {
+            // SetActorData queues into AssignSynchedActorDataComponent, which stays stale while replay is paused.
+            if (isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
+                bool const duplicate = core::protocol::isGameVersionAtLeast(a.majorLine, 60);
+                if (auto const flags = core::protocol::parseActorFlags(payload, duplicate)) {
+                    reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa))(
+                        static_cast<std::byte*>(player) + sizeof(void*),
+                        static_cast<int>(core::protocol::kActorFlagUsingItem),
+                        (*flags & core::protocol::kActorFlagUsingItemMask) != 0
+                    );
+                }
+            }
             core::protocol::AddPlayerHeader repair{};
             repair.runtimeId = metadataRuntimeId;
             repair.uuid = uuid;
