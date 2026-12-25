@@ -140,7 +140,7 @@
   "playback_replays_content": {
     "type": "image",
     "texture": "textures/ui/playback/replays_icon",
-    "size": [ 16, 16 ],
+    "size": [ 18, 18 ],
     "controls": [
       {
         "tooltip@common.tooltip_background": {
