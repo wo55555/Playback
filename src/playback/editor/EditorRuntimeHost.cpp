@@ -31,6 +31,7 @@ using namespace playback::i18n::literals;
 state::editor::EditorViewModel::RuntimeCallbacks runtimeCallbacks() {
     state::editor::EditorViewModel::RuntimeCallbacks callbacks{};
     callbacks.onUiScaleTierChanged      = [](core::ui::UiScaleTier tier) { editor::ui::setCurrentUiScaleTier(tier); };
+    callbacks.onUiScaleFactorChanged    = [](float factor) { editor::ui::setCurrentCustomUiScaleFactor(factor); };
     callbacks.onLayoutPreferenceChanged = [](core::ui::LayoutPreference pref) {
         editor::ui::setCurrentLayoutPreference(pref);
     };

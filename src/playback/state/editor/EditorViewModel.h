@@ -37,6 +37,7 @@ public:
 
     struct RuntimeCallbacks {
         std::function<void(core::ui::UiScaleTier)>                     onUiScaleTierChanged;
+        std::function<void(float)>                                     onUiScaleFactorChanged;
         std::function<void(core::ui::LayoutPreference)>                onLayoutPreferenceChanged;
         std::function<void(std::optional<core::ui::InputMode>)>        onSimulatedInputModeChanged;
         std::function<void(visuals::HudElement, bool)>                 onHudElementShownChanged;

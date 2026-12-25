@@ -886,11 +886,12 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             core::ui::UiScaleTier tier;
             std::string           label;
         };
-        float const                 scale   = metrics::scale();
-        core::ui::UiScaleTier const current = ctx.ui.uiScaleTier;
+        float const                 scale          = metrics::scale();
+        core::ui::UiScaleTier const current        = ctx.ui.uiScaleTier;
+        bool const                  hasCustomScale = ctx.ui.uiScaleFactor > 0.0f;
         if (property::choiceChip(
                 ("playback.refactorEditor.inspector.uiScaleAuto"_tr() + "##ui-scale-auto").c_str(),
-                current == core::ui::UiScaleTier::Auto,
+                !hasCustomScale && current == core::ui::UiScaleTier::Auto,
                 -1.0f,
                 theme::kTextDim
             )) {
@@ -918,12 +919,44 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             if (right) ImGui::SameLine(0.0f, gap);
             float const w = !fits2 ? -1.0f : (right ? -1.0f : std::floor(halfW));
             ImGui::PushID(static_cast<int>(entry.tier));
-            if (property::choiceChip(entry.label.c_str(), current == entry.tier, w, theme::kTextDim)) {
+            if (property::choiceChip(
+                    entry.label.c_str(),
+                    !hasCustomScale && current == entry.tier,
+                    w,
+                    theme::kTextDim
+                )) {
                 ctx.dispatch(state::editor::actions::SetUiScaleTier{entry.tier});
             }
             ImGui::PopID();
         }
-        if (current == core::ui::UiScaleTier::Auto) {
+        float const effectiveScale =
+            hasCustomScale
+                ? core::ui::normalizeCustomUiScaleFactor(ctx.ui.uiScaleFactor)
+                : (ctx.uiMetrics.isTouch() ? densityUiScaleTierFactor(current)
+                                           : calculateReplayUIScale(current, ImGui::GetIO().DisplaySize.y));
+        float percentValue = std::clamp(
+            std::round(effectiveScale * 100.0f),
+            core::ui::kMinUiScaleFactor * 100.0f,
+            core::ui::kMaxUiScaleFactor * 100.0f
+        );
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderFloat(
+                "##ui-scale-slider",
+                &percentValue,
+                core::ui::kMinUiScaleFactor * 100.0f,
+                core::ui::kMaxUiScaleFactor * 100.0f,
+                "%.0f%%",
+                ImGuiSliderFlags_AlwaysClamp
+            )) {
+            float const snappedPercent = std::clamp(
+                std::round(percentValue / 5.0f) * 5.0f,
+                core::ui::kMinUiScaleFactor * 100.0f,
+                core::ui::kMaxUiScaleFactor * 100.0f
+            );
+            ctx.dispatch(state::editor::actions::SetUiScaleFactor{snappedPercent / 100.0f});
+        }
+        if (!hasCustomScale && current == core::ui::UiScaleTier::Auto) {
             int const percent =
                 ctx.uiMetrics.isTouch()
                     ? static_cast<int>(std::lround(ctx.uiMetrics.scale * 100.0f))

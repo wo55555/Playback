@@ -148,6 +148,7 @@ struct EditorUiState {
     float                                      timelineHorizontalScroll{0.0f};
     float                                      videoAspectRatio{16.0f / 9.0f};
     core::ui::UiScaleTier                      uiScaleTier{core::ui::UiScaleTier::Auto};
+    float                                      uiScaleFactor{0.0f};
     core::ui::LayoutPreference                 layoutPreference{core::ui::LayoutPreference::Auto};
     std::optional<core::ui::InputMode>         simulatedInputMode{};
     bool                                       inspectorDrawerOpen{false};

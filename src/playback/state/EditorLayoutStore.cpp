@@ -103,6 +103,7 @@ configuration::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() 
     if (uiScale != config.end() && uiScale->is_string()) {
         prefs.uiScaleTierName = uiScale->get<std::string>();
     }
+    prefs.uiScaleFactor = core::ui::normalizeCustomUiScaleFactor(readFiniteFloat(config, "uiScaleFactor", 0.0f));
     auto const layoutPref = config.find("layoutPreference");
     if (layoutPref != config.end() && layoutPref->is_string()) {
         prefs.layoutPreference = core::ui::layoutPreferenceFromName(layoutPref->get<std::string>());
@@ -202,6 +203,11 @@ void FilePreferencesStore::saveEditorLayout(configuration::EditorLayoutPreferenc
     config["compositionGuides"]   = std::move(compositionGuides);
     config["snap"]                = prefs.snapEnabled;
     config["uiScale"]             = prefs.uiScaleTierName;
+    if (float const customScale = core::ui::normalizeCustomUiScaleFactor(prefs.uiScaleFactor); customScale > 0.0f) {
+        config["uiScaleFactor"] = std::round(static_cast<double>(customScale) * 100.0) / 100.0;
+    } else {
+        config.erase("uiScaleFactor");
+    }
     config["layoutPreference"]    = std::string(core::ui::layoutPreferenceName(prefs.layoutPreference));
     config["simulatedInputMode"]  = prefs.simulatedInputMode
                                       ? std::string(core::ui::inputModeName(*prefs.simulatedInputMode))

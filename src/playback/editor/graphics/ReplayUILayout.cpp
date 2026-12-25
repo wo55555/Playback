@@ -9,6 +9,7 @@ namespace {
 
 // Read on the render thread, written from the UI thread when the preference changes.
 std::atomic<core::ui::UiScaleTier>      gUiScaleTier{core::ui::UiScaleTier::Auto};
+std::atomic<float>                      gCustomUiScaleFactor{0.0f};
 std::atomic<core::ui::LayoutPreference> gLayoutPreference{core::ui::LayoutPreference::Auto};
 
 std::mutex               gFrameUiStateMutex;
@@ -22,6 +23,12 @@ core::ui::UiScaleTier currentUiScaleTier() noexcept { return gUiScaleTier.load(s
 
 void setCurrentUiScaleTier(core::ui::UiScaleTier tier) noexcept {
     gUiScaleTier.store(tier, std::memory_order_release);
+}
+
+float currentCustomUiScaleFactor() noexcept { return gCustomUiScaleFactor.load(std::memory_order_acquire); }
+
+void setCurrentCustomUiScaleFactor(float factor) noexcept {
+    gCustomUiScaleFactor.store(core::ui::normalizeCustomUiScaleFactor(factor), std::memory_order_release);
 }
 
 core::ui::LayoutPreference currentLayoutPreference() noexcept {

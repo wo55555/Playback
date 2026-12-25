@@ -2034,8 +2034,11 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen,
     float const dpiScale = editor::ui::resolveDisplayDpiScale(nativeDensity, nativeWidth, nativeHeight) * resizeScale;
     float const effectiveBaseScale =
         editor::ui::resolveAndroidBaseUiScale(nativeDensity, gameGuiScale, nativeWidth, nativeHeight) * resizeScale;
+    float const customScale = editor::ui::currentCustomUiScaleFactor();
     float const requestedScale =
-        editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), effectiveBaseScale);
+        customScale > 0.0f
+            ? std::clamp(effectiveBaseScale * core::ui::clampUiScaleFactor(customScale), 0.75f, 5.5f)
+            : editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), effectiveBaseScale);
     AndroidInputBridge::instance().setCoordinateScale(scaleX, scaleY);
 
     auto& io                   = ImGui::GetIO();

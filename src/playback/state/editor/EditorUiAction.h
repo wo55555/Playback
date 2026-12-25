@@ -98,6 +98,10 @@ struct SetUiScaleTier {
     core::ui::UiScaleTier tier{core::ui::UiScaleTier::Auto};
 };
 
+struct SetUiScaleFactor {
+    float factor{0.0f};
+};
+
 struct SetLayoutPreference {
     core::ui::LayoutPreference preference{core::ui::LayoutPreference::Auto};
 };
@@ -326,6 +330,7 @@ using EditorUiAction = std::variant<
     actions::SetTimelineHeightRatio,
     actions::SetTimelineViewMetrics,
     actions::SetUiScaleTier,
+    actions::SetUiScaleFactor,
     actions::SetLayoutPreference,
     actions::SetSimulatedInputMode,
     actions::SetInspectorDrawerOpen,

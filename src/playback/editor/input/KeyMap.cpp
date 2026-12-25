@@ -67,9 +67,15 @@ constexpr KeyBinding kBindings[] = {
     {EditorKeybind::ZoomInTimeline,          "playback.editor.zoomInTimeline",    ImGuiKey_Equal,        false, false, false},
     {EditorKeybind::ZoomOutTimeline,         "playback.editor.zoomOutTimeline",   ImGuiKey_Minus,        false, false, false},
     {EditorKeybind::ResetTimelineZoom,       "playback.editor.resetZoom",         ImGuiKey_Backslash,    false, false, false},
-    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_Equal,        true,  true,  false},
-    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_Minus,        true,  true,  false},
-    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_0,            true,  true,  false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_Equal,          true,  false, false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_KeypadAdd,      true,  false, false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_Equal,          true,  true,  false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_Minus,          true,  false, false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_KeypadSubtract, true,  false, false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_Minus,          true,  true,  false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_0,              true,  false, false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_Keypad0,        true,  false, false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_0,              true,  true,  false},
     {EditorKeybind::ToggleViewportMaximized, "playback.editor.maximizeViewport",  ImGuiKey_F,            true,  true,  false},
     {EditorKeybind::ToggleEditorUi,          "playback.editor.toggleUI",          ImGuiKey_F1,           false, false, false},
     {EditorKeybind::ToggleFollowPerspective, "playback.editor.togglePerspective", ImGuiKey_F5,           false, false, false},
@@ -111,6 +117,12 @@ constexpr KeyBinding kBindings[] = {
         return "=";
     case ImGuiKey_Minus:
         return "-";
+    case ImGuiKey_KeypadAdd:
+        return "Num+";
+    case ImGuiKey_KeypadSubtract:
+        return "Num-";
+    case ImGuiKey_Keypad0:
+        return "Num0";
     case ImGuiKey_LeftBracket:
         return "[";
     case ImGuiKey_Backslash:

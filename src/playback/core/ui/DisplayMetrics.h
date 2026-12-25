@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -90,6 +91,23 @@ enum class LayoutPreference : uint8_t { Auto, ForceDesktop, ForceCompactTouch };
 }
 
 enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
+
+inline constexpr float kMinUiScaleFactor  = 0.75f;
+inline constexpr float kMaxUiScaleFactor  = 2.50f;
+inline constexpr float kUiScaleStepFine   = 0.05f;
+inline constexpr float kUiScaleStepCoarse = 0.10f;
+
+[[nodiscard]] constexpr bool hasCustomUiScaleFactor(float factor) noexcept {
+    return factor > 0.0f && factor < std::numeric_limits<float>::infinity();
+}
+
+[[nodiscard]] constexpr float clampUiScaleFactor(float factor) noexcept {
+    return std::clamp(factor, kMinUiScaleFactor, kMaxUiScaleFactor);
+}
+
+[[nodiscard]] constexpr float normalizeCustomUiScaleFactor(float factor) noexcept {
+    return hasCustomUiScaleFactor(factor) ? clampUiScaleFactor(factor) : 0.0f;
+}
 
 [[nodiscard]] constexpr std::string_view uiScaleTierName(UiScaleTier tier) {
     switch (tier) {

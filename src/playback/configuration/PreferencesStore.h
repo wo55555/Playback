@@ -41,6 +41,7 @@ struct EditorLayoutPreferences {
     bool                                           compositionGuidesSafe{false};
     bool                                           snapEnabled{true};
     std::string                                    uiScaleTierName{"auto"};
+    float                                          uiScaleFactor{0.0f};
     core::ui::LayoutPreference                     layoutPreference{core::ui::LayoutPreference::Auto};
     std::optional<core::ui::InputMode>             simulatedInputMode{};
     bool                                           compactTimelineExpanded{false};

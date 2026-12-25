@@ -165,6 +165,7 @@ void EditorViewModel::initialize() {
         };
         s.snapEnabled              = prefs.snapEnabled;
         s.uiScaleTier              = core::ui::uiScaleTierFromName(prefs.uiScaleTierName);
+        s.uiScaleFactor            = core::ui::normalizeCustomUiScaleFactor(prefs.uiScaleFactor);
         s.layoutPreference         = prefs.layoutPreference;
         s.simulatedInputMode       = prefs.simulatedInputMode;
         s.compactTimelineExpanded  = prefs.compactTimelineExpanded;
@@ -211,6 +212,9 @@ void EditorViewModel::initialize() {
     if (mCallbacks.onUiScaleTierChanged) {
         mCallbacks.onUiScaleTierChanged(state.uiScaleTier);
     }
+    if (mCallbacks.onUiScaleFactorChanged) {
+        mCallbacks.onUiScaleFactorChanged(state.uiScaleFactor);
+    }
     if (mCallbacks.onLayoutPreferenceChanged) {
         mCallbacks.onLayoutPreferenceChanged(state.layoutPreference);
     }
@@ -253,6 +257,7 @@ void EditorViewModel::savePreferences() {
     prefs.compositionGuidesSafe          = s.compositionGuides.safe;
     prefs.snapEnabled                    = s.snapEnabled;
     prefs.uiScaleTierName                = std::string(core::ui::uiScaleTierName(s.uiScaleTier));
+    prefs.uiScaleFactor                  = s.uiScaleFactor;
     prefs.layoutPreference               = s.layoutPreference;
     prefs.simulatedInputMode             = s.simulatedInputMode;
     prefs.compactTimelineExpanded        = s.compactTimelineExpanded;
@@ -414,6 +419,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
     std::optional<TimelineIntent>                       pendingTimelineIntent;
     bool                                                shouldSavePrefs = false;
     std::optional<core::ui::UiScaleTier>                changedUiScaleTier;
+    std::optional<float>                                changedUiScaleFactor;
     std::optional<core::ui::LayoutPreference>           changedLayoutPref;
     bool                                                notifySimulatedInput = false;
     std::optional<core::ui::InputMode>                  changedSimulatedInput;
@@ -597,10 +603,26 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
 
                 // Adaptive UI & Tools
                 [&](actions::SetUiScaleTier const& act) {
-                    if (s.uiScaleTier == act.tier) return false;
-                    s.uiScaleTier      = act.tier;
-                    changedUiScaleTier = act.tier;
-                    shouldSavePrefs    = true;
+                    bool const tierChanged   = (s.uiScaleTier != act.tier);
+                    bool const factorChanged = (s.uiScaleFactor != 0.0f);
+                    if (!tierChanged && !factorChanged) return false;
+                    if (tierChanged) {
+                        s.uiScaleTier      = act.tier;
+                        changedUiScaleTier = act.tier;
+                    }
+                    if (factorChanged) {
+                        s.uiScaleFactor      = 0.0f;
+                        changedUiScaleFactor = 0.0f;
+                    }
+                    shouldSavePrefs = true;
+                    return true;
+                },
+                [&](actions::SetUiScaleFactor const& act) {
+                    float const normalized = core::ui::normalizeCustomUiScaleFactor(act.factor);
+                    if (s.uiScaleFactor == normalized) return false;
+                    s.uiScaleFactor      = normalized;
+                    changedUiScaleFactor = normalized;
+                    shouldSavePrefs      = true;
                     return true;
                 },
                 [&](actions::SetLayoutPreference const& act) {
@@ -1039,6 +1061,9 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
 
     if (changedUiScaleTier && mCallbacks.onUiScaleTierChanged) {
         mCallbacks.onUiScaleTierChanged(*changedUiScaleTier);
+    }
+    if (changedUiScaleFactor && mCallbacks.onUiScaleFactorChanged) {
+        mCallbacks.onUiScaleFactorChanged(*changedUiScaleFactor);
     }
     if (changedLayoutPref && mCallbacks.onLayoutPreferenceChanged) {
         mCallbacks.onLayoutPreferenceChanged(*changedLayoutPref);
