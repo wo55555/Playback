@@ -35,7 +35,8 @@ class AndroidWorldActorDriver final : public game::IActorAccessCap {
     struct Track {
         uint64_t runtimeId{}, registry{};
         uint32_t entity{};
-        bool recordedPlayer{}, grounded{}, moved{};
+        bool recordedPlayer{}, grounded{}, moved{}, walking{};
+        core::replay::WalkAnimTracker walk{};
     };
     std::unordered_map<int64_t, Track> mTracks;
     bool syncAnimations(Runtime&, WorldGuard, std::optional<bool> bulk, bool hold);
@@ -1034,6 +1035,25 @@ Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format
     return onGameThread(c, "applyEntityMoveSample", g, [&](Runtime& rt) -> Status {
         if (!core::protocol::isValidMoveSample(move)) return invalid("applyEntityMoveSample");
         syncAnimations(rt, g, {}, false);
+        float prevX = move.x, prevZ = move.z;
+        bool hasPrevPos = false;
+        {
+            auto const& a = rt.anchors();
+            uint64_t preRid{};
+            ProbeResult preKey{};
+            bool prePlayer{};
+            if (auto* preActor = replayActor(rt, g, move.actorUniqueId, preRid, preKey, prePlayer)) {
+                void* statePtr{};
+                StateVectorData stateData{};
+                if (snapshotField(preActor, a.actorStateVectorOff, statePtr)
+                    && snapshotField(statePtr, 0, stateData)
+                    && std::isfinite(stateData.pos.x) && std::isfinite(stateData.pos.z)) {
+                    prevX = stateData.pos.x;
+                    prevZ = stateData.pos.z;
+                    hasPrevPos = true;
+                }
+            }
+        }
         if (!rt.applyEntityMoveSampleOnGameThread(move)) return failed("applyEntityMoveSample");
         uint64_t rid{};
         ProbeResult key{};
@@ -1051,8 +1071,17 @@ Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format
         }
         track.grounded = move.onGround;
         track.recordedPlayer = move.isPlayer && player;
-        if (!std::exchange(track.moved, true) && track.recordedPlayer)
-            mc::syncReplayPoseFlags(actor, std::nullopt, true, false);
+        if (std::exchange(track.moved, true)) return okStatus();
+        if (track.recordedPlayer) mc::syncReplayPoseFlags(actor, std::nullopt, true, false);
+        auto const& a = rt.anchors();
+        bool const riding = mc::isActorRiding(actor, a);
+        float const dx = hasPrevPos ? (move.x - prevX) : 0.0f;
+        float const dz = hasPrevPos ? (move.z - prevZ) : 0.0f;
+        std::optional<float> walkDistDelta;
+        if (!riding && hasPrevPos) walkDistDelta = std::hypot(dx, dz);
+        core::replay::stepWalkAnimation(track.walk, dx, dz, riding, static_cast<int>(mUseTick));
+        track.walking = true;
+        mc::applyWalkAnimation(actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, walkDistDelta);
         return okStatus();
     });
 }
@@ -1268,6 +1297,17 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
         if (changed) {
             bool const moved = std::exchange(track.moved, false);
             bool const snap = bulk.value_or(false);
+            if (moved) track.walk.lastTick = static_cast<int>(tick);
+            if (track.walking && !snap) {
+                auto const result = core::replay::decayIdleWalkAnimation(track.walk, static_cast<int>(tick));
+                if (result != core::replay::WalkIdleResult::Skipped) {
+                    mc::decayWalkDistPrev(actor, a);
+                    mc::applyWalkAnimation(
+                        actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, std::nullopt
+                    );
+                    track.walking = result != core::replay::WalkIdleResult::Settled;
+                }
+            }
             mc::syncReplayPoseFlags(actor, track.grounded, recorded && (!moved || snap), snap);
         }
         // A late observation of a commit invalidates the baseline, but never consumes a tick.

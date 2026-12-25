@@ -72,8 +72,33 @@ constexpr uint32_t kActorHeadRotationComponentId    = 0xBABE7211u;
 constexpr uint32_t kMobBodyRotationComponentId      = 0xD7F64BBAu;
 constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
 constexpr uint32_t kActorEquipmentComponentId       = 0xB06141A9u;
+constexpr uint32_t kMobWalkAnimationComponentId     = 0xDA4B8EFDu;
+constexpr uint32_t kWalkDistComponentId             = 0xCF59BFCFu;
+constexpr uint32_t kPassengerComponentId            = 0x98E40C0Eu;
+constexpr uint32_t kPlayerIsSleepingFlagComponentId = 0xB13F037Au;
 
 static_assert(fnv1a32("ActorEquipmentComponent") == kActorEquipmentComponentId);
+static_assert(fnv1a32("MobWalkAnimationComponent") == kMobWalkAnimationComponentId);
+static_assert(fnv1a32("WalkDistComponent") == kWalkDistComponentId);
+static_assert(fnv1a32("PassengerComponent") == kPassengerComponentId);
+static_assert(fnv1a32("PlayerIsSleepingFlagComponent") == kPlayerIsSleepingFlagComponentId);
+
+struct MobWalkAnimationData {
+    float pad0;           // +0x00
+    float walkAnimSpeedO; // +0x04
+    float walkAnimSpeed;  // +0x08
+    float walkAnimPos;    // +0x0c
+    float rawStepSpeed;   // +0x10
+};
+struct WalkDistData {
+    float current;  // +0x00
+    float previous; // +0x04
+};
+static_assert(sizeof(MobWalkAnimationData) == 0x14 && offsetof(MobWalkAnimationData, walkAnimSpeedO) == 0x04
+              && offsetof(MobWalkAnimationData, walkAnimSpeed) == 0x08
+              && offsetof(MobWalkAnimationData, walkAnimPos) == 0x0c);
+static_assert(sizeof(WalkDistData) == 0x08 && offsetof(WalkDistData, current) == 0x00
+              && offsetof(WalkDistData, previous) == 0x04);
 
 struct HeadBodyRotData {
     float cur, prev;
@@ -91,6 +116,10 @@ static_assert(sizeof(MovementInterpolatorData) == 40 && offsetof(MovementInterpo
 bool validMotion(Vec3Data v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 bool validMotion(Vec2Data v) { return std::isfinite(v.x) && std::isfinite(v.y); }
 bool validMotion(HeadBodyRotData v) { return std::isfinite(v.cur) && std::isfinite(v.prev); }
+bool validMotion(MobWalkAnimationData const& v) {
+    return std::isfinite(v.walkAnimSpeedO) && std::isfinite(v.walkAnimSpeed) && std::isfinite(v.walkAnimPos);
+}
+bool validMotion(WalkDistData const& v) { return std::isfinite(v.current) && std::isfinite(v.previous); }
 bool validMotion(MovementInterpolatorData const& v) {
     return validMotion(v.pos) && validMotion(v.rot) && std::isfinite(v.headYaw) && v.isActive <= 1;
 }
@@ -383,17 +412,32 @@ struct ActorMotion {
         return valid;
     }
 
-    void pin(Vec3Data pos, Vec3Data previous, Vec2Data rot, float headYaw, float bodyYaw) const {
-        *state.address = {pos, previous, {pos.x - previous.x, pos.y - previous.y, pos.z - previous.z}};
-        if (renderPosition.address) *renderPosition.address = pos;
-        *rotation.address = {rot.x, rot.y, rot.x, rot.y};
+    void pin(
+        Vec3Data pos,
+        Vec3Data previous,
+        Vec2Data rot,
+        float    headYaw,
+        float    bodyYaw,
+        bool     snap    = false,
+        bool     skipPos = false
+    ) const {
+        if (!skipPos) {
+            *state.address = {pos, previous, {pos.x - previous.x, pos.y - previous.y, pos.z - previous.z}};
+            if (renderPosition.address) *renderPosition.address = pos;
+        }
+        *rotation.address = {
+            rot.x,
+            rot.y,
+            snap ? rot.x : rotation.value.pitch,
+            snap ? rot.y : rotation.value.yaw,
+        };
         if (renderRotation.address) *renderRotation.address = rot;
-        if (head.address) *head.address = {headYaw, headYaw};
-        if (body.address) *body.address = {bodyYaw, bodyYaw};
+        if (head.address) *head.address = {headYaw, snap ? headYaw : head.value.cur};
+        if (body.address) *body.address = {bodyYaw, snap ? bodyYaw : body.value.cur};
     }
 
     void freeze() const {
-        pin(state.value.pos, state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur);
+        pin(state.value.pos, state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur, true);
     }
 
     void stop(AndroidGameAnchors const& a, MovementInterpolatorData target) const {
@@ -490,6 +534,42 @@ std::optional<bool> itemUseTicksDuringMovement(uintptr_t actor) {
     return hasActorTag(actor, fnv1a32("ItemInUseTicksDuringMovementComponent"));
 }
 
+bool isActorRiding(void* actor, AndroidGameAnchors const&) {
+    if (!isSanePtr(actor)) return false;
+    // Stride-safe sparse membership check: PassengerComponent layout is not anchored for all DBs.
+    return hasActorTag(mc::stripTag(actor), kPassengerComponentId).value_or(false);
+}
+
+bool isActorSleeping(void* actor, AndroidGameAnchors const& a) {
+    if (!isSanePtr(actor)) return false;
+    if (hasActorTag(mc::stripTag(actor), kPlayerIsSleepingFlagComponentId).value_or(false)) return true;
+    if (!isCodePtrInImage(a.entityGetStatusFlagVa, a)) return false;
+    auto* context = actorContext(actor);
+    if (!context) return false;
+    using GetFlag = bool (*)(EntityContext const*, int);
+    return reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa))(
+        context, static_cast<int>(core::protocol::kActorFlagSleeping)
+    );
+}
+
+ActorPosture readActorPosture(void* actor, AndroidGameAnchors const& a, bool player) {
+    ActorPosture posture{};
+    if (!isSanePtr(actor)) return posture;
+    if (isCodePtrInImage(a.entityGetStatusFlagVa, a)) {
+        if (auto* context = actorContext(actor)) {
+            using GetFlag = bool (*)(EntityContext const*, int);
+            auto const getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
+            posture.sneaking   = getFlag(context, static_cast<int>(core::protocol::kActorFlagSneaking));
+            posture.swimming   = getFlag(context, static_cast<int>(core::protocol::kActorFlagSwimming));
+            posture.crawling   = getFlag(context, static_cast<int>(core::protocol::kActorFlagCrawling));
+            posture.gliding    = getFlag(context, static_cast<int>(core::protocol::kActorFlagGliding));
+            posture.sleeping   = getFlag(context, static_cast<int>(core::protocol::kActorFlagSleeping));
+        }
+    }
+    posture.actorSleeping = player && hasActorTag(mc::stripTag(actor), kPlayerIsSleepingFlagComponentId).value_or(false);
+    return posture;
+}
+
 void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a) {
     if (!isSanePtr(actor) || slot < 0 || slot >= 5 || a.inventoryGetItemSlot < 0) return nullptr;
     void* armorContainer{};
@@ -510,6 +590,41 @@ void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors con
     using GetItemFn = void const* (*)(void const*, int);
     auto const* item = reinterpret_cast<GetItemFn>(mc::stripTag(getFn))(armorContainer, slot);
     return isSanePtr(item) ? item : nullptr;
+}
+
+void applyWalkAnimation(
+    void*                     actor,
+    AndroidGameAnchors const&,
+    float                     speedO,
+    float                     speed,
+    float                     pos,
+    std::optional<float>      walkDistDelta
+) {
+    if (!isSanePtr(actor)) return;
+    auto const addr = mc::stripTag(actor);
+    if (std::isfinite(speedO) && std::isfinite(speed) && std::isfinite(pos)) {
+        MobWalkAnimationData saved{};
+        bool valid = true;
+        if (auto* walk = probeEntityComponentAddress(addr, kMobWalkAnimationComponentId, saved, valid)) {
+            walk->walkAnimSpeedO = speedO;
+            walk->walkAnimSpeed  = speed;
+            walk->walkAnimPos    = pos;
+        }
+    }
+    WalkDistData distSaved{};
+    bool distValid = true;
+    if (auto* dist = probeEntityComponentAddress(addr, kWalkDistComponentId, distSaved, distValid)) {
+        dist->previous = dist->current;
+        if (walkDistDelta && std::isfinite(*walkDistDelta)) dist->current += *walkDistDelta;
+    }
+}
+
+void decayWalkDistPrev(void* actor, AndroidGameAnchors const&) {
+    if (!isSanePtr(actor)) return;
+    WalkDistData distSaved{};
+    bool distValid = true;
+    if (auto* dist = probeEntityComponentAddress(mc::stripTag(actor), kWalkDistComponentId, distSaved, distValid))
+        dist->previous = dist->current;
 }
 } // namespace mc
 
@@ -539,8 +654,9 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
     if (!isSanePtr(localPlayer)) return;
     std::unordered_set<int64_t>   seen;
     std::unordered_set<uintptr_t> unidentified;
-    auto visit = [&](void*, uintptr_t addr, ActorTransform const& t) {
+    auto visit = [&](void* actor, uintptr_t addr, ActorTransform const& t) {
         if (!t.alive || addr == mc::stripTag(localPlayer) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return true;
+        if (mc::isActorRiding(actor, a) || mc::isActorSleeping(actor, a)) return true;
         int64_t uid{};
         std::optional<core::replay::EntityRenderPose> pose;
         if (readComponent(addr, kActorUniqueIdComponentId, uid) && uid && uid != -1) {
@@ -557,7 +673,7 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         // Render-only writes must not trigger simulation callbacks.
         if (pose) {
             Vec3Data const pos{pose->position.x, pose->position.y, pose->position.z};
-            motion.pin(pos, pos, {pose->pitch, pose->yaw}, pose->headYaw, pose->bodyYaw);
+            motion.pin(pos, motion.state.value.posPrev, {pose->pitch, pose->yaw}, pose->headYaw, pose->bodyYaw);
             if (motion.movement.address) *motion.movement.address = {};
         } else {
             motion.freeze();
@@ -646,14 +762,24 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     if (!motion.capture(mc::stripTag(actor), t)) return false;
     auto const previous = motion.state.value.pos;
     if (!validMotion(Vec3Data{pos.x - previous.x, pos.y - previous.y, pos.z - previous.z})) return false;
-    if (isCodePtrInImage(a.actorSetPosVa, a)) {
+    bool const riding   = mc::isActorRiding(actor, a);
+    bool const sleeping = mc::isActorSleeping(actor, a);
+    bool const skipPos  = riding || sleeping;
+    if (!skipPos && isCodePtrInImage(a.actorSetPosVa, a)) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos, true);
     }
     if (isCodePtrInImage(a.actorSetRotVa, a))
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
-    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw);
-    motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
+    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw, false, skipPos);
+    if (!skipPos) {
+        motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
+    } else if (auto* m = motion.movement.address) {
+        m->rot          = rot;
+        m->headYaw      = sample.headYaw;
+        m->rotSteps     = 0;
+        m->headYawSteps = 0;
+    }
     setOnGroundFlag(actorContext(actor), sample.onGround);
     return true;
 }

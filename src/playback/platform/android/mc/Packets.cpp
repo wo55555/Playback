@@ -734,12 +734,51 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             // SetActorData queues into AssignSynchedActorDataComponent, which stays stale while replay is paused.
             if (isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
                 bool const duplicate = core::protocol::isGameVersionAtLeast(a.majorLine, 60);
-                if (auto const flags = core::protocol::parseActorFlags(payload, duplicate)) {
-                    reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa))(
-                        static_cast<std::byte*>(player) + sizeof(void*),
-                        static_cast<int>(core::protocol::kActorFlagUsingItem),
-                        (*flags & core::protocol::kActorFlagUsingItemMask) != 0
-                    );
+                if (auto const flags = core::protocol::parseActorFlagsBoth(payload, duplicate)) {
+                    auto const setStatusFlag =
+                        reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa));
+                    auto* const entity = static_cast<std::byte*>(player) + sizeof(void*);
+                    if (flags->low) {
+                        auto const low = *flags->low;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagUsingItem),
+                            (low & core::protocol::kActorFlagUsingItemMask) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSneaking),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSneaking)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSprinting),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSprinting)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSwimming),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSwimming)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagGliding),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagGliding)) != 0
+                        );
+                    }
+                    if (flags->high) {
+                        auto const high = *flags->high;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSleeping),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagSleeping - 64))) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagCrawling),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagCrawling - 64))) != 0
+                        );
+                    }
                 }
             }
             core::protocol::AddPlayerHeader repair{};

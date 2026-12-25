@@ -1240,6 +1240,27 @@ struct AndroidGameRuntime::ProxyRegistry {
 
 namespace playback::platform::android::mc {
 
-[[nodiscard]] void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+struct ActorPosture {
+    bool sneaking{};
+    bool swimming{};
+    bool crawling{};
+    bool gliding{};
+    bool sleeping{};
+    bool actorSleeping{};
+};
+
+[[nodiscard]] bool         isActorRiding(void* actor, AndroidGameAnchors const& a);
+[[nodiscard]] bool         isActorSleeping(void* actor, AndroidGameAnchors const& a);
+[[nodiscard]] ActorPosture readActorPosture(void* actor, AndroidGameAnchors const& a, bool player);
+[[nodiscard]] void const*  readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+void applyWalkAnimation(
+    void*                     actor,
+    AndroidGameAnchors const& a,
+    float                     speedO,
+    float                     speed,
+    float                     pos,
+    std::optional<float>      walkDistDelta
+);
+void decayWalkDistPrev(void* actor, AndroidGameAnchors const& a);
 
 } // namespace playback::platform::android::mc

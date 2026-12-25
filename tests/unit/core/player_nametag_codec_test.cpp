@@ -157,5 +157,73 @@ TEST(PlayerNametagCodecTest, ProbeContainsOneZeroAirSupplyInBothLayouts) {
     EXPECT_EQ(buildDataItemTypeProbePayload(true), raw("\x00\x01\x07\x01\x01\x00\x00\x00\x00\x00"));
 }
 
+TEST(PlayerNametagCodecTest, ParsesLowAndHighActorFlagsInBothLayouts) {
+    auto const appendVarUInt = [](std::string& bytes, std::uint64_t value) {
+        while (value >= 0x80) {
+            bytes.push_back(static_cast<char>((value & 0x7f) | 0x80));
+            value >>= 7;
+        }
+        bytes.push_back(static_cast<char>(value));
+    };
+    auto const buildFlags = [&](
+                                std::uint64_t                runtimeId,
+                                std::optional<std::uint64_t> low,
+                                std::optional<std::uint64_t> high,
+                                bool                         duplicate
+                            ) {
+        std::string meta(1, '\0');
+        auto const  appendLong = [&](std::uint32_t key, std::uint64_t bits) {
+            ++meta.front();
+            appendVarUInt(meta, key);
+            appendVarUInt(meta, 7); // ItemType::Long
+            if (duplicate) appendVarUInt(meta, 7);
+            appendVarUInt(meta, (bits << 1) ^ (std::uint64_t{0} - (bits >> 63)));
+        };
+        if (low) appendLong(kActorDataKeyFlags, *low);
+        if (high) appendLong(kActorDataKeyFlags2, *high);
+        return buildPlayerNametagSetActorData(runtimeId, meta);
+    };
+
+    constexpr std::uint64_t kLowFlags = (std::uint64_t{1} << kActorFlagSneaking)
+                                      | (std::uint64_t{1} << kActorFlagSprinting)
+                                      | (std::uint64_t{1} << kActorFlagUsingItem)
+                                      | (std::uint64_t{1} << kActorFlagGliding)
+                                      | (std::uint64_t{1} << kActorFlagSwimming);
+    constexpr std::uint64_t kHighFlags = (std::uint64_t{1} << (kActorFlagSleeping - 64))
+                                       | (std::uint64_t{1} << (kActorFlagCrawling - 64));
+    static_assert(kHighFlags == ((std::uint64_t{1} << 12) | (std::uint64_t{1} << 50)));
+
+    for (bool duplicate : {false, true}) {
+        auto const both = parseActorFlagsBoth(buildFlags(7, kLowFlags, kHighFlags, duplicate), duplicate);
+        ASSERT_TRUE(both.has_value());
+        ASSERT_TRUE(both->low.has_value());
+        ASSERT_TRUE(both->high.has_value());
+        EXPECT_EQ(*both->low, kLowFlags);
+        EXPECT_EQ(*both->high, kHighFlags);
+
+        auto const lowOnly = parseActorFlagsBoth(buildFlags(7, kLowFlags, std::nullopt, duplicate), duplicate);
+        ASSERT_TRUE(lowOnly.has_value());
+        ASSERT_TRUE(lowOnly->low.has_value());
+        EXPECT_EQ(*lowOnly->low, kLowFlags);
+        EXPECT_FALSE(lowOnly->high.has_value());
+
+        auto const highOnly = parseActorFlagsBoth(buildFlags(7, std::nullopt, kHighFlags, duplicate), duplicate);
+        ASSERT_TRUE(highOnly.has_value());
+        EXPECT_FALSE(highOnly->low.has_value());
+        ASSERT_TRUE(highOnly->high.has_value());
+        EXPECT_EQ(*highOnly->high, kHighFlags);
+
+        EXPECT_FALSE(parseActorFlagsBoth(buildFlags(7, kLowFlags, kHighFlags, !duplicate), duplicate).has_value());
+        EXPECT_FALSE(parseActorFlagsBoth(buildDataItemTypeProbePayload(duplicate), duplicate).has_value());
+    }
+
+    EXPECT_FALSE(parseActorFlagsBoth({}).has_value());
+    auto truncated = buildFlags(7, kLowFlags, kHighFlags, false);
+    truncated.pop_back();
+    EXPECT_FALSE(parseActorFlagsBoth(truncated, false).has_value());
+    EXPECT_FALSE(parseActorFlagsBoth(raw("\x07\x01\x00\x05\x00\x00\x00"), false).has_value());
+    EXPECT_FALSE(parseActorFlagsBoth(buildFlags(7, kLowFlags, std::nullopt, false) + raw("\x00"), false).has_value());
+}
+
 } // namespace
 } // namespace playback::core::protocol

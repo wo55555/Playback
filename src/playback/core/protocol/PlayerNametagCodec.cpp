@@ -44,6 +44,7 @@ struct ParsedActorData {
     std::uint64_t                runtimeId{};
     ActorAir                     air;
     std::optional<std::uint64_t> flags;
+    std::optional<std::uint64_t> flags2;
 };
 
 std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, bool duplicateDataItemType) {
@@ -60,7 +61,7 @@ std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, b
     auto id = readVarUInt(bytes);
     auto count = var32();
     if (!id || !count || *count > bytes.size() / 3) return {};
-    ParsedActorData result{*id, {}, std::nullopt};
+    ParsedActorData result{*id, {}, std::nullopt, std::nullopt};
     for (std::uint32_t i = 0; i < *count; ++i) {
         auto key = var32();
         auto type = var32();
@@ -89,10 +90,12 @@ std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, b
         case ItemType::Long: {
             auto encoded = readVarUInt(bytes);
             if (!encoded) return {};
+            auto const decoded = (*encoded >> 1) ^ (std::uint64_t{0} - (*encoded & 1));
             if (*key == kActorDataKeyFlags) {
-                auto const flags = (*encoded >> 1) ^ (std::uint64_t{0} - (*encoded & 1));
-                result.flags = flags;
-                result.air.breathing = (flags & kActorFlagBreathingMask) != 0;
+                result.flags = decoded;
+                result.air.breathing = (decoded & kActorFlagBreathingMask) != 0;
+            } else if (*key == kActorDataKeyFlags2) {
+                result.flags2 = decoded;
             }
             break;
         }
@@ -184,6 +187,12 @@ std::optional<std::uint64_t> parseActorFlags(std::string_view bytes, bool duplic
     auto parsed = parseSetActorDataFields(bytes, duplicateDataItemType);
     if (!parsed) return std::nullopt;
     return parsed->flags;
+}
+
+std::optional<ParsedActorFlags> parseActorFlagsBoth(std::string_view bytes, bool duplicateDataItemType) {
+    auto parsed = parseSetActorDataFields(bytes, duplicateDataItemType);
+    if (!parsed || (!parsed->flags && !parsed->flags2)) return std::nullopt;
+    return ParsedActorFlags{parsed->flags, parsed->flags2};
 }
 
 std::string buildActorAirSetActorData(
