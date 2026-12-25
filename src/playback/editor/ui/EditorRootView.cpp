@@ -31,6 +31,10 @@ using namespace playback::i18n::literals;
 
 namespace {
 
+constexpr float  kExitHoldDuration      = 0.8f;
+constexpr float  kExitHoldFeedbackDelay = 0.12f;
+constexpr double kTouchBackWindowSec    = 2.0;
+
 thread_local EditorRootView const* gCapturedView = nullptr;
 
 struct PreviewTouchTakeover {
@@ -122,6 +126,10 @@ void EditorRootView::resetVisualState() {
     resetExportClock();
     mExportModeWasActive   = false;
     mFollowExitTapArmed    = false;
+    mExitHoldBlocked       = false;
+    mExitHoldArmed         = false;
+    mExitHoldSeconds       = 0.0f;
+    mLastTouchBackTimeSec  = -100.0;
     mEscapeConsumedByPopup = false;
     mConsumesEscape        = false;
     mShellOverlayRect      = {};
@@ -146,6 +154,10 @@ Rect EditorRootView::viewportOverlayRect() const {
 }
 
 void EditorRootView::setCameraProviders(CameraProviders providers) { mCameraProviders = std::move(providers); }
+
+void EditorRootView::setRequestNativePauseHandler(std::function<void()> handler) {
+    mRequestNativePause = std::move(handler);
+}
 
 void EditorRootView::resetExportClock() {
     mExportClock.reset(Clock::now());
@@ -231,8 +243,12 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         if (ui.feedback.toast.visible) {
             vm.dispatch(state::editor::actions::ClearToast{});
         }
-        mExportModeWasActive = false;
-        mConsumesEscape      = false;
+        mExportModeWasActive  = false;
+        mExitHoldBlocked      = false;
+        mExitHoldArmed        = false;
+        mExitHoldSeconds      = 0.0f;
+        mLastTouchBackTimeSec = -100.0;
+        mConsumesEscape       = false;
         mLastActiveReplayPath.clear();
         return;
     }
@@ -241,6 +257,10 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         if (gPreviewTouch.vm == &vm) gPreviewTouch = {};
         mViewportPanel.clearCameraPath();
         mTimelinePanel.setViewPreferences(ui.trackListWidthRatio, ui.timelineZoomScale, ui.timelineHorizontalScroll);
+        mExitHoldBlocked      = false;
+        mExitHoldArmed        = false;
+        mExitHoldSeconds      = 0.0f;
+        mLastTouchBackTimeSec = -100.0;
         mLastActiveReplayPath = ui.activeReplayPath;
     }
 
@@ -278,10 +298,15 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     bool const usesDrawer = usesOverlayInspectorDrawer(mEditorLayoutSolution.layoutClass);
     bool const popupOrTextOpen =
         ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    mEscapeConsumedByPopup  = !exportActive && popupOrTextOpen;
-    bool escapeConsumedByUi = !exportActive
-                           && (ui.viewportMaximized || (usesDrawer && ui.inspectorDrawerOpen)
-                               || (isCompact && ui.compactTimelineExpanded) || popupOrTextOpen);
+    mEscapeConsumedByPopup = !exportActive && popupOrTextOpen;
+    bool escapeConsumedByUi =
+        !exportActive
+        && (popupOrTextOpen || ui.activeModal != state::editor::EditorModal::None || ui.tickInput.open
+            || ui.feedback.error.open || ui.viewportMaximized || (usesDrawer && ui.inspectorDrawerOpen)
+            || (isCompact && ui.compactTimelineExpanded) || (uiMetrics.isTouch() && vm.selection().hasSelection()));
+    if (escapeConsumedByUi && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        mLastTouchBackTimeSec = -100.0;
+    }
     if (!exportActive && domain.editorVisible) widgets::closeTopPopupOnEscape();
 
     consumePendingRequests(ui, exportActive);
@@ -509,8 +534,20 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     });
 
     if (!exportActive) {
+        if (!uiMetrics.isTouch()) {
+            updateExitHold(ctx, escapeConsumedByUi);
+        } else {
+            mExitHoldBlocked = false;
+            mExitHoldArmed   = false;
+            mExitHoldSeconds = 0.0f;
+        }
         handleKeyboardShortcuts(ctx);
         updateFollowExitTap(ctx);
+    } else {
+        mExitHoldBlocked      = false;
+        mExitHoldArmed        = false;
+        mExitHoldSeconds      = 0.0f;
+        mLastTouchBackTimeSec = -100.0;
     }
     bool const postDrawPopupOrText =
         ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
@@ -752,6 +789,88 @@ void EditorRootView::drawExportModal(EditorFrameContext const& ctx) {
     ImGui::End();
 }
 
+// `escapeConsumedByUi` is sampled before panels draw: a press that closes a popup, modal, drawer or
+// text field, clears touch selection, or leaves maximized viewport must not arm hold-to-exit or short-tap pause.
+// Game input capture is excluded so Escape releases camera capture and pauses on the same press.
+void EditorRootView::updateExitHold(EditorFrameContext const& ctx, bool escapeConsumedByUi) {
+    ImGuiIO const& io = ImGui::GetIO();
+    if (!ctx.state.editorVisible || io.WantTextInput) {
+        mExitHoldArmed   = false;
+        mExitHoldBlocked = ImGui::IsKeyDown(ImGuiKey_Escape);
+        mExitHoldSeconds = 0.0f;
+        return;
+    }
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (escapeConsumedByUi) {
+            mExitHoldBlocked = true;
+            mExitHoldArmed   = false;
+            mExitHoldSeconds = 0.0f;
+        } else {
+            mExitHoldArmed   = true;
+            mExitHoldBlocked = false;
+            mExitHoldSeconds = 0.0f;
+        }
+    }
+
+    if (ImGui::IsKeyReleased(ImGuiKey_Escape)) {
+        bool const shortTap = mExitHoldArmed && !mExitHoldBlocked && mExitHoldSeconds < kExitHoldDuration;
+        mExitHoldArmed      = false;
+        mExitHoldBlocked    = false;
+        mExitHoldSeconds    = 0.0f;
+        if (shortTap && mRequestNativePause) {
+            mRequestNativePause();
+        }
+        return;
+    }
+
+    if (!ImGui::IsKeyDown(ImGuiKey_Escape)) {
+        mExitHoldArmed   = false;
+        mExitHoldBlocked = false;
+        mExitHoldSeconds = 0.0f;
+        return;
+    }
+    if (!mExitHoldArmed || mExitHoldBlocked) {
+        mExitHoldSeconds = 0.0f;
+        return;
+    }
+
+    float const previous  = mExitHoldSeconds;
+    mExitHoldSeconds     += io.DeltaTime;
+    if (previous < kExitHoldDuration && mExitHoldSeconds >= kExitHoldDuration) {
+        mExitHoldBlocked = true;
+        mExitHoldArmed   = false;
+        mExitHoldSeconds = 0.0f;
+        ctx.submitAction({state::EditorActionType::StopReplay});
+        return;
+    }
+    if (mExitHoldSeconds < kExitHoldFeedbackDelay) return;
+
+    float const  progress = std::clamp(mExitHoldSeconds / kExitHoldDuration, 0.0f, 1.0f);
+    auto const   label    = "playback.refactorEditor.menu.exitHoldPrompt"_tr();
+    float const  pad      = 10.0f * metrics::scale();
+    ImVec2 const textSize = ImGui::CalcTextSize(label.c_str());
+    ImVec2 const size{textSize.x + pad * 2.0f, textSize.y + pad * 2.0f};
+    ImVec2 const origin{
+        ImGui::GetMainViewport()->Pos.x + (ImGui::GetMainViewport()->Size.x - size.x) * 0.5f,
+        ImGui::GetMainViewport()->Pos.y + metrics::font() * 3.0f
+    };
+    float const barHeight = std::max(3.0f, 3.0f * metrics::scale());
+
+    auto* drawList = ImGui::GetForegroundDrawList();
+    drawList->AddRectFilled(origin, {origin.x + size.x, origin.y + size.y}, theme::kOverlayBg, size.y * 0.5f);
+    drawList->AddText({origin.x + pad, origin.y + pad}, theme::kText, label.c_str());
+    ImVec2 const barMin{origin.x + size.y * 0.5f, origin.y + size.y - barHeight - 3.0f};
+    float const  barWidth = size.x - size.y;
+    drawList->AddRectFilled(barMin, {barMin.x + barWidth, barMin.y + barHeight}, theme::kRangeTrack, barHeight * 0.5f);
+    drawList->AddRectFilled(
+        barMin,
+        {barMin.x + barWidth * progress, barMin.y + barHeight},
+        theme::kWarning,
+        barHeight * 0.5f
+    );
+}
+
 // A lone Shift tap leaves spectating, so Shift+click and Ctrl+Shift chords stay free.
 void EditorRootView::updateFollowExitTap(EditorFrameContext const& ctx) {
     ImGuiIO const& io        = ImGui::GetIO();
@@ -805,20 +924,39 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
     }
 
     if (!mEscapeConsumedByPopup && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (ctx.ui.feedback.error.open) {
+            mLastTouchBackTimeSec = -100.0;
+            return;
+        }
         if (usesOverlayInspectorDrawer(ctx.layoutSolution.layoutClass) && ctx.ui.inspectorDrawerOpen) {
+            mLastTouchBackTimeSec = -100.0;
             ctx.dispatch(actions::SetInspectorDrawerOpen{false});
             return;
         }
         if (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact && ctx.ui.compactTimelineExpanded) {
+            mLastTouchBackTimeSec = -100.0;
             ctx.dispatch(actions::SetCompactTimelineExpanded{false});
             return;
         }
         if (ctx.ui.viewportMaximized) {
+            mLastTouchBackTimeSec = -100.0;
             ctx.dispatch(actions::SetViewportMaximized{false});
             return;
         }
-        if (ctx.selection.hasSelection()) {
+        if (ctx.uiMetrics.isTouch() && ctx.selection.hasSelection()) {
+            mLastTouchBackTimeSec = -100.0;
             ctx.selection.clear();
+            return;
+        }
+        if (ctx.uiMetrics.isTouch()) {
+            double const nowSec = ImGui::GetTime();
+            if (nowSec - mLastTouchBackTimeSec <= kTouchBackWindowSec) {
+                mLastTouchBackTimeSec = -100.0;
+                ctx.submitAction({state::EditorActionType::StopReplay});
+            } else {
+                mLastTouchBackTimeSec = nowSec;
+                ctx.dispatch(actions::ShowToast{"editor.toast.back_again_to_exit"_tr()});
+            }
             return;
         }
     }
@@ -994,24 +1132,43 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
         ctx.dispatch(actions::ResetTimelineZoom{});
         return;
     }
+    auto stepUiScale = [&](int direction) {
+        float const currentEffective =
+            ctx.uiMetrics.isTouch()
+                ? (ctx.ui.uiScaleFactor > 0.0f ? ctx.ui.uiScaleFactor : densityUiScaleTierFactor(ctx.ui.uiScaleTier))
+                : calculateEffectiveReplayUIScale(
+                      ctx.ui.uiScaleTier,
+                      ctx.ui.uiScaleFactor,
+                      ImGui::GetIO().DisplaySize.y
+                  );
+        float const next = stepUiScaleFactor(currentEffective, direction, core::ui::kUiScaleStepCoarse);
+        ctx.dispatch(actions::SetUiScaleFactor{next});
+        char toast[64]{};
+        std::snprintf(toast, sizeof(toast), "UI Scale: %d%%", static_cast<int>(std::lround(next * 100.0f)));
+        ctx.dispatch(actions::ShowToast{toast, 1.2f});
+    };
     if (input::KeyMap::pressed(EditorKeybind::IncreaseUiScale)) {
-        ctx.dispatch(
-            actions::SetUiScaleTier{
-                steppedUiScaleTier(ctx.ui.uiScaleTier, 1, ImGui::GetIO().DisplaySize.y),
-            }
-        );
+        stepUiScale(1);
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::DecreaseUiScale)) {
-        ctx.dispatch(
-            actions::SetUiScaleTier{
-                steppedUiScaleTier(ctx.ui.uiScaleTier, -1, ImGui::GetIO().DisplaySize.y),
-            }
-        );
+        stepUiScale(-1);
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::ResetUiScale)) {
         ctx.dispatch(actions::SetUiScaleTier{core::ui::UiScaleTier::Auto});
+        float const autoScale =
+            ctx.uiMetrics.isTouch()
+                ? densityUiScaleTierFactor(core::ui::UiScaleTier::Auto)
+                : calculateReplayUIScale(core::ui::UiScaleTier::Auto, ImGui::GetIO().DisplaySize.y);
+        char toast[64]{};
+        std::snprintf(
+            toast,
+            sizeof(toast),
+            "UI Scale: Auto (%d%%)",
+            static_cast<int>(std::lround(autoScale * 100.0f))
+        );
+        ctx.dispatch(actions::ShowToast{toast, 1.2f});
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TogglePlayback)) {

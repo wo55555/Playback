@@ -38,6 +38,12 @@
 #include <optional>
 #include <vector>
 
+namespace playback::exporting {
+// Defined in IdleDetectionHooks.cpp until hoisted to IdleDetectionHooks.h (outside this edit scope).
+void requestNativePauseMenuOpen() noexcept;
+void clearAllowNextPauseMenu() noexcept;
+} // namespace playback::exporting
+
 namespace playback::editor::graphics {
 
 namespace {
@@ -697,6 +703,7 @@ void handleKeyInput(ll::event::KeyInputEvent& event) {
     ActiveCallback callback;
     bool const     exportActive   = exporting::isExportActivityActive();
     bool const     nativeMenuOpen = gNativeMenuOpen.load(std::memory_order_acquire);
+    bool const     isEscape       = event.keyCode() == Keyboard::Escape;
     if (!replayUiOwnsMouse() && !exportActive) {
         if (event.keyCode() == Keyboard::F1 && !nativeMenuOpen) {
             if (!input::routeKeyEvent(event.keyCode(), event.isDown())) event.cancel();
@@ -713,14 +720,16 @@ void handleKeyInput(ll::event::KeyInputEvent& event) {
                                  || gPopupOpen.load(std::memory_order_acquire)
                                  || (input::isUiKeyboardCaptured() && !input::isGameInputCaptured());
     if ((input::isUiVisible() || exportActive) && topLayerBlocksGame) {
-        if (input::isGameInputCaptured() && event.keyCode() == Keyboard::Escape && event.isDown()) {
+        if (input::isGameInputCaptured() && isEscape && event.isDown()) {
             gReleaseRequested.store(true, std::memory_order_release);
         }
-        if (!input::routeKeyEvent(event.keyCode(), event.isDown(), true)) event.cancel();
+        if (!input::routeKeyEvent(event.keyCode(), event.isDown(), true) || (exportActive && isEscape)) {
+            event.cancel();
+        }
         return;
     }
 
-    if (input::isUiVisible() && input::isGameInputCaptured() && event.keyCode() == Keyboard::Escape && event.isDown()) {
+    if (input::isUiVisible() && input::isGameInputCaptured() && isEscape && event.isDown()) {
         gReleaseRequested.store(true, std::memory_order_release);
     }
 
@@ -762,6 +771,20 @@ bool waitForCallbacks() {
 
 } // namespace
 
+// Defined here until hoisted to WindowsReplayMouseHook.h (header outside this edit scope).
+bool postSyntheticPauseEscape() noexcept {
+    std::scoped_lock lock(gCursorProcMutex);
+    HWND const       window     = gCursorWindow.load(std::memory_order_acquire);
+    bool const       destroying = window && window == gDestroyingCursorWindow;
+    if (destroying || !replayUiOwnsMouse()) return false;
+    if (exporting::isExportActivityActive() || gNativeMenuOpen.load(std::memory_order_acquire)) return false;
+    gReleaseRequested.store(true, std::memory_order_release);
+    exporting::requestNativePauseMenuOpen();
+    return true;
+}
+
+void resetSyntheticPauseEscape() noexcept { exporting::clearAllowNextPauseMenu(); }
+
 bool hookReplayMouse(bool enable) {
     static bool grabHookInstalled{};
     if (enable) {
@@ -794,6 +817,7 @@ bool hookReplayMouse(bool enable) {
     bool const cursorRemoved = removeCursorProc();
     setMouseOwner(MouseOwner::Inactive);
     resetOwnershipRequests();
+    resetSyntheticPauseEscape();
     clearQueuedEvents();
     resetTouchAndKeyboardState();
     if (gCallbackDepth != 0) {

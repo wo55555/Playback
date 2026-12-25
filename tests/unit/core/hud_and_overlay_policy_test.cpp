@@ -1,8 +1,10 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
+#include "playback/editor/graphics/ReplayUILayout.h"
 
 #include <cstdint>
 #include <unordered_set>
@@ -679,6 +681,53 @@ TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurfac
     OverlaySessionQueryInputs capture{};
     capture.frameCaptureArmed = true;
     EXPECT_TRUE(shouldQueryFrameSessionState(capture));
+}
+
+TEST(HudAndOverlayPolicyTest, NormalizesAndClampsCustomUiScaleFactor) {
+    EXPECT_FLOAT_EQ(clampUiScaleFactor(0.50f), kMinUiScaleFactor);
+    EXPECT_FLOAT_EQ(clampUiScaleFactor(1.35f), 1.35f);
+    EXPECT_FLOAT_EQ(clampUiScaleFactor(3.00f), kMaxUiScaleFactor);
+
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(-1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(std::numeric_limits<float>::infinity()), 0.0f);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(std::numeric_limits<float>::quiet_NaN()), 0.0f);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(0.50f), kMinUiScaleFactor);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(1.60f), 1.60f);
+    EXPECT_FLOAT_EQ(normalizeCustomUiScaleFactor(3.00f), kMaxUiScaleFactor);
+}
+
+TEST(HudAndOverlayPolicyTest, AutoTierCapsAtLargeAndEffectiveScalePrefersCustomFactor) {
+    namespace eui = playback::editor::ui;
+
+    EXPECT_EQ(eui::resolveAutoTier(0.0f), UiScaleTier::Large);
+    EXPECT_EQ(eui::resolveAutoTier(720.0f), UiScaleTier::Medium);
+    EXPECT_EQ(eui::resolveAutoTier(899.0f), UiScaleTier::Medium);
+    EXPECT_EQ(eui::resolveAutoTier(900.0f), UiScaleTier::Large);
+    EXPECT_EQ(eui::resolveAutoTier(1080.0f), UiScaleTier::Large);
+    EXPECT_EQ(eui::resolveAutoTier(1440.0f), UiScaleTier::Large);
+    EXPECT_EQ(eui::resolveAutoTier(2160.0f), UiScaleTier::Large);
+
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Auto, 0.0f, 720.0f), 1.25f);
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Auto, 0.0f, 1080.0f), 1.50f);
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Auto, 0.0f, 1440.0f), 1.50f);
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Auto, 1.85f, 1080.0f), 1.85f);
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Small, 3.00f, 1080.0f), kMaxUiScaleFactor);
+    EXPECT_FLOAT_EQ(eui::calculateEffectiveReplayUIScale(UiScaleTier::Large, -1.0f, 1080.0f), 1.50f);
+}
+
+TEST(HudAndOverlayPolicyTest, StepUiScaleFactorStepsCoarselyAndClampsToRange) {
+    namespace eui = playback::editor::ui;
+
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.50f, 1, kUiScaleStepCoarse), 1.60f);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.50f, -1, kUiScaleStepCoarse), 1.40f);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.25f, 1, kUiScaleStepCoarse), 1.30f);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.25f, -1, kUiScaleStepCoarse), 1.20f);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(2.45f, 1, kUiScaleStepCoarse), kMaxUiScaleFactor);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(2.50f, 1, kUiScaleStepCoarse), kMaxUiScaleFactor);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.80f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.75f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
+    EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.50f, 0, kUiScaleStepCoarse), 1.50f);
 }
 
 } // namespace

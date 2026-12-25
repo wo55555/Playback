@@ -235,7 +235,8 @@ TEST(InputRoutingTest, EscapePriorityStackHandlesTextPopupExportNativeMenuAndTop
         EXPECT_FALSE(router.hasGamePressedKey(kKeyEscape));
     }
 
-    // 5. Clean top-level replay UI passes ESC through on first press and releases held editor keys.
+    // 5. Clean top-level replay UI routes ESC/Back to UI for hold-to-exit / double-tap-back; nativeMenuOpen still
+    // bypasses straight to game.
     {
         KeyInputRouter  router;
         KeyRouteContext uiCtx{.uiVisible = true};
@@ -246,13 +247,20 @@ TEST(InputRoutingTest, EscapePriorityStackHandlesTextPopupExportNativeMenuAndTop
 
         KeyRouteContext escCtx{.uiVisible = true, .isEditorOwnedEscape = true};
         auto const      down = router.routeKey(kKeyEscape, true, 0u, escCtx);
-        EXPECT_TRUE(down.deliverToGame);
-        EXPECT_FALSE(down.queuedForUi);
-        EXPECT_FALSE(router.hasUiPressedKey(kKeyW));
-        auto const afterEsc = router.takeFrame([](uint32_t) { return true; });
-        ASSERT_EQ(afterEsc.pendingReleases.size(), 1u);
-        EXPECT_EQ(afterEsc.pendingReleases[0], kKeyW);
-        EXPECT_TRUE(router.routeKey(kKeyEscape, false, 0u, escCtx).deliverToGame);
+        EXPECT_FALSE(down.deliverToGame);
+        EXPECT_TRUE(down.queuedForUi);
+        EXPECT_TRUE(router.hasUiPressedKey(kKeyW));
+        auto const up = router.routeKey(kKeyEscape, false, 0u, escCtx);
+        EXPECT_FALSE(up.deliverToGame);
+        EXPECT_TRUE(up.queuedForUi);
+
+        KeyRouteContext nativeMenuCtx{.uiVisible = true, .isEditorOwnedEscape = true, .nativeMenuOpen = true};
+        auto const      menuDown = router.routeKey(kKeyEscape, true, 0u, nativeMenuCtx);
+        EXPECT_TRUE(menuDown.deliverToGame);
+        EXPECT_FALSE(menuDown.queuedForUi);
+        auto const menuUp = router.routeKey(kKeyEscape, false, 0u, nativeMenuCtx);
+        EXPECT_TRUE(menuUp.deliverToGame);
+        EXPECT_FALSE(menuUp.queuedForUi);
     }
 }
 

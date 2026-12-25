@@ -334,6 +334,10 @@ Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfi
 Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& request) {
     auto& c = mContext;
     return onGameThread(c, "launchReplayWorld", {}, [&](Runtime& rt) -> Status {
+        {
+            std::lock_guard lock(c.mutex);
+            c.returnToStartScreenDeadline.reset();
+        }
         if (!core::replay::isReplayWorldId(request.levelId) || request.initialDimensionId < 0
             || request.initialDimensionId > 2)
             return invalid("launchReplayWorld");
@@ -387,6 +391,10 @@ Status AndroidWorldSessionDriver::leaveReplayWorld(WorldGuard g) {
             c.progress->dimension = {};
         }
         restorePresentation(c);
+        {
+            std::lock_guard lock(c.mutex);
+            c.returnToStartScreenDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        }
         rt.requestLeaveGameAsync();
         return okStatus();
     });

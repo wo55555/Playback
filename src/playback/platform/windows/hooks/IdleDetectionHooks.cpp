@@ -3,13 +3,15 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/Services.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
 
+#include "mc/client/game/ClientInstance.h"
+#include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/game/MinecraftGame.h"
 #if __has_include("mc/client/gui/SceneStackNavigation.h")
-#include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/gui/SceneStackNavigation.h"
 #endif
 #include "mc/client/gui/oreui/Idle.h"
@@ -26,10 +28,22 @@ namespace playback::exporting {
 namespace {
 
 std::atomic_bool gIdleDetectionGuardInstalled{false};
+std::atomic_bool gAllowNextPauseMenu{false};
+std::atomic_bool gPendingNativePauseMenu{false};
 
 // Playback owns the cursor while its UI is up, so the game sees no input and interrupts itself.
 bool shouldSuppressGameInterruptions() {
     if (exporting::isExportActivityActive()) return true;
+    return editor::input::isUiVisible() && !editor::input::isGameInputCaptured();
+}
+
+bool shouldSuppressGameInterruptionsForPauseMenu() {
+    if (exporting::isExportActivityActive()) {
+        gPendingNativePauseMenu.store(false, std::memory_order_release);
+        gAllowNextPauseMenu.store(false, std::memory_order_release);
+        return true;
+    }
+    if (gAllowNextPauseMenu.exchange(false, std::memory_order_acq_rel)) return false;
     return editor::input::isUiVisible() && !editor::input::isGameInputCaptured();
 }
 
@@ -44,7 +58,7 @@ struct LegacyOpenPauseMenuHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$openPauseMenu; }
 
     void detour() {
-        if (shouldSuppressGameInterruptions()) return;
+        if (shouldSuppressGameInterruptionsForPauseMenu()) return;
         this->origin();
     }
 };
@@ -58,7 +72,7 @@ struct ModernOpenPauseMenuHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &::SceneStackNavigation::openPauseMenu; }
 
     static void detour(T& minecraftGame) {
-        if (shouldSuppressGameInterruptions()) return;
+        if (shouldSuppressGameInterruptionsForPauseMenu()) return;
         Base::origin(minecraftGame);
     }
 };
@@ -174,6 +188,61 @@ bool hookIdleDetection(bool enable) {
     bool const restored = installAll();
     gIdleDetectionGuardInstalled.store(restored, std::memory_order_release);
     return false;
+}
+
+template <typename McGame = ::MinecraftGame, typename GameT = ::IMinecraftGame>
+void invokeOpenPauseMenu(GameT& mcGame) {
+    if constexpr (HasMinecraftGameOpenPauseMenu<McGame>) {
+        mcGame.openPauseMenu();
+    } else {
+#if __has_include("mc/client/gui/SceneStackNavigation.h")
+        ::SceneStackNavigation::openPauseMenu(mcGame);
+#endif
+    }
+}
+
+void allowNextPauseMenu() noexcept {
+    if (exporting::isExportActivityActive()) {
+        gAllowNextPauseMenu.store(false, std::memory_order_release);
+        return;
+    }
+    gAllowNextPauseMenu.store(true, std::memory_order_release);
+}
+
+void clearAllowNextPauseMenu() noexcept {
+    gPendingNativePauseMenu.store(false, std::memory_order_release);
+    gAllowNextPauseMenu.store(false, std::memory_order_release);
+}
+
+void requestNativePauseMenuOpen() noexcept {
+    if (exporting::isExportActivityActive()) {
+        gPendingNativePauseMenu.store(false, std::memory_order_release);
+        return;
+    }
+    gPendingNativePauseMenu.store(true, std::memory_order_release);
+}
+
+void flushPendingNativePauseMenu() noexcept {
+    if (exporting::isExportActivityActive()) {
+        gPendingNativePauseMenu.store(false, std::memory_order_release);
+        gAllowNextPauseMenu.store(false, std::memory_order_release);
+        return;
+    }
+    if (!gPendingNativePauseMenu.exchange(false, std::memory_order_acq_rel)) return;
+    auto ci = game::clientInstance();
+    if (!ci) return;
+    if (ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen()) return;
+    if (!ci->hasLevel() || !ci->isWorldActive()) return;
+    if (ci->getTopScreenName() == "pause_screen") return;
+
+    struct AllowPauseGuard {
+        AllowPauseGuard() noexcept { allowNextPauseMenu(); }
+        ~AllowPauseGuard() noexcept { gAllowNextPauseMenu.store(false, std::memory_order_release); }
+    } guard;
+
+    if (exporting::isExportActivityActive()) return;
+    auto& mcGame = ci->getMinecraftGame_DEPRECATED();
+    invokeOpenPauseMenu(mcGame);
 }
 
 bool isIdleDetectionGuardInstalled() noexcept { return gIdleDetectionGuardInstalled.load(std::memory_order_acquire); }

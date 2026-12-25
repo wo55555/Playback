@@ -78,6 +78,7 @@ private:
     exporting::ExportSession&                    mExport;
     configuration::Config                        mConfig;
     bool                                         mBrowserVisible{};
+    bool                                         mPendingReopenBrowser{false};
     std::uint64_t                                mBrowserRevision{};
     ReplayBrowserOperation                       mBrowserOperation{ReplayBrowserOperation::None};
     std::string                                  mBrowserError;

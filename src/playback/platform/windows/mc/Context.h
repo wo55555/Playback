@@ -17,12 +17,14 @@
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 class MinecraftScreenModel;
@@ -78,6 +80,7 @@ struct Context {
     LegacyClientNetworkHandler*                                             networkHandler{};
     inline static thread_local void const*                                  syntheticPacket{};
     LaunchStatus                                                            launch;
+    std::optional<std::chrono::steady_clock::time_point>                    replayReturnToStartDeadline;
     DimensionStatus                                                         transition;
     uint64_t                                                                transitionTargetSession{};
     std::filesystem::path                                                   worldsRoot;

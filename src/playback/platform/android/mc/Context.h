@@ -15,11 +15,13 @@
 #include "playback/platform/android/abi/Version.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 namespace playback::state {
@@ -144,6 +146,7 @@ struct Context {
     PacketCaptureMode                                    mode{};
     std::map<uint64_t, std::function<void(TaskOutcome)>> tasks;
     std::shared_ptr<NativeSession>                       progress{std::make_shared<NativeSession>()};
+    std::optional<std::chrono::steady_clock::time_point> returnToStartScreenDeadline;
     std::optional<uint64_t>                              claimedGrant, consumedGrant;
     std::atomic<void*>                                   level{}, networkHandler{};
     std::atomic<void*>                                   clientInstance{};

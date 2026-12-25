@@ -59,6 +59,7 @@ void setEditorConsumesEscape(bool consumes);
 void setBlockNativePause(bool block);
 void setNativeMenuOpen(bool open);
 void setEditorUiHidden(bool hidden);
+void requestNativePauseMenu();
 } // namespace playback::editor::input
 
 namespace playback::editor::graphics {
@@ -192,7 +193,11 @@ void loadReplayUIFonts() { playback::ui::loadReplayUiFonts(ImGui::GetIO(), ui::k
 void applyReplayUIScale(float displayHeight) {
     auto& style         = ImGui::GetStyle();
     style.FontSizeBase  = ui::kBaseFontSize;
-    style.FontScaleMain = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
+    style.FontScaleMain = ui::calculateEffectiveReplayUIScale(
+        ui::currentUiScaleTier(),
+        ui::currentCustomUiScaleFactor(),
+        displayHeight
+    );
 }
 
 constexpr auto SwapChainReplacementDelay = std::chrono::milliseconds(500);
@@ -2178,6 +2183,7 @@ void bindEditor(game::Context& c, core::recording::Recorder& recorder, state::Ed
     c.recordingDialog = &dialog;
     c.editorRoot = &root;
     root.setCameraProviders({graphics::currentRenderCameraProjection, graphics::currentRendererCameraState});
+    root.setRequestNativePauseHandler(playback::editor::input::requestNativePauseMenu);
     if (c.renderer) {
         c.renderer->setViewModels(nullptr, &dialog, &vm);
         c.renderer->setContext(&editorContext);
@@ -2188,6 +2194,9 @@ void unbindEditor(game::Context& c) {
     if (c.renderer) {
         c.renderer->setContext(nullptr);
         c.renderer->setViewModels(nullptr, nullptr, nullptr);
+    }
+    if (c.editorRoot) {
+        c.editorRoot->setRequestNativePauseHandler({});
     }
     c.editorRoot = nullptr;
     c.recordingDialog = nullptr;

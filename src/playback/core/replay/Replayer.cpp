@@ -1396,6 +1396,8 @@ bool Replayer::hasDeferredSnapshot() const noexcept {
 
 bool Replayer::isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
 
+bool Replayer::isLiveSession() const noexcept { return mLiveSessionAtomic.load(std::memory_order_acquire); }
+
 bool Replayer::hasJoinedReplayWorld() const noexcept {
     if (!mActive.load(std::memory_order_acquire)) {
         return false;

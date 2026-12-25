@@ -13,6 +13,17 @@
 #include <cstdint>
 #include <mutex>
 
+namespace playback::exporting {
+// Defined in IdleDetectionHooks.cpp until hoisted to IdleDetectionHooks.h (outside this edit scope).
+void clearAllowNextPauseMenu() noexcept;
+} // namespace playback::exporting
+
+namespace playback::editor::graphics {
+// Defined in ReplayMouseHook.cpp until hoisted to WindowsReplayMouseHook.h (outside this edit scope).
+bool postSyntheticPauseEscape() noexcept;
+void resetSyntheticPauseEscape() noexcept;
+} // namespace playback::editor::graphics
+
 namespace playback::editor::input {
 
 namespace {
@@ -205,6 +216,13 @@ void setBlockNativePause(bool block) { gBlockNativePause.store(block, std::memor
 void setNativeMenuOpen(bool open) { gNativeMenuOpen.store(open, std::memory_order_release); }
 void setEditorUiHidden(bool hidden) { gEditorUiHidden.store(hidden, std::memory_order_release); }
 
+void requestNativePauseMenu() {
+    if (exporting::isExportActivityActive() || gNativeMenuOpen.load(std::memory_order_acquire)) return;
+    if (!graphics::postSyntheticPauseEscape()) {
+        exporting::clearAllowNextPauseMenu();
+    }
+}
+
 void syncFrame() {
     auto const frame = []() {
         std::scoped_lock lock(gKeyMutex);
@@ -300,6 +318,8 @@ void resetInputState() {
     gNativeMenuOpen.store(false, std::memory_order_release);
     gEditorUiHidden.store(false, std::memory_order_release);
     gF1RecoveryHeld = false;
+    exporting::clearAllowNextPauseMenu();
+    graphics::resetSyntheticPauseEscape();
     gKeyRouter.reset();
 }
 

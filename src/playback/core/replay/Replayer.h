@@ -109,6 +109,7 @@ public:
     void                                            requestStop();
     [[nodiscard]] bool                              requestReloadCurrentReplay(int restoreTick);
     [[nodiscard]] bool                              isActive() const noexcept;
+    [[nodiscard]] bool                              isLiveSession() const noexcept;
     [[nodiscard]] bool                              hasJoinedReplayWorld() const noexcept;
     [[nodiscard]] bool                              isReplayWorldReady() const;
     [[nodiscard]] bool                              hasPendingReload() const noexcept;

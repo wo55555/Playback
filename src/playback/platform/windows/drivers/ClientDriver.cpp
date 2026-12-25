@@ -1,6 +1,8 @@
 #include "playback/platform/windows/mc/Context.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
+#include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
@@ -19,6 +21,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ObserverSync.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
@@ -33,10 +36,16 @@
 #include "playback/visuals/ReplayWorldEnvState.h"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace playback::exporting {
+// Defined in IdleDetectionHooks.cpp until hoisted to IdleDetectionHooks.h (outside this edit scope).
+void flushPendingNativePauseMenu() noexcept;
+} // namespace playback::exporting
 
 namespace playback::game {
 namespace native {
@@ -173,6 +182,7 @@ void runTasks(Context& c, bool shutdown) {
 } // namespace
 void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe) {
     if (!c.onOwner()) return;
+    exporting::flushPendingNativePauseMenu();
     auto         ci  = clientInstance();
     auto         old = client::sessionState(c);
     SessionState s;
@@ -212,6 +222,46 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.localViewSampleRate    = 60;
         s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
                     && bool(player->getDimension().mChunkSource);
+    }
+    constexpr auto                                              kPopCooldown = std::chrono::milliseconds(500);
+    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartPop;
+    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartDeadline;
+    if (auto& deadline = c.replayReturnToStartDeadline; deadline) {
+        if (lastReturnToStartDeadline != deadline) {
+            lastReturnToStartDeadline = deadline;
+            lastReturnToStartPop.reset();
+        }
+        auto const now = std::chrono::steady_clock::now();
+        bool const arrivedStart =
+            !s.inWorld && s.leaveDone && !s.loadingScreenVisible && s.screenName == "start_screen";
+        bool const isNormalWorld = s.inWorld && !s.levelId.empty() && !core::replay::isReplayWorldId(s.levelId);
+        if (arrivedStart || now >= *deadline || isNormalWorld) {
+            deadline.reset();
+            lastReturnToStartPop.reset();
+            lastReturnToStartDeadline.reset();
+        } else if (ci && !s.inWorld && s.leaveDone && !s.loadingScreenVisible && s.screenName != "start_screen") {
+            auto const topScene   = static_cast<uint32_t>(ci->getTopSceneType());
+            bool const isStartBit = (topScene & static_cast<uint32_t>(::ui::SceneType::StartMenuScene)) != 0;
+            bool const isPlayOrOreUi =
+                s.screenName == "play_screen" || s.screenName.starts_with("ui://")
+                || (topScene
+                    & (static_cast<uint32_t>(::ui::SceneType::PlayScreen)
+                       | static_cast<uint32_t>(::ui::SceneType::OreUi)))
+                       != 0;
+            bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
+            if (!isStartBit && isPlayOrOreUi && popReady) {
+                auto         holder = ci->getCurrentSceneStack();
+                ISceneStack* stack  = holder.get();
+                if (stack && stack->isOnSceneStack(::ui::SceneType::StartMenuScene)
+                    && stack->getScheduledPopCount() == 0
+                    && stack->popScreensBackTo(::ui::SceneType::StartMenuScene)) {
+                    lastReturnToStartPop = now;
+                }
+            }
+        }
+    } else if (lastReturnToStartPop || lastReturnToStartDeadline) {
+        lastReturnToStartPop.reset();
+        lastReturnToStartDeadline.reset();
     }
     s.networkReady = c.networkHandler != nullptr;
     if (auto presentation = c.presentation.load()) s.replayPreview = presentation->visibility.screenPreview;
@@ -492,6 +542,7 @@ Status WindowsClientPacketDriver::installEvents(Events events) {
 Status WindowsClientPacketDriver::uninstallEvents() {
     auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
+    c.replayReturnToStartDeadline.reset();
     std::shared_ptr<const Events> old;
     {
         std::lock_guard l(c.mutex);

@@ -16,6 +16,7 @@
 #include "mc/world/level/storage/ILevelListCache.h"
 #include "mc/world/level/storage/LevelData.h"
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -278,6 +279,7 @@ Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
 }
 Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     if (!c.onOwner()) return wrongThread(__func__);
+    c.replayReturnToStartDeadline.reset();
     auto ci    = clientInstance();
     auto model = c.screenModel.lock();
     if (!ci || !model) return unavailable(__func__);
@@ -322,6 +324,7 @@ Status leaveReplayWorld(Context& c, WorldGuard g) {
     auto id = local()->getLevel().getLevelId();
     if (id != c.launch.levelId || !core::replay::isReplayWorldId(id)) return invalid(__func__);
     restorePresentation(c);
+    c.replayReturnToStartDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     clientInstance()->requestLeaveGameAsync();
     return okStatus();
 }

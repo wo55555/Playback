@@ -121,8 +121,9 @@ void EditorController::reset() {
     flushProjectOnClose();
     clearExportBatch();
     mExport.resetExport();
-    mBrowserVisible   = false;
-    mBrowserOperation = ReplayBrowserOperation::None;
+    mBrowserVisible       = false;
+    mPendingReopenBrowser = false;
+    mBrowserOperation     = ReplayBrowserOperation::None;
     mBrowserError.clear();
     mBrowserSnapshot = std::make_shared<ReplayBrowserSnapshot>();
     mProject         = {};
@@ -218,6 +219,7 @@ void EditorController::tick(bool hudVisible) {
         }
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
             mResumePlaybackAfterSeek = false;
+            mPendingReopenBrowser    = false;
             flushProjectOnClose();
             (void)session.requestReloadCurrentReplay(session.getCurrentTick());
             continue;
@@ -262,7 +264,8 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::SetPlaybackSpeed:
             session.setPlaybackSpeed(action.speed);
             break;
-        case EditorActionType::StopReplay:
+        case EditorActionType::StopReplay: {
+            bool const shouldReopen  = session.isActive() && !session.isLiveSession();
             mResumePlaybackAfterSeek = false;
             mPreExportTick.reset();
             clearExportBatch();
@@ -271,8 +274,10 @@ void EditorController::tick(bool hudVisible) {
                 state.editorUiHidden = false;
                 mContext.publish(std::move(state));
             }
+            mPendingReopenBrowser = shouldReopen;
             session.requestStop();
             break;
+        }
         case EditorActionType::StartExport: {
             std::vector<QueuedExportJob> jobs = action.exportJobs;
             if (jobs.empty()) {
@@ -306,7 +311,8 @@ void EditorController::tick(bool hudVisible) {
             }
             break;
         case EditorActionType::CloseReplayBrowser:
-            mBrowserVisible = false;
+            mPendingReopenBrowser = false;
+            mBrowserVisible       = false;
             mBrowserError.clear();
             break;
         case EditorActionType::RefreshReplayBrowser:
@@ -316,6 +322,7 @@ void EditorController::tick(bool hudVisible) {
             });
             break;
         case EditorActionType::OpenReplay:
+            mPendingReopenBrowser = false;
             runBrowserOperation(ReplayBrowserOperation::OpeningReplay, hudVisible, [&] {
                 auto const* entry = action.path.empty() ? findBrowserEntry(action.replayId) : nullptr;
                 auto const& path  = entry ? entry->path : action.path;
@@ -540,6 +547,14 @@ void EditorController::tick(bool hudVisible) {
     advanceExportBatchIfNeeded();
     if (!session.isActive()) {
         mPreExportTick.reset();
+        auto const clientState = session.host().clientSession().sessionState();
+        if (mPendingReopenBrowser && !session.isReplayWorldTransitioning() && !clientState.inWorld
+            && clientState.leaveDone && !clientState.loadingScreenVisible && clientState.screenName == "start_screen") {
+            mPendingReopenBrowser = false;
+            mBrowserVisible       = true;
+            mBrowserError.clear();
+            runBrowserOperation(ReplayBrowserOperation::Refreshing, hudVisible, [this] { refreshBrowser(); });
+        }
     } else if (mPreExportTick.has_value() && !mExport.isExportActive() && mPendingExportBatch.empty()) {
         int const restoreTick = *mPreExportTick;
         mPreExportTick.reset();

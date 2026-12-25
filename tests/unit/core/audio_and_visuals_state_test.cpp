@@ -343,7 +343,7 @@ TEST(RecordIndicatorAndUiLayoutTest, RestoresLastVisibleIndicatorPositionAndTrac
 
     EXPECT_EQ(eui::resolveAutoTier(720.0f), ui::UiScaleTier::Medium);
     EXPECT_EQ(eui::resolveAutoTier(1080.0f), ui::UiScaleTier::Large);
-    EXPECT_EQ(eui::resolveAutoTier(1440.0f), ui::UiScaleTier::Huge);
+    EXPECT_EQ(eui::resolveAutoTier(1440.0f), ui::UiScaleTier::Large);
     EXPECT_FLOAT_EQ(eui::calculateReplayUIScale(ui::UiScaleTier::Auto, 1080.0f), 1.5f);
     EXPECT_EQ(eui::steppedUiScaleTier(ui::UiScaleTier::Auto, 1, 1080.0f), ui::UiScaleTier::Huge);
     EXPECT_EQ(eui::steppedUiScaleTier(ui::UiScaleTier::Small, -1, 1080.0f), ui::UiScaleTier::Small);

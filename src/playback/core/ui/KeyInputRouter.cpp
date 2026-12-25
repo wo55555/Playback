@@ -66,8 +66,9 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
             }
             return {true, false};
         }
-        if (down && ctx.uiVisible) {
-            releaseEditorKeys();
+        if (ctx.uiVisible) {
+            enqueueUiEvent(keyCode, down, unicodeChar);
+            return {false, true};
         }
         if (down) {
             mGamePressedKeys.insert(keyCode);

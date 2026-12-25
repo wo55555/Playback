@@ -54,6 +54,7 @@ public:
     };
 
     void setCameraProviders(CameraProviders providers);
+    void setRequestNativePauseHandler(std::function<void()> handler);
 
     [[nodiscard]] bool consumesEscape() const noexcept { return mConsumesEscape; }
 
@@ -65,6 +66,7 @@ private:
     void resetExportClock();
     void consumePendingRequests(state::editor::EditorUiState const& ui, bool exportActive);
     void drawExportModal(EditorFrameContext const& ctx);
+    void updateExitHold(EditorFrameContext const& ctx, bool escapeConsumedByUi);
     void updateFollowExitTap(EditorFrameContext const& ctx);
     void handleKeyboardShortcuts(EditorFrameContext const& ctx);
 
@@ -89,13 +91,18 @@ private:
     std::uint32_t               mLastBatchIndex{0};
     bool                        mExportModeWasActive{false};
 
-    bool            mFollowExitTapArmed{false};
-    bool            mEscapeConsumedByPopup{false};
-    bool            mConsumesEscape{false};
-    std::uint64_t   mLastFocusSeq{0};
-    std::uint64_t   mLastExportPresetSeq{0};
-    std::string     mLastActiveReplayPath;
-    CameraProviders mCameraProviders{};
+    bool                  mFollowExitTapArmed{false};
+    bool                  mExitHoldBlocked{false};
+    bool                  mExitHoldArmed{false};
+    float                 mExitHoldSeconds{0.0f};
+    double                mLastTouchBackTimeSec{-100.0};
+    bool                  mEscapeConsumedByPopup{false};
+    bool                  mConsumesEscape{false};
+    std::uint64_t         mLastFocusSeq{0};
+    std::uint64_t         mLastExportPresetSeq{0};
+    std::string           mLastActiveReplayPath;
+    CameraProviders       mCameraProviders{};
+    std::function<void()> mRequestNativePause{};
 };
 
 } // namespace playback::editor::ui

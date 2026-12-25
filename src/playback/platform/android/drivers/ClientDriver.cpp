@@ -1,10 +1,12 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -91,6 +93,7 @@ Status AndroidClientPacketDriver::uninstallEvents() {
         if (fence->active) return failure(ErrorCode::Busy, "uninstallEvents", "Callbacks in flight");
         old.swap(c.events);
         c.seekPending.reset();
+        c.returnToStartScreenDeadline.reset();
         pending.swap(c.tasks);
         observerCancel.swap(c.observerCancel);
         observer = std::move(c.observerDone);
@@ -230,7 +233,7 @@ CapabilitySnapshot AndroidClientSessionDriver::capabilities() { return *mc::cach
 SessionState AndroidClientSessionDriver::sessionState() {
     auto& ctx = mContext;
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    const auto&  rt        = platform::android::AndroidGameRuntime::instance();
+    auto&        rt        = platform::android::AndroidGameRuntime::instance();
     const auto   world     = rt.activeWorldIdentity();
     const auto   identity  = rt.readLocalIdentity();
     const auto   dimension = rt.readDimensionTransitionSnapshot();
@@ -253,7 +256,61 @@ SessionState AndroidClientSessionDriver::sessionState() {
     state.playerAvailable        = dimension.playerAvailable;
     state.clientAvailable        = dimension.clientAvailable;
     state.readyToRender          = dimension.readyToRender;
-    if (!state.guard.sessionId || world.worldSessionId != state.guard.sessionId) return state;
+    bool const hasWorldIdentity  = state.guard.sessionId && world.worldSessionId == state.guard.sessionId;
+    constexpr auto                                              kPopCooldown = std::chrono::milliseconds(500);
+    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartPop;
+    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartDeadline;
+    bool                                                        checkReturnToStart = false;
+    {
+        std::string_view const activeLevelId =
+            hasWorldIdentity ? std::string_view(world.levelId) : std::string_view{};
+        std::lock_guard lock(ctx.mutex);
+        if (auto& deadline = ctx.returnToStartScreenDeadline; deadline) {
+            if (lastReturnToStartDeadline != deadline) {
+                lastReturnToStartDeadline = deadline;
+                lastReturnToStartPop.reset();
+            }
+            auto const now = std::chrono::steady_clock::now();
+            bool const arrivedStart =
+                !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
+            bool const isNormalWorld =
+                state.inWorld && !activeLevelId.empty() && !core::replay::isReplayWorldId(activeLevelId);
+            bool const isPlayOrOreUi =
+                state.screenName == "play_screen" || state.screenName == "ui://./hbui/index.html";
+            bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
+            if (arrivedStart || now >= *deadline || isNormalWorld) {
+                deadline.reset();
+                lastReturnToStartPop.reset();
+                lastReturnToStartDeadline.reset();
+            } else if (rt.isOnGameThread() && !state.inWorld && state.leaveDone && !state.loadingScreenVisible
+                       && isPlayOrOreUi && popReady) {
+                checkReturnToStart = true;
+            }
+        } else if (lastReturnToStartPop || lastReturnToStartDeadline) {
+            lastReturnToStartPop.reset();
+            lastReturnToStartDeadline.reset();
+        }
+    }
+    if (checkReturnToStart) {
+        bool const popped = rt.popTopScreenIfExpected("play_screen")
+                         || rt.popTopScreenIfExpected("ui://./hbui/index.html");
+        auto refreshedScreen = rt.currentTopScreen();
+        if (refreshedScreen != state.screenName) {
+            state.screenName = std::move(refreshedScreen);
+            state.screenOpen = !state.screenName.empty() && state.screenName != "hud_screen";
+        }
+        bool const arrivedStart =
+            !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
+        std::lock_guard lock(ctx.mutex);
+        if (arrivedStart) {
+            ctx.returnToStartScreenDeadline.reset();
+            lastReturnToStartPop.reset();
+            lastReturnToStartDeadline.reset();
+        } else if (popped) {
+            lastReturnToStartPop = std::chrono::steady_clock::now();
+        }
+    }
+    if (!hasWorldIdentity) return state;
     state.worldName  = world.worldName;
     state.levelId    = world.levelId;
     state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
