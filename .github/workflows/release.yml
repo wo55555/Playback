@@ -93,7 +93,7 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.plan.outputs.targets) }}
     env:
-      PLAYBACK_VERSION: ${{ env.TAG }}
+      PLAYBACK_VERSION: ${{ inputs.tag || github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v7
         with:
