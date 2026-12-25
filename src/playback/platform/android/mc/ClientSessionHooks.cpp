@@ -895,6 +895,13 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     DetourDepthGuard depthGuard(mActiveDetours);
     auto             orig = reinterpret_cast<ScBind4Fn>(loadOrigPtr(mOrigScBind4));
 
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!mStopping.load(std::memory_order_acquire) && a.vtablePauseScreenController != 0
+        && mRecordControlsEnabled.load(std::memory_order_acquire) && isSanePtr(ctrl)
+        && mc::stripTag(readField<uintptr_t>(ctrl, 0)) == mc::stripTag(a.vtablePauseScreenController)) {
+        mPauseScreenSeen.store(true, std::memory_order_release);
+    }
+
     enum class BindingTarget : uint8_t { None, PauseBool, HudBool, HudString };
     BindingTarget targetKind = BindingTarget::None;
 
@@ -954,8 +961,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
         return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
     }
 
-    AndroidGameAnchors const& a  = mDetourAnchors;
-    uintptr_t const           vt = mc::stripTag(readField<uintptr_t>(ctrl, 0));
+    uintptr_t const vt = mc::stripTag(readField<uintptr_t>(ctrl, 0));
 
     if (targetKind == BindingTarget::PauseBool) {
         if (a.vtablePauseScreenController != 0 && vt != mc::stripTag(a.vtablePauseScreenController)) {
@@ -995,6 +1001,9 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     bool val = false;
     switch (bindingHash) {
     case fnv1a32("#playback_record_controls_visible"):
+        if (a.vtablePauseScreenController != 0) {
+            mPauseControlsBound.store(true, std::memory_order_release);
+        }
         val = (snap.recordState != NativeRecordUiState::Hidden);
         break;
     case fnv1a32("#playback_record_active"):

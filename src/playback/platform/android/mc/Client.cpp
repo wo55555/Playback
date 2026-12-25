@@ -1372,18 +1372,23 @@ bool AndroidGameRuntime::initialize() {
     bool const setBoolReady     = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetBoolVa, mDetourAnchors);
     bool const setStrReady      = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetStringVa, mDetourAnchors);
     bool const leaveScreenReady = isCodePtrInImage(mDetourAnchors.msmLeaveScreenVa, mDetourAnchors);
-    bool const nativeUiReady    = mScHandleEventHooked.load(std::memory_order_acquire)
-                            && mScBindHooked.load(std::memory_order_acquire) && setBoolReady && setStrReady;
+    bool const pauseUiReady =
+        mDetourAnchors.vtablePauseScreenController != 0 && mDetourAnchors.vtableHudScreenController != 0;
+    bool const nativeUiReady = mScHandleEventHooked.load(std::memory_order_acquire)
+                            && mScBindHooked.load(std::memory_order_acquire) && setBoolReady && setStrReady
+                            && pauseUiReady;
     mNativeUiHooked.store(nativeUiReady, std::memory_order_release);
     playback::log::info(
         game::activeContext(),
-        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} set_bool={} set_str={} leave_screen={} ready={}",
+        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} set_bool={} set_str={} leave_screen={} pause_vt={} hud_vt={} ready={}",
         mScHandleEventHooked.load(std::memory_order_acquire) ? "true" : "false",
         mScBindHooked.load(std::memory_order_acquire) ? "true" : "false",
         mHscTickHooked.load(std::memory_order_acquire) ? "true" : "false",
         setBoolReady ? "true" : "false",
         setStrReady ? "true" : "false",
         leaveScreenReady ? "true" : "false",
+        mDetourAnchors.vtablePauseScreenController != 0 ? "true" : "false",
+        mDetourAnchors.vtableHudScreenController != 0 ? "true" : "false",
         nativeUiReady ? "true" : "false"
     );
 
@@ -1811,6 +1816,8 @@ bool AndroidGameRuntime::shutdown() {
         mSsfLoadFromMemoryHooked.store(false, std::memory_order_release);
         mSsfPlayAtHooked.store(false, std::memory_order_release);
         mNativeUiHooked.store(false, std::memory_order_release);
+        mPauseScreenSeen.store(false, std::memory_order_release);
+        mPauseControlsBound.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
         mNameTagHooked.store(false, std::memory_order_release);

@@ -94,6 +94,11 @@ void AndroidGameRuntime::setNativeUiCallbacks(NativeUiCallbacks callbacks) {
 
 bool AndroidGameRuntime::isNativeUiHooked() const noexcept { return mNativeUiHooked.load(std::memory_order_acquire); }
 
+bool AndroidGameRuntime::isPauseUiMissingAfterOpen() const noexcept {
+    return mPauseScreenSeen.load(std::memory_order_acquire)
+        && !mPauseControlsBound.load(std::memory_order_acquire);
+}
+
 bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
     return mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire)
         || mLrpTickRainHooked.load(std::memory_order_acquire);

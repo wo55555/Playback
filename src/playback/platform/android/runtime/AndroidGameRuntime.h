@@ -409,6 +409,7 @@ public:
 
     void               setNativeUiCallbacks(NativeUiCallbacks callbacks);
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
+    [[nodiscard]] bool isPauseUiMissingAfterOpen() const noexcept;
     [[nodiscard]] bool isWorldEnvHooked() const noexcept;
 
     bool               setSolidSkyEnabled(bool enable);
@@ -802,6 +803,8 @@ private:
     std::atomic<bool>                       mLrpTickRainHooked{false};
     std::atomic<bool>                       mTheEndDimensionTickHooked{false};
     std::atomic<bool>                       mNativeUiHooked{false};
+    std::atomic<bool>                       mPauseScreenSeen{false};
+    std::atomic<bool>                       mPauseControlsBound{false};
     std::atomic<bool>                       mForceHideHud{false};
     std::atomic<bool>                       mHasWorldLaunchHooks{false};
     std::atomic<bool>                       mHasPacketReplayHooks{false};

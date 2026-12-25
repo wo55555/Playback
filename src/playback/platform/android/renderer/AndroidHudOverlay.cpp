@@ -27,6 +27,7 @@
 #include "imgui_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
@@ -456,17 +457,42 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
     });
     frame.consumeAllInput = decision.consumeAllInput;
-    static bool const packPresent = [] {
+    static bool                              packPresent = false;
+    static bool                              checkedPackOnce = false;
+    static bool                              packCheckWasInWorld = false;
+    static decltype(session.guard.sessionId) lastPackCheckSession = 0;
+    static std::atomic<bool>                 loggedPackMissing{false};
+    static std::atomic<bool>                 loggedPauseUiMissing{false};
+    if (!packPresent
+        && (!checkedPackOnce
+            || (session.inWorld && (!packCheckWasInWorld || session.guard.sessionId != lastPackCheckSession)))) {
         auto const root = game::modDirectory();
         std::error_code ec;
-        return !root.empty() && std::filesystem::is_regular_file(
+        packPresent = !root.empty() && std::filesystem::is_regular_file(
             root / "resources/minecraft_resource_packs/playback-ui/manifest.json", ec
         );
-    }();
+        checkedPackOnce = true;
+        packCheckWasInWorld = session.inWorld;
+        lastPackCheckSession = session.guard.sessionId;
+        if (!packPresent && !loggedPackMissing.exchange(true, std::memory_order_acq_rel)) {
+            playback::log::warn(
+                context,
+                "AndroidHudOverlay: playback-ui resource pack manifest missing; enabling fallback pill"
+            );
+        }
+    }
     auto& runtime = AndroidGameRuntime::instance();
+    bool const pauseUiMissing = runtime.isPauseUiMissingAfterOpen();
+    if (pauseUiMissing && !loggedPauseUiMissing.exchange(true, std::memory_order_acq_rel)) {
+        playback::log::warn(
+            context,
+            "AndroidHudOverlay: PauseScreenController opened without #playback_record_controls_visible binding; enabling in-world fallback pill"
+        );
+    }
+    bool const nativeUiAvailable = packPresent && runtime.isNativeUiHooked() && !(session.inWorld && pauseUiMissing);
     bool const thumbnailPending = recorder.isThumbnailPending();
     frame.showPill = core::ui::fallbackPillAllowed({
-        .nativeUiAvailable     = packPresent && runtime.isNativeUiHooked(),
+        .nativeUiAvailable     = nativeUiAvailable,
         .recordControlsEnabled = runtime.isRecordControlsEnabled(),
         .blocked               = blocked,
         .browserOpen           = snap.browser.visible,
