@@ -1132,6 +1132,18 @@ struct AndroidGameRuntime::PackOwnership {
     std::vector<detail::ReplayPackIdentity> identities;
 };
 
+class AndroidGameRuntime::ScopedCapturedItemRegistry {
+public:
+    explicit ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept;
+    ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&)            = delete;
+    ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
+    ~ScopedCapturedItemRegistry() noexcept;
+
+private:
+    alignas(8) uint8_t mScopeBuf[0x18]{};
+    void (*mDtor)(void*){nullptr};
+};
+
 struct AndroidGameRuntime::HookOwner {
     struct PortalData {
         float time, rotation, option;
@@ -1225,3 +1237,9 @@ struct AndroidGameRuntime::ProxyRegistry {
 };
 
 } // namespace playback::platform::android
+
+namespace playback::platform::android::mc {
+
+[[nodiscard]] void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+
+} // namespace playback::platform::android::mc

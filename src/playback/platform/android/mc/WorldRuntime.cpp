@@ -629,6 +629,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
     if (!isSanePtr(actor)) return false;
 
     try {
+        ScopedCapturedItemRegistry registry(*this);
         constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
         auto const tag = readPersistentTag(a, entry.wasNonEmpty ? std::string_view{entry.itemNbt} : emptyCompound);
         if (!tag) return false;

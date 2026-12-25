@@ -523,28 +523,23 @@ void AndroidGameRuntime::releaseCapturedItemRegistry() noexcept {
     releaseRegistryWeak(old.ctrl, mDetourAnchors.weakPtrReleaseWeakVa);
 }
 
-class AndroidGameRuntime::ScopedCapturedItemRegistry {
-public:
-    explicit ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
-        if (runtime.isOnGameThread() && runtime.mInGameUpdate.load(std::memory_order_acquire)) return;
-        std::lock_guard lock(runtime.mItemRegistryMutex);
-        auto const&     weak = runtime.mCapturedItemRegistry;
-        if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
-        auto const& a = runtime.mDetourAnchors;
-        using Ctor    = void (*)(void*, RawWeakPtr const*);
-        reinterpret_cast<Ctor>(mc::stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
-        mDtor = reinterpret_cast<void (*)(void*)>(mc::stripTag(a.scopedItemRegistryDtorVa));
+AndroidGameRuntime::ScopedCapturedItemRegistry::ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
+    if (runtime.isOnGameThread() && runtime.mInGameUpdate.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(runtime.mItemRegistryMutex);
+    auto const&     weak = runtime.mCapturedItemRegistry;
+    if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
+    auto const& a = runtime.mDetourAnchors;
+    if (!isCodePtrInImage(a.scopedItemRegistryCtorVa, a) || !isCodePtrInImage(a.scopedItemRegistryDtorVa, a)) {
+        return;
     }
-    ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&)            = delete;
-    ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
-    ~ScopedCapturedItemRegistry() noexcept {
-        if (mDtor) mDtor(mScopeBuf);
-    }
+    using Ctor = void (*)(void*, RawWeakPtr const*);
+    reinterpret_cast<Ctor>(mc::stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
+    mDtor = reinterpret_cast<void (*)(void*)>(mc::stripTag(a.scopedItemRegistryDtorVa));
+}
 
-private:
-    alignas(8) uint8_t mScopeBuf[0x18]{};
-    void (*mDtor)(void*){nullptr};
-};
+AndroidGameRuntime::ScopedCapturedItemRegistry::~ScopedCapturedItemRegistry() noexcept {
+    if (mDtor) mDtor(mScopeBuf);
+}
 
 bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) const noexcept {
     ScopedCapturedItemRegistry registry(*this);
@@ -643,6 +638,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     robs.mReadPointer   = 0;
     robs.mHasOverflowed = false;
 
+    ScopedCapturedItemRegistry registry(*this);
     RawResult const res = reinterpret_cast<PacketReadFn>(mc::stripTag(readFnVa))(pkt, &robs);
     bool const readOk   = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
     if (packetId == core::protocol::PacketIds::FullChunkData

@@ -872,12 +872,14 @@ bool appendLiveHud(
                 && (p.packetId == 49 || r.word() == static_cast<uint32_t>(slot));
         });
     };
+    bool hasArmorPacket = false;
     for (auto const& packet : out) {
         bool armor = packet.packetId == ids::MobArmorEquipment;
         if (!armor && packet.packetId != ids::PlayerEquipment) continue;
         step = "equipmentSlot";
         UpdateReader r{packet.payload};
         if (r.wide() != runtimeId) continue;
+        if (armor) hasArmorPacket = true;
         if (!armor && (r.bytes.size() < 4 || r.bytes.back() != 119)) continue;
         int container = armor ? 120 : 119;
         for (int i = 0; i < (armor ? 4 : 1); ++i) {
@@ -894,6 +896,52 @@ bool appendLiveHud(
         }
     }
     for (auto& slot : equipmentSlots) out.push_back(std::move(slot));
+    bool needArmorSlots = !hasArmorPacket;
+    for (int slot = 0; slot < 4 && !needArmorSlots; ++slot) {
+        if (!observed(120, slot)) needArmorSlots = true;
+    }
+    if (needArmorSlots) {
+        try {
+            std::array<std::string, 5> armorDescriptors;
+            std::array<bool, 5>        armorValid{};
+            for (int slot = 0; slot < 5; ++slot) {
+                auto const* armorPtr = mc::readActorArmorSlotItem(raw, slot, rt.anchors());
+                if (!armorPtr) continue;
+                auto armorItem = readStack(c, g, rt, armorPtr);
+                armorDescriptors[static_cast<size_t>(slot)] = armorItem.encode(fixedId);
+                armorValid[static_cast<size_t>(slot)]       = true;
+            }
+            for (int slot = 0; slot < 4; ++slot) {
+                if (armorValid[static_cast<size_t>(slot)] && !observed(120, slot))
+                    out.push_back(slotPacket(120, slot, armorDescriptors[static_cast<size_t>(slot)]));
+            }
+            if (!hasArmorPacket && armorValid[0] && armorValid[1] && armorValid[2] && armorValid[3]) {
+                // Slot 4 (Body) is unused on players; encode an empty descriptor if absent.
+                std::string const emptyBody = armorValid[4] ? std::string{} : SnapshotItem{}.encode(fixedId);
+                core::format::ByteBuffer armorWire;
+                armorWire.writeUnsignedVarInt64(runtimeId);
+                for (int slot = 0; slot < 5; ++slot) {
+                    armorWire.mBuffer.append(
+                        armorValid[static_cast<size_t>(slot)]
+                            ? std::string_view{armorDescriptors[static_cast<size_t>(slot)]}
+                            : std::string_view{emptyBody}
+                    );
+                }
+                if (validSnapshotPacket(rt, ids::MobArmorEquipment, armorWire.mBuffer)) {
+                    out.push_back({ids::MobArmorEquipment, std::move(armorWire.mBuffer)});
+                } else {
+                    playback::log::warn(
+                        c,
+                        "appendLiveHud skipped MobArmorEquipment (validation failed, size={}, fixedId={})",
+                        armorWire.mBuffer.size(),
+                        fixedId ? 1 : 0
+                    );
+                }
+            }
+        } catch (BadUpdate const&) {
+            playback::log::warn(c, "appendLiveHud skipped live armor snapshot (BadUpdate)");
+        }
+    }
     // Empty offhand and armor slots may never receive an equipment or inventory packet.
     std::string selectedItem;
     for (int slot = 0; slot < 36; ++slot) {

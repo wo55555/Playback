@@ -71,6 +71,9 @@ constexpr uint32_t kRenderRotationComponentId       = 0xD15944E2u;
 constexpr uint32_t kActorHeadRotationComponentId    = 0xBABE7211u;
 constexpr uint32_t kMobBodyRotationComponentId      = 0xD7F64BBAu;
 constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
+constexpr uint32_t kActorEquipmentComponentId       = 0xB06141A9u;
+
+static_assert(fnv1a32("ActorEquipmentComponent") == kActorEquipmentComponentId);
 
 struct HeadBodyRotData {
     float cur, prev;
@@ -485,6 +488,28 @@ void syncReplayPoseFlags(void* actor, std::optional<bool> grounded, bool stepGli
 
 std::optional<bool> itemUseTicksDuringMovement(uintptr_t actor) {
     return hasActorTag(actor, fnv1a32("ItemInUseTicksDuringMovementComponent"));
+}
+
+void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a) {
+    if (!isSanePtr(actor) || slot < 0 || slot >= 5 || a.inventoryGetItemSlot < 0) return nullptr;
+    void* armorContainer{};
+    auto const probe = probeEntityComponentBytes(
+        readActorMemory, mc::stripTag(actor), kActorEquipmentComponentId, 0x10, 0x08, &armorContainer, sizeof(armorContainer)
+    );
+    if (probe.stage != ProbeStage::ok || !isSanePtr(armorContainer)) return nullptr;
+    uintptr_t vt{};
+    if (!readActorMemory(mc::stripTag(armorContainer), sizeof(vt), &vt) || !isValidVtable(vt, a)) return nullptr;
+    uintptr_t getFn{};
+    if (!readActorMemory(
+            mc::stripTag(vt) + static_cast<size_t>(a.inventoryGetItemSlot) * sizeof(uintptr_t),
+            sizeof(getFn),
+            &getFn
+        )
+        || !isCodePtrInImage(getFn, a))
+        return nullptr;
+    using GetItemFn = void const* (*)(void const*, int);
+    auto const* item = reinterpret_cast<GetItemFn>(mc::stripTag(getFn))(armorContainer, slot);
+    return isSanePtr(item) ? item : nullptr;
 }
 } // namespace mc
 
