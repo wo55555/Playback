@@ -17,6 +17,9 @@ using protocol::readVarUInt;
 
 bool validUnique(int64_t id) { return id != 0 && id != -1; }
 bool validRuntime(uint64_t id) { return id != 0 && id != UINT64_MAX; }
+bool isAllZero(std::string_view bytes) {
+    return std::all_of(bytes.begin(), bytes.end(), [](char ch) { return ch == '\0'; });
+}
 
 bool normalize(int64_t& unique, uint64_t& runtime, protocol::LocalPlayerRemapSpec const& spec) {
     if (!validUnique(unique) || !validRuntime(runtime)) return false;
@@ -172,11 +175,14 @@ void EntityDeltaTracker::observePacket(
     unique = it->second;
     if (id == ids::PlayerEquipment || id == ids::MobArmorEquipment) {
         // Only empty descriptors are portable without the native item registry and NBT writer.
+        // Accept both ManualOnly (1B/slot) and Bedrock 1.26.6x CerealOnly (8B/slot) empty layouts.
         using Slot = format::PersistentItemSlotKind;
-        if (id == ids::PlayerEquipment && bytes.size() == 4 && bytes.front() == 0) {
+        if (id == ids::PlayerEquipment
+            && ((bytes.size() == 4 && bytes.front() == 0)
+                || (bytes.size() == 11 && isAllZero(bytes.substr(0, 8))))) {
             if (bytes.back() == 0 || bytes.back() == 119)
                 dim.items.push_back({unique, runtime, bytes.back() == 0 ? Slot::MainHand : Slot::Offhand, false, {}});
-        } else if (id == ids::MobArmorEquipment && bytes == std::string_view("\0\0\0\0\0", 5)) {
+        } else if (id == ids::MobArmorEquipment && (bytes.size() == 5 || bytes.size() == 40) && isAllZero(bytes)) {
             for (auto slot : {Slot::ArmorHead, Slot::ArmorChest, Slot::ArmorLegs, Slot::ArmorFeet, Slot::ArmorBody})
                 dim.items.push_back({unique, runtime, slot, false, {}});
         }

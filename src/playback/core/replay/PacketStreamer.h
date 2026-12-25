@@ -2,6 +2,7 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/model/BlockOverride.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketModels.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
@@ -10,6 +11,7 @@
 #include "playback/game/caps/TerrainAccessCap.h"
 #include "playback/keyframe/CameraRenderState.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -285,6 +287,9 @@ private:
     decltype(mPlayerUuidChoices)             mAcceptedPlayerUuidChoices;
     std::optional<int>                       mRecordedHotbarSlot;
     std::unordered_map<uint64_t, uint8_t>    mEntityHotbarSlots;
+    protocol::ArmorWireMode                  mRecordedArmorMode{protocol::ArmorWireMode::Unknown};
+    std::array<std::string, 5>               mRecordedArmorSlots{};
+    bool                                     mHasRecordedArmor{false};
     uint64_t                                 mNativeWorldGeneration{1};
     std::atomic<bool>                        mHasBlockOverrides{false};
     model::BlockOverrideSet                  mBlockOverrides;

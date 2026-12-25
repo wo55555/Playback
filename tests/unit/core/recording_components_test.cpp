@@ -5,6 +5,7 @@
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/recording/DeferredSensitivePacketQueue.h"
 #include "playback/core/recording/DimensionTransitionStaging.h"
+#include "playback/core/recording/EntityDeltaTracker.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
@@ -1340,6 +1341,86 @@ TEST(PassiveWorldCacheTest, DefersLocalIdentityUntilStartGameMatchesObservedPlay
     EXPECT_EQ(postStartSpec.sourceRuntimeId, std::optional<uint64_t>{7ULL});
     std::optional<std::array<uint8_t, 16>> const kExpectedUuid{kLocalUuid};
     EXPECT_EQ(postStartSpec.sourceUuid, kExpectedUuid);
+}
+
+TEST(EntityDeltaTrackerTest, ObservesOnlyPortableEmptyEquipmentLayouts) {
+    namespace ids = core::protocol::PacketIds;
+    using Slot    = format::PersistentItemSlotKind;
+
+    EntityDeltaTracker             tracker;
+    protocol::LocalPlayerRemapSpec spec;
+
+    format::ByteBuffer addActor;
+    addActor.writeVarInt64(10);
+    addActor.writeUnsignedVarInt64(20);
+    tracker.observePacket(ids::AddActor, addActor.view(), 0, spec);
+
+    auto const sendEquip = [&](uint16_t id, std::string_view tail) {
+        format::ByteBuffer buf;
+        buf.writeUnsignedVarInt64(20);
+        buf.write(tail.data(), tail.size());
+        tracker.observePacket(id, buf.view(), 0, spec);
+    };
+    auto const emptyEntry = [](Slot slot) {
+        return format::PersistentItemUpdateEntry{10, 20, slot, false, {}};
+    };
+    auto const expectItems = [&](std::vector<format::PersistentItemUpdateEntry> const& expected) {
+        auto const actual = tracker.drainPersistentUpdates().persistentItemUpdates;
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(actual[i].actorUniqueId, expected[i].actorUniqueId);
+            EXPECT_EQ(actual[i].actorRuntimeId, expected[i].actorRuntimeId);
+            EXPECT_EQ(static_cast<unsigned>(actual[i].slot), static_cast<unsigned>(expected[i].slot));
+            EXPECT_EQ(actual[i].wasNonEmpty, expected[i].wasNonEmpty);
+            EXPECT_EQ(actual[i].itemNbt, expected[i].itemNbt);
+        }
+    };
+
+    // ManualOnly empty PlayerEquipment (4B) for container 0 (MainHand) and 119 (Offhand).
+    sendEquip(ids::PlayerEquipment, std::string(4, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string("\x00\x00\x00\x77", 4));
+    // ManualOnly empty MobArmorEquipment (5B).
+    sendEquip(ids::MobArmorEquipment, std::string(5, '\0'));
+    // CerealOnly empty PlayerEquipment (11B: 8 zero bytes + 3 trailing bytes).
+    sendEquip(ids::PlayerEquipment, std::string(8, '\0') + std::string("\x01\x02\x00", 3));
+    sendEquip(ids::PlayerEquipment, std::string(8, '\0') + std::string("\x01\x02\x77", 3));
+    // CerealOnly empty MobArmorEquipment (40B all zero).
+    sendEquip(ids::MobArmorEquipment, std::string(40, '\0'));
+
+    expectItems({
+        emptyEntry(Slot::MainHand),
+        emptyEntry(Slot::Offhand),
+        emptyEntry(Slot::ArmorHead),
+        emptyEntry(Slot::ArmorChest),
+        emptyEntry(Slot::ArmorLegs),
+        emptyEntry(Slot::ArmorFeet),
+        emptyEntry(Slot::ArmorBody),
+        emptyEntry(Slot::MainHand),
+        emptyEntry(Slot::Offhand),
+        emptyEntry(Slot::ArmorHead),
+        emptyEntry(Slot::ArmorChest),
+        emptyEntry(Slot::ArmorLegs),
+        emptyEntry(Slot::ArmorFeet),
+        emptyEntry(Slot::ArmorBody),
+    });
+
+    // Non-empty, wrong container, and wrong length payloads must not emit clears.
+    sendEquip(ids::PlayerEquipment, std::string("\x01\x00\x00\x00", 4));
+    sendEquip(ids::PlayerEquipment, std::string(7, '\0') + std::string("\x01\x00\x00\x00", 4));
+    sendEquip(ids::PlayerEquipment, std::string("\x00\x00\x00\x01", 4));
+    sendEquip(ids::PlayerEquipment, std::string(10, '\0') + std::string("\x01", 1));
+    sendEquip(ids::PlayerEquipment, std::string(3, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(5, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(10, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(12, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(4, '\0') + std::string("\x01", 1));
+    sendEquip(ids::MobArmorEquipment, std::string(39, '\0') + std::string("\x01", 1));
+    sendEquip(ids::MobArmorEquipment, std::string(4, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(6, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(39, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(41, '\0'));
+
+    expectItems({});
 }
 
 } // namespace

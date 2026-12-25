@@ -877,5 +877,148 @@ TEST_F(PacketStreamerTest, CompatibilityStatsAddOnlyFailuresAndSaturate) {
     EXPECT_EQ(report.droppedPackets, std::numeric_limits<std::uint32_t>::max());
 }
 
+namespace {
+std::string hexToBytes(std::string_view hex) {
+    auto const nibble = [](char ch) -> uint8_t {
+        if (ch >= '0' && ch <= '9') return static_cast<uint8_t>(ch - '0');
+        if (ch >= 'a' && ch <= 'f') return static_cast<uint8_t>(10 + ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return static_cast<uint8_t>(10 + ch - 'A');
+        return 0;
+    };
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out.push_back(static_cast<char>((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+    }
+    return out;
+}
+
+std::vector<std::string> sentArmorPayloads(game::Context& ctx) {
+    std::vector<std::string> out;
+    for (auto const& pkt : fake::traceSentPackets(ctx)) {
+        if (pkt.packetId == ids::MobArmorEquipment) out.push_back(pkt.payload);
+    }
+    return out;
+}
+
+constexpr uint16_t kInventoryContent = 49;
+constexpr uint16_t kInventorySlot    = 50;
+} // namespace
+
+TEST_F(PacketStreamerTest, SynthesizesArmorFromWave3CerealOnlyInventoryPackets) {
+    auto const ridPrefix = hexToBytes("808080808080808040");
+    auto const empty8    = std::string(8, '\0');
+    auto const helmet    = hexToBytes("5e01010000010a000a00000000000000000000");
+    auto const elytra    = hexToBytes("3e020100000108000a00000000000000000000");
+    auto const boots     = hexToBytes("6101010000010c000a00000000000000000000");
+
+    auto const snapArmor = ridPrefix + std::string(40, '\0');
+    EXPECT_EQ(protocol::detectMobArmorEquipmentMode(snapArmor), protocol::ArmorWireMode::CerealOnly);
+
+    auto const slotElytra = hexToBytes("780100003e020100000108000a00000000000000000000");
+    auto const slotHelmet = hexToBytes("780000005e01010000010a000a00000000000000000000");
+    auto const slotBoots  = hexToBytes("780300006101010000010c000a00000000000000000000");
+    auto const content    = hexToBytes("7805") + helmet + elytra + empty8 + boots + empty8 + std::string(10, '\0');
+    ASSERT_EQ(content.size(), 85u);
+
+    fake::setRecordingInputs(ctx, {.protocolVersion = 975});
+    stream.beginExternalSnapshot(0, {});
+    ASSERT_TRUE(stream.injectGamePacket(ids::MobArmorEquipment, snapArmor));
+    stream.endExternalSnapshot();
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, slotElytra));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, slotHelmet));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, slotBoots));
+    ASSERT_TRUE(stream.injectGamePacket(kInventoryContent, content));
+    stream.pumpOnGameThread();
+
+    auto const armors = sentArmorPayloads(ctx);
+    ASSERT_EQ(armors.size(), 5u);
+    EXPECT_EQ(armors[0], snapArmor);
+    EXPECT_EQ(armors[1], ridPrefix + empty8 + elytra + empty8 + empty8 + empty8);
+    EXPECT_EQ(armors[2], ridPrefix + helmet + elytra + empty8 + empty8 + empty8);
+    EXPECT_EQ(armors[3], ridPrefix + helmet + elytra + empty8 + boots + empty8);
+    EXPECT_EQ(armors[4], ridPrefix + helmet + elytra + empty8 + boots + empty8);
+}
+
+TEST_F(PacketStreamerTest, ManualOnlyArmorInventoryRoundTripAndProtocolInference) {
+    auto const ridPrefix = hexToBytes("808080808080808040");
+    auto const empty1    = std::string(1, '\0');
+    // zigzag(350)=700=0x02bc -> varint bc 05; count=1; aux=0; hasNetId=0; blockRid=0; extraLen=0.
+    auto const manualHelmet = hexToBytes("bc05010000000000");
+    // zigzag(574)=1148=0x047c -> varint fc 08; count=1; aux=0; hasNetId=1; zigzag(4)=08; blockRid=0; extraLen=2; 0102.
+    auto const manualElytra = hexToBytes("fc08010000010800020102");
+
+    auto const slotPacket = hexToBytes("78010000") + manualElytra;
+    auto const contentPacket =
+        hexToBytes("7805") + manualHelmet + manualElytra + empty1 + empty1 + empty1 + std::string(3, '\0');
+
+    // ManualOnly inferred on protocolVersion 944 without a prior MobArmorEquipment packet.
+    fake::setRecordingInputs(ctx, {.protocolVersion = 944});
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, slotPacket));
+    ASSERT_TRUE(stream.injectGamePacket(kInventoryContent, contentPacket));
+    stream.pumpOnGameThread();
+
+    auto const armors = sentArmorPayloads(ctx);
+    ASSERT_EQ(armors.size(), 2u);
+    EXPECT_EQ(armors[0], ridPrefix + empty1 + manualElytra + empty1 + empty1 + empty1);
+    EXPECT_EQ(armors[1], ridPrefix + manualHelmet + manualElytra + empty1 + empty1 + empty1);
+}
+
+TEST_F(PacketStreamerTest, ArmorSynthesisFailsClosedOnUnknownModeBadHeadersAndAfterReset) {
+    auto const ridPrefix  = hexToBytes("808080808080808040");
+    auto const empty8     = std::string(8, '\0');
+    auto const elytra     = hexToBytes("3e020100000108000a00000000000000000000");
+    auto const validSlot  = hexToBytes("78010000") + elytra;
+    auto const badName    = hexToBytes("78010100") + elytra;
+    auto const badStorage = hexToBytes("78010001") + elytra;
+    auto const badCid     = hexToBytes("00010000") + elytra;
+    auto const badTrailer = hexToBytes("7805") + elytra + empty8 + empty8 + empty8 + empty8 + std::string(9, '\0')
+                          + std::string(1, '\x01');
+
+    // Unknown mode on pv=975 emits no synthesized MobArmorEquipment.
+    fake::setRecordingInputs(ctx, {.protocolVersion = 975});
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, validSlot));
+    stream.pumpOnGameThread();
+    EXPECT_TRUE(sentArmorPayloads(ctx).empty());
+
+    // pv=2168 infers CerealOnly and rejects malformed headers/trailers/container ids.
+    fake::setRecordingInputs(ctx, {.protocolVersion = 2168});
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, badName));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, badStorage));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, badCid));
+    ASSERT_TRUE(stream.injectGamePacket(kInventoryContent, badTrailer));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, validSlot));
+    stream.pumpOnGameThread();
+
+    auto armors = sentArmorPayloads(ctx);
+    ASSERT_EQ(armors.size(), 1u);
+    EXPECT_EQ(armors[0], ridPrefix + empty8 + elytra + empty8 + empty8 + empty8);
+
+    // Reset clears cached armor mode so pv=975 fails closed again.
+    stream.discardQueuedDispatches();
+    fake::setRecordingInputs(ctx, {.protocolVersion = 975});
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, validSlot));
+    stream.pumpOnGameThread();
+    EXPECT_EQ(sentArmorPayloads(ctx).size(), 1u);
+}
+
+TEST_F(PacketStreamerTest, ClearAcceptedNativeEntitiesClearsArmorAndMismatched975ManualSeedRejectsCereal) {
+    auto const ridPrefix   = hexToBytes("808080808080808040");
+    auto const manualEmpty = ridPrefix + std::string(5, '\0');
+    auto const cerealSlot  = hexToBytes("780100003e020100000108000a00000000000000000000");
+    EXPECT_EQ(protocol::detectMobArmorEquipmentMode(manualEmpty), protocol::ArmorWireMode::ManualOnly);
+
+    fake::setRecordingInputs(ctx, {.protocolVersion = 975});
+    ASSERT_TRUE(stream.injectGamePacket(ids::MobArmorEquipment, manualEmpty));
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, cerealSlot));
+    stream.pumpOnGameThread();
+    ASSERT_EQ(sentArmorPayloads(ctx).size(), 1u);
+
+    stream.clearAcceptedNativeEntities();
+    ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, cerealSlot));
+    stream.pumpOnGameThread();
+    EXPECT_EQ(sentArmorPayloads(ctx).size(), 1u);
+}
+
 } // namespace
 } // namespace playback::core::replay

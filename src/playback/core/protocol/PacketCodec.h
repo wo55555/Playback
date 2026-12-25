@@ -165,5 +165,51 @@ parseSetDisplayObjectiveHeader(std::string_view payload) noexcept;
 
 [[nodiscard]] std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view payload) noexcept;
 
+enum class ArmorWireMode : uint8_t {
+    Unknown,
+    ManualOnly,
+    CerealOnly,
+};
+
+struct ParsedMobArmorEquipment {
+    uint64_t                   runtimeId{0};
+    ArmorWireMode              mode{ArmorWireMode::Unknown};
+    std::array<std::string, 5> slots; // head, torso, legs, feet, body (raw wire descriptors)
+};
+
+struct ParsedArmorSlotUpdate {
+    uint32_t    slot{0}; // 0..4
+    std::string descriptor;
+};
+
+[[nodiscard]] constexpr ArmorWireMode inferArmorWireModeForProtocol(int32_t protocolVersion) noexcept {
+    if (protocolVersion >= 2168) return ArmorWireMode::CerealOnly;
+    if (protocolVersion == 944) return ArmorWireMode::ManualOnly;
+    return ArmorWireMode::Unknown;
+}
+
+[[nodiscard]] inline std::string_view emptyItemStackDescriptor(ArmorWireMode mode) noexcept {
+    static constexpr char kZeroes[8]{};
+    switch (mode) {
+    case ArmorWireMode::ManualOnly:
+        return std::string_view(kZeroes, 1);
+    case ArmorWireMode::CerealOnly:
+        return std::string_view(kZeroes, 8);
+    case ArmorWireMode::Unknown:
+        return {};
+    }
+    return {};
+}
+
+[[nodiscard]] ArmorWireMode detectMobArmorEquipmentMode(std::string_view payload) noexcept;
+[[nodiscard]] std::optional<ParsedMobArmorEquipment>
+parseMobArmorEquipment(std::string_view payload, ArmorWireMode expectedMode = ArmorWireMode::Unknown);
+[[nodiscard]] std::optional<ParsedArmorSlotUpdate>
+parseInventorySlotArmor(std::string_view payload, ArmorWireMode mode);
+[[nodiscard]] std::optional<std::array<std::string, 5>>
+parseInventoryContentArmor(std::string_view payload, ArmorWireMode mode);
+[[nodiscard]] std::optional<std::string>
+encodeMobArmorEquipment(uint64_t runtimeId, std::array<std::string, 5> const& slots);
+
 [[nodiscard]] std::optional<ChangeDimensionTarget> parseChangeDimension(std::string_view payload) noexcept;
 } // namespace playback::core::protocol
