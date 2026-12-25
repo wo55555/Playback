@@ -9,7 +9,15 @@ namespace playback::state {
 
 namespace {
 static_assert(std::atomic<std::uint8_t>::is_always_lock_free);
-enum PreviewBit : std::uint8_t { Paused = 1, FreeView = 2, SeekPending = 4 };
+enum PreviewBit : std::uint8_t {
+    Paused                  = 1,
+    FreeView                = 2,
+    SeekPending             = 4,
+    EditorVisible           = 8,
+    EditorUiHidden          = 16,
+    FollowThirdPerson       = 32,
+    AllowFreeCamThirdPerson = 64,
+};
 } // namespace
 
 EditorState EditorContext::snapshot() const {
@@ -22,11 +30,31 @@ EditorContext::PreviewFlags EditorContext::previewFlags() const noexcept {
     return {(bits & Paused) != 0, (bits & FreeView) != 0, (bits & SeekPending) != 0};
 }
 
+bool EditorContext::editorVisible() const noexcept {
+    return (mPreviewFlags.load(std::memory_order_acquire) & EditorVisible) != 0;
+}
+
+bool EditorContext::editorUiHidden() const noexcept {
+    return (mPreviewFlags.load(std::memory_order_acquire) & EditorUiHidden) != 0;
+}
+
+bool EditorContext::followThirdPerson() const noexcept {
+    return (mPreviewFlags.load(std::memory_order_acquire) & FollowThirdPerson) != 0;
+}
+
+bool EditorContext::allowFreeCamThirdPerson() const noexcept {
+    return (mPreviewFlags.load(std::memory_order_acquire) & AllowFreeCamThirdPerson) != 0;
+}
+
 void EditorContext::publishPreviewFlagsLocked() noexcept {
     std::uint8_t bits{};
     if (mState.paused) bits |= Paused;
     if (mState.previewFreeView) bits |= FreeView;
     if (mState.seekPending) bits |= SeekPending;
+    if (mState.editorVisible) bits |= EditorVisible;
+    if (mState.editorUiHidden) bits |= EditorUiHidden;
+    if (mState.followThirdPerson) bits |= FollowThirdPerson;
+    if (mState.allowFreeCamThirdPerson) bits |= AllowFreeCamThirdPerson;
     mPreviewFlags.store(bits, std::memory_order_release);
 }
 

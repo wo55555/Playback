@@ -3,7 +3,7 @@
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
-#include "playback/exporting/ExportTypes.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -950,15 +950,16 @@ LL_TYPE_STATIC_HOOK(
     }
     bool const  following     = isReplaySubjectFollowed();
     auto* const editorContext = game::activeContext().editorContext;
-    auto const  state         = editorContext ? editorContext->snapshot() : state::EditorState{};
     if (following) {
-        if (editorContext && !exporting::isExportActive(state.exportStatus.state)) {
+        if (editorContext && !exporting::isExportActivityActive()) {
             state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
-            action.value = !state.followThirdPerson;
+            action.value = !editorContext->followThirdPerson();
             editorContext->submit(std::move(action));
         }
         if (core::replay::shouldBlockTogglePerspective(installed, following)) return;
-    } else if (core::replay::shouldForceFreeCamFirstPerson(true, false, state.allowFreeCamThirdPerson)) {
+    } else if (core::replay::shouldForceFreeCamFirstPerson(
+                   true, false, editorContext && editorContext->allowFreeCamThirdPerson()
+               )) {
         return;
     }
     origin(client);

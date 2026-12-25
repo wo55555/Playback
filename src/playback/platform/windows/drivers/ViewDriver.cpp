@@ -617,8 +617,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
             rollback();
             return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
         }
-        bool const allowFreeCamThirdPerson =
-            c.editorContext && c.editorContext->snapshot().allowFreeCamThirdPerson;
+        bool const allowFreeCamThirdPerson = c.editorContext && c.editorContext->allowFreeCamThirdPerson();
         int const currentPerspective  = options.getPlayerViewPerspective();
         int const baselinePerspective = (!o.followActive && allowFreeCamThirdPerson)
                                           ? currentPerspective

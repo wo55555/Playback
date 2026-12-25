@@ -45,6 +45,10 @@ protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
 }
 
+[[nodiscard]] bool isUpdateBlockPacket(uint16_t packetId) noexcept {
+    return packetId == protocol::PacketIds::UpdateBlock || packetId == protocol::PacketIds::UpdateBlockSynced;
+}
+
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
 [[nodiscard]] float sanitizePitch(float value) noexcept {
@@ -234,9 +238,10 @@ void PacketStreamer::invalidateGeneration() noexcept { discardQueuedDispatches()
 
 void PacketStreamer::setBlockOverrides(model::BlockOverrideSet overrides) {
     overrides.normalize();
+    bool const      hasOverrides = !overrides.isDefault();
     std::lock_guard lock(mRosterMutex);
-    mHasBlockOverrides.store(!overrides.isDefault(), std::memory_order_release);
     mBlockOverrides = std::move(overrides);
+    mHasBlockOverrides.store(hasOverrides, std::memory_order_release);
 }
 
 bool PacketStreamer::hasInFlight() const noexcept { return mInjectInFlight->load(std::memory_order_acquire) != 0; }
@@ -326,10 +331,29 @@ void PacketStreamer::dispatchInjectBatch(bool canInject) {
     if (canInject && hasActiveStream()) dispatchInjectBatch(mHost.clientSession().sessionState().guard);
 }
 
-void PacketStreamer::pumpOnGameThread(game::WorldGuard guard, bool canInject) { dispatchBatch(guard, canInject, true); }
+void PacketStreamer::pumpOnGameThread(
+    game::WorldGuard                                     guard,
+    bool                                                 canInject,
+    std::optional<std::chrono::steady_clock::time_point> deadline
+) {
+    if (!deadline.has_value()) {
+        dispatchBatch(guard, canInject, true);
+        return;
+    }
+    while (std::chrono::steady_clock::now() < *deadline) {
+        if (!dispatchBatch(guard, canInject, true)) break;
+        if (!hasActiveStream() || hasInFlight()) break;
+        if (mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()) break;
+    }
+}
 
-void PacketStreamer::pumpOnGameThread(bool canInject) {
-    if (canInject && hasActiveStream()) pumpOnGameThread(mHost.clientSession().sessionState().guard);
+void PacketStreamer::pumpOnGameThread(
+    bool                                                 canInject,
+    std::optional<std::chrono::steady_clock::time_point> deadline
+) {
+    if (canInject && hasActiveStream()) {
+        pumpOnGameThread(mHost.clientSession().sessionState().guard, true, deadline);
+    }
 }
 
 bool PacketStreamer::drain(float dtSeconds, bool canInject) {
@@ -840,19 +864,19 @@ PacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk) 
     return batch;
 }
 
-void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool direct) {
+bool PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool direct) {
     if (!canInject || !hasActiveStream()) {
-        return;
+        return false;
     }
     // A synchronous batch must never overtake a posted one.
-    if (direct && hasInFlight()) return;
+    if (direct && hasInFlight()) return false;
     if (mInjectInFlight->load(std::memory_order_acquire) >= kMaxInjectInFlight) {
-        return;
+        return false;
     }
 
     auto batch = takeInjectBatch(kDefaultMaxNormalBatch, kDefaultMaxSubChunkBatch);
     if (batch.empty()) {
-        return;
+        return false;
     }
 
     auto           alive            = mAlive;
@@ -904,22 +928,21 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
             if (streamIsStale()) {
                 break;
             }
-            if (!pkt.subChunkCoords.empty()) {
+            bool const needsSubChunkCheck = !pkt.subChunkCoords.empty();
+            bool const needsBlockOverrideCheck =
+                isUpdateBlockPacket(pkt.packetId) && mHasBlockOverrides.load(std::memory_order_acquire);
+            bool suppressBlock = false;
+            if (needsSubChunkCheck || needsBlockOverrideCheck) {
                 std::lock_guard lifetimeLock(streamerLifetimeMutex);
                 if (streamIsStale()) break;
-                if (!std::ranges::all_of(pkt.subChunkCoords, [this](auto const& coord) {
-                        return mPendingSubChunks.contains(coord);
-                    })) {
+                if (needsSubChunkCheck
+                    && !std::ranges::all_of(pkt.subChunkCoords, [this](auto const& coord) {
+                           return mPendingSubChunks.contains(coord);
+                       })) {
                     finishSubChunkResponse(pkt, false);
                     continue;
                 }
-            }
-            bool suppressBlock = false;
-            if (pkt.packetId == protocol::PacketIds::UpdateBlock
-                || pkt.packetId == protocol::PacketIds::UpdateBlockSynced) {
-                std::lock_guard lifetimeLock(streamerLifetimeMutex);
-                if (streamIsStale()) break;
-                if (mHasBlockOverrides.load(std::memory_order_acquire)) {
+                if (needsBlockOverrideCheck && mHasBlockOverrides.load(std::memory_order_acquire)) {
                     std::lock_guard rosterLock(mRosterMutex);
                     suppressBlock = shouldSuppressRecordedBlockPacket(
                         pkt.packetId,
@@ -936,32 +959,34 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 suppressBlock || game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload));
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
             if (!alive->load(std::memory_order_acquire)) break;
-            if (pkt.rosterTicket) {
-                std::lock_guard rosterLock(mRosterMutex);
-                // Cancellation can race the native call. Its side effects still belong to this world.
-                if (accepted && worldGeneration == mNativeWorldGeneration) {
-                    observeRosterPacket(
-                        mAcceptedRoster,
-                        mAcceptedPlayerUuidChoices,
-                        pkt.packetId,
-                        pkt.payload,
-                        pkt.isLocalPlayer
-                    );
-                }
-                if (!streamIsStale()) finishRosterTicket(pkt.rosterTicket, accepted);
-            }
-            if (streamIsStale()) break;
-            if (accepted && equipment && equipment->runtimeId) {
-                std::lock_guard rosterLock(mRosterMutex);
-                if (worldGeneration == mNativeWorldGeneration)
-                    mEntityHotbarSlots.insert_or_assign(equipment->runtimeId, equipment->slot);
-            }
+            bool const stale        = streamIsStale();
+            bool const hasEquipment = !stale && accepted && equipment && equipment->runtimeId;
             // PlayerHotbar: a one-byte slot, Inventory container and an explicit selection request.
-            if (accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
-                && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0 && pkt.payload[2] == 1) {
+            bool const hasHotbar = !stale && accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
+                                && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0
+                                && pkt.payload[2] == 1;
+            if (pkt.rosterTicket || hasEquipment || hasHotbar) {
                 std::lock_guard rosterLock(mRosterMutex);
-                if (worldGeneration == mNativeWorldGeneration) mRecordedHotbarSlot = pkt.payload[0];
+                bool const      sameWorld = worldGeneration == mNativeWorldGeneration;
+                if (pkt.rosterTicket) {
+                    // Cancellation can race the native call. Its side effects still belong to this world.
+                    if (accepted && sameWorld) {
+                        observeRosterPacket(
+                            mAcceptedRoster,
+                            mAcceptedPlayerUuidChoices,
+                            pkt.packetId,
+                            pkt.payload,
+                            pkt.isLocalPlayer
+                        );
+                    }
+                    if (!stale) finishRosterTicket(pkt.rosterTicket, accepted);
+                }
+                if (sameWorld) {
+                    if (hasEquipment) mEntityHotbarSlots.insert_or_assign(equipment->runtimeId, equipment->slot);
+                    if (hasHotbar) mRecordedHotbarSlot = pkt.payload[0];
+                }
             }
+            if (stale) break;
             if (accepted && pkt.isConfiguration) mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
             if (accepted && !pkt.subChunkCoords.empty() && mAnsweredSubChunks.empty()) mAnsweredGuard = guard;
             finishSubChunkResponse(pkt, accepted);
@@ -986,6 +1011,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
         // Synchronous rejection transfers neither callback to the context.
         completion(game::TaskOutcome::Rejected);
     }
+    return true;
 }
 
 std::size_t PacketStreamer::pendingNormalCount() const noexcept { return mPendingInjectQueue.size(); }

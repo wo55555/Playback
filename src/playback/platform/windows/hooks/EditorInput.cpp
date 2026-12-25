@@ -1,7 +1,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/core/ui/KeyInputRouter.h"
 #include "playback/editor/input/EditorInputState.h"
-#include "playback/exporting/ExportTypes.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/state/EditorContext.h"
 
@@ -248,14 +248,11 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
         if (down && !isRepeat && !ctrl && !alt && !shift && !gNativeMenuOpen.load(std::memory_order_acquire)
             && !isUiKeyboardCaptured()) {
             auto* const editorContext = game::activeContext().editorContext;
-            if (editorContext) {
-                auto const state = editorContext->snapshot();
-                if (state.editorVisible && state.editorUiHidden
-                    && !exporting::isExportActive(state.exportStatus.state)) {
-                    editorContext->submit(state::EditorAction{state::EditorActionType::ToggleEditorUi});
-                    gF1RecoveryHeld = true;
-                    return false;
-                }
+            if (editorContext && editorContext->editorVisible() && editorContext->editorUiHidden()
+                && !exporting::isExportActivityActive()) {
+                editorContext->submit(state::EditorAction{state::EditorActionType::ToggleEditorUi});
+                gF1RecoveryHeld = true;
+                return false;
             }
         }
     }

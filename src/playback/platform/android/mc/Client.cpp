@@ -868,9 +868,8 @@ void AndroidGameRuntime::HookOwner::togglePerspectiveDetour(void* client) {
             auto&           ctx = game::activeContext();
             std::lock_guard lock(ctx.mutex);
             if (auto* editor = ctx.editorContext) {
-                auto const editorState  = editor->snapshot();
-                followThirdPerson       = editorState.followThirdPerson;
-                allowFreeCamThirdPerson = editorState.allowFreeCamThirdPerson;
+                followThirdPerson       = editor->followThirdPerson();
+                allowFreeCamThirdPerson = editor->allowFreeCamThirdPerson();
                 if (state.following && !exportActive
                     && core::replay::shouldBlockTogglePerspective(true, state.following)) {
                     state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};

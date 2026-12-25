@@ -11,6 +11,7 @@
 #include "playback/keyframe/CameraRenderState.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -141,8 +142,15 @@ public:
     void bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept;
     // Poll requests and pump directly only from the game thread. drain advances one bounded batch.
     void tickSubChunkWaves(float dtSeconds);
-    void pumpOnGameThread(game::WorldGuard guard, bool canInject = true);
-    void pumpOnGameThread(bool canInject = true);
+    void pumpOnGameThread(
+        game::WorldGuard                                     guard,
+        bool                                                 canInject = true,
+        std::optional<std::chrono::steady_clock::time_point> deadline  = std::nullopt
+    );
+    void pumpOnGameThread(
+        bool                                                 canInject = true,
+        std::optional<std::chrono::steady_clock::time_point> deadline  = std::nullopt
+    );
     void dispatchInjectBatch(game::WorldGuard guard, bool canInject = true);
     void dispatchInjectBatch(bool canInject = true);
     bool drain(float dtSeconds = 0.05f, bool canInject = true);
@@ -205,7 +213,7 @@ private:
         bool          isConfiguration{false};
     };
 
-    void dispatchBatch(game::WorldGuard guard, bool canInject, bool direct);
+    bool dispatchBatch(game::WorldGuard guard, bool canInject, bool direct);
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void queueSubChunkRequest(std::string const& rawReq);

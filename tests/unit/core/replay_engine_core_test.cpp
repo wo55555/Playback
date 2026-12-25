@@ -1,5 +1,6 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
@@ -3767,6 +3768,106 @@ TEST(PacketStreamerTest, SuppressesOverriddenUpdateBlockPacket) {
     EXPECT_TRUE(streamer.isPacketTicketCompleted(*t1));
     EXPECT_TRUE(streamer.isPacketTicketCompleted(*t2));
     EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{passthroughPkt});
+}
+
+TEST(PacketStreamerTest, PumpOnGameThreadDrainsMultipleBatchesUnderDeadlineAndHonorsExpiry) {
+    ReplayTestContext gameTest;
+    PacketStreamer    streamer(gameTest.ctx);
+    auto const        guard = game::client::sessionState(gameTest.ctx).guard;
+    auto const        proto = game::system::protocolVersion(gameTest.ctx);
+
+    auto encodeBlock = [proto](int32_t x) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        if (proto >= kSignedUpdateBlockYProtocolVersion) {
+            buf.writeVarInt(64);
+        } else {
+            buf.writeUnsignedVarInt(64u);
+        }
+        buf.writeVarInt(0);
+        buf.writeUnsignedVarInt(55u);
+        buf.writeUnsignedVarInt(3u);
+        buf.writeUnsignedVarInt(0u);
+        return std::string(buf.view());
+    };
+
+    std::size_t const total = PacketStreamer::kDefaultMaxNormalBatch * 2u + 5u;
+    streamer.beginExternalStream();
+    for (std::size_t i = 0; i < total; ++i) {
+        ASSERT_TRUE(streamer.enqueueTrackedPacket(PacketIds::UpdateBlock, encodeBlock(static_cast<int32_t>(i))));
+    }
+
+    auto const expired = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    streamer.pumpOnGameThread(guard, true, expired);
+    EXPECT_EQ(streamer.pendingNormalCount(), total);
+    EXPECT_EQ(streamer.injectedOkCount(), 0u);
+
+    // Without a deadline, a single call still drains at most one batch.
+    streamer.pumpOnGameThread(guard, true);
+    EXPECT_EQ(streamer.pendingNormalCount(), total - PacketStreamer::kDefaultMaxNormalBatch);
+    EXPECT_EQ(streamer.injectedOkCount(), PacketStreamer::kDefaultMaxNormalBatch);
+
+    auto const future = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    streamer.pumpOnGameThread(guard, true, future);
+    EXPECT_EQ(streamer.pendingNormalCount(), 0u);
+    EXPECT_EQ(streamer.injectedOkCount(), total);
+}
+
+TEST(ChunkInjectionQueueTest, InteractiveSeekDeadlineUncapsDrainAndRespectsExpiry) {
+    auto makeBatch = [](int count) {
+        std::vector<ChunkPacket> packets;
+        packets.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(i));
+            packets.push_back({PacketIds::FullChunkData, encoded.levelChunkPayload});
+        }
+        return packets;
+    };
+
+    int                dispatched = 0;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk        = [](std::string_view) { return true; };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    constexpr int kCount = 40;
+
+    // Normal playback (no deadline, !exportSeek, !mBulk) still caps at 32 packets per drain.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeBatch(kCount), false));
+        dispatched = 0;
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+        EXPECT_EQ(dispatched, 32);
+        EXPECT_EQ(queue.pendingPacketCount(), static_cast<std::size_t>(kCount - 32));
+    }
+
+    // Already-expired deadline stops promptly without dispatching.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeBatch(kCount), false));
+        dispatched = 0;
+        EXPECT_EQ(queue.drain(kNowNs, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+        EXPECT_EQ(dispatched, 0);
+        EXPECT_EQ(queue.pendingPacketCount(), static_cast<std::size_t>(kCount));
+    }
+
+    // Interactive seek with a future deadline drains all > 32 packets in a single call.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeBatch(kCount), false));
+        dispatched = 0;
+        auto const futureNs = kNowNs + 5'000'000'000LL;
+        EXPECT_EQ(queue.drain(futureNs, false, kNowNs, hooks), ChunkDrainStatus::Completed);
+        EXPECT_EQ(dispatched, kCount);
+        EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    }
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {

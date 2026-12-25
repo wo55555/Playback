@@ -2236,7 +2236,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             {
                 std::lock_guard lock(c.mutex);
                 if (auto* editor = c.editorContext) {
-                    allowFreeCamThirdPerson = editor->snapshot().allowFreeCamThirdPerson;
+                    allowFreeCamThirdPerson = editor->allowFreeCamThirdPerson();
                 }
             }
             int const baselinePerspective =

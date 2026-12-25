@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 namespace playback::core::replay {
@@ -314,7 +315,8 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
         for (auto const& [column, since] : mWaitingSince) {
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) return fail();
         }
-        size_t budget = exportSeek || mBulk ? 256 : 32;
+        size_t budget = (exportSeek || mBulk) ? 256u
+                                              : (deadline.has_value() ? std::numeric_limits<size_t>::max() : 32u);
         while (!mPackets.empty() && budget && !expired()) {
             bool const sub = mPackets.front().data.packetId == Id::SubChunkPacket;
             if (sub) {

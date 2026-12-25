@@ -386,7 +386,7 @@ ChunkDrainStatus WorldDriver::drainPendingInjection(std::optional<WorldSync::Tim
     if (!hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) return ChunkDrainStatus::Idle;
     bool const hadWork = mStreamer.hasPendingWork() || !mPendingPersistentOps.empty();
     mStreamer.tickSubChunkWaves(0.0f);
-    mStreamer.pumpOnGameThread(activeGuard());
+    mStreamer.pumpOnGameThread(activeGuard(), true, deadline);
     auto status = ChunkDrainStatus::Idle;
     if (!mChunks.isSettled()) {
         auto guard = activeGuard();
