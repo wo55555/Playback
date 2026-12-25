@@ -23,6 +23,9 @@ struct KeyRouteContext {
     bool forceUi{false};
     bool isEditorOwnedEscape{false};
     bool allowPassthroughKeys{false};
+    bool editorConsumesEscape{false};
+    bool blockNativePause{false};
+    bool nativeMenuOpen{false};
 };
 
 struct KeyRouteOutcome {

@@ -1,6 +1,7 @@
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/core/ui/InputModeTracker.h"
@@ -61,6 +62,7 @@ std::atomic_bool        gInstalled{};
 std::atomic_bool        gReplayUiActive{};
 std::atomic_bool        gInputActive{};
 std::atomic_bool        gBlockGameMouseInput{};
+std::atomic_bool        gNativeMenuOpen{};
 std::atomic<bool>       gThirdPersonOrbitMode{false};
 std::atomic_bool        gPopupOpen{};
 std::atomic_bool        gFocusKnown{};
@@ -603,6 +605,7 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
     ActiveCallback callback;
     bool const     exportActive = exporting::isExportActivityActive();
     if (!replayUiOwnsMouse() && !exportActive) return;
+    if (gNativeMenuOpen.load(std::memory_order_acquire) && !exportActive) return;
 
     char const action         = event.actionButtonId();
     bool const blockGameInput = exportActive || gBlockGameMouseInput.load(std::memory_order_acquire);
@@ -670,6 +673,7 @@ void handleKeyInput(ll::event::KeyInputEvent& event) {
     ActiveCallback callback;
     bool const     exportActive = exporting::isExportActivityActive();
     if (!replayUiOwnsMouse() && !exportActive) return;
+    if (gNativeMenuOpen.load(std::memory_order_acquire) && !exportActive) return;
 
     if (event.isDown()) {
         core::ui::globalInputModeTracker().onKeyboardKey(monotonicNowMs());
@@ -778,8 +782,22 @@ bool hookReplayMouse(bool enable) {
     }
     if (grabHookInstalled && ReplayMouseGrabHook::unhook()) grabHookInstalled = false;
     if (grabHookInstalled) playback::log::error(game::activeContext(), "Failed to remove ReplayMouseGrabHook (ClientInstance::grabMouse)");
+    gNativeMenuOpen.store(false, std::memory_order_release);
     input::resetInputState();
     return cursorRemoved && drained && !grabHookInstalled;
+}
+
+// Defined here until hoisted to WindowsReplayMouseHook.h (header outside this edit scope).
+void setReplayNativeMenuOpen(bool open) {
+    bool const changed = gNativeMenuOpen.exchange(open, std::memory_order_acq_rel) != open;
+    if (open && changed) {
+        gCaptureRequested.store(false, std::memory_order_release);
+        gReleaseRequested.store(true, std::memory_order_release);
+        gLeftMouseDown.store(false, std::memory_order_release);
+        setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
+        setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+        clearQueuedEvents();
+    }
 }
 
 void setReplayMouseInputActive(bool active) {
@@ -961,9 +979,16 @@ void updateReplayMouseOwnership(ClientInstance& client) {
     bool const touchMode =
         core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
     bool const grabbedBefore = client.getMouseGrabbed();
+    bool const inputActive   = replayUiOwnsMouse();
+    bool const clientMenuOpen = owner == MouseOwner::GameCaptured && !client.isInWorldAndNotShowingAnyMenuScreens()
+                             && !core::replay::isReplayPoppableScreen(client.getTopScreenName());
+    bool const nativeMenuOpen = gNativeMenuOpen.load(std::memory_order_acquire) || clientMenuOpen;
+    if (!inputActive && nativeMenuOpen && owner == MouseOwner::GameCaptured && grabbedBefore) {
+        client.releaseMouse();
+    }
 
     core::ui::MouseOwnershipInputs const inputs{
-        .inputActive            = replayUiOwnsMouse(),
+        .inputActive            = inputActive,
         .exportActive           = exporting::isExportActivityActive(),
         .focused                = focused,
         .touchMode              = touchMode,
@@ -978,6 +1003,7 @@ void updateReplayMouseOwnership(ClientInstance& client) {
             gCaptureRequestX.load(std::memory_order_relaxed),
             gCaptureRequestY.load(std::memory_order_relaxed)
         ),
+        .nativeMenuOpen = nativeMenuOpen,
     };
 
     auto const decision = core::ui::evaluateMouseOwnership(owner, inputs);

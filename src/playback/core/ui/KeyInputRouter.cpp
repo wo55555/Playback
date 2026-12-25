@@ -31,16 +31,48 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
         mPhysicalPressedKeys.erase(keyCode);
     }
 
-    if (ctx.isEditorOwnedEscape && ctx.uiVisible) {
+    if (ctx.isEditorOwnedEscape) {
         if (gameOwned) {
-            if (down) {
+            if (!down) {
+                mGamePressedKeys.erase(keyCode);
+                return {true, false};
+            }
+            if (ctx.uiKeyboardCaptured || ctx.editorConsumesEscape || ctx.blockNativePause) {
                 return {false, false};
             }
-            mGamePressedKeys.erase(keyCode);
             return {true, false};
         }
-        enqueueUiEvent(keyCode, down, unicodeChar);
-        return {false, true};
+        if (uiOwned) {
+            if (!down) {
+                enqueueUiEvent(keyCode, false, 0u);
+                return {false, true};
+            }
+            if (ctx.uiKeyboardCaptured || ctx.editorConsumesEscape) {
+                enqueueUiEvent(keyCode, true, unicodeChar);
+                return {false, true};
+            }
+            return {false, false};
+        }
+        if (ctx.uiKeyboardCaptured || ctx.editorConsumesEscape) {
+            enqueueUiEvent(keyCode, down, unicodeChar);
+            return {false, true};
+        }
+        if (ctx.blockNativePause) {
+            return {false, false};
+        }
+        if (ctx.nativeMenuOpen) {
+            if (down) {
+                mGamePressedKeys.insert(keyCode);
+            }
+            return {true, false};
+        }
+        if (down && ctx.uiVisible) {
+            releaseEditorKeys();
+        }
+        if (down) {
+            mGamePressedKeys.insert(keyCode);
+        }
+        return {true, false};
     }
 
     if (!down) {

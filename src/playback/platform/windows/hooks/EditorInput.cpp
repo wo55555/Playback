@@ -6,6 +6,7 @@
 #include "mc/deps/input/Keyboard.h"
 
 #include <Windows.h>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -15,6 +16,9 @@ namespace {
 
 std::mutex               gKeyMutex;
 core::ui::KeyInputRouter gKeyRouter;
+std::atomic<bool>        gEditorConsumesEscape{false};
+std::atomic<bool>        gBlockNativePause{false};
+std::atomic<bool>        gNativeMenuOpen{false};
 
 unsigned textCharacter(uint32_t keyCode, bool shift, bool capsLock) {
     if (keyCode >= Keyboard::Key0 && keyCode <= Keyboard::Key9) {
@@ -181,10 +185,15 @@ ImGuiKey vkToImGuiMod(uint32_t vk) {
     }
 }
 
-// Escape must never reach the game while the editor is up, or MCBE opens its own pause menu.
+// Escape routing follows core::ui::KeyInputRouter's priority stack.
 bool isEditorOwnedEscape(uint32_t keyCode) { return keyCode == Keyboard::Escape; }
 
 } // namespace
+
+// Defined here until hoisted to playback/editor/input/EditorInput.h (shared header outside this edit scope).
+void setEditorConsumesEscape(bool consumes) { gEditorConsumesEscape.store(consumes, std::memory_order_release); }
+void setBlockNativePause(bool block) { gBlockNativePause.store(block, std::memory_order_release); }
+void setNativeMenuOpen(bool open) { gNativeMenuOpen.store(open, std::memory_order_release); }
 
 void syncFrame() {
     auto const frame = []() {
@@ -223,11 +232,14 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
                               : 0u;
 
     core::ui::KeyRouteContext const ctx{
-        .uiVisible           = isUiVisible(),
-        .gameInputCaptured   = isGameInputCaptured(),
-        .uiKeyboardCaptured  = isUiKeyboardCaptured(),
-        .forceUi             = forceUi,
-        .isEditorOwnedEscape = isEditorOwnedEscape(keyCode),
+        .uiVisible            = isUiVisible(),
+        .gameInputCaptured    = isGameInputCaptured(),
+        .uiKeyboardCaptured   = isUiKeyboardCaptured(),
+        .forceUi              = forceUi,
+        .isEditorOwnedEscape  = isEditorOwnedEscape(keyCode),
+        .editorConsumesEscape = gEditorConsumesEscape.load(std::memory_order_acquire),
+        .blockNativePause     = gBlockNativePause.load(std::memory_order_acquire),
+        .nativeMenuOpen       = gNativeMenuOpen.load(std::memory_order_acquire),
     };
     return gKeyRouter.routeKey(keyCode, down, character, ctx).deliverToGame;
 }
@@ -252,6 +264,9 @@ void releaseKeysForFocusLoss() {
 void resetInputState() {
     std::scoped_lock lock(gKeyMutex);
     detail::resetVisibilityAtomics();
+    gEditorConsumesEscape.store(false, std::memory_order_release);
+    gBlockNativePause.store(false, std::memory_order_release);
+    gNativeMenuOpen.store(false, std::memory_order_release);
     gKeyRouter.reset();
 }
 

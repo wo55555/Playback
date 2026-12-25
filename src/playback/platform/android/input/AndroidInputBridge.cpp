@@ -234,6 +234,10 @@ bool gameActivityMotionEventFromJavaDetour(
 
 thread_local int gInputDepth{};
 
+std::atomic<bool> gEditorConsumesEscape{false};
+std::atomic<bool> gBlockNativePause{false};
+std::atomic<bool> gNativeMenuOpen{false};
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 std::atomic<bool> gReplayUiActive{false};
 std::atomic<bool> gMouseInputActive{false};
@@ -393,6 +397,9 @@ bool AndroidInputBridge::uninstallLocked() {
     }
     mOverlayConsumeAll.store(false, std::memory_order_release);
     mUiVisible.store(false, std::memory_order_release);
+    gEditorConsumesEscape.store(false, std::memory_order_release);
+    gBlockNativePause.store(false, std::memory_order_release);
+    gNativeMenuOpen.store(false, std::memory_order_release);
 
     auto&            hooks    = *mHookOwner;
     auto const       deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
@@ -903,6 +910,12 @@ void AndroidInputBridge::enqueueKey(int keyCode, uint32_t unicodeChar, bool down
     (void)mKeyRouter.routeKey(static_cast<uint32_t>(keyCode), down, unicodeChar, ctx);
 }
 
+void setKeyRouteFlags(bool editorConsumesEscape, bool blockNativePause, bool nativeMenuOpen) noexcept {
+    gEditorConsumesEscape.store(editorConsumesEscape, std::memory_order_release);
+    gBlockNativePause.store(blockNativePause, std::memory_order_release);
+    gNativeMenuOpen.store(nativeMenuOpen, std::memory_order_release);
+}
+
 bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t unicodeChar, bool forceUi) {
     bool const                consumeAll = mOverlayConsumeAll.load(std::memory_order_acquire);
     core::ui::KeyRouteContext ctx{};
@@ -911,6 +924,9 @@ bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t uni
     ctx.uiVisible            = consumeAll || mUiVisible.load(std::memory_order_acquire);
     ctx.isEditorOwnedEscape =
         (keyCode == static_cast<uint32_t>(kKeyCodeEscape) || keyCode == static_cast<uint32_t>(kKeyCodeBack));
+    ctx.editorConsumesEscape = gEditorConsumesEscape.load(std::memory_order_acquire);
+    ctx.blockNativePause     = gBlockNativePause.load(std::memory_order_acquire);
+    ctx.nativeMenuOpen       = gNativeMenuOpen.load(std::memory_order_acquire);
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     ctx.uiVisible          = ctx.uiVisible || playback::editor::input::isUiVisible();
     ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();

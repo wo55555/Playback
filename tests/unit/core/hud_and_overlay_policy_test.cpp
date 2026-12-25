@@ -433,5 +433,49 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyComputesAndroidTransitionNativeEditAn
     EXPECT_TRUE(hidden.suppressPreview);
 }
 
+TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsToNativeMenuUnlessExportOverlayForced) {
+    OverlayFrameInputs pausedInputs{};
+    pausedInputs.allowUi             = true;
+    pausedInputs.browserVisible      = true;
+    pausedInputs.editorVisible       = true;
+    pausedInputs.recordDialogVisible = true;
+    pausedInputs.popupOpen           = true;
+    pausedInputs.modalOpen           = true;
+    pausedInputs.followThirdPersonOrbit = true;
+    pausedInputs.nativeMenuOpen      = true;
+
+    auto const paused = evaluateOverlayFramePolicy(pausedInputs);
+    EXPECT_TRUE(paused.nativeMenuYield);
+    EXPECT_FALSE(paused.browserOpen);
+    EXPECT_FALSE(paused.editorOpen);
+    EXPECT_FALSE(paused.recordDialog);
+    EXPECT_FALSE(paused.exportOverlay);
+    EXPECT_FALSE(paused.uiActive);
+    EXPECT_FALSE(paused.cameraOverrideActive);
+    EXPECT_FALSE(paused.nativeEditControl);
+    EXPECT_FALSE(paused.suppressPreview);
+    EXPECT_FALSE(paused.consumeAllInput);
+    EXPECT_FALSE(paused.hideNativeTouchMovement);
+
+    OverlayFrameInputs unforcedExportPaused = pausedInputs;
+    unforcedExportPaused.exportActive       = true;
+    unforcedExportPaused.forceExportOverlay = false;
+    auto const exportYielded = evaluateOverlayFramePolicy(unforcedExportPaused);
+    EXPECT_TRUE(exportYielded.nativeMenuYield);
+    EXPECT_FALSE(exportYielded.exportOverlay);
+    EXPECT_FALSE(exportYielded.uiActive);
+    EXPECT_FALSE(exportYielded.consumeAllInput);
+    EXPECT_TRUE(exportYielded.cameraOverrideActive);
+
+    OverlayFrameInputs forcedExportPaused = unforcedExportPaused;
+    forcedExportPaused.forceExportOverlay = true;
+    auto const exportKept = evaluateOverlayFramePolicy(forcedExportPaused);
+    EXPECT_FALSE(exportKept.nativeMenuYield);
+    EXPECT_TRUE(exportKept.exportOverlay);
+    EXPECT_TRUE(exportKept.uiActive);
+    EXPECT_TRUE(exportKept.consumeAllInput);
+    EXPECT_TRUE(exportKept.cameraOverrideActive);
+}
+
 } // namespace
 } // namespace playback::core::ui

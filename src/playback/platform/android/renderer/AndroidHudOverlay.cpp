@@ -11,6 +11,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/AndroidJniBridge.h"
+#include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
@@ -56,6 +57,7 @@ struct OverlaySurfaces {
     bool expandedSheetOpen{};
 };
 OverlaySurfaces renderedSurfaces;
+bool wasPauseScreenOpen = false;
 std::vector<Action> pending;
 
 void submit(Action action) {
@@ -360,10 +362,14 @@ NativeUiCallbacks makeHudCallbacks() {
 }
 
 void resetHudOverlay() {
-    std::lock_guard lock(hudMutex);
-    pending.clear();
-    published = {};
-    renderedSurfaces = {};
+    {
+        std::lock_guard lock(hudMutex);
+        pending.clear();
+        published = {};
+        renderedSurfaces = {};
+        wasPauseScreenOpen = false;
+    }
+    setKeyRouteFlags(false, false, false);
     visuals::setReplayHudContextActive(false);
 }
 
@@ -442,6 +448,22 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     if (replayer) frame.banner = replayer->replayWorldStatusBanner();
     else if (simulation.isolated && !simulation.joined)
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
+    auto& runtime = AndroidGameRuntime::instance();
+    auto const topScreen = runtime.currentTopScreen();
+    bool const nonHudGameScreen = session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
+    bool const replayScreenPreview =
+        frame.screenPreview && core::replay::isReplayPoppableScreen(topScreen);
+    bool const nativeMenuOpen = replay && nonHudGameScreen && !replayScreenPreview && !frame.dialogVisible;
+    bool const pauseScreenOpen = replay && session.inWorld && topScreen == "pause_screen";
+    bool pauseEdge = false;
+    {
+        std::lock_guard lock(hudMutex);
+        pauseEdge = pauseScreenOpen && !wasPauseScreenOpen && !exportingNow;
+        wasPauseScreenOpen = pauseScreenOpen;
+    }
+    if (pauseEdge && replayer && !replayer->isPaused()) {
+        (void)replayer->setPaused(true);
+    }
     auto const snap = binding->editorContext.snapshot();
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
     auto const decision = core::ui::evaluateOverlayFramePolicy({
@@ -450,13 +472,18 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .browserVisible      = snap.browser.visible,
         .editorVisible       = editorVisible,
         .exportActive        = exportingNow,
+        .forceExportOverlay  = exportingNow,
         .recordDialogVisible = frame.dialogVisible,
         .modalOpen           = surfaces.modalOpen,
         .expandedSheetOpen   = surfaces.expandedSheetOpen,
         .previewCameraActive = !snap.paused && !snap.previewFreeView && snap.timelinePreviewActive,
         .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
+        .nativeMenuOpen      = nativeMenuOpen,
     });
     frame.consumeAllInput = decision.consumeAllInput;
+    bool const editorConsumesEscape =
+        !nativeMenuOpen && (surfaces.modalOpen || frame.dialogVisible || decision.browserOpen);
+    setKeyRouteFlags(editorConsumesEscape, exportingNow, nativeMenuOpen);
     static bool                              packPresent = false;
     static bool                              checkedPackOnce = false;
     static bool                              packCheckWasInWorld = false;
@@ -481,7 +508,6 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
             );
         }
     }
-    auto& runtime = AndroidGameRuntime::instance();
     bool const pauseUiMissing = runtime.isPauseUiMissingAfterOpen();
     if (pauseUiMissing && !loggedPauseUiMissing.exchange(true, std::memory_order_acq_rel)) {
         playback::log::warn(

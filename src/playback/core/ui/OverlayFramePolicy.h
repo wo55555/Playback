@@ -18,6 +18,7 @@ struct OverlayFrameInputs {
     bool expandedSheetOpen{false};
     bool previewCameraActive{false};
     bool followActive{false};
+    bool nativeMenuOpen{false};
 };
 
 struct OverlayFrameDecision {
@@ -31,21 +32,25 @@ struct OverlayFrameDecision {
     bool suppressPreview{false};
     bool consumeAllInput{false};
     bool hideNativeTouchMovement{false};
+    bool nativeMenuYield{false};
 };
 
 [[nodiscard]] constexpr OverlayFrameDecision evaluateOverlayFramePolicy(OverlayFrameInputs const& in) noexcept {
-    bool const           surfacesAllowed = in.allowUi && !in.transitioning;
+    bool const           nativeMenuYield = in.nativeMenuOpen && !in.forceExportOverlay;
+    bool const           surfacesAllowed = in.allowUi && !in.transitioning && !nativeMenuYield;
     OverlayFrameDecision d{};
-    d.browserOpen   = surfacesAllowed && in.browserVisible;
-    d.editorOpen    = surfacesAllowed && in.editorVisible;
-    d.exportOverlay = in.allowUi && in.exportActive;
-    d.recordDialog  = surfacesAllowed && in.recordDialogVisible;
-    d.uiActive      = d.browserOpen || d.editorOpen || d.recordDialog || (in.forceExportOverlay && d.exportOverlay);
+    d.nativeMenuYield = nativeMenuYield;
+    d.browserOpen     = surfacesAllowed && in.browserVisible;
+    d.editorOpen      = surfacesAllowed && in.editorVisible;
+    d.exportOverlay   = in.allowUi && in.exportActive && !nativeMenuYield;
+    d.recordDialog    = surfacesAllowed && in.recordDialogVisible;
+    d.uiActive        = d.browserOpen || d.editorOpen || d.recordDialog || (in.forceExportOverlay && d.exportOverlay);
     d.cameraOverrideActive = d.editorOpen || in.exportActive;
     d.nativeEditControl    = d.editorOpen && !in.exportActive && !d.browserOpen && !d.recordDialog;
     d.suppressPreview      = d.nativeEditControl && !in.autoPreviewEnabled;
     d.consumeAllInput =
-        d.browserOpen || d.recordDialog || d.exportOverlay || in.popupOpen || in.modalOpen || in.followThirdPersonOrbit;
+        d.browserOpen || d.recordDialog || d.exportOverlay
+        || (!nativeMenuYield && (in.popupOpen || in.modalOpen || in.followThirdPersonOrbit));
     d.hideNativeTouchMovement = in.exportActive || d.browserOpen || d.recordDialog
         || (d.editorOpen && (in.modalOpen || in.popupOpen || in.expandedSheetOpen || in.previewCameraActive || in.followActive));
     return d;

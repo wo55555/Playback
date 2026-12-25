@@ -11,7 +11,9 @@
 #include "playback/editor/EditorRuntimeHost.h"
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/platform/windows/mc/Context.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
@@ -50,6 +52,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace playback::editor::input {
+// Defined in EditorInput.cpp until hoisted to playback/editor/input/EditorInput.h.
+void setEditorConsumesEscape(bool consumes);
+void setBlockNativePause(bool block);
+void setNativeMenuOpen(bool open);
+} // namespace playback::editor::input
 
 namespace playback::editor::graphics {
 using namespace playback::state;
@@ -359,6 +368,7 @@ struct ImGuiRenderer::Impl {
     ui::EditorRootView* editorRoot{};
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
     bool                                 recordDialogActive{};
+    bool                                 wasPauseScreenOpen{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -555,8 +565,10 @@ struct ImGuiRenderer::Impl {
                 setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
             }
             setReplayThirdPersonOrbitMode(!exportActive && editorVm->uiState().thirdPersonOrbitModeActive);
+            input::setEditorConsumesEscape(!exportActive && editorRoot->consumesEscape());
         } else {
             setReplayThirdPersonOrbitMode(false);
+            input::setEditorConsumesEscape(false);
         }
     }
 
@@ -1678,26 +1690,55 @@ bool ImGuiRenderer::renderInternal(
     mShutdownComplete.store(false, std::memory_order_release);
     if (p.exportSurface.retiring && !p.destroyExportSurface()) return false;
 
-    auto const                   state = p.editorContext ? p.editorContext->snapshot() : EditorState{};
+    auto const state               = p.editorContext ? p.editorContext->snapshot() : EditorState{};
+    bool const exportActive        = exporting::isExportActive(state.exportStatus.state);
+    bool const recordDialogVisible = p.recordingVm && p.recordingVm->isDialogVisible();
+    bool       nativeMenuOpen      = false;
+    if (allowUi) {
+        auto const session = game::client::sessionState(game::activeContext());
+        bool const pauseScreenOpen =
+            state.editorVisible && session.inWorld && session.screenName == "pause_screen";
+        nativeMenuOpen = session.inWorld && !state.browser.visible && !recordDialogVisible && session.screenOpen
+                      && !session.screenName.empty() && session.screenName != "hud_screen"
+                      && !(session.replayPreview && core::replay::isReplayPoppableScreen(session.screenName));
+        if (pauseScreenOpen && !p.wasPauseScreenOpen && !exportActive && !state.paused && p.editorContext) {
+            EditorAction pauseAction{};
+            pauseAction.type  = EditorActionType::SetPaused;
+            pauseAction.value = true;
+            p.editorContext->submit(std::move(pauseAction));
+        }
+        p.wasPauseScreenOpen = pauseScreenOpen;
+    }
     core::ui::OverlayFrameInputs frameInputs{};
     frameInputs.allowUi             = allowUi && p.editorContext;
     frameInputs.transitioning       = false;
     frameInputs.browserVisible      = state.browser.visible;
     frameInputs.editorVisible       = state.editorVisible;
-    frameInputs.exportActive        = exporting::isExportActive(state.exportStatus.state);
+    frameInputs.exportActive        = exportActive;
     frameInputs.forceExportOverlay  = forceExportOverlay;
-    frameInputs.recordDialogVisible = p.recordingVm && p.recordingVm->isDialogVisible();
+    frameInputs.recordDialogVisible = recordDialogVisible;
+    frameInputs.nativeMenuOpen      = nativeMenuOpen;
     auto const frameDecision        = core::ui::evaluateOverlayFramePolicy(frameInputs);
     bool const browserOpen          = frameDecision.browserOpen;
     bool const exportOverlay        = frameDecision.exportOverlay;
     bool const recordDialog         = frameDecision.recordDialog;
     bool const uiActive             = frameDecision.uiActive;
+    bool const nativeMenuYield      = frameDecision.nativeMenuYield;
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
         p.recordDialogActive = recordDialog;
+        input::setBlockNativePause(exportActive);
+        input::setNativeMenuOpen(nativeMenuYield);
+        setReplayNativeMenuOpen(nativeMenuYield);
+        if (nativeMenuYield) {
+            input::setEditorConsumesEscape(false);
+            setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
+            setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+        }
         if (!uiActive) {
             setReplayUIActive(false);
             setReplayThirdPersonOrbitMode(false);
+            if (!nativeMenuYield) input::setEditorConsumesEscape(false);
         }
         if ((!forceExportOverlay || !exportOverlay) && !p.resetExportSurface()) return false;
     }
@@ -1716,7 +1757,8 @@ bool ImGuiRenderer::renderInternal(
     bool const sceneReady = !exporting::isOfflineRenderActivityActive() || exporting::isOfflineRenderSceneSubmitted();
     bool const captureActive = allowFrameCapture && sceneReady && p.frameTap.hasArmedCapture();
     if (!uiActive && !captureActive && !forceExportOverlay) {
-        if (allowUi) {
+        // Keep the backend warm while yielding to a native menu so closing it resumes without flicker.
+        if (allowUi && !nativeMenuYield) {
             // A submitted one-shot capture needs no render pass, but the backend must outlive its collection.
             auto const tap = p.frameTap.status({});
             bool const tapBusy =

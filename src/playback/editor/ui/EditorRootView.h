@@ -55,6 +55,8 @@ public:
 
     void setCameraProviders(CameraProviders providers);
 
+    [[nodiscard]] bool consumesEscape() const noexcept { return mConsumesEscape; }
+
     void draw(state::editor::EditorViewModel& vm);
 
 private:
@@ -63,7 +65,6 @@ private:
     void resetExportClock();
     void consumePendingRequests(state::editor::EditorUiState const& ui, bool exportActive);
     void drawExportModal(EditorFrameContext const& ctx);
-    void updateExitHold(EditorFrameContext const& ctx, bool escapeConsumedByUi);
     void updateFollowExitTap(EditorFrameContext const& ctx);
     void handleKeyboardShortcuts(EditorFrameContext const& ctx);
 
@@ -89,10 +90,8 @@ private:
     bool                        mExportModeWasActive{false};
 
     bool            mFollowExitTapArmed{false};
-    bool            mExitHoldBlocked{false};
-    float           mExitHoldSeconds{0.0f};
-    double          mLastTouchBackTimeSec{-10.0};
     bool            mEscapeConsumedByPopup{false};
+    bool            mConsumesEscape{false};
     std::uint64_t   mLastFocusSeq{0};
     std::uint64_t   mLastExportPresetSeq{0};
     std::string     mLastActiveReplayPath;

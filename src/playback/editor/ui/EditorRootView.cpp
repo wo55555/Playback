@@ -31,9 +31,6 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-constexpr float kExitHoldDuration      = 0.8f;
-constexpr float kExitHoldFeedbackDelay = 0.12f;
-
 thread_local EditorRootView const* gCapturedView = nullptr;
 
 struct PreviewTouchTakeover {
@@ -125,10 +122,8 @@ void EditorRootView::resetVisualState() {
     resetExportClock();
     mExportModeWasActive   = false;
     mFollowExitTapArmed    = false;
-    mExitHoldBlocked       = false;
-    mExitHoldSeconds       = 0.0f;
-    mLastTouchBackTimeSec  = -10.0;
     mEscapeConsumedByPopup = false;
+    mConsumesEscape        = false;
     mShellOverlayRect      = {};
     mLastFocusSeq          = 0;
     mLastExportPresetSeq   = 0;
@@ -237,6 +232,7 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
             vm.dispatch(state::editor::actions::ClearToast{});
         }
         mExportModeWasActive = false;
+        mConsumesEscape      = false;
         mLastActiveReplayPath.clear();
         return;
     }
@@ -512,16 +508,17 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         vm.dispatch(state::editor::actions::DismissError{});
     });
 
-    if (!uiMetrics.isTouch()) {
-        updateExitHold(ctx, escapeConsumedByUi);
-    } else {
-        mExitHoldSeconds = 0.0f;
-        mExitHoldBlocked = false;
-    }
     if (!exportActive) {
         handleKeyboardShortcuts(ctx);
         updateFollowExitTap(ctx);
     }
+    bool const postDrawPopupOrText =
+        ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const substateConsumesEscape =
+        vm.uiState().activeModal != state::editor::EditorModal::None || vm.uiState().tickInput.open
+        || vm.uiState().feedback.error.open || (usesDrawer && vm.uiState().inspectorDrawerOpen)
+        || (isCompact && vm.uiState().compactTimelineExpanded) || vm.uiState().viewportMaximized;
+    mConsumesEscape = !exportActive && domain.editorVisible && (postDrawPopupOrText || substateConsumesEscape);
     // Submit last so a transport button or shortcut in this frame cannot undo the takeover.
     if (pauseForTouchTakeover) {
         state::EditorAction action{};
@@ -755,54 +752,6 @@ void EditorRootView::drawExportModal(EditorFrameContext const& ctx) {
     ImGui::End();
 }
 
-// `escapeConsumedByUi` is sampled before the panels draw: a press that closes a popup, leaves a text field or
-// restores the maximized viewport is already spent and must not also count towards leaving the editor.
-void EditorRootView::updateExitHold(EditorFrameContext const& ctx, bool escapeConsumedByUi) {
-    ImGuiIO const& io = ImGui::GetIO();
-    if (!ImGui::IsKeyDown(ImGuiKey_Escape)) {
-        mExitHoldSeconds = 0.0f;
-        mExitHoldBlocked = false;
-        return;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) mExitHoldBlocked = escapeConsumedByUi;
-    if (mExitHoldBlocked) {
-        mExitHoldSeconds = 0.0f;
-        return;
-    }
-
-    float const previous  = mExitHoldSeconds;
-    mExitHoldSeconds     += io.DeltaTime;
-    if (previous < kExitHoldDuration && mExitHoldSeconds >= kExitHoldDuration) {
-        ctx.submitAction({state::EditorActionType::StopReplay});
-        return;
-    }
-    if (mExitHoldSeconds < kExitHoldFeedbackDelay) return;
-
-    float const  progress = std::clamp(mExitHoldSeconds / kExitHoldDuration, 0.0f, 1.0f);
-    auto const   label    = "playback.refactorEditor.menu.exitHoldPrompt"_tr();
-    float const  pad      = 10.0f * metrics::scale();
-    ImVec2 const textSize = ImGui::CalcTextSize(label.c_str());
-    ImVec2 const size{textSize.x + pad * 2.0f, textSize.y + pad * 2.0f};
-    ImVec2 const origin{
-        ImGui::GetMainViewport()->Pos.x + (ImGui::GetMainViewport()->Size.x - size.x) * 0.5f,
-        ImGui::GetMainViewport()->Pos.y + metrics::font() * 3.0f
-    };
-    float const barHeight = std::max(3.0f, 3.0f * metrics::scale());
-
-    auto* drawList = ImGui::GetForegroundDrawList();
-    drawList->AddRectFilled(origin, {origin.x + size.x, origin.y + size.y}, theme::kOverlayBg, size.y * 0.5f);
-    drawList->AddText({origin.x + pad, origin.y + pad}, theme::kText, label.c_str());
-    ImVec2 const barMin{origin.x + size.y * 0.5f, origin.y + size.y - barHeight - 3.0f};
-    float const  barWidth = size.x - size.y;
-    drawList->AddRectFilled(barMin, {barMin.x + barWidth, barMin.y + barHeight}, theme::kRangeTrack, barHeight * 0.5f);
-    drawList->AddRectFilled(
-        barMin,
-        {barMin.x + barWidth * progress, barMin.y + barHeight},
-        theme::kWarning,
-        barHeight * 0.5f
-    );
-}
-
 // A lone Shift tap leaves spectating, so Shift+click and Ctrl+Shift chords stay free.
 void EditorRootView::updateFollowExitTap(EditorFrameContext const& ctx) {
     ImGuiIO const& io        = ImGui::GetIO();
@@ -841,7 +790,7 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
     using input::EditorKeybind;
     namespace actions = state::editor::actions;
 
-    // While the camera is being driven the game owns the keyboard; only the exit hold stays live.
+    // While the camera is being driven the game owns the keyboard.
     if (input::isGameInputCaptured()) return;
     if (ctx.ui.activeModal != state::editor::EditorModal::None || ctx.ui.tickInput.open) return;
 
@@ -857,34 +806,19 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
 
     if (!mEscapeConsumedByPopup && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         if (usesOverlayInspectorDrawer(ctx.layoutSolution.layoutClass) && ctx.ui.inspectorDrawerOpen) {
-            mLastTouchBackTimeSec = -10.0;
             ctx.dispatch(actions::SetInspectorDrawerOpen{false});
             return;
         }
         if (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact && ctx.ui.compactTimelineExpanded) {
-            mLastTouchBackTimeSec = -10.0;
             ctx.dispatch(actions::SetCompactTimelineExpanded{false});
             return;
         }
         if (ctx.ui.viewportMaximized) {
-            mLastTouchBackTimeSec = -10.0;
             ctx.dispatch(actions::SetViewportMaximized{false});
             return;
         }
         if (ctx.selection.hasSelection()) {
-            mLastTouchBackTimeSec = -10.0;
             ctx.selection.clear();
-            return;
-        }
-        if (ctx.uiMetrics.isTouch()) {
-            double const nowSec = ImGui::GetTime();
-            if (nowSec - mLastTouchBackTimeSec <= 2.0) {
-                mLastTouchBackTimeSec = -10.0;
-                ctx.submitAction({state::EditorActionType::StopReplay});
-            } else {
-                mLastTouchBackTimeSec = nowSec;
-                ctx.dispatch(actions::ShowToast{"editor.toast.back_again_to_exit"_tr()});
-            }
             return;
         }
     }

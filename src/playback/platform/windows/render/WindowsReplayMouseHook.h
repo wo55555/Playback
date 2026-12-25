@@ -13,4 +13,7 @@ void endReplayMouseFrame(void* window);
 // Runs on the client update thread after ClientInstance::$update.
 void updateReplayMouseOwnership(ClientInstance& client);
 
+// Marks whether a native game menu is open so replay input yields cleanly.
+void setReplayNativeMenuOpen(bool open);
+
 } // namespace playback::editor::graphics

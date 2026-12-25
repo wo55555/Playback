@@ -36,6 +36,16 @@ MouseOwnershipDecision evaluateMouseOwnership(MouseOwner current, MouseOwnership
         return out;
     }
 
+    if (in.nativeMenuOpen) {
+        out.nextOwner                = MouseOwner::UiReleased;
+        out.releaseMouse             = in.mouseGrabbed;
+        out.clearCaptureRequest      = true;
+        out.clearReleaseRequest      = true;
+        out.clearLeftMouseDown       = true;
+        out.requestReleaseTransition = (current == MouseOwner::GameCaptured);
+        return out;
+    }
+
     MouseOwner owner            = current;
     bool       effectiveGrabbed = in.mouseGrabbed;
     bool       leftMouseDown    = in.leftMouseDown;

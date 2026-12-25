@@ -146,4 +146,6 @@ private:
     bool                         mAltRightDown{false};
 };
 
+void setKeyRouteFlags(bool editorConsumesEscape, bool blockNativePause, bool nativeMenuOpen) noexcept;
+
 } // namespace playback::platform::android

@@ -115,8 +115,9 @@ TEST(InputRoutingTest, GameOwnedEscapeSuppressesRepeatAndReleasesToGameAfterUiOp
     EXPECT_FALSE(press.queuedForUi);
     EXPECT_TRUE(router.hasGamePressedKey(kKeyEscape));
 
-    ctx.uiVisible           = true;
-    ctx.isEditorOwnedEscape = true;
+    ctx.uiVisible            = true;
+    ctx.isEditorOwnedEscape  = true;
+    ctx.editorConsumesEscape = true;
     KeyRouteOutcome const repeat = router.routeKey(kKeyEscape, true, 0u, ctx);
     EXPECT_FALSE(repeat.deliverToGame);
     EXPECT_FALSE(repeat.queuedForUi);
@@ -138,9 +139,10 @@ TEST(InputRoutingTest, EditorOwnedEscapeRoutesToUiEvenWhenGameCaptured) {
     KeyInputRouter     router;
     constexpr uint32_t kKeyEscape = 0x1Bu;
     KeyRouteContext    ctx{};
-    ctx.uiVisible           = true;
-    ctx.gameInputCaptured   = true;
-    ctx.isEditorOwnedEscape = true;
+    ctx.uiVisible            = true;
+    ctx.gameInputCaptured    = true;
+    ctx.isEditorOwnedEscape  = true;
+    ctx.editorConsumesEscape = true;
 
     KeyRouteOutcome const downOutcome = router.routeKey(kKeyEscape, true, 0u, ctx);
     EXPECT_FALSE(downOutcome.deliverToGame);
@@ -159,6 +161,99 @@ TEST(InputRoutingTest, EditorOwnedEscapeRoutesToUiEvenWhenGameCaptured) {
     EXPECT_TRUE(frame.events[0].down);
     EXPECT_EQ(frame.events[1].keyCode, kKeyEscape);
     EXPECT_FALSE(frame.events[1].down);
+}
+
+TEST(InputRoutingTest, EscapePriorityStackHandlesTextPopupExportNativeMenuAndTopLevel) {
+    constexpr uint32_t kKeyEscape = 0x1Bu;
+    constexpr uint32_t kKeyW      = 0x57u;
+
+    // 1. Text capture consumes ESC even if blockNativePause is set.
+    {
+        KeyInputRouter  router;
+        KeyRouteContext ctx{};
+        ctx.uiVisible           = true;
+        ctx.isEditorOwnedEscape = true;
+        ctx.uiKeyboardCaptured  = true;
+        ctx.blockNativePause    = true;
+        auto const down         = router.routeKey(kKeyEscape, true, 0u, ctx);
+        EXPECT_FALSE(down.deliverToGame);
+        EXPECT_TRUE(down.queuedForUi);
+        auto const up = router.routeKey(kKeyEscape, false, 0u, ctx);
+        EXPECT_FALSE(up.deliverToGame);
+        EXPECT_TRUE(up.queuedForUi);
+    }
+
+    // 2. Modal/popup closes on down; repeat after closing does not leak to game, up stays UI-owned.
+    {
+        KeyInputRouter  router;
+        KeyRouteContext ctx{};
+        ctx.uiVisible            = true;
+        ctx.isEditorOwnedEscape  = true;
+        ctx.editorConsumesEscape = true;
+        auto const down          = router.routeKey(kKeyEscape, true, 0u, ctx);
+        EXPECT_FALSE(down.deliverToGame);
+        EXPECT_TRUE(down.queuedForUi);
+        ctx.editorConsumesEscape = false;
+        auto const repeat        = router.routeKey(kKeyEscape, true, 0u, ctx);
+        EXPECT_FALSE(repeat.deliverToGame);
+        EXPECT_FALSE(repeat.queuedForUi);
+        auto const up = router.routeKey(kKeyEscape, false, 0u, ctx);
+        EXPECT_FALSE(up.deliverToGame);
+        EXPECT_TRUE(up.queuedForUi);
+        EXPECT_FALSE(router.hasGamePressedKey(kKeyEscape));
+    }
+
+    // 3. Export blocks native pause menu by swallowing ESC.
+    {
+        KeyInputRouter  router;
+        KeyRouteContext ctx{};
+        ctx.uiVisible           = true;
+        ctx.isEditorOwnedEscape = true;
+        ctx.blockNativePause    = true;
+        auto const down         = router.routeKey(kKeyEscape, true, 0u, ctx);
+        EXPECT_FALSE(down.deliverToGame);
+        EXPECT_FALSE(down.queuedForUi);
+        auto const up = router.routeKey(kKeyEscape, false, 0u, ctx);
+        EXPECT_FALSE(up.deliverToGame);
+        EXPECT_FALSE(up.queuedForUi);
+    }
+
+    // 4. Native menu open passes ESC through to game to close it.
+    {
+        KeyInputRouter  router;
+        KeyRouteContext ctx{};
+        ctx.uiVisible           = false;
+        ctx.isEditorOwnedEscape = true;
+        ctx.nativeMenuOpen      = true;
+        auto const down         = router.routeKey(kKeyEscape, true, 0u, ctx);
+        EXPECT_TRUE(down.deliverToGame);
+        EXPECT_FALSE(down.queuedForUi);
+        EXPECT_TRUE(router.hasGamePressedKey(kKeyEscape));
+        auto const up = router.routeKey(kKeyEscape, false, 0u, ctx);
+        EXPECT_TRUE(up.deliverToGame);
+        EXPECT_FALSE(up.queuedForUi);
+        EXPECT_FALSE(router.hasGamePressedKey(kKeyEscape));
+    }
+
+    // 5. Clean top-level replay UI passes ESC through on first press and releases held editor keys.
+    {
+        KeyInputRouter  router;
+        KeyRouteContext uiCtx{.uiVisible = true};
+        EXPECT_TRUE(router.routeKey(kKeyW, true, 'w', uiCtx).queuedForUi);
+        auto const drained = router.takeFrame([](uint32_t) { return true; });
+        EXPECT_EQ(drained.events.size(), 1u);
+        EXPECT_TRUE(router.hasUiPressedKey(kKeyW));
+
+        KeyRouteContext escCtx{.uiVisible = true, .isEditorOwnedEscape = true};
+        auto const      down = router.routeKey(kKeyEscape, true, 0u, escCtx);
+        EXPECT_TRUE(down.deliverToGame);
+        EXPECT_FALSE(down.queuedForUi);
+        EXPECT_FALSE(router.hasUiPressedKey(kKeyW));
+        auto const afterEsc = router.takeFrame([](uint32_t) { return true; });
+        ASSERT_EQ(afterEsc.pendingReleases.size(), 1u);
+        EXPECT_EQ(afterEsc.pendingReleases[0], kKeyW);
+        EXPECT_TRUE(router.routeKey(kKeyEscape, false, 0u, escCtx).deliverToGame);
+    }
 }
 
 TEST(InputRoutingTest, VisibleEditorCanPassMovementKeysThroughUntilModalOpens) {
@@ -188,9 +283,11 @@ TEST(InputRoutingTest, PassthroughPreservesEscapeBackTextAndForcedUiOwnership) {
         EXPECT_TRUE(router.routeKey(key, false, 0u, ctx).queuedForUi);
     };
     ctx.isEditorOwnedEscape = true;
+    ctx.editorConsumesEscape = true;
     checkUi(0x1Bu);
     checkUi(4u);
     ctx.isEditorOwnedEscape = false;
+    ctx.editorConsumesEscape = false;
     ctx.uiKeyboardCaptured = true;
     checkUi('W');
     ctx.uiKeyboardCaptured = false;
@@ -357,6 +454,25 @@ TEST(InputRoutingTest, MouseOwnershipTransitionsAcrossCaptureReleaseExportAndTou
     EXPECT_TRUE(exportDecision.clearCaptureRequest);
     EXPECT_TRUE(exportDecision.clearReleaseRequest);
     EXPECT_TRUE(exportDecision.clearLeftMouseDown);
+
+    MouseOwnershipInputs nativeMenuBlocked          = captureIn;
+    nativeMenuBlocked.nativeMenuOpen                = true;
+    MouseOwnershipDecision const nativeMenuBlockDec = evaluateMouseOwnership(MouseOwner::UiReleased, nativeMenuBlocked);
+    EXPECT_EQ(nativeMenuBlockDec.nextOwner, MouseOwner::UiReleased);
+    EXPECT_FALSE(nativeMenuBlockDec.grabMouse);
+    EXPECT_FALSE(nativeMenuBlockDec.requestCaptureAttempt);
+    EXPECT_TRUE(nativeMenuBlockDec.clearCaptureRequest);
+    EXPECT_TRUE(nativeMenuBlockDec.clearLeftMouseDown);
+
+    MouseOwnershipInputs nativeMenuCaptured       = capturedBase;
+    nativeMenuCaptured.nativeMenuOpen             = true;
+    MouseOwnershipDecision const nativeMenuRelDec = evaluateMouseOwnership(MouseOwner::GameCaptured, nativeMenuCaptured);
+    EXPECT_EQ(nativeMenuRelDec.nextOwner, MouseOwner::UiReleased);
+    EXPECT_TRUE(nativeMenuRelDec.releaseMouse);
+    EXPECT_TRUE(nativeMenuRelDec.requestReleaseTransition);
+    EXPECT_TRUE(nativeMenuRelDec.clearCaptureRequest);
+    EXPECT_TRUE(nativeMenuRelDec.clearReleaseRequest);
+    EXPECT_TRUE(nativeMenuRelDec.clearLeftMouseDown);
 }
 
 TEST(InputRoutingTest, TouchPointerTrackerTracksPerPointerCaptureAndCancel) {

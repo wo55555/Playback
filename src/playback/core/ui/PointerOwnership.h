@@ -68,6 +68,7 @@ struct MouseOwnershipInputs {
     bool blockGameMouseInput{false};
     bool popupOpen{false};
     bool capturePointInViewport{false};
+    bool nativeMenuOpen{false};
 };
 
 struct MouseOwnershipDecision {
