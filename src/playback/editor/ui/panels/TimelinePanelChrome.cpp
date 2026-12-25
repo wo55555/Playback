@@ -2521,13 +2521,8 @@ void TimelinePanel::drawRangeBar(EditorFrameContext const& ctx, Layout const& la
     float const barHeight = layout.fullMax.y - barTop;
     if (barHeight <= 4.0f) return;
 
-    drawList->AddRectFilled({layout.fullMin.x, barTop}, {layout.fullMax.x, layout.fullMax.y}, theme::kBgHeader);
-    drawList->AddLine({layout.fullMin.x, barTop}, {layout.fullMax.x, barTop}, theme::kLine);
-    drawList->AddLine(
-        {layout.listLeft + layout.listWidth, barTop},
-        {layout.listLeft + layout.listWidth, layout.fullMax.y},
-        theme::kLine
-    );
+    drawList->AddRectFilled({layout.fullMin.x, barTop}, {layout.fullMax.x, layout.fullMax.y}, theme::kTimelineBg);
+    drawList->AddLine({layout.fullMin.x, barTop}, {layout.fullMax.x, barTop}, theme::kBorderSubtle);
 
     float const uiScale = metrics::scale();
     float const centreY = (barTop + 1.0f + layout.fullMax.y) * 0.5f;
@@ -2593,7 +2588,7 @@ void TimelinePanel::drawRangeBar(EditorFrameContext const& ctx, Layout const& la
     // Hollow rings: the panel colour fills the centre so the bar appears to pass behind them.
     auto const handle = [&](float centreX, float amount) {
         float const r = radius * (1.0f + 0.15f * amount);
-        drawList->AddCircleFilled({centreX, centreY}, r, theme::kBgHeader);
+        drawList->AddCircleFilled({centreX, centreY}, r, theme::kTimelineBg);
         drawList->AddCircle(
             {centreX, centreY},
             r - ring * 0.5f,

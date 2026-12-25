@@ -65,7 +65,8 @@ void drawClipTopSpecular(
 }
 
 void drawDiamondContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
-    float const  hr = radius + 2.0f;
+    if (alpha <= 0) return;
+    float const  hr = radius + 0.75f;
     ImVec2 const top{x, centerY - hr};
     ImVec2 const right{x + hr, centerY};
     ImVec2 const bottom{x, centerY + hr};
@@ -74,12 +75,14 @@ void drawDiamondContrastHalo(ImDrawList* drawList, float x, float centerY, float
 }
 
 void drawSquareContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
-    float const h = radius * 0.8f + 1.75f;
-    drawList->AddRectFilled({x - h, centerY - h}, {x + h, centerY + h}, IM_COL32(10, 12, 16, alpha), 1.5f);
+    if (alpha <= 0) return;
+    float const h = radius * 0.8f + 0.75f;
+    drawList->AddRectFilled({x - h, centerY - h}, {x + h, centerY + h}, IM_COL32(10, 12, 16, alpha), 0.75f);
 }
 
 void drawCircleContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
-    drawList->AddCircleFilled({x, centerY}, radius * 0.92f + 1.75f, IM_COL32(10, 12, 16, alpha));
+    if (alpha <= 0) return;
+    drawList->AddCircleFilled({x, centerY}, radius * 0.92f + 0.75f, IM_COL32(10, 12, 16, alpha));
 }
 
 using widgets::formatTick;
@@ -883,7 +886,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             bool const hold = key.interpolationType == state::editing::model::CameraInterpolationType::Hold;
 
             bool const  lit       = selected || inBox;
-            float const radius    = lit ? keyRadius + 1.0f : keyRadius;
+            float const radius    = lit ? keyRadius + 0.8f : keyRadius;
             ImU32 const modeColor = key.mode == Mode::FirstPerson ? theme::kKeyframeFirstPerson
                                   : key.mode == Mode::ThirdPerson ? theme::kKeyframeThirdPerson
                                                                   : theme::kKeyframe;
@@ -896,7 +899,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 fill    = theme::withAlpha(baseColor, 0x36);
                 outline = theme::withAlpha(baseColor, 0x8c);
             }
-            int const haloAlpha = (!inActiveClip && !lit) ? 85 : 170;
+            int const haloAlpha = (!inActiveClip && !lit) ? 35 : 65;
             if (key.mode == Mode::Interpolated) {
                 if (hold) {
                     drawSquareContrastHalo(drawList, x, keyCenterY, radius, haloAlpha);
@@ -1048,7 +1051,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     // Select.
     if (penPreviewTick.has_value()) {
         float const penX = scale.xAt(static_cast<float>(*penPreviewTick));
-        drawDiamondContrastHalo(drawList, penX, keyCenterY, keyRadius, 110);
+        drawDiamondContrastHalo(drawList, penX, keyCenterY, keyRadius, 45);
         drawKeyframeDiamond(
             drawList,
             penX,

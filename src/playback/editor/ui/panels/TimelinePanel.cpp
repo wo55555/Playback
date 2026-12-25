@@ -213,14 +213,29 @@ void drawKeyframeDiamond(ImDrawList* drawList, float x, float centerY, float rad
     ImVec2 const right{x + radius, centerY};
     ImVec2 const bottom{x, centerY + radius};
     ImVec2 const left{x - radius, centerY};
+    int const    alpha      = static_cast<int>((fill >> IM_COL32_A_SHIFT) & 0xff);
+    int const    sheenAlpha = (alpha * 0x4c) / 255;
     drawList->AddQuadFilled(top, right, bottom, left, fill);
-    drawList->AddQuad(top, right, bottom, left, outline, 1.5f);
+    if (sheenAlpha > 0 && radius >= 2.2f) {
+        drawList->AddTriangleFilled(top, {x, centerY}, left, IM_COL32(0xff, 0xff, 0xff, sheenAlpha));
+    }
+    drawList->AddQuad(top, right, bottom, left, outline, 1.0f);
 }
 
 void drawKeyframeSquare(ImDrawList* drawList, float x, float centerY, float radius, ImU32 fill, ImU32 outline) {
-    float const h = radius * 0.8f;
+    float const h          = radius * 0.8f;
+    int const   alpha      = static_cast<int>((fill >> IM_COL32_A_SHIFT) & 0xff);
+    int const   sheenAlpha = (alpha * 0x48) / 255;
     drawList->AddRectFilled({x - h, centerY - h}, {x + h, centerY + h}, fill);
-    drawList->AddRect({x - h, centerY - h}, {x + h, centerY + h}, outline, 0.0f, 0, 1.5f);
+    if (sheenAlpha > 0 && h >= 1.8f) {
+        drawList->AddTriangleFilled(
+            {x - h, centerY - h},
+            {x + h, centerY - h},
+            {x - h, centerY + h},
+            IM_COL32(0xff, 0xff, 0xff, sheenAlpha)
+        );
+    }
+    drawList->AddRect({x - h, centerY - h}, {x + h, centerY + h}, outline, 0.0f, 0, 1.0f);
 }
 
 void drawKeyframeCircle(
@@ -234,10 +249,18 @@ void drawKeyframeCircle(
     bool        thirdPersonCustom,
     bool        hold
 ) {
-    float const r     = radius * 0.92f;
-    int const   alpha = static_cast<int>((fill >> IM_COL32_A_SHIFT) & 0xff);
+    float const r          = radius * 0.92f;
+    int const   alpha      = static_cast<int>((fill >> IM_COL32_A_SHIFT) & 0xff);
+    int const   sheenAlpha = (alpha * 0x48) / 255;
     drawList->AddCircleFilled({x, centerY}, r, fill);
-    drawList->AddCircle({x, centerY}, r, outline, 0, 1.5f);
+    if (sheenAlpha > 0 && r >= 2.2f) {
+        drawList->AddCircleFilled(
+            {x - r * 0.28f, centerY - r * 0.28f},
+            r * 0.42f,
+            IM_COL32(0xff, 0xff, 0xff, sheenAlpha)
+        );
+    }
+    drawList->AddCircle({x, centerY}, r, outline, 0, 1.0f);
     if (thirdPerson) {
         drawList->AddCircleFilled({x, centerY}, r * 0.58f, IM_COL32(0x16, 0x18, 0x20, alpha));
         if (thirdPersonCustom) {

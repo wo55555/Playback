@@ -235,7 +235,7 @@ void                                     setActiveUiMetrics(core::ui::UiMetrics 
     return activeUiMetrics().isTouch() ? std::max(base, 10.0f * activeUiMetrics().dpiScale) : base;
 }
 [[nodiscard]] inline float trackSwatch() { return std::max(3.0f, 3.0f * scale()); }
-[[nodiscard]] inline float keyframeRadius() { return std::max(3.5f, font() * 0.31f); }
+[[nodiscard]] inline float keyframeRadius() { return std::max(3.0f, font() * 0.24f); }
 [[nodiscard]] inline float gutter() { return 6.0f * scale(); }
 [[nodiscard]] inline float control() {
     float const base = std::round(theme::kControlHeight * scale());

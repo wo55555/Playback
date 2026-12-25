@@ -1020,6 +1020,46 @@ void ExportPage::drawCoverageComparison(EditorFrameContext const& /*ctx*/, float
         return;
     }
 
+    if (!mPreflight.hasGap()) {
+        std::string const hintText = trExportOr("coverageComplete", "完整覆盖所选导出范围");
+        float const       padX     = compact ? 8.0f * scale : 10.0f * scale;
+        float const       padY     = compact ? 5.0f * scale : 6.0f * scale;
+        float const       dotR     = std::max(2.5f, 3.0f * scale);
+        float const       dotGap   = 6.0f * scale;
+        float const       textX    = cardPos.x + padX + dotR * 2.0f + dotGap;
+        float const       textMaxW = std::max(40.0f, cardPos.x + cardW - padX - textX);
+        ImVec2 const      textSz   = ImGui::CalcTextSize(hintText.c_str(), nullptr, false, textMaxW);
+        float const       badgeH   = std::max(lineH + padY * 2.0f, textSz.y + padY * 2.0f);
+        float const       rounding = 6.0f * scale;
+        dl->AddRectFilled(
+            cardPos,
+            {cardPos.x + cardW, cardPos.y + badgeH},
+            theme::withAlpha(theme::kSuccess, 0x14),
+            rounding
+        );
+        dl->AddRect(
+            cardPos,
+            {cardPos.x + cardW, cardPos.y + badgeH},
+            theme::withAlpha(theme::kSuccess, 0x2e),
+            rounding
+        );
+        dl->AddCircleFilled(
+            {cardPos.x + padX + dotR, cardPos.y + badgeH * 0.5f},
+            dotR,
+            theme::kSuccess
+        );
+        ImGui::Dummy({cardW, badgeH});
+        ImGui::SetCursorScreenPos({textX, cardPos.y + (badgeH - textSz.y) * 0.5f});
+        ImGui::PushTextWrapPos(textX + textMaxW);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kSuccess);
+        ImGui::TextUnformatted(hintText.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorScreenPos({cardPos.x, cardPos.y + badgeH});
+        ImGui::Dummy({0.0f, 0.0f});
+        return;
+    }
+
     std::string const reqLabel = trExportOr("requestedRange", "请求");
     std::string const effLabel = trExportOr("effectiveRange", "实际");
     std::string const reqTicks =
@@ -1028,11 +1068,8 @@ void ExportPage::drawCoverageComparison(EditorFrameContext const& /*ctx*/, float
         std::to_string(mPreflight.effectiveStartTick) + " - " + std::to_string(mPreflight.effectiveEndTick) + "t";
 
     std::string hintText;
-    ImU32       hintColor = theme::kSuccess;
-    if (!mPreflight.hasGap()) {
-        hintText  = trExportOr("coverageComplete", "完整覆盖所选导出范围");
-        hintColor = theme::kSuccess;
-    } else if (mPreflight.leadingGapTicks > 0 && mPreflight.trailingGapTicks == 0 && mPreflight.interiorGapTicks == 0) {
+    ImU32       hintColor = theme::kGapWarning;
+    if (mPreflight.leadingGapTicks > 0 && mPreflight.trailingGapTicks == 0 && mPreflight.interiorGapTicks == 0) {
         hintText = trExportOr(
             "coverageLeadingGap",
             "片头缺口 {} 刻，将从 {} 刻开始",
@@ -1211,9 +1248,12 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
         float const rightW = std::max(1.0f, availW - colGap - leftW);
 
         ImGui::BeginChild("##ExportModalLeft", {leftW, bodyH}, ImGuiChildFlags_None);
-        float const prevAvailW = ImGui::GetContentRegionAvail().x;
-        float const maxPrevH   = std::max(90.0f * scale, bodyH * 0.56f);
-        float       prevW      = prevAvailW;
+        float const prevAvailW      = ImGui::GetContentRegionAvail().x;
+        bool const  coverageCompact = mPreflight.valid && !mPreflight.hasGap();
+        float const badgeReserve    = ImGui::GetTextLineHeight() + 12.0f * scale + ImGui::GetStyle().ItemSpacing.y * 3.0f;
+        float const maxPrevH        = coverageCompact ? std::max(90.0f * scale, bodyH - badgeReserve)
+                                                      : std::max(90.0f * scale, bodyH * 0.56f);
+        float       prevW           = prevAvailW;
         float       prevH      = std::round(prevW * 9.0f / 16.0f);
         if (prevH > maxPrevH) {
             prevH = maxPrevH;

@@ -164,12 +164,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     if (ctx.ui.viewportMaximized) {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, workTop));
         ImGui::SetNextWindowSize(ImVec2(safeRect.w, contentHeight));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin(
             "##MaximizedViewport",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
+        ImGui::PopStyleVar();
         panels.viewport.draw(ctx, true);
         ImGui::End();
 
@@ -223,12 +225,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         {
             ImGui::SetNextWindowPos(ImVec2(workspaceX, workTop));
             ImGui::SetNextWindowSize(ImVec2(workspaceW, viewportHeight));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::Begin(
                 "##ViewportPanel",
                 nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
+            ImGui::PopStyleVar();
             panels.viewport.draw(ctx, false);
             ImGui::End();
         }
@@ -250,12 +254,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         {
             ImGui::SetNextWindowPos(ImVec2(workspaceX, transportY));
             ImGui::SetNextWindowSize(ImVec2(transportW, transportHeight));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::Begin(
                 "##DesktopTransportBar",
                 nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
+            ImGui::PopStyleVar();
             panels.timeline.drawDesktopTransportBar(ctx, !blockInputs && !pointerOverDrawer, 0.0f);
             ImGui::End();
         }
@@ -263,12 +269,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         {
             ImGui::SetNextWindowPos(ImVec2(workspaceX + transportW, transportY));
             ImGui::SetNextWindowSize(ImVec2(toggleBarW, transportHeight));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::Begin(
                 "##MediumInspectorToggle",
                 nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
+            ImGui::PopStyleVar();
             auto*       dl      = ImGui::GetWindowDrawList();
             ImVec2      origin  = ImGui::GetCursorScreenPos();
             auto const& uiTheme = playback::ui::ctx().theme;
@@ -336,12 +344,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         {
             ImGui::SetNextWindowPos(ImVec2(workspaceX, timelineY));
             ImGui::SetNextWindowSize(ImVec2(workspaceW, timelineHeight));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::Begin(
                 "##TimelinePanel",
                 nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
+            ImGui::PopStyleVar();
             TimelinePanel::DisplayOptions timelineOptions{};
             timelineOptions.hideTopToolbar = true;
             timelineOptions.hideToolStrip  = true;
@@ -490,12 +500,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
 
         ImGui::SetNextWindowPos(ImVec2(detailsX, detailsY));
         ImGui::SetNextWindowSize(ImVec2(detailsWidth, detailsH));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin(
             "##DetailsPanel",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | panelLayer
                 | inputBlock
         );
+        ImGui::PopStyleVar();
         Rect const preview = panels.viewport.videoRect();
         panels.details.exportPage().setPreviewArea(preview.min, preview.max, detailsX);
         panels.details.draw(ctx, DetailsPanel::ChromeMode::TopTabs);
@@ -507,12 +519,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, workTop));
         ImGui::SetNextWindowSize(ImVec2(workspaceWidth, viewportHeight));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin(
             "##ViewportPanel",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
+        ImGui::PopStyleVar();
         panels.viewport.draw(ctx, false);
         ImGui::End();
     }
@@ -520,12 +534,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, workTop + viewportHeight));
         ImGui::SetNextWindowSize(ImVec2(workspaceWidth, transportHeight));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin(
             "##DesktopTransportBar",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
+        ImGui::PopStyleVar();
         panels.timeline.drawDesktopTransportBar(ctx, !blockInputs);
         ImGui::End();
     }
@@ -533,12 +549,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, timelineY));
         ImGui::SetNextWindowSize(ImVec2(safeRect.w, timelineHeight));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin(
             "##TimelinePanel",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
+        ImGui::PopStyleVar();
         TimelinePanel::DisplayOptions timelineOptions{};
         timelineOptions.hideTopToolbar = true;
         timelineOptions.hideToolStrip  = true;

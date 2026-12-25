@@ -554,7 +554,34 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     }
     if (!fullScene) {
         // Neutral 1px frame: the accent blue is reserved for selection state elsewhere in the editor.
-        drawList->AddRect(videoMin, videoMax, theme::kBorder);
+        // Only draw edges that are inset from the scene rect so flush sides do not double up against the menu bar,
+        // ##DesktopTransportBar top line, or ##DetailsSplitter.
+        bool const  drawTop    = videoMin.y > sceneMin.y + 0.5f;
+        bool const  drawBottom = sceneMax.y > videoMax.y + 0.5f;
+        bool const  drawLeft   = videoMin.x > sceneMin.x + 0.5f;
+        bool const  drawRight  = sceneMax.x > videoMax.x + 0.5f;
+        float const left       = std::floor(videoMin.x);
+        float const top        = std::floor(videoMin.y);
+        float const right      = std::floor(videoMax.x);
+        float const bottom     = std::floor(videoMax.y);
+        if (right > left && bottom > top) {
+            if (drawTop) {
+                drawList->AddRectFilled({left, top}, {right, top + 1.0f}, theme::kBorder);
+            }
+            if (drawBottom) {
+                drawList->AddRectFilled({left, bottom - 1.0f}, {right, bottom}, theme::kBorder);
+            }
+            float const vTop    = drawTop ? top + 1.0f : top;
+            float const vBottom = drawBottom ? bottom - 1.0f : bottom;
+            if (vBottom > vTop) {
+                if (drawLeft) {
+                    drawList->AddRectFilled({left, vTop}, {left + 1.0f, vBottom}, theme::kBorder);
+                }
+                if (drawRight) {
+                    drawList->AddRectFilled({right - 1.0f, vTop}, {right, vBottom}, theme::kBorder);
+                }
+            }
+        }
     }
     ImGui::SetCursorScreenPos(videoMin);
     // The floating transport overlaps this hit box; without this it would keep the hover id.
