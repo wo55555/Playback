@@ -448,8 +448,14 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     float const dp           = std::max(0.5f, ctx.uiMetrics.dpiScale);
     float const compactScale = std::clamp(ImGui::GetIO().DisplaySize.x / 1280.0f, 0.72f, 1.45f);
     float const compactRowH  = std::round(46.0f * compactScale);
+    float const baseRowH     = options.compactSheetMode ? compactRowH : metrics::cameraRow();
     mTrackTree.setSearch(options.compactSheetMode ? std::string_view{} : std::string_view{mTrackSearch});
-    mTrackTree.rebuild(*project, options.compactSheetMode ? compactRowH : 0.0f);
+    mTrackTree.rebuild(
+        *project,
+        (mTrackHeightScale == 1.0f && !options.compactSheetMode)
+            ? 0.0f
+            : std::max(18.0f, std::round(baseRowH * mTrackHeightScale))
+    );
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
 
@@ -874,20 +880,29 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
         contains({layout.canvasLeft, layout.rulerTop}, {layout.fullMax.x, layout.bodyBottom}, wheelMouse);
     bool const trackListHovered = wheelMouse.x >= layout.listLeft && wheelMouse.x < layout.canvasLeft
                                && wheelMouse.y >= layout.camerasTop && wheelMouse.y < layout.bodyBottom;
-    if (allowInput && (canvasHovered || trackListHovered) && ImGui::GetIO().MouseWheel != 0.0f) {
-        float const wheel = ImGui::GetIO().MouseWheel;
-        if (ImGui::GetIO().KeyAlt) {
-            float const anchorX    = std::clamp(wheelMouse.x - layout.canvasLeft, 0.0f, layout.canvasWidth);
-            float const anchorTick = scale.tickAtExact(layout.canvasLeft + anchorX);
-            mZoomScale =
-                std::clamp(mZoomScale * (wheel > 0.0f ? kZoomStep : 1.0f / kZoomStep), kMinZoomScale, kMaxZoomScale);
-            float const nextPixelsPerTick = fitPixelsPerTick * mZoomScale;
-            float const nextMaxScroll     = std::max(0.0f, state.totalTicks * nextPixelsPerTick - layout.canvasWidth);
-            mScrollX                      = std::clamp(anchorTick * nextPixelsPerTick - anchorX, 0.0f, nextMaxScroll);
-        } else if (canvasHovered && currentMaxScroll > 0.0f) {
-            mScrollX = std::clamp(mScrollX - wheel * 60.0f, 0.0f, currentMaxScroll);
-        } else {
-            mScrollY = std::clamp(mScrollY - wheel * 45.0f, 0.0f, maxScrollY);
+    ImGuiIO const& wheelIo = ImGui::GetIO();
+    if (allowInput && (canvasHovered || trackListHovered)) {
+        if (wheelIo.MouseWheel != 0.0f) {
+            float const wheel = wheelIo.MouseWheel;
+            if (wheelIo.KeyAlt) {
+                float const anchorX    = std::clamp(wheelMouse.x - layout.canvasLeft, 0.0f, layout.canvasWidth);
+                float const anchorTick = scale.tickAtExact(layout.canvasLeft + anchorX);
+                mZoomScale =
+                    std::clamp(mZoomScale * (wheel > 0.0f ? kZoomStep : 1.0f / kZoomStep), kMinZoomScale, kMaxZoomScale);
+                float const nextPixelsPerTick = fitPixelsPerTick * mZoomScale;
+                float const nextMaxScroll     = std::max(0.0f, state.totalTicks * nextPixelsPerTick - layout.canvasWidth);
+                currentMaxScroll              = nextMaxScroll;
+                mScrollX                      = std::clamp(anchorTick * nextPixelsPerTick - anchorX, 0.0f, nextMaxScroll);
+            } else if (wheelIo.KeyCtrl) {
+                mScrollX = std::clamp(mScrollX - wheel * 80.0f, 0.0f, currentMaxScroll);
+            } else if (wheelIo.KeyShift) {
+                mTrackHeightScale = std::clamp(mTrackHeightScale + (wheel > 0.0f ? 0.1f : -0.1f), 0.65f, 2.25f);
+            } else {
+                mScrollY = std::clamp(mScrollY - wheel * 45.0f, 0.0f, maxScrollY);
+            }
+        }
+        if (wheelIo.MouseWheelH != 0.0f) {
+            mScrollX = std::clamp(mScrollX - wheelIo.MouseWheelH * 80.0f, 0.0f, currentMaxScroll);
         }
     }
 
