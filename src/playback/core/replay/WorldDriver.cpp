@@ -351,10 +351,12 @@ ChunkDispatchHooks WorldDriver::chunkHooks(game::WorldGuard guard) {
         return game::isOk(status);
     };
     hooks.applySubChunk = [this, guard, current](std::string_view bytes) {
-        if (!current()) return false;
+        if (!current()) return SubChunkApplyResult::Failed;
         auto status = mHost.terrain().applySubChunk(guard, bytes);
-        if (!game::isOk(status)) report(status);
-        return game::isOk(status);
+        if (game::isOk(status)) return SubChunkApplyResult::Applied;
+        if (auto e = game::errorOf(status); e && e->code == game::ErrorCode::Busy) return SubChunkApplyResult::Busy;
+        report(status);
+        return SubChunkApplyResult::Failed;
     };
     hooks.notifySubChunkLoaded = [this, guard, current](int32_t dim, int32_t x, int32_t z, int8_t y) {
         if (!current() || dim != guard.dimensionId) return false;

@@ -315,6 +315,9 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
         for (auto const& [column, since] : mWaitingSince) {
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) return fail();
         }
+        for (auto const& [column, since] : mSubChunkBusySince) {
+            if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) return fail();
+        }
         size_t budget = (exportSeek || mBulk) ? 256u
                                               : (deadline.has_value() ? std::numeric_limits<size_t>::max() : 32u);
         while (!mPackets.empty() && budget && !expired()) {
@@ -336,9 +339,19 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
             auto packet = std::move(mPackets.front());
             mPackets.pop_front();
             auto const& data = packet.data;
-            bool const ok = sub && hooks.applySubChunk ? hooks.applySubChunk(data.payload)
-                                                      : hooks.dispatchPacket(data.packetId, data.payload);
-            if (!ok || generation != mGeneration) return fail();
+            if (sub && hooks.applySubChunk) {
+                auto const result = hooks.applySubChunk(data.payload);
+                if (generation != mGeneration) return fail();
+                if (result == SubChunkApplyResult::Busy) {
+                    for (auto const& [column, sections] : packet.columns) mSubChunkBusySince.try_emplace(column, now);
+                    mPackets.push_front(std::move(packet));
+                    break;
+                }
+                if (result != SubChunkApplyResult::Applied) return fail();
+                for (auto const& [column, sections] : packet.columns) mSubChunkBusySince.erase(column);
+            } else {
+                if (!hooks.dispatchPacket(data.packetId, data.payload) || generation != mGeneration) return fail();
+            }
             for (auto& [column, sections] : packet.columns) mPending[column].merge(sections);
             --budget;
         }
@@ -405,6 +418,7 @@ void ChunkInjectionQueue::cancel() noexcept {
     mReloadingBases.clear();
     mLanding.clear();
     mWaitingSince.clear();
+    mSubChunkBusySince.clear();
     mSnapshotPending = false;
 }
 

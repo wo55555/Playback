@@ -3831,7 +3831,7 @@ TEST(ChunkInjectionQueueTest, InteractiveSeekDeadlineUncapsDrainAndRespectsExpir
         ++dispatched;
         return true;
     };
-    hooks.applySubChunk        = [](std::string_view) { return true; };
+    hooks.applySubChunk        = [](std::string_view) { return SubChunkApplyResult::Applied; };
     hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
     hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
 
@@ -3868,6 +3868,120 @@ TEST(ChunkInjectionQueueTest, InteractiveSeekDeadlineUncapsDrainAndRespectsExpir
         EXPECT_EQ(dispatched, kCount);
         EXPECT_EQ(queue.pendingPacketCount(), 0u);
     }
+}
+
+TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
+    auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    std::vector<std::string> seenPayloads;
+    std::vector<int8_t>      notified;
+    int                      applyCalls = 0;
+
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view payload) {
+        seenPayloads.emplace_back(payload);
+        return ++applyCalls == 1 ? SubChunkApplyResult::Busy : SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t, int32_t, int8_t y) {
+        notified.push_back(y);
+        return true;
+    };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {{PacketIds::FullChunkData, encoded.levelChunkPayload}, {PacketIds::SubChunkPacket, encoded.subChunkPayload}},
+        false
+    ));
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(applyCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 10'000'000LL, hooks), ChunkDrainStatus::Completed);
+    EXPECT_EQ(applyCalls, 2);
+    ASSERT_EQ(seenPayloads.size(), 2u);
+    EXPECT_EQ(seenPayloads[0], encoded.subChunkPayload);
+    EXPECT_EQ(seenPayloads[1], encoded.subChunkPayload);
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_FALSE(notified.empty());
+}
+
+TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
+    auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    int applyCalls = 0;
+
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applyCalls;
+        return SubChunkApplyResult::Busy;
+    };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    constexpr int64_t kWaitLimitNs = 10'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {{PacketIds::FullChunkData, encoded.levelChunkPayload}, {PacketIds::SubChunkPacket, encoded.subChunkPayload}},
+        false
+    ));
+
+    // Repeated Busy while isColumnReady returns true must not reset the first busy timestamp.
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(applyCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs / 2, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(applyCalls, 2);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs - 1, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    int const callsBeforeTimeout = applyCalls;
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs, hooks), ChunkDrainStatus::Failed);
+    EXPECT_EQ(applyCalls, callsBeforeTimeout);
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+}
+
+TEST(ChunkInjectionQueueTest, SubChunkFailedCancelsImmediately) {
+    auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    int applyCalls = 0;
+
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applyCalls;
+        return SubChunkApplyResult::Failed;
+    };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {{PacketIds::FullChunkData, encoded.levelChunkPayload}, {PacketIds::SubChunkPacket, encoded.subChunkPayload}},
+        false
+    ));
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::Failed);
+    EXPECT_EQ(applyCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {

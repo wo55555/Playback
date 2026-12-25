@@ -365,6 +365,7 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
         };
         std::vector<std::pair<void*, int32_t>> savedStates;
         if (a.subChunkStateOff >= 0 && subChunkAccessReady(a) && columnStateReady(rt)) {
+            // Pass 1: validate every target subchunk read-only before mutating any state.
             for (auto const& e : packet->entries) {
                 if (e.result != core::protocol::kSubChunkResultSuccess
                     && e.result != core::protocol::kSubChunkResultSuccessAllAir)
@@ -375,11 +376,22 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
                 if (!isSanePtr(chunkPtr)
                     || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
                         != a.levelChunkStateLoadedVal)
-                    continue;
+                    return failure(ErrorCode::Busy, "applySubChunk", "Column unloading or not ready");
                 auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(int64_t(packet->originY) + e.dy));
-                if (!sub) continue;
+                if (!sub) return failure(ErrorCode::Busy, "applySubChunk", "SubChunk unavailable");
                 auto const state = getState(sub);
-                if (state != 0 && state != 7) continue;
+                // Bedrock SubChunk::SubChunkState: 3=ReceivedResponseFromServer,
+                // 4=ProcessingSubChunk, 5=WaitingForCacheResponse, 6=ProcessedSubChunk.
+                switch (state) {
+                case 3:
+                case 4:
+                case 5:
+                case 6:
+                    return failure(ErrorCode::Busy, "applySubChunk", "SubChunk busy");
+                default:
+                    break;
+                }
+                if (state == 2) continue; // Already NeedsRequest.
                 bool seen = false;
                 for (auto const& [savedSub, _] : savedStates) {
                     if (savedSub == sub) {
@@ -388,8 +400,9 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
                     }
                 }
                 if (!seen) savedStates.emplace_back(sub, state);
-                setState(sub, 2);
             }
+            // Pass 2: mark NeedsRequest (2) and roll back on synchronous injection failure.
+            for (auto const& [sub, _] : savedStates) setState(sub, 2);
         }
         bool const ok = rt.injectPacketOnGameThread(ids::SubChunkPacket, data);
         if (!ok) {

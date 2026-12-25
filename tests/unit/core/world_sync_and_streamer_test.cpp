@@ -644,9 +644,9 @@ TEST_F(PacketStreamerTest, NativeReloadUsesExactReceiptAndRestoresMissingBaseOnc
     };
     hooks.applySubChunk = [&](std::string_view bytes) {
         std::vector<protocol::SubChunkEntryData> entries;
-        if (!protocol::parseSubChunkPacketEntries(bytes, entries)) return false;
+        if (!protocol::parseSubChunkPacketEntries(bytes, entries)) return SubChunkApplyResult::Failed;
         for (auto const& entry : entries) calls.push_back(entry.coord.y);
-        return true;
+        return SubChunkApplyResult::Applied;
     };
     hooks.notifySubChunkLoaded = [&](int, int, int, int8_t y) {
         EXPECT_FALSE(queue.canReload(0, 0, 0, y));

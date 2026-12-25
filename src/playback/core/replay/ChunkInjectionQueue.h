@@ -20,6 +20,10 @@ enum class ChunkDrainStatus : uint8_t {
     Idle, Completed, CompletedYieldOneTick, StreamingContinue, HoldsReplay, Failed
 };
 
+enum class SubChunkApplyResult : uint8_t {
+    Applied, Busy, Failed
+};
+
 struct ChunkPacket {
     uint16_t                packetId{};
     std::string             payload;
@@ -28,11 +32,11 @@ struct ChunkPacket {
 
 struct ChunkDispatchHooks {
     // Ready means Loaded and non-empty. Payload views are valid only during the call.
-    std::function<bool(int32_t, int32_t, int32_t)>         isColumnReady;
-    std::function<bool(uint16_t, std::string_view)>        dispatchPacket;
-    std::function<bool(std::string_view)>                  applySubChunk;
-    std::function<bool(int32_t, int32_t, int32_t, int8_t)> notifySubChunkLoaded;
-    std::function<bool(int32_t, int32_t, int32_t)>         markChunkDirty;
+    std::function<bool(int32_t, int32_t, int32_t)>                isColumnReady;
+    std::function<bool(uint16_t, std::string_view)>               dispatchPacket;
+    std::function<SubChunkApplyResult(std::string_view)>          applySubChunk;
+    std::function<bool(int32_t, int32_t, int32_t, int8_t)>        notifySubChunkLoaded;
+    std::function<bool(int32_t, int32_t, int32_t)>                markChunkDirty;
 };
 
 struct SubChunkPayload {
@@ -91,6 +95,7 @@ private:
     Columns                   mReceipts;
     std::set<Column>          mLanding;
     std::map<Column, int64_t> mWaitingSince;
+    std::map<Column, int64_t> mSubChunkBusySince;
     uint64_t                  mGeneration{};
     bool                      mSnapshotPending{};
     bool                      mBulk{};
