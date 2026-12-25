@@ -577,5 +577,80 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenEditorUiHiddenUnlessForcedE
     EXPECT_TRUE(shown.consumeAllInput);
 }
 
+TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForcedExportOrNativeMenu) {
+    OverlayFrameInputs inputs{};
+    inputs.allowUi                = true;
+    inputs.browserVisible         = true;
+    inputs.editorVisible          = true;
+    inputs.recordDialogVisible    = true;
+    inputs.popupOpen              = true;
+    inputs.modalOpen              = true;
+    inputs.followThirdPersonOrbit = true;
+    inputs.nonSpectatorMode       = true;
+
+    auto const yielded = evaluateOverlayFramePolicy(inputs);
+    EXPECT_TRUE(yielded.nonSpectatorYield);
+    EXPECT_FALSE(yielded.nativeMenuYield);
+    EXPECT_FALSE(yielded.editorUiHiddenYield);
+    EXPECT_FALSE(yielded.browserOpen);
+    EXPECT_FALSE(yielded.editorOpen);
+    EXPECT_FALSE(yielded.recordDialog);
+    EXPECT_FALSE(yielded.exportOverlay);
+    EXPECT_FALSE(yielded.uiActive);
+    EXPECT_FALSE(yielded.cameraOverrideActive);
+    EXPECT_FALSE(yielded.nativeEditControl);
+    EXPECT_FALSE(yielded.suppressPreview);
+    EXPECT_FALSE(yielded.consumeAllInput);
+    EXPECT_FALSE(yielded.hideNativeTouchMovement);
+
+    OverlayFrameInputs unforcedExport = inputs;
+    unforcedExport.exportActive       = true;
+    unforcedExport.forceExportOverlay = false;
+    auto const exportVisible          = evaluateOverlayFramePolicy(unforcedExport);
+    EXPECT_TRUE(exportVisible.nonSpectatorYield);
+    EXPECT_FALSE(exportVisible.nativeMenuYield);
+    EXPECT_FALSE(exportVisible.editorOpen);
+    EXPECT_TRUE(exportVisible.exportOverlay);
+    EXPECT_FALSE(exportVisible.uiActive);
+    EXPECT_FALSE(exportVisible.consumeAllInput);
+    EXPECT_TRUE(exportVisible.cameraOverrideActive);
+
+    OverlayFrameInputs forcedExport = unforcedExport;
+    forcedExport.forceExportOverlay = true;
+    auto const forced               = evaluateOverlayFramePolicy(forcedExport);
+    EXPECT_FALSE(forced.nonSpectatorYield);
+    EXPECT_FALSE(forced.nativeMenuYield);
+    EXPECT_TRUE(forced.editorOpen);
+    EXPECT_TRUE(forced.exportOverlay);
+    EXPECT_TRUE(forced.uiActive);
+    EXPECT_TRUE(forced.consumeAllInput);
+    EXPECT_TRUE(forced.cameraOverrideActive);
+
+    OverlayFrameInputs nativeMenu = inputs;
+    nativeMenu.nativeMenuOpen     = true;
+    nativeMenu.exportActive       = true;
+    nativeMenu.forceExportOverlay = false;
+    auto const paused             = evaluateOverlayFramePolicy(nativeMenu);
+    EXPECT_FALSE(paused.nonSpectatorYield);
+    EXPECT_TRUE(paused.nativeMenuYield);
+    EXPECT_FALSE(paused.browserOpen);
+    EXPECT_FALSE(paused.editorOpen);
+    EXPECT_FALSE(paused.recordDialog);
+    EXPECT_FALSE(paused.exportOverlay);
+    EXPECT_FALSE(paused.uiActive);
+    EXPECT_FALSE(paused.consumeAllInput);
+
+    OverlayFrameInputs spectator = inputs;
+    spectator.nonSpectatorMode   = false;
+    auto const shown             = evaluateOverlayFramePolicy(spectator);
+    EXPECT_FALSE(shown.nonSpectatorYield);
+    EXPECT_FALSE(shown.nativeMenuYield);
+    EXPECT_TRUE(shown.browserOpen);
+    EXPECT_TRUE(shown.editorOpen);
+    EXPECT_TRUE(shown.recordDialog);
+    EXPECT_TRUE(shown.uiActive);
+    EXPECT_TRUE(shown.consumeAllInput);
+}
+
 } // namespace
 } // namespace playback::core::ui

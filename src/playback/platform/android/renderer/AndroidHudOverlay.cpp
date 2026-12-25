@@ -530,6 +530,8 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     }
     auto const snap = binding->editorContext.snapshot();
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
+    bool const nonSpectatorMode =
+        editorVisible && session.inWorld && session.playerAvailable && session.gameType >= 0 && session.gameType != 6;
     auto const decision = core::ui::evaluateOverlayFramePolicy({
         .allowUi             = true,
         .transitioning       = false,
@@ -544,9 +546,11 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
         .nativeMenuOpen      = nativeMenuOpen,
         .editorUiHidden      = replay && snap.editorVisible && snap.editorUiHidden,
+        .nonSpectatorMode    = nonSpectatorMode,
     });
     frame.consumeAllInput = decision.consumeAllInput;
-    frame.showEditorUiRecovery = decision.editorUiHiddenYield && !nativeMenuOpen && !exportingNow;
+    frame.showEditorUiRecovery =
+        decision.editorUiHiddenYield && !decision.nonSpectatorYield && !nativeMenuOpen && !exportingNow;
     bool const editorConsumesEscape =
         !nativeMenuOpen && (surfaces.modalOpen || frame.dialogVisible || decision.browserOpen);
     setKeyRouteFlags(editorConsumesEscape, exportingNow, nativeMenuOpen);

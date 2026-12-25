@@ -286,12 +286,12 @@ Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
     LevelSettings settings;
     settings.mGameType                                = GameType::Spectator;
-    settings.mForceGameType                           = true;
+    settings.mForceGameType                           = false;
     settings.mGenerator                               = r.voidGenerator ? GeneratorType::Void : GeneratorType::Flat;
-    settings.mImmutableWorld                          = true;
+    settings.mImmutableWorld                          = false;
     settings.mMultiplayerGameIntent                   = false;
     settings.mLANBroadcastIntent                      = false;
-    settings.mDisablePlayerInteractions               = true;
+    settings.mDisablePlayerInteractions               = false;
     settings.mCheatsEnabled                           = true;
     settings.mCommandsEnabled                         = true;
     settings.mDefaultPermissions->mCommandPermissions = CommandPermissionLevel::Owner;

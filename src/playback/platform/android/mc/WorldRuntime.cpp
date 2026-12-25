@@ -214,13 +214,13 @@ bool configureReplaySettings(
     };
     int32_t const spawn[3]{spec.spawnX, spec.spawnY, spec.spawnZ};
     if (!put(p.levelSettingsSeedOff, spec.randomSeed) || !put(p.levelSettingsGameTypeOff, int32_t{6}) // Spectator
-        || !put(p.levelSettingsForceGameTypeOff, uint8_t{1})
+        || !put(p.levelSettingsForceGameTypeOff, uint8_t{0})
         || !put(p.levelSettingsGeneratorOff, int32_t{spec.useVoidGenerator ? 5 : 2}) // Void or Flat
         || !put(p.levelSettingsDayCycleStopTimeOff, static_cast<int32_t>(spec.timeOfDay))
-        || !put(p.levelSettingsImmutableWorldOff, uint8_t{1}) || !put(p.levelSettingsMultiplayerIntentOff, uint8_t{0})
+        || !put(p.levelSettingsImmutableWorldOff, uint8_t{0}) || !put(p.levelSettingsMultiplayerIntentOff, uint8_t{0})
         || !put(p.levelSettingsLanBroadcastIntentOff, uint8_t{0})
         || !put(p.levelSettingsDaylightCycleOff, uint8_t{2}) // LockTime
-        || !put(p.levelSettingsDisablePlayerInteractionsOff, uint8_t{1})
+        || !put(p.levelSettingsDisablePlayerInteractionsOff, uint8_t{0})
         || !put(p.levelSettingsDefaultSpawnOff, spawn)) {
         return false;
     }

@@ -20,6 +20,7 @@ struct OverlayFrameInputs {
     bool followActive{false};
     bool nativeMenuOpen{false};
     bool editorUiHidden{false};
+    bool nonSpectatorMode{false};
 };
 
 struct OverlayFrameDecision {
@@ -35,16 +36,19 @@ struct OverlayFrameDecision {
     bool hideNativeTouchMovement{false};
     bool nativeMenuYield{false};
     bool editorUiHiddenYield{false};
+    bool nonSpectatorYield{false};
 };
 
 [[nodiscard]] constexpr OverlayFrameDecision evaluateOverlayFramePolicy(OverlayFrameInputs const& in) noexcept {
     bool const           nativeMenuYield     = in.nativeMenuOpen && !in.forceExportOverlay;
     bool const           editorUiHiddenYield = in.editorUiHidden && !in.forceExportOverlay && !in.nativeMenuOpen;
-    bool const           yieldOverlay        = nativeMenuYield || editorUiHiddenYield;
+    bool const           nonSpectatorYield   = in.nonSpectatorMode && !in.forceExportOverlay && !in.nativeMenuOpen;
+    bool const           yieldOverlay        = nativeMenuYield || editorUiHiddenYield || nonSpectatorYield;
     bool const           surfacesAllowed     = in.allowUi && !in.transitioning && !yieldOverlay;
     OverlayFrameDecision d{};
     d.nativeMenuYield     = nativeMenuYield;
     d.editorUiHiddenYield = editorUiHiddenYield;
+    d.nonSpectatorYield   = nonSpectatorYield;
     d.browserOpen         = surfacesAllowed && in.browserVisible;
     d.editorOpen          = surfacesAllowed && in.editorVisible;
     d.exportOverlay       = in.allowUi && in.exportActive && !nativeMenuYield;
@@ -54,7 +58,7 @@ struct OverlayFrameDecision {
     d.nativeEditControl    = d.editorOpen && !in.exportActive && !d.browserOpen && !d.recordDialog;
     d.suppressPreview      = d.nativeEditControl && !in.autoPreviewEnabled;
     d.consumeAllInput =
-        d.browserOpen || d.recordDialog || (!editorUiHiddenYield && d.exportOverlay)
+        d.browserOpen || d.recordDialog || (!editorUiHiddenYield && !nonSpectatorYield && d.exportOverlay)
         || (!yieldOverlay && (in.popupOpen || in.modalOpen || in.followThirdPersonOrbit));
     d.hideNativeTouchMovement = in.exportActive || d.browserOpen || d.recordDialog
         || (d.editorOpen && (in.modalOpen || in.popupOpen || in.expandedSheetOpen || in.previewCameraActive || in.followActive));
