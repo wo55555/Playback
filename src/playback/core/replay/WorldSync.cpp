@@ -25,8 +25,11 @@ constexpr float kLaunchSettleSec  = 0.5f;
 constexpr float kDeleteGraceSec   = 1.0f;
 constexpr float kLeaveTimeoutSec  = 30.0f;
 constexpr float kLaunchTimeoutSec = 120.0f;
-constexpr float kDeleteTimeoutSec = 30.0f;
-constexpr float kMaxTickDtSec     = 0.25f;
+constexpr float kDeleteTimeoutSec               = 30.0f;
+constexpr float kMaxTickDtSec                   = 0.25f;
+constexpr auto  kOrphanSweepBusyRetryInterval   = 500ms;
+constexpr auto  kOrphanSweepFailedRetryInterval = 1000ms;
+constexpr int   kOrphanSweepMaxFailedAttempts   = 5;
 
 bool sameSession(game::WorldGuard const& a, game::WorldGuard const& b) {
     return a.generation == b.generation && a.sessionId == b.sessionId;
@@ -231,20 +234,49 @@ void WorldSync::releasePacks() {
     else mPackStatus = PackStatus::None;
 }
 
+void WorldSync::requestOrphanSweep() {
+    mOrphanSweepDone     = false;
+    mOrphanSweepAttempts = 0;
+    mOrphanSweepRetryAt.reset();
+}
+
 void WorldSync::sweepOrphanWorldsIfIdle() {
     if (phase() != Phase::Idle || hasPendingReload() || !outsideWorld(mHost.clientSession().sessionState())) return;
+    auto const time = now();
+    if (mOrphanSweepRetryAt && time < *mOrphanSweepRetryAt) return;
     auto const paths = mHost.system().storagePaths();
     if (!game::isOk(paths) || std::get<0>(paths).worldsRoot.empty()) return;
-    auto const root  = util::utf8ToPath(std::get<0>(paths).worldsRoot);
-    mOrphanSweepDone = true;
+    auto const root      = util::utf8ToPath(std::get<0>(paths).worldsRoot);
+    bool       sawBusy   = false;
+    bool       sawFailed = false;
     for (auto const& id : findStaleReplayWorldIds(root)) {
         log::info(mHost.context(), "Sweeping stale replay world: " + id);
         auto const result = mHost.worldSession().deleteReplayWorld(id);
         if (auto const* error = game::errorOf(result)) {
-            if (error->code == game::ErrorCode::Busy) mOrphanSweepDone = false;
-            else report(result);
+            if (error->code == game::ErrorCode::Busy) {
+                sawBusy = true;
+            } else {
+                sawFailed = true;
+                report(result);
+            }
         }
     }
+    if (sawBusy) {
+        mOrphanSweepDone    = false;
+        mOrphanSweepRetryAt = time + kOrphanSweepBusyRetryInterval;
+        return;
+    }
+    if (sawFailed) {
+        ++mOrphanSweepAttempts;
+        if (mOrphanSweepAttempts < kOrphanSweepMaxFailedAttempts) {
+            mOrphanSweepDone    = false;
+            mOrphanSweepRetryAt = time + kOrphanSweepFailedRetryInterval;
+            return;
+        }
+    }
+    mOrphanSweepDone     = true;
+    mOrphanSweepAttempts = 0;
+    mOrphanSweepRetryAt.reset();
 }
 
 bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) {
@@ -313,7 +345,7 @@ bool WorldSync::dispatchLaunch(std::string* error) {
     mSettled         = 0.0f;
     if (!mDeleteId.empty()) {
         auto const result = mHost.worldSession().deleteReplayWorld(mDeleteId);
-        if (!game::isOk(result)) mOrphanSweepDone = false;
+        if (!game::isOk(result)) requestOrphanSweep();
         mDeleteId.clear();
     }
     auto const path = mLaunch.enableServerResourcePacks ? mArchivePath : std::filesystem::path{};
@@ -327,7 +359,7 @@ bool WorldSync::dispatchLaunch(std::string* error) {
     auto const result = mHost.worldSession().launchReplayWorld(mLaunch);
     if (auto const* failure = game::errorOf(result)) {
         report(result);
-        mOrphanSweepDone = false;
+        requestOrphanSweep();
         mSessionFailed   = true;
         releasePacks();
         setPhase(Phase::Failed);
@@ -340,7 +372,7 @@ bool WorldSync::dispatchLaunch(std::string* error) {
 }
 
 void WorldSync::startCleanup(game::SessionState const& session) {
-    if (!mDeleteId.empty()) mOrphanSweepDone = false;
+    if (!mDeleteId.empty()) requestOrphanSweep();
     mDeleteId = std::move(mLaunch.levelId);
     mLaunch   = {};
     setPhase(Phase::CleaningUp);
@@ -391,7 +423,7 @@ void WorldSync::failLaunch(std::string reason, TickOutcome& outcome) {
 void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
     if (deferred) {
         log::warn(mHost.context(), "Replay cleanup timed out; deferring to orphan sweep");
-        mOrphanSweepDone = false;
+        requestOrphanSweep();
     }
     releasePacks();
     mDeleteId.clear();
@@ -505,13 +537,25 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         if (canDelete(session) && !mDeleteDispatched && !mDeleteId.empty()) {
             mDeleteDispatched = game::isOk(mHost.worldSession().deleteReplayWorld(mDeleteId));
         }
+        bool deletedOnDisk = false;
+        if (canDelete(session) && mDeleteDispatched && !mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
+            std::error_code rootEc;
+            if (std::filesystem::exists(mWorldsRoot, rootEc) && !rootEc) {
+                std::error_code ec;
+                deletedOnDisk = !std::filesystem::exists(mWorldsRoot / util::utf8ToPath(mDeleteId), ec) && !ec;
+            }
+        }
         mSettled = canDelete(session) && (mDeleteDispatched || mDeleteId.empty()) ? mSettled + dt : 0.0f;
-        if (mSettled >= kDeleteGraceSec) {
+        if (deletedOnDisk) {
+            finishCleanup(false, outcome);
+        } else if (mSettled >= kDeleteGraceSec) {
             // Only a canonical generated directory is eligible for the delayed filesystem fallback.
             if (!mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
+                auto const      target = mWorldsRoot / util::utf8ToPath(mDeleteId);
                 std::error_code ec;
-                std::filesystem::remove_all(mWorldsRoot / util::utf8ToPath(mDeleteId), ec);
-                if (ec) mOrphanSweepDone = false;
+                std::filesystem::remove_all(target, ec);
+                std::error_code existsEc;
+                if (ec || std::filesystem::exists(target, existsEc) || existsEc) requestOrphanSweep();
             }
             finishCleanup(false, outcome);
         } else if (mElapsed >= kDeleteTimeoutSec) {
@@ -711,7 +755,7 @@ void WorldSync::reset() {
     mPreviousGuard                          = {};
     mJoinedGuard                            = {};
     mLeavingExisting                        = false;
-    mOrphanSweepDone                        = false;
+    requestOrphanSweep();
     mSessionFailed                          = false;
     mDeleteId.clear();
     mWorldsRoot.clear();

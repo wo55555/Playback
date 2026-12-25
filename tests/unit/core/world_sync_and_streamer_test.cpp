@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -295,6 +296,84 @@ TEST_F(WorldSyncTest, MapsPackStatusAndRollsBackPartialMount) {
     EXPECT_EQ(std::ranges::count(calls, "mountResourcePacks"), 1);
     EXPECT_EQ(std::ranges::count(calls, "unmountResourcePacks"), 1);
     EXPECT_TRUE(std::get<0>(game::system::activeResourcePacks(ctx)).empty());
+}
+
+TEST_F(WorldSyncTest, FinishesCleanupImmediatelyWhenWorldDirectoryRemovedSynchronously) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const worldDir = dir.path() / session.levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    sync.leaveReplayWorld();
+    EXPECT_EQ(sync.phase(), Phase::Leaving);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    ASSERT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{session.levelId});
+
+    // Simulate synchronous native remove_all having removed the world directory.
+    std::filesystem::remove_all(worldDir);
+    ASSERT_FALSE(std::filesystem::exists(worldDir));
+
+    auto const outcome = sync.tickWorldLifecycle(0.01f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_FALSE(sync.worldState().active);
+}
+
+TEST_F(WorldSyncTest, OrphanSweepRetriesBusyAndTransientFailuresWithCooldown) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    auto const staleId = createReplayWorldId();
+    std::filesystem::create_directories(dir.path() / staleId);
+    auto const deleteAttempts = [&] { return std::ranges::count(fake::traceSnapshot(ctx), "deleteReplayWorld"); };
+
+    fake::clearTrace(ctx);
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "sharing violation");
+    at(0);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 1);
+    EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+
+    at(499);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 1);
+
+    at(500);
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Failed, "transient error");
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 2);
+    EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+
+    at(1499);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 2);
+
+    at(1500);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 3);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{staleId});
+
+    at(3000);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(deleteAttempts(), 3);
+
+    // Bounded retries stop after 5 consecutive non-busy failures.
+    sync.reset();
+    fake::clearTrace(ctx);
+    for (int i = 0; i < 6; ++i) {
+        fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Failed, "persistent error");
+        at(10000 + i * 1000);
+        sync.tickWorldLifecycle(0.05f);
+    }
+    EXPECT_EQ(deleteAttempts(), 5);
 }
 
 TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {

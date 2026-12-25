@@ -18,6 +18,7 @@
 #include "mc/deps/core/platform/AppFocusState.h"
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace playback::exporting {
@@ -126,7 +127,9 @@ bool hookIdleDetection(bool enable) {
         bool pause{};
         bool idleRoute{};
     };
-    static HookState state;
+    static std::mutex stateMutex;
+    static HookState  state;
+    std::scoped_lock  lock(stateMutex);
 
     auto allInstalled  = [&] { return state.focusState && state.pause && state.idleRoute; };
     auto noneInstalled = [&] { return !state.focusState && !state.pause && !state.idleRoute; };

@@ -447,13 +447,32 @@ void AndroidGameRuntime::deleteWorldAsync(
     DeleteCompletion fallback{std::move(onDone)};
     auto             completion = std::make_shared<DeleteCompletion>();
     completion->callback        = std::exchange(fallback.callback, {});
-    auto removeDirSafe          = [](std::string const& id, std::filesystem::path const& root) -> bool {
+    auto validateWorldDeletePath = [](std::string const&           id,
+                                      std::filesystem::path const& root,
+                                      std::filesystem::path&       outPath) -> bool {
         if (id.empty() || id == "." || id == ".." || id.find('/') != std::string::npos
             || id.find('\\') != std::string::npos || root.empty()) {
             return false;
         }
         std::error_code ec;
-        std::filesystem::remove_all(root / core::util::utf8ToPath(id), ec);
+        auto const      canonicalRoot = std::filesystem::canonical(root, ec);
+        if (ec) return false;
+        auto       candidate     = canonicalRoot / core::util::utf8ToPath(id);
+        auto const canonicalPath = std::filesystem::weakly_canonical(candidate, ec);
+        if (ec) return false;
+        std::error_code symEc;
+        bool const      isSym = std::filesystem::is_symlink(candidate, symEc);
+        if (canonicalPath.parent_path() != canonicalRoot || (!symEc && isSym)) return false;
+        outPath = std::move(candidate);
+        return true;
+    };
+    auto removeDirSafe = [validateWorldDeletePath](std::string const& id, std::filesystem::path const& root) -> bool {
+        std::filesystem::path targetPath;
+        if (!validateWorldDeletePath(id, root, targetPath)) {
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(targetPath, ec);
         return !ec;
     };
 
@@ -461,9 +480,11 @@ void AndroidGameRuntime::deleteWorldAsync(
                      levelId    = std::move(levelId),
                      worldsRoot = std::move(worldsRoot),
                      completion = std::move(completion),
+                     validateWorldDeletePath,
                      removeDirSafe](void* ci) {
         AndroidGameAnchors const& a                  = mDetourAnchors;
         bool                      nativeDeleteCalled = false;
+        std::filesystem::path     targetPath;
         if (!isSanePtr(ci)) return;
         {
             void* mg = getMinecraftGamePtr(ci, a);
@@ -475,6 +496,15 @@ void AndroidGameRuntime::deleteWorldAsync(
                         "AndroidGameRuntime: skipped deleting replay world while server active id=" + levelId
                     );
                 }
+                completion->settle(false);
+                return;
+            }
+            if (!validateWorldDeletePath(levelId, worldsRoot, targetPath)) {
+                game::system::log(
+                    game::activeContext(),
+                    game::LogLevel::Warn,
+                    "AndroidGameRuntime: rejected unsafe replay world delete target id=" + levelId
+                );
                 completion->settle(false);
                 return;
             }
@@ -497,7 +527,7 @@ void AndroidGameRuntime::deleteWorldAsync(
         bool ok = false;
         if (nativeDeleteCalled) {
             std::error_code ec;
-            bool const      stillExists = std::filesystem::exists(worldsRoot / core::util::utf8ToPath(levelId), ec);
+            bool const      stillExists = std::filesystem::exists(targetPath, ec);
             ok                          = !ec && (!stillExists || removeDirSafe(levelId, worldsRoot));
         } else {
             ok = removeDirSafe(levelId, worldsRoot);

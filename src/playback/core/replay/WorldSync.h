@@ -96,6 +96,7 @@ private:
     void                    failLaunch(std::string reason, TickOutcome& outcome);
     void                    startCleanup(game::SessionState const& session);
     void                    finishCleanup(bool deferred, TickOutcome& outcome);
+    void                    requestOrphanSweep();
     void                    releasePacks();
     void                    cancelTransition(bool superseded);
     void                    failTransition(std::string_view reason);
@@ -114,6 +115,8 @@ private:
     bool                              mSessionFailed{};
     bool                              mIdentityWarningLogged{};
     bool                              mOrphanSweepDone{};
+    int                               mOrphanSweepAttempts{};
+    std::optional<TimePoint>          mOrphanSweepRetryAt;
     bool                              mDeleteDispatched{};
     float                             mElapsed{};
     float                             mSettled{};

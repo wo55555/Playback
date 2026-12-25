@@ -3,6 +3,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -313,10 +314,34 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
     try {
         if (mPackets.empty() && mPending.empty() && (mBulk || mLanding.empty())) return Status::Idle;
         for (auto const& [column, since] : mWaitingSince) {
-            if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) return fail();
+            if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
+                auto const [dim, x, z] = column;
+                auto const waitedMs    = (uint64_t(now) - uint64_t(since)) / 1'000'000ull;
+                playback::log::error(
+                    game::activeContext(),
+                    "ChunkInjectionQueue: timed out waiting for column ({}, {}, {}) readiness ({}ms)",
+                    dim,
+                    x,
+                    z,
+                    waitedMs
+                );
+                return fail();
+            }
         }
         for (auto const& [column, since] : mSubChunkBusySince) {
-            if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) return fail();
+            if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
+                auto const [dim, x, z] = column;
+                auto const waitedMs    = (uint64_t(now) - uint64_t(since)) / 1'000'000ull;
+                playback::log::error(
+                    game::activeContext(),
+                    "ChunkInjectionQueue: timed out waiting for subchunk slot on ({}, {}, {}) (Busy {}ms)",
+                    dim,
+                    x,
+                    z,
+                    waitedMs
+                );
+                return fail();
+            }
         }
         size_t budget = (exportSeek || mBulk) ? 256u
                                               : (deadline.has_value() ? std::numeric_limits<size_t>::max() : 32u);

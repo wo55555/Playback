@@ -13,9 +13,11 @@
 #include "mc/network/MinecraftPackets.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/storage/ILevelListCache.h"
 #include "mc/world/level/storage/LevelData.h"
 #include <algorithm>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -323,19 +325,76 @@ Status leaveReplayWorld(Context& c, WorldGuard g) {
     clientInstance()->requestLeaveGameAsync();
     return okStatus();
 }
+bool isTransientDeleteError(std::error_code const& ec) noexcept {
+    if (!ec) return false;
+#ifdef _WIN32
+    constexpr int kWinErrorAccessDenied     = 5;
+    constexpr int kWinErrorSharingViolation = 32;
+    constexpr int kWinErrorLockViolation    = 33;
+    if (ec.category() == std::system_category()) {
+        int const value = ec.value();
+        if (value == kWinErrorAccessDenied || value == kWinErrorSharingViolation || value == kWinErrorLockViolation) {
+            return true;
+        }
+    }
+#endif
+    auto const cond = ec.default_error_condition();
+    return cond == std::errc::permission_denied || cond == std::errc::resource_unavailable_try_again
+        || cond == std::errc::device_or_resource_busy || cond == std::errc::text_file_busy;
+}
 Status deleteReplayWorld(Context& c, std::string_view id) try {
     if (!c.onOwner()) return wrongThread(__func__);
     if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
+    auto const ci = clientInstance();
+    if (!ci) return busy(__func__);
+    auto& mcGame = ci->getMinecraftGame_DEPRECATED();
+    if (ci->isWorldActive() || ci->hasLevel() || !ci->isLeaveGameDone() || mcGame.isInServer()
+        || mcGame.getServerInstance()) {
+        return busy(__func__);
+    }
     auto s = client::sessionState(c);
-    if (s.levelId == id || !s.leaveDone || s.inWorld
+    if (s.inWorld || s.inServer || !s.leaveDone || s.levelId == id
         || (c.launch.progress == NativeProgress::Pending && c.launch.levelId == id))
         return busy(__func__);
     if (c.worldsRoot.empty()) return unavailable(__func__);
-    auto root = std::filesystem::canonical(c.worldsRoot);
-    auto path = root / std::string(id);
-    if (std::filesystem::weakly_canonical(path).parent_path() != root || std::filesystem::is_symlink(path))
-        return invalid(__func__);
-    std::filesystem::remove_all(path);
+    std::error_code ec;
+    auto            root = std::filesystem::canonical(c.worldsRoot, ec);
+    if (ec) return failed(__func__);
+    auto path          = root / std::string(id);
+    auto canonicalPath = std::filesystem::weakly_canonical(path, ec);
+    if (ec) return isTransientDeleteError(ec) ? Status{busy(__func__)} : Status{failed(__func__)};
+    std::error_code symEc;
+    bool const      isSym = std::filesystem::is_symlink(path, symEc);
+    if (canonicalPath.parent_path() != root || (!symEc && isSym)) return invalid(__func__);
+    std::string const levelIdStr(id);
+    try {
+        auto& levelListCache = mcGame.getLevelListCache();
+        if (levelListCache.hasLevelWithId(levelIdStr)) {
+            levelListCache.deleteLevel(levelIdStr);
+        }
+    } catch (...) {
+    }
+    std::error_code existsEc;
+    if (std::filesystem::exists(path, existsEc)) {
+        std::filesystem::remove_all(path, ec);
+        if (ec) {
+            if (isTransientDeleteError(ec)) return busy(__func__);
+            return failed(__func__);
+        }
+        if (std::filesystem::exists(path, existsEc) || existsEc) {
+            if (!existsEc || isTransientDeleteError(existsEc)) return busy(__func__);
+            return failed(__func__);
+        }
+    } else if (existsEc) {
+        return isTransientDeleteError(existsEc) ? Status{busy(__func__)} : Status{failed(__func__)};
+    }
+    bool stillCached = false;
+    try {
+        auto& levelListCache = mcGame.getLevelListCache();
+        stillCached          = levelListCache.hasLevelWithId(levelIdStr);
+    } catch (...) {
+    }
+    if (stillCached) return busy(__func__);
     if (c.launch.levelId == id) c.launch = {};
     return okStatus();
 } catch (...) {

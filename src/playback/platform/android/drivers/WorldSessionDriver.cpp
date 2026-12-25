@@ -394,9 +394,17 @@ Status AndroidWorldSessionDriver::leaveReplayWorld(WorldGuard g) {
 Status AndroidWorldSessionDriver::deleteReplayWorld(std::string_view id) {
     auto& c = mContext;
     return onGameThread(c, "deleteReplayWorld", {}, [&](Runtime& rt) -> Status {
-        if (!core::replay::isReplayWorldId(id) || id == rt.activeWorldIdentity().levelId
-            || std::filesystem::path(id).has_parent_path())
+        if (!core::replay::isReplayWorldId(id) || std::filesystem::path(id).has_parent_path())
             return invalid("deleteReplayWorld");
+        bool launchPending = false;
+        {
+            std::lock_guard lock(c.progress->mutex);
+            launchPending =
+                c.progress->launch.progress == NativeProgress::Pending && c.progress->launch.levelId == id;
+        }
+        if (launchPending || id == rt.activeWorldIdentity().levelId || rt.isInWorld() || rt.isInServer()
+            || !rt.isLeaveGameDone())
+            return failure(ErrorCode::Busy, "deleteReplayWorld", "World active or leave pending");
         auto root = rt.worldsRootPath();
         if (root.empty()) return unavailable("deleteReplayWorld");
         rt.deleteWorldAsync(std::string(id), root);
