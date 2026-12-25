@@ -1957,6 +1957,7 @@ void restorePresentationImpl(
             // Only fog belongs to the outgoing dimension. Keep the original session baselines.
             saved.weather = nullptr;
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
+            presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
             c.presentationGuard = guard = current;
             if (dimensionChangeOnly && !presentationHooks.restorePending && !presentationHooks.closing) return;
         }
@@ -1978,6 +1979,7 @@ void restorePresentationImpl(
     rt.clearEntityVisibility();
     rt.setFollowedSubjectHidden(0, 0);
     visuals::setHudHiddenForExport(false);
+    presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
     rt.setForceHideHud(c.baselineHud);
     if (saved.perspective && rt.isOnGameThread()) {
         Perspective perspective;
@@ -2275,6 +2277,13 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
         c.presentation = std::move(copy);
         auto* subject = o.followActive ? subjectPlayer(c.level.load(), c.presentation.observer, a) : nullptr;
+        std::optional<int> drivenHudMode;
+        if (subject && !camera.thirdPerson && !visuals::isWholeHudHiddenNow()
+            && isCodePtrInImage(a.playerGetGameTypeVa, a)) {
+            bool const hideHotbar = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
+            drivenHudMode         = subjectMode(subject, a, o.followingRecorder, hideHotbar);
+        }
+        presentationHooks.drivenHudGameType.store(drivenHudMode.value_or(-1), std::memory_order_release);
         publishOverlayFollow(c, subject, subject && subjectSleeping(subject));
         if (cancelOnSuccess) cancelObserverTeleport(c);
         return okStatus();

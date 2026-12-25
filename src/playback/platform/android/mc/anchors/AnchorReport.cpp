@@ -334,6 +334,8 @@ namespace {
     X(scHandleEventVa)                                                                                                 \
     X(scBind4Va)                                                                                                       \
     X(hscTickVa)                                                                                                       \
+    X(hscShowSurvivalUiVa)                                                                                             \
+    X(actorIsSpectatorVa)                                                                                              \
     X(uiPropertyBagSetBoolVa)                                                                                          \
     X(uiPropertyBagSetStringVa)                                                                                        \
     X(msmLeaveScreenVa)                                                                                                \
@@ -594,6 +596,8 @@ namespace {
     X(scTickSlot)                                                                                                      \
     X(scHandleEventSlot)                                                                                               \
     X(scBind4Slot)                                                                                                     \
+    X(hscIsCreativeOff)                                                                                                \
+    X(hscIsSpectatorOff)                                                                                               \
     X(msmLeaveScreenSlot)                                                                                              \
     X(theEndDimensionTickSlot)                                                                                         \
     X(theEndDimensionDragonFightOff)                                                                                   \
@@ -1199,6 +1203,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";
     os << "    \"mgServerInstanceOff\": " << formatSignedHex(mgServerInstanceOff) << ",\n";
     os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << ",\n";
+    os << "    \"hscIsCreativeOff\": " << formatSignedHex(hscIsCreativeOff) << ",\n";
+    os << "    \"hscIsSpectatorOff\": " << formatSignedHex(hscIsSpectatorOff) << ",\n";
     os << "    \"screenViewCurrentTimeOff\": " << formatSignedHex(screenViewCurrentTimeOff) << ",\n";
     os << "    \"particleEngineInitializedOff\": " << formatSignedHex(particleEngineInitializedOff) << ",\n";
     os << "    \"particleEngineLastTickTimeOff\": " << formatSignedHex(particleEngineLastTickTimeOff) << ",\n";
@@ -1321,6 +1327,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
     os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";
+    os << "    \"hscShowSurvivalUi\": " << formatRvaHex(hscShowSurvivalUiVa, loadBias) << ",\n";
+    os << "    \"actorIsSpectator\": " << formatRvaHex(actorIsSpectatorVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetBool\": " << formatRvaHex(uiPropertyBagSetBoolVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetString\": " << formatRvaHex(uiPropertyBagSetStringVa, loadBias) << ",\n";
     os << "    \"msmLeaveScreen\": " << formatRvaHex(msmLeaveScreenVa, loadBias) << ",\n";

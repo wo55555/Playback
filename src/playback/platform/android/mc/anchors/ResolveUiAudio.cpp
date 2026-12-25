@@ -166,6 +166,336 @@ void resolveUiAndOfflineTimeAnchors(ResolveContext& ctx) {
         collectBls(mscSlots[static_cast<size_t>(out.scBind4Slot)]);
         collectBls(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
 
+        // First-person survival HUD anchors:
+        // Inside HSC[scBind4Slot], match fnv1a32("#show_survival_ui") == 0x73b32181 via movz+movk+cmp+b.eq,
+        // then follow the unique external bl (<= 0x80 bytes) to hscShowSurvivalUiVa.
+        {
+            constexpr uint32_t kHashShowSurvivalUi = 0x73b32181u;
+            constexpr uint16_t kHashLo             = static_cast<uint16_t>(kHashShowSurvivalUi & 0xFFFFu);
+            constexpr uint16_t kHashHi             = static_cast<uint16_t>(kHashShowSurvivalUi >> 16);
+
+            auto decMovkW16 = [](uint32_t w) noexcept -> std::optional<MovzImm> {
+                if ((w & 0xFFE00000u) == 0x72A00000u) {
+                    return MovzImm{
+                        static_cast<uint8_t>(w & 0x1Fu),
+                        static_cast<uint16_t>((w >> 5) & 0xFFFFu),
+                    };
+                }
+                return std::nullopt;
+            };
+            auto decCmpWReg = [](uint32_t w, uint8_t reg) noexcept -> bool {
+                if ((w & 0xFFE0FC1Fu) != 0x6B00001Fu) return false;
+                auto const rn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+                auto const rm = static_cast<uint8_t>((w >> 16) & 0x1Fu);
+                return rn == reg || rm == reg;
+            };
+            auto decBEq = [](uint32_t w, uintptr_t pc) noexcept -> std::optional<uintptr_t> {
+                if ((w & 0xFF00001Fu) != 0x54000000u) return std::nullopt;
+                int64_t const disp = signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+                return static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp);
+            };
+            auto isCbzW0 = [](uint32_t w) noexcept -> bool { return (w & 0x7F00001Fu) == 0x34000000u; };
+
+            uintptr_t const hscBind4Fn          = img.resolveVeneer(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
+            auto const [bindSz, bindIns, bindCnt] = img.getFuncInsns(hscBind4Fn, 8192u);
+            if (bindIns && bindCnt > 0u) {
+                std::set<uintptr_t> showSurvivalCands;
+                std::array<size_t, 32> movzLoAt{};
+                movzLoAt.fill(static_cast<size_t>(-1));
+                for (size_t j = 0; j < bindCnt; ++j) {
+                    uint32_t const w = bindIns[j];
+                    if (auto const mz = decMovzW(w); mz && mz->rd < 31u) {
+                        movzLoAt[mz->rd] = (mz->imm16 == kHashLo) ? j : static_cast<size_t>(-1);
+                        continue;
+                    }
+                    auto const mk = decMovkW16(w);
+                    if (!mk || mk->rd >= 31u) continue;
+                    size_t const loIdx = movzLoAt[mk->rd];
+                    movzLoAt[mk->rd]   = static_cast<size_t>(-1);
+                    if (mk->imm16 != kHashHi || loIdx == static_cast<size_t>(-1) || j - loIdx > 8u) continue;
+
+                    size_t const cmpEnd = std::min<size_t>(bindCnt, j + 7u);
+                    for (size_t k = j + 1u; k < cmpEnd; ++k) {
+                        if (!decCmpWReg(bindIns[k], mk->rd)) continue;
+                        size_t const beqEnd = std::min<size_t>(bindCnt, k + 5u);
+                        for (size_t m = k + 1u; m < beqEnd; ++m) {
+                            auto const caseTgt = decBEq(bindIns[m], hscBind4Fn + m * 4u);
+                            if (!caseTgt) continue;
+                            if (*caseTgt < hscBind4Fn || *caseTgt >= hscBind4Fn + bindSz) continue;
+                            size_t const caseIdx = (*caseTgt - hscBind4Fn) / 4u;
+                            size_t const caseEnd = std::min<size_t>(bindCnt, caseIdx + 24u);
+                            std::set<uintptr_t> caseBls;
+                            for (size_t n = caseIdx; n < caseEnd; ++n) {
+                                uint32_t const cw = bindIns[n];
+                                if (cw == kInsnRet) break;
+                                auto const br = decBBl(cw, hscBind4Fn + n * 4u);
+                                if (!br) continue;
+                                if (!br->isBl) break;
+                                uintptr_t const tgt = img.resolveVeneer(br->target);
+                                if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                                if (tgt >= hscBind4Fn && tgt < hscBind4Fn + bindSz) continue;
+                                size_t const tsz = img.funcSize(tgt);
+                                if (tsz > 0u && tsz <= 0x180u) {
+                                    caseBls.insert(tgt);
+                                }
+                            }
+                            if (caseBls.size() == 1u) {
+                                showSurvivalCands.insert(*caseBls.begin());
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                }
+                if (showSurvivalCands.size() == 1u) {
+                    out.hscShowSurvivalUiVa = static_cast<uint64_t>(*showSurvivalCands.begin());
+                }
+            }
+
+            uintptr_t inlinedGameTypeCompVa = 0;
+            if (out.hscShowSurvivalUiVa != 0) {
+                auto const showFn                  = static_cast<uintptr_t>(out.hscShowSurvivalUiVa);
+                auto const [sSz, sIns, sCnt]       = img.getFuncInsns(showFn, 128u);
+                (void)sSz;
+                if (sIns && sCnt > 0u) {
+                    uint32_t            thisMask = 1u; // x0 on entry
+                    std::set<int32_t>   creativeOffs;
+                    std::set<uintptr_t> specBoolTested;
+                    std::set<uintptr_t> gameTypeCompCands;
+                    size_t              cbzX0At   = static_cast<size_t>(-1);
+                    size_t              addX0_8At = static_cast<size_t>(-1);
+
+                    for (size_t j = 0; j < sCnt; ++j) {
+                        uint32_t const  w  = sIns[j];
+                        uintptr_t const pc = showFn + j * 4u;
+                        if (auto const mv = decMovXReg(w); mv && mv->dst < 29u) {
+                            if (mv->src < 29u && (thisMask & (1u << mv->src))) {
+                                thisMask |= (1u << mv->dst);
+                            } else {
+                                thisMask &= ~(1u << mv->dst);
+                            }
+                        } else if (auto const ld = decLdrbUimm(w)) {
+                            if (ld->rn < 29u && (thisMask & (1u << ld->rn)) && ld->off > 0) {
+                                creativeOffs.insert(ld->off);
+                            }
+                            if (ld->rt < 29u) thisMask &= ~(1u << ld->rt);
+                        } else if (auto const lx = decLdrXUimm(w); lx && lx->rt < 29u) {
+                            thisMask &= ~(1u << lx->rt);
+                        }
+
+                        if (auto const cbz = decCbzX(w, pc); cbz && cbz->reg == 0u) {
+                            cbzX0At = j;
+                        }
+                        if (auto const ad = decAddXUimm(w); ad && ad->rd == 0u && ad->rn == 0u && ad->imm == 8) {
+                            addX0_8At = j;
+                        }
+                        if (auto const br = decBBl(w, pc); br && br->isBl) {
+                            uintptr_t const tgt = img.resolveVeneer(br->target);
+                            if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                                bool const afterAdd8 = (addX0_8At != static_cast<size_t>(-1) && j == addX0_8At + 1u);
+                                bool const afterCbz  = (cbzX0At != static_cast<size_t>(-1) && j > cbzX0At
+                                                        && j - cbzX0At <= 4u);
+                                bool       boolTest  = false;
+                                size_t const tEnd    = std::min<size_t>(sCnt, j + 5u);
+                                for (size_t k = j + 1u; k < tEnd; ++k) {
+                                    uint32_t const tw = sIns[k];
+                                    if (auto const eo = isEorWImm1(tw); eo && eo->src == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (auto const tb = decTbzBit0W(tw, showFn + k * 4u, false); tb && tb->reg == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (auto const tbn = decTbzBit0W(tw, showFn + k * 4u, true); tbn && tbn->reg == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (isCbzW0(tw)) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                }
+                                if (afterAdd8 && afterCbz && !boolTest) {
+                                    gameTypeCompCands.insert(tgt);
+                                } else if (afterCbz && !afterAdd8 && boolTest) {
+                                    specBoolTested.insert(tgt);
+                                }
+                            }
+                            thisMask &= ~((1u << 19u) - 1u); // clear caller-saved x0..x18
+                            cbzX0At   = static_cast<size_t>(-1);
+                            addX0_8At = static_cast<size_t>(-1);
+                        }
+                    }
+
+                    if (creativeOffs.size() == 1u) {
+                        out.hscIsCreativeOff = *creativeOffs.begin();
+                    }
+                    if (specBoolTested.size() == 1u) {
+                        out.actorIsSpectatorVa = static_cast<uint64_t>(*specBoolTested.begin());
+                    } else if (gameTypeCompCands.size() == 1u) {
+                        inlinedGameTypeCompVa = *gameTypeCompCands.begin();
+                    }
+                }
+            }
+
+            if (out.hscTickVa != 0
+                && (out.actorIsSpectatorVa != 0 || inlinedGameTypeCompVa != 0 || out.hscIsCreativeOff >= 0)) {
+                uintptr_t const specFn = img.resolveVeneer(static_cast<uintptr_t>(out.actorIsSpectatorVa));
+                uintptr_t const gtFn   = img.resolveVeneer(inlinedGameTypeCompVa);
+                std::unordered_map<uintptr_t, bool> callsSpecCache;
+                auto callsActorIsSpectator = [&](uintptr_t rawFn) -> bool {
+                    uintptr_t const fn = img.resolveVeneer(rawFn);
+                    if (specFn != 0 && fn == specFn) return true;
+                    if (!img.isText(fn) || img.isPltStub(fn)) return false;
+                    if (auto const it = callsSpecCache.find(fn); it != callsSpecCache.end()) return it->second;
+                    bool         found = false;
+                    size_t const fsz   = img.funcSize(fn);
+                    if (specFn != 0 && fsz > 0u && fsz <= 0x100u) {
+                        auto const [hSz, hIns, hCnt] = img.getFuncInsns(fn, 64u);
+                        (void)hSz;
+                        if (hIns) {
+                            for (size_t k = 0; k < hCnt; ++k) {
+                                auto const br = decBBl(hIns[k], fn + k * 4u);
+                                if (!br) continue;
+                                if (!br->isBl && br->target >= fn && br->target < fn + fsz) continue;
+                                if (img.resolveVeneer(br->target) == specFn) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    callsSpecCache.emplace(fn, found);
+                    return found;
+                };
+                auto isStandaloneSpectatorFn = [&](uintptr_t rawFn) -> uintptr_t {
+                    uintptr_t const fn = img.resolveVeneer(rawFn);
+                    if (!img.isText(fn) || img.isPltStub(fn)) return 0;
+                    size_t const fsz = img.funcSize(fn);
+                    if (fsz == 0u || fsz > 0x180u) return 0;
+                    auto const [sSz, sIns, sCnt] = img.getFuncInsns(fn, 128u);
+                    (void)sSz;
+                    if (!sIns) return 0;
+                    bool hasCmp5 = false;
+                    bool hasCmp6 = false;
+                    for (size_t k = 0; k < sCnt; ++k) {
+                        if (decCmpWImm(sIns[k], 5u)) hasCmp5 = true;
+                        if (decCmpWImm(sIns[k], 6u)) hasCmp6 = true;
+                    }
+                    return (hasCmp5 && hasCmp6) ? fn : 0;
+                };
+
+                uintptr_t const tickFn            = img.resolveVeneer(out.hscTickVa);
+                auto const [tSz, tIns, tCnt]      = img.getFuncInsns(tickFn, 8192u);
+                (void)tSz;
+                if (tIns && tCnt > 0u) {
+                    uint8_t thisReg = 0u;
+                    size_t const proEnd = std::min<size_t>(tCnt, 32u);
+                    for (size_t j = 0; j < proEnd; ++j) {
+                        if (auto const mv = decMovXReg(tIns[j]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+                            thisReg = mv->dst;
+                            break;
+                        }
+                    }
+                    if (thisReg != 0u) {
+                        std::set<int32_t> strbOffs;
+                        std::set<int32_t> specFieldCands;
+                        for (size_t j = 0; j < tCnt; ++j) {
+                            if (auto const st = decStrbUimm(tIns[j]); st && st->rn == thisReg && st->off > 0) {
+                                strbOffs.insert(st->off);
+                            }
+                        }
+                        if (specFn == 0 && out.hscIsCreativeOff >= 0) {
+                            // 26.2x-26.3x: hscTick checks hscIsSpectatorOff right after storing hscIsCreativeOff,
+                            // calling a NonOwnerPointer helper that tail-calls standalone actorIsSpectator.
+                            std::set<uintptr_t> helperSpecCands;
+                            std::set<int32_t>   helperOffCands;
+                            for (size_t j = 0; j < tCnt; ++j) {
+                                auto const st = decStrbUimm(tIns[j]);
+                                if (!st || st->rn != thisReg || st->off != out.hscIsCreativeOff) continue;
+                                size_t const ldEnd = std::min<size_t>(tCnt, j + 6u);
+                                for (size_t k = j + 1u; k < ldEnd; ++k) {
+                                    auto const ld = decLdrbUimm(tIns[k]);
+                                    if (!ld || ld->rn != thisReg || ld->off <= 0 || ld->off == out.hscIsCreativeOff
+                                        || strbOffs.count(ld->off) == 0u) {
+                                        continue;
+                                    }
+                                    size_t const blEnd = std::min<size_t>(tCnt, k + 5u);
+                                    for (size_t m = k + 1u; m < blEnd; ++m) {
+                                        auto const br = decBBl(tIns[m], tickFn + m * 4u);
+                                        if (!br || !br->isBl) continue;
+                                        uintptr_t const hfn = img.resolveVeneer(br->target);
+                                        size_t const    hfs = img.funcSize(hfn);
+                                        if (!img.isText(hfn) || img.isPltStub(hfn) || hfs == 0u || hfs > 0x100u) break;
+                                        auto const [hSz, hIns, hCnt] = img.getFuncInsns(hfn, 64u);
+                                        (void)hSz;
+                                        if (!hIns) break;
+                                        for (size_t n = 0; n < hCnt; ++n) {
+                                            auto const hbr = decBBl(hIns[n], hfn + n * 4u);
+                                            if (!hbr || hbr->isBl) continue;
+                                            if (hbr->target >= hfn && hbr->target < hfn + hfs) continue;
+                                            if (auto const sfn = isStandaloneSpectatorFn(hbr->target); sfn != 0) {
+                                                helperSpecCands.insert(sfn);
+                                                helperOffCands.insert(ld->off);
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (helperSpecCands.size() == 1u && helperOffCands.size() == 1u) {
+                                out.actorIsSpectatorVa = static_cast<uint64_t>(*helperSpecCands.begin());
+                                out.hscIsSpectatorOff  = *helperOffCands.begin();
+                            }
+                        }
+                        if (out.hscIsSpectatorOff < 0) {
+                            for (size_t j = 0; j < tCnt; ++j) {
+                                auto const br = decBBl(tIns[j], tickFn + j * 4u);
+                                if (!br || !br->isBl) continue;
+                                if (specFn != 0 && callsActorIsSpectator(br->target)) {
+                                    size_t const backStart = (j >= 4u) ? (j - 4u) : 0u;
+                                    for (size_t k = j; k > backStart;) {
+                                        auto const ld = decLdrbUimm(tIns[--k]);
+                                        if (ld && ld->rn == thisReg && ld->off > 0 && ld->off != out.hscIsCreativeOff
+                                            && strbOffs.count(ld->off) != 0u) {
+                                            specFieldCands.insert(ld->off);
+                                            break;
+                                        }
+                                    }
+                                } else if (specFn == 0 && gtFn != 0 && img.resolveVeneer(br->target) == gtFn) {
+                                    // Inlined actorIsSpectator (26.1x): check cmp w_, #6 after bl getGameTypeComp
+                                    bool         hasCmp6 = false;
+                                    size_t const fwdEnd  = std::min<size_t>(tCnt, j + 16u);
+                                    for (size_t k = j + 1u; k < fwdEnd; ++k) {
+                                        if (decCmpWImm(tIns[k], 6u)) {
+                                            hasCmp6 = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!hasCmp6) continue;
+                                    size_t const backStart = (j >= 12u) ? (j - 12u) : 0u;
+                                    for (size_t k = j; k > backStart;) {
+                                        auto const ld = decLdrbUimm(tIns[--k]);
+                                        if (ld && ld->rn == thisReg && ld->off > 0 && ld->off != out.hscIsCreativeOff
+                                            && strbOffs.count(ld->off) != 0u) {
+                                            specFieldCands.insert(ld->off);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (specFieldCands.size() == 1u) {
+                                out.hscIsSpectatorOff = *specFieldCands.begin();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
         uintptr_t const isBoolVa   = img.jsonIsBoolVa;
         uintptr_t const ctorBoolVa = img.jsonCtorBoolVa;

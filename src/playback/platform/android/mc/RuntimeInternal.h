@@ -70,6 +70,7 @@ struct PresentationHooks {
     std::atomic_bool   restorePending{}, previewEnabled{};
     std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
     std::atomic<float> roll{}, partialTick{-1.f};
+    std::atomic<int>   drivenHudGameType{-1};
 
     bool frameReady() const noexcept { return frame && (renderLevel || alpha); }
     void reset() noexcept {
@@ -77,6 +78,7 @@ struct PresentationHooks {
         mHideFirstPersonHands = pauseParticles = false;
         roll                                   = 0.f;
         partialTick                            = -1.f;
+        drivenHudGameType.store(-1, std::memory_order_release);
     }
 };
 inline PresentationHooks presentationHooks;
@@ -476,6 +478,18 @@ struct DetourDepthGuard {
 
     DetourDepthGuard(DetourDepthGuard const&)            = delete;
     DetourDepthGuard& operator=(DetourDepthGuard const&) = delete;
+};
+
+inline thread_local int gHudEvalDepth{0};
+
+[[nodiscard]] inline bool inHudEval() noexcept { return gHudEvalDepth > 0; }
+
+struct ScopedHudEvalGuard {
+    ScopedHudEvalGuard() noexcept { ++gHudEvalDepth; }
+    ~ScopedHudEvalGuard() noexcept { --gHudEvalDepth; }
+
+    ScopedHudEvalGuard(ScopedHudEvalGuard const&)            = delete;
+    ScopedHudEvalGuard& operator=(ScopedHudEvalGuard const&) = delete;
 };
 
 [[nodiscard]] inline bool isSaneAddr(uintptr_t p) noexcept { return mc::stripTag(p) >= 0x10000ULL; }
@@ -1167,6 +1181,8 @@ struct AndroidGameRuntime::HookOwner {
     static bool        actorHasEffectDetour(void* actor, int effectId);
     static OverlayVec3 vanillaOffsetGetCameraPosDetour(void* actor, float alpha);
     static bool        actorIsOnFireDetour(void* actor);
+    static bool        onHscShowSurvivalUi(void* controller);
+    static bool        onActorIsSpectator(void* actor);
     static void        itemInHandRendererOverlayDetour(
         void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
     );
@@ -1179,6 +1195,8 @@ struct AndroidGameRuntime::HookOwner {
     void*             origTogglePerspective{};
     void*             origVanillaCameraApiTryGetPortalData{};
     void*             origHudVignetteRendererRender{};
+    void*             mOrigHscShowSurvivalUi{};
+    void*             mOrigActorIsSpectator{};
     std::atomic<bool> togglePerspectiveHooked{false};
     std::atomic<bool> vanillaCameraApiTryGetPortalDataHooked{false};
     std::atomic<bool> hudVignetteRendererRenderHooked{false};
@@ -1187,6 +1205,8 @@ struct AndroidGameRuntime::HookOwner {
     std::atomic<bool> vanillaOffsetGetCameraPosHooked{false};
     std::atomic<bool> actorIsOnFireHooked{false};
     std::atomic<bool> itemInHandRendererOverlayHooked{false};
+    std::atomic<bool> mHscShowSurvivalUiHooked{false};
+    std::atomic<bool> mActorIsSpectatorHooked{false};
 
     static float selectFov(AndroidGameRuntime& runtime, float nativeFov);
     static float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects);
@@ -1198,6 +1218,7 @@ struct AndroidGameRuntime::HookOwner {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
+    detail::HookHandle hscShowSurvivalUiHook, actorIsSpectatorHook;
     detail::HookHandle hudTouchControlsVisibleHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle lrpGetFovWithoutGameplayHook;

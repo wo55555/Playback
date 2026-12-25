@@ -536,6 +536,10 @@ struct AndroidGameAnchors {
     uintptr_t scHandleEventVa          = 0;
     uintptr_t scBind4Va                = 0;
     uintptr_t hscTickVa                = 0;
+    uint64_t  hscShowSurvivalUiVa      = 0;
+    uint64_t  actorIsSpectatorVa       = 0;
+    int32_t   hscIsCreativeOff         = -1;
+    int32_t   hscIsSpectatorOff        = -1;
     uintptr_t uiPropertyBagSetBoolVa   = 0;
     uintptr_t uiPropertyBagSetStringVa = 0;
     int       msmLeaveScreenSlot       = -1;
@@ -898,6 +902,10 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasFirstPersonHandsAnchors() const noexcept {
         return inGamePlayScreenShouldRenderItemInHandVa != 0 && inGamePlayScreenRenderItemInHandVa != 0
             && inGamePlayScreenRenderItemInHandVa != inGamePlayScreenShouldRenderItemInHandVa;
+    }
+    [[nodiscard]] bool hasFirstPersonSurvivalHudAnchors() const noexcept {
+        return hscShowSurvivalUiVa != 0 && hscIsCreativeOff >= 0 && hscIsSpectatorOff >= 0
+            && actorIsSpectatorVa != 0;
     }
     [[nodiscard]] bool hasObserverSkinHudAnchors() const noexcept {
         return playerSkinOff >= 0 && playerUpdateSkinVa != 0 && playerSuppliesOff >= 0

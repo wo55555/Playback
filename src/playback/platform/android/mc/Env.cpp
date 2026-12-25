@@ -388,12 +388,27 @@ bool AndroidGameRuntime::onOptionsGetHideHud(void* self) {
 }
 
 uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
-    DetourDepthGuard depthGuard(mActiveDetours);
+    DetourDepthGuard   depthGuard(mActiveDetours);
+    ScopedHudEvalGuard hudEvalGuard;
     captureScreenModelFromController(ctrl, "hudTick");
     auto     orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
     uint32_t dirty = orig ? orig(ctrl) : 0u;
 
     if (!mStopping.load(std::memory_order_acquire)) {
+        int const                 mode = presentationHooks.drivenHudGameType.load(std::memory_order_acquire);
+        AndroidGameAnchors const& a    = mDetourAnchors;
+        if (mode >= 0 && !visuals::isWholeHudHiddenNow() && isSanePtr(ctrl) && a.hscIsCreativeOff >= 0
+            && a.hscIsSpectatorOff >= 0) {
+            uint8_t const wantCreative  = (mode == 1) ? 1u : 0u;
+            uint8_t const wantSpectator = (mode == kGameTypeSpectator) ? 1u : 0u;
+            uint8_t const curCreative   = readField<uint8_t>(ctrl, a.hscIsCreativeOff);
+            uint8_t const curSpectator  = readField<uint8_t>(ctrl, a.hscIsSpectatorOff);
+            if (curCreative != wantCreative || curSpectator != wantSpectator) {
+                writeField<uint8_t>(ctrl, a.hscIsCreativeOff, wantCreative);
+                writeField<uint8_t>(ctrl, a.hscIsSpectatorOff, wantSpectator);
+                dirty |= 0x1u;
+            }
+        }
         std::function<NativeUiSnapshot()> queryFn;
         {
             std::lock_guard lock(mNativeUiCallbacksMutex);
@@ -430,6 +445,33 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
     }
 
     return dirty;
+}
+
+bool AndroidGameRuntime::HookOwner::onHscShowSurvivalUi(void* controller) {
+    auto&              rt = AndroidGameRuntime::instance();
+    DetourDepthGuard   depthGuard(rt.mActiveDetours);
+    ScopedHudEvalGuard hudEvalGuard;
+    auto               orig  = reinterpret_cast<bool (*)(void*)>(loadOrigPtr(rt.mHookOwner->mOrigHscShowSurvivalUi));
+    bool const         value = orig ? orig(controller) : false;
+    if (rt.mStopping.load(std::memory_order_acquire)) return value;
+    int const mode = presentationHooks.drivenHudGameType.load(std::memory_order_acquire);
+    if (mode >= 0 && !visuals::isWholeHudHiddenNow()) {
+        return mode != 1 && mode != kGameTypeSpectator;
+    }
+    return value;
+}
+
+bool AndroidGameRuntime::HookOwner::onActorIsSpectator(void* actor) {
+    auto&            rt = AndroidGameRuntime::instance();
+    DetourDepthGuard depthGuard(rt.mActiveDetours);
+    if (inHudEval() && isSanePtr(actor)) {
+        int const mode = presentationHooks.drivenHudGameType.load(std::memory_order_acquire);
+        if (mode >= 0 && !visuals::isWholeHudHiddenNow() && isLocalPlayerActor(actor)) {
+            return mode == kGameTypeSpectator;
+        }
+    }
+    auto orig = reinterpret_cast<ActorBoolFn>(loadOrigPtr(rt.mHookOwner->mOrigActorIsSpectator));
+    return orig ? orig(actor) : false;
 }
 
 float AndroidGameRuntime::onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha) {

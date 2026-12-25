@@ -909,7 +909,13 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     DetourDepthGuard depthGuard(mActiveDetours);
     auto             orig = reinterpret_cast<ScBind4Fn>(loadOrigPtr(mOrigScBind4));
 
-    AndroidGameAnchors const& a = mDetourAnchors;
+    AndroidGameAnchors const&         a = mDetourAnchors;
+    std::optional<ScopedHudEvalGuard> hudEvalGuard;
+    if (presentationHooks.drivenHudGameType.load(std::memory_order_acquire) >= 0 && isSanePtr(ctrl)
+        && (a.vtableHudScreenController == 0
+            || mc::stripTag(readField<uintptr_t>(ctrl, 0)) == mc::stripTag(a.vtableHudScreenController))) {
+        hudEvalGuard.emplace();
+    }
     if (!mStopping.load(std::memory_order_acquire) && a.vtablePauseScreenController != 0
         && mRecordControlsEnabled.load(std::memory_order_acquire) && isSanePtr(ctrl)
         && mc::stripTag(readField<uintptr_t>(ctrl, 0)) == mc::stripTag(a.vtablePauseScreenController)) {

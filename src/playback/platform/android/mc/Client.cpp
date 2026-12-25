@@ -1402,6 +1402,45 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
+    if (isCodePtrInImage(mDetourAnchors.hscShowSurvivalUiVa, mDetourAnchors)) {
+        if (mHookOwner->hscShowSurvivalUiHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.hscShowSurvivalUiVa)),
+                hookEntry<&HookOwner::onHscShowSurvivalUi>(),
+                &mHookOwner->mOrigHscShowSurvivalUi,
+                pl::memory::HookPriority::High
+            )) {
+            mHookOwner->mHscShowSurvivalUiHooked.store(true, std::memory_order_release);
+        } else {
+            playback::log::warn(
+                game::activeContext(),
+                "AndroidGameRuntime: failed to hook HudScreenController::_showSurvivalUI"
+            );
+        }
+    } else {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: HudScreenController::_showSurvivalUI anchor unresolved; survival UI hook skipped"
+        );
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.actorIsSpectatorVa, mDetourAnchors)) {
+        if (mHookOwner->actorIsSpectatorHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.actorIsSpectatorVa)),
+                hookEntry<&HookOwner::onActorIsSpectator>(),
+                &mHookOwner->mOrigActorIsSpectator,
+                pl::memory::HookPriority::Normal
+            )) {
+            mHookOwner->mActorIsSpectatorHooked.store(true, std::memory_order_release);
+        } else {
+            playback::log::warn(game::activeContext(), "AndroidGameRuntime: failed to hook Actor::isSpectator");
+        }
+    } else {
+        playback::log::info(
+            game::activeContext(),
+            "AndroidGameRuntime: Actor::isSpectator anchor unresolved (optional on 1.26.10/1.26.13); hook skipped"
+        );
+    }
+
     bool const setBoolReady     = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetBoolVa, mDetourAnchors);
     bool const setStrReady      = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetStringVa, mDetourAnchors);
     bool const leaveScreenReady = isCodePtrInImage(mDetourAnchors.msmLeaveScreenVa, mDetourAnchors);
@@ -1413,10 +1452,12 @@ bool AndroidGameRuntime::initialize() {
     mNativeUiHooked.store(nativeUiReady, std::memory_order_release);
     playback::log::info(
         game::activeContext(),
-        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} set_bool={} set_str={} leave_screen={} pause_vt={} hud_vt={} ready={}",
+        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} hsc_show_survival={} actor_is_spectator={} set_bool={} set_str={} leave_screen={} pause_vt={} hud_vt={} ready={}",
         mScHandleEventHooked.load(std::memory_order_acquire) ? "true" : "false",
         mScBindHooked.load(std::memory_order_acquire) ? "true" : "false",
         mHscTickHooked.load(std::memory_order_acquire) ? "true" : "false",
+        mHookOwner->mHscShowSurvivalUiHooked.load(std::memory_order_acquire) ? "true" : "false",
+        mHookOwner->mActorIsSpectatorHooked.load(std::memory_order_acquire) ? "true" : "false",
         setBoolReady ? "true" : "false",
         setStrReady ? "true" : "false",
         leaveScreenReady ? "true" : "false",
@@ -1824,6 +1865,8 @@ bool AndroidGameRuntime::shutdown() {
         mScHandleEventHooked.store(false, std::memory_order_release);
         mScBindHooked.store(false, std::memory_order_release);
         mHscTickHooked.store(false, std::memory_order_release);
+        mHookOwner->mHscShowSurvivalUiHooked.store(false, std::memory_order_release);
+        mHookOwner->mActorIsSpectatorHooked.store(false, std::memory_order_release);
         mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
         presentationHooks.setup = presentationHooks.hands = presentationHooks.particle = false;
         presentationHooks.itemInHandRendererTickHooked = false;
@@ -1959,6 +2002,8 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigScHandleEvent);
             clearOrigPtr(mOrigScBind4);
             clearOrigPtr(mOrigHscTick);
+            clearOrigPtr(mHookOwner->mOrigHscShowSurvivalUi);
+            clearOrigPtr(mHookOwner->mOrigActorIsSpectator);
             clearOrigPtr(mOrigLrcCameraPosUpdater);
             clearOrigPtr(mOrigLrpGetFov);
             clearOrigPtr(mHookOwner->origLrpGetFovWithoutGameplay);
