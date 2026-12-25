@@ -82,10 +82,12 @@ struct EditorState {
     bool                                    replayVisible{};
     bool                                    editorVisible{};
     bool                                    hudVisible{};
+    bool                                    editorUiHidden{false};
     bool                                    paused{};
     bool                                    seekPending{};
     bool                                    followingRecordedPlayer{};
     bool                                    followThirdPerson{};
+    bool                                    allowFreeCamThirdPerson{false};
     bool                                    replayHasServerResourcePacks{};
     bool                                    loadedWithServerResourcePacksDisabled{};
     core::replay::ServerResourcePackStatus  serverResourcePackStatus{core::replay::ServerResourcePackStatus::None};

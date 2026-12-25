@@ -130,12 +130,29 @@ TEST(HudAndOverlayPolicyTest, AirUpdatesIgnoreUnrelatedItemsAndRejectDamagedTail
 }
 
 TEST(HudAndOverlayPolicyTest, TargetViewOverridesPerspectiveAndRestoresUncontrolledBaseline) {
+    using core::replay::resolveReplayViewPerspective;
     using core::replay::resolveTargetViewPerspective;
     EXPECT_EQ(resolveTargetViewPerspective(true, false, 1), 0);
     EXPECT_EQ(resolveTargetViewPerspective(true, false, 2), 0);
     EXPECT_EQ(resolveTargetViewPerspective(true, true, 0), 1);
     EXPECT_EQ(resolveTargetViewPerspective(false, true, 0), 1);
     EXPECT_EQ(resolveTargetViewPerspective(false, false, 2), 2);
+
+    EXPECT_EQ(resolveReplayViewPerspective(false, false, false, false, 2), 2);
+    EXPECT_EQ(resolveReplayViewPerspective(false, true, true, false, 0), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(false, true, false, true, 1), 1);
+
+    EXPECT_EQ(resolveReplayViewPerspective(true, true, false, false, 0), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(true, true, false, true, 2), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(true, true, true, false, 0), 1);
+    EXPECT_EQ(resolveReplayViewPerspective(true, true, true, false, 1), 1);
+    EXPECT_EQ(resolveReplayViewPerspective(true, true, true, false, 2), 2);
+
+    EXPECT_EQ(resolveReplayViewPerspective(true, false, false, false, 1), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(true, false, true, false, 2), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(true, false, false, true, 0), 0);
+    EXPECT_EQ(resolveReplayViewPerspective(true, false, false, true, 1), 1);
+    EXPECT_EQ(resolveReplayViewPerspective(true, false, true, true, 2), 2);
 }
 
 TEST(HudAndOverlayPolicyTest, BuildsRecordingHudSnapshotForRecordingPausedAndHiddenStates) {
@@ -475,6 +492,89 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsToNativeMenuUnlessExportOverlay
     EXPECT_TRUE(exportKept.uiActive);
     EXPECT_TRUE(exportKept.consumeAllInput);
     EXPECT_TRUE(exportKept.cameraOverrideActive);
+}
+
+TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenEditorUiHiddenUnlessForcedExportOrNativeMenu) {
+    OverlayFrameInputs hiddenInputs{};
+    hiddenInputs.allowUi                = true;
+    hiddenInputs.browserVisible         = true;
+    hiddenInputs.editorVisible          = true;
+    hiddenInputs.recordDialogVisible    = true;
+    hiddenInputs.popupOpen              = true;
+    hiddenInputs.modalOpen              = true;
+    hiddenInputs.followThirdPersonOrbit = true;
+    hiddenInputs.editorUiHidden         = true;
+
+    auto const hidden = evaluateOverlayFramePolicy(hiddenInputs);
+    EXPECT_TRUE(hidden.editorUiHiddenYield);
+    EXPECT_FALSE(hidden.nativeMenuYield);
+    EXPECT_FALSE(hidden.browserOpen);
+    EXPECT_FALSE(hidden.editorOpen);
+    EXPECT_FALSE(hidden.recordDialog);
+    EXPECT_FALSE(hidden.exportOverlay);
+    EXPECT_FALSE(hidden.uiActive);
+    EXPECT_FALSE(hidden.cameraOverrideActive);
+    EXPECT_FALSE(hidden.nativeEditControl);
+    EXPECT_FALSE(hidden.suppressPreview);
+    EXPECT_FALSE(hidden.consumeAllInput);
+    EXPECT_FALSE(hidden.hideNativeTouchMovement);
+
+    OverlayFrameInputs unforcedExportHidden = hiddenInputs;
+    unforcedExportHidden.exportActive       = true;
+    unforcedExportHidden.forceExportOverlay = false;
+    auto const exportVisible                = evaluateOverlayFramePolicy(unforcedExportHidden);
+    EXPECT_TRUE(exportVisible.editorUiHiddenYield);
+    EXPECT_FALSE(exportVisible.nativeMenuYield);
+    EXPECT_FALSE(exportVisible.editorOpen);
+    EXPECT_TRUE(exportVisible.exportOverlay);
+    EXPECT_FALSE(exportVisible.uiActive);
+    EXPECT_FALSE(exportVisible.consumeAllInput);
+    EXPECT_TRUE(exportVisible.cameraOverrideActive);
+
+    OverlayFrameInputs forcedExportHidden = unforcedExportHidden;
+    forcedExportHidden.forceExportOverlay = true;
+    auto const forced                     = evaluateOverlayFramePolicy(forcedExportHidden);
+    EXPECT_FALSE(forced.editorUiHiddenYield);
+    EXPECT_FALSE(forced.nativeMenuYield);
+    EXPECT_TRUE(forced.editorOpen);
+    EXPECT_TRUE(forced.exportOverlay);
+    EXPECT_TRUE(forced.uiActive);
+    EXPECT_TRUE(forced.consumeAllInput);
+    EXPECT_TRUE(forced.cameraOverrideActive);
+
+    OverlayFrameInputs nativeMenuHidden = hiddenInputs;
+    nativeMenuHidden.nativeMenuOpen     = true;
+    nativeMenuHidden.exportActive       = true;
+    nativeMenuHidden.forceExportOverlay = false;
+    auto const paused                   = evaluateOverlayFramePolicy(nativeMenuHidden);
+    EXPECT_FALSE(paused.editorUiHiddenYield);
+    EXPECT_TRUE(paused.nativeMenuYield);
+    EXPECT_FALSE(paused.browserOpen);
+    EXPECT_FALSE(paused.editorOpen);
+    EXPECT_FALSE(paused.recordDialog);
+    EXPECT_FALSE(paused.exportOverlay);
+    EXPECT_FALSE(paused.uiActive);
+    EXPECT_FALSE(paused.consumeAllInput);
+
+    OverlayFrameInputs nativeMenuForced = nativeMenuHidden;
+    nativeMenuForced.forceExportOverlay = true;
+    auto const pausedForced             = evaluateOverlayFramePolicy(nativeMenuForced);
+    EXPECT_FALSE(pausedForced.editorUiHiddenYield);
+    EXPECT_FALSE(pausedForced.nativeMenuYield);
+    EXPECT_TRUE(pausedForced.exportOverlay);
+    EXPECT_TRUE(pausedForced.uiActive);
+    EXPECT_TRUE(pausedForced.consumeAllInput);
+
+    OverlayFrameInputs notHidden = hiddenInputs;
+    notHidden.editorUiHidden     = false;
+    auto const shown             = evaluateOverlayFramePolicy(notHidden);
+    EXPECT_FALSE(shown.editorUiHiddenYield);
+    EXPECT_FALSE(shown.nativeMenuYield);
+    EXPECT_TRUE(shown.browserOpen);
+    EXPECT_TRUE(shown.editorOpen);
+    EXPECT_TRUE(shown.recordDialog);
+    EXPECT_TRUE(shown.uiActive);
+    EXPECT_TRUE(shown.consumeAllInput);
 }
 
 } // namespace

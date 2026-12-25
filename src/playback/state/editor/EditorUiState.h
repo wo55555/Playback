@@ -154,6 +154,8 @@ struct EditorUiState {
     bool                                       compactTimelineExpanded{false};
     bool                                       compactTimelineHidden{false};
     bool                                       thirdPersonOrbitModeActive{false};
+    bool                                       editorUiHidden{false};
+    bool                                       allowFreeCamThirdPerson{false};
     std::array<bool, visuals::HudElementCount> hudElementsShown{true, true, true, true, true, true, true, true};
     PreviewAudioUiState                        previewAudio{};
     ExportUiState                              exportUi{};

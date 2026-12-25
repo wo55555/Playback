@@ -904,6 +904,10 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
         ctx.dispatch(actions::ToggleViewportMaximized{});
         return;
     }
+    if (input::KeyMap::pressed(EditorKeybind::ToggleEditorUi)) {
+        ctx.submitAction({state::EditorActionType::ToggleEditorUi});
+        return;
+    }
     if (input::KeyMap::pressed(EditorKeybind::OpenExport)) {
         if (state::editor::canOpenExport(ctx.ui)) {
             ctx.dispatch(actions::OpenExportDialog{});
@@ -927,8 +931,12 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
             state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
             action.value = !ctx.state.followThirdPerson;
             ctx.submitAction(std::move(action));
+            return;
         }
-        return;
+        if (!ctx.state.allowFreeCamThirdPerson) {
+            return;
+        }
+        // Free-cam with third-person allowed: let native perspective toggle handle F5.
     }
     if (input::KeyMap::pressed(EditorKeybind::SelectCamera1)) {
         ctx.dispatch(actions::SelectCameraByIndex{0});

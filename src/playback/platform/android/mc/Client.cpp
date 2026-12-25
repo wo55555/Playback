@@ -4,9 +4,11 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 
 #if defined(__ANDROID__)
@@ -855,8 +857,35 @@ void AndroidGameRuntime::HookOwner::togglePerspectiveDetour(void* client) {
     DetourDepthGuard guard(rt.mActiveDetours);
     auto orig = reinterpret_cast<decltype(&togglePerspectiveDetour)>(loadOrigPtr(rt.mHookOwner->origTogglePerspective));
     if (!orig) return;
-    auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
-    if (!rt.isStopping() && core::replay::shouldBlockTogglePerspective(true, state.following)) return;
+    if (!rt.isStopping()) {
+        auto const state                  = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+        bool const controlledCamera       = rt.mCameraOverrideActive.load(std::memory_order_acquire);
+        bool       followThirdPerson      = false;
+        bool       allowFreeCamThirdPerson = false;
+        bool const exportActive =
+            exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+        if (state.following || controlledCamera) {
+            auto&           ctx = game::activeContext();
+            std::lock_guard lock(ctx.mutex);
+            if (auto* editor = ctx.editorContext) {
+                auto const editorState  = editor->snapshot();
+                followThirdPerson       = editorState.followThirdPerson;
+                allowFreeCamThirdPerson = editorState.allowFreeCamThirdPerson;
+                if (state.following && !exportActive
+                    && core::replay::shouldBlockTogglePerspective(true, state.following)) {
+                    state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+                    action.value = !followThirdPerson;
+                    editor->submit(std::move(action));
+                }
+            }
+        }
+        if (core::replay::shouldBlockTogglePerspective(true, state.following)) return;
+        if (core::replay::shouldForceFreeCamFirstPerson(
+                controlledCamera, state.following, allowFreeCamThirdPerson
+            )) {
+            return;
+        }
+    }
     orig(client);
 }
 

@@ -671,9 +671,15 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
 
 void handleKeyInput(ll::event::KeyInputEvent& event) {
     ActiveCallback callback;
-    bool const     exportActive = exporting::isExportActivityActive();
-    if (!replayUiOwnsMouse() && !exportActive) return;
-    if (gNativeMenuOpen.load(std::memory_order_acquire) && !exportActive) return;
+    bool const     exportActive   = exporting::isExportActivityActive();
+    bool const     nativeMenuOpen = gNativeMenuOpen.load(std::memory_order_acquire);
+    if (!replayUiOwnsMouse() && !exportActive) {
+        if (event.keyCode() == Keyboard::F1 && !nativeMenuOpen) {
+            if (!input::routeKeyEvent(event.keyCode(), event.isDown())) event.cancel();
+        }
+        return;
+    }
+    if (nativeMenuOpen && !exportActive) return;
 
     if (event.isDown()) {
         core::ui::globalInputModeTracker().onKeyboardKey(monotonicNowMs());

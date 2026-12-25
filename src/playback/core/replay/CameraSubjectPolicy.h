@@ -35,6 +35,18 @@ resolveTargetViewPerspective(bool controlledCamera, bool thirdPerson, int baseli
     return controlledCamera ? 0 : baselinePerspective;
 }
 
+[[nodiscard]] constexpr int resolveReplayViewPerspective(
+    bool controlledCamera,
+    bool following,
+    bool followThirdPerson,
+    bool allowFreeCamThirdPerson,
+    int  baselinePerspective
+) noexcept {
+    if (!controlledCamera) return baselinePerspective;
+    if (following) return followThirdPerson ? ((baselinePerspective == 2) ? 2 : 1) : 0;
+    return allowFreeCamThirdPerson ? baselinePerspective : 0;
+}
+
 enum class SubjectCameraMode : std::uint8_t {
     NoneOrInterpolated = 0,
     FirstPerson        = 1,

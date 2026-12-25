@@ -1,6 +1,9 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/core/ui/KeyInputRouter.h"
 #include "playback/editor/input/EditorInputState.h"
+#include "playback/exporting/ExportTypes.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/state/EditorContext.h"
 
 #include "imgui.h"
 #include "mc/deps/input/Keyboard.h"
@@ -19,6 +22,8 @@ core::ui::KeyInputRouter gKeyRouter;
 std::atomic<bool>        gEditorConsumesEscape{false};
 std::atomic<bool>        gBlockNativePause{false};
 std::atomic<bool>        gNativeMenuOpen{false};
+std::atomic<bool>        gEditorUiHidden{false};
+bool                     gF1RecoveryHeld{false};
 
 unsigned textCharacter(uint32_t keyCode, bool shift, bool capsLock) {
     if (keyCode >= Keyboard::Key0 && keyCode <= Keyboard::Key9) {
@@ -198,6 +203,7 @@ bool isChatOrCommandKey(uint32_t keyCode, bool ctrl, bool alt) {
 void setEditorConsumesEscape(bool consumes) { gEditorConsumesEscape.store(consumes, std::memory_order_release); }
 void setBlockNativePause(bool block) { gBlockNativePause.store(block, std::memory_order_release); }
 void setNativeMenuOpen(bool open) { gNativeMenuOpen.store(open, std::memory_order_release); }
+void setEditorUiHidden(bool hidden) { gEditorUiHidden.store(hidden, std::memory_order_release); }
 
 void syncFrame() {
     auto const frame = []() {
@@ -228,9 +234,32 @@ void syncFrame() {
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
     std::scoped_lock lock(gKeyMutex);
 
-    bool const     shift = gKeyRouter.isPhysicalKeyDown(Keyboard::Lshift);
-    bool const     ctrl  = gKeyRouter.isPhysicalKeyDown(Keyboard::Control);
-    bool const     alt   = gKeyRouter.isPhysicalKeyDown(Keyboard::Menu);
+    bool const shift    = gKeyRouter.isPhysicalKeyDown(Keyboard::Lshift);
+    bool const ctrl     = gKeyRouter.isPhysicalKeyDown(Keyboard::Control);
+    bool const alt      = gKeyRouter.isPhysicalKeyDown(Keyboard::Menu);
+    bool const isRepeat = down && gKeyRouter.isPhysicalKeyDown(keyCode);
+
+    if (keyCode == Keyboard::F1) {
+        if (!down && gF1RecoveryHeld) {
+            gF1RecoveryHeld = false;
+            return false;
+        }
+        if (down && gF1RecoveryHeld) return false;
+        if (down && !isRepeat && !ctrl && !alt && !shift && !gNativeMenuOpen.load(std::memory_order_acquire)
+            && !isUiKeyboardCaptured()) {
+            auto* const editorContext = game::activeContext().editorContext;
+            if (editorContext) {
+                auto const state = editorContext->snapshot();
+                if (state.editorVisible && state.editorUiHidden
+                    && !exporting::isExportActive(state.exportStatus.state)) {
+                    editorContext->submit(state::EditorAction{state::EditorActionType::ToggleEditorUi});
+                    gF1RecoveryHeld = true;
+                    return false;
+                }
+            }
+        }
+    }
+
     uint32_t const character =
         down && !ctrl && !alt ? static_cast<uint32_t>(textCharacter(keyCode, shift, (GetKeyState(VK_CAPITAL) & 1) != 0))
                               : 0u;
@@ -272,6 +301,8 @@ void resetInputState() {
     gEditorConsumesEscape.store(false, std::memory_order_release);
     gBlockNativePause.store(false, std::memory_order_release);
     gNativeMenuOpen.store(false, std::memory_order_release);
+    gEditorUiHidden.store(false, std::memory_order_release);
+    gF1RecoveryHeld = false;
     gKeyRouter.reset();
 }
 

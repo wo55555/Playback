@@ -58,6 +58,7 @@ namespace playback::editor::input {
 void setEditorConsumesEscape(bool consumes);
 void setBlockNativePause(bool block);
 void setNativeMenuOpen(bool open);
+void setEditorUiHidden(bool hidden);
 } // namespace playback::editor::input
 
 namespace playback::editor::graphics {
@@ -878,7 +879,8 @@ struct ImGuiRenderer::Impl {
         bool                         captureFrame,
         EditorState const&           state,
         bool                         exportFrame     = false,
-        std::optional<std::uint32_t> backBufferIndex = std::nullopt
+        std::optional<std::uint32_t> backBufferIndex = std::nullopt,
+        bool                         skipGameCopy    = false
     ) {
         auto const geometry = querySwapChainGeometry(sc);
         if (!geometry || geometry->width == 0 || geometry->height == 0) return false;
@@ -917,7 +919,8 @@ struct ImGuiRenderer::Impl {
             (void)d3d11FrameTap.capture(d3d11Device.Get(), d3d11Context.Get(), source.Get());
         }
         // The export preview reuses this copy: at Present the back buffer already holds the clean world frame.
-        if ((!exporting::isExportActive(state.exportStatus.state) && !isSeekDisplayFrozen()) || captureFrame) {
+        if (!skipGameCopy
+            && ((!exporting::isExportActive(state.exportStatus.state) && !isSeekDisplayFrozen()) || captureFrame)) {
             d3d11Context->CopyResource(d3d11GameTexture.Get(), source.Get());
         }
 
@@ -1718,19 +1721,22 @@ bool ImGuiRenderer::renderInternal(
     frameInputs.forceExportOverlay  = forceExportOverlay;
     frameInputs.recordDialogVisible = recordDialogVisible;
     frameInputs.nativeMenuOpen      = nativeMenuOpen;
+    frameInputs.editorUiHidden      = state.editorVisible && state.editorUiHidden;
     auto const frameDecision        = core::ui::evaluateOverlayFramePolicy(frameInputs);
     bool const browserOpen          = frameDecision.browserOpen;
     bool const exportOverlay        = frameDecision.exportOverlay;
     bool const recordDialog         = frameDecision.recordDialog;
     bool const uiActive             = frameDecision.uiActive;
     bool const nativeMenuYield      = frameDecision.nativeMenuYield;
+    bool const editorUiHiddenYield  = frameDecision.editorUiHiddenYield;
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
         p.recordDialogActive = recordDialog;
         input::setBlockNativePause(exportActive);
         input::setNativeMenuOpen(nativeMenuYield);
+        input::setEditorUiHidden(editorUiHiddenYield);
         setReplayNativeMenuOpen(nativeMenuYield);
-        if (nativeMenuYield) {
+        if (nativeMenuYield || editorUiHiddenYield) {
             input::setEditorConsumesEscape(false);
             setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
             setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1757,8 +1763,8 @@ bool ImGuiRenderer::renderInternal(
     bool const sceneReady = !exporting::isOfflineRenderActivityActive() || exporting::isOfflineRenderSceneSubmitted();
     bool const captureActive = allowFrameCapture && sceneReady && p.frameTap.hasArmedCapture();
     if (!uiActive && !captureActive && !forceExportOverlay) {
-        // Keep the backend warm while yielding to a native menu so closing it resumes without flicker.
-        if (allowUi && !nativeMenuYield) {
+        // Keep the backend warm while yielding to a native menu or hidden editor UI so resuming has no flicker.
+        if (allowUi && !nativeMenuYield && !editorUiHiddenYield) {
             // A submitted one-shot capture needs no render pass, but the backend must outlive its collection.
             auto const tap = p.frameTap.status({});
             bool const tapBusy =
@@ -1784,7 +1790,7 @@ bool ImGuiRenderer::renderInternal(
                 return false;
             }
             inputAttempt.commit();
-        } else if (!p.renderD3D11(swapChain, false, captureActive, state, false)) {
+        } else if (!p.renderD3D11(swapChain, false, captureActive, state, false, std::nullopt, editorUiHiddenYield)) {
             return false;
         }
         return true;
@@ -1854,7 +1860,7 @@ bool ImGuiRenderer::renderInternal(
     // The export preview reuses the editor viewport copy, since the back buffer already holds the clean world frame.
     // A seek freeze leaves no world in the back buffer, so the viewport keeps the last copied frame.
     bool const seekFrozen      = !exportOverlay && isSeekDisplayFrozen() && p.lastGameTextureIndex.has_value();
-    bool const copyGameTexture = (!exportOverlay && !seekFrozen) || captureActive;
+    bool const copyGameTexture = !editorUiHiddenYield && ((!exportOverlay && !seekFrozen) || captureActive);
 
     // Export UI goes to its own window-sized layer, so the export resolution cannot blur it.
     bool const exportUi  = uiActive && forceExportOverlay && exportOverlay;

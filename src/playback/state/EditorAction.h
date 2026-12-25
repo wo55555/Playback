@@ -48,6 +48,11 @@ enum class EditorActionType {
     AdjustThirdPersonOrbit,
     ResetThirdPersonOrbit,
     AdjustFreeCamera,
+    ToggleEditorUi,
+    // value (hidden).
+    SetEditorUiHidden,
+    // value (allowed).
+    SetAllowFreeCamThirdPerson,
     UndoEditorEdit,
     RedoEditorEdit,
     AddFreeCamera,

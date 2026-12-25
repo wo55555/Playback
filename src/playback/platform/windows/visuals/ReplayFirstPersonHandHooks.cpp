@@ -3,6 +3,7 @@
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/exporting/ExportTypes.h"
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -10,7 +11,9 @@
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/visuals/ReplayHandArm.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
@@ -928,7 +931,8 @@ LL_TYPE_INSTANCE_HOOK(
     origin(renderContext, client, owner, pass);
 }
 
-// The recorded perspective is first person; a toggle while following would be undone by the follow loop anyway.
+// While following, route the perspective hotkey to replay follow perspective instead of the native toggle.
+// In free-cam, keep first person forced unless third-person free-cam is explicitly allowed.
 LL_TYPE_STATIC_HOOK(
     TogglePerspectiveHook,
     ll::memory::HookPriority::High,
@@ -940,7 +944,23 @@ LL_TYPE_STATIC_HOOK(
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(client);
     bool const installed = isReplayFirstPersonHandsInstalled();
-    if (core::replay::shouldBlockTogglePerspective(installed, isReplaySubjectFollowed())) return;
+    if (!installed) {
+        origin(client);
+        return;
+    }
+    bool const  following     = isReplaySubjectFollowed();
+    auto* const editorContext = game::activeContext().editorContext;
+    auto const  state         = editorContext ? editorContext->snapshot() : state::EditorState{};
+    if (following) {
+        if (editorContext && !exporting::isExportActive(state.exportStatus.state)) {
+            state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+            action.value = !state.followThirdPerson;
+            editorContext->submit(std::move(action));
+        }
+        if (core::replay::shouldBlockTogglePerspective(installed, following)) return;
+    } else if (core::replay::shouldForceFreeCamFirstPerson(true, false, state.allowFreeCamThirdPerson)) {
+        return;
+    }
     origin(client);
 }
 

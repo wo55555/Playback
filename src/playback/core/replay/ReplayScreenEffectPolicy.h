@@ -38,8 +38,23 @@ inline constexpr std::int64_t kScreenEffectSampleMaxAgeMs = 500;
     return following && !thirdPersonFollow && viewWeight > 0.0f;
 }
 
-[[nodiscard]] constexpr bool shouldBlockTogglePerspective(bool hooksInstalled, bool following) noexcept {
-    return hooksInstalled && following;
+[[nodiscard]] constexpr bool
+shouldBlockTogglePerspective(bool hooksInstalled, bool following, bool allowNativeCycle = false) noexcept {
+    return hooksInstalled && following && !allowNativeCycle;
+}
+
+[[nodiscard]] constexpr bool
+shouldForceFreeCamFirstPerson(bool controlledCamera, bool following, bool allowFreeCamThirdPerson) noexcept {
+    return controlledCamera && !following && !allowFreeCamThirdPerson;
+}
+
+[[nodiscard]] constexpr int nextFollowPerspective(int currentPerspective) noexcept {
+    switch (currentPerspective) {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 0;
+    default: return 0;
+    }
 }
 
 [[nodiscard]] constexpr bool shouldApplyTransparentOverlay(

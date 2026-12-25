@@ -12,6 +12,7 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
+#include "playback/state/EditorContext.h"
 #include "playback/visuals/ReplayHudGameType.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -2231,10 +2232,23 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         applyFog(weather, e.disableFog, a);
         if (wantsControlledPerspective) {
             if (!saved.perspective) saved.perspective = perspective.original;
-            int const desiredPerspective = core::replay::resolveTargetViewPerspective(
+            bool allowFreeCamThirdPerson = false;
+            {
+                std::lock_guard lock(c.mutex);
+                if (auto* editor = c.editorContext) {
+                    allowFreeCamThirdPerson = editor->snapshot().allowFreeCamThirdPerson;
+                }
+            }
+            int const baselinePerspective =
+                (!o.followActive && allowFreeCamThirdPerson)
+                    ? perspective.original
+                    : saved.perspective.value_or(perspective.original);
+            int const desiredPerspective = core::replay::resolveReplayViewPerspective(
                 !nativeFree,
+                o.followActive,
                 camera.thirdPerson,
-                saved.perspective.value_or(perspective.original)
+                allowFreeCamThirdPerson,
+                baselinePerspective
             );
             if (perspective.original != desiredPerspective) perspective.set(perspective.options, desiredPerspective);
         } else if (saved.perspective) {

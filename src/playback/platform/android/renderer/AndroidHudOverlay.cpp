@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace playback::platform::android {
 
@@ -44,7 +45,7 @@ struct HudFrame {
     NativeUiSnapshot native;
     game::WorldGuard guard{};
     bool inWorld{}, showPill{}, canEdit{};
-    bool screenPreview{}, dialogVisible{}, consumeAllInput{};
+    bool screenPreview{}, dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
     std::string banner;
 };
 
@@ -58,6 +59,7 @@ struct OverlaySurfaces {
 };
 OverlaySurfaces renderedSurfaces;
 bool wasPauseScreenOpen = false;
+bool pendingRestoreEditorUi = false;
 std::vector<Action> pending;
 
 void submit(Action action) {
@@ -340,6 +342,58 @@ void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, 
     ImGui::PopStyleVar(3);
 }
 
+void drawEditorUiRecoveryPill(int surfaceW, int surfaceH, float dpiScale) {
+    if (surfaceW <= 0 || surfaceH <= 0) {
+        return;
+    }
+
+    float const scale  = std::max(1.0f, dpiScale);
+    auto const  safe   = AndroidEglOverlay::instance().safeAreaInsets();
+    float const margin = 10.0f * scale;
+    auto const& colors = playback::ui::ctx().theme.colors;
+
+    ImGui::SetNextWindowPos(
+        ImVec2(static_cast<float>(surfaceW) - safe.right - margin, safe.top + margin),
+        ImGuiCond_Always,
+        ImVec2(1.0f, 0.0f)
+    );
+
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.55f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f * scale, 4.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, playback::ui::toImVec4(colors.glassSurfaceElevated));
+    ImGui::PushStyleColor(ImGuiCol_Border, playback::ui::toImVec4(colors.outlineVariant));
+
+    constexpr ImGuiWindowFlags kRecoveryFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                                              | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
+                                              | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
+                                              | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+                                              | ImGuiWindowFlags_AlwaysAutoResize;
+
+    if (ImGui::Begin("##playback_editor_ui_recovery", nullptr, kRecoveryFlags)) {
+        std::string const label = localizedHudLabel("android.hud.showUi", "UI");
+        if (playback::ui::button(
+                "##restore_editor_ui",
+                playback::ui::ButtonProps{
+                    .label            = label,
+                    .icon             = ICON_EYE,
+                    .variant          = playback::ui::ButtonVariant::Glass,
+                    .size             = core::ui::ButtonSize::Sm,
+                    .shape            = core::ui::ShapeRole::Pill,
+                    .explicitHeightPx = 32.0f * scale,
+                }
+            )) {
+            std::lock_guard lock(hudMutex);
+            if (published.showEditorUiRecovery) pendingRestoreEditorUi = true;
+        }
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(4);
+}
+
 } // namespace
 
 NativeUiCallbacks makeHudCallbacks() {
@@ -368,6 +422,7 @@ void resetHudOverlay() {
         published = {};
         renderedSurfaces = {};
         wasPauseScreenOpen = false;
+        pendingRestoreEditorUi = false;
     }
     setKeyRouteFlags(false, false, false);
     visuals::setReplayHudContextActive(false);
@@ -393,11 +448,20 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
 
     std::vector<Action> actions;
     OverlaySurfaces surfaces;
+    bool restoreEditorUi = false;
     {
         std::lock_guard lock(hudMutex);
-        if (published.guard == session.guard) surfaces = renderedSurfaces;
+        if (published.guard == session.guard) {
+            surfaces = renderedSurfaces;
+            restoreEditorUi = std::exchange(pendingRestoreEditorUi, false);
+        } else {
+            pendingRestoreEditorUi = false;
+        }
         if (published.guard == session.guard && !blocked) actions.swap(pending);
         else pending.clear();
+    }
+    if (restoreEditorUi) {
+        binding->editorContext.submit({.type = state::EditorActionType::ToggleEditorUi});
     }
     using Dialog = state::recording::RecordDialogKind;
     using core::recording::RecordingCommand;
@@ -479,8 +543,10 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .previewCameraActive = !snap.paused && !snap.previewFreeView && snap.timelinePreviewActive,
         .followActive        = context.presentationGuard == session.guard && context.presentation.observer.followActive,
         .nativeMenuOpen      = nativeMenuOpen,
+        .editorUiHidden      = replay && snap.editorVisible && snap.editorUiHidden,
     });
     frame.consumeAllInput = decision.consumeAllInput;
+    frame.showEditorUiRecovery = decision.editorUiHiddenYield && !nativeMenuOpen && !exportingNow;
     bool const editorConsumesEscape =
         !nativeMenuOpen && (surfaces.modalOpen || frame.dialogVisible || decision.browserOpen);
     setKeyRouteFlags(editorConsumesEscape, exportingNow, nativeMenuOpen);
@@ -575,6 +641,9 @@ void drawHudOverlay(int width, int height, float scale) {
         static core::ui::FloatingPillState pill;
         drawFloatingGlassPill(width, height, scale, core::ui::isRecordingActiveState(frame.native.recordState),
                               frame.native.recordedTicks, frame.inWorld, pill, frame.canEdit);
+    }
+    if (frame.showEditorUiRecovery && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+        drawEditorUiRecoveryPill(width, height, scale);
     }
 }
 

@@ -129,6 +129,10 @@ void EditorController::reset() {
     mPreviewCameraId.reset();
     mPreviewFreeView = false;
     mPreExportTick.reset();
+    if (auto state = mContext.snapshot(); state.editorUiHidden) {
+        state.editorUiHidden = false;
+        mContext.publish(std::move(state));
+    }
     mSession.setPreviewFreezeTrack({});
     mSession.clearEntityVisibility();
     mSession.setPreviewClipMuted(false);
@@ -263,6 +267,10 @@ void EditorController::tick(bool hudVisible) {
             mPreExportTick.reset();
             clearExportBatch();
             mExport.cancelExport();
+            if (auto state = mContext.snapshot(); state.editorUiHidden) {
+                state.editorUiHidden = false;
+                mContext.publish(std::move(state));
+            }
             session.requestStop();
             break;
         case EditorActionType::StartExport: {
@@ -324,6 +332,10 @@ void EditorController::tick(bool hudVisible) {
                     mResumePlaybackAfterSeek = false;
                     mPreExportTick.reset();
                     mPreviewFreeView  = false;
+                    if (auto state = mContext.snapshot(); state.editorUiHidden) {
+                        state.editorUiHidden = false;
+                        mContext.publish(std::move(state));
+                    }
                     mActiveReplayPath = replayPreferenceKey(replay->path);
                     mBrowserVisible   = false;
                     mBrowserError.clear();
@@ -448,6 +460,24 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::ResetThirdPersonOrbit:
             session.resetThirdPersonOrbit();
             break;
+        case EditorActionType::ToggleEditorUi: {
+            auto state           = mContext.snapshot();
+            state.editorUiHidden = !state.editorUiHidden;
+            mContext.publish(std::move(state));
+            break;
+        }
+        case EditorActionType::SetEditorUiHidden: {
+            auto state           = mContext.snapshot();
+            state.editorUiHidden = action.value;
+            mContext.publish(std::move(state));
+            break;
+        }
+        case EditorActionType::SetAllowFreeCamThirdPerson: {
+            auto state                    = mContext.snapshot();
+            state.allowFreeCamThirdPerson = action.value;
+            mContext.publish(std::move(state));
+            break;
+        }
         case EditorActionType::SetReplaySubjectChoice: {
             bool legal = action.id.empty();
             if (!legal) {

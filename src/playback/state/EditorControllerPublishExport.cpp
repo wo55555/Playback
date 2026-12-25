@@ -148,12 +148,15 @@ void EditorController::publishState(bool hudVisible) {
             configuration::PreferencesStore(mSession.context()).loadReplayPreferences().disableServerResourcePacks;
         mEditorReadyLatched = true;
     }
+    auto const previousState      = mContext.snapshot();
     state.editorVisible           = mEditorReadyLatched;
     state.hudVisible              = hudVisible;
+    state.editorUiHidden          = sessionActive && previousState.editorUiHidden;
     state.paused                  = mSession.isPaused();
     state.seekPending             = mSession.isSeekPending();
     state.followingRecordedPlayer = mSession.isFollowingRecordedPlayer();
     state.followThirdPerson       = mSession.isFollowThirdPerson();
+    state.allowFreeCamThirdPerson = previousState.allowFreeCamThirdPerson;
     state.replaySubjectChoice     = mSession.userReplaySubjectChoice();
     auto const replayPlayers      = mSession.replayPlayers();
     state.replayPlayers.reserve(replayPlayers.size());

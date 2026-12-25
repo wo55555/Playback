@@ -37,6 +37,7 @@
 #include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/platform/windows/visuals/ReplayHudHooks.h"
+#include "playback/state/EditorContext.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -616,13 +617,20 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
             rollback();
             return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
         }
-        options.setPlayerViewPerspective(
-            core::replay::resolveTargetViewPerspective(
-                cam.mode != CameraMode::NativeFree,
-                cam.thirdPerson,
-                c.baseline->perspective
-            )
+        bool const allowFreeCamThirdPerson =
+            c.editorContext && c.editorContext->snapshot().allowFreeCamThirdPerson;
+        int const currentPerspective  = options.getPlayerViewPerspective();
+        int const baselinePerspective = (!o.followActive && allowFreeCamThirdPerson)
+                                          ? currentPerspective
+                                          : c.baseline->perspective;
+        int const desiredPerspective = core::replay::resolveReplayViewPerspective(
+            cam.mode != CameraMode::NativeFree,
+            o.followActive,
+            cam.thirdPerson,
+            allowFreeCamThirdPerson,
+            baselinePerspective
         );
+        if (currentPerspective != desiredPerspective) options.setPlayerViewPerspective(desiredPerspective);
         std::optional<visuals::EntityRenderKey> key;
         if (subject) {
             auto strict = l.fetchStrictEntity(subject->getOrCreateUniqueID(), false);

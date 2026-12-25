@@ -365,6 +365,26 @@ TEST(ReplayScreenEffectPolicyTest, PerspectiveToggleBlockedOnlyWithHooksAndFollo
     EXPECT_FALSE(shouldBlockTogglePerspective(false, true));
     EXPECT_FALSE(shouldBlockTogglePerspective(true, false));
     EXPECT_TRUE(shouldBlockTogglePerspective(true, true));
+    EXPECT_FALSE(shouldBlockTogglePerspective(true, true, true));
+    EXPECT_TRUE(shouldBlockTogglePerspective(true, true, false));
+    EXPECT_FALSE(shouldBlockTogglePerspective(true, false, true));
+    EXPECT_FALSE(shouldBlockTogglePerspective(false, true, true));
+}
+
+TEST(ReplayScreenEffectPolicyTest, FreeCamFirstPersonAndFollowPerspectiveCycle) {
+    EXPECT_FALSE(shouldForceFreeCamFirstPerson(false, false, false));
+    EXPECT_FALSE(shouldForceFreeCamFirstPerson(false, false, true));
+    EXPECT_FALSE(shouldForceFreeCamFirstPerson(true, true, false));
+    EXPECT_FALSE(shouldForceFreeCamFirstPerson(true, true, true));
+    EXPECT_TRUE(shouldForceFreeCamFirstPerson(true, false, false));
+    EXPECT_FALSE(shouldForceFreeCamFirstPerson(true, false, true));
+
+    EXPECT_EQ(nextFollowPerspective(0), 1);
+    EXPECT_EQ(nextFollowPerspective(1), 2);
+    EXPECT_EQ(nextFollowPerspective(2), 0);
+    EXPECT_EQ(nextFollowPerspective(-1), 0);
+    EXPECT_EQ(nextFollowPerspective(3), 0);
+    EXPECT_EQ(nextFollowPerspective(99), 0);
 }
 
 TEST(ReplayScreenEffectPolicyTest, TransparentOverlayAllowsFollowOrHiddenExportExceptInThirdPerson) {

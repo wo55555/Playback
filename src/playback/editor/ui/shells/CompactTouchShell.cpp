@@ -1349,7 +1349,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const       actionW   = 44.0f * s;
         float const       gap       = 4.0f * s;
         float const       divGap    = 6.0f * s;
-        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 3.0f + gap + btnY;
+        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 4.0f + gap * 2.0f + btnY;
 
         ImGui::SetNextWindowPos({pillX, pillY});
         ImGui::SetNextWindowSize({pillW, pillH});
@@ -1420,6 +1420,22 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         if (drawTimelineVisibilityButton(timelineHidden, actionW, s)) {
             ctx.dispatch(state::editor::actions::ToggleCompactTimelineHidden{});
         }
+        curX += actionW + gap;
+
+        ImGui::SetCursorPos({curX, btnY});
+        if (compactButton(
+                "##tl-hide-ui",
+                nullptr,
+                {actionW, btnH},
+                {.style   = ButtonStyle::Flat,
+                 .enabled = !exportActive,
+                 .circle  = true,
+                 .icon    = ICON_HIDE,
+                 .tooltip = "Hide UI"},
+                s
+            )) {
+            ctx.submitAction({state::EditorActionType::ToggleEditorUi});
+        }
         ImGui::End();
     }
 
@@ -1430,38 +1446,89 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     float const dockBottomLimit = std::min(displayH - hotbarClearance, safeRect.bottom() - 84.0f * s);
     float const dockY = std::clamp(dockBottomLimit - dockH, safeRect.y + 96.0f * s, displayH - 14.0f * s - dockH);
 
-    // 4. Follow-mode Reset Orbit pill (placed safely above bottom bar / multi-track sheet, avoiding top exclusion).
-    if (!previewHidingChrome && !modalOpen && !tickInputOpen && !exportActive && ctx.state.followingRecordedPlayer
-        && ctx.state.followThirdPerson) {
-        std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
-        float const       pillH      = 44.0f * s;
-        float const       pillW      = std::max(110.0f * s, ImGui::CalcTextSize(resetLabel.c_str()).x + 44.0f * s);
-        float const       bottomTop =
+    // 4. Follow-mode Reset Orbit & perspective toggle pills (placed safely above bottom bar / multi-track sheet).
+    if (!previewHidingChrome && !modalOpen && !tickInputOpen && !exportActive) {
+        float const pillH = 44.0f * s;
+        float const bottomTop =
             mMultiTrackOpen ? (displayH - 20.0f * s - 364.0f * s) : (timelineHidden ? (displayH - 14.0f * s) : dockY);
-        float const pillX = safeRect.right() - 24.0f * s - pillW;
-        float const pillY = std::max(safeRect.y + 110.0f * s, bottomTop - 12.0f * s - pillH);
+        float const pillY  = std::max(safeRect.y + 110.0f * s, bottomTop - 12.0f * s - pillH);
+        float       rightX = safeRect.right() - 24.0f * s;
 
-        ImGui::SetNextWindowPos({pillX, pillY});
-        ImGui::SetNextWindowSize({pillW, pillH});
-        ImGui::Begin("##CompactResetOrbitPill", nullptr, overlayFlags);
+        if (ctx.state.followingRecordedPlayer && ctx.state.followThirdPerson) {
+            std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
+            float const       pillW      = std::max(110.0f * s, ImGui::CalcTextSize(resetLabel.c_str()).x + 44.0f * s);
+            float const       pillX      = rightX - pillW;
+
+            ImGui::SetNextWindowPos({pillX, pillY});
+            ImGui::SetNextWindowSize({pillW, pillH});
+            ImGui::Begin("##CompactResetOrbitPill", nullptr, overlayFlags);
+            ImVec2 const winPos = ImGui::GetWindowPos();
+            drawSurfaceCard(
+                ImGui::GetWindowDrawList(),
+                winPos,
+                {winPos.x + pillW, winPos.y + pillH},
+                pillH * 0.5f,
+                theme::kGlassBg,
+                theme::kGlassBorder
+            );
+            ImGui::SetCursorPos({0.0f, 0.0f});
+            if (compactButton(
+                    "##reset-orbit",
+                    resetLabel.c_str(),
+                    {pillW, pillH},
+                    {.style = ButtonStyle::Flat, .rounding = pillH * 0.5f, .icon = ICON_RESET},
+                    s
+                )) {
+                ctx.dispatch(state::editor::actions::ResetThirdPersonOrbit{});
+            }
+            ImGui::End();
+            rightX = pillX - 8.0f * s;
+        }
+
+        // Perspective toggle pill: 1P / 3P when following, Free / Free · 3P in free-cam.
+        bool const        following = ctx.state.followingRecordedPlayer;
+        std::string const perspLabel =
+            following ? (ctx.state.followThirdPerson ? "playback.refactorEditor.compactShell.cameraFollow3p"_tr()
+                                                     : "playback.refactorEditor.compactShell.cameraFollow1p"_tr())
+                      : (ctx.state.allowFreeCamThirdPerson
+                             ? ("playback.refactorEditor.compactShell.cameraFree"_tr() + " · "
+                                + "playback.refactorEditor.compactShell.cameraFollow3p"_tr())
+                             : "playback.refactorEditor.compactShell.cameraFree"_tr());
+        char const* const perspIcon = following ? (ctx.state.followThirdPerson ? ICON_USER : ICON_EYE)
+                                                : (ctx.state.allowFreeCamThirdPerson ? ICON_USER : ICON_CAMERA);
+        bool const        perspActive = following ? ctx.state.followThirdPerson : ctx.state.allowFreeCamThirdPerson;
+        float const       perspW      = std::max(84.0f * s, ImGui::CalcTextSize(perspLabel.c_str()).x + 44.0f * s);
+        float const       perspX      = rightX - perspW;
+
+        ImGui::SetNextWindowPos({perspX, pillY});
+        ImGui::SetNextWindowSize({perspW, pillH});
+        ImGui::Begin("##CompactPerspectivePill", nullptr, overlayFlags);
         ImVec2 const winPos = ImGui::GetWindowPos();
         drawSurfaceCard(
             ImGui::GetWindowDrawList(),
             winPos,
-            {winPos.x + pillW, winPos.y + pillH},
+            {winPos.x + perspW, winPos.y + pillH},
             pillH * 0.5f,
             theme::kGlassBg,
             theme::kGlassBorder
         );
         ImGui::SetCursorPos({0.0f, 0.0f});
         if (compactButton(
-                "##reset-orbit",
-                resetLabel.c_str(),
-                {pillW, pillH},
-                {.style = ButtonStyle::Flat, .rounding = pillH * 0.5f, .icon = ICON_RESET},
+                "##perspective-toggle",
+                perspLabel.c_str(),
+                {perspW, pillH},
+                {.style = ButtonStyle::Flat, .active = perspActive, .rounding = pillH * 0.5f, .icon = perspIcon},
                 s
             )) {
-            ctx.dispatch(state::editor::actions::ResetThirdPersonOrbit{});
+            if (following) {
+                state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+                action.value = !ctx.state.followThirdPerson;
+                ctx.submitAction(std::move(action));
+            } else {
+                state::EditorAction action{state::EditorActionType::SetAllowFreeCamThirdPerson};
+                action.value = !ctx.state.allowFreeCamThirdPerson;
+                ctx.submitAction(std::move(action));
+            }
         }
         ImGui::End();
     }
