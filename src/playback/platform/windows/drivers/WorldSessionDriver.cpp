@@ -28,6 +28,8 @@
 #include "mc/network/PacketSender.h"
 #include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/network/packet/PlayerActionType.h"
+#include "mc/server/commands/CommandPermissionLevel.h"
+#include "mc/server/commands/PlayerPermissionLevel.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/level/BlockPos.h"
 
@@ -283,17 +285,21 @@ Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     auto id = r.levelId.empty() ? core::replay::createReplayWorldId() : r.levelId;
     if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
     LevelSettings settings;
-    settings.mGameType                  = GameType::Spectator;
-    settings.mForceGameType             = true;
-    settings.mGenerator                 = r.voidGenerator ? GeneratorType::Void : GeneratorType::Flat;
-    settings.mImmutableWorld            = true;
-    settings.mMultiplayerGameIntent     = false;
-    settings.mLANBroadcastIntent        = false;
-    settings.mDisablePlayerInteractions = true;
-    settings.mDefaultSpawn              = BlockPos(r.spawnX, r.spawnY, r.spawnZ);
-    settings.mTime                      = r.worldTime;
-    settings.mSeed->mValue              = static_cast<uint64_t>(r.seed);
-    settings.mDaylightCycle             = DaylightCycle::LockTime;
+    settings.mGameType                                = GameType::Spectator;
+    settings.mForceGameType                           = true;
+    settings.mGenerator                               = r.voidGenerator ? GeneratorType::Void : GeneratorType::Flat;
+    settings.mImmutableWorld                          = true;
+    settings.mMultiplayerGameIntent                   = false;
+    settings.mLANBroadcastIntent                      = false;
+    settings.mDisablePlayerInteractions               = true;
+    settings.mCheatsEnabled                           = true;
+    settings.mCommandsEnabled                         = true;
+    settings.mDefaultPermissions->mCommandPermissions = CommandPermissionLevel::Owner;
+    settings.mDefaultPermissions->mPlayerPermissions  = PlayerPermissionLevel::Operator;
+    settings.mDefaultSpawn                            = BlockPos(r.spawnX, r.spawnY, r.spawnZ);
+    settings.mTime                                    = r.worldTime;
+    settings.mSeed->mValue                            = static_cast<uint64_t>(r.seed);
+    settings.mDaylightCycle                           = DaylightCycle::LockTime;
     compat::lockReplayWorldGameRules(*settings.mGameRules);
     c.launch = {NativeProgress::Pending, id, {}};
     model->startLocalServerAsync(id, r.worldName.empty() ? "Playback Replay" : r.worldName, settings);

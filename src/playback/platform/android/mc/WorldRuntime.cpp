@@ -224,6 +224,21 @@ bool configureReplaySettings(
         || !put(p.levelSettingsDefaultSpawnOff, spawn)) {
         return false;
     }
+    if (a.levelSettingsCheatsEnabledOff != 0
+        && !put(static_cast<int32_t>(a.levelSettingsCheatsEnabledOff), uint8_t{1})) {
+        return false;
+    }
+    if (a.levelSettingsCommandsEnabledOff != 0
+        && !put(static_cast<int32_t>(a.levelSettingsCommandsEnabledOff), uint8_t{1})) {
+        return false;
+    }
+    if (a.levelSettingsDefaultPermissionsOff != 0) {
+        // CommandPermissionLevel::Owner (4), PlayerPermissionLevel::Operator (2)
+        uint8_t const permissions[2]{uint8_t{4}, uint8_t{2}};
+        if (!put(static_cast<int32_t>(a.levelSettingsDefaultPermissionsOff), permissions)) {
+            return false;
+        }
+    }
 
     if (p.levelSettingsGameRulesOff < 0 || p.gameRulesVecOff < 0 || p.gameRuleStride <= 0
         || static_cast<size_t>(p.levelSettingsGameRulesOff) + p.gameRulesVecOff + 2 * sizeof(uintptr_t)

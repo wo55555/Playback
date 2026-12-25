@@ -188,6 +188,10 @@ ImGuiKey vkToImGuiMod(uint32_t vk) {
 // Escape routing follows core::ui::KeyInputRouter's priority stack.
 bool isEditorOwnedEscape(uint32_t keyCode) { return keyCode == Keyboard::Escape; }
 
+bool isChatOrCommandKey(uint32_t keyCode, bool ctrl, bool alt) {
+    return !ctrl && !alt && (keyCode == Keyboard::T || keyCode == Keyboard::Slash);
+}
+
 } // namespace
 
 // Defined here until hoisted to playback/editor/input/EditorInput.h (shared header outside this edit scope).
@@ -240,6 +244,7 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
         .editorConsumesEscape = gEditorConsumesEscape.load(std::memory_order_acquire),
         .blockNativePause     = gBlockNativePause.load(std::memory_order_acquire),
         .nativeMenuOpen       = gNativeMenuOpen.load(std::memory_order_acquire),
+        .isChatOrCommandKey   = isChatOrCommandKey(keyCode, ctrl, alt),
     };
     return gKeyRouter.routeKey(keyCode, down, character, ctx).deliverToGame;
 }

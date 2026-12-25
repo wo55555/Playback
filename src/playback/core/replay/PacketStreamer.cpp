@@ -139,6 +139,9 @@ bool PacketStreamer::shouldInjectReplayPacket(uint16_t packetId, bool isSnapshot
     case ItemRegistryPacket:
     case ChangeDimension:
     case ShowCredits:
+    // Drop recorded command trees so they cannot overwrite replay's own command registry.
+    case AvailableCommands:
+    case UpdateSoftEnum:
     case Transfer:
     case ShowStoreOffer:
     case ServerSettingsResponse:

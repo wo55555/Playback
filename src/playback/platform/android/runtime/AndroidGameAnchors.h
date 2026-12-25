@@ -454,6 +454,9 @@ struct AndroidGameAnchors {
     uintptr_t levelSettingsDefaultCtorVa       = 0;
     uintptr_t levelSettingsFromLevelDataCtorVa = 0;
     uintptr_t levelSettingsDtorVa              = 0;
+    uint32_t  levelSettingsCheatsEnabledOff      = 0;
+    uint32_t  levelSettingsCommandsEnabledOff    = 0;
+    uint32_t  levelSettingsDefaultPermissionsOff = 0;
 
     // IGameServerStartup, MinecraftGame & LevelListCache anchors
     int32_t   mgGameServerStartupOff           = -1;

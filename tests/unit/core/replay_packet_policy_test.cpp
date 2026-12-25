@@ -2,6 +2,7 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayCommandDispatcher.h"
 
 #include "testing/test_framework.h"
 
@@ -30,6 +31,7 @@ std::string encodeLevelEventPayload(int32_t eventId) {
 }
 
 TEST(ReplayPacketPolicyTest, VerifiesAddedPacketIdNumericValues) {
+    EXPECT_EQ(protocol::PacketIds::Text, 9u);
     EXPECT_EQ(protocol::PacketIds::LevelSoundEventV1Deprecated, 24u);
     EXPECT_EQ(protocol::PacketIds::TileEvent, 26u);
     EXPECT_EQ(protocol::PacketIds::UpdateAttributes, 29u);
@@ -40,6 +42,7 @@ TEST(ReplayPacketPolicyTest, VerifiesAddedPacketIdNumericValues) {
     EXPECT_EQ(protocol::PacketIds::ContainerClose, 47u);
     EXPECT_EQ(protocol::PacketIds::BlockActorData, 56u);
     EXPECT_EQ(protocol::PacketIds::MapData, 67u);
+    EXPECT_EQ(protocol::PacketIds::CommandRequest, 77u);
     EXPECT_EQ(protocol::PacketIds::UpdateTrade, 80u);
     EXPECT_EQ(protocol::PacketIds::UpdateEquip, 81u);
     EXPECT_EQ(protocol::PacketIds::PlaySound, 86u);
@@ -210,6 +213,118 @@ TEST(ReplayPacketPolicyTest, IdentifiesSnapshotImmediateGamePackets) {
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEventGeneric, encodeVarInt32Payload(3001)));
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::AddActor, {}));
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::UpdateBlock, {}));
+}
+
+TEST(ReplayCommandDispatcherTest, IgnoresNonReplayCommands) {
+    std::vector<ReplayCommandTarget> const targets{
+        {.key = "uuid-steve", .name = "Steve", .typeId = "minecraft:player", .isPlayer = true},
+    };
+    EXPECT_FALSE(dispatchReplayCommand("/help", targets).handled);
+    EXPECT_FALSE(dispatchReplayCommand("/playback version", targets).handled);
+    EXPECT_FALSE(dispatchReplayCommand("/playback", targets).handled);
+    EXPECT_FALSE(dispatchReplayCommand("   ", targets).handled);
+    EXPECT_FALSE(dispatchReplayCommand("/hideall", targets).handled);
+}
+
+TEST(ReplayCommandDispatcherTest, HandlesUsageErrorsAndNoMatches) {
+    std::vector<ReplayCommandTarget> const targets{
+        {.key = "uuid-steve", .name = "Steve", .typeId = "minecraft:player", .isPlayer = true},
+    };
+
+    auto const emptyHide = dispatchReplayCommand("/hide", targets);
+    EXPECT_TRUE(emptyHide.handled);
+    EXPECT_FALSE(emptyHide.ok);
+    EXPECT_TRUE(emptyHide.setHidden);
+    EXPECT_EQ(emptyHide.message, "Usage: /hide <selector>");
+
+    auto const emptyPlaybackShow = dispatchReplayCommand("  /PLAYBACK SHOW  ", targets);
+    EXPECT_TRUE(emptyPlaybackShow.handled);
+    EXPECT_FALSE(emptyPlaybackShow.ok);
+    EXPECT_FALSE(emptyPlaybackShow.setHidden);
+    EXPECT_EQ(emptyPlaybackShow.message, "Usage: /playback show <selector>");
+
+    auto const noMatch = dispatchReplayCommand("/hide Herobrine", targets);
+    EXPECT_TRUE(noMatch.handled);
+    EXPECT_FALSE(noMatch.ok);
+    EXPECT_TRUE(noMatch.targetKeys.empty());
+    EXPECT_EQ(noMatch.message, "No matching entities found.");
+
+    auto const invalidSelector = dispatchReplayCommand("/hide @e[type=]", targets);
+    EXPECT_TRUE(invalidSelector.handled);
+    EXPECT_FALSE(invalidSelector.ok);
+}
+
+TEST(ReplayCommandDispatcherTest, MatchesEntityAndPlayerSelectors) {
+    std::vector<ReplayCommandTarget> const targets{
+        {.key = "entity:20", .name = "Bonehead", .typeId = "minecraft:skeleton", .isPlayer = false},
+        {.key = "uuid-steve", .name = "Steve", .typeId = "minecraft:player", .isPlayer = true},
+        {.key = "entity:10", .name = "Zed", .typeId = "minecraft:zombie", .isPlayer = false},
+        {.key = "uuid-alex", .name = "Alex", .typeId = "minecraft:player", .isPlayer = true},
+        {.key = "entity:10", .name = "Zed", .typeId = "zombie", .isPlayer = false},
+    };
+
+    auto const allEntities = dispatchReplayCommand("/hide @e", targets);
+    EXPECT_TRUE(allEntities.handled);
+    EXPECT_TRUE(allEntities.ok);
+    EXPECT_TRUE(allEntities.setHidden);
+    EXPECT_FALSE(allEntities.showAll);
+    EXPECT_EQ(allEntities.targetKeys, (std::vector<std::string>{"entity:10", "entity:20", "uuid-alex", "uuid-steve"}));
+    EXPECT_EQ(allEntities.message, "Hidden 4 entities.");
+
+    auto const players = dispatchReplayCommand("hide @a", targets);
+    EXPECT_TRUE(players.ok);
+    EXPECT_EQ(players.targetKeys, (std::vector<std::string>{"uuid-alex", "uuid-steve"}));
+
+    auto const firstPlayer = dispatchReplayCommand("/playback hide @p", targets);
+    EXPECT_TRUE(firstPlayer.ok);
+    EXPECT_EQ(firstPlayer.targetKeys, (std::vector<std::string>{"uuid-steve"}));
+    EXPECT_EQ(firstPlayer.message, "Hidden 1 entity.");
+
+    std::vector<ReplayCommandTarget> const onlyMobs{
+        {.key = "entity:99", .name = "Pig", .typeId = "minecraft:pig", .isPlayer = false},
+    };
+    auto const fallbackFirst = dispatchReplayCommand("/hide @p", onlyMobs);
+    EXPECT_TRUE(fallbackFirst.ok);
+    EXPECT_EQ(fallbackFirst.targetKeys, (std::vector<std::string>{"entity:99"}));
+
+    auto const zombie = dispatchReplayCommand("/hide @e[type=minecraft:zombie]", targets);
+    EXPECT_TRUE(zombie.ok);
+    EXPECT_EQ(zombie.targetKeys, (std::vector<std::string>{"entity:10"}));
+
+    auto const skeleton = dispatchReplayCommand("/show @e[type=skeleton]", targets);
+    EXPECT_TRUE(skeleton.ok);
+    EXPECT_FALSE(skeleton.setHidden);
+    EXPECT_EQ(skeleton.targetKeys, (std::vector<std::string>{"entity:20"}));
+    EXPECT_EQ(skeleton.message, "Shown 1 entity.");
+
+    auto const quotedName = dispatchReplayCommand(R"(/playback show @e[name="Steve"])", targets);
+    EXPECT_TRUE(quotedName.ok);
+    EXPECT_EQ(quotedName.targetKeys, (std::vector<std::string>{"uuid-steve"}));
+
+    auto const exactPlayer = dispatchReplayCommand("/hide alex", targets);
+    EXPECT_TRUE(exactPlayer.ok);
+    EXPECT_EQ(exactPlayer.targetKeys, (std::vector<std::string>{"uuid-alex"}));
+
+    auto const exactKey = dispatchReplayCommand("/hide entity:20", targets);
+    EXPECT_TRUE(exactKey.ok);
+    EXPECT_EQ(exactKey.targetKeys, (std::vector<std::string>{"entity:20"}));
+
+    auto const showAll = dispatchReplayCommand("/show all", targets);
+    EXPECT_TRUE(showAll.handled);
+    EXPECT_TRUE(showAll.ok);
+    EXPECT_TRUE(showAll.showAll);
+    EXPECT_FALSE(showAll.setHidden);
+    EXPECT_EQ(showAll.message, "Shown all entities.");
+
+    auto const showStar = dispatchReplayCommand("/playback show *", targets);
+    EXPECT_TRUE(showStar.ok);
+    EXPECT_TRUE(showStar.showAll);
+
+    auto const hideAll = dispatchReplayCommand("/hide all", targets);
+    EXPECT_TRUE(hideAll.ok);
+    EXPECT_FALSE(hideAll.showAll);
+    EXPECT_TRUE(hideAll.setHidden);
+    EXPECT_EQ(hideAll.targetKeys.size(), 4u);
 }
 
 } // namespace

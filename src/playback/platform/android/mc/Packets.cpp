@@ -3,6 +3,7 @@
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
+#include "playback/core/model/SceneVisibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -11,12 +12,14 @@
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/replay/ReplayCommandDispatcher.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 #endif
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 
 #include <algorithm>
@@ -35,6 +38,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -61,6 +65,79 @@ std::optional<game::UuidBytes> playerUuid(void const* player, AndroidGameAnchors
 } // namespace detail
 
 namespace {
+void appendVarUInt(std::string& out, uint64_t value) {
+    do {
+        auto byte = static_cast<uint8_t>(value & 0x7Fu);
+        value >>= 7u;
+        if (value != 0) byte |= 0x80u;
+        out.push_back(static_cast<char>(byte));
+    } while (value != 0);
+}
+
+void appendWireString(std::string& out, std::string_view text) {
+    appendVarUInt(out, text.size());
+    out.append(text);
+}
+
+[[nodiscard]] std::optional<std::string_view> decodeCommandRequestCommand(std::string_view payload) noexcept {
+    auto       bytes = payload;
+    auto const len   = core::protocol::readVarUInt(bytes);
+    if (!len || *len > bytes.size()) return std::nullopt;
+    return bytes.substr(0, static_cast<size_t>(*len));
+}
+
+// 1.26.10–1.26.66 TextPacket (ID 9) MessageOnly layout:
+// localize(bool), variant(u8=0 MessageOnly), type(u8=0 Raw), message(str),
+// xuid(str), platformId(str), hasFilteredMessage(bool=false).
+[[nodiscard]] std::string encodeRawTextPacket(std::string_view message) {
+    std::string out;
+    out.reserve(message.size() + 16u);
+    out.push_back(0); // localize = false
+    out.push_back(0); // variant = MessageOnly (0)
+    out.push_back(0); // TextPacketType::Raw (0)
+    appendWireString(out, message);
+    out.push_back(0); // xuid = ""
+    out.push_back(0); // platformId = ""
+    out.push_back(0); // filteredMessage = nullopt
+    return out;
+}
+
+[[nodiscard]] std::vector<core::replay::ReplayCommandTarget>
+buildReplayCommandTargets(state::EditorState const& state) {
+    core::model::SceneVisibility const* visibility = state.project ? &state.project->visibility : nullptr;
+    std::vector<core::replay::ReplayCommandTarget> targets;
+    targets.reserve(
+        state.replayPlayers.size() + state.replayEntities.size()
+        + (visibility ? visibility->hiddenEntities.size() : 0)
+    );
+    std::unordered_set<std::string> seen;
+
+    for (auto const& player : state.replayPlayers) {
+        std::string key = player.recorder ? std::string{} : player.uuid;
+        if (!seen.insert(key).second) continue;
+        bool const  hidden = visibility && visibility->isHidden(key);
+        std::string name   = !player.name.empty() ? player.name : (player.recorder ? "Recorder" : player.uuid);
+        targets.push_back({std::move(key), std::move(name), "player", true, hidden});
+    }
+
+    for (auto const& entity : state.replayEntities) {
+        if (!seen.insert(entity.choice).second) continue;
+        bool const hidden = visibility && visibility->isHidden(entity.choice);
+        targets.push_back({entity.choice, entity.label, entity.label, false, hidden});
+    }
+
+    if (visibility) {
+        for (auto const& hiddenKey : visibility->hiddenEntities) {
+            if (!seen.insert(hiddenKey).second) continue;
+            bool const  isRecorder = hiddenKey.empty();
+            std::string name       = isRecorder ? "Recorder" : hiddenKey;
+            targets.push_back({hiddenKey, std::move(name), isRecorder ? "player" : "", isRecorder, true});
+        }
+    }
+
+    return targets;
+}
+
 // Reads and dispatches can interleave across threads. Never hold this mutex across a native call.
 struct PacketReads {
     std::mutex                                         mutex;
@@ -738,6 +815,61 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                         );
                     }
                     return;
+                }
+                if (packetId == core::protocol::PacketIds::CommandRequest) {
+                    bool        oversized = false;
+                    std::string payload   = serializePacket(
+                        packet,
+                        mDetourAnchors,
+                        mMcDeleteFn.load(std::memory_order_acquire),
+                        &oversized
+                    );
+                    if (!oversized && !payload.empty()) {
+                        if (auto const command = decodeCommandRequestCommand(payload)) {
+                            auto&                             ctx = game::activeContext();
+                            core::replay::ReplayCommandResult result;
+                            {
+                                std::lock_guard lock(ctx.mutex);
+                                if (auto* editor = ctx.editorContext) {
+                                    auto const state = editor->snapshot();
+                                    if (state.replayVisible) {
+                                        result = core::replay::dispatchReplayCommand(
+                                            *command,
+                                            buildReplayCommandTargets(state)
+                                        );
+                                        if (result.handled && result.ok) {
+                                            if (result.showAll) {
+                                                editor->submit({state::EditorActionType::ShowAllEntities});
+                                            } else {
+                                                state::EditorAction action{state::EditorActionType::SetEntityHidden};
+                                                action.entityKeys = result.targetKeys;
+                                                action.value      = result.setHidden;
+                                                editor->submit(std::move(action));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (result.handled) {
+                                log::info(
+                                    ctx,
+                                    "AndroidGameRuntime: replay command '{}' -> ok={} {}",
+                                    *command,
+                                    result.ok,
+                                    result.message
+                                );
+                                std::string textPayload = encodeRawTextPacket(result.message);
+                                if (isOnGameThread()) {
+                                    (void)injectPacketOnGameThread(core::protocol::PacketIds::Text, textPayload);
+                                } else {
+                                    enqueueGameThreadCallback([this, textPayload = std::move(textPayload)] {
+                                        (void)injectPacketOnGameThread(core::protocol::PacketIds::Text, textPayload);
+                                    });
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
                 if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId)) {
                     return;

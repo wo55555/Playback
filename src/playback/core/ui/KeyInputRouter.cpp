@@ -90,7 +90,10 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
 
     if (gameOwned) {
         // Keep game ownership until key-up even when capture suppresses repeats.
-        return {!(ctx.forceUi || ctx.uiKeyboardCaptured), false};
+        bool const suppressRepeat =
+            ctx.forceUi || ctx.uiKeyboardCaptured ||
+            (ctx.isChatOrCommandKey && (ctx.blockNativePause || ctx.editorConsumesEscape));
+        return {!suppressRepeat, false};
     }
     if (uiOwned) {
         enqueueUiEvent(keyCode, true, unicodeChar);
@@ -100,6 +103,28 @@ KeyInputRouter::routeKey(uint32_t keyCode, bool down, uint32_t unicodeChar, KeyR
     if (ctx.forceUi || ctx.uiKeyboardCaptured) {
         enqueueUiEvent(keyCode, down, unicodeChar);
         return {false, true};
+    }
+
+    if (ctx.isChatOrCommandKey) {
+        if (ctx.blockNativePause) {
+            return {false, false};
+        }
+        if (ctx.editorConsumesEscape) {
+            if (ctx.uiVisible) {
+                enqueueUiEvent(keyCode, down, unicodeChar);
+                return {false, true};
+            }
+            return {false, false};
+        }
+        if (!ctx.nativeMenuOpen) {
+            if (down && ctx.uiVisible) {
+                releaseEditorKeys();
+            }
+            if (down) {
+                mGamePressedKeys.insert(keyCode);
+            }
+            return {true, false};
+        }
     }
 
     if (!ctx.uiVisible || ctx.gameInputCaptured || ctx.allowPassthroughKeys) {

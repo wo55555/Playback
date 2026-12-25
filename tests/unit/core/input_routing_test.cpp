@@ -295,6 +295,129 @@ TEST(InputRoutingTest, PassthroughPreservesEscapeBackTextAndForcedUiOwnership) {
     checkUi('W');
 }
 
+TEST(InputRoutingTest, ChatOrCommandKeysPassThroughFromCleanTopLevelAndReleaseEditorKeys) {
+    constexpr std::array<uint32_t, 2> kChatKeys = {'T', 0xBFu};
+    for (uint32_t key : kChatKeys) {
+        KeyInputRouter  router;
+        KeyRouteContext uiCtx{.uiVisible = true};
+        EXPECT_TRUE(router.routeKey('W', true, 'w', uiCtx).queuedForUi);
+        DrainedKeyFrame const beforeChat = router.takeFrame([](uint32_t) { return true; });
+        ASSERT_EQ(beforeChat.events.size(), 1u);
+        EXPECT_TRUE(router.hasUiPressedKey('W'));
+
+        KeyRouteContext chatCtx{.uiVisible = true, .isChatOrCommandKey = true};
+        auto const      down = router.routeKey(key, true, 0u, chatCtx);
+        EXPECT_TRUE(down.deliverToGame);
+        EXPECT_FALSE(down.queuedForUi);
+        EXPECT_TRUE(router.hasGamePressedKey(key));
+        EXPECT_FALSE(router.hasUiPressedKey('W'));
+
+        DrainedKeyFrame const afterChat = router.takeFrame([](uint32_t) { return true; });
+        ASSERT_EQ(afterChat.pendingReleases.size(), 1u);
+        EXPECT_EQ(afterChat.pendingReleases[0], static_cast<uint32_t>('W'));
+
+        auto const up = router.routeKey(key, false, 0u, chatCtx);
+        EXPECT_TRUE(up.deliverToGame);
+        EXPECT_FALSE(up.queuedForUi);
+        EXPECT_FALSE(router.hasGamePressedKey(key));
+        EXPECT_FALSE(router.isPhysicalKeyDown(key));
+        EXPECT_EQ(router.queuedCount(), 0u);
+    }
+}
+
+TEST(InputRoutingTest, ChatOrCommandKeysRespectTextCaptureForceUiExportAndModal) {
+    constexpr std::array<uint32_t, 2> kChatKeys = {'T', 0xBFu};
+    for (uint32_t key : kChatKeys) {
+        // Text input capture routes strictly to UI even when blockNativePause is set.
+        {
+            KeyInputRouter  router;
+            KeyRouteContext ctx{
+                .uiVisible          = true,
+                .uiKeyboardCaptured = true,
+                .blockNativePause   = true,
+                .isChatOrCommandKey = true,
+            };
+            auto const down = router.routeKey(key, true, key == 'T' ? 't' : '/', ctx);
+            EXPECT_FALSE(down.deliverToGame);
+            EXPECT_TRUE(down.queuedForUi);
+            EXPECT_FALSE(router.hasGamePressedKey(key));
+            auto const up = router.routeKey(key, false, 0u, ctx);
+            EXPECT_FALSE(up.deliverToGame);
+            EXPECT_TRUE(up.queuedForUi);
+        }
+
+        // Forced UI routes strictly to UI.
+        {
+            KeyInputRouter  router;
+            KeyRouteContext ctx{
+                .uiVisible            = true,
+                .forceUi              = true,
+                .allowPassthroughKeys = true,
+                .isChatOrCommandKey   = true,
+            };
+            auto const down = router.routeKey(key, true, 0u, ctx);
+            EXPECT_FALSE(down.deliverToGame);
+            EXPECT_TRUE(down.queuedForUi);
+            auto const up = router.routeKey(key, false, 0u, ctx);
+            EXPECT_FALSE(up.deliverToGame);
+            EXPECT_TRUE(up.queuedForUi);
+        }
+
+        // Export active (blockNativePause) swallows chat keys even when passthrough or game capture is set.
+        {
+            KeyInputRouter  router;
+            KeyRouteContext ctx{
+                .uiVisible            = true,
+                .gameInputCaptured    = true,
+                .allowPassthroughKeys = true,
+                .blockNativePause     = true,
+                .isChatOrCommandKey   = true,
+            };
+            auto const down = router.routeKey(key, true, 0u, ctx);
+            EXPECT_FALSE(down.deliverToGame);
+            EXPECT_FALSE(down.queuedForUi);
+            EXPECT_FALSE(router.hasGamePressedKey(key));
+            auto const up = router.routeKey(key, false, 0u, ctx);
+            EXPECT_FALSE(up.deliverToGame);
+            EXPECT_FALSE(up.queuedForUi);
+        }
+
+        // Modal open (editorConsumesEscape) blocks chat keys from reaching the game.
+        {
+            KeyInputRouter  router;
+            KeyRouteContext ctx{
+                .uiVisible            = true,
+                .allowPassthroughKeys = true,
+                .editorConsumesEscape = true,
+                .isChatOrCommandKey   = true,
+            };
+            auto const down = router.routeKey(key, true, 0u, ctx);
+            EXPECT_FALSE(down.deliverToGame);
+            EXPECT_TRUE(down.queuedForUi);
+            EXPECT_FALSE(router.hasGamePressedKey(key));
+            auto const up = router.routeKey(key, false, 0u, ctx);
+            EXPECT_FALSE(up.deliverToGame);
+            EXPECT_TRUE(up.queuedForUi);
+        }
+
+        // Native menu open does not trigger clean top-level editor-key release passthrough.
+        {
+            KeyInputRouter  router;
+            KeyRouteContext ctx{
+                .uiVisible          = true,
+                .nativeMenuOpen     = true,
+                .isChatOrCommandKey = true,
+            };
+            auto const down = router.routeKey(key, true, 0u, ctx);
+            EXPECT_FALSE(down.deliverToGame);
+            EXPECT_TRUE(down.queuedForUi);
+            auto const up = router.routeKey(key, false, 0u, ctx);
+            EXPECT_FALSE(up.deliverToGame);
+            EXPECT_TRUE(up.queuedForUi);
+        }
+    }
+}
+
 TEST(InputRoutingTest, QueueOverflowAndFocusLossMaintainCleanState) {
     KeyInputRouter     router;
     constexpr uint32_t kActiveUiKey = 0x31u;

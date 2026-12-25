@@ -9,6 +9,7 @@ namespace PacketIds {
 inline constexpr uint16_t Disconnect                              = 5;
 inline constexpr uint16_t ResourcePacksInfo                       = 6;
 inline constexpr uint16_t ResourcePackStack                       = 7;
+inline constexpr uint16_t Text                                    = 9;
 inline constexpr uint16_t SetTime                                 = 10;
 inline constexpr uint16_t StartGame                               = 11;
 inline constexpr uint16_t AddPlayer                               = 12;
@@ -50,6 +51,7 @@ inline constexpr uint16_t GameRulesChanged                        = 72;
 inline constexpr uint16_t BossEvent                               = 74;
 inline constexpr uint16_t ShowCredits                             = 75;
 inline constexpr uint16_t AvailableCommands                       = 76;
+inline constexpr uint16_t CommandRequest                          = 77;
 inline constexpr uint16_t UpdateTrade                             = 80;
 inline constexpr uint16_t UpdateEquip                             = 81;
 inline constexpr uint16_t Transfer                                = 85;

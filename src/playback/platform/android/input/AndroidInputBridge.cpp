@@ -61,6 +61,7 @@ constexpr int kKeyCodeVolumeUp   = 24;
 constexpr int kKeyCodeVolumeDown = 25;
 constexpr int kKeyCodePower      = 26;
 constexpr int kKeyCodeA          = 29;
+constexpr int kKeyCodeT          = 48;
 constexpr int kKeyCodeZ          = 54;
 constexpr int kKeyCodeAltLeft    = 57;
 constexpr int kKeyCodeAltRight   = 58;
@@ -75,6 +76,7 @@ constexpr int kKeyCodeEquals     = 70;
 constexpr int kKeyCodeLeftBrack  = 71;
 constexpr int kKeyCodeRightBrack = 72;
 constexpr int kKeyCodeBackslash  = 73;
+constexpr int kKeyCodeSlash      = 76;
 constexpr int kKeyCodePageUp     = 92;
 constexpr int kKeyCodePageDown   = 93;
 constexpr int kKeyCodeEscape     = 111;
@@ -933,6 +935,13 @@ bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t uni
     ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
 #endif
     std::lock_guard lock(mQueueMutex);
+    bool const      ctrl = mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeCtrlLeft))
+                        || mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeCtrlRight));
+    bool const      alt  = mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeAltLeft))
+                        || mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeAltRight));
+    ctx.isChatOrCommandKey =
+        !ctrl && !alt
+        && (keyCode == static_cast<uint32_t>(kKeyCodeT) || keyCode == static_cast<uint32_t>(kKeyCodeSlash));
     return mKeyRouter.routeKey(keyCode, down, unicodeChar, ctx).deliverToGame;
 }
 

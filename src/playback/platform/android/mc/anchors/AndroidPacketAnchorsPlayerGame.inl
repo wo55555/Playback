@@ -157,8 +157,14 @@ int callback(RuntimeImage const& img, uintptr_t ref, char kind, bool allowSetter
 void launchCtorFields(RuntimeImage const& img, AndroidGameAnchors& out) {
     auto& p = out.packets;
     if (out.levelSettingsDefaultCtorVa) {
-        int force = -1;
-        for (auto a : fields(img, out.levelSettingsDefaultCtorVa, 0)) {
+        auto const ctor           = out.levelSettingsDefaultCtorVa;
+        auto const [insns, count] = img.getInsns(ctor, img.funcSize(ctor) / 4);
+        size_t     retIdx         = 0;
+        while (retIdx < count && insns[retIdx] != kInsnRet) ++retIdx;
+        auto const ctorEnd       = ctor + retIdx * 4;
+        auto const defaultFields = fields(img, ctor, 0);
+        int        force         = -1;
+        for (auto a : defaultFields) {
             if (a.kind == 'B' && a.reg == 31 && decStrbUimm(word(img, a.pc)) && p.levelSettingsGameTypeOff >= 0
                 && a.off > p.levelSettingsGameTypeOff && a.off < p.levelSettingsGeneratorOff)
                 force = a.off;
@@ -172,12 +178,52 @@ void launchCtorFields(RuntimeImage const& img, AndroidGameAnchors& out) {
                 p.levelSettingsImmutableWorldOff = a.off + 1;
             if (a.kind == 'B' && a.off == p.levelSettingsRainLevelOff - 3) p.levelSettingsImmutableWorldOff = a.off;
         }
+        if (out.levelSettingsCommandsEnabledOff > 0 && p.levelSettingsDefaultSpawnOff > 0) {
+            uint32_t permOff   = 0;
+            int      permCount = 0;
+            for (auto a : defaultFields) {
+                if (a.pc >= ctorEnd) break;
+                if (a.kind != 'a' || a.reg != 0 || a.off <= static_cast<int>(out.levelSettingsCommandsEnabledOff)
+                    || a.off >= p.levelSettingsDefaultSpawnOff)
+                    continue;
+                bool followedByBl = false;
+                for (int i = 1; i <= 6; ++i) {
+                    auto pc = a.pc + i * 4;
+                    if (pc >= ctorEnd) break;
+                    if (auto b = decBBl(word(img, pc), pc)) {
+                        followedByBl = b->isBl;
+                        break;
+                    }
+                }
+                if (!followedByBl) continue;
+                auto const off = static_cast<uint32_t>(a.off);
+                if (permCount == 0 || off != permOff) {
+                    permOff = off;
+                    ++permCount;
+                }
+            }
+            if (permCount == 1) out.levelSettingsDefaultPermissionsOff = permOff;
+        }
     }
     if (!out.levelSettingsFromLevelDataCtorVa || p.levelSettingsLanBroadcastIntentOff < 0) return;
-    for (auto a : fields(img, out.levelSettingsFromLevelDataCtorVa, 0)) {
-        if (a.kind == 'B' && a.reg != 31 && decStrbUimm(word(img, a.pc)) && a.off > p.levelSettingsLanBroadcastIntentOff
-            && a.off + 1 == p.levelSettingsDisablePlayerInteractionsOff)
+    auto const fromDataFields = fields(img, out.levelSettingsFromLevelDataCtorVa, 0);
+    for (size_t i = 0; i < fromDataFields.size(); ++i) {
+        auto const& a = fromDataFields[i];
+        if (a.kind != 'B' || a.reg == 31 || !decStrbUimm(word(img, a.pc))) continue;
+        if (a.off > p.levelSettingsLanBroadcastIntentOff && a.off + 1 == p.levelSettingsDisablePlayerInteractionsOff)
             p.levelSettingsDaylightCycleOff = a.off;
+        if (p.levelSettingsDisablePlayerInteractionsOff >= 0 && out.levelSettingsCommandsEnabledOff > 0
+            && a.off == p.levelSettingsDisablePlayerInteractionsOff + 1
+            && static_cast<uint32_t>(a.off + 2) == out.levelSettingsCommandsEnabledOff) {
+            for (size_t j = i + 1; j < fromDataFields.size(); ++j) {
+                auto const& next = fromDataFields[j];
+                if (next.kind != 'B') continue;
+                if (next.reg != 31 && decStrbUimm(word(img, next.pc)) && next.off > 0
+                    && static_cast<uint32_t>(next.off) == out.levelSettingsCommandsEnabledOff)
+                    out.levelSettingsCheatsEnabledOff = static_cast<uint32_t>(a.off);
+                break;
+            }
+        }
     }
 }
 
@@ -303,6 +349,7 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
         Multiplayer,
         Lan,
         DisableInteractions,
+        CommandsEnabled,
         LegacyMultiplayer,
         LegacyLan,
         LegacyDisableInteractions,
@@ -329,6 +376,7 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
         "Multiplayer Game Intent",
         "LAN Broadcast Intent",
         "Disable Player Interactions",
+        "Commands Enabled",
         "Was Multiplayer intended to be enabled?",
         "Was LAN broadcasting intended to be enabled?",
         "DisablePlayerInteractions ?",
@@ -378,6 +426,8 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
             p.levelSettingsMultiplayerIntentOff         = callback(img, related(ref, Multiplayer), 'B');
             p.levelSettingsLanBroadcastIntentOff        = callback(img, related(ref, Lan), 'B');
             p.levelSettingsDisablePlayerInteractionsOff = callback(img, disable, 'B');
+            if (int cmdOff = callback(img, related(ref, CommandsEnabled), 'B'); cmdOff > 0)
+                out.levelSettingsCommandsEnabledOff = static_cast<uint32_t>(cmdOff);
         } else {
             // Preserve weather-only matches while looking for a complete launch schema or writer.
             if (day >= 0 && r > day && l == r + 4) {
@@ -424,6 +474,8 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
                 p.levelSettingsMultiplayerIntentOff         = read(LegacyMultiplayer, 'b');
                 p.levelSettingsLanBroadcastIntentOff        = read(LegacyLan, 'b');
                 p.levelSettingsDisablePlayerInteractionsOff = read(LegacyDisableInteractions, 'b');
+                if (int cmdOff = read(CommandsEnabled, 'b'); cmdOff > 0)
+                    out.levelSettingsCommandsEnabledOff = static_cast<uint32_t>(cmdOff);
                 // BlockPos is serialized as three consecutive word reads before GameRules.
                 int start = -1, count = 0;
                 for (auto v : direct) {

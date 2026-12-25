@@ -26,6 +26,7 @@ struct KeyRouteContext {
     bool editorConsumesEscape{false};
     bool blockNativePause{false};
     bool nativeMenuOpen{false};
+    bool isChatOrCommandKey{false};
 };
 
 struct KeyRouteOutcome {

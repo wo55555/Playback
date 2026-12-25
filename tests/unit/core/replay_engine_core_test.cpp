@@ -1552,6 +1552,10 @@ TEST(PacketStreamerTest, FiltersInjectablePacketIdsBySnapshotFlag) {
     EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::StartGame));
     EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket));
     EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket, /*isSnapshot=*/true));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::AvailableCommands));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::AvailableCommands, /*isSnapshot=*/true));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::UpdateSoftEnum));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::UpdateSoftEnum, /*isSnapshot=*/true));
     EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::Disconnect));
 }
 

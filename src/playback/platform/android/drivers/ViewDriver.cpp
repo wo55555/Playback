@@ -2157,7 +2157,9 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             for (auto const& key : std::get<0>(keys))
                 if (std::ranges::binary_search(v.hiddenRuntimeIds, key.runtimeId))
                     visibility.hiddenUniqueIds.insert(key.uniqueId);
-        } else if (!scene.hiddenEntities.empty()) return unavailable("entityVisibility", "Unresolved scene entity IDs");
+        } else if (!scene.hiddenEntities.empty()) {
+            // Unloaded or unresolved entity keys are kept in the scene filter until they appear in the world.
+        }
         if (needsBaseline(e) && (restoreBaseline || !c.baseline) && !rt.isWorldEnvHooked())
             return unavailable("environment", "Time and rain hooks inactive");
         if (restoreBaseline) {
