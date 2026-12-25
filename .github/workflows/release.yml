@@ -194,27 +194,25 @@ jobs:
       - id: ndk
         name: Resolve Android NDK
         run: |
+          desired_ndk="28.2.13676358"
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           ndk_home=""
-          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
-            ndk_home="${ANDROID_NDK_LATEST_HOME}"
-          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "${ANDROID_NDK_ROOT}" ]; then
+          if [ -d "${sdk_root}/ndk/${desired_ndk}" ]; then
+            ndk_home="${sdk_root}/ndk/${desired_ndk}"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ "$(basename "${ANDROID_NDK_ROOT}")" = "${desired_ndk}" ] && [ -d "${ANDROID_NDK_ROOT}" ]; then
             ndk_home="${ANDROID_NDK_ROOT}"
-          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk" ]; then
-            latest="$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)"
-            if [ -n "${latest}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk/${latest}" ]; then
-              ndk_home="${ANDROID_SDK_ROOT}/ndk/${latest}"
-            fi
+          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ "$(basename "${ANDROID_NDK_LATEST_HOME}")" = "${desired_ndk}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            ndk_home="${ANDROID_NDK_LATEST_HOME}"
           fi
           if [ -z "${ndk_home}" ]; then
-            sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
             sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
             if [ ! -x "${sdkmanager}" ]; then
               echo "sdkmanager not found at ${sdkmanager}" >&2
               exit 1
             fi
             yes | "${sdkmanager}" --licenses >/dev/null || true
-            "${sdkmanager}" "ndk;28.2.13676358"
-            ndk_home="${sdk_root}/ndk/28.2.13676358"
+            "${sdkmanager}" "ndk;${desired_ndk}"
+            ndk_home="${sdk_root}/ndk/${desired_ndk}"
           fi
           if [ ! -f "${ndk_home}/build/cmake/android.toolchain.cmake" ]; then
             echo "Android NDK toolchain missing at ${ndk_home}/build/cmake/android.toolchain.cmake" >&2
