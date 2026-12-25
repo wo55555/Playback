@@ -230,11 +230,15 @@ struct AndroidGameAnchors {
     uintptr_t hitResultWeakRefReleaseVa      = 0;
 
     // Persistent block and item NBT extraction
-    int32_t   levelBlockPaletteOff      = -1;
-    int       levelGetBlockPaletteSlot  = -1;
-    uintptr_t blockPaletteGetBlockVa    = 0;
-    uintptr_t blockGetSerializationIdVa = 0;
-    int32_t   blockSerializationIdOff   = -1;
+    int32_t   levelBlockPaletteOff        = -1;
+    int       levelGetBlockPaletteSlot    = -1;
+    uintptr_t blockPaletteGetBlockVa      = 0;
+    int       blockPaletteIsHashedSlot    = -1;
+    int       blockPaletteGetBlockSlot    = -1;
+    int32_t   blockPaletteSeqVecOff       = -1;
+    uintptr_t blockGetSerializationIdVa   = 0;
+    int32_t   blockSerializationIdOff     = -1;
+    int32_t   blockSerializationIdHashOff = -1;
     int       compoundTagWriteSlot      = -1;
     uintptr_t compoundTagWriteVa        = 0;
     uintptr_t nbtIoWriteVa              = 0;

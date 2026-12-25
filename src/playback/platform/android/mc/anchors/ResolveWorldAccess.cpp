@@ -2189,8 +2189,21 @@ void resolveNbtWrite(ResolveContext& ctx, uintptr_t table, ResolveContext::Addre
     if (writers.size() == 1) ctx.out.nbtIoWriteVa = *writers.begin();
 }
 
-uintptr_t paletteGetBlock(RuntimeImage const& img, ResolveContext::Addresses const& slots) {
-    std::set<uintptr_t> matches, fallback;
+uintptr_t paletteGetBlock(
+    RuntimeImage const& img, ResolveContext::Addresses const& slots, int* outSlot = nullptr,
+    int32_t* outSeqVecOff = nullptr
+) {
+    struct Match {
+        uintptr_t fn   = 0;
+        int       slot = -1;
+        int32_t   off  = -1;
+    };
+    auto pick = [&](Match const& m) {
+        if (outSlot) *outSlot = m.slot;
+        if (outSeqVecOff) *outSeqVecOff = m.off;
+        return m.fn;
+    };
+    std::map<uintptr_t, Match> matches, fallback;
     for (size_t slot : {4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12}) {
         if (slot >= slots.size()) continue;
         auto const fn = img.resolveVeneer(slots[slot]);
@@ -2205,7 +2218,7 @@ uintptr_t paletteGetBlock(RuntimeImage const& img, ResolveContext::Addresses con
                     if ((p[j] & 0xffe01c00u) == 0xf8601800u && (p[j] & 31u) != 31u && !base.off[(p[j] >> 5) & 31u]) {
                         if (off >= 0x20 && off <= 0x80) return true;
                         // Wider layout matches require a unique function, even at slot 4.
-                        fallback.insert(fn);
+                        fallback.emplace(fn, Match{fn, static_cast<int>(slot), static_cast<int32_t>(off)});
                         return false;
                     }
                     base.step(p[j]);
@@ -2214,17 +2227,24 @@ uintptr_t paletteGetBlock(RuntimeImage const& img, ResolveContext::Addresses con
             };
             auto const ld = decLdrXUimm(p[i]);
             auto const pair = decLdpXSigned(p[i]);
-            if ((ld && indexed(ld->rn, ld->rt, ld->off))
-                || (pair && (indexed(pair->rn, pair->rt1, pair->off) || indexed(pair->rn, pair->rt2, pair->off + 8)))) {
-                if (slot == 4) return fn;
-                matches.insert(fn);
+            int32_t matchedOff = -1;
+            if (ld && indexed(ld->rn, ld->rt, ld->off)) {
+                matchedOff = ld->off;
+            } else if (pair) {
+                if (indexed(pair->rn, pair->rt1, pair->off)) matchedOff = pair->off;
+                else if (indexed(pair->rn, pair->rt2, pair->off + 8)) matchedOff = pair->off + 8;
+            }
+            if (matchedOff >= 0) {
+                Match const m{fn, static_cast<int>(slot), matchedOff};
+                if (slot == 4) return pick(m);
+                matches.emplace(fn, m);
                 break;
             }
             self.step(p[i]);
         }
     }
-    if (matches.empty() && fallback.size() == 1) return *fallback.begin();
-    return matches.size() == 1 ? *matches.begin() : 0;
+    if (matches.empty() && fallback.size() == 1) return pick(fallback.begin()->second);
+    return matches.size() == 1 ? pick(matches.begin()->second) : 0;
 }
 
 void resolvePalette(
@@ -2233,7 +2253,106 @@ void resolvePalette(
 ) {
     auto const& img = ctx.img;
     auto& out = ctx.out;
-    out.blockPaletteGetBlockVa = paletteGetBlock(img, ctx.getSlots("BlockPalette"));
+    auto const& paletteSlots = ctx.getSlots("BlockPalette");
+    out.blockPaletteGetBlockVa =
+        paletteGetBlock(img, paletteSlots, &out.blockPaletteGetBlockSlot, &out.blockPaletteSeqVecOff);
+    if (paletteSlots.size() > 2) {
+        auto const [p, n] = img.getInsns(img.resolveVeneer(paletteSlots[2]), 2);
+        auto const mz = n == 2 ? decMovzW(p[0]) : std::nullopt;
+        if (n == 2 && p[1] == kInsnRet && (decMovWWzr(p[0]) == 0 || (mz && mz->rd == 0 && mz->imm16 == 0))) {
+            out.blockPaletteIsHashedSlot = 2;
+        }
+    }
+    if (paletteSlots.size() > 5) {
+        auto const emptyOffsets = [] {
+            ArgumentOffsets o(0);
+            o.off.fill(-1);
+            return o;
+        };
+        auto const scanHashStore = [&](uintptr_t fn, unsigned blockReg, unsigned idReg, size_t maxInsns,
+                                       bool idIsPtr = false) {
+            std::set<int32_t> hits;
+            auto const [size, p, n] = img.getFuncInsns(fn, maxInsns);
+            (void)size;
+            ArgumentOffsets block(blockReg);
+            ArgumentOffsets val   = idIsPtr ? emptyOffsets() : ArgumentOffsets(idReg);
+            ArgumentOffsets idPtr = idIsPtr ? ArgumentOffsets(idReg) : emptyOffsets();
+            auto const stepVal = [&](uint32_t w) {
+                if (auto mv = decMovWReg(w); mv && mv->dst != 31) val.off[mv->dst] = val.off[mv->src];
+                else val.step(w);
+            };
+            for (size_t i = 0; i < n; ++i) {
+                if (auto st = decStrWUimm(p[i]);
+                    st && st->off >= 0x80 && st->off <= 0x200 && (st->off % 4 == 0)
+                    && block.off[st->rn] == 0 && val.off[st->rt] == 0) {
+                    hits.insert(st->off);
+                }
+                if (idIsPtr) {
+                    if (auto ld = decLdrWUimm(p[i]);
+                        ld && ld->off == 0 && ld->rt != 31 && idPtr.off[ld->rn] == 0) {
+                        val.off[ld->rt] = 0;
+                    } else {
+                        stepVal(p[i]);
+                    }
+                    idPtr.step(p[i]);
+                } else {
+                    stepVal(p[i]);
+                }
+                block.step(p[i]);
+            }
+            return hits;
+        };
+        auto const fn = img.resolveVeneer(paletteSlots[5]);
+        auto hits = scanHashStore(fn, 1, 2, 64);
+        if (hits.empty()) {
+            auto const [size, p, n] = img.getFuncInsns(fn, 64);
+            std::set<std::pair<uintptr_t, bool>> targets;
+            ArgumentOffsets block(1), val(2);
+            ArgumentOffsets spPtr = emptyOffsets();
+            std::set<int32_t> spIdOffs;
+            auto const stepVal = [&](uint32_t w) {
+                if (auto mv = decMovWReg(w); mv && mv->dst != 31) val.off[mv->dst] = val.off[mv->src];
+                else val.step(w);
+            };
+            for (size_t i = 0; i < n; ++i) {
+                if (auto br = decBBl(p[i], fn + i * 4)) {
+                    bool const externalTail = !br->isBl && (br->target < fn || br->target >= fn + size);
+                    if ((br->isBl || externalTail) && block.off[0] == 0) {
+                        if (val.off[1] == 0) {
+                            targets.emplace(img.resolveVeneer(br->target), false);
+                        } else if (spPtr.off[1] >= 0 && spIdOffs.count(spPtr.off[1])) {
+                            targets.emplace(img.resolveVeneer(br->target), true);
+                        }
+                    }
+                }
+                if (auto st = decStrWUimm(p[i]); st && st->rn == 31) {
+                    if (val.off[st->rt] == 0) spIdOffs.insert(st->off);
+                    else spIdOffs.erase(st->off);
+                } else if (auto stx = decStrXUimm(p[i]); stx && stx->rn == 31) {
+                    spIdOffs.erase(stx->off);
+                    spIdOffs.erase(stx->off + 4);
+                }
+                if (auto add = decAddXUimm(p[i]); add && add->rn == 31 && add->rd != 31) {
+                    spPtr.off[add->rd] = add->imm;
+                } else if (auto addSp = decAddXUimm(p[i]); addSp && addSp->rd == 31) {
+                    spPtr = emptyOffsets();
+                    spIdOffs.clear();
+                } else if (auto subSp = decSubXUimm(p[i]); subSp && subSp->rd == 31) {
+                    spPtr = emptyOffsets();
+                    spIdOffs.clear();
+                } else {
+                    spPtr.step(p[i]);
+                }
+                block.step(p[i]);
+                stepVal(p[i]);
+            }
+            for (auto [target, idIsPtr] : targets) {
+                auto const sub = scanHashStore(target, 0, 1, 32, idIsPtr);
+                hits.insert(sub.begin(), sub.end());
+            }
+        }
+        if (hits.size() == 1) out.blockSerializationIdHashOff = *hits.begin();
+    }
 
     std::map<int, int> getters;
     auto const& level = ctx.getSlots("Level");

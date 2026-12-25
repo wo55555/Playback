@@ -737,7 +737,9 @@ namespace {
     X(renderChunkCoordinatorOnAreaChangedSlot)                                                                         \
     X(cnhHandleItemRegistryPacketSlot)                                                                                 \
     X(levelGetItemRegistrySlot)                                                                                        \
-    X(cnhHandleDimensionDataPacketSlot)
+    X(cnhHandleDimensionDataPacketSlot)                                                                                \
+    X(blockPaletteIsHashedSlot)                                                                                        \
+    X(blockPaletteGetBlockSlot)
 
 #define PLAYBACK_WORLD_FULL_SLOTS(X)                                                                                   \
     X(levelGetBlockPaletteSlot)                                                                                        \
@@ -773,7 +775,9 @@ namespace {
     X(levelDimensionMgrSubOff)                                                                                         \
     X(dimensionManagerFactoryOff)                                                                                      \
     X(levelBlockPaletteOff)                                                                                            \
+    X(blockPaletteSeqVecOff)                                                                                           \
     X(blockSerializationIdOff)                                                                                         \
+    X(blockSerializationIdHashOff)                                                                                     \
     X(weatherFogLevelOff)                                                                                              \
     X(screenContextFrameAlphaOff)                                                                                      \
     X(screenContextFrameAlphaIdxOff)                                                                                   \

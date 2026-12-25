@@ -75,11 +75,55 @@ std::string saveCompound(Runtime& rt, void const* tag) {
     return out;
 }
 std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
-    auto const& a = rt.anchors();
-    auto palette = readField<void*>(level, a.levelBlockPaletteOff);
+    auto const& a       = rt.anchors();
+    auto        palette = readField<void*>(level, a.levelBlockPaletteOff);
     if (!isSanePtr(palette)) return {};
-    using GetBlock = void const* (*)(void const*, uint32_t const*);
-    auto block = reinterpret_cast<GetBlock>(mc::stripTag(a.blockPaletteGetBlockVa))(palette, &runtimeId);
+    bool hashed = false;
+    if (a.blockPaletteIsHashedSlot >= 0) {
+        using IsHashed = bool (*)(void const*);
+        if (auto const fn = resolveInstanceVtableFn(palette, a.blockPaletteIsHashedSlot, 0, a))
+            hashed = reinterpret_cast<IsHashed>(fn)(palette);
+    }
+    void const* block = nullptr;
+    if (hashed || a.blockPaletteIsHashedSlot < 0) {
+        using GetBlock = void const* (*)(void const*, uint32_t const*);
+        auto const fn  = resolveInstanceVtableFn(palette, a.blockPaletteGetBlockSlot, a.blockPaletteGetBlockVa, a);
+        if (fn) {
+            auto const* candidate = reinterpret_cast<GetBlock>(fn)(palette, &runtimeId);
+            if (isSanePtr(candidate)
+                && (a.blockSerializationIdHashOff < 0
+                    || readField<uint32_t>(candidate, a.blockSerializationIdHashOff) == runtimeId)) {
+                block = candidate;
+            }
+        }
+    }
+    uintptr_t beginAddr = 0;
+    size_t    count     = 0;
+    if (a.blockPaletteSeqVecOff >= 0) {
+        auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+        auto const end =
+            mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t))));
+        if (isSaneAddr(begin) && isSaneAddr(end) && end >= begin && (end - begin) % sizeof(void*) == 0) {
+            auto const n = static_cast<size_t>((end - begin) / sizeof(void*));
+            if (n <= (size_t{1} << 20)) {
+                beginAddr = begin;
+                count     = n;
+            }
+        }
+    }
+    if (!block && !hashed && runtimeId < count) {
+        block = reinterpret_cast<void const* const*>(beginAddr)[runtimeId];
+    }
+    if (!isSanePtr(block) && count > 0 && a.blockSerializationIdHashOff >= 0) {
+        auto const* const entries = reinterpret_cast<void const* const*>(beginAddr);
+        for (size_t i = 0; i < count; ++i) {
+            auto const* candidate = entries[i];
+            if (isSanePtr(candidate) && readField<uint32_t>(candidate, a.blockSerializationIdHashOff) == runtimeId) {
+                block = candidate;
+                break;
+            }
+        }
+    }
     if (!isSanePtr(block)) return {};
     return saveCompound(rt, static_cast<uint8_t const*>(block) + a.blockSerializationIdOff);
 }
@@ -249,7 +293,7 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
                 bool const batch = id == ids::UpdateSubChunkBlocks;
                 bool const signedY = playback::game::system::protocolVersion(c) >= 944;
                 auto readBlock = [&](uint32_t layer) {
-                    auto& entry = out.blocks.emplace_back();
+                    core::format::PersistentBlockUpdateEntry entry{};
                     entry.x = in.integer();
                     entry.y = signedY ? in.integer() : static_cast<int32_t>(in.word());
                     entry.z = in.integer();
@@ -261,7 +305,8 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
                         in.wide();
                     }
                     entry.blockNbt = saveBlock(rt, level, runtimeId);
-                    if (entry.blockNbt.empty()) throw BadUpdate{};
+                    if (entry.blockNbt.empty()) return;
+                    out.blocks.push_back(std::move(entry));
                 };
                 if (batch) {
                     for (int i = 0; i < 3; ++i) in.integer(); // Subchunk origin.
