@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
@@ -230,6 +231,13 @@ void PacketStreamer::configureArchive(ReplayArchiveContext const& archive) {
 }
 
 void PacketStreamer::invalidateGeneration() noexcept { discardQueuedDispatches(); }
+
+void PacketStreamer::setBlockOverrides(model::BlockOverrideSet overrides) {
+    overrides.normalize();
+    std::lock_guard lock(mRosterMutex);
+    mHasBlockOverrides.store(!overrides.isDefault(), std::memory_order_release);
+    mBlockOverrides = std::move(overrides);
+}
 
 bool PacketStreamer::hasInFlight() const noexcept { return mInjectInFlight->load(std::memory_order_acquire) != 0; }
 
@@ -856,6 +864,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
         std::lock_guard rosterLock(mRosterMutex);
         return mNativeWorldGeneration;
     }();
+    int32_t const protocolVersion = mHost.system().protocolVersion();
     struct Dispatch {
         std::vector<QueuedPacket> packets;
         std::size_t               next{0};
@@ -884,6 +893,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                  streamGeneration,
                  generation,
                  worldGeneration,
+                 protocolVersion,
                  pending] {
         auto const streamIsStale = [&] {
             return !alive->load(std::memory_order_acquire) || !streamActive->load(std::memory_order_acquire)
@@ -904,10 +914,26 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                     continue;
                 }
             }
+            bool suppressBlock = false;
+            if (pkt.packetId == protocol::PacketIds::UpdateBlock
+                || pkt.packetId == protocol::PacketIds::UpdateBlockSynced) {
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                if (streamIsStale()) break;
+                if (mHasBlockOverrides.load(std::memory_order_acquire)) {
+                    std::lock_guard rosterLock(mRosterMutex);
+                    suppressBlock = shouldSuppressRecordedBlockPacket(
+                        pkt.packetId,
+                        pkt.payload,
+                        guard.dimensionId,
+                        protocolVersion,
+                        mBlockOverrides
+                    );
+                }
+            }
             std::optional<EquipmentObservation> equipment;
             if (pkt.packetId == protocol::PacketIds::PlayerEquipment) equipment.emplace();
-            auto const      status   = host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload);
-            bool const      accepted = game::isOk(status);
+            bool const accepted =
+                suppressBlock || game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload));
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
             if (!alive->load(std::memory_order_acquire)) break;
             if (pkt.rosterTicket) {

@@ -143,6 +143,7 @@ void copySceneScopeFields(Dst& dst, Src const& src) {
     dst.skyMode                = src.skyMode;
     dst.skyColor               = src.skyColor;
     dst.visibility             = src.visibility;
+    dst.blockOverrides         = src.blockOverrides;
     dst.audioTracks            = src.audioTracks;
     dst.exportInTick   = src.exportInTick;
     dst.exportOutTick  = src.exportOutTick;

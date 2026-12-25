@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/model/BlockOverride.h"
 #include "playback/core/protocol/PacketModels.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
@@ -103,6 +104,7 @@ public:
     void                             configureArchive(ReplayArchiveContext const& archive);
     void                             invalidateGeneration() noexcept;
     void                             discardQueuedDispatches() noexcept;
+    void                             setBlockOverrides(model::BlockOverrideSet overrides);
     void                             mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const noexcept;
     [[nodiscard]] bool               hasInFlight() const noexcept;
     [[nodiscard]] ReplayEntityRoster roster() const;
@@ -276,6 +278,8 @@ private:
     std::optional<int>                       mRecordedHotbarSlot;
     std::unordered_map<uint64_t, uint8_t>    mEntityHotbarSlots;
     uint64_t                                 mNativeWorldGeneration{1};
+    std::atomic<bool>                        mHasBlockOverrides{false};
+    model::BlockOverrideSet                  mBlockOverrides;
 
     // Seek and movement encoding need the speculative roster before injection completes.
     struct RosterChange {

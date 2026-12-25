@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <unordered_set>
 
 namespace playback::state::editing {
@@ -614,6 +616,69 @@ SceneVisibility sceneVisibilityFrom(json const& node) {
     return visibility;
 }
 
+int32_t int32Or(json const& node, char const* key, int32_t fallback) {
+    auto const value = node.find(key);
+    if (value == node.end() || !value->is_number_integer()) return fallback;
+    if (value->is_number_unsigned()) {
+        auto const raw = value->get<uint64_t>();
+        if (raw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return fallback;
+        return static_cast<int32_t>(raw);
+    }
+    auto const raw = value->get<int64_t>();
+    if (raw < std::numeric_limits<int32_t>::min() || raw > std::numeric_limits<int32_t>::max()) return fallback;
+    return static_cast<int32_t>(raw);
+}
+
+std::optional<uint32_t> uint32Opt(json const& node, char const* key) {
+    auto const value = node.find(key);
+    if (value == node.end() || !value->is_number_integer()) return std::nullopt;
+    if (value->is_number_unsigned()) {
+        auto const raw = value->get<uint64_t>();
+        if (raw > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return std::nullopt;
+        return static_cast<uint32_t>(raw);
+    }
+    auto const raw = value->get<int64_t>();
+    if (raw < 0 || raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) return std::nullopt;
+    return static_cast<uint32_t>(raw);
+}
+
+json toJson(BlockOverrideSet const& overrides) {
+    auto array = json::array();
+    for (auto const& entry : overrides.entries) {
+        json item{
+            {"dim",       entry.dim      },
+            {"x",         entry.x        },
+            {"y",         entry.y        },
+            {"z",         entry.z        },
+            {"layer",     entry.layer    },
+            {"canonical", entry.canonical},
+        };
+        if (entry.runtimeId.has_value()) {
+            item["runtimeId"] = *entry.runtimeId;
+        }
+        array.push_back(std::move(item));
+    }
+    return array;
+}
+
+BlockOverrideSet blockOverridesFrom(json const& node) {
+    BlockOverrideSet overrides;
+    for (auto const& item : node) {
+        if (!item.is_object()) continue;
+        BlockOverrideEntry entry;
+        entry.dim       = int32Or(item, "dim", 0);
+        entry.x         = int32Or(item, "x", 0);
+        entry.y         = int32Or(item, "y", 0);
+        entry.z         = int32Or(item, "z", 0);
+        entry.layer     = uint32Opt(item, "layer").value_or(0);
+        entry.canonical = stringOr(item, "canonical");
+        entry.runtimeId = uint32Opt(item, "runtimeId");
+        overrides.entries.push_back(std::move(entry));
+    }
+    overrides.normalize();
+    return overrides;
+}
+
 WeatherOverride weatherOverrideFrom(json const& node, char const* key) {
     auto const value = node.find(key);
     if (value == node.end()) return WeatherOverride::Recorded;
@@ -715,6 +780,9 @@ json toJson(Scene const& scene) {
     if (!scene.visibility.isDefault()) {
         result["visibility"] = toJson(scene.visibility);
     }
+    if (!scene.blockOverrides.isDefault()) {
+        result["blockOverrides"] = toJson(scene.blockOverrides);
+    }
     if (!scene.audioTracks.empty()) {
         auto audioTracks = json::array();
         for (auto const& track : scene.audioTracks) audioTracks.push_back(toJson(track));
@@ -769,6 +837,9 @@ Scene sceneFrom(json const& node) {
     scene.skyColor               = skyColorFrom(node, "skyColor");
     if (auto const* visibility = objectAt(node, "visibility")) {
         scene.visibility = sceneVisibilityFrom(*visibility);
+    }
+    if (auto const* blockOverrides = arrayAt(node, "blockOverrides")) {
+        scene.blockOverrides = blockOverridesFrom(*blockOverrides);
     }
     scene.audioTracks = audioTracksFrom(node);
     return scene;
@@ -826,6 +897,7 @@ std::string serializeProject(model::EditorStateExt const& project) {
                 synced.skyMode                = project.skyMode;
                 synced.skyColor               = project.skyColor;
                 synced.visibility             = project.visibility;
+                synced.blockOverrides         = project.blockOverrides;
                 synced.audioTracks    = project.audioTracks;
                 synced.exportInTick   = project.exportInTick;
                 synced.exportOutTick  = project.exportOutTick;
@@ -852,6 +924,7 @@ std::string serializeProject(model::EditorStateExt const& project) {
         fallback.skyMode                = project.skyMode;
         fallback.skyColor               = project.skyColor;
         fallback.visibility             = project.visibility;
+        fallback.blockOverrides         = project.blockOverrides;
         fallback.audioTracks    = project.audioTracks;
         fallback.exportInTick   = project.exportInTick;
         fallback.exportOutTick = project.exportOutTick;
@@ -957,6 +1030,7 @@ bool deserializeProject(std::string const& payload, model::EditorStateExt& proje
         loaded.skyMode                = it->skyMode;
         loaded.skyColor               = it->skyColor;
         loaded.visibility             = it->visibility;
+        loaded.blockOverrides         = it->blockOverrides;
         loaded.audioTracks    = it->audioTracks;
         loaded.exportInTick   = it->exportInTick;
         loaded.exportOutTick = it->exportOutTick;

@@ -1,4 +1,5 @@
 #include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
@@ -3620,6 +3621,152 @@ TEST(ReplayArchiveDispatchTest, PersistentSubChunkLeavesUncoveredNativeHeightInS
     EXPECT_EQ(upper.coord, (SubChunkCoord{column.dimensionId, column.chunkX, 1, column.chunkZ}));
     ASSERT_TRUE(upper.serializedSubChunk.has_value());
     EXPECT_EQ(*upper.serializedSubChunk, "upper");
+}
+
+TEST(BlockOverridePolicyTest, ParseUpdateBlockCoordsRespectsProtocolYEncoding) {
+    auto encodeUpdateBlock = [](int32_t x, int32_t y, int32_t z, uint32_t runtimeId, uint32_t layer, bool signedY) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        if (signedY) {
+            buf.writeVarInt(y);
+        } else {
+            buf.writeUnsignedVarInt(static_cast<uint32_t>(y));
+        }
+        buf.writeVarInt(z);
+        buf.writeUnsignedVarInt(runtimeId);
+        buf.writeUnsignedVarInt(3u);
+        buf.writeUnsignedVarInt(layer);
+        return std::string(buf.view());
+    };
+
+    auto const legacyPayload = encodeUpdateBlock(-12, 200, 34, 777u, 0u, false);
+    auto const legacyParsed  = parseUpdateBlockCoords(PacketIds::UpdateBlock, legacyPayload, 900);
+    ASSERT_TRUE(legacyParsed.has_value());
+    EXPECT_EQ(legacyParsed->x, -12);
+    EXPECT_EQ(legacyParsed->y, 200);
+    EXPECT_EQ(legacyParsed->z, 34);
+    EXPECT_EQ(legacyParsed->runtimeId, 777u);
+    EXPECT_EQ(legacyParsed->layer, 0u);
+
+    auto const modernPayload = encodeUpdateBlock(-12, -64, 34, 888u, 1u, true);
+    auto const modernParsed  = parseUpdateBlockCoords(PacketIds::UpdateBlock, modernPayload, 944);
+    ASSERT_TRUE(modernParsed.has_value());
+    EXPECT_EQ(modernParsed->x, -12);
+    EXPECT_EQ(modernParsed->y, -64);
+    EXPECT_EQ(modernParsed->z, 34);
+    EXPECT_EQ(modernParsed->runtimeId, 888u);
+    EXPECT_EQ(modernParsed->layer, 1u);
+
+    EXPECT_FALSE(parseUpdateBlockCoords(PacketIds::SetTime, modernPayload, 944).has_value());
+    EXPECT_FALSE(parseUpdateBlockCoords(PacketIds::UpdateBlock, {}, 944).has_value());
+    for (std::size_t len = 1; len < modernPayload.size(); ++len) {
+        EXPECT_FALSE(
+            parseUpdateBlockCoords(PacketIds::UpdateBlock, std::string_view(modernPayload).substr(0, len), 944)
+                .has_value()
+        );
+    }
+}
+
+TEST(BlockOverridePolicyTest, ParseUpdateBlockSyncedReadsLayerAndRejectsTruncatedTail) {
+    ByteBuffer buf;
+    buf.writeVarInt(5);
+    buf.writeVarInt(-10);
+    buf.writeVarInt(9);
+    buf.writeUnsignedVarInt(42u);
+    buf.writeUnsignedVarInt(3u);
+    buf.writeUnsignedVarInt(1u);
+    auto const truncated = std::string(buf.view());
+    EXPECT_FALSE(parseUpdateBlockCoords(PacketIds::UpdateBlockSynced, truncated, 944).has_value());
+
+    buf.writeUnsignedVarInt64(12345u);
+    buf.writeUnsignedVarInt64(2u);
+    auto const full   = std::string(buf.view());
+    auto const parsed = parseUpdateBlockCoords(PacketIds::UpdateBlockSynced, full, 944);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->x, 5);
+    EXPECT_EQ(parsed->y, -10);
+    EXPECT_EQ(parsed->z, 9);
+    EXPECT_EQ(parsed->runtimeId, 42u);
+    EXPECT_EQ(parsed->layer, 1u);
+}
+
+TEST(BlockOverridePolicyTest, ShouldSuppressRecordedBlockPacketMatchesExactCoordLayerDim) {
+    ByteBuffer buf;
+    buf.writeVarInt(10);
+    buf.writeVarInt(64);
+    buf.writeVarInt(-20);
+    buf.writeUnsignedVarInt(100u);
+    buf.writeUnsignedVarInt(3u);
+    buf.writeUnsignedVarInt(1u);
+    auto const payload = std::string(buf.view());
+
+    model::BlockOverrideSet overrides;
+    EXPECT_FALSE(shouldSuppressRecordedBlockPacket(PacketIds::UpdateBlock, payload, 0, 944, overrides));
+
+    overrides.set({.dim = 0, .x = 10, .y = 64, .z = -20, .layer = 1u, .canonical = "minecraft:stone"});
+    EXPECT_TRUE(shouldSuppressRecordedBlockPacket(PacketIds::UpdateBlock, payload, 0, 944, overrides));
+    EXPECT_FALSE(shouldSuppressRecordedBlockPacket(PacketIds::UpdateBlock, payload, 1, 944, overrides));
+    EXPECT_FALSE(shouldSuppressRecordedBlockPacket(PacketIds::SetTime, payload, 0, 944, overrides));
+
+    ByteBuffer otherLayerBuf;
+    otherLayerBuf.writeVarInt(10);
+    otherLayerBuf.writeVarInt(64);
+    otherLayerBuf.writeVarInt(-20);
+    otherLayerBuf.writeUnsignedVarInt(100u);
+    otherLayerBuf.writeUnsignedVarInt(3u);
+    otherLayerBuf.writeUnsignedVarInt(0u);
+    EXPECT_FALSE(
+        shouldSuppressRecordedBlockPacket(PacketIds::UpdateBlock, otherLayerBuf.view(), 0, 944, overrides)
+    );
+
+    ByteBuffer otherCoordBuf;
+    otherCoordBuf.writeVarInt(11);
+    otherCoordBuf.writeVarInt(64);
+    otherCoordBuf.writeVarInt(-20);
+    otherCoordBuf.writeUnsignedVarInt(100u);
+    otherCoordBuf.writeUnsignedVarInt(3u);
+    otherCoordBuf.writeUnsignedVarInt(1u);
+    EXPECT_FALSE(
+        shouldSuppressRecordedBlockPacket(PacketIds::UpdateBlock, otherCoordBuf.view(), 0, 944, overrides)
+    );
+}
+
+TEST(PacketStreamerTest, SuppressesOverriddenUpdateBlockPacket) {
+    ReplayTestContext gameTest;
+    PacketStreamer    streamer(gameTest.ctx);
+    auto const        guard = game::client::sessionState(gameTest.ctx).guard;
+    auto const        proto = game::system::protocolVersion(gameTest.ctx);
+
+    auto encode = [proto](int32_t x, int32_t y, int32_t z, uint32_t layer) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        if (proto >= kSignedUpdateBlockYProtocolVersion) {
+            buf.writeVarInt(y);
+        } else {
+            buf.writeUnsignedVarInt(static_cast<uint32_t>(y));
+        }
+        buf.writeVarInt(z);
+        buf.writeUnsignedVarInt(55u);
+        buf.writeUnsignedVarInt(3u);
+        buf.writeUnsignedVarInt(layer);
+        return std::string(buf.view());
+    };
+
+    auto const suppressedPkt  = encode(3, 64, -7, 0u);
+    auto const passthroughPkt = encode(4, 64, -7, 0u);
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 3, .y = 64, .z = -7, .layer = 0u, .canonical = "minecraft:air"});
+    streamer.setBlockOverrides(overrides);
+    streamer.beginExternalStream();
+    auto const t1 = streamer.enqueueTrackedPacket(PacketIds::UpdateBlock, suppressedPkt);
+    auto const t2 = streamer.enqueueTrackedPacket(PacketIds::UpdateBlock, passthroughPkt);
+    ASSERT_TRUE(t1.has_value());
+    ASSERT_TRUE(t2.has_value());
+    streamer.pumpOnGameThread(guard, true);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t1));
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t2));
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{passthroughPkt});
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {

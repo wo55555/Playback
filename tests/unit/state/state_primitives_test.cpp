@@ -24,6 +24,8 @@ using editor::ui::widgets::EscapeState;
 namespace ClipOps = state::editing::ClipOps;
 using state::editing::deserializeProject;
 using state::editing::serializeProject;
+using state::editing::model::BlockOverrideEntry;
+using state::editing::model::BlockOverrideSet;
 using state::editing::model::CameraEntity;
 using state::editing::model::CameraInterpolationType;
 using state::editing::model::CameraKeyframe;
@@ -585,6 +587,132 @@ TEST(ProjectSerializerTest, ToleratesInvalidOptionalFieldsAndRejectsUnsupportedV
     EXPECT_FALSE(error.empty());
     EXPECT_EQ(unsupportedLoaded.skyMode, SkyMode::Vanilla);
     EXPECT_EQ(unsupportedLoaded.skyColor, DefaultSkyColor);
+}
+
+TEST(BlockOverrideSetTest, NormalizesSetsFindsAndRemovesByCoordinatesAndLayer) {
+    BlockOverrideSet overrides;
+    EXPECT_TRUE(overrides.isDefault());
+    EXPECT_EQ(overrides.find(0, 1, 2, 3), nullptr);
+    EXPECT_FALSE(overrides.remove(0, 1, 2, 3));
+
+    overrides.set({0, 10, 64, -5, 0, "minecraft:stone", std::nullopt});
+    overrides.set({0, 10, 64, -5, 1, "minecraft:water", 123u});
+    overrides.set({-1, 0, 70, 0, 0, "minecraft:netherrack", 456u});
+    EXPECT_FALSE(overrides.isDefault());
+    ASSERT_EQ(overrides.entries.size(), 3u);
+    EXPECT_EQ(overrides.entries[0].dim, -1);
+    EXPECT_EQ(overrides.entries[1].layer, 0u);
+    EXPECT_EQ(overrides.entries[2].layer, 1u);
+
+    // Overwrite existing key (dim, x, y, z, layer).
+    overrides.set({0, 10, 64, -5, 0, "minecraft:glass", 999u});
+    ASSERT_EQ(overrides.entries.size(), 3u);
+    auto const* found0 = overrides.find(0, 10, 64, -5);
+    ASSERT_NE(found0, nullptr);
+    EXPECT_EQ(found0->canonical, "minecraft:glass");
+    EXPECT_EQ(found0->runtimeId, 999u);
+    auto const* found1 = overrides.find(0, 10, 64, -5, 1);
+    ASSERT_NE(found1, nullptr);
+    EXPECT_EQ(found1->canonical, "minecraft:water");
+
+    EXPECT_TRUE(overrides.remove(0, 10, 64, -5));
+    EXPECT_FALSE(overrides.remove(0, 10, 64, -5));
+    EXPECT_EQ(overrides.find(0, 10, 64, -5), nullptr);
+    EXPECT_NE(overrides.find(0, 10, 64, -5, 1), nullptr);
+
+    overrides.clear();
+    EXPECT_TRUE(overrides.isDefault());
+
+    // normalize() sorts by (dim, x, y, z, layer) and keeps the last duplicate.
+    BlockOverrideSet messy;
+    messy.entries = {
+        {1,  0,  0, 0, 0, "minecraft:end_stone", std::nullopt},
+        {0,  2, 64, 3, 0, "minecraft:dirt",      1u          },
+        {0,  1, 64, 3, 0, "minecraft:oak_log",   2u          },
+        {0,  2, 64, 3, 0, "minecraft:diamond",   3u          },
+        {0,  2, 64, 3, 1, "minecraft:water",     std::nullopt},
+    };
+    messy.normalize();
+    ASSERT_EQ(messy.entries.size(), 4u);
+    EXPECT_EQ(messy.entries[0].canonical, "minecraft:oak_log");
+    EXPECT_EQ(messy.entries[1].canonical, "minecraft:diamond");
+    EXPECT_EQ(messy.entries[1].runtimeId, 3u);
+    EXPECT_EQ(messy.entries[2].layer, 1u);
+    EXPECT_EQ(messy.entries[3].dim, 1);
+}
+
+TEST(ProjectSerializerTest, RoundTripsBlockOverridesOmitsWhenEmptyAndLoadsLegacyPayload) {
+    EditorStateExt project = makeProjectState(300);
+    project.projectName    = "block-override-test";
+
+    // Default empty blockOverrides is omitted from serialized JSON.
+    EXPECT_EQ(serializeProject(project).find("\"blockOverrides\""), std::string::npos);
+
+    project.blockOverrides.set({0, 12, 65, -8, 0, "minecraft:stone_bricks", std::nullopt});
+    project.blockOverrides.set({0, 12, 65, -8, 1, "minecraft:water", 0x80000001u});
+
+    Scene scene2;
+    scene2.id   = "scene_2";
+    scene2.name = "Scene 2";
+    scene2.blockOverrides.set({-1, 4, 32, 9, 0, "minecraft:basalt", 77u});
+    project.scenes.push_back(scene2);
+
+    Scene scene3;
+    scene3.id   = "scene_3";
+    scene3.name = "Scene 3";
+    project.scenes.push_back(scene3);
+
+    std::string const jsonText = serializeProject(project);
+    EXPECT_NE(jsonText.find("\"blockOverrides\""), std::string::npos);
+
+    EditorStateExt loaded;
+    std::string    error;
+    ASSERT_TRUE(deserializeProject(jsonText, loaded, error));
+    EXPECT_TRUE(error.empty());
+    ASSERT_EQ(loaded.scenes.size(), 3u);
+    EXPECT_EQ(loaded.blockOverrides, project.blockOverrides);
+    EXPECT_EQ(loaded.scenes[0].blockOverrides, project.blockOverrides);
+    EXPECT_EQ(loaded.scenes[1].blockOverrides, scene2.blockOverrides);
+    EXPECT_TRUE(loaded.scenes[2].blockOverrides.isDefault());
+
+    auto const* withRuntimeId = loaded.blockOverrides.find(0, 12, 65, -8, 1);
+    ASSERT_NE(withRuntimeId, nullptr);
+    EXPECT_EQ(withRuntimeId->runtimeId, 0x80000001u);
+    auto const* withoutRuntimeId = loaded.blockOverrides.find(0, 12, 65, -8, 0);
+    ASSERT_NE(withoutRuntimeId, nullptr);
+    EXPECT_FALSE(withoutRuntimeId->runtimeId.has_value());
+
+    // Backwards-compatible load when "blockOverrides" is absent or omits optional fields.
+    std::string const legacyPayload = R"({
+        "formatVersion": 1,
+        "totalTicks": 100,
+        "activeSceneId": "scene_1",
+        "scenes": [
+            { "id": "scene_1", "name": "Legacy Scene" },
+            { "id": "scene_2", "name": "Partial Entries", "blockOverrides": [
+                "bad",
+                { "dim": 0, "x": 1, "y": 2, "z": 3, "canonical": "minecraft:air" },
+                { "dim": 0, "x": 1, "y": 2, "z": 3, "canonical": "minecraft:gold_block", "runtimeId": 55 },
+                { "dim": 0, "x": 4, "y": 5, "z": 6, "layer": 2, "canonical": "minecraft:ice", "runtimeId": -1 }
+            ] }
+        ]
+    })";
+
+    EditorStateExt legacyLoaded;
+    error.clear();
+    ASSERT_TRUE(deserializeProject(legacyPayload, legacyLoaded, error));
+    ASSERT_EQ(legacyLoaded.scenes.size(), 2u);
+    EXPECT_TRUE(legacyLoaded.blockOverrides.isDefault());
+    EXPECT_TRUE(legacyLoaded.scenes[0].blockOverrides.isDefault());
+    ASSERT_EQ(legacyLoaded.scenes[1].blockOverrides.entries.size(), 2u);
+    auto const* deduped = legacyLoaded.scenes[1].blockOverrides.find(0, 1, 2, 3);
+    ASSERT_NE(deduped, nullptr);
+    EXPECT_EQ(deduped->layer, 0u);
+    EXPECT_EQ(deduped->canonical, "minecraft:gold_block");
+    EXPECT_EQ(deduped->runtimeId, 55u);
+    auto const* negRuntime = legacyLoaded.scenes[1].blockOverrides.find(0, 4, 5, 6, 2);
+    ASSERT_NE(negRuntime, nullptr);
+    EXPECT_FALSE(negRuntime->runtimeId.has_value());
 }
 
 TEST(PopupEscapeTest, ClosesOnlyKnownNonModalTopPopupOutsideTextInput) {
