@@ -101,7 +101,7 @@ bool AndroidGameRuntime::isPauseUiMissingAfterOpen() const noexcept {
 
 bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
     return mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire)
-        || mLrpTickRainHooked.load(std::memory_order_acquire);
+        && mLrpTickRainHooked.load(std::memory_order_acquire);
 }
 
 void AndroidGameRuntime::setSimPaused(bool paused) {
@@ -642,6 +642,7 @@ void AndroidGameRuntime::releaseOfflineRenderTimeHooks() {
 #endif
     mScreenViewRenderHooked.store(false, std::memory_order_release);
     mParticleEngineTickHooked.store(false, std::memory_order_release);
+    presentationHooks.particle.store(false, std::memory_order_release);
 }
 
 void AndroidGameRuntime::onScreenViewRender(void* screen, void* uiRenderContext) {
@@ -689,14 +690,31 @@ void AndroidGameRuntime::onParticleEngineTick(void* engine, float deltaSeconds, 
             reinterpret_cast<uint8_t const*>(engine) + mDetourAnchors.particleEngineInitializedOff,
             sizeof(initialized)
         );
-        if (step && initialized != 0) {
-            auto const tp = std::chrono::steady_clock::now() - *step;
-            static_assert(sizeof(tp) == 8 && std::is_trivially_copyable_v<decltype(tp)>);
-            std::memcpy(
-                reinterpret_cast<uint8_t*>(engine) + mDetourAnchors.particleEngineLastTickTimeOff,
-                &tp,
-                sizeof(tp)
+        if (initialized != 0) {
+            auto* const lastTickPtr =
+                reinterpret_cast<uint8_t*>(engine) + mDetourAnchors.particleEngineLastTickTimeOff;
+            static_assert(
+                sizeof(std::chrono::steady_clock::time_point) == 8
+                && std::is_trivially_copyable_v<std::chrono::steady_clock::time_point>
             );
+            if (step) {
+                auto const tp = std::chrono::steady_clock::now() - *step;
+                std::memcpy(lastTickPtr, &tp, sizeof(tp));
+            } else if (!freeze && mReplayIsolationActive.load(std::memory_order_acquire)) {
+                // First arg is frameAlpha (partial tick), not deltaSeconds; aging uses steady_clock::now() -
+                // mLastTickTime. Clamp elapsed to 50ms (1 Bedrock tick) during replay to prevent low-FPS catch-up
+                // bursts.
+                auto const                            now = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point prev{};
+                std::memcpy(&prev, lastTickPtr, sizeof(prev));
+                constexpr auto kMaxReplayElapsed = std::chrono::milliseconds(50);
+                if (prev > now) {
+                    std::memcpy(lastTickPtr, &now, sizeof(now));
+                } else if (now - prev > kMaxReplayElapsed) {
+                    auto const tp = now - kMaxReplayElapsed;
+                    std::memcpy(lastTickPtr, &tp, sizeof(tp));
+                }
+            }
         }
     }
     if (orig) {

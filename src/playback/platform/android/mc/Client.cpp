@@ -1338,6 +1338,11 @@ bool AndroidGameRuntime::initialize() {
                              pl::memory::HookPriority::Normal
                          ))) {
         playback::log::warn(game::activeContext(), "AndroidGameRuntime: failed to hook HUD touch controls visibility");
+    } else if (!touchVisible) {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: HUD touch controls visibility anchor unresolved; touch controls hide hook skipped"
+        );
     }
 
     if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {

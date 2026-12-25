@@ -225,7 +225,8 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.hasPacketReplayAnchors                                  = anchors.hasPacketReplayHooks();
     input.hasPersistentBlockAnchors                               = anchors.hasPersistentBlockHooks();
     input.hasPersistentItemAnchors                                = anchors.hasPersistentItemHooks();
-    input.hasParticleAgingAnchors                                 = anchors.particleEngineTickVa != 0;
+    input.hasParticleAgingAnchors = anchors.particleEngineTickVa != 0 && anchors.particleEngineInitializedOff >= 0
+                                 && anchors.particleEngineLastTickTimeOff >= 0;
     auto const& hooks                                             = platform::android::detail::presentationHooks;
     input.hasCameraRollAnchors       = anchors.hasCameraRollAnchors() && anchors.cameraUpdateVa != 0;
     input.cameraRollBound            = mc::cameraRollAvailable();
