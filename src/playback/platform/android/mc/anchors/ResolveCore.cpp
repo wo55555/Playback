@@ -54,11 +54,16 @@ namespace {
         auto const [size, ins, count] = img.getFuncInsns(fn, 8192u);
         if (!ins) continue;
         auto timerArg = [&](size_t call) -> std::optional<MemOp> {
-            size_t const start = call > 12u ? call - 12u : 0u;
+            size_t const start   = call > 12u ? call - 12u : 0u;
+            uint8_t      wantReg = 0;
             for (size_t k = call; k-- > start;) {
+                if (auto const mv = decMovXReg(ins[k]); mv && mv->dst == wantReg && mv->src < 31u) {
+                    wantReg = mv->src;
+                    continue;
+                }
                 auto const ld = decLdrXUimm(ins[k]);
-                if (ld && ld->rt == 0 && ld->rn >= 19 && ld->rn <= 29 && ld->off >= 0x100) return ld;
-                if (writesTimerGPReg32(ins[k], 0) || isTimerControlFlowInsn(ins[k])) break;
+                if (ld && ld->rt == wantReg && ld->rn >= 19 && ld->rn <= 29 && ld->off >= 0x100) return ld;
+                if (writesTimerGPReg32(ins[k], wantReg) || isTimerControlFlowInsn(ins[k])) break;
             }
             return std::nullopt;
         };
@@ -185,7 +190,9 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
             size_t const  cmpEnd = std::min(scanCnt, i + 8u);
             size_t        cmpIdx = scanCnt;
             for (size_t j = i + 1u; j < cmpEnd; ++j) {
-                if (auto const cmpRn = decCmpWImm(ins[j], 0xAu); cmpRn && *cmpRn == wN) {
+                auto cmpRn = decCmpWImm(ins[j], 0xAu);
+                if (!cmpRn) cmpRn = decCmpWImm(ins[j], 0xBu);
+                if (cmpRn && *cmpRn == wN) {
                     cmpIdx = j;
                     break;
                 }

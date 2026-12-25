@@ -438,7 +438,7 @@ std::optional<RegPair> decFcvtzsWS(uint32_t w) noexcept {
 }
 
 std::optional<uint8_t> decCmpWImm(uint32_t w, uint16_t imm12) noexcept {
-    if ((w & 0xFFC0001Fu) == (0x7100001Fu | (static_cast<uint32_t>(imm12) << 10))) {
+    if ((w & 0xFFFFFC1Fu) == (0x7100001Fu | (static_cast<uint32_t>(imm12 & 0xFFFu) << 10))) {
         return static_cast<uint8_t>((w >> 5) & 0x1Fu);
     }
     return std::nullopt;

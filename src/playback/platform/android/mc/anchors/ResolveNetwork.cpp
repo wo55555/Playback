@@ -731,19 +731,9 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                         if (wcrGetTimeVa != 0) break;
                     }
                 }
-                if (wcrGetTimeVa != 0) {
-                    auto const [sz, gins, cnt] = img.getFuncInsns(wcrGetTimeVa, 32u);
-                    (void)sz;
-                    for (size_t j = 0; j < cnt; ++j) {
-                        auto const call = decBBl(gins[j], wcrGetTimeVa + j * 4u);
-                        if (call && call->isBl && img.isText(call->target)) {
-                            wcrGetClockVa = call->target;
-                            break;
-                        }
-                    }
-                }
-                if (wcrGetClockVa != 0) {
-                    auto const [sz, cins, cnt] = img.getFuncInsns(wcrGetClockVa, 128u);
+                bool       gotWcrOffs = false;
+                auto const tryScanWcr = [&](uintptr_t fn) -> bool {
+                    auto const [sz, cins, cnt] = img.getFuncInsns(fn, 128u);
                     (void)sz;
                     uint8_t              selfReg = 0;
                     std::vector<int32_t> ldpOffs;
@@ -758,11 +748,32 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                     if (ldpOffs.size() >= 2u && ldpOffs[0] < ldpOffs[1]) {
                         out.worldClockRegistryKeysOff   = ldpOffs[0];
                         out.worldClockRegistryValuesOff = ldpOffs[1];
-                    } else {
-                        note("WCR::getClock did not yield 2 ordered ldp offsets");
+                        return true;
                     }
-                } else {
-                    note("could not locate WorldClockRegistry::getClock from Level::getTime");
+                    return false;
+                };
+                if (wcrGetTimeVa != 0) {
+                    gotWcrOffs = tryScanWcr(wcrGetTimeVa);
+                    if (!gotWcrOffs) {
+                        auto const [sz, gins, cnt] = img.getFuncInsns(wcrGetTimeVa, 32u);
+                        (void)sz;
+                        for (size_t j = 0; j < cnt; ++j) {
+                            auto const call = decBBl(gins[j], wcrGetTimeVa + j * 4u);
+                            if (call && call->isBl && img.isText(call->target)) {
+                                wcrGetClockVa = call->target;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!gotWcrOffs) {
+                    if (wcrGetClockVa != 0) {
+                        if (!tryScanWcr(wcrGetClockVa)) {
+                            note("WCR::getClock did not yield 2 ordered ldp offsets");
+                        }
+                    } else {
+                        note("could not locate WorldClockRegistry::getClock from Level::getTime");
+                    }
                 }
             }
 
@@ -883,8 +894,12 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                         uint32_t const w = ins[j];
                         if (w == kInsnRet) break;
                         if (auto const branch = decBBl(w, fn + j * 4u)) {
-                            // An intra-function jump is not evidence of a cleanup call.
-                            if (!branch->isBl && branch->target >= fn && branch->target < fn + cnt * 4u) break;
+                            // An intra-function jump is not evidence of a cleanup call; drop caller-saved
+                            // state across the jump target and keep scanning callee-saved regs.
+                            if (!branch->isBl && branch->target >= fn && branch->target < fn + cnt * 4u) {
+                                std::fill_n(regs, 19, Unknown);
+                                continue;
+                            }
                             if (img.isText(branch->target)) {
                                 if (regs[0] == KeysBegin) return true; // BL or tail call
                                 if (followHelper && regs[0] == Self && scan(scan, branch->target, false)) return true;
@@ -893,6 +908,7 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                             std::fill_n(regs, 19, Unknown);
                         } else if (auto const br = decBrBlr(w)) {
                             if (!br->isBlr) break;
+                            if (regs[1] == KeysBegin) return true; // allocator->deallocate(x0=alloc, x1=ptr)
                             std::fill_n(regs, 19, Unknown);
                         } else if (auto const mv = decMovXReg(w)) {
                             regs[mv->dst] = regs[mv->src];

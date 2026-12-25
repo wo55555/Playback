@@ -807,6 +807,30 @@ void resolveChunkLoadState(ResolveContext& ctx, std::set<uintptr_t> const& publi
             matches.emplace(getter, add ? add->imm : 0, static_cast<uint8_t>(imm));
         }
     }
+    if (matches.empty()) {
+        for (auto fn : publishers) {
+            if (!ctx.concreteEntry(fn)) continue;
+            auto const [size, p, n] = img.getFuncInsns(fn, 60);
+            for (size_t i = 0; i + 3 < n && p[i] != kInsnRet; ++i) {
+                auto const add = decAddXUimm(p[i]);
+                if (!add || add->rn == 29 || add->rn == 31 || add->rd == 31 || add->imm <= 0 || add->imm >= 0x400)
+                    continue;
+                if ((p[i + 1] & 0xfffffc00u) != 0x08dffc00u || ((p[i + 1] >> 5) & 31u) != add->rd) continue;
+                unsigned const valReg = p[i + 1] & 31u;
+                size_t j = i + 2;
+                unsigned reg = valReg;
+                if ((p[j] & 0xfffffc00u) == (0x12001c00u | (valReg << 5))) reg = p[j++] & 31u; // and Wd,wVal,#255
+                if (reg == 31 || j + 1 >= n) continue;
+                auto const imm = static_cast<uint16_t>((p[j] >> 10) & 0xfffu);
+                if (imm < 6 || imm > 15 || (p[j] & 0xffc003ffu) != (0x7100001fu | (reg << 5))) continue;
+                auto const branch = p[j + 1] & 0xff00001fu;
+                if (branch != 0x54000001u && branch != 0x54000003u && branch != 0x5400000bu) continue;
+                auto const dest = static_cast<int64_t>(j + 1) + signExt((p[j + 1] >> 5) & 0x7ffffu, 19);
+                if (dest < 0 || static_cast<size_t>(dest) >= size / 4) continue;
+                matches.emplace(fn, add->imm, static_cast<uint8_t>(imm));
+            }
+        }
+    }
     if (matches.size() == 1)
         std::tie(std::ignore, ctx.out.levelChunkLoadStateOff, ctx.out.levelChunkStateLoadedVal) = *matches.begin();
 }
@@ -1553,18 +1577,22 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
     }
     if (partial.size() == 1u) out.levelChunkSerializeSubChunkBlockEntitiesVa = *partial.begin();
     if (populate.size() == 1u) out.levelChunkPopulateHeightMapVa = *populate.begin();
-    if (out.levelChunkPopulateHeightMapVa == 0 && out.levelChunkSerializeSubChunkBlockEntitiesVa != 0) {
-        std::set<uintptr_t> partialCallers;
+    std::set<uintptr_t> heightMapFns;
+    if (out.levelChunkPopulateHeightMapVa != 0) {
+        heightMapFns.insert(out.levelChunkPopulateHeightMapVa);
+    } else if (out.levelChunkSerializeSubChunkBlockEntitiesVa != 0) {
         for (auto const& [target, hits] : img.findBranchCallersBatch({out.levelChunkSerializeSubChunkBlockEntitiesVa})) {
             (void)target;
             for (auto const& hit : hits) {
                 if (!hit.isBl) continue;
                 uintptr_t const cfn = img.funcBounds(hit.pc).first;
-                if (ctx.concreteEntry(cfn)) partialCallers.insert(cfn);
+                if (ctx.concreteEntry(cfn)) heightMapFns.insert(cfn);
             }
         }
+    }
+    if (!heightMapFns.empty()) {
         std::set<int32_t> heightMapOffs;
-        for (auto cfn : partialCallers) {
+        for (auto cfn : heightMapFns) {
             auto const [csz, cins, ccnt] = img.getFuncInsns(cfn, 4096u);
             (void)csz;
             for (size_t i = 0; cins && i < ccnt; ++i) {

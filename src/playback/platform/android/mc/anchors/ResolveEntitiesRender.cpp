@@ -23,6 +23,8 @@ namespace playback::platform::android::anchors_detail {
 
 namespace {
 
+bool overwritesReg(uint32_t w, uint32_t reg);
+
 bool hasImm32Insn(uint32_t const* code, size_t count, uint32_t imm) noexcept {
     if (!code || count == 0) return false;
     uint16_t const lo = static_cast<uint16_t>(imm & 0xFFFFu);
@@ -684,6 +686,58 @@ void resolveActorAndCameraAnchors(ResolveContext& ctx) {
         }
         out.lrRenderLevelVa = bestVa;
     }
+    if (out.lrRenderLevelVa == 0 && lrLo > 0 && lrHi > lrLo) {
+        auto igpsTables = img.resolvePrimaryVtable("16InGamePlayScreen", nullptr, false);
+        if (igpsTables.empty()) {
+            std::set<uintptr_t> seenVt;
+            for (auto const& [va, ztsName] : img.findRodataCstrSubstr("InGamePlayScreen", 16)) {
+                (void)va;
+                for (auto const& cand : img.resolvePrimaryVtable(ztsName, nullptr, false)) {
+                    if (seenVt.insert(cand.vtable).second) igpsTables.push_back(cand);
+                }
+            }
+        }
+        std::set<uintptr_t> igpsSlotFns;
+        for (auto const& vt : igpsTables) {
+            for (uintptr_t rawFn : vt.slots) {
+                uintptr_t const sfn = img.resolveVeneer(mc::stripTag(rawFn));
+                if (img.isText(sfn) && !img.isPltStub(sfn)) igpsSlotFns.insert(sfn);
+            }
+        }
+        size_t              bestSz = 0;
+        uintptr_t           bestVa = 0;
+        std::set<uintptr_t> visitedD1;
+        auto considerTarget = [&](uintptr_t rawTarget) {
+            uintptr_t const tgt = img.resolveVeneer(rawTarget);
+            if (tgt < lrLo || tgt > lrHi) return;
+            auto const [tst, ten] = img.funcBounds(tgt);
+            size_t const fsz      = (ten > tst) ? static_cast<size_t>(ten - tst) : 0u;
+            if (tst == tgt && fsz >= 0x1000u && fsz > bestSz) {
+                bestSz = fsz;
+                bestVa = tgt;
+            }
+        };
+        for (uintptr_t slotFn : igpsSlotFns) {
+            auto const [sSz, sIns, sCnt] = img.getFuncInsns(slotFn, 1024u);
+            (void)sSz;
+            if (!sIns || sCnt == 0) continue;
+            for (size_t j = 0; j < sCnt; ++j) {
+                auto const br = decBBl(sIns[j], slotFn + j * 4u);
+                if (!br || !br->isBl) continue;
+                uintptr_t const d1 = img.resolveVeneer(br->target);
+                considerTarget(d1);
+                if (!img.isText(d1) || img.isPltStub(d1) || !visitedD1.insert(d1).second) continue;
+                auto const [dSz, dIns, dCnt] = img.getFuncInsns(d1, 1024u);
+                (void)dSz;
+                if (!dIns || dCnt == 0) continue;
+                for (size_t k = 0; k < dCnt; ++k) {
+                    auto const br2 = decBBl(dIns[k], d1 + k * 4u);
+                    if (br2 && br2->isBl) considerTarget(br2->target);
+                }
+            }
+        }
+        if (bestVa != 0) out.lrRenderLevelVa = bestVa;
+    }
 
     // B8) Options / OptionRegistry::getPlayerViewPerspective & setPlayerViewPerspective
     {
@@ -901,6 +955,58 @@ void resolveActorWriteCompletionAnchors(ResolveContext& ctx) {
             }
         }
     }
+
+    // Fallback: locate Actor::setPos impl via unique "2 Actor setPos" rodata xref.
+    if (out.actorSetPosImplVa == 0) {
+        auto strVas = img.findRodataCstrExact("2 Actor setPos");
+        if (strVas.empty()) {
+            for (auto const& [va, text] : img.findRodataCstrSubstr("2 Actor setPos", 16u)) {
+                (void)text;
+                strVas.push_back(va);
+            }
+        }
+        if (!strVas.empty()) {
+            std::set<uintptr_t> cands;
+            for (auto const& [va, pcs] : img.findAdrpAddXrefsBatch(strVas)) {
+                (void)va;
+                for (uintptr_t pc : pcs) {
+                    uintptr_t const fn = img.funcBounds(pc).first;
+                    if (img.isText(fn) && !img.isPltStub(fn) && ctx.concreteEntry(fn)) {
+                        cands.insert(fn);
+                    }
+                }
+            }
+            auto teleportCallsWithAdd8 = [&](uintptr_t target) {
+                if (out.actorTeleportToVa == 0 || !img.isText(out.actorTeleportToVa)) return false;
+                auto const [tSz, tCode, tCnt] = img.getFuncInsns(out.actorTeleportToVa, 512u);
+                (void)tSz;
+                for (size_t i = 0; tCode && i < tCnt; ++i) {
+                    auto const br = decBBl(tCode[i], out.actorTeleportToVa + i * 4u);
+                    if (!br || !br->isBl || img.resolveVeneer(br->target) != target) continue;
+                    size_t const start = (i > 4u) ? (i - 4u) : 0u;
+                    for (size_t j = i; j > start; --j) {
+                        uint32_t const w = tCode[j - 1u];
+                        if (auto const ad = decAddXUimm(w); ad && ad->rd == 0 && ad->rn < 31 && ad->imm == 8) {
+                            return true;
+                        }
+                        if (arm64decode::isBl(w) || decBrBlr(w) || w == kInsnRet || overwritesReg(w, 0)) break;
+                    }
+                }
+                return false;
+            };
+            std::set<uintptr_t> confirmed;
+            for (uintptr_t fn : cands) {
+                auto const [fSz, fCode, fCnt] = img.getFuncInsns(fn, 512u);
+                (void)fSz;
+                if (fCode && fCnt > 0 && (hasImm32Insn(fCode, fCnt, 0x5e3ca211u) || teleportCallsWithAdd8(fn))) {
+                    confirmed.insert(fn);
+                }
+            }
+            if (confirmed.size() == 1u) {
+                out.actorSetPosImplVa = *confirmed.begin();
+            }
+        }
+    }
 }
 
 namespace {
@@ -1013,6 +1119,17 @@ void resolveHands(ResolveContext& ctx, Addresses const& slots, Addresses const& 
     if (levels.size() != 1) return;
     auto const fn = *levels.begin();
     out.inGamePlayScreenRenderLevelVa = fn;
+    // Fallback: when render string scan missed, locate the unique igps slot that directly BL-calls _renderLevel.
+    if (!out.inGamePlayScreenRenderVa && out.inGamePlayScreenRenderLevelVa != 0) {
+        std::set<uintptr_t> blScreens;
+        for (auto slotFn : slots) {
+            if (!ctx.concreteEntry(slotFn) || slotFn == out.inGamePlayScreenRenderLevelVa) continue;
+            if (renderCallees(img, slotFn).count(out.inGamePlayScreenRenderLevelVa)) {
+                blScreens.insert(slotFn);
+            }
+        }
+        if (blScreens.size() == 1) out.inGamePlayScreenRenderVa = *blScreens.begin();
+    }
     auto const [size, p, n] = img.getFuncInsns(fn, 4096);
     std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t>> hands, preferredHands, guardedHands;
     for (auto pc : workaround) {
@@ -1530,8 +1647,6 @@ std::optional<AlphaFields> frameAlphaFields(RuntimeImage const& img, uintptr_t f
     }
     return {};
 }
-
-bool overwritesReg(uint32_t w, uint32_t reg);
 
 // A vtable candidate has no known signature. Require independent evidence for both
 // the screen receiver and the saved context before interpreting its scalar load.
@@ -2248,6 +2363,138 @@ void resolveHudTouchControls(ResolveContext& ctx, Addresses const& elementArgs) 
             if (p[i] == kInsnRet || decBrBlr(p[i]) || overwritesReg(p[i], 1)) break;
         }
     }
+    // Fallback: when elementArgs scan misses, trace SetHudPacket dispatcher -> LegacyClientNetworkHandler
+    // to recover getGuiData vtable offset and mHudVisibility base offset, then match the unique function
+    // referencing (mHudVisibilityOff + 12), getGuiDataOff, and 0xdeadc0de.
+    if (callers.empty()) {
+        auto const dispVts =
+            img.resolvePrimaryVtable("31PacketHandlerDispatcherInstanceI12SetHudPacketLb0EE", nullptr, false);
+        size_t const dispSlot =
+            (ctx.out.dispatcherHandleSlot >= 0) ? static_cast<size_t>(ctx.out.dispatcherHandleSlot) : 2u;
+        uintptr_t handleSetHud = 0;
+        if (dispVts.size() == 1u && dispSlot < dispVts.front().slots.size()) {
+            uintptr_t const dispFn = dispVts.front().slots[dispSlot];
+            auto const&     handlers = ctx.getSlots("ClientNetworkHandler");
+            if (img.isText(dispFn) && !img.isPltStub(dispFn)) {
+                auto const [dSz, dp, dn] = img.getFuncInsns(dispFn, 32u);
+                (void)dSz;
+                for (size_t i = 0; dp && i < dn && dp[i] != kInsnRet && !handleSetHud; ++i) {
+                    auto const ld = decLdrXUimm(dp[i]);
+                    if (!ld || ld->off <= 0 || ld->off % 8 != 0) continue;
+                    size_t const cnhSlot = static_cast<size_t>(ld->off / 8);
+                    if (cnhSlot >= handlers.size() || !img.isText(handlers[cnhSlot])) continue;
+                    for (size_t j = i + 1u; j < std::min(dn, i + 5u) && dp[j] != kInsnRet; ++j) {
+                        auto const br = decBrBlr(dp[j]);
+                        if (!br) continue;
+                        if (br->rn == ld->rt) handleSetHud = handlers[cnhSlot];
+                        break;
+                    }
+                }
+            }
+        }
+        auto findHudVisBaseOff = [](uint32_t const* code, size_t len, size_t start, size_t end) -> int32_t {
+            std::set<int32_t> offs;
+            end = std::min(end, len);
+            for (size_t i = start; i < end; ++i) {
+                uint32_t const w = code[i];
+                // add xR, xB, wI, (uxtw|sxtw) #2 -> ldr/str w?, [xR, #baseOff]
+                if ((w & 0xFFE07C00u) == 0x8B204800u) {
+                    uint8_t const rd = static_cast<uint8_t>(w & 0x1Fu);
+                    for (size_t j = i + 1u; j < std::min(end, i + 7u); ++j) {
+                        auto mem = decStrWUimm(code[j]);
+                        if (!mem) mem = decLdrWUimm(code[j]);
+                        if (mem && mem->rn == rd && mem->off > 0 && (mem->off % 4) == 0) {
+                            offs.insert(mem->off);
+                            break;
+                        }
+                        if (code[j] == kInsnRet || arm64decode::isBl(code[j]) || decBrBlr(code[j])
+                            || overwritesReg(code[j], rd)) {
+                            break;
+                        }
+                    }
+                }
+                // add xR, xB, #baseOff -> ldr/str w?, [xR, wI, (uxtw|sxtw) #2]
+                if (auto const ad = decAddXUimm(w); ad && ad->rd < 31u && ad->rn < 31u && ad->imm > 0
+                    && (ad->imm % 4) == 0) {
+                    for (size_t j = i + 1u; j < std::min(end, i + 24u); ++j) {
+                        uint32_t const wj = code[j];
+                        if ((wj & 0xFFA05C00u) == 0xB8205800u && ((wj >> 5) & 0x1Fu) == ad->rd) {
+                            offs.insert(ad->imm);
+                            break;
+                        }
+                        if (wj == kInsnRet || arm64decode::isBl(wj) || decBrBlr(wj) || overwritesReg(wj, ad->rd)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            return offs.size() == 1u ? *offs.begin() : -1;
+        };
+        if (handleSetHud != 0) {
+            auto const [hSz, hp, hn] = img.getFuncInsns(handleSetHud, 512u);
+            (void)hSz;
+            std::set<std::pair<int32_t, int32_t>> pairs;
+            for (size_t i = 0; hp && i < hn; ++i) {
+                auto const rbr = decBrBlr(hp[i]);
+                if (!rbr || !rbr->isBlr) continue;
+                int const slot = virtualSlot(hp, i);
+                if (slot <= 0) continue;
+                int32_t const guiOff = slot * 8;
+                size_t        spanEnd = hn;
+                for (size_t j = i + 1u; j < hn; ++j) {
+                    auto const nextBr = decBrBlr(hp[j]);
+                    if (hp[j] == kInsnRet || (nextBr && nextBr->isBlr)) {
+                        spanEnd = j;
+                        break;
+                    }
+                }
+                int32_t hudOff = findHudVisBaseOff(hp, hn, i + 1u, spanEnd);
+                if (hudOff < 0) {
+                    for (size_t j = i + 1u; j < spanEnd; ++j) {
+                        auto const br = decBBl(hp[j], handleSetHud + j * 4u);
+                        if (!br || !br->isBl) continue;
+                        uintptr_t const callee = img.resolveVeneer(br->target);
+                        if (!img.isText(callee) || img.isPltStub(callee)) continue;
+                        auto const [cSz, cp, cn] = img.getFuncInsns(callee, 128u);
+                        (void)cSz;
+                        if (cp && cn > 0) {
+                            hudOff = findHudVisBaseOff(cp, cn, 0u, cn);
+                            if (hudOff >= 0) break;
+                        }
+                    }
+                }
+                if (hudOff > 0) pairs.emplace(guiOff, hudOff);
+            }
+            if (pairs.size() == 1u) {
+                auto const [getGuiDataOff, mHudVisibilityOff] = *pairs.begin();
+                int32_t const touchVisOff = mHudVisibilityOff + 12;
+                for (uintptr_t fn : img.ehStarts) {
+                    if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                    auto const [fSz, fp, fnCnt] = img.getFuncInsns(fn, 512u);
+                    if (!fp || fnCnt == 0 || fSz != fnCnt * 4u) continue;
+                    bool hasTouchOff = false;
+                    bool hasGuiOff   = false;
+                    for (size_t j = 0; j < fnCnt && (!hasTouchOff || !hasGuiOff); ++j) {
+                        if (!hasTouchOff) {
+                            if (auto const lw = decLdrWUimm(fp[j]);
+                                lw && lw->off == touchVisOff && j + 1 < fnCnt &&
+                                (fp[j + 1] & 0xFF00001Fu) == (0x34000000u | lw->rt)) {
+                                hasTouchOff = true;
+                            }
+                        }
+                        if (!hasGuiOff) {
+                            if (auto const lx = decLdrXUimm(fp[j]); lx && lx->off == getGuiDataOff) {
+                                hasGuiOff = true;
+                            }
+                        }
+                    }
+                    if (hasTouchOff && hasGuiOff) {
+                        callers.insert(fn);
+                    }
+                }
+            }
+        }
+    }
     if (callers.size() == 1) ctx.out.hudTouchControlsVisibleVa = *callers.begin();
     else ctx.out.notes.push_back("HUD touch controls: expected 1 caller, got " + std::to_string(callers.size()));
 }
@@ -2890,14 +3137,28 @@ void collectPoseCalls(
             if (p[j] == kInsnRet || decBrBlr(p[j]) || (br && !br->isBl) || poseBranchBits(p[j])) break;
             if (!arm64decode::isBl(p[j])) continue;
             bool hasStr = false, hasX1 = false, hasW2Z = false;
+            std::vector<int32_t> fpStrOffs, fpX1Offs;
             size_t const winStart = j > first ? std::max(first, j - std::min<size_t>(j, 6)) : first;
             for (size_t k = winStart; k < j; ++k) {
                 auto const w = p[k];
                 if ((w & 0xffc003e0u) == 0xb90003e0u && (w & 31u) != 31u) hasStr = true;
                 else if ((w & 0xffc003ffu) == 0x910003e1u) hasX1 = true;
                 else if (w == 0x2a1f03e2u) hasW2Z = true;
+                else if ((w & 0xffe00fe0u) == 0xb80003a0u && (w & 31u) != 31u) {
+                    // stur wT, [x29, #simm9]
+                    fpStrOffs.push_back(static_cast<int32_t>(signExt((w >> 12) & 0x1ffu, 9)));
+                } else if (auto const sub = decSubXUimm(w); sub && sub->rd == 1 && sub->rn == 29) {
+                    fpX1Offs.push_back(-sub->imm);
+                } else if (auto const add = decAddXUimm(w); add && add->rd == 1 && add->rn == 29) {
+                    fpX1Offs.push_back(add->imm);
+                }
             }
-            if (!hasStr || !hasX1 || !hasW2Z) continue;
+            bool const fpMatch = (!hasStr || !hasX1)
+                && std::any_of(fpStrOffs.begin(), fpStrOffs.end(), [&](int32_t off) {
+                       return std::find(fpX1Offs.begin(), fpX1Offs.end(), off) != fpX1Offs.end();
+                   });
+            if ((!hasStr || !hasX1) && !fpMatch) continue;
+            if (!hasW2Z) continue;
             auto const target = renderCall(img, base, p, j);
             if (!ctx.concreteEntry(target)) continue;
             auto const [bytes, body, count] = img.getFuncInsns(target, img.funcSize(target) / 4);
@@ -2942,30 +3203,77 @@ bool matchesFovWithoutGameplay(uint32_t const* code, size_t count) {
 
 // Require the null path to return false and the non-null path to tail-call with w2 cleared.
 bool scopingPredicate(RuntimeImage const& img, uintptr_t fn) {
-    auto const [size, p, n] = img.getFuncInsns(fn, 0x80 / 4);
-    if (size > 0x80 || n < 6 || n * 4 != size) return false;
-    for (size_t i = 1; i + 4 < n; ++i) {
-        auto const tb = decTbzBit0W(p[i], fn + i * 4, false);
-        if (!tb || tb->reg || tb->target <= fn + i * 4 || tb->target >= fn + size || !renderCall(img, fn, p, i - 1))
-            continue;
-        auto const nonNull = (tb->target - fn) / 4;
-        bool zero = false, returned = false, cleared = false;
-        for (size_t j = i + 1; j < nonNull; ++j) {
-            if (decMovWWzr(p[j]) == 0 || p[j] == 0x52800000u) zero = true;
-            else if (p[j] == kInsnRet) {
-                returned = zero;
-                break;
+    auto const [size, p, n] = img.getFuncInsns(fn, 0x200 / 4);
+    if (n < 6 || n * 4 != size || size > 0x200) return false;
+    if (size <= 0x80) {
+        for (size_t i = 1; i + 4 < n; ++i) {
+            auto const tb = decTbzBit0W(p[i], fn + i * 4, false);
+            if (!tb || tb->reg || tb->target <= fn + i * 4 || tb->target >= fn + size || !renderCall(img, fn, p, i - 1))
+                continue;
+            auto const nonNull = (tb->target - fn) / 4;
+            bool zero = false, returned = false, cleared = false;
+            for (size_t j = i + 1; j < nonNull; ++j) {
+                if (decMovWWzr(p[j]) == 0 || p[j] == 0x52800000u) zero = true;
+                else if (p[j] == kInsnRet) {
+                    returned = zero;
+                    break;
+                }
+                else if (overwritesReg(p[j], 0) || decBBl(p[j], fn + j * 4) || decBrBlr(p[j])) break;
             }
-            else if (overwritesReg(p[j], 0) || decBBl(p[j], fn + j * 4) || decBrBlr(p[j])) break;
+            if (!returned) continue;
+            for (size_t j = nonNull; j < n; ++j) {
+                if (auto b = decBBl(p[j], fn + j * 4))
+                    return cleared && !b->isBl && img.isText(b->target) && (b->target < fn || b->target >= fn + size);
+                if (decBrBlr(p[j]) || p[j] == kInsnRet) break;
+                if (decMovWWzr(p[j]) == 2 || p[j] == 0x52800002u) cleared = true;
+                else if (overwritesReg(p[j], 2)) cleared = false;
+            }
         }
-        if (!returned) continue;
-        for (size_t j = nonNull; j < n; ++j) {
-            if (auto b = decBBl(p[j], fn + j * 4))
-                return cleared && !b->isBl && img.isText(b->target) && (b->target < fn || b->target >= fn + size);
-            if (decBrBlr(p[j]) || p[j] == kInsnRet) break;
-            if (decMovWWzr(p[j]) == 2 || p[j] == 0x52800002u) cleared = true;
-            else if (overwritesReg(p[j], 2)) cleared = false;
+    }
+    uint8_t xSaved  = 32u;
+    int32_t itemImm = -1;
+    size_t  firstBl = n;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t const w = p[i];
+        if (xSaved >= 31u) {
+            if (auto const mv = decMovXReg(w); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+                xSaved = mv->dst;
+            }
         }
+        if (arm64decode::isBl(w)) {
+            firstBl = i;
+            break;
+        }
+        if (auto const add = decAddXUimm(w); add && add->rd == 0u && add->rn == 0u && add->imm >= 0x100) {
+            itemImm = add->imm;
+        } else if (overwritesReg(w, 0u)) {
+            itemImm = -1;
+        }
+    }
+    if (xSaved < 31u && itemImm >= 0x100 && firstBl + 1u < n) {
+        bool hasTbnzRetZero = false;
+        bool hasLdrNext     = false;
+        for (size_t i = firstBl + 1u; i < n; ++i) {
+            uint32_t const w = p[i];
+            if (auto const tb = decTbzBit0W(w, fn + i * 4u, true);
+                tb && tb->reg == 0u && tb->target > fn + i * 4u && tb->target < fn + size) {
+                size_t const tgt  = (tb->target - fn) / 4u;
+                bool         zero = false;
+                for (size_t j = tgt; j < n; ++j) {
+                    if (decMovWWzr(p[j]) == 0 || p[j] == 0x52800000u) zero = true;
+                    else if (p[j] == kInsnRet) {
+                        if (zero) hasTbnzRetZero = true;
+                        break;
+                    } else if (overwritesReg(p[j], 0u) || decBBl(p[j], fn + j * 4u) || decBrBlr(p[j])) {
+                        break;
+                    }
+                }
+            }
+            if (auto const ld = decLdrXUimm(w); ld && ld->rn == xSaved && ld->off == itemImm + 8) {
+                hasLdrNext = true;
+            }
+        }
+        if (hasTbnzRetZero && hasLdrNext) return true;
     }
     return false;
 }
@@ -3118,6 +3426,72 @@ void resolveEffects(ResolveContext& ctx, Addresses const& effectArgs, auto const
     }
     unique("actorHasEffectVa", wrappers, out.actorHasEffectVa);
     unique("actorGetEffectVa", lookups, out.actorGetEffectVa);
+    if (!out.actorGetEffectVa) {
+        constexpr uint32_t kMobEffectsHash = 0xe6a1b550u;
+        constexpr uint16_t kMobLo          = static_cast<uint16_t>(kMobEffectsHash & 0xffffu);
+        constexpr uint16_t kMobHi          = static_cast<uint16_t>((kMobEffectsHash >> 16) & 0xffffu);
+        auto const         range           = img.textRange;
+        auto const         words           = range.start && range.start < range.end ? (range.end - range.start) / 4 : 0;
+        auto const [tp, tn]                = img.getInsns(range.start, words);
+        std::set<uintptr_t> seenMobFns;
+        Addresses           mobEffCands;
+        for (size_t i = 0; i < tn; ++i) {
+            uint32_t const w = tp[i];
+            bool const     maybeHash =
+                ((w & 0xffe00000u) == 0x52800000u && ((w >> 5) & 0xffffu) == kMobLo)
+                || ((w & 0xffe00000u) == 0x52a00000u && ((w >> 5) & 0xffffu) == kMobHi);
+            if (!maybeHash) continue;
+            auto const pc        = range.start + i * 4;
+            auto const [fn, end] = img.funcBounds(pc);
+            if (!fn || fn > pc || pc >= end || !seenMobFns.insert(fn).second) continue;
+            if (!img.isText(fn) || img.isPltStub(fn) || !ctx.concreteEntry(fn)) continue;
+            size_t const fsz = end - fn;
+            if (fsz < 0x40 || fsz > 0x400) continue;
+            auto const [bytes, code, count] = img.getFuncInsns(fn, 0x400 / 4);
+            if (!code || count == 0 || bytes != count * 4) continue;
+            if (!hasImm32Insn(code, count, kMobEffectsHash)) continue;
+            bool hasLdrX1_8 = false;
+            bool hasCselEq  = false;
+            for (size_t j = 0; j < count; ++j) {
+                if (auto const ld = decLdrWUimm(code[j]); ld && ld->rn == 1 && ld->off == 8 && ld->rt < 31) {
+                    hasLdrX1_8 = true;
+                }
+                // csel x0, xzr, xM, eq
+                if ((code[j] & 0xffe0ffffu) == 0x9a8003e0u && ((code[j] >> 16) & 0x1fu) < 31) {
+                    hasCselEq = true;
+                }
+                if (hasLdrX1_8 && hasCselEq) break;
+            }
+            if (hasLdrX1_8 && hasCselEq) mobEffCands.push_back(fn);
+        }
+        uintptr_t chosen = 0;
+        if (mobEffCands.size() == 1) {
+            chosen = mobEffCands.front();
+        } else if (mobEffCands.size() > 1) {
+            auto const callerMap = img.findBranchCallersBatch(mobEffCands);
+            size_t     bestCount = 0;
+            size_t     bestSize  = SIZE_MAX;
+            for (uintptr_t fn : mobEffCands) {
+                size_t hits = 0;
+                if (auto it = callerMap.find(fn); it != callerMap.end()) {
+                    for (auto const& h : it->second) {
+                        uintptr_t const cfn = img.funcBounds(h.pc).first;
+                        if (cfn && cfn != fn && img.isText(cfn) && !img.isPltStub(cfn)) ++hits;
+                    }
+                }
+                size_t const fsz = img.funcSize(fn);
+                if (hits > bestCount || (hits == bestCount && fsz < bestSize)) {
+                    bestCount = hits;
+                    bestSize  = fsz;
+                    chosen    = fn;
+                }
+            }
+        }
+        if (chosen) {
+            out.actorGetEffectVa = chosen;
+            if (!out.notes.empty() && out.notes.back().rfind("actorGetEffectVa:", 0) == 0) out.notes.pop_back();
+        }
+    }
     if (out.actorHasEffectVa && out.actorGetEffectVa && times.size() == 1) {
         std::tie(out.playerPortalEffectTimeOff, out.playerOPortalEffectTimeOff) = *times.begin();
     } else {
@@ -3130,6 +3504,56 @@ void resolveEffects(ResolveContext& ctx, Addresses const& effectArgs, auto const
         }
     }
     unique("playerIsScopingVa", scopes, out.playerIsScopingVa);
+    if (out.playerIsScopingVa != 0) {
+        auto const [scSize, scCode, scCount] = img.getFuncInsns(out.playerIsScopingVa, 0x200u / 4u);
+        if (scCode && scCount > 0 && scCount * 4u == scSize) {
+            uint8_t      xSaved      = 32u;
+            size_t const scanLimit   = std::min<size_t>(scCount, 24u);
+            int32_t      candImm     = -1;
+            size_t       firstBlIdx  = scCount;
+            for (size_t i = 0; i < scanLimit; ++i) {
+                uint32_t const w = scCode[i];
+                if (xSaved >= 31u) {
+                    if (auto const mv = decMovXReg(w); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+                        xSaved = mv->dst;
+                    }
+                }
+                if (arm64decode::isBl(w)) {
+                    firstBlIdx = i;
+                    break;
+                }
+                // add x0, x0, #imm (shift 0, imm > 0) immediately before first bl
+                if ((w & 0xffc003ffu) == 0x91000000u) {
+                    uint32_t const imm = (w >> 10) & 0xfffu;
+                    candImm            = (imm > 0u) ? static_cast<int32_t>(imm) : -1;
+                } else if (overwritesReg(w, 0u)) {
+                    candImm = -1;
+                }
+            }
+            if (candImm > 0 && firstBlIdx < scCount) {
+                bool ok = true;
+                for (size_t i = firstBlIdx + 1u; i < scCount; ++i) {
+                    uint32_t const w  = scCode[i];
+                    uintptr_t const pc = out.playerIsScopingVa + i * 4u;
+                    if (auto const br = decBBl(w, pc);
+                        br && !br->isBl && (br->target < out.playerIsScopingVa
+                                            || br->target >= out.playerIsScopingVa + scSize)) {
+                        break;
+                    }
+                    if (xSaved < 31u) {
+                        if (auto const add = decAddXUimm(w);
+                            add && add->rd == 0u && add->rn == xSaved && add->imm > 0) {
+                            if (add->imm != candImm) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ok) out.playerItemInUseOff = candImm;
+            }
+        }
+    }
     std::set<uintptr_t> portalDataCands;
     if (out.actorHasEffectVa) {
         std::set<uintptr_t> seenPortalFns;
@@ -3158,6 +3582,142 @@ void resolveEffects(ResolveContext& ctx, Addresses const& effectArgs, auto const
         }
     }
     unique("vanillaCameraApiTryGetPortalDataVa", portalDataCands, out.vanillaCameraApiTryGetPortalDataVa);
+    if (!out.vanillaCameraApiTryGetPortalDataVa && out.actorGetEffectVa) {
+        auto camTables = img.resolvePrimaryVtable("16VanillaCameraAPI", nullptr, false);
+        if (camTables.empty()) {
+            std::set<uintptr_t> seenVt;
+            for (auto const& [va, ztsName] : img.findRodataCstrSubstr("VanillaCameraAPI", 16)) {
+                (void)va;
+                for (auto const& cand : img.resolvePrimaryVtable(ztsName, nullptr, false)) {
+                    if (seenVt.insert(cand.vtable).second) camTables.push_back(cand);
+                }
+            }
+        }
+        std::set<uintptr_t> seenSlotFns;
+        std::set<uintptr_t> fallbackPortalCands;
+        for (auto const& vt : camTables) {
+            for (uintptr_t rawFn : vt.slots) {
+                uintptr_t const fn = img.resolveVeneer(mc::stripTag(rawFn));
+                if (!fn || !seenSlotFns.insert(fn).second) continue;
+                if (!img.isText(fn) || img.isPltStub(fn) || !ctx.concreteEntry(fn)) continue;
+                auto const [size, code, count] = img.getFuncInsns(fn);
+                if (!code || count == 0 || size != count * 4) continue;
+                bool callsGetEffect = false;
+                bool hasFmov7       = false;
+                bool hasFmov20      = false;
+                bool hasOrrX0       = false;
+                bool hasMovW1_1     = false;
+                for (size_t i = 0; i < count; ++i) {
+                    uint32_t const w = code[i];
+                    if (arm64decode::isBl(w)) {
+                        if (auto const call = decBBl(w, fn + i * 4);
+                            call && call->isBl && img.resolveVeneer(call->target) == out.actorGetEffectVa) {
+                            callsGetEffect = true;
+                        }
+                    }
+                    // fmov sD, #7.0 (imm8=0x1c) / fmov sD, #20.0 (imm8=0x34)
+                    if ((w & 0xFFFFFFE0u) == 0x1E239000u) hasFmov7 = true;
+                    if ((w & 0xFFFFFFE0u) == 0x1E269000u) hasFmov20 = true;
+                    // orr x0/x1, x?, #0x100000000 paired with mov w1, #1
+                    if ((w & 0xFFFFFC1Fu) == 0xB2600000u || (w & 0xFFFFFC1Fu) == 0xB2600001u) hasOrrX0 = true;
+                    if (decMovWImm1(w) == 1u) hasMovW1_1 = true;
+                    if (callsGetEffect && ((hasFmov7 && hasFmov20) || (hasOrrX0 && hasMovW1_1))) break;
+                }
+                if (callsGetEffect && ((hasFmov7 && hasFmov20) || (hasOrrX0 && hasMovW1_1))) {
+                    fallbackPortalCands.insert(fn);
+                }
+            }
+        }
+        if (fallbackPortalCands.size() == 1) {
+            out.vanillaCameraApiTryGetPortalDataVa = *fallbackPortalCands.begin();
+            if (!out.notes.empty() && out.notes.back().rfind("vanillaCameraApiTryGetPortalDataVa:", 0) == 0) {
+                out.notes.pop_back();
+            }
+        }
+    }
+    if (out.playerPortalEffectTimeOff < 0 || out.playerOPortalEffectTimeOff < 0) {
+        std::set<AnimationPair> inlinedTimes;
+        auto scanInlinedPortalTimes = [&](uint32_t const* code, size_t count, size_t start, size_t end) {
+            std::array<std::optional<MemOp>, 32> sLoad{};
+            for (size_t k = start; k < end; ++k) {
+                uint32_t const w = code[k];
+                if (auto const ld = decLdrSUimm(w)) {
+                    if (ld->rn != 31u && ld->off > 0x100) sLoad[ld->rt] = *ld;
+                    else sLoad[ld->rt].reset();
+                    continue;
+                }
+                if ((w & 0xffe0fc00u) == 0x1e203800u) { // fsub sDiff, sCur, sPrev
+                    uint32_t const diff = w & 31u;
+                    uint32_t const cur  = (w >> 5) & 31u;
+                    uint32_t const prev = (w >> 16) & 31u;
+                    auto const     ldCur  = sLoad[cur];
+                    auto const     ldPrev = sLoad[prev];
+                    if (diff != prev && ldCur && ldPrev && ldCur->rn == ldPrev->rn && ldCur->rn != 31u
+                        && ldCur->off != ldPrev->off && ldCur->off > 0x100 && ldPrev->off > 0x100) {
+                        bool         matched   = false;
+                        size_t const interpEnd = std::min(count, k + 1u + 16u);
+                        for (size_t m = k + 1u; m < interpEnd && !matched; ++m) {
+                            uint32_t const wm = code[m];
+                            if ((wm & 0xffe08000u) == 0x1f000000u) { // fmadd sOut, sN, sM, sPrev
+                                if (((wm >> 10) & 31u) == prev
+                                    && (((wm >> 5) & 31u) == diff || ((wm >> 16) & 31u) == diff)) {
+                                    matched = true;
+                                }
+                            } else if ((wm & 0xffe0fc00u) == 0x1e200800u) { // fmul sProd, sN, sM
+                                if (((wm >> 5) & 31u) != diff && ((wm >> 16) & 31u) != diff) continue;
+                                uint32_t const prod = wm & 31u;
+                                for (size_t a = m + 1u; a < interpEnd; ++a) {
+                                    uint32_t const wa = code[a];
+                                    if ((wa & 0xffe0fc00u) != 0x1e202800u) continue; // fadd sOut, sN, sM
+                                    uint32_t const arn = (wa >> 5) & 31u;
+                                    uint32_t const arm = (wa >> 16) & 31u;
+                                    if ((arn == prev && arm == prod) || (arn == prod && arm == prev)) {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (matched) inlinedTimes.emplace(ldCur->off, ldPrev->off);
+                    }
+                    sLoad[diff].reset();
+                    continue;
+                }
+                if (arm64decode::isBl(w) || decBrBlr(w)) {
+                    for (size_t r = 0; r < sLoad.size(); ++r) {
+                        if (sLoad[r] && (r < 8u || r >= 16u || sLoad[r]->rn < 19u)) sLoad[r].reset();
+                    }
+                    continue;
+                }
+                for (size_t r = 0; r < sLoad.size(); ++r) {
+                    if (sLoad[r] && overwritesReg(w, sLoad[r]->rn)) sLoad[r].reset();
+                }
+            }
+        };
+        if (out.vanillaCameraApiTryGetPortalDataVa) {
+            auto const [size, code, count] = img.getFuncInsns(out.vanillaCameraApiTryGetPortalDataVa);
+            if (code && count > 0 && size == count * 4u) {
+                scanInlinedPortalTimes(code, count, 0u, count);
+            }
+        }
+        if (inlinedTimes.empty() && out.itemInHandRendererOverlayRenderVa && out.actorGetEffectVa) {
+            auto const [size, code, count] = img.getFuncInsns(out.itemInHandRendererOverlayRenderVa, 0x1000u / 4u);
+            if (code && count > 0 && size == count * 4u) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (!arm64decode::isBl(code[i])) continue;
+                    auto const call = decBBl(code[i], out.itemInHandRendererOverlayRenderVa + i * 4u);
+                    if (!call || !call->isBl || img.resolveVeneer(call->target) != out.actorGetEffectVa) continue;
+                    scanInlinedPortalTimes(code, count, i + 1u, std::min(count, i + 1u + 24u));
+                }
+            }
+        }
+        if (inlinedTimes.size() == 1) {
+            std::tie(out.playerPortalEffectTimeOff, out.playerOPortalEffectTimeOff) = *inlinedTimes.begin();
+            std::erase_if(out.notes, [](std::string const& note) {
+                return note.rfind("playerPortalEffectTimeOff/playerOPortalEffectTimeOff:", 0) == 0;
+            });
+        }
+    }
 }
 
 bool isClientVirtualCall(uint32_t const* code, size_t at, uint32_t clientMask) noexcept {
@@ -3204,8 +3764,8 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
     constexpr size_t kScanLimit      = 96u;
     constexpr size_t kPostBlrWindow  = 64u;
     constexpr size_t kPostHelperInsn = 64u;
-    auto const [size, code, count] =
-        img.getFuncInsns(out.hudVignetteRendererRenderVa, kScanLimit + kPostBlrWindow + kPostHelperInsn);
+    constexpr size_t kMetricsCap     = 288u;
+    auto const [size, code, count]   = img.getFuncInsns(out.hudVignetteRendererRenderVa, kMetricsCap);
     if (!code || count == 0) {
         out.notes.emplace_back("clientGuiScaleSizeSlot/screenMetricsOff/screenMetricsSizeOff: "
                                "unable to read hudVignetteRendererRenderVa");
@@ -3214,12 +3774,14 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
     uint32_t                                        clientMask = (1u << 2); // x2 = ClientInstance&
     size_t const                                    scanLimit  = std::min<size_t>(count, kScanLimit);
     std::set<std::tuple<int32_t, int32_t, int32_t>> metricsCands;
+    std::vector<std::tuple<size_t, int32_t, int32_t>> sretSites;
     for (size_t i = 0; i < scanLimit; ++i) {
         uint32_t const w = code[i];
         if (auto const br = decBrBlr(w); br && br->isBlr) {
             int const slot = virtualSlot(code, i);
             if (slot >= 0 && isClientVirtualCall(code, i, clientMask)) {
                 size_t const jEnd = std::min(count, i + kPostBlrWindow);
+                bool         foundHelper = false;
                 for (size_t j = i + 1u; j < jEnd; ++j) {
                     if (!arm64decode::isBl(code[j])) continue;
                     auto const call = decBBl(code[j], out.hudVignetteRendererRenderVa + j * 4);
@@ -3230,6 +3792,7 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
                     if (hn != 2 || hp[1] != kInsnRet) continue;
                     auto const add = decAddXUimm(hp[0]);
                     if (!add || add->rd != 0 || add->rn != 0 || add->imm <= 0) continue;
+                    foundHelper = true;
                     constexpr size_t kAliasWindow = 8u;
                     uint32_t         savedMask    = 0;
                     size_t const     aliasEnd     = std::min(count, j + 1u + kAliasWindow);
@@ -3262,6 +3825,18 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
                     }
                     break;
                 }
+                if (!foundHelper) {
+                    size_t const backStart = i > 16u ? i - 16u : 0u;
+                    for (size_t b = i; b > backStart;) {
+                        --b;
+                        uint32_t const wb = code[b];
+                        if (auto const add8 = decAddXUimm(wb); add8 && add8->rd == 8 && add8->rn == 31) {
+                            sretSites.emplace_back(i, slot, add8->imm);
+                            break;
+                        }
+                        if (overwritesReg(wb, 8) || arm64decode::isBl(wb) || decBrBlr(wb)) break;
+                    }
+                }
                 if (!metricsCands.empty()) break;
             }
             clientMask &= ~0x7FFFFu;
@@ -3280,6 +3855,63 @@ void resolveClientScreenMetrics(ResolveContext& ctx) {
         }
         for (uint32_t r = 0; r < 31; ++r) {
             if ((clientMask & (1u << r)) && overwritesReg(w, r)) clientMask &= ~(1u << r);
+        }
+    }
+    if (metricsCands.empty()) {
+        for (auto const& [blrIdx, slot, sretOff] : sretSites) {
+            uint32_t     guiMask = 0;
+            size_t const jEnd    = std::min(count, blrIdx + 96u);
+            for (size_t j = blrIdx + 1u; j < jEnd; ++j) {
+                uint32_t const wj = code[j];
+                if (wj == kInsnRet) break;
+                if (auto const lpx = decLdpXSigned(wj);
+                    lpx && lpx->rn == 31 && (lpx->off == sretOff || lpx->off == sretOff + 8)) {
+                    if (lpx->rt1 < 31) guiMask &= ~(1u << lpx->rt1);
+                    if (lpx->rt2 < 31) guiMask |= (1u << lpx->rt2);
+                    continue;
+                }
+                if (auto const ldx = decLdrXUimm(wj);
+                    ldx && ldx->rn == 31 && (ldx->off == sretOff + 8 || ldx->off == sretOff + 16) && ldx->rt < 31) {
+                    guiMask |= (1u << ldx->rt);
+                    continue;
+                }
+                if (auto const lps = decLdpS(wj);
+                    lps && lps->rn < 31 && (guiMask & (1u << lps->rn)) != 0 && lps->off > 0) {
+                    bool         fcvtzsA = false;
+                    bool         fcvtzsB = false;
+                    bool const   fpSaved = (lps->rt1 >= 8 && lps->rt1 <= 15) && (lps->rt2 >= 8 && lps->rt2 <= 15);
+                    size_t const fEnd    = std::min<size_t>(count, j + 160u);
+                    for (size_t k = j + 1u; k < fEnd; ++k) {
+                        uint32_t const wk = code[k];
+                        if (auto const fc = decFcvtzsWS(wk)) {
+                            if (fc->src == lps->rt1) fcvtzsA = true;
+                            if (fc->src == lps->rt2) fcvtzsB = true;
+                        }
+                        if (fcvtzsA && fcvtzsB) {
+                            metricsCands.emplace(slot, 0, lps->off);
+                            break;
+                        }
+                        if (wk == kInsnRet || (!fpSaved && (arm64decode::isBl(wk) || decBrBlr(wk)))) break;
+                    }
+                    if (!metricsCands.empty()) break;
+                    continue;
+                }
+                if (arm64decode::isBl(wj) || decBrBlr(wj)) {
+                    guiMask &= 0x1FF80000u;
+                    continue;
+                }
+                if (auto const mv = decMovXReg(wj)) {
+                    if (mv->dst < 31) {
+                        if (guiMask & (1u << mv->src)) guiMask |= (1u << mv->dst);
+                        else guiMask &= ~(1u << mv->dst);
+                    }
+                    continue;
+                }
+                for (uint32_t r = 0; r < 31; ++r) {
+                    if ((guiMask & (1u << r)) && overwritesReg(wj, r)) guiMask &= ~(1u << r);
+                }
+            }
+            if (!metricsCands.empty()) break;
         }
     }
     if (metricsCands.size() == 1) {
@@ -3377,7 +4009,7 @@ void resolveUiRenderContextFillRectSlot(ResolveContext& ctx, RodataExactCache co
                            + std::to_string(tables.size()));
 }
 
-void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
+void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique, Addresses const& meshRefs) {
     constexpr auto hash = componentHash("ItemInUseComponent");
     auto const& img = ctx.img;
     auto const range = img.textRange;
@@ -3439,7 +4071,7 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
                 }
             }
         }
-        if (p[i] == 0x528005e1u) { // mov w1, #0x2f
+        if (i + 1 < n && p[i] == 0x1e201820u && p[i + 1] == 0x1e2e1001u) { // fdiv s0, s1, s0; fmov s1, #1.0
             auto const pc = range.start + i * 4;
             auto const [fn, end] = img.funcBounds(pc);
             if (range.start <= fn && fn <= pc && pc < end && end <= range.start + n * 4
@@ -3500,6 +4132,11 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
     }
     auto& anchors = ctx.out;
     std::erase_if(overlayCands, [&](uintptr_t fn) {
+        if (anchors.fullScreenEffectRendererRenderVa) {
+            uintptr_t const fs   = anchors.fullScreenEffectRendererRenderVa;
+            uintptr_t const dist = fn > fs ? fn - fs : fs - fn;
+            if (dist > 0x10000u) return true;
+        }
         auto const [size, code, count] = img.getFuncInsns(fn, 0x1000 / 4);
         if (size != count * 4) return true;
         for (size_t i = 0; i < count; ++i) {
@@ -3508,6 +4145,84 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
         }
         return true;
     });
+    constexpr uint32_t kOnFireComponentHash = 0x7e613ff3u;
+    auto const         readLpRpSlotFn       = [&](uintptr_t vt, uintptr_t slotOff) -> uintptr_t {
+        uintptr_t const addr = mc::stripTag(vt) + slotOff;
+        if (addr < img.relroRange.start || addr > img.relroRange.end
+            || img.relroRange.end - addr < sizeof(uint64_t)) {
+            return 0;
+        }
+        return img.resolveVeneer(mc::stripTag(img.readRelroU64(addr)));
+    };
+    auto const isOnFireSlot = [&](uint32_t const* code, size_t i) -> bool {
+        if (!anchors.vtableLocalPlayer || !anchors.vtableRemotePlayer) return false;
+        auto const& lpSlots = ctx.getSlots("LocalPlayer");
+        auto const& rpSlots = ctx.getSlots("RemotePlayer");
+        int const   slot    = virtualSlot(code, i);
+        if (slot < 0) return false;
+        if ((anchors.lpSlotCount > 0 && slot >= anchors.lpSlotCount)
+            || (!lpSlots.empty() && static_cast<size_t>(slot) >= lpSlots.size())
+            || (!rpSlots.empty() && static_cast<size_t>(slot) >= rpSlots.size())) {
+            return false;
+        }
+        uintptr_t const slotOff = static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+        uintptr_t const lpFn    = readLpRpSlotFn(anchors.vtableLocalPlayer, slotOff);
+        uintptr_t const rpFn    = readLpRpSlotFn(anchors.vtableRemotePlayer, slotOff);
+        if (!lpFn || lpFn != rpFn || !img.isText(lpFn) || !ctx.concreteEntry(lpFn)) return false;
+        auto const [fnSize, fnCode, fnCount] = img.getFuncInsns(lpFn, 0x200u / 4);
+        return fnCode && fnCount > 0 && fnSize == fnCount * 4
+               && hasImm32Insn(fnCode, fnCount, kOnFireComponentHash);
+    };
+    if (overlayCands.empty()) {
+        std::set<uintptr_t> fsHelperSet;
+        if (anchors.fullScreenEffectRendererRenderVa) {
+            for (auto callee : renderCallees(img, anchors.fullScreenEffectRendererRenderVa)) {
+                if (img.funcSize(callee) >= 0x200) fsHelperSet.insert(callee);
+            }
+        }
+        if (fsHelperSet.empty()) {
+            for (uintptr_t pc : meshRefs) {
+                auto const [fn, end] = img.funcBounds(pc);
+                if (fn && fn <= pc && pc < end && end - fn >= 0x200 && img.isText(fn) && !img.isPltStub(fn)) {
+                    fsHelperSet.insert(fn);
+                }
+            }
+        }
+        if (!fsHelperSet.empty()) {
+            Addresses  fsHelpers(fsHelperSet.begin(), fsHelperSet.end());
+            auto const callerMap = img.findBranchCallersBatch(fsHelpers);
+            for (uintptr_t helper : fsHelpers) {
+                auto it = callerMap.find(helper);
+                if (it == callerMap.end()) continue;
+                for (auto const& hit : it->second) {
+                    if (!hit.isBl) continue;
+                    auto const [fn, end] = img.funcBounds(hit.pc);
+                    if (!fn || fn == anchors.fullScreenEffectRendererRenderVa || fn > hit.pc || hit.pc >= end)
+                        continue;
+                    size_t const fsz = end - fn;
+                    if (fsz < 0x600 || fsz > 0x1000 || !ctx.concreteEntry(fn)) continue;
+                    auto const [size, code, count] = img.getFuncInsns(fn, 0x1000 / 4);
+                    if (size != count * 4 || !code || count == 0) continue;
+                    bool          matches = false;
+                    std::set<int> seenSlots;
+                    for (size_t i = 0; i < count; ++i) {
+                        auto const br = decBrBlr(code[i]);
+                        if (!br || !br->isBlr) continue;
+                        int const slot = virtualSlot(code, i);
+                        if (slot == 0x180 / 8) {
+                            matches = true;
+                            break;
+                        }
+                        if (slot >= 0 && seenSlots.insert(slot).second && isOnFireSlot(code, i)) {
+                            matches = true;
+                            break;
+                        }
+                    }
+                    if (matches) overlayCands.insert(fn);
+                }
+            }
+        }
+    }
     if (overlayCands.size() > 1 && anchors.fullScreenEffectRendererRenderVa) {
         std::set<uintptr_t> fsHelpers;
         for (auto callee : renderCallees(img, anchors.fullScreenEffectRendererRenderVa)) {
@@ -3545,6 +4260,39 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
                     }
                 }
                 if (hasCmnSentinel) durationOffs.insert(off);
+            }
+        }
+        if (durationOffs.empty() && anchors.actorGetEffectVa) {
+            auto const callerMap = img.findBranchCallersBatch({anchors.actorGetEffectVa});
+            if (auto it = callerMap.find(anchors.actorGetEffectVa); it != callerMap.end()) {
+                for (auto const& hit : it->second) {
+                    if (!hit.isBl) continue;
+                    uintptr_t const fnEnd = img.funcBounds(hit.pc).second;
+                    if (fnEnd <= hit.pc + 4u) continue;
+                    size_t const maxWords =
+                        std::min<size_t>(24u, static_cast<size_t>((fnEnd - (hit.pc + 4u)) / 4u));
+                    auto const [ap, an] = img.getInsns(hit.pc + 4u, maxWords);
+                    if (!ap || an == 0) continue;
+                    for (size_t m = 0; m < an; ++m) {
+                        uint32_t const w = ap[m];
+                        if (auto const ld = decLdrWUimm(w);
+                            ld && ld->rn == 0 && ld->rt < 31 && ld->off > 0 && ld->off < 0x40) {
+                            size_t const cmnEnd = std::min(an, m + 4u);
+                            for (size_t k = m + 1u; k < cmnEnd; ++k) {
+                                uint32_t const wk = ap[k];
+                                if ((wk & 0xFFFFFC1Fu) == 0x3100041Fu && ((wk >> 5) & 0x1Fu) == ld->rt) {
+                                    durationOffs.insert(ld->off);
+                                    break;
+                                }
+                                if (wk == kInsnRet || arm64decode::isBl(wk) || decBrBlr(wk)
+                                    || overwritesReg(wk, ld->rt)) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (w == kInsnRet || arm64decode::isBl(w) || decBrBlr(w) || overwritesReg(w, 0)) break;
+                    }
+                }
             }
         }
         if (durationOffs.size() == 1) {
@@ -3590,20 +4338,48 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
                 }
                 unique("vanillaOffsetGetCameraPosVa", cameraPosCands, anchors.vanillaOffsetGetCameraPosVa);
             }
+            if (!anchors.vanillaOffsetGetCameraPosVa) {
+                std::set<uintptr_t> afterSlotCands;
+                std::set<uintptr_t> anySlotCands;
+                bool                seenSlot68 = false;
+                for (size_t i = 0; i < count; ++i) {
+                    if (auto const br = decBrBlr(code[i]); br && br->isBlr && virtualSlot(code, i) == 0x68 / 8) {
+                        seenSlot68 = true;
+                        continue;
+                    }
+                    if (!arm64decode::isBl(code[i])) continue;
+                    auto const tgtBr = decBBl(code[i], anchors.itemInHandRendererOverlayRenderVa + i * 4);
+                    if (!tgtBr || !tgtBr->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(tgtBr->target);
+                    if (!img.isText(tgt) || !ctx.concreteEntry(tgt)) continue;
+                    bool         hasStp   = false;
+                    bool         hasStr   = false;
+                    size_t const storeEnd = std::min(count, i + 5u);
+                    for (size_t k = i + 1u; k < storeEnd; ++k) {
+                        if (arm64decode::isBl(code[k]) || decBrBlr(code[k])) break;
+                        // stp s0, s1, [sp, #imm7*4] (opc=00, V=1, L=0, Rt2=1, Rn=31, Rt=0)
+                        if ((code[k] & 0xFFC07FFFu) == 0x2D0007E0u) hasStp = true;
+                        if (auto const st = decStrSUimm(code[k]); st && st->rt == 2 && st->rn == 31) hasStr = true;
+                    }
+                    if (hasStp && hasStr) {
+                        anySlotCands.insert(tgt);
+                        if (seenSlot68) afterSlotCands.insert(tgt);
+                    }
+                }
+                auto const& chosen = !afterSlotCands.empty() ? afterSlotCands : anySlotCands;
+                if (chosen.size() == 1) {
+                    anchors.vanillaOffsetGetCameraPosVa = *chosen.begin();
+                    if (!anchors.notes.empty()
+                        && anchors.notes.back().rfind("vanillaOffsetGetCameraPosVa:", 0) == 0) {
+                        anchors.notes.pop_back();
+                    }
+                }
+            }
             if (anchors.vtableLocalPlayer && anchors.vtableRemotePlayer) {
-                constexpr uint32_t kOnFireComponentHash = 0x7e613ff3u;
-                auto const&        lpSlots              = ctx.getSlots("LocalPlayer");
-                auto const&        rpSlots              = ctx.getSlots("RemotePlayer");
+                auto const&         lpSlots = ctx.getSlots("LocalPlayer");
+                auto const&         rpSlots = ctx.getSlots("RemotePlayer");
                 std::set<uintptr_t> onFireCands;
                 std::set<int>       seenSlots;
-                auto const          readSlotFn = [&](uintptr_t vt, uintptr_t slotOff) -> uintptr_t {
-                    uintptr_t const addr = mc::stripTag(vt) + slotOff;
-                    if (addr < img.relroRange.start || addr > img.relroRange.end
-                        || img.relroRange.end - addr < sizeof(uint64_t)) {
-                        return 0;
-                    }
-                    return img.resolveVeneer(mc::stripTag(img.readRelroU64(addr)));
-                };
                 for (size_t i = 0; i < count; ++i) {
                     auto const br = decBrBlr(code[i]);
                     if (!br || !br->isBlr) continue;
@@ -3615,8 +4391,8 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
                         continue;
                     }
                     uintptr_t const slotOff = static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
-                    uintptr_t const lpFn    = readSlotFn(anchors.vtableLocalPlayer, slotOff);
-                    uintptr_t const rpFn    = readSlotFn(anchors.vtableRemotePlayer, slotOff);
+                    uintptr_t const lpFn    = readLpRpSlotFn(anchors.vtableLocalPlayer, slotOff);
+                    uintptr_t const rpFn    = readLpRpSlotFn(anchors.vtableRemotePlayer, slotOff);
                     if (!lpFn || lpFn != rpFn || !img.isText(lpFn) || !ctx.concreteEntry(lpFn)) continue;
                     auto const [fnSize, fnCode, fnCount] = img.getFuncInsns(lpFn, 0x200u / 4);
                     if (fnCode && fnCount > 0 && fnSize == fnCount * 4
@@ -3626,6 +4402,90 @@ void resolveItemInUseAndVisibility(ResolveContext& ctx, auto const& unique) {
                 }
                 unique("actorIsOnFireVa", onFireCands, anchors.actorIsOnFireVa);
             }
+        }
+    }
+    if (!anchors.vanillaOffsetGetCameraPosVa) {
+        constexpr uint32_t  kVanillaOffsetComponentHash = 0x4f6ba419u;
+        std::set<uintptr_t> seeds;
+        auto                voTables = img.resolvePrimaryVtable("19VanillaOffsetSystem", nullptr, false);
+        if (voTables.empty()) {
+            std::set<uintptr_t> seenVt;
+            for (auto const& [va, ztsName] : img.findRodataCstrSubstr("VanillaOffsetSystem", 16)) {
+                (void)va;
+                for (auto const& cand : img.resolvePrimaryVtable(ztsName, nullptr, false)) {
+                    if (seenVt.insert(cand.vtable).second) voTables.push_back(cand);
+                }
+            }
+        }
+        for (auto const& vt : voTables) {
+            if (vt.slots.size() > 6u) {
+                uintptr_t const s6 = img.resolveVeneer(mc::stripTag(vt.slots[6]));
+                if (img.isText(s6) && !img.isPltStub(s6)) seeds.insert(s6);
+            }
+        }
+        if (seeds.empty()) {
+            Addresses strVas;
+            for (auto const& [va, text] : img.findRodataCstrSubstr("VanillaOffsetSystem::ClientSide", 8)) {
+                (void)text;
+                strVas.push_back(va);
+            }
+            if (!strVas.empty()) {
+                for (auto const& [va, pcs] : img.findAdrpAddXrefsBatch(strVas)) {
+                    (void)va;
+                    for (auto pc : pcs) {
+                        uintptr_t const fn = img.funcBounds(pc).first;
+                        if (img.isText(fn) && !img.isPltStub(fn)) seeds.insert(fn);
+                    }
+                }
+            }
+        }
+        std::set<uintptr_t> hashCands;
+        for (uintptr_t seed : seeds) {
+            uintptr_t const winEnd = seed + 0x2000u;
+            for (auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), seed);
+                 it != img.ehStarts.end() && *it <= winEnd; ++it) {
+                uintptr_t const fn = *it;
+                if (!img.isText(fn) || img.isPltStub(fn) || !ctx.concreteEntry(fn)) continue;
+                auto const [fsz, code, cnt] = img.getFuncInsns(fn, 0x400u);
+                if (!code || cnt == 0 || fsz != cnt * 4u) continue;
+                if (hasImm32Insn(code, cnt, kVanillaOffsetComponentHash)) {
+                    hashCands.insert(fn);
+                }
+            }
+        }
+        if (hashCands.size() > 1u) {
+            std::set<uintptr_t> vec3Cands;
+            for (uintptr_t fn : hashCands) {
+                auto const [fsz, code, cnt] = img.getFuncInsns(fn, 0x400u);
+                (void)fsz;
+                bool wS0 = false, wS1 = false, wS2 = false;
+                for (size_t i = 0; i < cnt; ++i) {
+                    uint32_t const w = code[i];
+                    if ((w & 0xffc00000u) == 0x2d400000u || (w & 0xffc00000u) == 0x2cc00000u
+                        || (w & 0xffc00000u) == 0x2d800000u) { // ldp sRt, sRt2, ...
+                        uint8_t const rt  = static_cast<uint8_t>(w & 0x1fu);
+                        uint8_t const rt2 = static_cast<uint8_t>((w >> 10) & 0x1fu);
+                        if (rt == 0u || rt2 == 0u) wS0 = true;
+                        if (rt == 1u || rt2 == 1u) wS1 = true;
+                        if (rt == 2u || rt2 == 2u) wS2 = true;
+                    } else if ((w & 0xffc00000u) == 0xbd400000u || (w & 0xffe00c00u) == 0xbc400000u
+                               || ((w & 0xff200000u) == 0x1e200000u
+                                   && (w & 0xffe0fc00u) != 0x1e202000u)) { // ldr/ldur/scalar fp -> sRd (excl. fcmp)
+                        uint8_t const rd = static_cast<uint8_t>(w & 0x1fu);
+                        if (rd == 0u) wS0 = true;
+                        else if (rd == 1u) wS1 = true;
+                        else if (rd == 2u) wS2 = true;
+                    }
+                }
+                if (wS0 && wS1 && wS2) vec3Cands.insert(fn);
+            }
+            if (!vec3Cands.empty()) hashCands = std::move(vec3Cands);
+        }
+        if (hashCands.size() == 1u) {
+            anchors.vanillaOffsetGetCameraPosVa = *hashCands.begin();
+            std::erase_if(anchors.notes, [](std::string const& note) {
+                return note.rfind("vanillaOffsetGetCameraPosVa:", 0) == 0;
+            });
         }
     }
     unique("levelRendererPlayerGetFovWithoutGameplayVa", fovFns, anchors.levelRendererPlayerGetFovWithoutGameplayVa);
@@ -3809,6 +4669,7 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
         std::set<uintptr_t> system;
         std::set<uintptr_t> renderCalls;
         std::set<uintptr_t> tails;
+        bool                hasVirtualBlr = false;
         std::vector<std::pair<uintptr_t, int32_t>> memberOffCalls;
     };
     auto inspect = [&](uintptr_t op) {
@@ -3890,6 +4751,7 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
                     result.tails.insert(target);
                 }
             } else if (auto const rbr = decBrBlr(w); rbr && rbr->isBlr) {
+                if (virtualSlot(p, i) >= 0) result.hasVirtualBlr = true;
                 std::fill_n(sysReg.begin(), 19, false);
                 std::fill_n(kind.begin(), 19, Unknown);
                 std::fill_n(memberOff.begin(), 19, -1);
@@ -3949,6 +4811,19 @@ void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
         if (tail != out.particleEngineRenderVa && tail != out.particleSystemEngineRenderVa) custom.insert(tail);
     }
     if (custom.size() == 1) out.particleEngineRenderCustomParticlesVa = *custom.begin();
+    else if (custom.empty()) {
+        std::set<uintptr_t> customFallback;
+        for (auto op : operators) {
+            if (!op || op == oldOp || op == newOp) continue;
+            auto const calls = inspect(op);
+            if (calls.tails.empty()
+                && std::count(calls.direct.begin(), calls.direct.end(), out.particleEngineRenderVa) == 1
+                && calls.hasVirtualBlr) {
+                customFallback.insert(op);
+            }
+        }
+        if (customFallback.size() == 1) out.particleEngineRenderCustomParticlesVa = *customFallback.begin();
+    }
 }
 
 uintptr_t adjacentRenderer(RuntimeImage const& img, uintptr_t render6) {
@@ -4025,6 +4900,7 @@ void resolveMapDataAnchors(
 
     if (out.mapItemGetMapIdVa != 0) {
         std::set<int32_t>  slotCands;
+        std::set<int32_t>  tailSlotCands;
         constexpr uint32_t kCalleeSavedMask = 0x1FF80000u; // x19..x28
         if (auto it = branchCallers.find(out.mapItemGetMapIdVa); it != branchCallers.end()) {
             for (auto const& hit : it->second) {
@@ -4050,6 +4926,10 @@ void resolveMapDataAnchors(
                             mapIdMask &= kCalleeSavedMask;
                             wroteArg2  = false;
                             continue;
+                        }
+                        if (!wroteArg2 && (mapIdMask & (1u << 1)) != 0u) {
+                            int const slot = virtualSlot(code, j);
+                            if (slot >= 32) tailSlotCands.insert(slot);
                         }
                         break; // tail-call br
                     }
@@ -4081,6 +4961,7 @@ void resolveMapDataAnchors(
                 }
             }
         }
+        if (slotCands.empty()) slotCands = std::move(tailSlotCands);
         if (slotCands.size() == 1u) {
             out.levelGetMapSavedDataSlot = *slotCands.begin();
         } else {
@@ -4131,137 +5012,264 @@ void resolveMapDataAnchors(
             }
         }
 
-        if (wrapperPairs.empty()) {
-            out.notes.push_back("mapItemSavedDataGetFullDataPacketVa: no wrapper pair sharing fullCtor");
-            return;
-        }
-
-        std::set<uintptr_t> allWrapperSet;
-        for (auto const& [w1, w2] : wrapperPairs) {
-            allWrapperSet.insert(w1);
-            allWrapperSet.insert(w2);
-        }
-        std::vector<uintptr_t> const             allWrappers(allWrapperSet.begin(), allWrapperSet.end());
-        auto const                               wCallers = img.findBranchCallersBatch(allWrappers);
-        std::unordered_map<uintptr_t, uintptr_t> uniqueBlCaller;
-        for (uintptr_t wfn : allWrappers) {
-            std::set<uintptr_t> blCallerFns;
-            if (auto it = wCallers.find(wfn); it != wCallers.end()) {
-                for (auto const& hit : it->second) {
-                    if (!hit.isBl) continue;
-                    uintptr_t const cfn = img.funcBounds(hit.pc).first;
-                    if (cfn != 0 && img.isText(cfn) && !img.isPltStub(cfn) && ctx.concreteEntry(cfn)) {
-                        blCallerFns.insert(cfn);
-                    }
-                }
-            }
-            if (blCallerFns.size() == 1u) {
-                uniqueBlCaller[wfn] = *blCallerFns.begin();
-            }
-        }
-        std::set<std::pair<uintptr_t, uintptr_t>> packetFns;
-        for (auto const& [w1, w2] : wrapperPairs) {
-            auto const it1 = uniqueBlCaller.find(w1);
-            auto const it2 = uniqueBlCaller.find(w2);
-            if (it1 == uniqueBlCaller.end() || it2 == uniqueBlCaller.end()) continue;
-            packetFns.emplace(it1->second, w1);
-            packetFns.emplace(it2->second, w2);
-        }
-
         std::set<std::pair<uintptr_t, int32_t>> fullDataCands;
-        for (auto const& [cfn, wfn] : packetFns) {
-            auto const [sz, ins, cnt] = img.getFuncInsns(cfn, 256u);
-            (void)sz;
-            if (!ins || cnt == 0u) continue;
-            uint32_t                  selfMask = 1u << 0;
-            std::array<uintptr_t, 32> adrpPage{};
-            std::array<bool, 32>      hasAdrpPage{};
-            std::array<uintptr_t, 32> rodataPtr{};
-            int32_t                   x4SelfOff = -1;
-            for (size_t i = 0u; i < cnt; ++i) {
-                uint32_t const  w  = ins[i];
-                uintptr_t const pc = cfn + i * 4u;
-                if (auto const bt = decBBl(w, pc); bt && bt->isBl) {
-                    if (img.resolveVeneer(bt->target) == wfn) {
-                        uintptr_t const x7Va = rodataPtr[7];
-                        if (x7Va != 0 && img.isRodata(x7Va) && img.isReadableAddr(x7Va, sizeof(int32_t))
-                            && x4SelfOff > 0) {
-                            int32_t x7Val = 0;
-                            std::memcpy(&x7Val, reinterpret_cast<void const*>(x7Va), sizeof(x7Val));
-                            if (x7Val == 128) {
-                                fullDataCands.emplace(cfn, x4SelfOff);
-                            }
+        if (!wrapperPairs.empty()) {
+            std::set<uintptr_t> allWrapperSet;
+            for (auto const& [w1, w2] : wrapperPairs) {
+                allWrapperSet.insert(w1);
+                allWrapperSet.insert(w2);
+            }
+            std::vector<uintptr_t> const             allWrappers(allWrapperSet.begin(), allWrapperSet.end());
+            auto const                               wCallers = img.findBranchCallersBatch(allWrappers);
+            std::unordered_map<uintptr_t, uintptr_t> uniqueBlCaller;
+            for (uintptr_t wfn : allWrappers) {
+                std::set<uintptr_t> blCallerFns;
+                if (auto it = wCallers.find(wfn); it != wCallers.end()) {
+                    for (auto const& hit : it->second) {
+                        if (!hit.isBl) continue;
+                        uintptr_t const cfn = img.funcBounds(hit.pc).first;
+                        if (cfn != 0 && img.isText(cfn) && !img.isPltStub(cfn) && ctx.concreteEntry(cfn)) {
+                            blCallerFns.insert(cfn);
                         }
-                        break;
                     }
-                    selfMask &= 0x1FF80000u;
-                    for (uint32_t r = 0u; r < 19u; ++r) {
-                        hasAdrpPage[r] = false;
-                        rodataPtr[r]   = 0;
-                    }
-                    x4SelfOff = -1;
-                    continue;
                 }
-                if (auto const br = decBrBlr(w)) {
-                    if (br->isBlr) {
+                if (blCallerFns.size() == 1u) {
+                    uniqueBlCaller[wfn] = *blCallerFns.begin();
+                }
+            }
+            std::set<std::pair<uintptr_t, uintptr_t>> packetFns;
+            for (auto const& [w1, w2] : wrapperPairs) {
+                auto const it1 = uniqueBlCaller.find(w1);
+                auto const it2 = uniqueBlCaller.find(w2);
+                if (it1 == uniqueBlCaller.end() || it2 == uniqueBlCaller.end()) continue;
+                packetFns.emplace(it1->second, w1);
+                packetFns.emplace(it2->second, w2);
+            }
+
+            for (auto const& [cfn, wfn] : packetFns) {
+                auto const [sz, ins, cnt] = img.getFuncInsns(cfn, 256u);
+                (void)sz;
+                if (!ins || cnt == 0u) continue;
+                uint32_t                  selfMask = 1u << 0;
+                std::array<uintptr_t, 32> adrpPage{};
+                std::array<bool, 32>      hasAdrpPage{};
+                std::array<uintptr_t, 32> rodataPtr{};
+                int32_t                   x4SelfOff = -1;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    uint32_t const  w  = ins[i];
+                    uintptr_t const pc = cfn + i * 4u;
+                    if (auto const bt = decBBl(w, pc); bt && bt->isBl) {
+                        if (img.resolveVeneer(bt->target) == wfn) {
+                            uintptr_t const x7Va = rodataPtr[7];
+                            if (x7Va != 0 && img.isRodata(x7Va) && img.isReadableAddr(x7Va, sizeof(int32_t))
+                                && x4SelfOff > 0) {
+                                int32_t x7Val = 0;
+                                std::memcpy(&x7Val, reinterpret_cast<void const*>(x7Va), sizeof(x7Val));
+                                if (x7Val == 128) {
+                                    fullDataCands.emplace(cfn, x4SelfOff);
+                                }
+                            }
+                            break;
+                        }
                         selfMask &= 0x1FF80000u;
                         for (uint32_t r = 0u; r < 19u; ++r) {
                             hasAdrpPage[r] = false;
                             rodataPtr[r]   = 0;
                         }
                         x4SelfOff = -1;
+                        continue;
                     }
-                    continue;
-                }
-                if (auto const adrp = decAdrp(w, pc)) {
-                    if (adrp->rd < 31u) {
-                        adrpPage[adrp->rd]    = adrp->page;
-                        hasAdrpPage[adrp->rd] = true;
-                        rodataPtr[adrp->rd]   = 0;
-                        selfMask             &= ~(1u << adrp->rd);
-                        if (adrp->rd == 4u) x4SelfOff = -1;
-                    }
-                    continue;
-                }
-                if (auto const add = decAddXUimm(w)) {
-                    if (add->rd < 31u) {
-                        if (add->rn < 31u && hasAdrpPage[add->rn]) {
-                            rodataPtr[add->rd]   = adrpPage[add->rn] + static_cast<uintptr_t>(add->imm);
-                            hasAdrpPage[add->rd] = false;
-                        } else {
-                            rodataPtr[add->rd]   = 0;
-                            hasAdrpPage[add->rd] = false;
+                    if (auto const br = decBrBlr(w)) {
+                        if (br->isBlr) {
+                            selfMask &= 0x1FF80000u;
+                            for (uint32_t r = 0u; r < 19u; ++r) {
+                                hasAdrpPage[r] = false;
+                                rodataPtr[r]   = 0;
+                            }
+                            x4SelfOff = -1;
                         }
-                        if (add->rd == 4u) {
-                            if (add->rn < 31u && (selfMask & (1u << add->rn)) != 0u && add->imm > 0) {
-                                x4SelfOff = add->imm;
+                        continue;
+                    }
+                    if (auto const adrp = decAdrp(w, pc)) {
+                        if (adrp->rd < 31u) {
+                            adrpPage[adrp->rd]    = adrp->page;
+                            hasAdrpPage[adrp->rd] = true;
+                            rodataPtr[adrp->rd]   = 0;
+                            selfMask             &= ~(1u << adrp->rd);
+                            if (adrp->rd == 4u) x4SelfOff = -1;
+                        }
+                        continue;
+                    }
+                    if (auto const add = decAddXUimm(w)) {
+                        if (add->rd < 31u) {
+                            if (add->rn < 31u && hasAdrpPage[add->rn]) {
+                                rodataPtr[add->rd]   = adrpPage[add->rn] + static_cast<uintptr_t>(add->imm);
+                                hasAdrpPage[add->rd] = false;
                             } else {
-                                x4SelfOff = -1;
+                                rodataPtr[add->rd]   = 0;
+                                hasAdrpPage[add->rd] = false;
+                            }
+                            if (add->rd == 4u) {
+                                if (add->rn < 31u && (selfMask & (1u << add->rn)) != 0u && add->imm > 0) {
+                                    x4SelfOff = add->imm;
+                                } else {
+                                    x4SelfOff = -1;
+                                }
+                            }
+                            selfMask &= ~(1u << add->rd);
+                        }
+                        continue;
+                    }
+                    if (auto const mv = decMovXReg(w)) {
+                        if (mv->dst < 31u) {
+                            if (mv->src < 31u && (selfMask & (1u << mv->src)) != 0u) {
+                                selfMask |= (1u << mv->dst);
+                            } else {
+                                selfMask &= ~(1u << mv->dst);
+                            }
+                            rodataPtr[mv->dst]   = (mv->src < 31u) ? rodataPtr[mv->src] : 0;
+                            hasAdrpPage[mv->dst] = (mv->src < 31u) ? hasAdrpPage[mv->src] : false;
+                            if (mv->dst == 4u) x4SelfOff = -1;
+                        }
+                        continue;
+                    }
+                    for (uint32_t r = 0u; r < 29u; ++r) {
+                        if (overwritesReg(w, r)) {
+                            selfMask       &= ~(1u << r);
+                            hasAdrpPage[r]  = false;
+                            rodataPtr[r]    = 0;
+                            if (r == 4u) x4SelfOff = -1;
+                        }
+                    }
+                }
+            }
+        }
+        if (fullDataCands.empty()) {
+            // Fallback: check direct callers of mapPacketCtors passing add x3, xSelf, #off,
+            // two stack stores of #0x80 (128 width/height), and w6 = w7 = 0.
+            for (uintptr_t ctor : mapPacketCtors) {
+                auto it = branchCallers.find(ctor);
+                if (it == branchCallers.end()) continue;
+                for (auto const& hit : it->second) {
+                    if (!hit.isBl) continue;
+                    uintptr_t const cfn = img.funcBounds(hit.pc).first;
+                    if (cfn == 0 || !img.isText(cfn) || img.isPltStub(cfn) || !ctx.concreteEntry(cfn)
+                        || mapPacketCtors.count(cfn) != 0u) {
+                        continue;
+                    }
+                    size_t const maxInsns = std::min<size_t>(
+                        512u, hit.pc >= cfn ? static_cast<size_t>((hit.pc - cfn) / 4u + 1u) : 0u);
+                    if (maxInsns == 0u) continue;
+                    auto const [sz, ins, cnt] = img.getFuncInsns(cfn, maxInsns);
+                    (void)sz;
+                    if (!ins || cnt == 0u) continue;
+                    uint32_t selfMask       = 1u << 0;
+                    uint32_t reg128Mask     = 0u;
+                    int32_t  x3SelfOff      = -1;
+                    bool     w6Zero         = false;
+                    bool     w7Zero         = false;
+                    int      stack128Stores = 0;
+                    for (size_t i = 0u; i < cnt; ++i) {
+                        uint32_t const  w  = ins[i];
+                        uintptr_t const pc = cfn + i * 4u;
+                        if (auto const bt = decBBl(w, pc); bt && bt->isBl) {
+                            if (pc == hit.pc && img.resolveVeneer(bt->target) == ctor) {
+                                if (x3SelfOff > 0 && w6Zero && w7Zero && stack128Stores >= 2) {
+                                    fullDataCands.emplace(cfn, x3SelfOff);
+                                }
+                                break;
+                            }
+                            selfMask   &= 0x1FF80000u;
+                            reg128Mask &= 0x1FF80000u;
+                            x3SelfOff   = -1;
+                            w6Zero      = false;
+                            w7Zero      = false;
+                            continue;
+                        }
+                        if (auto const br = decBrBlr(w); br && br->isBlr) {
+                            selfMask   &= 0x1FF80000u;
+                            reg128Mask &= 0x1FF80000u;
+                            x3SelfOff   = -1;
+                            w6Zero      = false;
+                            w7Zero      = false;
+                            continue;
+                        }
+                        if (auto const stp = decStpWSigned(w);
+                            stp && stp->rn == 31u && stp->rt1 < 31u && stp->rt2 < 31u
+                            && (reg128Mask & (1u << stp->rt1)) != 0u && (reg128Mask & (1u << stp->rt2)) != 0u) {
+                            stack128Stores += 2;
+                            continue;
+                        }
+                        if (auto const st = decStrWUimm(w);
+                            st && st->rn == 31u && st->rt < 31u && (reg128Mask & (1u << st->rt)) != 0u) {
+                            ++stack128Stores;
+                            continue;
+                        }
+                        if (auto const st = decStrXUimm(w);
+                            st && st->rn == 31u && st->rt < 31u && (reg128Mask & (1u << st->rt)) != 0u) {
+                            ++stack128Stores;
+                            continue;
+                        }
+                        if (w == 0x2a1f03e6u || w == 0x52800006u) { // mov w6, wzr / #0
+                            w6Zero     = true;
+                            selfMask   &= ~(1u << 6);
+                            reg128Mask &= ~(1u << 6);
+                            continue;
+                        }
+                        if (w == 0x2a1f03e7u || w == 0x52800007u) { // mov w7, wzr / #0
+                            w7Zero     = true;
+                            selfMask   &= ~(1u << 7);
+                            reg128Mask &= ~(1u << 7);
+                            continue;
+                        }
+                        if ((w & 0x7fe00000u) == 0x52800000u && ((w >> 5) & 0xffffu) == 0x80u) {
+                            uint32_t const rd = w & 0x1fu;
+                            if (rd < 31u) {
+                                reg128Mask |= (1u << rd);
+                                selfMask   &= ~(1u << rd);
+                                if (rd == 3u) x3SelfOff = -1;
+                                if (rd == 6u) w6Zero = false;
+                                if (rd == 7u) w7Zero = false;
+                            }
+                            continue;
+                        }
+                        if (auto const add = decAddXUimm(w)) {
+                            if (add->rd < 31u) {
+                                if (add->rd == 3u) {
+                                    if (add->rn < 31u && (selfMask & (1u << add->rn)) != 0u && add->imm > 0) {
+                                        x3SelfOff = add->imm;
+                                    } else {
+                                        x3SelfOff = -1;
+                                    }
+                                }
+                                if (add->rd == 6u) w6Zero = false;
+                                if (add->rd == 7u) w7Zero = false;
+                                selfMask   &= ~(1u << add->rd);
+                                reg128Mask &= ~(1u << add->rd);
+                            }
+                            continue;
+                        }
+                        if (auto const mv = decMovXReg(w)) {
+                            if (mv->dst < 31u) {
+                                if (mv->src < 31u && (selfMask & (1u << mv->src)) != 0u) selfMask |= (1u << mv->dst);
+                                else selfMask &= ~(1u << mv->dst);
+                                if (mv->src < 31u && (reg128Mask & (1u << mv->src)) != 0u) reg128Mask |= (1u << mv->dst);
+                                else reg128Mask &= ~(1u << mv->dst);
+                                if (mv->dst == 3u) x3SelfOff = -1;
+                                if (mv->dst == 6u) w6Zero = false;
+                                if (mv->dst == 7u) w7Zero = false;
+                            }
+                            continue;
+                        }
+                        for (uint32_t r = 0u; r < 29u; ++r) {
+                            if (overwritesReg(w, r)) {
+                                selfMask   &= ~(1u << r);
+                                reg128Mask &= ~(1u << r);
+                                if (r == 3u) x3SelfOff = -1;
+                                if (r == 6u) w6Zero = false;
+                                if (r == 7u) w7Zero = false;
                             }
                         }
-                        selfMask &= ~(1u << add->rd);
-                    }
-                    continue;
-                }
-                if (auto const mv = decMovXReg(w)) {
-                    if (mv->dst < 31u) {
-                        if (mv->src < 31u && (selfMask & (1u << mv->src)) != 0u) {
-                            selfMask |= (1u << mv->dst);
-                        } else {
-                            selfMask &= ~(1u << mv->dst);
-                        }
-                        rodataPtr[mv->dst]   = (mv->src < 31u) ? rodataPtr[mv->src] : 0;
-                        hasAdrpPage[mv->dst] = (mv->src < 31u) ? hasAdrpPage[mv->src] : false;
-                        if (mv->dst == 4u) x4SelfOff = -1;
-                    }
-                    continue;
-                }
-                for (uint32_t r = 0u; r < 29u; ++r) {
-                    if (overwritesReg(w, r)) {
-                        selfMask       &= ~(1u << r);
-                        hasAdrpPage[r]  = false;
-                        rodataPtr[r]    = 0;
-                        if (r == 4u) x4SelfOff = -1;
                     }
                 }
             }
@@ -4269,6 +5277,8 @@ void resolveMapDataAnchors(
         if (fullDataCands.size() == 1u) {
             out.mapItemSavedDataGetFullDataPacketVa = fullDataCands.begin()->first;
             out.mapItemSavedDataColorsOff           = fullDataCands.begin()->second;
+        } else if (wrapperPairs.empty() && fullDataCands.empty()) {
+            out.notes.push_back("mapItemSavedDataGetFullDataPacketVa: no wrapper pair sharing fullCtor");
         } else {
             out.notes.push_back(
                 "mapItemSavedDataGetFullDataPacketVa/ColorsOff: expected 1 candidate, got "
@@ -4376,6 +5386,103 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
         if (!narrowed.empty()) fullScreen = std::move(narrowed);
     }
     unique("fullScreenEffectRendererRenderVa", fullScreen, out.fullScreenEffectRendererRenderVa);
+    if (!out.fullScreenEffectRendererRenderVa) {
+        auto fserTables = img.resolvePrimaryVtable("24FullScreenEffectRenderer", nullptr, false);
+        if (fserTables.empty()) {
+            std::set<uintptr_t> seenVt;
+            for (auto const& [va, ztsName] : img.findRodataCstrSubstr("FullScreenEffectRenderer", 16)) {
+                (void)va;
+                for (auto const& cand : img.resolvePrimaryVtable(ztsName, nullptr, false)) {
+                    if (seenVt.insert(cand.vtable).second) fserTables.push_back(cand);
+                }
+            }
+        }
+        Addresses           vtAddrs;
+        std::set<uintptr_t> dtorSlots;
+        for (auto const& vt : fserTables) {
+            if (vt.vtable) vtAddrs.push_back(vt.vtable);
+            for (size_t s = 0; s < std::min<size_t>(vt.slots.size(), 2u); ++s) {
+                uintptr_t const fn = img.resolveVeneer(mc::stripTag(vt.slots[s]));
+                if (fn) dtorSlots.insert(fn);
+            }
+        }
+        std::set<uintptr_t> ctors;
+        if (!vtAddrs.empty()) {
+            for (auto const& [vt, pcs] : img.findAdrpAddXrefsBatch(vtAddrs)) {
+                (void)vt;
+                for (auto pc : pcs) {
+                    uintptr_t const fn = img.funcBounds(pc).first;
+                    if (fn && img.isText(fn) && !img.isPltStub(fn) && ctx.concreteEntry(fn) && !dtorSlots.count(fn)) {
+                        ctors.insert(fn);
+                    }
+                }
+            }
+        }
+        if (ctors.size() == 1u) {
+            uintptr_t const     ctorVa = *ctors.begin();
+            uintptr_t const     winEnd = ctorVa + 0x5000u;
+            std::set<uintptr_t> fserCands;
+            for (auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), ctorVa);
+                 it != img.ehStarts.end() && *it <= winEnd; ++it) {
+                uintptr_t const fn = *it;
+                if (fn == ctorVa || !img.isText(fn) || img.isPltStub(fn) || !ctx.concreteEntry(fn)) continue;
+                auto const [fsz, p, n] = img.getFuncInsns(fn, 0x2000u / 4u);
+                if (!p || n == 0 || fsz < 0x800u || fsz > 0x2000u || n * 4u != fsz) continue;
+                size_t halfCnt = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if ((p[i] & 0xffffffe0u) == 0x1e2c1000u) ++halfCnt; // fmov sD, #0.5
+                }
+                if (halfCnt >= 4u) fserCands.insert(fn);
+            }
+            if (fserCands.size() > 1u) {
+                std::set<uintptr_t> scopeCallers;
+                for (auto fn : fserCands) {
+                    auto const [fsz, p, n] = img.getFuncInsns(fn, 0x2000u / 4u);
+                    (void)fsz;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (auto const target = renderCall(img, fn, p, i); target && scopingPredicate(img, target)) {
+                            scopeCallers.insert(fn);
+                            break;
+                        }
+                    }
+                }
+                if (!scopeCallers.empty()) fserCands = std::move(scopeCallers);
+            }
+            if (fserCands.size() > 1u) {
+                std::set<uintptr_t> igpsFnSet;
+                for (auto const& vt : img.resolvePrimaryVtable("16InGamePlayScreen", &cache, false)) {
+                    for (uintptr_t rawFn : vt.slots) {
+                        uintptr_t const sfn = img.resolveVeneer(mc::stripTag(rawFn));
+                        if (img.isText(sfn) && !img.isPltStub(sfn)) igpsFnSet.insert(sfn);
+                    }
+                }
+                if (ctx.igpsRenderLevelVa) igpsFnSet.insert(ctx.igpsRenderLevelVa);
+                if (!igpsFnSet.empty()) {
+                    Addresses const     candVec(fserCands.begin(), fserCands.end());
+                    auto const          callerMap = img.findBranchCallersBatch(candVec);
+                    std::set<uintptr_t> fromIgps;
+                    for (auto fn : fserCands) {
+                        if (auto it = callerMap.find(fn); it != callerMap.end()) {
+                            for (auto const& h : it->second) {
+                                if (igpsFnSet.count(img.funcBounds(h.pc).first)) {
+                                    fromIgps.insert(fn);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!fromIgps.empty()) fserCands = std::move(fromIgps);
+                }
+            }
+            if (fserCands.size() == 1u) {
+                out.fullScreenEffectRendererRenderVa = *fserCands.begin();
+                if (!out.notes.empty()
+                    && out.notes.back().rfind("fullScreenEffectRendererRenderVa:", 0) == 0) {
+                    out.notes.pop_back();
+                }
+            }
+        }
+    }
     auto hud = functions(opacity, 0x300, 0x1000);
     auto const tables = img.resolvePrimaryVtable(vignette, &cache, false);
     if (tables.size() == 1 && !tables.front().slots.empty()) {
@@ -4415,6 +5522,23 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
         }
         return true;
     });
+    if (maps.empty()) {
+        maps = functions(mapId, 0x20, 0x180);
+        std::erase_if(maps, [&](uintptr_t fn) {
+            auto const [size, p, n] = img.getFuncInsns(fn);
+            if (size != n * 4
+                || std::none_of(p, p + n, [](uint32_t w) { return (w & 0xffffffe0u) == 0x52800100u; })) {
+                return true; // mov wR,#8
+            }
+            bool invalid = false;
+            for (size_t i = 0; i < n; ++i) {
+                if (p[i] == 0x92800000u) invalid = true; // mov x0,#-1
+                else if (invalid && p[i] == kInsnRet) return false;
+                else if (overwritesReg(p[i], 0) || decBBl(p[i], fn + 4 * i) || decBrBlr(p[i])) invalid = false;
+            }
+            return true;
+        });
+    }
     unique("mapItemGetMapIdVa", maps, out.mapItemGetMapIdVa);
     resolveMapDataAnchors(ctx, mapPacketVptr, refs);
     std::set<uintptr_t> onScreenCands;
@@ -4443,7 +5567,17 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
                             }
                         }
                     }
-                    if (hasMov78NearBl) onScreenCands.insert(nextFn);
+                    bool hasLdr3c0 = false;
+                    if (!hasMov78NearBl) {
+                        for (size_t i = 0; i < count; ++i) {
+                            if (auto const ld = decLdrXUimm(code[i]);
+                                ld && ld->rn != 31 && ld->rt < 31 && ld->off == 0x3c0) {
+                                hasLdr3c0 = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasMov78NearBl || hasLdr3c0) onScreenCands.insert(nextFn);
                 }
             }
         }
@@ -4459,7 +5593,1024 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
     resolveObserverSkin(ctx, references(skin), observerHandler(ctx, "Dispatcher_PlayerSkinPacket"));
     resolveInventory(ctx, observerHandler(ctx, "Dispatcher_PlayerHotbarPacket"), ctx.getSlots("Inventory"));
     resolveGameType(ctx, observerHandler(ctx, "Dispatcher_SetPlayerGameTypePacket"));
-    resolveItemInUseAndVisibility(ctx, unique);
+    resolveItemInUseAndVisibility(ctx, unique, meshRefs);
+}
+
+void resolveAnimCompAndUseSync(ResolveContext const& ctx, AndroidGameAnchors& out) {
+    auto const& img = ctx.img;
+
+    auto const isCodeAddr = [&](uintptr_t va) -> bool {
+        return va != 0 && img.isText(va) && !img.isPltStub(va);
+    };
+    auto const resolveBl = [&](uint32_t const* code, uintptr_t baseVa, size_t idx) -> uintptr_t {
+        auto const b = decBBl(code[idx], baseVa + idx * 4u);
+        if (!b || !b->isBl) return 0;
+        auto const target = img.resolveCallTarget(b->target);
+        return isCodeAddr(target) ? target : 0;
+    };
+    auto const readSlotFn = [&](uintptr_t vt, size_t slot) -> uintptr_t {
+        uintptr_t const addr = mc::stripTag(vt) + slot * sizeof(uintptr_t);
+        if (addr < img.relroRange.start || addr > img.relroRange.end
+            || img.relroRange.end - addr < sizeof(uint64_t)) {
+            return 0;
+        }
+        return img.resolveVeneer(mc::stripTag(img.readRelroU64(addr)));
+    };
+    auto const isSubXImm1 = [](uint32_t w) -> std::optional<AddImmOp> {
+        if (auto const s = decSubXUimm(w); s && s->imm == 1) return s;
+        if ((w & 0xFFC00000u) == 0xF1000000u && ((w >> 10) & 0xFFFu) == 1u) {
+            return AddImmOp{
+                static_cast<uint8_t>(w & 0x1Fu),
+                static_cast<uint8_t>((w >> 5) & 0x1Fu),
+                1,
+            };
+        }
+        return std::nullopt;
+    };
+    auto const isLdarX = [](uint32_t w) -> bool { return (w & 0xFFFFFC00u) == 0xC8DFFC00u; };
+    auto const isBHi   = [](uint32_t w) -> bool { return (w & 0xFF00001Fu) == 0x54000008u; };
+    auto const isTbzOrTbnz = [](uint32_t w) -> bool { return (w & 0x7E000000u) == 0x36000000u; };
+    auto const isSetFirstPersonFlagFn = [&](uintptr_t fn) -> bool {
+        if (!isCodeAddr(fn)) return false;
+        auto const [sz, fc, fcnt] = img.getFuncInsns(fn, 4u);
+        if (!fc || sz != 8u || fcnt != 2u || fc[1] != kInsnRet) return false;
+        auto const st = decStrbUimm(fc[0]);
+        return st && st->rt == 1u && st->rn == 0u && st->off > 0;
+    };
+    auto const findStampOffFrom = [&](uint32_t const* code, size_t count, size_t start, size_t maxLook,
+                                      bool requireStartAtZero, uint8_t initAnimReg) -> int32_t {
+        size_t const end = std::min(count, start + maxLook);
+        uint8_t animReg  = initAnimReg;
+        for (size_t i = start; i < end; ++i) {
+            if (!requireStartAtZero) {
+                if (auto const mv = decMovXReg(code[i]); mv && mv->src == animReg && mv->dst < 31u) {
+                    animReg = mv->dst;
+                    continue;
+                }
+            }
+            if (requireStartAtZero && i != start) break;
+            if (i + 2u >= count) break;
+            auto const ld = decLdrWUimm(code[i]);
+            if (!ld || ld->rn != animReg || ld->off < 0) continue;
+            auto const cmpReg = decCmpWImm(code[i + 1u], 5u);
+            if (!cmpReg || *cmpReg != ld->rt || !isBHi(code[i + 2u])) continue;
+            size_t const ldarEnd = std::min(count, i + 18u);
+            for (size_t j = i + 3u; j < ldarEnd; ++j) {
+                if (code[j] == kInsnRet) break;
+                if (!isLdarX(code[j])) continue;
+                uint8_t const ldarRt = static_cast<uint8_t>(code[j] & 0x1Fu);
+                size_t const  subEnd = std::min(count, j + 6u);
+                for (size_t k = j + 1u; k < subEnd; ++k) {
+                    auto const sub = isSubXImm1(code[k]);
+                    if (!sub || sub->rn != ldarRt) continue;
+                    size_t const stEnd = std::min(count, k + 6u);
+                    for (size_t m = k + 1u; m < stEnd; ++m) {
+                        auto const st = decStrXUimm(code[m]);
+                        if (st && st->rn == animReg && st->rt == sub->rd && st->off >= 0) {
+                            return st->off;
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
+    };
+    auto const inspectAnimCompInvalidate = [&](uintptr_t fn) -> int32_t {
+        if (!isCodeAddr(fn)) return -1;
+        auto const [sz, fc, fcnt] = img.getFuncInsns(fn, 64u);
+        if (!fc || fcnt < 6u || sz != fcnt * 4u) return -1;
+        if (std::find(fc, fc + fcnt, kInsnRet) == fc + fcnt) return -1;
+        return findStampOffFrom(fc, fcnt, 0u, 1u, true, 0u);
+    };
+    auto const isMagicDiv5 = [&](uint32_t const* code, size_t mulIdx, uint8_t reg) -> bool {
+        uint8_t  curReg = reg;
+        uint64_t val    = 0;
+        uint64_t mask   = 0;
+        bool     addOne = false;
+        size_t const floorIdx = mulIdx > 32u ? mulIdx - 32u : 0u;
+        for (size_t k = mulIdx; k > floorIdx;) {
+            --k;
+            uint32_t const wk = code[k];
+            if (auto const mv = decMovXReg(wk); mv && mv->dst == curReg && mv->src < 31u) {
+                curReg = mv->src;
+                continue;
+            }
+            if (auto const ad = decAddXUimm(wk); ad && ad->rd == curReg && ad->imm == 1 && !addOne && mask == 0u) {
+                addOne = true;
+                curReg = ad->rn;
+                continue;
+            }
+            if (wk == (0xB2400000u | (static_cast<uint32_t>(curReg) << 5) | curReg) && !addOne && mask == 0u) {
+                addOne = true;
+                continue;
+            }
+            // orr xD, xzr, #0xcccccccccccccccc (N=0, immr=2, imms=0x39, Rn=31)
+            if (wk == (0xB202E7E0u | curReg)) {
+                uint64_t const base = 0xCCCCCCCCCCCCCCCCULL;
+                uint64_t       res  = val | (base & ~mask);
+                if (addOne) res += 1u;
+                return res == 0xCCCCCCCCCCCCCCCDULL;
+            }
+            if ((wk & 0xFF800000u) == 0xF2800000u && (wk & 0x1Fu) == curReg) { // movk Xd
+                uint32_t const hw    = (wk >> 21) & 3u;
+                uint64_t const chunk = static_cast<uint64_t>((wk >> 5) & 0xFFFFu);
+                if (((mask >> (hw * 16u)) & 0xFFFFu) == 0u) {
+                    val |= chunk << (hw * 16u);
+                    mask |= 0xFFFFULL << (hw * 16u);
+                }
+                continue;
+            }
+            if ((wk & 0xFF800000u) == 0xD2800000u && (wk & 0x1Fu) == curReg) { // movz Xd
+                uint32_t const hw   = (wk >> 21) & 3u;
+                uint64_t const base = static_cast<uint64_t>((wk >> 5) & 0xFFFFu) << (hw * 16u);
+                uint64_t       res  = val | (base & ~mask);
+                if (addOne) res += 1u;
+                return res == 0xCCCCCCCCCCCCCCCDULL;
+            }
+            if ((wk & 0xFF800000u) == 0x92800000u && (wk & 0x1Fu) == curReg) { // movn Xd
+                uint32_t const hw   = (wk >> 21) & 3u;
+                uint64_t const base = ~(static_cast<uint64_t>((wk >> 5) & 0xFFFFu) << (hw * 16u));
+                uint64_t       res  = val | (base & ~mask);
+                if (addOne) res += 1u;
+                return res == 0xCCCCCCCCCCCCCCCDULL;
+            }
+            if (overwritesReg(wk, curReg)) break;
+            if ((arm64decode::isBl(wk) || decBrBlr(wk)) && curReg < 19u) break;
+        }
+        return false;
+    };
+    auto const findMovImm = [](uint32_t const* code, size_t idx, uint8_t reg) -> int32_t {
+        uint8_t curReg = reg;
+        size_t const floorIdx = idx > 24u ? idx - 24u : 0u;
+        for (size_t k = idx; k > floorIdx;) {
+            --k;
+            uint32_t const wk = code[k];
+            if (auto const mv = decMovWReg(wk); mv && mv->dst == curReg && mv->src < 31u) {
+                curReg = mv->src;
+                continue;
+            }
+            if (auto const mv = decMovXReg(wk); mv && mv->dst == curReg && mv->src < 31u) {
+                curReg = mv->src;
+                continue;
+            }
+            if (auto const mz = decMovzW(wk); mz && mz->rd == curReg) {
+                return static_cast<int32_t>(mz->imm16);
+            }
+            if ((wk & 0xFFE00000u) == 0xD2800000u && (wk & 0x1Fu) == curReg) {
+                return static_cast<int32_t>((wk >> 5) & 0xFFFFu);
+            }
+            if (overwritesReg(wk, curReg)) break;
+            if ((arm64decode::isBl(wk) || decBrBlr(wk)) && curReg < 19u) break;
+        }
+        return -1;
+    };
+
+    // Single batched lookup for both molang variable strings.
+    constexpr std::string_view kStrFirstPerson = "variable.is_first_person";
+    constexpr std::string_view kStrItemSlot    = "context.item_slot";
+    auto const strCache = img.findRodataCstrExactBatch({kStrFirstPerson, kStrItemSlot});
+    std::vector<uintptr_t> fpVas, itemSlotVas, allStrVas;
+    if (auto it = strCache.find(kStrFirstPerson); it != strCache.end()) {
+        fpVas = it->second;
+        allStrVas.insert(allStrVas.end(), fpVas.begin(), fpVas.end());
+    }
+    if (auto it = strCache.find(kStrItemSlot); it != strCache.end()) {
+        itemSlotVas = it->second;
+        allStrVas.insert(allStrVas.end(), itemSlotVas.begin(), itemSlotVas.end());
+    }
+    auto const strRefs = allStrVas.empty()
+                             ? std::unordered_map<uintptr_t, std::vector<uintptr_t>>{}
+                             : img.findAdrpAddXrefsBatch(allStrVas);
+
+    // 1) First-person render func: unique function with >= 4 refs to "variable.is_first_person".
+    {
+        std::unordered_map<uintptr_t, std::vector<uintptr_t>> fpFnRefs;
+        for (auto va : fpVas) {
+            auto it = strRefs.find(va);
+            if (it == strRefs.end()) continue;
+            for (auto pc : it->second) {
+                uintptr_t const fn = img.funcBounds(pc).first;
+                if (isCodeAddr(fn)) fpFnRefs[fn].push_back(pc);
+            }
+        }
+        std::vector<uintptr_t> fpCands;
+        for (auto const& [fn, pcs] : fpFnRefs) {
+            if (pcs.size() >= 4u) fpCands.push_back(fn);
+        }
+        if (fpCands.size() == 1u) {
+            uintptr_t const fpFn = fpCands.front();
+            auto const [sz, code, cnt] = img.getFuncInsns(fpFn, 4096u);
+            if (code && cnt > 0u) {
+                size_t const scanStart = 0u;
+                std::set<std::tuple<int32_t, uintptr_t, int32_t>> animMatches;
+                std::set<uintptr_t>                               setFlagMatches;
+                std::set<int32_t>                                 setFlagOffMatches;
+                for (size_t c = scanStart; c < cnt; ++c) {
+                    auto const br = decBrBlr(code[c]);
+                    if (!br || !br->isBlr) continue;
+                    // Walk back up to 6 insns for ldr xF, [xV, #slotOff] and ldr xV, [xR, #0].
+                    int32_t slotOff   = -1;
+                    uint8_t vtableReg = 31u;
+                    uint8_t actorReg  = 31u;
+                    size_t  vloadIdx  = c;
+                    for (size_t j = c; j > 0u && c - j <= 6u;) {
+                        --j;
+                        auto const ld = decLdrXUimm(code[j]);
+                        if (!ld) continue;
+                        if (slotOff < 0 && ld->rt == br->rn && ld->off > 0 && ld->rn < 31u) {
+                            slotOff   = ld->off;
+                            vtableReg = ld->rn;
+                        } else if (slotOff > 0 && ld->rt == vtableReg && ld->off == 0 && ld->rn < 31u) {
+                            actorReg = ld->rn;
+                            vloadIdx = j;
+                            break;
+                        }
+                    }
+                    if (slotOff <= 0 || actorReg >= 31u) continue;
+                    // Verify x0 holds actorReg before blr xF (either already 0 or moved from actorReg).
+                    bool selfInX0 = (actorReg == 0u);
+                    if (!selfInX0) {
+                        for (size_t j = c; j > 0u && c - j <= 6u;) {
+                            --j;
+                            if (auto const mv = decMovXReg(code[j]); mv && mv->dst == 0u) {
+                                selfInX0 = (mv->src == actorReg);
+                                break;
+                            }
+                            if (overwritesReg(code[j], 0u)) break;
+                        }
+                    }
+                    if (!selfInX0) continue;
+
+                    // Case A (out-of-line invalidate): immediate bl <invalidate> after blr.
+                    uintptr_t invVa    = 0;
+                    int32_t   stampOff = -1;
+                    if (c + 1u < cnt) {
+                        if (uintptr_t const tgt = resolveBl(code, fpFn, c + 1u)) {
+                            int32_t const s = inspectAnimCompInvalidate(tgt);
+                            if (s >= 0) {
+                                invVa    = tgt;
+                                stampOff = s;
+                            }
+                        }
+                    }
+                    // Case B (inlined invalidate): scan up to 24 insns after blr.
+                    if (stampOff < 0 && c + 1u < cnt) {
+                        stampOff = findStampOffFrom(code, cnt, c + 1u, 24u, false, 0u);
+                    }
+                    if (stampOff < 0) continue;
+
+                    animMatches.emplace(slotOff, invVa, stampOff);
+
+                    // Optional preceding: mov x0, xR; mov w1, #1/#0; bl <setFlag>.
+                    bool foundSetFlagCall = false;
+                    size_t const backFloor = vloadIdx > 12u ? vloadIdx - 12u : 0u;
+                    for (size_t k = vloadIdx; k > backFloor;) {
+                        --k;
+                        uintptr_t const tgt = resolveBl(code, fpFn, k);
+                        if (!tgt || !isSetFirstPersonFlagFn(tgt)) continue;
+                        bool hasArg1 = false;
+                        size_t const argFloor = k > 4u ? k - 4u : 0u;
+                        for (size_t a = k; a > argFloor;) {
+                            --a;
+                            if (decMovWWzr(code[a]) == 1u || decMovWImm1(code[a]) == 1u
+                                || (code[a] & 0xFFFFFC1Fu) == 0x12000001u) {
+                                hasArg1 = true;
+                                break;
+                            }
+                            if (overwritesReg(code[a], 1u)) break;
+                        }
+                        if (hasArg1) {
+                            setFlagMatches.insert(tgt);
+                            foundSetFlagCall = true;
+                        }
+                        break;
+                    }
+                    // Inlined fallback: strb wR, [xActor, #off] scheduled between backFloor and blr.
+                    if (!foundSetFlagCall) {
+                        for (size_t k = c; k > backFloor;) {
+                            --k;
+                            if (resolveBl(code, fpFn, k) != 0 || decBrBlr(code[k]) || code[k] == kInsnRet) break;
+                            if (auto const st = decStrbUimm(code[k]);
+                                st && st->rn == actorReg && st->off >= 0x200 && st->off <= 0x2000) {
+                                setFlagOffMatches.insert(st->off);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (animMatches.size() == 1u) {
+                    auto const [slotOff, invVa, stampOff] = *animMatches.begin();
+                    out.actorGetAnimCompSlotOff = slotOff;
+                    if (invVa != 0) out.animCompInvalidateVa = invVa;
+                    out.animCompStampOff = stampOff;
+                }
+                if (setFlagMatches.size() == 1u) {
+                    out.playerSetFirstPersonAnimFlagVa = *setFlagMatches.begin();
+                } else if (setFlagMatches.empty() && setFlagOffMatches.size() == 1u) {
+                    out.playerFirstPersonAnimFlagOff = *setFlagOffMatches.begin();
+                }
+            }
+        }
+    }
+
+    // 2) setupAttachableNoChecks ("context.item_slot") -> tail-branch caller setupAttachable.
+    {
+        std::set<uintptr_t> noChecksFns;
+        for (auto va : itemSlotVas) {
+            auto it = strRefs.find(va);
+            if (it == strRefs.end()) continue;
+            for (auto pc : it->second) {
+                uintptr_t const fn = img.funcBounds(pc).first;
+                if (isCodeAddr(fn)) noChecksFns.insert(fn);
+            }
+        }
+        if (!noChecksFns.empty()) {
+            std::vector<uintptr_t> const ncVec(noChecksFns.begin(), noChecksFns.end());
+            auto const                   callerMap = img.findBranchCallersBatch(ncVec);
+            std::set<std::tuple<int32_t, int32_t, int32_t, uintptr_t>> attachCands;
+            for (auto ncFn : noChecksFns) {
+                auto it = callerMap.find(ncFn);
+                if (it == callerMap.end()) continue;
+                for (auto const& hit : it->second) {
+                    if (hit.isBl) continue;
+                    uintptr_t const callerFn = img.funcBounds(hit.pc).first;
+                    if (!isCodeAddr(callerFn) || callerFn == ncFn) continue;
+                    auto const [sz, code, cnt] = img.getFuncInsns(callerFn, 1024u);
+                    (void)sz;
+                    if (!code || cnt < 8u) continue;
+                    for (size_t i = 0u; i + 2u < cnt; ++i) {
+                        uint32_t const wSub = code[i];
+                        // sub xA, xE, xB (64-bit register subtract, unshifted).
+                        if ((wSub & 0xFFE0FC00u) != 0xCB000000u) continue;
+                        uint8_t const subRd = static_cast<uint8_t>(wSub & 0x1Fu);
+                        uint8_t const subRn = static_cast<uint8_t>((wSub >> 5) & 0x1Fu);
+                        uint8_t const subRm = static_cast<uint8_t>((wSub >> 16) & 0x1Fu);
+                        if (subRd >= 31u || subRn >= 31u || subRm >= 31u) continue;
+
+                        size_t  asrIdx = 0u;
+                        uint8_t asrRd  = 31u;
+                        size_t const asrEnd = std::min(cnt, i + 5u);
+                        for (size_t j = i + 1u; j < asrEnd; ++j) {
+                            if ((code[j] & 0xFFFFFC00u) == 0x9344FC00u
+                                && static_cast<uint8_t>((code[j] >> 5) & 0x1Fu) == subRd) {
+                                asrIdx = j;
+                                asrRd  = static_cast<uint8_t>(code[j] & 0x1Fu);
+                                break;
+                            }
+                        }
+                        if (asrRd >= 31u) continue;
+
+                        size_t mulIdx = 0u;
+                        size_t const mulEnd = std::min(cnt, asrIdx + 7u);
+                        for (size_t j = asrIdx + 1u; j < mulEnd; ++j) {
+                            if ((code[j] & 0xFFE0FC00u) != 0x9B007C00u) continue;
+                            uint8_t const rn = static_cast<uint8_t>((code[j] >> 5) & 0x1Fu);
+                            uint8_t const rm = static_cast<uint8_t>((code[j] >> 16) & 0x1Fu);
+                            if (rn == asrRd && isMagicDiv5(code, j, rm)) {
+                                mulIdx = j;
+                                break;
+                            }
+                            if (rm == asrRd && isMagicDiv5(code, j, rn)) {
+                                mulIdx = j;
+                                break;
+                            }
+                        }
+                        if (mulIdx == 0u) continue;
+
+                        // Children vector offset immediately before sub.
+                        int32_t childrenOff = -1;
+                        size_t const preFloor = i > 16u ? i - 16u : 0u;
+                        for (size_t k = i; k > preFloor;) {
+                            --k;
+                            // Case A (66.1): bl <getter> where getter is add x0, x0, #off; ret.
+                            if (uintptr_t const g = resolveBl(code, callerFn, k)) {
+                                auto const [gsz, gc, gcnt] = img.getFuncInsns(g, 4u);
+                                if (gc && gsz == 8u && gcnt == 2u && gc[1] == kInsnRet) {
+                                    if (auto const ad = decAddXUimm(gc[0]);
+                                        ad && ad->rd == 0u && ad->rn == 0u && ad->imm > 0) {
+                                        childrenOff = ad->imm;
+                                        break;
+                                    }
+                                }
+                            }
+                            // Case B (10.4): ldr xH, [xB, #off+8]; ldr xL, [xB, #off] (or ldp).
+                            if (auto const lp = decLdpXSigned(code[k]);
+                                lp && lp->off > 0 && lp->rn < 31u
+                                && ((lp->rt1 == subRm && lp->rt2 == subRn)
+                                    || (lp->rt1 == subRn && lp->rt2 == subRm))) {
+                                childrenOff = lp->off;
+                                break;
+                            }
+                            if (k > preFloor) {
+                                auto const l1 = decLdrXUimm(code[k]);
+                                auto const l0 = decLdrXUimm(code[k - 1u]);
+                                if (l0 && l1 && l0->rn == l1->rn && l0->rn < 31u) {
+                                    if (l0->off == l1->off + 8 && l1->off > 0
+                                        && ((l0->rt == subRn && l1->rt == subRm)
+                                            || (l0->rt == subRm && l1->rt == subRn))) {
+                                        childrenOff = l1->off;
+                                        break;
+                                    }
+                                    if (l1->off == l0->off + 8 && l0->off > 0
+                                        && ((l1->rt == subRn && l0->rt == subRm)
+                                            || (l1->rt == subRm && l0->rt == subRn))) {
+                                        childrenOff = l0->off;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (childrenOff <= 0) continue;
+
+                        // Child stride from mov wS, #imm used in madd/smaddl/umaddl right after mul.
+                        int32_t childStride = -1;
+                        size_t  maddIdx     = 0u;
+                        size_t const maddEnd = std::min(cnt, mulIdx + 24u);
+                        for (size_t j = mulIdx + 1u; j < maddEnd; ++j) {
+                            uint32_t const wj = code[j];
+                            if ((wj & 0xFFE08000u) != 0x9B000000u && (wj & 0xFFE08000u) != 0x9B200000u
+                                && (wj & 0xFFE08000u) != 0x9BA00000u) {
+                                continue;
+                            }
+                            uint8_t const rn = static_cast<uint8_t>((wj >> 5) & 0x1Fu);
+                            uint8_t const rm = static_cast<uint8_t>((wj >> 16) & 0x1Fu);
+                            for (uint8_t reg : {rn, rm}) {
+                                int32_t const imm = findMovImm(code, j, reg);
+                                if (imm >= 16 && imm <= 0x1000 && (imm % 8) == 0) {
+                                    childStride = imm;
+                                    maddIdx     = j;
+                                    break;
+                                }
+                            }
+                            if (childStride > 0) break;
+                        }
+                        if (childStride <= 0) continue;
+
+                        // bl <getOrCreateChild> after madd: first 24 insns contain pre-indexed ldr xN, [xM, #ptrOff]!.
+                        int32_t   childPtrOff = -1;
+                        uintptr_t invVa       = 0;
+                        size_t const callEnd  = std::min(cnt, maddIdx + 24u);
+                        for (size_t j = maddIdx + 1u; j < callEnd; ++j) {
+                            uintptr_t const tgt = resolveBl(code, callerFn, j);
+                            if (!tgt) continue;
+                            auto const [tsz, tc, tcnt] = img.getFuncInsns(tgt, 24u);
+                            (void)tsz;
+                            if (!tc) continue;
+                            for (size_t t = 0u; t < std::min<size_t>(tcnt, 24u); ++t) {
+                                uint32_t const wt = tc[t];
+                                if ((wt & 0xFFE00C00u) == 0xF8400C00u) {
+                                    int32_t const off = static_cast<int32_t>(signExt((wt >> 12) & 0x1FFu, 9));
+                                    if (off >= 0 && off + static_cast<int32_t>(sizeof(uintptr_t)) <= childStride) {
+                                        childPtrOff = off;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (childPtrOff >= 0) {
+                                if (out.animCompInvalidateVa == 0) {
+                                    size_t const invEnd = std::min(cnt, j + 16u);
+                                    for (size_t m = j + 1u; m < invEnd; ++m) {
+                                        uintptr_t const itgt = resolveBl(code, callerFn, m);
+                                        if (itgt && inspectAnimCompInvalidate(itgt) >= 0) {
+                                            invVa = itgt;
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (childPtrOff >= 0) {
+                            attachCands.emplace(childrenOff, childStride, childPtrOff, invVa);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (attachCands.size() == 1u) {
+                auto const [childrenOff, childStride, childPtrOff, invVa] = *attachCands.begin();
+                out.animCompChildrenOff = childrenOff;
+                out.animCompChildStride = childStride;
+                out.animCompChildPtrOff = childPtrOff;
+                if (out.animCompInvalidateVa == 0 && invVa != 0) {
+                    out.animCompInvalidateVa = invVa;
+                }
+            }
+        }
+    }
+
+    // 3) RemotePlayer::normalTick item-use anchors.
+    if (out.vtableRemotePlayer != 0 && out.vtablePlayer != 0) {
+        auto const isMovW1_4 = [](uint32_t w) -> bool {
+            if (auto const mz = decMovzW(w); mz && mz->rd == 1u && mz->imm16 == 4u) return true;
+            return w == 0x321E03E1u; // orr w1, wzr, #4
+        };
+        auto const isStatusFlagFn = [&](uintptr_t fn) -> bool {
+            if (!isCodeAddr(fn)) return false;
+            if (out.entityGetStatusFlagVa != 0 && fn == out.entityGetStatusFlagVa) return true;
+            auto const [sz, fc, fcnt] = img.getFuncInsns(fn, 256u);
+            (void)sz;
+            if (!fc || fcnt == 0u) return false;
+            if (hasImm32Insn(fc, fcnt, 0xc67426f3u)) return true;
+            if (out.entityGetStatusFlagVa != 0) {
+                size_t const lim = std::min<size_t>(fcnt, 24u);
+                for (size_t i = 0u; i < lim; ++i) {
+                    auto const b = decBBl(fc[i], fn + i * 4u);
+                    if (!b) continue;
+                    if (img.resolveCallTarget(b->target) == out.entityGetStatusFlagVa) return true;
+                }
+            }
+            return false;
+        };
+        auto const returnsBoolBit = [](uint32_t const* fc, size_t fcnt) -> bool {
+            for (size_t i = 0u; i < fcnt; ++i) {
+                uint32_t const w = fc[i];
+                if (isEorWImm1(w)) return true;
+                if ((w & 0xFFE0FC00u) == 0x0A200000u) return true; // bic wD, wN, wM
+                if ((w & 0xFFC00000u) == 0x12000000u && ((w >> 10) & 0x3Fu) == 0u
+                    && ((w >> 16) & 0x3Fu) == 0u) { // and wD, wN, #1
+                    return true;
+                }
+                if ((w & 0xFFE00800u) == 0x1A800000u) return true; // csel / csinc / cset wD
+            }
+            return false;
+        };
+        auto const isPlayerIsUsingItemFn = [&](uintptr_t fn, uintptr_t flagFn) -> bool {
+            if (!isCodeAddr(fn) || fn == flagFn || fn == out.entityGetStatusFlagVa
+                || fn == out.playerGetSuppliesVa) {
+                return false;
+            }
+            auto const [sz, fc, fcnt] = img.getFuncInsns(fn, 16u);
+            if (!fc || fcnt < 2u || fcnt > 12u || sz != fcnt * 4u) return false;
+            bool hasIsNullCall = false;
+            for (size_t i = 0u; i < fcnt; ++i) {
+                auto const b = decBBl(fc[i], fn + i * 4u);
+                if (!b) continue;
+                uintptr_t const tgt = img.resolveCallTarget(b->target);
+                if (!isCodeAddr(tgt) || tgt == fn) continue;
+                auto const [csz, cc, ccnt] = img.getFuncInsns(tgt, 80u);
+                (void)csz;
+                if (cc && ccnt > 0u && returnsBoolBit(cc, ccnt)) {
+                    hasIsNullCall = true;
+                    break;
+                }
+            }
+            if (!hasIsNullCall) return false;
+            return returnsBoolBit(fc, fcnt);
+        };
+
+        struct UseSyncCand {
+            bool      matchesEntityFlag     = false;
+            uintptr_t isUsingVa             = 0;
+            uintptr_t itemStackIsNullVa     = 0;
+            int32_t   itemInUseOff          = -1;
+            uintptr_t getSuppliesVa         = 0;
+            int32_t   suppliesOff           = -1;
+            int32_t   suppliesGateOff       = -1;
+            bool      suppliesGateSkipIfNZ  = false;
+            int32_t   suppliesContainerOff  = -1;
+            int32_t   suppliesSelectedOff   = -1;
+            int32_t   containerGetItemOff   = -1;
+            uintptr_t getSelectedItemVa     = 0;
+            uintptr_t getMaxUseDurVa        = 0;
+            int32_t   itemGetMaxUseDurOff   = -1;
+            uintptr_t startUsingVa          = 0;
+            uintptr_t stopUsingVa           = 0;
+            bool      startHasSource        = false;
+        };
+        auto const decCbzOrCbnzW = [](uint32_t w, uintptr_t pc)
+            -> std::optional<std::tuple<bool, uint8_t, uintptr_t>> {
+            uint32_t const op = w & 0xFF000000u;
+            if (op != 0x34000000u && op != 0x35000000u) return std::nullopt;
+            int64_t const disp = signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+            return std::tuple<bool, uint8_t, uintptr_t>{
+                op == 0x35000000u,
+                static_cast<uint8_t>(w & 0x1Fu),
+                static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp),
+            };
+        };
+        std::vector<UseSyncCand> cands;
+        size_t const maxSlots = out.playerSlotCount > 0
+                                    ? std::min<size_t>(40u, static_cast<size_t>(out.playerSlotCount))
+                                    : 40u;
+        for (size_t s = 0u; s < maxSlots; ++s) {
+            uintptr_t const rpFn = readSlotFn(out.vtableRemotePlayer, s);
+            uintptr_t const pFn  = readSlotFn(out.vtablePlayer, s);
+            if (!isCodeAddr(rpFn) || !isCodeAddr(pFn) || rpFn == pFn) continue;
+            auto const [sz, code, cnt] = img.getFuncInsns(rpFn, 1024u);
+            (void)sz;
+            if (!code || cnt < 8u) continue;
+
+            // Collect (movIdx, blIdx, flagFn) sequences matching `mov w1, #4; bl <flagFn>`.
+            struct FlagSeq {
+                size_t    movIdx = 0;
+                size_t    blIdx  = 0;
+                uintptr_t fn     = 0;
+            };
+            std::vector<FlagSeq> seqs;
+            for (size_t i = 0u; i + 1u < cnt; ++i) {
+                if (!isMovW1_4(code[i])) continue;
+                size_t const lim = std::min(cnt, i + 4u);
+                for (size_t j = i + 1u; j < lim; ++j) {
+                    if (uintptr_t const tgt = resolveBl(code, rpFn, j)) {
+                        if (isStatusFlagFn(tgt)) seqs.push_back({i, j, tgt});
+                        break;
+                    }
+                    if (overwritesReg(code[j], 1u) || decBrBlr(code[j]) || code[j] == kInsnRet) break;
+                }
+            }
+            if (seqs.size() != 2u || seqs[0].fn != seqs[1].fn) continue;
+            uintptr_t const flagFn = seqs[0].fn;
+
+            // First sequence: start path.
+            size_t tbz0 = 0u;
+            for (size_t k = seqs[0].blIdx + 1u; k < std::min(cnt, seqs[0].blIdx + 5u); ++k) {
+                if (isTbzOrTbnz(code[k])) {
+                    tbz0 = k;
+                    break;
+                }
+            }
+            if (tbz0 == 0u) continue;
+
+            UseSyncCand cand;
+            cand.matchesEntityFlag = (out.entityGetStatusFlagVa != 0 && flagFn == out.entityGetStatusFlagVa);
+
+            // Check backwards up to 8 insns for bl <playerIsUsingItem>.
+            size_t const backFloor = seqs[0].movIdx > 8u ? seqs[0].movIdx - 8u : 0u;
+            for (size_t k = seqs[0].movIdx; k > backFloor;) {
+                --k;
+                if (uintptr_t const tgt = resolveBl(code, rpFn, k)) {
+                    if (isPlayerIsUsingItemFn(tgt, flagFn)) {
+                        cand.isUsingVa = tgt;
+                        break;
+                    }
+                }
+            }
+            // Inlined fallback: add x0, xSelf, #itemInUseOff; bl <ItemStackBase::isNull> before both flag checks.
+            if (cand.isUsingVa == 0) {
+                auto const findIsNullBefore = [&](size_t movIdx) -> std::pair<uintptr_t, int32_t> {
+                    size_t const floor = movIdx > 8u ? movIdx - 8u : 0u;
+                    for (size_t k = movIdx; k > floor;) {
+                        --k;
+                        uintptr_t const tgt = resolveBl(code, rpFn, k);
+                        if (!tgt || tgt == flagFn) continue;
+                        size_t const addFloor = k > 4u ? k - 4u : 0u;
+                        for (size_t a = k; a > addFloor;) {
+                            --a;
+                            if (auto const ad = decAddXUimm(code[a]);
+                                ad && ad->rd == 0u && ad->rn < 31u && ad->imm >= 0x100 && ad->imm <= 0x2000) {
+                                return {tgt, ad->imm};
+                            }
+                            if (overwritesReg(code[a], 0u)) break;
+                        }
+                        break;
+                    }
+                    return {0, -1};
+                };
+                auto const [nullFn0, nullOff0] = findIsNullBefore(seqs[0].movIdx);
+                auto const [nullFn1, nullOff1] = findIsNullBefore(seqs[1].movIdx);
+                if (nullFn0 != 0 && nullOff0 >= 0 && nullFn0 == nullFn1 && nullOff0 == nullOff1) {
+                    cand.itemStackIsNullVa = nullFn0;
+                    cand.itemInUseOff      = nullOff0;
+                }
+            }
+
+            // Scan forward from tbz0 up to ~48 insns for getSupplies -> getSelectedItem -> getMaxUseDuration -> startUsingItem.
+            std::vector<std::pair<size_t, uintptr_t>> calls;
+            size_t const startEnd = std::min({cnt, tbz0 + 49u, seqs[1].movIdx});
+            for (size_t k = tbz0 + 1u; k < startEnd; ++k) {
+                if (uintptr_t const tgt = resolveBl(code, rpFn, k)) {
+                    calls.emplace_back(k, tgt);
+                }
+            }
+            for (size_t c0 = 0u; c0 + 3u < calls.size(); ++c0) {
+                uintptr_t const sup = calls[c0].second;
+                bool const validSup = (out.playerGetSuppliesVa != 0)
+                                          ? (sup == out.playerGetSuppliesVa)
+                                          : (pointerGetter(img, sup) > 0);
+                if (!validSup) continue;
+                uintptr_t const sel   = calls[c0 + 1u].second;
+                uintptr_t const dur   = calls[c0 + 2u].second;
+                uintptr_t const start = calls[c0 + 3u].second;
+                if (sup == sel || sel == dur || dur == start || sup == start) continue;
+                if (sel == flagFn || dur == flagFn || start == flagFn) continue;
+                bool hasSrc = false;
+                size_t const startIdx = calls[c0 + 3u].first;
+                size_t const durIdx   = calls[c0 + 2u].first;
+                for (size_t m = startIdx; m > durIdx;) {
+                    --m;
+                    if (decMovWWzr(code[m]) == 3u) {
+                        hasSrc = true;
+                        break;
+                    }
+                    if (overwritesReg(code[m], 3u)) break;
+                }
+                cand.getSuppliesVa     = sup;
+                cand.getSelectedItemVa = sel;
+                cand.getMaxUseDurVa    = dur;
+                cand.startUsingVa      = start;
+                cand.startHasSource    = hasSrc;
+                break;
+            }
+            // Second sequence: stop path.
+            size_t tbz1 = 0u;
+            for (size_t k = seqs[1].blIdx + 1u; k < std::min(cnt, seqs[1].blIdx + 5u); ++k) {
+                if (isTbzOrTbnz(code[k])) {
+                    tbz1 = k;
+                    break;
+                }
+            }
+            if (tbz1 == 0u) continue;
+            size_t  stopBlIdx = 0u;
+            uint8_t actorReg  = 31u;
+            size_t const stopEnd = std::min(cnt, tbz1 + 9u);
+            for (size_t k = tbz1 + 1u; k < stopEnd; ++k) {
+                uintptr_t const tgt = resolveBl(code, rpFn, k);
+                if (!tgt || tgt == flagFn || tgt == cand.startUsingVa || tgt == cand.isUsingVa) continue;
+                uint8_t foundSrc = 31u;
+                for (size_t m = k; m > tbz1;) {
+                    --m;
+                    if (auto const mv = decMovXReg(code[m]); mv && mv->dst == 0u && mv->src < 31u) {
+                        foundSrc = mv->src;
+                        break;
+                    }
+                    if (overwritesReg(code[m], 0u)) break;
+                }
+                if (foundSrc < 31u) {
+                    cand.stopUsingVa = tgt;
+                    stopBlIdx        = k;
+                    actorReg         = foundSrc;
+                    break;
+                }
+            }
+            if (cand.stopUsingVa == 0) continue;
+
+            // Cold-start fallback (e.g. 1.26.10.4): when the 4-call sequence left startUsingVa == 0,
+            // scan [stopBlIdx + 1 .. std::min(cnt, stopBlIdx + 36u)) for a unique bl preceded by mov x0, xR; mov x1, xS.
+            size_t startBlIdx = 0u;
+            if (cand.startUsingVa == 0) {
+                std::set<std::pair<uintptr_t, size_t>> startFb;
+                size_t const fbEnd = std::min(cnt, stopBlIdx + 36u);
+                for (size_t k = stopBlIdx + 1u; k < fbEnd; ++k) {
+                    uintptr_t const tgt = resolveBl(code, rpFn, k);
+                    if (!tgt || tgt == flagFn || tgt == cand.stopUsingVa || tgt == cand.isUsingVa
+                        || tgt == cand.itemStackIsNullVa || tgt == out.playerGetSuppliesVa) {
+                        continue;
+                    }
+                    bool hasMovX0 = false;
+                    bool hasMovX1 = false;
+                    bool deadX0   = false;
+                    bool deadX1   = false;
+                    size_t const lo = std::max(stopBlIdx + 1u, k > 6u ? k - 6u : 0u);
+                    for (size_t m = k; m > lo;) {
+                        --m;
+                        if (resolveBl(code, rpFn, m) != 0 || decBrBlr(code[m]) || code[m] == kInsnRet) break;
+                        if (auto const mv = decMovXReg(code[m]); mv && mv->src < 31u) {
+                            if (!deadX0 && !hasMovX0 && mv->dst == 0u) {
+                                hasMovX0 = true;
+                                continue;
+                            }
+                            if (!deadX1 && !hasMovX1 && mv->dst == 1u) {
+                                hasMovX1 = true;
+                                continue;
+                            }
+                        }
+                        if (!hasMovX0 && overwritesReg(code[m], 0u)) deadX0 = true;
+                        if (!hasMovX1 && overwritesReg(code[m], 1u)) deadX1 = true;
+                        if ((hasMovX0 || deadX0) && (hasMovX1 || deadX1)) break;
+                    }
+                    if (hasMovX0 && hasMovX1) {
+                        startFb.emplace(tgt, k);
+                    }
+                }
+                if (startFb.size() == 1u) {
+                    cand.startUsingVa   = startFb.begin()->first;
+                    startBlIdx          = startFb.begin()->second;
+                    cand.startHasSource = false;
+                }
+            }
+            if (cand.startUsingVa == 0) continue;
+
+            // Inlined supplies / container->getItem fallback (e.g. 1.26.10.4–1.26.33.1).
+            if (cand.getSelectedItemVa == 0 && actorReg < 31u) {
+                auto const matchContainerGetItem = [&](size_t idx, uint8_t supReg)
+                    -> std::optional<std::tuple<int32_t, int32_t, int32_t>> {
+                    int32_t cOff    = -1;
+                    int32_t selOff  = -1;
+                    int32_t slotOff = -1;
+                    uint8_t cReg    = 31u;
+                    uint8_t vtReg   = 31u;
+                    uint8_t fnReg   = 31u;
+                    bool    cInX0   = false;
+                    size_t const lim = std::min(cnt, idx + 8u);
+                    for (size_t i = idx; i < lim; ++i) {
+                        uint32_t const w = code[i];
+                        if (auto const br = decBrBlr(w)) {
+                            if (br->isBlr && cOff > 0 && selOff >= 0 && slotOff > 0
+                                && br->rn == fnReg && (cInX0 || cReg == 0u)) {
+                                return std::tuple<int32_t, int32_t, int32_t>{cOff, selOff, slotOff};
+                            }
+                            break;
+                        }
+                        if (resolveBl(code, rpFn, i) != 0 || w == kInsnRet) break;
+                        if (cOff < 0) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rn == supReg && ld->off > 0 && ld->off <= 0x400 && ld->rt < 31u) {
+                                cOff  = ld->off;
+                                cReg  = ld->rt;
+                                cInX0 = (cReg == 0u);
+                                continue;
+                            }
+                        }
+                        if (selOff < 0) {
+                            if (auto const ld = decLdrWUimm(w);
+                                ld && ld->rn == supReg && ld->rt == 1u && ld->off >= 0 && ld->off <= 0x400) {
+                                selOff = ld->off;
+                                continue;
+                            }
+                        }
+                        if (cReg < 31u && vtReg == 31u) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rn == cReg && ld->off == 0 && ld->rt < 31u) {
+                                vtReg = ld->rt;
+                                continue;
+                            }
+                        }
+                        if (cReg < 31u && !cInX0) {
+                            if (auto const mv = decMovXReg(w); mv && mv->dst == 0u && mv->src == cReg) {
+                                cInX0 = true;
+                                continue;
+                            }
+                        }
+                        if (vtReg < 31u && slotOff < 0) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rn == vtReg && ld->off > 0 && ld->off <= 0x400 && ld->rt < 31u) {
+                                slotOff = ld->off;
+                                fnReg   = ld->rt;
+                                continue;
+                            }
+                        }
+                    }
+                    return std::nullopt;
+                };
+                for (size_t k = tbz0 + 1u; k < seqs[1].movIdx; ++k) {
+                    auto const supLd = decLdrXUimm(code[k]);
+                    if (!supLd || supLd->rn != actorReg || supLd->rt >= 31u
+                        || supLd->off < 0x100 || supLd->off > 0x2000) {
+                        continue;
+                    }
+                    uint8_t const supReg = supLd->rt;
+                    bool matched = false;
+                    if (k + 1u < seqs[1].movIdx) {
+                        if (auto const gateLd = decLdrbUimm(code[k + 1u]);
+                            gateLd && gateLd->rn == supReg && gateLd->rt < 31u
+                            && gateLd->off >= 0 && gateLd->off <= 0x400) {
+                            size_t const brLim = std::min(seqs[1].movIdx, k + 4u);
+                            for (size_t b = k + 2u; b < brLim; ++b) {
+                                auto const cb = decCbzOrCbnzW(code[b], rpFn + b * 4u);
+                                if (!cb) continue;
+                                auto const [isCbnz, cbReg, cbTgt] = *cb;
+                                if (cbReg != gateLd->rt) continue;
+                                if (cbTgt >= rpFn && cbTgt < rpFn + cnt * 4u && ((cbTgt - rpFn) % 4u) == 0u) {
+                                    size_t const tgtIdx = (cbTgt - rpFn) / 4u;
+                                    if (auto const m = matchContainerGetItem(tgtIdx, supReg)) {
+                                        cand.suppliesOff          = supLd->off;
+                                        cand.suppliesGateOff      = gateLd->off;
+                                        cand.suppliesGateSkipIfNZ = !isCbnz;
+                                        std::tie(cand.suppliesContainerOff, cand.suppliesSelectedOff,
+                                                 cand.containerGetItemOff) = *m;
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                if (auto const m = matchContainerGetItem(b + 1u, supReg)) {
+                                    cand.suppliesOff          = supLd->off;
+                                    cand.suppliesGateOff      = gateLd->off;
+                                    cand.suppliesGateSkipIfNZ = isCbnz;
+                                    std::tie(cand.suppliesContainerOff, cand.suppliesSelectedOff,
+                                             cand.containerGetItemOff) = *m;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        if (auto const m = matchContainerGetItem(k + 1u, supReg)) {
+                            cand.suppliesOff = supLd->off;
+                            std::tie(cand.suppliesContainerOff, cand.suppliesSelectedOff,
+                                     cand.containerGetItemOff) = *m;
+                            matched = true;
+                        }
+                    }
+                    if (matched) break;
+                }
+            }
+
+            // Inlined Item::getMaxUseDuration vtable slot fallback (e.g. 1.26.10.4–1.26.33.1).
+            if (cand.getMaxUseDurVa == 0 && startBlIdx > 0u) {
+                size_t const durStart = (stopBlIdx < startBlIdx) ? (stopBlIdx + 1u) : (tbz0 + 1u);
+                for (size_t k = durStart; k < startBlIdx; ++k) {
+                    auto const br = decBrBlr(code[k]);
+                    if (!br || !br->isBlr) continue;
+                    int32_t durSlotOff = -1;
+                    uint8_t vtReg      = 31u;
+                    uint8_t itemReg    = 31u;
+                    uint8_t ctrlReg    = 31u;
+                    uint8_t stackReg   = 31u;
+                    uint8_t arg1Reg    = 31u;
+                    bool    itemInX0   = false;
+                    size_t const scanLo = std::max(durStart, k > 10u ? k - 10u : 0u);
+                    for (size_t m = k; m > scanLo;) {
+                        --m;
+                        uint32_t const w = code[m];
+                        if (resolveBl(code, rpFn, m) != 0 || decBrBlr(w) || w == kInsnRet) break;
+                        if (durSlotOff < 0) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rt == br->rn && ld->off > 0 && ld->off <= 0x400 && ld->rn < 31u) {
+                                durSlotOff = ld->off;
+                                vtReg      = ld->rn;
+                                continue;
+                            }
+                        }
+                        if (arg1Reg == 31u) {
+                            if (auto const mv = decMovXReg(w); mv && mv->dst == 1u && mv->src < 31u) {
+                                arg1Reg = mv->src;
+                                continue;
+                            }
+                        }
+                        if (itemReg == 31u && vtReg < 31u) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rt == vtReg && ld->off == 0 && ld->rn < 31u) {
+                                itemReg  = ld->rn;
+                                itemInX0 = (itemReg == 0u);
+                                continue;
+                            }
+                        }
+                        if (itemReg < 31u && ctrlReg == 31u) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rt == itemReg && ld->off == 0 && ld->rn < 31u) {
+                                ctrlReg = ld->rn;
+                                continue;
+                            }
+                        }
+                        if (ctrlReg < 31u && stackReg == 31u) {
+                            if (auto const ld = decLdrXUimm(w);
+                                ld && ld->rt == ctrlReg && ld->off == 8 && ld->rn < 31u) {
+                                stackReg = ld->rn;
+                                break;
+                            }
+                        }
+                    }
+                    if (durSlotOff > 0 && itemInX0 && stackReg < 31u && stackReg == arg1Reg) {
+                        cand.itemGetMaxUseDurOff = durSlotOff;
+                        break;
+                    }
+                }
+            }
+            cands.push_back(cand);
+        }
+        if (cands.size() > 1u) {
+            std::vector<UseSyncCand> preferred;
+            for (auto const& c : cands) {
+                if (c.matchesEntityFlag) preferred.push_back(c);
+            }
+            if (!preferred.empty()) cands = std::move(preferred);
+        }
+        if (cands.size() == 1u) {
+            auto const& c = cands.front();
+            if (c.isUsingVa != 0) {
+                out.playerIsUsingItemVa = c.isUsingVa;
+            } else if (c.itemStackIsNullVa != 0 && c.itemInUseOff >= 0) {
+                if (out.playerItemInUseOff < 0 || out.playerItemInUseOff == c.itemInUseOff) {
+                    out.itemStackIsNullVa  = c.itemStackIsNullVa;
+                    out.playerItemInUseOff = c.itemInUseOff;
+                }
+            }
+            if (out.playerGetSuppliesVa == 0 && c.getSuppliesVa != 0 && pointerGetter(img, c.getSuppliesVa) > 0) {
+                out.playerGetSuppliesVa = c.getSuppliesVa;
+            } else if (out.playerGetSuppliesVa == 0 && c.suppliesOff >= 0 && out.playerSuppliesOff < 0) {
+                out.playerSuppliesOff = c.suppliesOff;
+            }
+            if (c.getSelectedItemVa != 0) {
+                out.playerInvGetSelectedItemVa = c.getSelectedItemVa;
+            } else if (c.suppliesContainerOff >= 0 && c.suppliesSelectedOff >= 0 && c.containerGetItemOff >= 0) {
+                out.suppliesGateOff           = c.suppliesGateOff;
+                out.suppliesGateSkipIfNonZero = c.suppliesGateSkipIfNZ;
+                out.suppliesContainerOff      = c.suppliesContainerOff;
+                out.suppliesSelectedSlotOff   = c.suppliesSelectedOff;
+                out.containerGetItemSlotOff   = c.containerGetItemOff;
+            }
+            if (c.getMaxUseDurVa != 0) {
+                out.itemStackGetMaxUseDurationVa = c.getMaxUseDurVa;
+            } else if (c.itemGetMaxUseDurOff >= 0) {
+                out.itemGetMaxUseDurationSlotOff = c.itemGetMaxUseDurOff;
+            }
+            out.playerStartUsingItemVa        = c.startUsingVa;
+            out.playerStopUsingItemVa         = c.stopUsingVa;
+            out.playerStartUsingItemHasSource = c.startHasSource;
+        }
+    }
 }
 
 } // namespace
@@ -4566,6 +6717,77 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
         out.actorRenderDispatcherGetRendererVa = adjacentRenderer(img, out.actorRenderDispatcherRender6Va);
         if (!out.actorRenderDispatcherGetRendererVa)
             out.notes.emplace_back("actorRenderDispatcherGetRendererVa: no confirmed function immediately after render6");
+
+        // Fallback: when add x0,x0,#8; b target thunks were inlined, harvest direct BL targets preceded
+        // by add x0, xR, #8 inside ARD::render6 and Actor vtable/TU functions (and probe getter's end).
+        if (!out.entityGetStatusFlagVa || !out.entitySetStatusFlagVa) {
+            constexpr uint32_t kActorDataFlagComponent       = 0xc67426f3u;
+            constexpr uint32_t kActorDataDirtyFlagsComponent = 0xc131f6a8u;
+            std::set<uintptr_t> harvested;
+            auto harvestAdd8Bl = [&](uintptr_t fn) {
+                if (!img.isText(fn) || img.isPltStub(fn)) return;
+                auto const [bytes, code, count] = img.getFuncInsns(fn, 1024u);
+                (void)bytes;
+                for (size_t i = 0; code && i < count; ++i) {
+                    auto const ad = decAddXUimm(code[i]);
+                    if (!ad || ad->rd != 0 || ad->rn >= 31 || ad->imm != 8) continue;
+                    size_t const end = std::min(count, i + 5u);
+                    for (size_t j = i + 1u; j < end; ++j) {
+                        uint32_t const w = code[j];
+                        if (auto const br = decBBl(w, fn + j * 4u); br && br->isBl) {
+                            uintptr_t const tgt = img.resolveVeneer(br->target);
+                            if (img.isText(tgt) && !img.isPltStub(tgt)) harvested.insert(tgt);
+                            break;
+                        }
+                        if (w == kInsnRet || decBrBlr(w) || overwritesReg(w, 0)) break;
+                    }
+                }
+            };
+            auto classifyFlagFn = [&](uintptr_t fn, std::set<uintptr_t>& getters, std::set<uintptr_t>& setters) {
+                if (!fn || !std::binary_search(img.ehStarts.begin(), img.ehStarts.end(), fn)) return;
+                auto const [bytes, code, count] = img.getFuncInsns(fn, 512u);
+                if (!code || count < 4u || bytes != count * 4u) return;
+                if (!hasImm32Insn(code, count, kActorDataFlagComponent)) return;
+                (hasImm32Insn(code, count, kActorDataDirtyFlagsComponent) ? setters : getters).insert(fn);
+            };
+
+            harvestAdd8Bl(out.actorRenderDispatcherRender6Va);
+            uintptr_t acMin = UINTPTR_MAX;
+            uintptr_t acMax = 0;
+            for (uintptr_t fn : acSlots) {
+                if (img.isText(fn) && !img.isPltStub(fn)) {
+                    harvestAdd8Bl(fn);
+                    acMin = std::min(acMin, fn);
+                    acMax = std::max(acMax, fn);
+                }
+            }
+            if (acMin <= acMax && (acMax - acMin) <= 0x200000u && !img.ehStarts.empty()) {
+                uintptr_t const lo  = (acMin > 0x10000u) ? (acMin - 0x10000u) : img.textRange.start;
+                uintptr_t const hi  = acMax + 0x10000u;
+                auto const      it0 = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), lo);
+                auto const      it1 = std::upper_bound(img.ehStarts.begin(), img.ehStarts.end(), hi);
+                for (auto it = it0; it != it1; ++it) harvestAdd8Bl(*it);
+            }
+
+            std::set<uintptr_t> getters, setters;
+            for (uintptr_t fn : harvested) classifyFlagFn(fn, getters, setters);
+
+            if (!out.entityGetStatusFlagVa && getters.size() == 1u) {
+                out.entityGetStatusFlagVa = *getters.begin();
+                std::erase_if(out.notes, [](std::string const& note) {
+                    return note.rfind("Entity getStatusFlag:", 0) == 0;
+                });
+            }
+            if (!out.entitySetStatusFlagVa && out.entityGetStatusFlagVa != 0) {
+                classifyFlagFn(img.funcBounds(out.entityGetStatusFlagVa).second, getters, setters);
+            }
+            if (!out.entitySetStatusFlagVa && setters.size() == 1u) {
+                out.entitySetStatusFlagVa = *setters.begin();
+                std::erase_if(out.notes, [](std::string const& note) {
+                    return note.rfind("Entity setStatusFlag:", 0) == 0;
+                });
+            }
+        }
 
         if (out.actorRenderDispatcherGetRendererVa != 0 && out.vtableActor != 0) {
             auto const [gIns, gCnt] = img.getInsns(out.actorRenderDispatcherGetRendererVa, 16u);
@@ -4692,6 +6914,113 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
             out.notes.emplace_back("actorGetRendererIdSlot: vtableActor not resolved");
         }
 
+        // Fallback: when actorGetRendererIdSlot path misses either HashedString assign helper,
+        // locate FNV-1a 64-bit computeHash (0xcbf29ce484222325) in .text and match the adjacent
+        // [copy, move] pair right after it.
+        if (!out.hashedStringCopyAssignVa || !out.hashedStringMoveAssignVa) {
+            constexpr uint64_t kFnv1a64Basis = 0xcbf29ce484222325ULL;
+            constexpr std::array<uint16_t, 4> kChunks{
+                static_cast<uint16_t>(kFnv1a64Basis & 0xFFFFu),
+                static_cast<uint16_t>((kFnv1a64Basis >> 16) & 0xFFFFu),
+                static_cast<uint16_t>((kFnv1a64Basis >> 32) & 0xFFFFu),
+                static_cast<uint16_t>((kFnv1a64Basis >> 48) & 0xFFFFu),
+            };
+            auto isHashedStringCopy = [&](uintptr_t fn) {
+                auto const [bytes, code, count] = img.getFuncInsns(fn, 0x180u / 4u);
+                if (!code || bytes < 0x20u || bytes > 0x180u || bytes != count * 4u) return false;
+                bool hasCmp = false;
+                bool hasClr = false;
+                for (size_t i = 0; i < count; ++i) {
+                    if (code[i] == 0xEB01001Fu) hasCmp = true; // cmp x0, x1
+                    if (auto const st = decStrXUimm(code[i]); st && st->rt == 31u && st->rn < 31u && st->off == 0x20) {
+                        hasClr = true;
+                    }
+                    if (hasCmp && hasClr) return true;
+                }
+                return false;
+            };
+            auto isHashedStringMove = [&](uintptr_t fn) {
+                auto const [bytes, code, count] = img.getFuncInsns(fn, 0x180u / 4u);
+                if (!code || bytes < 0x20u || bytes > 0x180u || bytes != count * 4u) return false;
+                bool hasStrh = false;
+                bool hasClr  = false;
+                for (size_t i = 0; i < count; ++i) {
+                    uint32_t const w = code[i];
+                    if ((w & 0xFFFFFC1Fu) == 0x7900101Fu && ((w >> 5) & 0x1Fu) < 31u) hasStrh = true; // strh wzr,[xR,#8]
+                    if (auto const st = decStrXUimm(w); st && st->rt == 31u && st->rn < 31u && st->off == 0x20) {
+                        hasClr = true;
+                    }
+                    if (hasStrh && hasClr) return true;
+                }
+                return false;
+            };
+
+            size_t const words =
+                (img.textRange.start && img.textRange.start < img.textRange.end)
+                    ? static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u)
+                    : 0u;
+            auto const [tp, tn] = img.getInsns(img.textRange.start, words);
+            std::set<uintptr_t>                       fnvFns;
+            std::set<std::pair<uintptr_t, uintptr_t>> pairs;
+            for (size_t i = 0; tp && i < tn; ++i) {
+                uint32_t const w = tp[i];
+                if ((w & 0xFF800000u) != 0xD2800000u) continue; // movz Xd, #imm16, lsl #(hw*16)
+                uint32_t const hw = (w >> 21) & 3u;
+                if (static_cast<uint16_t>((w >> 5) & 0xFFFFu) != kChunks[hw]) continue;
+                uint8_t const rd   = static_cast<uint8_t>(w & 0x1Fu);
+                uint8_t       seen = static_cast<uint8_t>(1u << hw);
+                size_t const  end  = std::min(tn, i + 13u);
+                for (size_t j = i + 1u; j < end && seen != 0xFu; ++j) {
+                    uint32_t const wj = tp[j];
+                    if ((wj & 0xFF800000u) == 0xF2800000u && (wj & 0x1Fu) == rd) { // movk Xd, #imm16, lsl #(hw2*16)
+                        uint32_t const hw2 = (wj >> 21) & 3u;
+                        if (static_cast<uint16_t>((wj >> 5) & 0xFFFFu) == kChunks[hw2]) {
+                            seen = static_cast<uint8_t>(seen | (1u << hw2));
+                            continue;
+                        }
+                        break;
+                    }
+                    if (arm64decode::isBl(wj) || decBrBlr(wj) || wj == kInsnRet || overwritesReg(wj, rd)) break;
+                }
+                if (seen != 0xFu) continue;
+                uintptr_t const fn = img.funcBounds(img.textRange.start + i * 4u).first;
+                if (!img.isText(fn) || img.isPltStub(fn) || !fnvFns.insert(fn).second) continue;
+                auto const it0 = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), fn);
+                if (it0 == img.ehStarts.end() || *it0 != fn) continue;
+                uintptr_t const winEnd = fn + 0x4000u;
+                size_t          steps  = 0;
+                for (auto it = std::next(it0); it != img.ehStarts.end() && *it < winEnd && steps < 32u;
+                     ++it, ++steps) {
+                    auto const nextIt = std::next(it);
+                    if (nextIt == img.ehStarts.end()) break;
+                    uintptr_t const copyFn = *it;
+                    uintptr_t const moveFn = *nextIt;
+                    if (img.funcBounds(copyFn).second != moveFn) continue;
+                    if (!img.isText(copyFn) || img.isPltStub(copyFn) || !img.isText(moveFn) || img.isPltStub(moveFn)) {
+                        continue;
+                    }
+                    if (out.hashedStringCopyAssignVa && copyFn != out.hashedStringCopyAssignVa) continue;
+                    if (out.hashedStringMoveAssignVa && moveFn != out.hashedStringMoveAssignVa) continue;
+                    if (isHashedStringCopy(copyFn) && isHashedStringMove(moveFn)) {
+                        pairs.emplace(copyFn, moveFn);
+                        break;
+                    }
+                }
+            }
+            if (pairs.size() == 1u) {
+                auto const [copyFn, moveFn] = *pairs.begin();
+                if (!out.hashedStringCopyAssignVa) {
+                    out.hashedStringCopyAssignVa = copyFn;
+                    std::erase_if(out.notes, [](std::string const& note) {
+                        return note.rfind("hashedStringCopyAssignVa:", 0) == 0;
+                    });
+                }
+                if (!out.hashedStringMoveAssignVa) {
+                    out.hashedStringMoveAssignVa = moveFn;
+                }
+            }
+        }
+
         if (cnhHandleAddItemActorVa != 0) {
             auto const [hSz, hIns, hCnt] = img.getFuncInsns(cnhHandleAddItemActorVa, 1024u);
             (void)hSz;
@@ -4765,6 +7094,7 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
             out.notes.push_back("Actor::mCategories: expected 1 candidate, got " + std::to_string(catOffCands.size()));
         }
     }
+    resolveAnimCompAndUseSync(ctx, out);
 }
 
 } // namespace playback::platform::android::anchors_detail

@@ -81,19 +81,22 @@ void resolveFetchEntity(RuntimeImage const& img, AndroidGameAnchors& out, std::v
     for (size_t i = 0; i < slots.size(); ++i) {
         auto const [code, count] = img.getInsns(slots[i], 2);
         if (count != 2) continue;
-        auto const ld = decLdrXUimm(code[0]);
-        auto const b  = decBBl(code[1], slots[i] + 4);
-        if (!ld || ld->rt || ld->rn || !b || b->isBl) continue;
-        auto const [sz, ins, n] = img.getFuncInsns(img.resolveVeneer(b->target), 48);
+        auto const ld           = decLdrXUimm(code[0]);
+        auto const b            = decBBl(code[1], slots[i] + 4);
+        bool const isThunk      = ld && !ld->rt && !ld->rn && b && !b->isBl;
+        uintptr_t const target  = isThunk ? img.resolveVeneer(b->target) : slots[i];
+        auto const [sz, ins, n] = img.getFuncInsns(target, 48);
         unsigned stage = 0, runtimeStage = 0;
         for (size_t j = 0; j < n; ++j) {
             auto const w = ins[j];
             if (savesSret(w) || w == kInsnRet || arm64decode::isBl(w)) break;
-            if (runtimeStage == 0 && (w & 0xffc003ffu) == 0xf90003e1u) ++runtimeStage;      // str x1,[sp,...]
-            else if (runtimeStage == 1 && (w & 0xffc003ffu) == 0x390003e2u) ++runtimeStage; // strb w2,[sp,...]
-            else if (runtimeStage == 2 && (w & 0xff00001fu) == 0xb4000001u) {               // cbz x1
-                runtimeMatches.push_back(static_cast<int>(i));
-                break;
+            if (isThunk) {
+                if (runtimeStage == 0 && (w & 0xffc003ffu) == 0xf90003e1u) ++runtimeStage;      // str x1,[sp,...]
+                else if (runtimeStage == 1 && (w & 0xffc003ffu) == 0x390003e2u) ++runtimeStage; // strb w2,[sp,...]
+                else if (runtimeStage == 2 && (w & 0xff00001fu) == 0xb4000001u) {               // cbz x1
+                    runtimeMatches.push_back(static_cast<int>(i));
+                    break;
+                }
             }
             if (stage == 0 && w == 0xb100043fu) ++stage;                      // cmn x1,#1
             else if (stage == 1 && (w & 0xffc003ffu) == 0xf90003e1u) ++stage; // str x1,[sp,...]
@@ -351,6 +354,10 @@ void resolvePlayerEnumeration(ResolveContext& ctx) {
     auto const     baseRefs = refs;
     // Include the concrete __func adapter and the public function wrapper.
     for (auto const& [va, name] : img.findRodataCstrSubstr("IFbRK6PlayerEEE")) {
+        if (name.find("findPlayer") != std::string::npos || name.find("EntityContext") != std::string::npos) continue;
+        if (name.find("__funcI") != std::string::npos && name.find("FbR6PlayerE") == std::string::npos
+            && name.find("FbRS3_E") == std::string::npos)
+            continue;
         RodataExactCache const cache{
             {name, {va}}
         };
@@ -489,6 +496,14 @@ void resolvePlayerEnumeration(ResolveContext& ctx) {
             if (!eligible(k) || !eligible(k + 1) || !eligible(k + 2)) continue;
             if (forwardingNeighbor(k + 1) == k && img.funcSize(slots[k + 2]) < img.funcSize(slots[k + 1]))
                 triples.emplace_back(k, k + 1);
+        }
+        if (triples.size() > 1) {
+            std::vector<std::pair<int, int>> walking;
+            for (auto const& t : triples) {
+                if (isActiveUserWalker(img, slots[t.first], gum) || isActiveUserWalker(img, slots[t.second], gum))
+                    walking.push_back(t);
+            }
+            if (!walking.empty()) triples.swap(walking);
         }
         if (triples.size() == 2 && triples[1].first == triples[0].first + 2
             && triples[1].second == triples[0].second + 2)
@@ -864,8 +879,15 @@ std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn,
             auto const target = ctx.img.resolveVeneer(b->target);
             auto receiver = self.off[0];
             // Only the fallback factory may obtain its manager through a virtual call.
-            if (indirectLookup && target == indirectLookup && i >= 2 && arm64decode::blrReg(p[i - 2])) {
-                if (auto add = decAddXUimm(p[i - 1]); add && !add->rn && !add->rd) receiver = add->imm;
+            if (indirectLookup && target == indirectLookup && receiver < 0) {
+                for (size_t k = 1; k <= 4 && k <= i; ++k) {
+                    size_t const j = i - k;
+                    if (arm64decode::isBl(p[j]) || arm64decode::blrReg(p[j])) break;
+                    if (auto add = decAddXUimm(p[j]); add && !add->rd && add->rn != 31) {
+                        receiver = add->imm;
+                        break;
+                    }
+                }
             }
             if (ctx.concreteEntry(target)) calls.push_back({target, receiver, packet.off[1]});
         }
@@ -875,7 +897,7 @@ std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn,
     return calls;
 }
 
-bool writesItemVtable(RuntimeImage const& img, uintptr_t fn, uintptr_t table) {
+bool writesItemVtable(RuntimeImage const& img, uintptr_t fn, uintptr_t table, size_t* storeAt = nullptr) {
     auto const [size, p, n] = img.getFuncInsns(fn, 96);
     ArgumentOffsets self(0);
     for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
@@ -887,10 +909,15 @@ bool writesItemVtable(RuntimeImage const& img, uintptr_t fn, uintptr_t table) {
             auto const isTable = [&](unsigned reg) {
                 return address.off[reg] >= 0 && page->page + address.off[reg] == table;
             };
-            if (auto st = decStrXUimm(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt)) return true;
-            if (auto st = decStpXSigned(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt1)) return true;
+            bool hit = false;
+            if (auto st = decStrXUimm(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt)) hit = true;
+            if (auto st = decStpXSigned(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt1)) hit = true;
             if ((p[j] & 0xffe00c00u) == 0xf8000400u && !receiver.off[(p[j] >> 5) & 31u] && isTable(p[j] & 31u))
-                return true; // str Xt,[Xn],#imm
+                hit = true; // str Xt,[Xn],#imm
+            if (hit) {
+                if (storeAt) *storeAt = j;
+                return true;
+            }
             address.step(p[j]);
             receiver.step(p[j]);
         }
@@ -902,9 +929,12 @@ uintptr_t itemDataWrapper(ResolveContext const& ctx, uintptr_t builder, uintptr_
     if (!ctx.concreteEntry(builder)) return 0;
     auto const& img = ctx.img;
     auto const [bytes, code, count] = img.getFuncInsns(builder, 64);
+    size_t                 inlineStoreAt = count;
+    bool const             inlinedCtor   = writesItemVtable(img, builder, table, &inlineStoreAt);
     std::vector<uintptr_t> calls;
-    bool foundCtor = false;
+    bool                   foundCtor = inlinedCtor;
     for (size_t i = 0; i < count && code[i] != kInsnRet; ++i) {
+        if (inlinedCtor && i >= inlineStoreAt) break;
         if (decBrBlr(code[i])) return 0;
         auto const b = decBBl(code[i], builder + 4 * i);
         if (!b || !b->isBl) continue;
@@ -939,6 +969,38 @@ uintptr_t itemDataWrapper(ResolveContext const& ctx, uintptr_t builder, uintptr_
             result.step(p[j]);
             if (result.off[8] != 0) coreDeadline = 0;
             else if ((mv && mv->dst == 8) || (add && add->rd == 8 && add->imm == 0)) coreDeadline = j + 6;
+        }
+    }
+    if (match) return match;
+
+    // Direct x8-sret callee: saves x8 and zero-initializes [x8..x8+0x10].
+    for (auto callee : calls) {
+        auto const [size, p, n] = img.getFuncInsns(callee, 128);
+        ArgumentOffsets result(8);
+        unsigned        zeroQ = 32;
+        unsigned        zero  = 0;
+        bool            saved = false;
+        for (size_t j = 0; j < n && p[j] != kInsnRet; ++j) {
+            uint32_t const w = p[j];
+            if (auto st = decStrQUimm(w); st && !result.off[st->rn] && st->rt == zeroQ && !st->off) zero |= 3u;
+            if (auto st = decStpXSigned(w);
+                st && !result.off[st->rn] && st->rt1 == 31 && st->rt2 == 31 && (st->off == 0 || st->off == 8))
+                zero |= 3u << (st->off / 8);
+            if (auto st = decStrXUimm(w); st && !result.off[st->rn] && st->rt == 31 && st->off <= 16)
+                zero |= 1u << (st->off / 8);
+            if ((w & 0xdfffffe0u) == 0x4f00e400u || (w & 0xffffffe0u) == 0x4f000400u) zeroQ = w & 31u;
+            if (auto mv = decMovXReg(w); mv && mv->src == 8 && mv->dst >= 19 && mv->dst < 31) saved = true;
+            if (auto st = decStpXSigned(w);
+                st && (st->rn == 31 || st->rn == 29) && (st->rt1 == 8 || st->rt2 == 8))
+                saved = true;
+            if (auto st = decStrXUimm(w); st && (st->rn == 31 || st->rn == 29) && st->rt == 8) saved = true;
+            if (arm64decode::isBl(w) || arm64decode::blrReg(w)) zeroQ = 32;
+            result.step(w);
+            if (zero == 7u && saved) {
+                if (match && match != callee) return 0;
+                match = callee;
+                break;
+            }
         }
     }
     return match;
@@ -1632,6 +1694,51 @@ void resolveDimensionRegistration(
     out.dimensionManagerFactoryOff = factoryOff;
 }
 
+void resolveDimensionDefGroupInsertFallback(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    auto const& img = ctx.img;
+    auto const lookup = out.dimensionDefGroupLookupVa;
+    if (out.dimensionDefGroupInsertVa || !ctx.concreteEntry(lookup)) return;
+
+    auto const allocatesNode = [&](uintptr_t fn) {
+        if (!ctx.concreteEntry(fn) || fn == lookup) return false;
+        auto const [size, body, bodyLen] = img.getFuncInsns(fn, 256);
+        (void)size;
+        for (size_t k = 0; k < bodyLen; ++k) {
+            uint32_t const w = body[k];
+            if (auto const mv = decMovzW(w); mv && (mv->rd == 0 || mv->rd == 1) && mv->imm16 == 0x48) return true;
+            if ((w & 0xFFE00000u) == 0xD2800000u) {
+                uint8_t const rd = static_cast<uint8_t>(w & 0x1Fu);
+                uint16_t const imm = static_cast<uint16_t>((w >> 5) & 0xFFFFu);
+                if ((rd == 0 || rd == 1) && imm == 0x48) return true;
+            }
+        }
+        return false;
+    };
+
+    auto const begin = lookup - std::min<uintptr_t>(lookup - img.textRange.start, 0x4000);
+    auto const span = static_cast<size_t>(std::min<uintptr_t>(img.textRange.end - begin, 0x8000) / 4);
+    auto const [p, n] = img.getInsns(begin, span);
+    std::set<uintptr_t> candidates;
+    for (size_t i = 0; i < n; ++i) {
+        auto const b = decBBl(p[i], begin + i * 4);
+        if (!b || !b->isBl) continue;
+        auto const target = img.resolveVeneer(b->target);
+        if (target == lookup || !ctx.concreteEntry(target)) continue;
+        bool writes38 = false;
+        bool writes40 = false;
+        for (size_t j = i + 1; j < n && j <= i + 8; ++j) {
+            uint32_t const w = p[j];
+            if (w == kInsnRet || decBrBlr(w) || arm64decode::isBl(w)) break;
+            if (auto const sd = decStrDUimm(w); sd && sd->rn == 0 && sd->off == 0x38) writes38 = true;
+            if (auto const sx = decStrXUimm(w); sx && sx->rn == 0 && sx->off == 0x38) writes38 = true;
+            if (auto const sw = decStrWUimm(w); sw && sw->rn == 0 && sw->off == 0x40) writes40 = true;
+        }
+        if (writes38 && writes40 && allocatesNode(target)) candidates.insert(target);
+    }
+    if (candidates.size() == 1) out.dimensionDefGroupInsertVa = *candidates.begin();
+}
+
 void resolveDimensionFactory(ResolveContext& ctx, ResolveContext::Addresses const& oceanRefs) {
     auto& out = ctx.out;
     if (out.dimensionManagerRegisterFactoryVa) {
@@ -1657,6 +1764,253 @@ void resolveDimensionFactory(ResolveContext& ctx, ResolveContext::Addresses cons
         out.dimensionManagerRegisterFactoryVa = candidates.begin()->first;
         out.dimensionManagerFactoryOff = candidates.begin()->second;
     }
+}
+
+void resolveDimensionManagerFallback(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    if (out.dimensionManagerDefGroupOff >= 0 && out.dimensionManagerFactoryOff >= 0) return;
+    auto const& img = ctx.img;
+
+    auto const tailTarget = [&](uintptr_t thunk) -> uintptr_t {
+        if (!img.isText(thunk)) return 0;
+        auto const [ins, cnt] = img.getInsns(thunk, 4u);
+        for (size_t i = 0; i < cnt; ++i) {
+            if (auto const b = decBBl(ins[i], thunk + i * 4u); b && !b->isBl) {
+                auto const target = img.resolveVeneer(b->target);
+                return ctx.concreteEntry(target) ? target : 0;
+            }
+        }
+        return 0;
+    };
+
+    std::set<uintptr_t> dmTargets;
+    for (auto thunk : {out.serverLevelGetOrCreateDimensionVa, out.clientLevelGetDimensionVa}) {
+        if (auto const target = tailTarget(thunk)) {
+            dmTargets.insert(target);
+            for (auto const& c : registryCalls(ctx, target)) {
+                if (c.self == 0) dmTargets.insert(c.target);
+            }
+        }
+    }
+
+    std::set<uintptr_t> dmStructFns;
+    std::set<uintptr_t> dmDtors;
+    auto const dmTables = img.resolvePrimaryVtable("16DimensionManager");
+    if (dmTables.size() == 1u) {
+        auto const& table = dmTables.front();
+        uintptr_t const dmVt = table.vtable;
+        for (size_t i = 0; i < table.slots.size(); ++i) {
+            auto const fn = table.slots[i];
+            if (!ctx.concreteEntry(fn)) continue;
+            dmStructFns.insert(fn);
+            if (i < 2u) dmDtors.insert(fn);
+        }
+        for (auto const& [vt, pcs] : img.findAdrpAddXrefsBatch({dmVt}, 32)) {
+            for (auto pc : pcs) {
+                auto const fn = img.funcBounds(pc).first;
+                if (ctx.concreteEntry(fn)) dmStructFns.insert(fn);
+            }
+        }
+    }
+
+    if (out.dimensionManagerFactoryOff < 0) {
+        auto const collectFactoryOffs = [&](std::set<uintptr_t> const& fns) -> std::set<int> {
+            std::set<int> offs;
+            std::set<int> slot18Offs;
+            for (auto fn : fns) {
+                if (dmDtors.count(fn)) continue;
+                auto const [size, p, n] = img.getFuncInsns(fn, 4096);
+                (void)size;
+                ArgumentOffsets self(0);
+                for (size_t i = 0; i < n; ++i) {
+                    std::array<std::pair<uint8_t, int32_t>, 2> loads{};
+                    size_t loadCount = 0;
+                    if (auto const ld = decLdrXUimm(p[i]); ld && ld->rt != 31 && self.off[ld->rn] >= 0) {
+                        loads[loadCount++] = {ld->rt, self.off[ld->rn] + ld->off};
+                    } else if (auto const ldp = decLdpXSigned(p[i]); ldp && self.off[ldp->rn] >= 0) {
+                        if (ldp->rt1 != 31) loads[loadCount++] = {ldp->rt1, self.off[ldp->rn] + ldp->off};
+                        if (ldp->rt2 != 31) loads[loadCount++] = {ldp->rt2, self.off[ldp->rn] + ldp->off + 8};
+                    }
+                    for (size_t l = 0; l < loadCount; ++l) {
+                        auto const [reg, eff] = loads[l];
+                        if (eff <= 0 || eff >= 0x100 || (eff % 8) != 0 || eff == out.dimensionManagerDefGroupOff)
+                            continue;
+                        ArgumentOffsets factory(reg);
+                        for (size_t j = i + 1; j < n && j <= i + 16 && p[j] != kInsnRet; ++j) {
+                            if (auto const vt = decLdrXUimm(p[j]); vt && !factory.off[vt->rn] && !vt->off) {
+                                int const slot = dispatchOffset(p, std::min(n, j + 17), j);
+                                if (slot == 0x10 || slot == 0x18) {
+                                    offs.insert(eff);
+                                    if (slot == 0x18) slot18Offs.insert(eff);
+                                }
+                            }
+                            factory.step(p[j]);
+                        }
+                    }
+                    self.step(p[i]);
+                }
+            }
+            return slot18Offs.empty() ? offs : slot18Offs;
+        };
+
+        auto offs = collectFactoryOffs(dmTargets);
+        if (offs.size() != 1u) offs = collectFactoryOffs(dmStructFns);
+        if (offs.size() == 1u) out.dimensionManagerFactoryOff = *offs.begin();
+    }
+
+    if (out.dimensionManagerDefGroupOff < 0 && ctx.concreteEntry(out.dimensionDefGroupLookupVa)) {
+        auto const lookup = out.dimensionDefGroupLookupVa;
+        auto const collectGroupOffs = [&](uintptr_t fn, std::set<int32_t>& offs) {
+            for (auto const call : registryCalls(ctx, fn, lookup)) {
+                if (call.target == lookup && call.self >= 0x10 && call.self <= 0x100 && (call.self % 8) == 0
+                    && call.self != out.dimensionManagerFactoryOff) {
+                    offs.insert(call.self);
+                }
+            }
+        };
+
+        std::set<int32_t> dmOffs;
+        for (auto fn : dmTargets) collectGroupOffs(fn, dmOffs);
+        for (auto fn : dmStructFns) collectGroupOffs(fn, dmOffs);
+        if (dmOffs.size() == 1u) {
+            out.dimensionManagerDefGroupOff = *dmOffs.begin();
+            return;
+        }
+        if (dmOffs.empty()) {
+            auto const& cnhSlots = ctx.getSlots("ClientNetworkHandler");
+            std::set<int32_t> callerOffs;
+            auto callers = img.findBranchCallersBatch({lookup});
+            for (auto const& hit : callers[lookup]) {
+                if (!hit.isBl) continue;
+                auto const fn = img.funcBounds(hit.pc).first;
+                if (!ctx.concreteEntry(fn) || fn == out.cnhHandleDimensionDataPacketVa) continue;
+                if (std::find(cnhSlots.begin(), cnhSlots.end(), fn) != cnhSlots.end()) continue;
+                collectGroupOffs(fn, callerOffs);
+            }
+            if (callerOffs.size() == 1u) out.dimensionManagerDefGroupOff = *callerOffs.begin();
+        }
+    }
+}
+
+void resolveLevelTimeManagerFallback(ResolveContext& ctx) {
+    auto& out = ctx.out;
+    if (out.levelTimeManagerOff >= 0) return;
+    auto const& img = ctx.img;
+
+    constexpr std::string_view kEmplaceSubstr = "__shared_ptr_emplaceI21TickTimeManagerClient";
+    std::vector<uintptr_t> tables;
+    for (auto const& [va, name] : img.findRodataCstrSubstr("21TickTimeManagerClient")) {
+        if (name.find(kEmplaceSubstr) == std::string::npos) continue;
+        RodataExactCache const cache{{name, {va}}};
+        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) {
+            if (vt.vtable) tables.push_back(vt.vtable);
+        }
+    }
+    if (tables.empty()) {
+        constexpr std::string_view kPrefix = "NSt6__ndk120__shared_ptr_emplaceI21TickTimeManagerClient";
+        for (auto const& r : img.roRanges) {
+            auto const* base = reinterpret_cast<char const*>(r.start);
+            size_t const len = static_cast<size_t>(r.end - r.start);
+            std::string_view const sv(base, len);
+            size_t pos = 0;
+            while ((pos = sv.find(kPrefix, pos)) != std::string_view::npos) {
+                size_t end = pos + kPrefix.size();
+                while (end < len && end - pos < 512 && base[end] != '\0') ++end;
+                if (end < len && base[end] == '\0') {
+                    std::string const name(base + pos, end - pos);
+                    RodataExactCache const cache{{name, {r.start + pos}}};
+                    for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) {
+                        if (vt.vtable) tables.push_back(vt.vtable);
+                    }
+                }
+                pos += kPrefix.size();
+            }
+        }
+    }
+    if (tables.empty()) return;
+    std::sort(tables.begin(), tables.end());
+    tables.erase(std::unique(tables.begin(), tables.end()), tables.end());
+
+    std::set<int32_t> matches;
+    std::set<std::pair<uintptr_t, uintptr_t>> seen;
+    for (auto const& [table, pcs] : img.findAdrpAddXrefsBatch(tables, 32)) {
+        for (auto pc : pcs) {
+            auto const fn = img.funcBounds(pc).first;
+            if (!ctx.concreteEntry(fn) || !seen.emplace(fn, pc).second) continue;
+            auto const [size, p, n] = img.getFuncInsns(fn, 32768);
+            (void)size;
+            size_t const at = (pc - fn) / 4u;
+            if (at >= n) continue;
+            auto const page = decAdrp(p[at], pc);
+            if (!page || page->rd == 31 || page->page != (table & ~uintptr_t{0xfff})) continue;
+
+            ArgumentOffsets address(page->rd);
+            size_t storeIdx = n;
+            uint8_t emplaceReg = 31;
+            for (size_t j = at + 1; j < n && j <= at + 24 && p[j] != kInsnRet; ++j) {
+                auto const isTable = [&](unsigned reg) {
+                    return address.off[reg] >= 0 && page->page + static_cast<uintptr_t>(address.off[reg]) == table;
+                };
+                if (auto const st = decStrXUimm(p[j]); st && !st->off && isTable(st->rt) && st->rn != 31) {
+                    storeIdx = j;
+                    emplaceReg = st->rn;
+                    break;
+                }
+                if (auto const st = decSturX(p[j]); st && !st->off && isTable(st->rt) && st->rn != 31) {
+                    storeIdx = j;
+                    emplaceReg = st->rn;
+                    break;
+                }
+                if (auto const st = decStpXSigned(p[j]); st && !st->off && isTable(st->rt1) && st->rn != 31) {
+                    storeIdx = j;
+                    emplaceReg = st->rn;
+                    break;
+                }
+                address.step(p[j]);
+            }
+            if (storeIdx >= n || emplaceReg == 31) continue;
+
+            size_t backStart = storeIdx;
+            while (backStart > 0 && storeIdx - backStart < 16) {
+                uint32_t const w = p[backStart - 1];
+                if (arm64decode::isBl(w) || decBrBlr(w) || w == kInsnRet) break;
+                ArgumentOffsets test(emplaceReg);
+                test.step(w);
+                if (test.off[emplaceReg] != 0) break;
+                --backStart;
+            }
+            ArgumentOffsets emplace(emplaceReg);
+            for (size_t j = backStart; j < storeIdx; ++j) emplace.step(p[j]);
+
+            ArgumentOffsets self(0);
+            for (size_t j = 0; j < storeIdx; ++j) self.step(p[j]);
+
+            std::set<int32_t> ptrStores, ctrlStores;
+            size_t const end = std::min(n, storeIdx + 512u);
+            for (size_t j = storeIdx; j < end && p[j] != kInsnRet; ++j) {
+                uint32_t const w = p[j];
+                auto const record = [&](unsigned rt, unsigned rn, int32_t off) {
+                    if (rt == 31 || rn == 31 || self.off[rn] < 0) return;
+                    int32_t const eff = self.off[rn] + off;
+                    if (eff < 0x100 || (eff % 8) != 0) return;
+                    if (emplace.off[rt] == 0x18) ptrStores.insert(eff);
+                    else if (emplace.off[rt] == 0) ctrlStores.insert(eff);
+                };
+                if (auto const st = decStrXUimm(w)) record(st->rt, st->rn, st->off);
+                else if (auto const st = decSturX(w)) record(st->rt, st->rn, st->off);
+                else if (auto const st = decStpXSigned(w)) {
+                    record(st->rt1, st->rn, st->off);
+                    record(st->rt2, st->rn, st->off + 8);
+                }
+                emplace.step(w);
+                self.step(w);
+            }
+            for (int32_t off : ptrStores) {
+                if (ctrlStores.count(off + 8)) matches.insert(off);
+            }
+        }
+    }
+    if (matches.size() == 1u) out.levelTimeManagerOff = *matches.begin();
 }
 
 void resolveItemSave(ResolveContext& ctx, ResolveContext::Addresses const& refs, ResolveContext::Addresses const& blocks) {
@@ -1747,6 +2101,30 @@ void resolveNbtWrite(ResolveContext& ctx, uintptr_t table, ResolveContext::Addre
     auto const callsWrite = [&](uintptr_t target) {
         return target == body || target == ctx.out.compoundTagWriteVa;
     };
+    auto const virtualWrites = [&](uintptr_t candidate) {
+        if (ctx.out.compoundTagWriteSlot < 0) return false;
+        int const writeOff       = ctx.out.compoundTagWriteSlot * 8;
+        auto const [sz, w, nIns] = img.getFuncInsns(candidate, 64);
+        ArgumentOffsets tag(0), outArg(1);
+        for (size_t m = 0; m < nIns && w[m] != kInsnRet; ++m) {
+            if (auto vt = decLdrXUimm(w[m]); vt && !vt->off && !tag.off[vt->rn]
+                && dispatchOffset(w, nIns, m, true) == writeOff) {
+                ArgumentOffsets t = tag, o = outArg;
+                for (size_t r = m; r < nIns && r <= m + 8; ++r) {
+                    if (arm64decode::blrReg(w[r])) {
+                        if (!t.off[0] && !o.off[1]) return true;
+                        break;
+                    }
+                    if (arm64decode::isBl(w[r]) || w[r] == kInsnRet) break;
+                    t.step(w[r]);
+                    o.step(w[r]);
+                }
+            }
+            tag.step(w[m]);
+            outArg.step(w[m]);
+        }
+        return false;
+    };
     std::set<uintptr_t> checked, writers;
     for (auto pc : refs) {
         auto const [size, p, n] = img.getFuncInsns(pc, 96);
@@ -1794,6 +2172,7 @@ void resolveNbtWrite(ResolveContext& ctx, uintptr_t table, ResolveContext::Addre
                         tag.step(q[k]);
                         continue;
                     }
+                    if (virtualWrites(fn)) writers.insert(fn);
                     for (auto helper : directCalls(img, fn, true)) {
                         if (callsWrite(helper)) writers.insert(fn);
                         else if (ctx.concreteEntry(helper)) {
@@ -2042,12 +2421,17 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
     resolveDimensionData(ctx, refs("minecraft:overworld"));
     auto const ocean = refs("minecraft:ocean");
     resolveDimensionRegistration(ctx, refs(invalid), ocean);
+    if (!ctx.out.dimensionDefGroupInsertVa && ctx.concreteEntry(ctx.out.dimensionDefGroupLookupVa))
+        resolveDimensionDefGroupInsertFallback(ctx);
     resolveDimensionFactory(ctx, ocean);
+    if (ctx.out.dimensionManagerDefGroupOff < 0 || ctx.out.dimensionManagerFactoryOff < 0)
+        resolveDimensionManagerFallback(ctx);
     resolveItemSave(ctx, refs("WasPickedUp"), refs("Block"));
     resolveNbtWrite(ctx, output, xrefs[output]);
     auto const& paletteRefs = xrefs[palette];
     resolvePalette(ctx, palette, paletteRefs, xrefs[ctx.out.vtableLevel]);
     resolveHeightRange(ctx, refs("getHeightRange"));
+    if (ctx.out.levelTimeManagerOff < 0) resolveLevelTimeManagerFallback(ctx);
 }
 
 int immediateArg(uint32_t const* ins, size_t call, uint8_t reg) {
@@ -2642,7 +3026,7 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
         0xB5,
         0x72,
     };
-    // ParticleSystemEngine::tick: ldrb w8,[x19,#0xa0]; tbz w8,#bit; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub
+    // ParticleSystemEngine::tick: ldrb w8,[x19,#0xa0]; tbz/cbz w8; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub
     // x8,x0,x8.
     static constexpr uint32_t kParticleLdrbFlag = 0x39428268u;
     static constexpr uint32_t kParticleLdrNow   = 0xF9405668u;
@@ -2729,7 +3113,9 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                     }
                     if (w == kParticleLdrbFlag && i + 4u < n && words[i + 2u] == kParticleLdrNow
                         && words[i + 3u] == kParticleStrNow && words[i + 4u] == kParticleSubDelta
-                        && (words[i + 1u] & 0x7F000000u) == 0x36000000u && (words[i + 1u] & 0x1Fu) == 8u) {
+                        && ((words[i + 1u] & 0x7F000000u) == 0x36000000u
+                            || (words[i + 1u] & 0xFF000000u) == 0x34000000u)
+                        && (words[i + 1u] & 0x1Fu) == 8u) {
                         local.particleTickHits.push_back(img.textRange.start + i * 4u);
                     }
                     if (w == kSubChunkLdrW0 && i + 4u < n && words[i + 1u] == kInsnRet
@@ -2934,16 +3320,49 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
             auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
             (void)sz;
             if (ins == nullptr || cnt < 8u) continue;
-            bool has24000   = false;
-            bool hasFdiv    = false;
-            bool hasFmov025 = false;
+            constexpr uint32_t        kInv24000Bits = 0x382ec33eu;
+            bool                      has24000      = false;
+            bool                      hasFdiv       = false;
+            bool                      hasFmul       = false;
+            bool                      hasInv24000   = false;
+            bool                      hasFmov025    = false;
+            std::array<uintptr_t, 32> pages{};
+            std::array<uint32_t, 32>  wVal{};
             for (size_t j = 0; j < cnt; ++j) {
-                if (auto const mz = decMovzW(ins[j]); mz && mz->imm16 == 24000u) has24000 = true;
-                if (isFdivS(ins[j])) hasFdiv = true;
-                if (isFmovS0_25(ins[j])) hasFmov025 = true;
-                if (ins[j] == kInsnRet && j > 2u) break;
+                uint32_t const  w  = ins[j];
+                uintptr_t const pc = fn + j * 4u;
+                if (auto const mz = decMovzW(w)) {
+                    if (mz->imm16 == 24000u) has24000 = true;
+                    if (mz->rd < 31u) wVal[mz->rd] = mz->imm16;
+                } else if ((w & 0xffe00000u) == 0x52a00000u) { // movz wD, #imm16, lsl #16
+                    if (auto const rd = w & 31u; rd < 31u) wVal[rd] = ((w >> 5) & 0xffffu) << 16;
+                } else if ((w & 0xffe00000u) == 0x72800000u) { // movk wD, #imm16
+                    if (auto const rd = w & 31u; rd < 31u) wVal[rd] = (wVal[rd] & 0xffff0000u) | ((w >> 5) & 0xffffu);
+                } else if ((w & 0xffe00000u) == 0x72a00000u) { // movk wD, #imm16, lsl #16
+                    if (auto const rd = w & 31u; rd < 31u)
+                        wVal[rd] = (wVal[rd] & 0x0000ffffu) | (((w >> 5) & 0xffffu) << 16);
+                } else if (auto const ap = decAdrp(w, pc)) {
+                    if (ap->rd < 31u) pages[ap->rd] = ap->page;
+                } else if (auto const ld = decLdrSUimm(w)) {
+                    if (ld->rn < 31u && pages[ld->rn] != 0) {
+                        uintptr_t const addr = pages[ld->rn] + static_cast<uintptr_t>(ld->off);
+                        if (img.isReadableAddr(addr, sizeof(uint32_t)) && img.readRelroU32(addr) == kInv24000Bits)
+                            hasInv24000 = true;
+                    }
+                } else if ((w & 0xff000000u) == 0x1c000000u) { // ldr sRt, [pc, #imm]
+                    uintptr_t const addr =
+                        static_cast<uintptr_t>(static_cast<int64_t>(pc) + signExt((w >> 5) & 0x7ffffu, 19) * 4);
+                    if (img.isReadableAddr(addr, sizeof(uint32_t)) && img.readRelroU32(addr) == kInv24000Bits)
+                        hasInv24000 = true;
+                } else if ((w & 0xfffffc00u) == 0x1e270000u) { // fmov sD, wN
+                    if (auto const rn = (w >> 5) & 31u; rn < 31u && wVal[rn] == kInv24000Bits) hasInv24000 = true;
+                }
+                if (isFdivS(w)) hasFdiv = true;
+                if (isFmulS(w)) hasFmul = true;
+                if (isFmovS0_25(w & ~0x00100000u)) hasFmov025 = true;
+                if (w == kInsnRet && j > 2u) break;
             }
-            if (has24000 && hasFdiv && hasFmov025) cands.push_back(static_cast<int>(i));
+            if (has24000 && (hasFdiv || (hasFmul && hasInv24000)) && hasFmov025) cands.push_back(static_cast<int>(i));
         }
         if (cands.size() == 1u) {
             out.dimensionGetTimeOfDaySlot = cands[0];
@@ -3025,28 +3444,28 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
                     size_t superIdx = cnt;
                     for (size_t j = 0; j < std::min<size_t>(cnt, 36u); ++j) {
                         auto const call = decBBl(ins[j], fn + j * 4u);
-                        if (call && call->isBl && call->target == dfn) {
+                        if (call && call->isBl && img.resolveVeneer(call->target) == dfn) {
                             superIdx = j;
                             break;
                         }
                     }
                     if (superIdx >= cnt) continue;
 
-                    bool hasLateLoad = false;
-                    bool hasStore    = false;
+                    bool hasEarlyLoad = false;
+                    bool hasLateLoad  = false;
+                    bool hasStore     = false;
                     for (size_t j = 0; j < cnt; ++j) {
                         if (auto const st = decStrXUimm(ins[j]); st && st->off == out.theEndDimensionDragonFightOff) {
                             hasStore = true;
                         }
-                        if (j >= superIdx + 16u) {
-                            if (auto const ld = decLdrXUimm(ins[j]);
-                                ld && ld->off == out.theEndDimensionDragonFightOff) {
-                                hasLateLoad = true;
-                            }
+                        if (auto const ld = decLdrXUimm(ins[j]);
+                            ld && ld->off == out.theEndDimensionDragonFightOff) {
+                            if (j > superIdx && j < superIdx + 16u) hasEarlyLoad = true;
+                            else if (j >= superIdx + 16u) hasLateLoad = true;
                         }
                         if (ins[j] == kInsnRet && j > superIdx + 4u) break;
                     }
-                    if (hasLateLoad && !hasStore) tickCands.push_back(static_cast<int>(i));
+                    if (hasLateLoad && !hasEarlyLoad && !hasStore) tickCands.push_back(static_cast<int>(i));
                 }
                 if (tickCands.size() == 1u) {
                     out.theEndDimensionTickSlot = tickCands[0];

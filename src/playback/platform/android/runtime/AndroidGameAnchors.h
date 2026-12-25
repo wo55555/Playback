@@ -619,6 +619,7 @@ struct AndroidGameAnchors {
     // Optional first-person effects and map rendering.
     uintptr_t fullScreenEffectRendererRenderVa  = 0;
     uintptr_t playerIsScopingVa                 = 0;
+    int32_t   playerItemInUseOff                = -1;
     uintptr_t actorGetEffectVa                  = 0;
     uintptr_t actorHasEffectVa                  = 0;
     int       playerPortalEffectTimeOff         = -1;
@@ -661,6 +662,29 @@ struct AndroidGameAnchors {
     uintptr_t itemInUseTicksDuringMovementAssureVa = 0;
     uintptr_t itemInUseAssureVa                    = 0;
     uintptr_t itemInUseEmplaceRawVa                = 0;
+
+    uintptr_t animCompInvalidateVa           = 0;
+    uintptr_t playerSetFirstPersonAnimFlagVa = 0;
+    int32_t   playerFirstPersonAnimFlagOff   = -1;
+    int32_t   actorGetAnimCompSlotOff        = -1;
+    int32_t   animCompChildrenOff            = -1;
+    int32_t   animCompChildStride            = -1;
+    int32_t   animCompChildPtrOff            = -1;
+    int32_t   animCompStampOff               = -1;
+
+    uintptr_t playerIsUsingItemVa            = 0;
+    uintptr_t itemStackIsNullVa              = 0;
+    uintptr_t playerInvGetSelectedItemVa     = 0;
+    uintptr_t itemStackGetMaxUseDurationVa   = 0;
+    uintptr_t playerStartUsingItemVa         = 0;
+    uintptr_t playerStopUsingItemVa          = 0;
+    int32_t   suppliesGateOff                = -1;
+    bool      suppliesGateSkipIfNonZero      = false;
+    int32_t   suppliesContainerOff           = -1;
+    int32_t   suppliesSelectedSlotOff        = -1;
+    int32_t   containerGetItemSlotOff        = -1;
+    int32_t   itemGetMaxUseDurationSlotOff   = -1;
+    bool      playerStartUsingItemHasSource  = false;
 
     // SubChunk reset & LevelChunk deserializer anchors (A5.4b, optional)
     uintptr_t subChunkResetLightsVa               = 0;
@@ -876,6 +900,23 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasItemInUseComponentAnchors() const noexcept {
         return itemInUseTypeHash != 0 && itemInUsePayloadOff >= 0 && itemInUseStride > 0 && itemInUseItemOff >= 0
             && itemInUseDurationOff >= 0;
+    }
+    [[nodiscard]] bool hasAnimCompInvalidateAnchors() const noexcept {
+        return actorGetAnimCompSlotOff >= 0 && animCompChildrenOff >= 0
+            && animCompChildStride >= 16 && animCompChildPtrOff >= 0
+            && animCompChildPtrOff + static_cast<int32_t>(sizeof(uintptr_t)) <= animCompChildStride
+            && (animCompInvalidateVa != 0 || animCompStampOff >= 0);
+    }
+    [[nodiscard]] bool hasPlayerUseSyncAnchors() const noexcept {
+        bool const hasIsUsing = playerIsUsingItemVa != 0
+            || (itemStackIsNullVa != 0 && playerItemInUseOff >= 0);
+        bool const hasSupplies = playerGetSuppliesVa != 0 || playerSuppliesOff >= 0;
+        bool const hasSelected = playerInvGetSelectedItemVa != 0
+            || (suppliesContainerOff >= 0 && suppliesSelectedSlotOff >= 0 && containerGetItemSlotOff >= 0);
+        bool const hasMaxDur = itemStackGetMaxUseDurationVa != 0 || itemGetMaxUseDurationSlotOff >= 0;
+        return hasIsUsing && hasSupplies && hasSelected && hasMaxDur
+            && playerStartUsingItemVa != 0 && playerStopUsingItemVa != 0
+            && entityGetStatusFlagVa != 0;
     }
     [[nodiscard]] bool hasSubChunkSerializeAnchor() const noexcept {
         return subChunkSerializeVa != 0
@@ -1137,6 +1178,12 @@ firstSelfVirtualCallSlot(uint32_t const* words, size_t count, size_t startIdx, s
     return static_cast<uint8_t>(word & 0x1Fu);
 }
 
+// `cbz Wt, label`. Returns Rt.
+[[nodiscard]] inline std::optional<uint8_t> cbzWReg(uint32_t word) noexcept {
+    if ((word & 0xFF000000u) != 0x34000000u) return std::nullopt;
+    return static_cast<uint8_t>(word & 0x1Fu);
+}
+
 // ScreenView::render current-time offset extractor:
 // Given a `bl` to steady_clock::now at `steadyClockBlIdx`, matches:
 //   `ldr xT, [objReg, #off]` immediately at `steadyClockBlIdx - 2`
@@ -1171,7 +1218,7 @@ struct ParticleEngineTimeOffsets {
 // Scans prologue (first 24 insns) for `mov xN, x0` (`thisReg`, callee-saved x19..x28),
 // then within 8 instructions after `steadyClockBlIdx` matches:
 //   `ldrb wA, [thisReg, #mInit]`
-//   `tbz  wA, #bit, ...`
+//   `tbz  wA, #bit, ...` or `cbz wA, ...`
 //   `ldr  xB, [thisReg, #mLast]`
 //   `str  x0, [thisReg, #mLast]`
 [[nodiscard]] inline std::optional<ParticleEngineTimeOffsets>
@@ -1196,7 +1243,8 @@ particleEngineTimeOffsets(uint32_t const* words, size_t count, size_t steadyCloc
         if (!ldInit || ldInit->rn != thisReg) continue;
         for (size_t j = i + 1u; j < winEnd; ++j) {
             auto const tbz = tbzWReg(words[j]);
-            if (!tbz || *tbz != ldInit->rt) continue;
+            auto const cbz = cbzWReg(words[j]);
+            if (tbz != ldInit->rt && cbz != ldInit->rt) continue;
             for (size_t k = j + 1u; k < winEnd; ++k) {
                 auto const ldLast = ldrX(words[k]);
                 if (!ldLast || ldLast->rn != thisReg) continue;

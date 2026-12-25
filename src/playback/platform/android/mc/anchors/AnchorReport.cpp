@@ -652,6 +652,7 @@ namespace {
     X(bgfxGlMsaaBackBufferFboOff)                                                                                      \
     X(bgfxRenderFrameHeightOff)                                                                                        \
     X(mobEffectDurationOff)                                                                                            \
+    X(playerItemInUseOff)                                                                                              \
     X(uiRenderContextFillRectSlot)                                                                                     \
     X(clientGuiScaleSizeSlot)                                                                                          \
     X(screenMetricsOff)                                                                                                \
@@ -719,7 +720,15 @@ namespace {
     X(playerGetGameTypeVa)                                                                                             \
     X(ssfPlayAtVa)                                                                                                     \
     X(fmodChannelSet3DAttributesPltVa)                                                                                 \
-    X(fmodSoundSet3DMinMaxDistancePltVa)
+    X(fmodSoundSet3DMinMaxDistancePltVa)                                                                               \
+    X(animCompInvalidateVa)                                                                                            \
+    X(playerSetFirstPersonAnimFlagVa)                                                                                  \
+    X(playerIsUsingItemVa)                                                                                             \
+    X(itemStackIsNullVa)                                                                                               \
+    X(playerInvGetSelectedItemVa)                                                                                      \
+    X(itemStackGetMaxUseDurationVa)                                                                                    \
+    X(playerStartUsingItemVa)                                                                                          \
+    X(playerStopUsingItemVa)
 
 #define PLAYBACK_WORLD_SHORT_SLOTS(X)                                                                                  \
     X(networkChunkSourceGetExistingChunkSlot)                                                                          \
@@ -775,7 +784,18 @@ namespace {
     X(itemInUsePayloadOff)                                                                                             \
     X(itemInUseStride)                                                                                                 \
     X(itemInUseItemOff)                                                                                                \
-    X(itemInUseDurationOff)
+    X(itemInUseDurationOff)                                                                                            \
+    X(playerFirstPersonAnimFlagOff)                                                                                    \
+    X(actorGetAnimCompSlotOff)                                                                                         \
+    X(animCompChildrenOff)                                                                                             \
+    X(animCompChildStride)                                                                                             \
+    X(animCompChildPtrOff)                                                                                             \
+    X(animCompStampOff)                                                                                                \
+    X(suppliesGateOff)                                                                                                 \
+    X(suppliesContainerOff)                                                                                            \
+    X(suppliesSelectedSlotOff)                                                                                         \
+    X(containerGetItemSlotOff)                                                                                         \
+    X(itemGetMaxUseDurationSlotOff)
 
 #define PLAYBACK_WORLD_READINESS(X)                                                                                    \
     X(hasChunkSourceAnchors)                                                                                           \
@@ -791,7 +811,9 @@ namespace {
     X(hasCameraRollAnchors)                                                                                            \
     X(hasFirstPersonHandsAnchors)                                                                                      \
     X(hasObserverSkinHudAnchors)                                                                                       \
-    X(hasItemInUseComponentAnchors)
+    X(hasItemInUseComponentAnchors)                                                                                    \
+    X(hasAnimCompInvalidateAnchors)                                                                                    \
+    X(hasPlayerUseSyncAnchors)
 
 struct AnchorRow {
     std::string_view name;
@@ -944,6 +966,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"mgSetUiSizeTakesScale\": " << (mgSetUiSizeTakesScale ? "true" : "false") << ",\n";
     os << "  \"levelChunkSerializeBiomesIsClosure\": " << (levelChunkSerializeBiomesIsClosure ? "true" : "false")
        << ",\n";
+    os << "  \"playerStartUsingItemHasSource\": " << (playerStartUsingItemHasSource ? "true" : "false") << ",\n";
+    os << "  \"suppliesGateSkipIfNonZero\": " << (suppliesGateSkipIfNonZero ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -1207,6 +1231,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"bgfxGlMsaaBackBufferFboOff\": " << formatSignedHex(bgfxGlMsaaBackBufferFboOff) << ",\n";
     os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << ",\n";
     os << "    \"mobEffectDurationOff\": " << formatSignedHex(mobEffectDurationOff) << ",\n";
+    os << "    \"playerItemInUseOff\": " << formatSignedHex(playerItemInUseOff) << ",\n";
     os << "    \"screenMetricsOff\": " << formatSignedHex(screenMetricsOff) << ",\n";
     os << "    \"screenMetricsSizeOff\": " << formatSignedHex(screenMetricsSizeOff) << ",\n";
     os << "    \"mapItemSavedDataColorsOff\": " << formatSignedHex(mapItemSavedDataColorsOff) << ",\n";
@@ -1478,6 +1503,7 @@ std::string AndroidGameAnchors::summaryString() const {
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
     os << " levelChunkSerializeBiomesIsClosure=" << (levelChunkSerializeBiomesIsClosure ? 1 : 0);
+    os << " playerStartUsingItemHasSource=" << (playerStartUsingItemHasSource ? 1 : 0);
     os << " itemInUseTypeHash=0x" << std::hex << itemInUseTypeHash << std::dec;
     PLAYBACK_WORLD_SHORT_SLOTS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_FULL_SLOTS(PLAYBACK_TEXT_INT)
