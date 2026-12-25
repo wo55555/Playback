@@ -145,6 +145,18 @@ void applyDimensionDefinitionFields(Def& def, DimensionProfile const& custom, De
     def.mGeneratorType = static_cast<GeneratorType>(custom.generatorType);
     if constexpr (requires { def.mDimensionType; }) def.mDimensionType = makeDimensionType(custom.dimensionId);
 }
+
+template <typename Manager>
+[[nodiscard]] auto* dimensionDefinitionMap(Manager& mgr) noexcept {
+    if constexpr (requires { mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get(); }) {
+        return &mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get();
+    } else if constexpr (requires { mgr.mDimensionDefinitions.get().has_value(); }) {
+        auto& group = mgr.mDimensionDefinitions.get();
+        return group ? &group->mDimensionDefinitions.get() : nullptr;
+    } else {
+        return &mgr.mDimensionDefinitions->mDimensionDefinitions.get();
+    }
+}
 } // namespace
 
 namespace {
@@ -164,9 +176,10 @@ Result<DimensionProfile> readDimensionProfile(Context& c, WorldGuard g) {
         *dim.mName,
         {lo, hi, g.dimensionId >= kFirstCustomDimensionId, false}
     };
-    auto& defs = local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get();
-    if (auto it = defs.find(result.name); it != defs.end())
-        result.generatorType = static_cast<int>(static_cast<GeneratorType>(it->second.mGeneratorType));
+    if (auto* defs = dimensionDefinitionMap(local()->getLevel().getDimensionManager())) {
+        if (auto it = defs->find(result.name); it != defs->end())
+            result.generatorType = static_cast<int>(static_cast<GeneratorType>(it->second.mGeneratorType));
+    }
     return result;
 }
 Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGuard g) try {
@@ -174,14 +187,15 @@ Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGua
     auto p = MinecraftPackets::createPacket(MinecraftPacketIds::DimensionDataPacket);
     if (!p) return unavailable(__func__);
     auto& defs = static_cast<DimensionDataPacket&>(*p).mDimensionDefinitionGroup->mDimensionDefinitions.get();
-    for (auto& [key, d] :
-         local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
-        if ([](auto const& def) {
-                if constexpr (requires { def.mDimensionType; })
-                    return dimensionIdValue(*def.mDimensionType) >= kFirstCustomDimensionId;
-                else return true;
-            }(d))
-            defs.emplace(key, d);
+    if (auto* srcDefs = dimensionDefinitionMap(local()->getLevel().getDimensionManager())) {
+        for (auto& [key, d] : *srcDefs) {
+            if ([](auto const& def) {
+                    if constexpr (requires { def.mDimensionType; })
+                        return dimensionIdValue(*def.mDimensionType) >= kFirstCustomDimensionId;
+                    else return true;
+                }(d))
+                defs.emplace(key, d);
+        }
     }
     if (defs.empty()) return std::optional<std::string>{};
     auto body = encode(*p).payload;
@@ -212,7 +226,9 @@ Status writeDimension(Manager& mgr, DimensionProfile const& p, bool registration
         if ((n != names.mRight.end() && dimensionIdValue(n->second) != p.dimensionId)
             || (i != names.mLeft.end() && i->second != p.name))
             return invalid(__func__);
-        auto& defs = mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get();
+        auto* defsPtr = dimensionDefinitionMap(mgr);
+        if (!defsPtr) return unavailable(__func__);
+        auto& defs = *defsPtr;
         auto  it   = defs.find(p.name);
         for (auto const& [name, d] : defs) {
             if constexpr (requires { d.mDimensionType; })
@@ -365,11 +381,14 @@ Status prepareServerDimension(Level& level, DimensionProfile const& profile) {
     return world::writeDimension(manager, profile, true);
 }
 bool dimensionBindings() {
-    return requires(DimensionManager& mgr) {
-        mgr.mDimensionNameIdStore;
-        mgr.mDimensionDefinitionGroup;
-        mgr._registerCustomDimensionWithFactory(std::string{}, compat::makeDimensionType(1000));
+    auto check = []<class Manager>(Manager*) constexpr {
+        return requires(Manager& mgr) {
+            mgr.mDimensionNameIdStore;
+            mgr._registerCustomDimensionWithFactory(std::string{}, compat::makeDimensionType(1000));
+        } && (requires(Manager& mgr) { mgr.mDimensionDefinitionGroup; }
+              || requires(Manager& mgr) { mgr.mDimensionDefinitions; });
     };
+    return check(static_cast<DimensionManager*>(nullptr));
 }
 } // namespace playback::game::native
 

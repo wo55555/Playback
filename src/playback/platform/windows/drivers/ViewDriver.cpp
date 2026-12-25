@@ -46,6 +46,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/shared_types/legacy/actor/ActorLocation.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/entity/components/AttributesComponent.h"
 #include "mc/legacy/ActorRuntimeID.h"
@@ -261,8 +262,16 @@ bool cameraWrite(Context& c, CameraPose const& pose) {
     }
     return true;
 }
+template <typename ActorT>
+[[nodiscard]] ::Vec3 actorEyePosition(ActorT const& actor) {
+    if constexpr (requires { actor.getEyePos(); }) {
+        return actor.getEyePos();
+    } else {
+        return actor.getAttachPos(SharedTypes::Legacy::ActorLocation::Eyes);
+    }
+}
 float entityEyeHeight(Actor const& actor) {
-    float const eye = actor.getEyePos().y - actor.getPosition().y;
+    float const eye = actorEyePosition(actor).y - actor.getPosition().y;
     if (std::isfinite(eye) && eye > 0.05f && eye < 64.0f) return eye;
     auto const& box    = actor.getAABB();
     float const height = box.max.y - box.min.y;
@@ -280,7 +289,9 @@ struct HudAirSlots {
     short& maxAir;
 
     static std::optional<HudAirSlots> find(Player& player) {
-        auto* component = player.getEntityContext().tryGetComponent<SynchedActorDataComponent>().as_ptr();
+        // Avoid tryGetComponent<SynchedActorDataComponent>(): on 26.10.14 SynchedActorData
+        // omits a deleted copy-assignment declaration, so EnTT storage instantiation trips C2280.
+        auto* component = static_cast<SynchedActorDataComponent*>(player.mEntityData->mData.get());
         if (!component) return std::nullopt;
         auto& items = component->mData->mItemsArray.get();
         auto  slot  = [&](ActorDataIDs key) -> short* {
@@ -346,9 +357,9 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
     auto* saved = c.undoMirror.target<MirrorRestore>();
     if (!saved) {
         MirrorRestore restore{subject.getOrCreateUniqueID().rawID, {}, {}, state.followingRecorder};
-        if (state.mirrorSkin) {
+        if (state.mirrorSkin && observer.mSkin) {
             restore.skin = std::make_shared<SerializedSkinRef>();
-            *restore.skin = observer.getSkin();
+            *restore.skin = *observer.mSkin;
         }
         if (state.mirrorHud) {
             restore.hud = std::make_shared<FollowedHudMirror>();
@@ -365,8 +376,8 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         }
         c.undoMirror = std::move(restore);
         saved = c.undoMirror.target<MirrorRestore>();
-        if (state.mirrorSkin) {
-            observer.updateSkin(subject.getSkin(), static_cast<int>(observer.getClientSubId()));
+        if (state.mirrorSkin && subject.mSkin) {
+            observer.updateSkin(*subject.mSkin, static_cast<int>(observer.getClientSubId()));
             observer.mFirstPersonAnimationComponent.reset();
         }
     }
@@ -539,7 +550,9 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
     if ((o.followActive || v.hideSubject || o.subjectActorId) && !subject) return stale(__func__);
     if (subject && subject->getDimensionId() != p->getDimensionId()) return stale(__func__);
     if ((o.mirrorSkin || o.mirrorHud) && (!subject || !subject->isPlayer())) return invalid(__func__);
-    if (o.mirrorSkin && (!p->getSkin().mSkinImpl || !static_cast<Player*>(subject)->getSkin().mSkinImpl))
+    if (o.mirrorSkin
+        && (!p->mSkin || !p->mSkin->mSkinImpl || !static_cast<Player*>(subject)->mSkin
+            || !static_cast<Player*>(subject)->mSkin->mSkinImpl))
         return unavailable(__func__);
     if ((env.rainLevel || env.lightningLevel || env.disableFog || env.lockWeather)
         && (!dim.mHasWeather || !dim.mWeather))

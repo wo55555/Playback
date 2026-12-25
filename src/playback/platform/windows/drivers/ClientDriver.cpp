@@ -189,9 +189,9 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.screenName    = ci->getTopScreenName();
         s.screenOpen    = !ci->isInWorldAndNotShowingAnyMenuScreens();
         if (c.worldsRoot.empty()) {
-            auto            path = ci->getMinecraftGame_DEPRECATED().getFilePathManager()->getWorldsPath();
+            auto const&     path = ci->getMinecraftGame_DEPRECATED().getFilePathManager()->mWorlds->value;
             std::lock_guard l(c.mutex);
-            c.worldsRoot = std::filesystem::u8path(path.getUtf8StringView());
+            c.worldsRoot = std::filesystem::u8path(path);
         }
     }
     if (player) {
@@ -307,6 +307,17 @@ void dispatchPacket(Context& c, PacketView packet, void const* nativePacket) {
     packet.synthetic |= nativePacket && nativePacket == Context::syntheticPacket;
     emit(c, &Events::packet, packet);
 }
+template <typename Manager>
+[[nodiscard]] auto* dimensionDefinitionMap(Manager& mgr) noexcept {
+    if constexpr (requires { mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get(); }) {
+        return &mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get();
+    } else if constexpr (requires { mgr.mDimensionDefinitions.get().has_value(); }) {
+        auto& group = mgr.mDimensionDefinitions.get();
+        return group ? &group->mDimensionDefinitions.get() : nullptr;
+    } else {
+        return &mgr.mDimensionDefinitions->mDimensionDefinitions.get();
+    }
+}
 Result<Ticket> teleportServer(
     Context&                    c,
     WorldGuard                  g,
@@ -326,9 +337,9 @@ Result<Ticket> teleportServer(
     auto                            uuid = local()->getUuid();
     std::optional<DimensionProfile> custom;
     if (target != g.dimensionId && target >= core::protocol::kFirstCustomDimensionId) {
-        auto& definitions =
-            local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get();
-        for (auto const& [name, d] : definitions) {
+        auto* definitions = dimensionDefinitionMap(local()->getLevel().getDimensionManager());
+        if (!definitions) return unavailable(__func__);
+        for (auto const& [name, d] : *definitions) {
             [&](auto const& def) {
                 if constexpr (requires { def.mDimensionType; }) {
                     if (compat::dimensionIdValue(*def.mDimensionType) != target) return;

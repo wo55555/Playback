@@ -14,6 +14,7 @@
 #include "mc/resources/RepositorySources.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/resources/ResourcePackRepository.h"
+#include "mc/resources/ResourcePackStack.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/PackCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <shared_mutex>
 
 namespace playback::game {
 namespace fs = std::filesystem;
@@ -255,8 +257,21 @@ Result<std::vector<ResourcePackEntry>> WindowsSystemDriver::activeResourcePacks(
         }
     };
     auto supported = [&](auto& manager) {
-        if constexpr (requires { manager.iteratePacks(std::function<void(PackInstance const&)>{}); }) {
-            manager.iteratePacks([&](PackInstance const& p) { append(p.getManifest()); });
+        if constexpr (requires { manager.mGlobalStack; }
+                      && requires { manager.iteratePacks(std::function<void(PackInstance const&)>{}); }) {
+            manager.iteratePacks([&](PackInstance const& p) { append(compat::manifestOf(*p.mPack)); });
+            return true;
+        } else if constexpr (requires { manager.mUnk828950; manager.mUnk661f94; }) {
+            // 26.10.x headers leave ResourcePackManager fields untyped and omit iteratePacks/getStack
+            // from bedrock_runtime_data; slots match 26.20's mFullStack and mFullStackAccess.
+            static_assert(sizeof(manager.mUnk828950) == sizeof(std::unique_ptr<ResourcePackStack>));
+            static_assert(sizeof(manager.mUnk661f94) == sizeof(std::shared_mutex));
+            std::shared_lock lock(reinterpret_cast<std::shared_mutex&>(manager.mUnk661f94));
+            auto const&      fullStack =
+                reinterpret_cast<std::unique_ptr<ResourcePackStack> const&>(manager.mUnk828950);
+            if (fullStack) {
+                for (auto const& p : *fullStack->mStack) append(compat::manifestOf(*p.mPack));
+            }
             return true;
         } else return false;
     }(ci->getResourcePackManager());

@@ -204,8 +204,7 @@ void applyReplaySkin(Player& player, SerializedSkinRef const& skin) {
 
 void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCache const& cache) {
     // A resolved Persona can contain appearance data absent from the list's fallback image.
-    auto const& live = player.getSkin();
-    if (hasUsableReplaySkin(live) && live.mSkinImpl->mObject.mIsPersona) return;
+    if (player.mSkin && hasUsableReplaySkin(*player.mSkin) && player.mSkin->mSkinImpl->mObject.mIsPersona) return;
     auto const& entries = level.getPlayerList();
     auto const  entry   = entries.find(uuid);
     if (entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin)) {
