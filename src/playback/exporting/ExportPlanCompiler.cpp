@@ -7,6 +7,7 @@
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
+#include "playback/ui/HostUi.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
@@ -274,6 +275,12 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
     ExportSettings normalized = settings;
     normalized.format         = exportFormatForContainer(normalized.container);
     normalized.frameRate      = normalizeFrameRate(normalized.frameRate);
+    // A saved preset can still name a fixed size. Capture here is the surface, so drop that size at plan time.
+    if (playback::ui::traits().exportsAtNativeSurfaceSize) {
+        normalized.resolutionX = 0;
+        normalized.resolutionY = 0;
+        normalized.ssaa        = 1;
+    }
     if (keyframeTimelapse) normalized.timelapse = false;
     if (normalized.timelapse) normalized.audio = false;
 
@@ -549,12 +556,34 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
         return failure(ExportError::InvalidTimeline, "The export timeline produces too many frames");
     }
 
+    int64_t const effectiveStartTick = segments.front().inTick;
+    int64_t const effectiveEndTick   = maxOutTick;
+    int64_t const reqStart =
+        normalized.rangeMode == ExportRangeMode::SequenceInOut ? normalized.startTick : effectiveStartTick;
+    int64_t const reqEnd =
+        normalized.rangeMode == ExportRangeMode::SequenceInOut ? normalized.endTick : effectiveEndTick;
+    int64_t const leadingGapTicks  = std::max<int64_t>(0, effectiveStartTick - reqStart);
+    int64_t const trailingGapTicks = std::max<int64_t>(0, reqEnd - effectiveEndTick);
+    int64_t       interiorGapTicks = 0;
+    for (size_t i = 1; i < segments.size(); ++i) {
+        if (segments[i].inTick > segments[i - 1].outTick) {
+            interiorGapTicks += segments[i].inTick - segments[i - 1].outTick;
+        }
+    }
+
     CompiledExportPlan plan;
     plan.settings           = std::move(normalized);
-    plan.settings.startTick = segments.front().inTick;
-    plan.settings.endTick   = maxOutTick;
+    plan.settings.startTick = effectiveStartTick;
+    plan.settings.endTick   = effectiveEndTick;
     plan.outputPath         = buildExportOutputPath(plan.settings);
     plan.frameCount         = totalFrames;
+    plan.requestedStartTick = reqStart;
+    plan.requestedEndTick   = reqEnd;
+    plan.effectiveStartTick = effectiveStartTick;
+    plan.effectiveEndTick   = effectiveEndTick;
+    plan.leadingGapTicks    = leadingGapTicks;
+    plan.trailingGapTicks   = trailingGapTicks;
+    plan.interiorGapTicks   = interiorGapTicks;
     plan.segments           = std::move(segments);
     plan.precomputedFrames  = std::move(precomputedFrames);
     if (plan.precomputedFrames.empty() && plan.segments.size() == 1) {

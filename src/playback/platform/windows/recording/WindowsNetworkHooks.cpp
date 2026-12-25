@@ -1,0 +1,454 @@
+#include "WindowsChunkMutationBarrier.h"
+#include "WindowsRecordingHooksInternal.h"
+
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/platform/windows/runtime/VtablePatch.h"
+#include "playback/utils/Log.h"
+
+#include "ll/api/memory/Hook.h"
+#include "ll/api/memory/Memory.h"
+
+#include "mc/client/network/ClientNetworkHandler.h"
+#include "mc/client/network/LegacyClientNetworkHandler.h"
+#include "mc/deps/core/utility/BinaryStream.h"
+#include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
+#include "mc/network/IPacketHandlerDispatcher.h"
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/MinecraftPackets.h"
+#include "mc/network/NetEventCallback.h"
+#include "mc/network/NetworkIdentifier.h"
+#include "mc/network/Packet.h"
+#include "mc/network/ServerNetworkHandler.h"
+#include "mc/network/packet/ChangeDimensionPacket.h"
+#include "mc/network/packet/StartGamePacket.h"
+#include "mc/network/packet/UpdateBlockPacket.h"
+#include "mc/network/packet/UpdateBlockSyncedPacket.h"
+#include "mc/network/packet/UpdateSubChunkBlocksPacket.h"
+#include "mc/network/packet/UpdateSubChunkNetworkBlockInfo.h"
+#include "mc/world/level/BlockPalette.h"
+#include "mc/world/level/block/Block.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace playback::platform::windows::recording {
+
+namespace {
+
+std::atomic<bool> gNetworkHooksInstalled{false};
+std::atomic_bool  gDispatcherPatchFailed{false};
+std::atomic_bool  gDispatcherCallbacksEnabled{false};
+std::atomic_uint  gActiveDispatcherCalls{0};
+
+struct ActiveDispatcherCall {
+    ActiveDispatcherCall() noexcept { gActiveDispatcherCalls.fetch_add(1); }
+    ~ActiveDispatcherCall() { gActiveDispatcherCalls.fetch_sub(1); }
+
+    ActiveDispatcherCall(ActiveDispatcherCall const&)            = delete;
+    ActiveDispatcherCall& operator=(ActiveDispatcherCall const&) = delete;
+};
+
+[[nodiscard]] bool packetPatchesHealthy() noexcept {
+    return !gDispatcherPatchFailed.load() && game::compat::packetReadPatchesHealthy();
+}
+
+struct NetworkHookState {
+    bool startGame{};
+    bool packetRead{};
+    bool clientWorld{};
+    bool clientView{};
+};
+
+NetworkHookState& networkHookState() {
+    static NetworkHookState state;
+    return state;
+}
+
+} // namespace
+
+LL_TYPE_INSTANCE_HOOK(
+    PlaybackStartGameHook,
+    ll::memory::HookPriority::High,
+    LegacyClientNetworkHandler,
+    &LegacyClientNetworkHandler::$handle,
+    void,
+    NetworkIdentifier const& source,
+    StartGamePacket const&   packet
+) {
+    auto& c = game::activeContext();
+    if (c.onOwner()) c.networkHandler = this;
+    origin(source, packet);
+    if (c.onOwner() && &packet != game::Context::syntheticPacket) game::native::refresh(c, true);
+}
+
+namespace {
+
+// Every packet the client handles passes through its type's dispatcher, so recording there keeps each one once, on the
+// tick the client applies it, whichever connection delivered it.
+using PacketDispatchFn =
+    void (*)(IPacketHandlerDispatcher const*, NetworkIdentifier const&, NetEventCallback&, std::shared_ptr<Packet>&);
+
+std::optional<size_t> packetDispatchSlot() {
+    static std::optional<size_t> const slot = []() -> std::optional<size_t> {
+        auto const index = runtime::resolveVtableIndex(&IPacketHandlerDispatcher::handle);
+        if (!index) {
+            log::error(game::activeContext(),
+                "Unable to resolve IPacketHandlerDispatcher::handle vtable slot; packet dispatch hook disabled"
+            );
+            return std::nullopt;
+        }
+        return index;
+    }();
+    return slot;
+}
+
+// Entries are never erased, so a dispatch already past its lookup can still call its original.
+runtime::VtableSlotPatcher<PacketDispatchFn>& packetDispatchers() {
+    static runtime::VtableSlotPatcher<PacketDispatchFn> dispatchers;
+    return dispatchers;
+}
+
+void** dispatcherVtable(IPacketHandlerDispatcher const* dispatcher) {
+    return *reinterpret_cast<void** const*>(dispatcher);
+}
+
+struct ReadPacket {
+    Packet const* packet{};
+    std::string   bytes;
+};
+
+// A decoded packet cannot always be written back out, so the bytes it was read from are kept until its dispatch,
+// which follows on the same thread.
+thread_local ReadPacket gReadPacket;
+
+bool isIntegratedServer(NetEventCallback const& callback) {
+    auto server = playback::game::serverNetworkHandler();
+    return server && &callback == static_cast<NetEventCallback const*>(server.as_ptr());
+}
+
+bool makeBlockNetworkIdsPortable(Packet& packet, BlockPalette const& palette) {
+    auto const& blocks = *palette.mBlockFromNetworkId;
+    auto rewrite = [&](uint& runtimeId) {
+        if (runtimeId >= blocks.size()) return false;
+        auto const* block = blocks[runtimeId];
+        if (!block) return false;
+        uint const hash = block->mSerializationIdHashForNetwork;
+        if (!hash || hash == runtimeId) return false;
+        runtimeId = hash;
+        return true;
+    };
+    switch (packet.getId()) {
+    case MinecraftPacketIds::UpdateBlock:
+        return rewrite(static_cast<UpdateBlockPacket&>(packet).mRuntimeId);
+    case MinecraftPacketIds::UpdateBlockSynced:
+        return rewrite(static_cast<UpdateBlockSyncedPacket&>(packet).mRuntimeId);
+    case MinecraftPacketIds::UpdateSubChunkBlocks: {
+        auto& changed = *static_cast<UpdateSubChunkBlocksPacket&>(packet).mBlocksChanged;
+        bool  updated = false;
+        for (auto& info : *changed.mStandards) updated |= rewrite(info.mRuntimeId);
+        for (auto& info : *changed.mExtras) updated |= rewrite(info.mRuntimeId);
+        return updated;
+    }
+    default:
+        return false;
+    }
+}
+
+void normalizeBlockPayload(MinecraftPacketIds id, std::string& bytes) try {
+    auto level = playback::game::clientLevel();
+    if (!level || level->blockNetworkIdsAreHashes()) return;
+
+    // Only the recording copy can use hashes while the live level expects palette indices.
+    auto                 copy = MinecraftPackets::createPacket(id);
+    ReadOnlyBinaryStream input(bytes, false);
+    if (!copy || copy->getId() != id || !copy->read(input) || !input.ensureReadCompleted()) {
+        log::warn(game::activeContext(), "Unable to decode block update for network ID normalization");
+        return;
+    }
+    if (!makeBlockNetworkIdsPortable(*copy, level->getBlockPalette())) return;
+    BinaryStream output;
+    copy->write(output);
+    if (!output.mBuffer.empty()) bytes = std::move(output.mBuffer);
+} catch (std::exception const& e) {
+    log::warn(game::activeContext(), "Block network ID normalization failed: {}", e.what());
+}
+
+template <class P>
+void observe(P const& packet, std::string& bytes, game::PacketDirection direction) try {
+    auto& c = game::activeContext();
+    if (&packet == game::Context::syntheticPacket) return;
+    auto const mode = mc::captureMode();
+    if (mode == game::PacketCaptureMode::Off) return;
+    game::PacketView event{};
+    event.direction = direction;
+    auto const id = packet.getId();
+    event.packetId = static_cast<uint32_t>(id);
+    if (direction == game::PacketDirection::Outbound) {
+        if (mode != game::PacketCaptureMode::ReplayRequests
+            || event.packetId != core::protocol::PacketIds::SubChunkRequestPacket) return;
+    } else if (mode == game::PacketCaptureMode::ReplayRequests) return;
+    if constexpr (requires { packet.getSerializationMode(); })
+        event.serializationMode = static_cast<uint32_t>(packet.getSerializationMode());
+    if constexpr (requires { static_cast<uint8_t>(packet.mSenderSubId); })
+        event.subClientId = static_cast<uint8_t>(packet.mSenderSubId);
+    if (bytes.empty()) {
+        BinaryStream stream;
+        packet.write(stream);
+        bytes = std::move(stream.mBuffer);
+    }
+    if (id == MinecraftPacketIds::UpdateBlock || id == MinecraftPacketIds::UpdateBlockSynced
+        || id == MinecraftPacketIds::UpdateSubChunkBlocks) {
+        normalizeBlockPayload(id, bytes);
+    } else if (id == MinecraftPacketIds::ChangeDimension) {
+        auto const& change = static_cast<ChangeDimensionPacket const&>(packet);
+        game::native::emit(c, &game::Events::dimensionPending, game::compat::dimensionIdValue(*change.mDimensionId));
+    }
+    event.payload = bytes;
+    game::native::dispatchPacket(c, event, &packet);
+} catch (std::exception const& e) {
+    log::warn(game::activeContext(), "Packet observation failed: {}", e.what());
+}
+
+void dispatchPacket(
+    IPacketHandlerDispatcher const* dispatcher,
+    NetworkIdentifier const&        source,
+    NetEventCallback&               callback,
+    std::shared_ptr<Packet>&        packet
+) {
+    ActiveDispatcherCall   activeCall;
+    PacketDispatchFn const original = packetDispatchers().findOriginal(dispatcherVtable(dispatcher));
+    if (!original) return;
+    if (!gDispatcherCallbacksEnabled.load()) {
+        original(dispatcher, source, callback, packet);
+        return;
+    }
+    std::string payload;
+    if (packet && gReadPacket.packet == packet.get()) payload = std::move(gReadPacket.bytes);
+    gReadPacket.packet = nullptr;
+    if (!packet || isIntegratedServer(callback)) {
+        if (packet) observe(*packet, payload, game::PacketDirection::Outbound);
+        original(dispatcher, source, callback, packet);
+        return;
+    }
+    auto ensureCustomPayload = [&] {
+        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket && payload.empty()) {
+            BinaryStream stream;
+            packet->write(stream);
+            payload = std::move(stream.mBuffer);
+        }
+    };
+    if (auto mode = mc::simulationMode(); mode.isolated) {
+        // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
+        // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
+        bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
+        bool const injected      = packet.get() == game::Context::syntheticPacket;
+        bool const worldJoined   = mode.joined;
+        if (customRuntime && !injected && worldJoined && payload.empty()) {
+            ensureCustomPayload();
+        }
+        core::protocol::ReplayPacketIsolationContext context;
+        context.replayActive               = true;
+        context.worldJoined                = worldJoined;
+        context.dimensionTransitionPending = game::client::sessionState(game::activeContext()).waitingForDimensionAck;
+        context.injected                   = injected;
+        context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
+        context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
+        context.dropLocalServerWorldPackets = false;
+        if (!gDispatcherCallbacksEnabled.load()) {
+            original(dispatcher, source, callback, packet);
+            return;
+        }
+        auto const id = static_cast<uint32_t>(packet->getId());
+        if (id <= UINT16_MAX && core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(id))
+                == core::protocol::ReplayPacketIsolation::Drop) return;
+        original(dispatcher, source, callback, packet);
+        return;
+    }
+    auto const received = packet;
+    ensureCustomPayload();
+    if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
+        || (!playback::packet::isLeviLaminaRegisterPacket(payload)
+            && !playback::packet::isIgnoredCustomPacket(payload))) {
+        if (gDispatcherCallbacksEnabled.load()) {
+            observe(*received, payload, game::PacketDirection::Inbound);
+        }
+    }
+    original(dispatcher, source, callback, packet);
+}
+
+// Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read/created,
+// which precedes that packet's dispatch on the same thread.
+void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
+    if (!dispatcher || !gDispatcherCallbacksEnabled.load() || gDispatcherPatchFailed.load()) return;
+    auto const slotIndex = packetDispatchSlot();
+    if (slotIndex && packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket)) return;
+    if (!gDispatcherPatchFailed.exchange(true)) {
+        log::error(game::activeContext(), "Unable to patch packet dispatcher; network capture is unhealthy");
+    }
+}
+
+[[nodiscard]] bool unwrapDispatchers() {
+    // A failed reader drain leaves teardown pending even if no dispatcher slots are wrapped.
+    if (networkHookState().packetRead) return false;
+    // Packet-read hooks have stopped publishing new wraps. Keep originals available even on a failed restore.
+    bool restored = true;
+    if (!packetDispatchers().empty()) {
+        auto const slotIndex = packetDispatchSlot();
+        restored             = slotIndex && packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
+        if (!restored) log::error(game::activeContext(), "Unable to restore all packet dispatcher vtable slots");
+    }
+
+    // The patcher's lock is released. A retry can have no wrapped slots but still have calls inside original().
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (gActiveDispatcherCalls.load() != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            log::error(game::activeContext(), "Timed out waiting for active packet dispatcher calls to drain");
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return restored;
+}
+
+void onCapturedPacketRead(Packet const* packet, char const* data, size_t size, bool ok) {
+    if (!gDispatcherCallbacksEnabled.load()) return;
+    if (ok) {
+        gReadPacket.packet = packet;
+        gReadPacket.bytes.assign(data, size);
+    } else {
+        gReadPacket.packet = nullptr;
+        gReadPacket.bytes.clear();
+    }
+}
+
+constexpr game::compat::PacketReadHooksCallbacks kPacketReadCallbacks{
+    &wrapDispatcher,
+    &onCapturedPacketRead,
+};
+
+} // namespace
+
+bool detail::isNetworkHooksInstalled() noexcept {
+    return gNetworkHooksInstalled.load(std::memory_order_acquire) && packetPatchesHealthy();
+}
+
+bool hookNetwork(bool enable) {
+    static std::mutex lifecycleMutex;
+    std::scoped_lock  lock(lifecycleMutex);
+
+    auto& state = networkHookState();
+
+    auto noneInstalled = [&] {
+        return !state.startGame && !state.packetRead && !state.clientWorld
+            && !state.clientView;
+    };
+    auto installPacketRead = [&] {
+        gDispatcherCallbacksEnabled.store(true);
+        if (!state.packetRead) state.packetRead = game::compat::hookPacketReadCapture(true, kPacketReadCallbacks);
+        return state.packetRead;
+    };
+    auto installAll = [&] {
+        if (!packetDispatchSlot() || !packetPatchesHealthy()) return false;
+        bool const coreInstalled = detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
+                                && installPacketRead();
+        if (!coreInstalled) return false;
+        state.clientWorld = detail::hookClientWorld(true);
+        if (!state.clientWorld) return false;
+        state.clientView = detail::hookClientView(true);
+        return state.clientView && packetPatchesHealthy();
+    };
+    auto removeAll = [&] {
+        gDispatcherCallbacksEnabled.store(false);
+        state.clientView  = !detail::hookClientView(false);
+        state.clientWorld = !detail::hookClientWorld(false);
+        // An eager failure can leave a source hook or reader slots even if enable returned false.
+        state.packetRead              = !game::compat::hookPacketReadCapture(false, kPacketReadCallbacks);
+        bool const dispatchersRemoved = unwrapDispatchers();
+        gDispatcherPatchFailed.store(!dispatchersRemoved);
+        detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
+        return dispatchersRemoved && noneInstalled();
+    };
+
+    auto rollback = [&] {
+        bool const networkRemoved = removeAll();
+        bool const barrierRemoved = hookChunkMutationBarrier(false);
+        return networkRemoved && barrierRemoved;
+    };
+
+    if (enable) {
+        if (detail::isNetworkHooksInstalled()) return true;
+        if (!packetPatchesHealthy()) {
+            log::error(game::activeContext(), "Network capture requires teardown before retrying a failed vtable patch");
+            return false;
+        }
+        if (!hookChunkMutationBarrier(true)) {
+            bool const removed = rollback();
+            log::error(game::activeContext(), "Unable to install the chunk mutation barrier hooks (rollback={})", removed);
+            return false;
+        }
+
+        if (!installAll()) {
+            bool const removed = rollback();
+            log::error(game::activeContext(),
+                "Unable to install replay network hooks (startGame={}, packetRead={}, "
+                "clientWorld={}, clientView={}, rollback={})",
+                state.startGame,
+                state.packetRead,
+                state.clientWorld,
+                state.clientView,
+                removed
+            );
+            return false;
+        }
+        gNetworkHooksInstalled.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool const wasInstalled = gNetworkHooksInstalled.exchange(false, std::memory_order_acq_rel);
+    if (!wasInstalled) return rollback();
+    if (!removeAll()) {
+        bool const restored = packetPatchesHealthy() && installAll();
+        if (!restored && packetPatchesHealthy()) rollback();
+        gNetworkHooksInstalled.store(restored, std::memory_order_release);
+        log::error(game::activeContext(),
+            "Unable to remove all replay network hooks; runtime restoration={} (startGame={}, "
+            "packetRead={}, clientWorld={}, clientView={})",
+            restored,
+            state.startGame,
+            state.packetRead,
+            state.clientWorld,
+            state.clientView
+        );
+        return false;
+    }
+
+    if (!hookChunkMutationBarrier(false)) {
+        bool barrierRestored = hookChunkMutationBarrier(true);
+        bool networkRestored = barrierRestored && installAll();
+        if (!networkRestored) rollback();
+        gNetworkHooksInstalled.store(networkRestored, std::memory_order_release);
+        log::error(game::activeContext(),
+            "Unable to remove all chunk mutation barrier hooks; runtime restoration={} (barrier={}, network={})",
+            barrierRestored && networkRestored,
+            barrierRestored,
+            networkRestored
+        );
+        return false;
+    }
+    return true;
+}
+
+} // namespace playback::platform::windows::recording

@@ -2,8 +2,6 @@
 
 #include "imgui.h"
 
-#include <Windows.h>
-
 #include <string_view>
 
 namespace playback::editor::input {
@@ -13,159 +11,127 @@ namespace {
 struct KeyBinding {
     EditorKeybind    id;
     std::string_view action;
-    UINT             vkey;
+    ImGuiKey         key;
     bool             ctrl;
     bool             shift;
     bool             alt;
 };
 
 constexpr KeyBinding kBindings[] = {
-    {EditorKeybind::NamedOnly,               "playback.editor.openReplay",        'O',          true,  false, false},
-    {EditorKeybind::SaveProject,             "playback.editor.saveProject",       'S',          true,  false, false},
-    {EditorKeybind::OpenExport,              "playback.editor.export",            'E',          true,  false, false},
-    {EditorKeybind::Undo,                    "playback.editor.undo",              'Z',          true,  false, false},
-    {EditorKeybind::Redo,                    "playback.editor.redo",              'Y',          true,  false, false},
-    {EditorKeybind::Redo,                    "playback.editor.redo",              'Z',          true,  true,  false},
-    {EditorKeybind::DeleteSelection,         "playback.editor.delete",            VK_DELETE,    false, false, false},
-    {EditorKeybind::DeleteSelection,         "playback.editor.delete",            VK_BACK,      false, false, false},
-    {EditorKeybind::SelectAll,               "playback.editor.selectAll",         'A',          true,  false, false},
-    {EditorKeybind::ClearSelection,          "playback.editor.cancel",            VK_ESCAPE,    false, false, false},
-    {EditorKeybind::NamedOnly,               "playback.editor.cut",               'X',          true,  false, false},
-    {EditorKeybind::Copy,                    "playback.editor.copy",              'C',          true,  false, false},
-    {EditorKeybind::Paste,                   "playback.editor.paste",             'V',          true,  false, false},
-    {EditorKeybind::TogglePlayback,          "playback.editor.playPause",         VK_SPACE,     false, false, false},
-    {EditorKeybind::JumpStart,               "playback.editor.jumpStart",         VK_HOME,      false, false, false},
-    {EditorKeybind::JumpEnd,                 "playback.editor.jumpEnd",           VK_END,       false, false, false},
-    {EditorKeybind::SeekSecondLeft,          "playback.editor.stepSecondLeft",    VK_LEFT,      false, false, false},
-    {EditorKeybind::SeekSecondRight,         "playback.editor.stepSecondRight",   VK_RIGHT,     false, false, false},
-    {EditorKeybind::SeekTickLeft,            "playback.editor.stepLeft",          VK_LEFT,      true,  false, false},
-    {EditorKeybind::SeekTickRight,           "playback.editor.stepRight",         VK_RIGHT,     true,  false, false},
-    {EditorKeybind::PreviousEditPoint,       "playback.editor.previousPoint",     VK_DOWN,      false, false, false},
-    {EditorKeybind::NextEditPoint,           "playback.editor.nextPoint",         VK_UP,        false, false, false},
-    {EditorKeybind::DecreaseSpeed,           "playback.editor.decreaseSpeed",     'J',          false, false, false},
-    {EditorKeybind::IncreaseSpeed,           "playback.editor.increaseSpeed",     'L',          false, false, false},
-    {EditorKeybind::AddKeyframe,             "playback.editor.addKeyframe",       'K',          false, false, false},
-    {EditorKeybind::AddCameraTrack,          "playback.editor.addCameraTrack",    'N',          true,  true,  false},
-    {EditorKeybind::SelectCamera1,           "playback.editor.camera1",           '1',          false, false, false},
-    {EditorKeybind::SelectCamera2,           "playback.editor.camera2",           '2',          false, false, false},
-    {EditorKeybind::SelectCamera3,           "playback.editor.camera3",           '3',          false, false, false},
-    {EditorKeybind::MarkExportIn,            "playback.editor.setInPoint",        'I',          false, false, false},
-    {EditorKeybind::MarkExportOut,           "playback.editor.setOutPoint",       'O',          false, false, false},
-    {EditorKeybind::JumpExportIn,            "playback.editor.jumpExportIn",      'I',          false, true,  false},
-    {EditorKeybind::JumpExportOut,           "playback.editor.jumpExportOut",     'O',          false, true,  false},
-    {EditorKeybind::InsertMarker,            "playback.editor.insertMarker",      'M',          false, false, false},
-    {EditorKeybind::PreviousMarker,          "playback.editor.jumpPrevMarker",    VK_OEM_4,     false, false, false},
-    {EditorKeybind::NextMarker,              "playback.editor.jumpNextMarker",    VK_OEM_6,     false, false, false},
-    {EditorKeybind::SelectTool,              "playback.editor.selectTool",        'V',          false, false, false},
-    {EditorKeybind::BoxSelectTool,           "playback.editor.boxSelectTool",     'B',          false, false, false},
-    {EditorKeybind::RazorTool,               "playback.editor.razorTool",         'C',          false, false, false},
-    {EditorKeybind::PenTool,                 "playback.editor.penTool",           'P',          false, false, false},
-    {EditorKeybind::SplitClip,               "playback.editor.splitClip",         'K',          true,  false, false},
-    {EditorKeybind::SplitClip,               "playback.editor.splitClip",         'B',          true,  false, false},
-    {EditorKeybind::ToggleClipExport,        "playback.editor.toggleClipExport",  'E',          false, true,  false},
-    {EditorKeybind::TrimClipInToPlayhead,    "playback.editor.trimClipIn",        VK_OEM_4,     false, false, true },
-    {EditorKeybind::TrimClipOutToPlayhead,   "playback.editor.trimClipOut",       VK_OEM_6,     false, false, true },
-    {EditorKeybind::ClearExportRange,        "playback.editor.clearExportRange",  'X',          false, false, true },
-    {EditorKeybind::ZoomInTimeline,          "playback.editor.zoomInTimeline",    VK_OEM_PLUS,  false, false, false},
-    {EditorKeybind::ZoomOutTimeline,         "playback.editor.zoomOutTimeline",   VK_OEM_MINUS, false, false, false},
-    {EditorKeybind::ResetTimelineZoom,       "playback.editor.resetZoom",         VK_OEM_5,     false, false, false},
-    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   VK_OEM_PLUS,  true,  true,  false},
-    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   VK_OEM_MINUS, true,  true,  false},
-    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      '0',          true,  true,  false},
-    {EditorKeybind::ToggleViewportMaximized, "playback.editor.maximizeViewport",  'F',          true,  true,  false},
-    {EditorKeybind::NamedOnly,               "playback.editor.toggleUI",          VK_F1,        false, false, false},
-    {EditorKeybind::ToggleFollowPerspective, "playback.editor.togglePerspective", VK_F5,        false, false, false},
+    {EditorKeybind::NamedOnly,               "playback.editor.openReplay",        ImGuiKey_O,            true,  false, false},
+    {EditorKeybind::SaveProject,             "playback.editor.saveProject",       ImGuiKey_S,            true,  false, false},
+    {EditorKeybind::OpenExport,              "playback.editor.export",            ImGuiKey_E,            true,  false, false},
+    {EditorKeybind::Undo,                    "playback.editor.undo",              ImGuiKey_Z,            true,  false, false},
+    {EditorKeybind::Redo,                    "playback.editor.redo",              ImGuiKey_Y,            true,  false, false},
+    {EditorKeybind::Redo,                    "playback.editor.redo",              ImGuiKey_Z,            true,  true,  false},
+    {EditorKeybind::DeleteSelection,         "playback.editor.delete",            ImGuiKey_Delete,       false, false, false},
+    {EditorKeybind::DeleteSelection,         "playback.editor.delete",            ImGuiKey_Backspace,    false, false, false},
+    {EditorKeybind::SelectAll,               "playback.editor.selectAll",         ImGuiKey_A,            true,  false, false},
+    {EditorKeybind::ClearSelection,          "playback.editor.cancel",            ImGuiKey_Escape,       false, false, false},
+    {EditorKeybind::NamedOnly,               "playback.editor.cut",               ImGuiKey_X,            true,  false, false},
+    {EditorKeybind::Copy,                    "playback.editor.copy",              ImGuiKey_C,            true,  false, false},
+    {EditorKeybind::Paste,                   "playback.editor.paste",             ImGuiKey_V,            true,  false, false},
+    {EditorKeybind::TogglePlayback,          "playback.editor.playPause",         ImGuiKey_Space,        false, false, false},
+    {EditorKeybind::JumpStart,               "playback.editor.jumpStart",         ImGuiKey_Home,         false, false, false},
+    {EditorKeybind::JumpEnd,                 "playback.editor.jumpEnd",           ImGuiKey_End,          false, false, false},
+    {EditorKeybind::SeekSecondLeft,          "playback.editor.stepSecondLeft",    ImGuiKey_LeftArrow,    false, false, false},
+    {EditorKeybind::SeekSecondRight,         "playback.editor.stepSecondRight",   ImGuiKey_RightArrow,   false, false, false},
+    {EditorKeybind::SeekTickLeft,            "playback.editor.stepLeft",          ImGuiKey_LeftArrow,    true,  false, false},
+    {EditorKeybind::SeekTickRight,           "playback.editor.stepRight",         ImGuiKey_RightArrow,   true,  false, false},
+    {EditorKeybind::PreviousEditPoint,       "playback.editor.previousPoint",     ImGuiKey_DownArrow,    false, false, false},
+    {EditorKeybind::NextEditPoint,           "playback.editor.nextPoint",         ImGuiKey_UpArrow,      false, false, false},
+    {EditorKeybind::DecreaseSpeed,           "playback.editor.decreaseSpeed",     ImGuiKey_J,            false, false, false},
+    {EditorKeybind::IncreaseSpeed,           "playback.editor.increaseSpeed",     ImGuiKey_L,            false, false, false},
+    {EditorKeybind::AddKeyframe,             "playback.editor.addKeyframe",       ImGuiKey_K,            false, false, false},
+    {EditorKeybind::AddCameraTrack,          "playback.editor.addCameraTrack",    ImGuiKey_N,            true,  true,  false},
+    {EditorKeybind::SelectCamera1,           "playback.editor.camera1",           ImGuiKey_1,            false, false, false},
+    {EditorKeybind::SelectCamera2,           "playback.editor.camera2",           ImGuiKey_2,            false, false, false},
+    {EditorKeybind::SelectCamera3,           "playback.editor.camera3",           ImGuiKey_3,            false, false, false},
+    {EditorKeybind::MarkExportIn,            "playback.editor.setInPoint",        ImGuiKey_I,            false, false, false},
+    {EditorKeybind::MarkExportOut,           "playback.editor.setOutPoint",       ImGuiKey_O,            false, false, false},
+    {EditorKeybind::JumpExportIn,            "playback.editor.jumpExportIn",      ImGuiKey_I,            false, true,  false},
+    {EditorKeybind::JumpExportOut,           "playback.editor.jumpExportOut",     ImGuiKey_O,            false, true,  false},
+    {EditorKeybind::InsertMarker,            "playback.editor.insertMarker",      ImGuiKey_M,            false, false, false},
+    {EditorKeybind::PreviousMarker,          "playback.editor.jumpPrevMarker",    ImGuiKey_LeftBracket,  false, false, false},
+    {EditorKeybind::NextMarker,              "playback.editor.jumpNextMarker",    ImGuiKey_RightBracket, false, false, false},
+    {EditorKeybind::SelectTool,              "playback.editor.selectTool",        ImGuiKey_V,            false, false, false},
+    {EditorKeybind::BoxSelectTool,           "playback.editor.boxSelectTool",     ImGuiKey_B,            false, false, false},
+    {EditorKeybind::RazorTool,               "playback.editor.razorTool",         ImGuiKey_C,            false, false, false},
+    {EditorKeybind::PenTool,                 "playback.editor.penTool",           ImGuiKey_P,            false, false, false},
+    {EditorKeybind::SplitClip,               "playback.editor.splitClip",         ImGuiKey_K,            true,  false, false},
+    {EditorKeybind::SplitClip,               "playback.editor.splitClip",         ImGuiKey_B,            true,  false, false},
+    {EditorKeybind::ToggleClipExport,        "playback.editor.toggleClipExport",  ImGuiKey_E,            false, true,  false},
+    {EditorKeybind::TrimClipInToPlayhead,    "playback.editor.trimClipIn",        ImGuiKey_LeftBracket,  false, false, true },
+    {EditorKeybind::TrimClipOutToPlayhead,   "playback.editor.trimClipOut",       ImGuiKey_RightBracket, false, false, true },
+    {EditorKeybind::ClearExportRange,        "playback.editor.clearExportRange",  ImGuiKey_X,            false, false, true },
+    {EditorKeybind::ZoomInTimeline,          "playback.editor.zoomInTimeline",    ImGuiKey_Equal,        false, false, false},
+    {EditorKeybind::ZoomOutTimeline,         "playback.editor.zoomOutTimeline",   ImGuiKey_Minus,        false, false, false},
+    {EditorKeybind::ResetTimelineZoom,       "playback.editor.resetZoom",         ImGuiKey_Backslash,    false, false, false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_Equal,          true,  false, false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_KeypadAdd,      true,  false, false},
+    {EditorKeybind::IncreaseUiScale,         "playback.editor.increaseUiScale",   ImGuiKey_Equal,          true,  true,  false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_Minus,          true,  false, false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_KeypadSubtract, true,  false, false},
+    {EditorKeybind::DecreaseUiScale,         "playback.editor.decreaseUiScale",   ImGuiKey_Minus,          true,  true,  false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_0,              true,  false, false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_Keypad0,        true,  false, false},
+    {EditorKeybind::ResetUiScale,            "playback.editor.resetUiScale",      ImGuiKey_0,              true,  true,  false},
+    {EditorKeybind::ToggleViewportMaximized, "playback.editor.maximizeViewport",  ImGuiKey_F,            true,  true,  false},
+    {EditorKeybind::ToggleEditorUi,          "playback.editor.toggleUI",          ImGuiKey_F1,           false, false, false},
+    {EditorKeybind::ToggleFollowPerspective, "playback.editor.togglePerspective", ImGuiKey_F5,           false, false, false},
 };
 
 [[nodiscard]] bool modifiersMatch(KeyBinding const& binding, bool ctrl, bool shift, bool alt) {
     return binding.ctrl == ctrl && binding.shift == shift && binding.alt == alt;
 }
 
-[[nodiscard]] ImGuiKey vkeyToImGuiKey(UINT vkey) {
-    if (vkey >= 'A' && vkey <= 'Z') {
-        return static_cast<ImGuiKey>(static_cast<int>(ImGuiKey_A) + static_cast<int>(vkey - 'A'));
+[[nodiscard]] std::string keyDisplayName(ImGuiKey key) {
+    if (key >= ImGuiKey_A && key <= ImGuiKey_Z) {
+        return std::string(1, static_cast<char>('A' + (static_cast<int>(key) - static_cast<int>(ImGuiKey_A))));
     }
-    if (vkey >= '0' && vkey <= '9') {
-        return static_cast<ImGuiKey>(static_cast<int>(ImGuiKey_0) + static_cast<int>(vkey - '0'));
+    if (key >= ImGuiKey_0 && key <= ImGuiKey_9) {
+        return std::string(1, static_cast<char>('0' + (static_cast<int>(key) - static_cast<int>(ImGuiKey_0))));
     }
-    switch (vkey) {
-    case VK_BACK:
-        return ImGuiKey_Backspace;
-    case VK_SPACE:
-        return ImGuiKey_Space;
-    case VK_HOME:
-        return ImGuiKey_Home;
-    case VK_END:
-        return ImGuiKey_End;
-    case VK_LEFT:
-        return ImGuiKey_LeftArrow;
-    case VK_RIGHT:
-        return ImGuiKey_RightArrow;
-    case VK_UP:
-        return ImGuiKey_UpArrow;
-    case VK_DOWN:
-        return ImGuiKey_DownArrow;
-    case VK_DELETE:
-        return ImGuiKey_Delete;
-    case VK_ESCAPE:
-        return ImGuiKey_Escape;
-    case VK_OEM_PLUS:
-        return ImGuiKey_Equal;
-    case VK_OEM_MINUS:
-        return ImGuiKey_Minus;
-    case VK_OEM_4:
-        return ImGuiKey_LeftBracket;
-    case VK_OEM_5:
-        return ImGuiKey_Backslash;
-    case VK_OEM_6:
-        return ImGuiKey_RightBracket;
-    case VK_F1:
-        return ImGuiKey_F1;
-    case VK_F5:
-        return ImGuiKey_F5;
-    default:
-        return ImGuiKey_None;
-    }
-}
-
-[[nodiscard]] std::string keyDisplayName(UINT vkey) {
-    if ((vkey >= 'A' && vkey <= 'Z') || (vkey >= '0' && vkey <= '9')) {
-        return std::string(1, static_cast<char>(vkey));
-    }
-    switch (vkey) {
-    case VK_BACK:
+    switch (key) {
+    case ImGuiKey_Backspace:
         return "Backspace";
-    case VK_SPACE:
+    case ImGuiKey_Space:
         return "Space";
-    case VK_HOME:
+    case ImGuiKey_Home:
         return "Home";
-    case VK_END:
+    case ImGuiKey_End:
         return "End";
-    case VK_LEFT:
+    case ImGuiKey_LeftArrow:
         return "Left";
-    case VK_RIGHT:
+    case ImGuiKey_RightArrow:
         return "Right";
-    case VK_UP:
+    case ImGuiKey_UpArrow:
         return "Up";
-    case VK_DOWN:
+    case ImGuiKey_DownArrow:
         return "Down";
-    case VK_DELETE:
+    case ImGuiKey_Delete:
         return "Delete";
-    case VK_ESCAPE:
+    case ImGuiKey_Escape:
         return "Esc";
-    case VK_OEM_PLUS:
+    case ImGuiKey_Equal:
         return "=";
-    case VK_OEM_MINUS:
+    case ImGuiKey_Minus:
         return "-";
-    case VK_OEM_4:
+    case ImGuiKey_KeypadAdd:
+        return "Num+";
+    case ImGuiKey_KeypadSubtract:
+        return "Num-";
+    case ImGuiKey_Keypad0:
+        return "Num0";
+    case ImGuiKey_LeftBracket:
         return "[";
-    case VK_OEM_5:
+    case ImGuiKey_Backslash:
         return "\\";
-    case VK_OEM_6:
+    case ImGuiKey_RightBracket:
         return "]";
-    case VK_F1:
+    case ImGuiKey_F1:
         return "F1";
-    case VK_F5:
+    case ImGuiKey_F5:
         return "F5";
     default:
         return {};
@@ -189,7 +155,7 @@ template <class Predicate>
         if (binding.ctrl) display += "Ctrl+";
         if (binding.shift) display += "Shift+";
         if (binding.alt) display += "Alt+";
-        display += keyDisplayName(binding.vkey);
+        display += keyDisplayName(binding.key);
         if (display.empty()) continue;
         if (!result.empty()) result += " / ";
         result += display;
@@ -206,8 +172,7 @@ bool KeyMap::pressed(EditorKeybind bindingId, bool repeat) {
     ImGuiIO const& io = ImGui::GetIO();
     return anyBinding([&](KeyBinding const& binding) {
         if (binding.id != bindingId || !modifiersMatch(binding, io.KeyCtrl, io.KeyShift, io.KeyAlt)) return false;
-        ImGuiKey const key = vkeyToImGuiKey(binding.vkey);
-        return key != ImGuiKey_None && ImGui::IsKeyPressed(key, repeat);
+        return binding.key != ImGuiKey_None && ImGui::IsKeyPressed(binding.key, repeat);
     });
 }
 

@@ -1,372 +1,415 @@
-﻿#include "Playback.h"
-
 #include "playback/Playback.h"
-#include "playback/action/Action.h"
-#include "playback/audio/AudioHooks.h"
-#include "playback/audio/ExportAudioCapture.h"
-#include "playback/audio/ExternalAudioCache.h"
-#include "playback/audio/ExternalAudioPreview.h"
-#include "playback/audio/MemorySoundHooks.h"
-#include "playback/configuration/Config.h"
-#include "playback/editor/ReplayUI.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/editor/graphics/SeekFreezeHooks.h"
-#include "playback/editor/ui/ReplayEditor.h"
-#include "playback/exporting/EncoderDetection.h"
-#include "playback/exporting/ExportEcoMode.h"
-#include "playback/exporting/IdleDetectionHooks.h"
-#include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/exporting/OfflineRenderTimeHooks.h"
-#include "playback/record/ChunkMutationBarrier.h"
-#include "playback/record/Recorder.h"
-#include "playback/replay/ReplaySession.h"
-#include "playback/runtime/ClientTickHooks.h"
-#include "playback/runtime/command/Command.h"
-#include "playback/screen/MainMenuHooks.h"
-#include "playback/screen/RecordControlsHooks.h"
-#include "playback/visuals/ReplayAttachableHooks.h"
-#include "playback/visuals/ReplayContainerKeepOpenHook.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
-#include "playback/visuals/ReplayEntityVisibility.h"
-#include "playback/visuals/ReplayFirstPersonHandHooks.h"
-#include "playback/visuals/ReplayHudHooks.h"
-#include "playback/visuals/ReplayHudVisibility.h"
-#include "playback/visuals/ReplaySubjectHideHooks.h"
-#include "playback/visuals/ReplayWorldEnvHooks.h"
 
-#include "ll/api/event/EventBus.h"
-#include "ll/api/event/ListenerBase.h"
-#include "ll/api/event/client/ClientCancelJoinLevelEvent.h"
-#include "ll/api/event/client/ClientExitLevelEvent.h"
-#include "ll/api/event/client/ClientJoinLevelEvent.h"
-#include "ll/api/event/client/ClientStartJoinLevelEvent.h"
-#include "ll/api/event/command/ClientCommandRegisterEvent.h"
-#include "ll/api/i18n/I18n.h"
-#include "ll/api/io/LogLevel.h"
-#include "ll/api/io/Logger.h"
-#include "ll/api/mod/RegisterHelper.h"
-#include "ll/api/service/Bedrock.h"
-
-#include "mc/client/multiplayer/MultiPlayerLevel.h"
-#include "mc/world/level/Level.h"
-
-#include <atomic>
-#include <memory>
-#include <string>
+#include "playback/core/recording/Recorder.h"
+#include "playback/core/replay/Replayer.h"
+#include "playback/editor/EditorRuntimeHost.h"
+#include "playback/exporting/ExportSession.h"
+#include "playback/integration/CompatClock.h"
+#include "playback/utils/Log.h"
 
 namespace playback {
+namespace {
+game::Status busy(char const* reason) {
+    return game::makeError(game::ErrorCode::Busy, {}, "Playback.stop", reason);
+}
+} // namespace
 
-struct Playback::Impl {
-    configuration::Config            mConfig;
-    std::set<ll::event::ListenerPtr> mEventListeners;
-    std::atomic<PlaybackMode>        mMode{PlaybackMode::Unknown};
-    std::string                      mLevelId;
-    bool                             mCameraRenderInstalled{};
-    bool                             mRuntimeInstalled{};
+// Keep the adapter stable across stops: a caller may already have loaded the source.
+class Playback::CompatRecorderAdapter final : public integration::ICompatRecorderSource {
+public:
+    void bind(core::recording::Recorder* recorder) noexcept {
+        std::lock_guard lock(mMutex);
+        mRecorder = recorder;
+    }
+    bool isRecordingActive() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->isRecording();
+    }
+    bool isRecordingPaused() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->isPaused();
+    }
+    int64_t recordingCurrentTick() const noexcept override {
+        std::lock_guard lock(mMutex);
+        return mRecorder ? mRecorder->getCurrentTick() : 0;
+    }
+    bool recordModData(
+        std::string_view channelName, uint32_t kind, uint32_t version, int64_t actorRuntimeId,
+        std::span<uint8_t const> payload
+    ) override {
+        std::lock_guard lock(mMutex);
+        return mRecorder && mRecorder->recordModData(channelName, kind, version, actorRuntimeId, payload);
+    }
+
+private:
+    mutable std::mutex mMutex;
+    core::recording::Recorder* mRecorder{};
 };
 
-Playback::Playback() : impl(std::make_unique<Impl>()), mSelf(*ll::mod::NativeMod::current()) {}
-Playback::~Playback() = default;
+Playback::Playback(game::Context& context) : Playback(game::host(context)) {}
 
-Playback& Playback::getInstance() {
-    static Playback instance;
-    return instance;
-}
+Playback::Playback(game::IPlatformHost& host)
+: mHost(host), mCompatRecorderAdapter(std::make_unique<CompatRecorderAdapter>()) {}
 
-configuration::Config& Playback::getConfig() { return impl->mConfig; }
-
-std::set<ll::event::ListenerPtr>& Playback::getEventListeners() { return impl->mEventListeners; }
-
-void Playback::setupCommands() {
-    auto& commandConfig = this->getConfig().command;
-
-    runtime::command::registerPlaybackCommand();
-    runtime::command::registerRecordCommand(commandConfig.record);
-}
-
-void Playback::registerActions() {
-    auto& registry = action::ActionRegistry::getInstance();
-
-    registry.registerAction(std::make_unique<action::ActionNextTick>());
-    registry.registerAction(std::make_unique<action::ActionSnapshotContext>());
-    registry.registerAction(std::make_unique<action::ActionCreateLocalPlayer>());
-    registry.registerAction(std::make_unique<action::ActionLevelChunkCached>());
-    registry.registerAction(std::make_unique<action::ActionSubChunkCached>());
-    registry.registerAction(std::make_unique<action::ActionConfigurationPacket>());
-    registry.registerAction(std::make_unique<action::ActionGamePacket>());
-    registry.registerAction(std::make_unique<action::ActionMoveEntities>());
-    registry.registerAction(std::make_unique<action::ActionLocalCameraOffset>());
-    registry.registerAction(std::make_unique<action::ActionLocalViewSamples>());
-    registry.registerAction(std::make_unique<action::ActionMemorySound>());
-    registry.registerAction(std::make_unique<action::ActionModChannelDict>());
-    registry.registerAction(std::make_unique<action::ActionModStateBaseline>());
-    registry.registerAction(std::make_unique<action::ActionModData>());
-}
-
-bool Playback::hook() {
-    if (impl->mRuntimeInstalled) return true;
-
-    screen::hookMainMenu(true);
-    if (!exporting::hookIdleDetection(true)) {
-        getSelf().getLogger().warn("Unable to install the idle detection guard; video export is disabled");
+Playback::~Playback() {
+    bool abrupt;
+    {
+        std::lock_guard lock(mMutex);
+        abrupt = mAbruptExit;
+        if (!abrupt && mState == LifecycleState::Stopped) return;
     }
-    getSelf().getLogger().debug("Offline render hooks deferred until video export starts");
-    if (!record::hookNetwork(true)) {
-        (void)exporting::hookIdleDetection(false);
-        screen::hookMainMenu(false);
-        return false;
+    try {
+        if (!abrupt && game::isOk(stop())) return;
+    } catch (...) {}
+    // A process-exit destructor cannot wait for another owner or tear down live workers.
+    releaseForAbruptExit();
+    (void)mEditor.release();
+    (void)mExport.release();
+    (void)mReplayer.release();
+    (void)mCompatRecorderAdapter.release();
+    (void)mRecorder.release();
+}
+
+void Playback::destroyOwners() noexcept {
+    decltype(mEventSubscriptions) subscriptions;
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit) return;
+        if (mAccepting) mAccepting->store(false);
+        if (mOwnersAlive) mOwnersAlive->store(false, std::memory_order_release);
+        subscriptions.swap(mEventSubscriptions);
     }
-    if (!runtime::hookClientTick(true)) {
-        if (!record::hookNetwork(false)) {
-            getSelf().getLogger().error("Unable to roll back replay network hooks after client tick hook failure");
+    subscriptions.clear();
+    mCapabilityTracker.reset();
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit) {
+            mCapabilityTracker.invalidate();
+            return;
         }
-        (void)exporting::hookIdleDetection(false);
-        screen::hookMainMenu(false);
-        return false;
     }
-    impl->mCameraRenderInstalled = editor::graphics::hookCameraRender(true);
-    if (!impl->mCameraRenderInstalled) {
-        getSelf().getLogger().warn("Unable to install camera render hooks; camera timelines are disabled");
+    if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
+        integration::setCompatRecorderSource(nullptr);
     }
-    if (!editor::graphics::hookSeekFreeze(true)) {
-        getSelf().getLogger().warn("Unable to install the seek freeze hook; seeks will show catch-up frames");
-    }
-    audio::external::setFfmpegSearchDirectory(getSelf().getModDir());
-    if (audio::hooks::install()) {
-        (void)audio::exportcap::install();
-    }
-    if (!audio::hookMemorySounds(true)) {
-        getSelf().getLogger().warn("Unable to install memory sound hook; in-memory audio clips will not be recorded");
-    }
-    screen::hookRecordControls(true);
-    visuals::hookReplayHudVisibility(true);
-    visuals::hookReplayEntityVisibility(true);
-    if (!visuals::hookReplayWorldEnv(true)) {
-        getSelf().getLogger().warn("Unable to install replay world environment hooks");
+    mCompatRecorderAdapter->bind(nullptr);
+    mEditor.reset();
+    mExport.reset();
+    mReplayer.reset();
+    mRecorder.reset();
+    mFeatureHost.reset();
+}
+
+LifecycleState Playback::state() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mState;
+}
+bool Playback::isRunning() const noexcept { return state() == LifecycleState::Running; }
+std::optional<LiveEditorBinding> Playback::editorBinding() noexcept {
+    std::lock_guard lock(mMutex);
+    if (mState != LifecycleState::Running) return std::nullopt;
+    return LiveEditorBinding{mEditor->binding(), *mReplayer};
+}
+bool Playback::isStopping() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mAbruptExit || mState == LifecycleState::Stopping || mState == LifecycleState::StoppingDeferred;
+}
+bool Playback::isSettled() const {
+    // Abrupt exit stops admission without draining or destroying the owners.
+    std::lock_guard lock(mMutex);
+    return !mAbruptExit && mState == LifecycleState::Stopped;
+}
+std::uint64_t Playback::generation() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mGeneration;
+}
+
+void Playback::subscribeEvents() {
+    auto guarded = [ownersAlive = mOwnersAlive](auto handler) {
+        return [ownersAlive, handler](auto const& value) {
+            if (!ownersAlive->load(std::memory_order_acquire)) return;
+            handler(value);
+        };
+    };
+    auto& subscriptions = mEventSubscriptions;
+    subscriptions.reserve(8);
+    subscriptions.push_back(mGameBus.subscribeTick(guarded([this](auto const& v) { onTick(v); })));
+    subscriptions.push_back(mGameBus.subscribeClientUpdate(guarded([this](auto const& v) { onClientUpdate(v); })));
+    subscriptions.push_back(mGameBus.subscribePacket(guarded([this](auto const& v) { onPacket(v); })));
+    subscriptions.push_back(
+        mLifecycleBus.subscribeSessionChanged(guarded([this](auto const& v) { onSessionChanged(v); }))
+    );
+    subscriptions.push_back(
+        mLifecycleBus.subscribeCapabilitiesChanged(guarded([this](auto const& v) { onCapabilitiesChanged(v); }))
+    );
+    subscriptions.push_back(
+        mLifecycleBus.subscribeDimensionPending(guarded([this](std::int32_t v) { mRecorder->onDimensionPending(v); }))
+    );
+    subscriptions.push_back(
+        mGameBus.subscribeLocalViewSample(guarded([this](float v) { mRecorder->onLocalViewSample(v); }))
+    );
+    subscriptions.push_back(
+        mGameBus.subscribeMemorySound(guarded([this](auto const& v) { mRecorder->onMemorySound(v); }))
+    );
+}
+
+game::Status Playback::start() {
+    // A retained event from an earlier installation must never enter a later generation.
+    auto gate = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit || mState != LifecycleState::Stopped) {
+            auto code = !mAbruptExit && (mState == LifecycleState::Running || mState == LifecycleState::Starting)
+                            ? game::ErrorCode::Busy : game::ErrorCode::Rejected;
+            return game::makeError(code, {}, "Playback.start", "active or stopping");
+        }
+        mAccepting = gate;
+        mState = LifecycleState::Starting;
+        mDriving = true;
+        mStopStep = 1;
     }
 
-    getEventListeners().emplace(
-        ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCommandRegisterEvent>([this](auto&&) {
-            setupCommands();
-        })
-    );
-    getEventListeners().emplace(
-        ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientStartJoinLevelEvent>([this](auto&&) {
-            replay::ReplaySession::getInstance().onLevelStartJoin();
-            record::ChunkMutationBarrier::setActiveLevel(nullptr);
-            impl->mLevelId.clear();
-            impl->mMode.store(PlaybackMode::Unknown);
-        })
-    );
-    getEventListeners().emplace(
-        ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCancelJoinLevelEvent>([](auto&&) {
-            replay::ReplaySession::getInstance().onLevelJoinCancelled();
-        })
-    );
-    getEventListeners().emplace(
-        ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientJoinLevelEvent>(
-            [this](ll::event::ClientJoinLevelEvent& event) {
-                record::ChunkMutationBarrier::setActiveLevel(event.player().getLevel().asMultiPlayerLevel());
-                replay::ReplaySession::getInstance().onLevelJoined(event.player());
-                refreshMode(event.player().getLevel());
+    bool installed = false;
+    auto unwind = [&] {
+        // An unsuccessful install may mean another host owns this context. Leave its events alone.
+        if (!installed) destroyOwners();
+        {
+            std::lock_guard lock(mMutex);
+            mDriving = false;
+            if (mAbruptExit) return;
+            mState = installed ? LifecycleState::Stopping : LifecycleState::Stopped;
+        }
+        if (installed) (void)stop();
+    };
+    game::Status status;
+    try {
+        mRecorder = std::make_unique<core::recording::Recorder>(mHost);
+        mReplayer = std::make_unique<core::replay::Replayer>(mHost);
+        mExport = std::make_unique<exporting::ExportSession>(mHost, *mReplayer);
+        mEditor = std::make_unique<editor::EditorRuntimeHost>(mHost, *mRecorder, *mReplayer, *mExport);
+        {
+            std::lock_guard lock(mMutex);
+            if (mAbruptExit) {
+                mDriving = false;
+                return game::makeError(game::ErrorCode::Rejected, {}, "Playback.start", "process exit");
             }
-        )
-    );
-    getEventListeners().emplace(
-        ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientExitLevelEvent>([this](auto&&) {
-            auto& replaySession = replay::ReplaySession::getInstance();
-            replaySession.onLevelExit();
-            auto& recorder = record::Recorder::getInstance();
-            if (recorder.isActive()) recorder.stop();
-            record::ChunkMutationBarrier::setActiveLevel(nullptr);
-            impl->mLevelId.clear();
-            impl->mMode.store(PlaybackMode::Unknown);
-        })
-    );
-    impl->mRuntimeInstalled = true;
-    return true;
-}
-
-bool Playback::unhook() {
-    if (!impl->mRuntimeInstalled) return true;
-    if (impl->mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) return false;
-    if (!runtime::hookClientTick(false)) {
-        if (impl->mCameraRenderInstalled) (void)editor::graphics::hookCameraRender(true);
-        return false;
-    }
-    if (!record::hookNetwork(false)) {
-        bool tickRestored   = runtime::hookClientTick(true);
-        bool cameraRestored = !impl->mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        getSelf().getLogger().error(
-            "Unable to remove replay network hooks; client tick hook restoration={}, camera hook restoration={}",
-            tickRestored,
-            cameraRestored
-        );
-        return false;
-    }
-    if (!editor::hookReplayUI(false)) {
-        bool uiRestored      = editor::hookReplayUI(true);
-        bool networkRestored = record::hookNetwork(true);
-        bool tickRestored    = runtime::hookClientTick(true);
-        bool cameraRestored  = !impl->mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        getSelf().getLogger().error(
-            "Unable to remove replay UI hooks (ui restoration={}, network restoration={}, "
-            "client tick restoration={}, camera hook restoration={})",
-            uiRestored,
-            networkRestored,
-            tickRestored,
-            cameraRestored
-        );
-        return false;
-    }
-    if (!exporting::hookOfflineRenderClock(false)) {
-        getSelf().getLogger().error("Unable to remove export-scoped offline render hooks during shutdown");
-        return false;
-    }
-    exporting::releaseOfflineRenderTimeHooks();
-    // The replay session installs these for its whole lifetime; release them with the mod.
-    visuals::hookReplayFirstPersonHands(false, visuals::SubjectHideReason::Session);
-    visuals::hookReplayAttachables(false, visuals::SubjectHideReason::Session);
-    visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);
-    visuals::releaseReplayContainerKeepOpen();
-    visuals::releaseReplayHudHooks();
-    if (!exporting::hookIdleDetection(false)) {
-        bool uiRestored      = editor::hookReplayUI(true);
-        bool networkRestored = record::hookNetwork(true);
-        bool tickRestored    = runtime::hookClientTick(true);
-        bool cameraRestored  = !impl->mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        getSelf().getLogger().error(
-            "Unable to remove the idle detection guard (UI restoration={}, network restoration={}, client tick "
-            "restoration={}, camera hook restoration={})",
-            uiRestored,
-            networkRestored,
-            tickRestored,
-            cameraRestored
-        );
-        return false;
-    }
-
-    exporting::stopEncoderDetection();
-    audio::external::shutdownPreview();
-    audio::external::shutdownAudioCache();
-    (void)audio::hookMemorySounds(false);
-    audio::exportcap::uninstall();
-    audio::hooks::uninstall();
-    if (!editor::graphics::hookSeekFreeze(false)) {
-        getSelf().getLogger().warn("Unable to remove the seek freeze hook during shutdown");
-    }
-    visuals::hookReplayWorldEnv(false);
-    visuals::hookReplayEntityVisibility(false);
-    visuals::hookReplayHudVisibility(false);
-    screen::hookRecordControls(false);
-    screen::hookMainMenu(false);
-    getEventListeners().clear();
-    impl->mLevelId.clear();
-    impl->mMode.store(PlaybackMode::Unknown);
-    impl->mCameraRenderInstalled = false;
-    impl->mRuntimeInstalled      = false;
-    return true;
-}
-
-bool Playback::refreshMode() {
-    auto level = ll::service::getMultiPlayerLevel();
-    if (!level) {
-        if (impl->mMode.load() != PlaybackMode::Unknown) {
-            impl->mLevelId.clear();
-            impl->mMode.store(PlaybackMode::Unknown);
+            // Startup broadcasts reach owners before native event admission opens.
+            mOwnersAlive = std::make_shared<std::atomic<bool>>(true);
+            subscribeEvents();
         }
-        return false;
-    }
-
-    refreshMode(level.value());
-    return impl->mMode.load() != PlaybackMode::Unknown;
-}
-
-void Playback::refreshMode(Level& level) {
-    auto const& levelId = level.getLevelId();
-    if (levelId.empty()) return;
-
-    auto mode = replay::ReplaySession::isReplayLevel(level) ? PlaybackMode::Replay : PlaybackMode::Record;
-
-    if (impl->mLevelId != levelId) {
-        impl->mLevelId = levelId;
-    }
-
-    impl->mMode.store(mode);
-}
-
-PlaybackMode Playback::getMode() const { return impl->mMode.load(); }
-
-bool Playback::isReplayMode() const { return impl->mMode.load() == PlaybackMode::Replay; }
-
-void configurationLog() {
-#ifdef DEBUG
-    auto& logger = Playback::getInstance().getSelf().getLogger();
-    logger.setLevel(ll::io::LogLevel::Debug);
-#endif
-}
-
-bool Playback::load() {
-    configurationLog();
-    editor::ui::loadIgnoredCustomPacketsPreference();
-
-    const auto& logger = getSelf().getLogger();
-
-    if (auto result = ll::i18n::getInstance().load(getSelf().getLangDir()); !result) {
-        logger.error("Failed to load I18n");
-        result.error().log(getSelf().getLogger());
-    }
-
-    registerActions();
-    if (!editor::hookReplayUIRendererInit(true)) {
-        logger.error("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
-    }
-    if (!hook()) {
-        if (!editor::hookReplayUIRendererInit(false)) {
-            logger.error("Unable to roll back the early D3D12 renderer hook after runtime hook failure");
+        game::Events events{
+            .tick = [this, gate](auto const& v) { if (*gate) mGameBus.publishTick(v); },
+            .update = [this, gate](auto const& v) { if (*gate) mGameBus.publishClientUpdate(v); },
+            .packet = [this, gate](auto const& v) { if (*gate) mGameBus.publishPacket(v); },
+            .sessionChanged = [this, gate](auto const& v) { if (*gate) mLifecycleBus.publishSessionChanged(v); },
+            .capabilitiesChanged = [this, gate](auto const& v) {
+                if (!gate->load(std::memory_order_acquire)) return;
+                (void)mCapabilityTracker.update(mHost.clientSession().capabilityBits());
+                if (!gate->load(std::memory_order_acquire)) return;
+                mLifecycleBus.publishCapabilitiesChanged(v);
+            },
+            .dimensionPending = [this, gate](std::int32_t v) { if (*gate) mLifecycleBus.publishDimensionPending(v); },
+            .localViewSample = [this, gate](float v) { if (*gate) mGameBus.publishLocalViewSample(v); },
+            .memorySound = [this, gate](auto const& v) { if (*gate) mGameBus.publishMemorySound(v); },
+        };
+        status = mHost.clientPackets().installEvents(std::move(events));
+        installed = game::isOk(status);
+        if (installed) {
+            mCompatRecorderAdapter->bind(mRecorder.get());
+            integration::setCompatRecorderSource(mCompatRecorderAdapter.get());
+            (void)mCapabilityTracker.update(mHost.clientSession().capabilityBits());
+            mLifecycleBus.publishCapabilitiesChanged(mHost.clientSession().capabilities());
+            mLifecycleBus.publishSessionChanged(mHost.clientSession().sessionState());
+            status = updateCaptureMode(mRecorder->captureMode());
         }
-        logger.error("Playback cannot load because its required network hooks are unavailable");
-        return false;
+    } catch (...) {
+        unwind();
+        throw;
     }
+    if (game::isOk(status)) {
+        std::lock_guard lock(mMutex);
+        if (mState == LifecycleState::Starting) {
+            ++mGeneration;
+            mDriving = false;
+            mState = LifecycleState::Running;
+            gate->store(true);
+            return status;
+        }
+        status = game::makeError(game::ErrorCode::Rejected, {}, "Playback.start", "stop requested during startup");
+    }
+    unwind();
+    return status;
+}
+
+void Playback::onTick(game::TickSample const& sample) {
+    if (!mReplayer->isActive()) {
+        mRecorder->onTick(sample);
+        return;
+    }
+    if (!mExport->beforeTick(sample, mReplayer->appliedTick())) return;
+    mReplayer->onTick(sample);
+    mExport->afterTick(sample, mReplayer->appliedTick());
+}
+
+game::Status Playback::updateCaptureMode(game::PacketCaptureMode mode) {
+    if (!mCaptureAvailable) mode = game::PacketCaptureMode::Off;
+    if (mMode == mode) return game::okStatus();
+    auto status = mHost.clientPackets().setPacketCaptureMode(mode);
+    if (game::isOk(status)) mMode = mode;
+    return status;
+}
+
+void Playback::onClientUpdate(game::ClientUpdateSample const& sample) {
+    mEditor->applyCommands();
+    mReplayer->onClientUpdate(sample);
+    mExport->onClientUpdate(sample);
+    mEditor->publish();
+    auto status = updateCaptureMode(mReplayer->isActive() ? game::PacketCaptureMode::ReplayRequests
+                                                         : mRecorder->captureMode());
+    if (auto error = game::errorOf(status)) log::warn(mHost.context(), "Packet capture: {}", error->reason);
+}
+
+void Playback::onPacket(game::PacketView const& packet) {
+    if (mReplayer->isActive()) mReplayer->onPacket(packet);
+    else mRecorder->onPacket(packet);
+}
+void Playback::onSessionChanged(game::SessionState const& session) {
+    mRecorder->onSessionChanged(session);
+    mReplayer->onSessionChanged(session);
+}
+void Playback::onCapabilitiesChanged(game::CapabilitySnapshot const& caps) {
+    mFeatureHost.reconcile(mHost.context(), caps);
+    mCaptureAvailable = caps.packetCapture.available;
+    mEditor->onCapabilitiesChanged(caps);
+}
+
+void Playback::draw(game::SurfaceMetrics const& surface, float dtSeconds) {
+    {
+        std::lock_guard lock(mMutex);
+        if (mState != LifecycleState::Running) return;
+        ++mDraws;
+    }
+    struct Draw {
+        Playback& host;
+        ~Draw() {
+            std::lock_guard lock(host.mMutex);
+            --host.mDraws;
+        }
+    } draw{*this};
+    mEditor->draw(surface, dtSeconds);
+}
+
+bool Playback::requestStop() noexcept {
+    std::lock_guard lock(mMutex);
+    if (mState == LifecycleState::Stopped) return false;
+    mAccepting->store(false);
+    if (mState != LifecycleState::StoppingDeferred) mState = LifecycleState::Stopping;
     return true;
 }
 
-bool Playback::enable() {
-    const auto& logger = getSelf().getLogger();
-
-    logger.debug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
-    if (!hook()) {
-        logger.error("Playback cannot enable because its required runtime hooks are unavailable");
-        return false;
+void Playback::releaseForAbruptExit() noexcept {
+    std::lock_guard lock(mMutex);
+    mAbruptExit = true;
+    mState = LifecycleState::Stopped;
+    if (mAccepting) mAccepting->store(false, std::memory_order_release);
+    if (mOwnersAlive) mOwnersAlive->store(false, std::memory_order_release);
+    mCapabilityTracker.invalidate();
+    for (auto& sub : mEventSubscriptions) sub.detach();
+    mEventSubscriptions.clear();
+    if (integration::compatRecorderSource() == mCompatRecorderAdapter.get()) {
+        integration::setCompatRecorderSource(nullptr);
     }
-    // Creating a probe DXGI factory is invalid while load() holds the loader lock.
-    if (!editor::hookReplayUI(true)) {
-        logger.error("Replay UI hooks are unavailable; replay support will continue without them");
-    }
-    return true;
 }
 
-bool Playback::disable() {
-    const auto& logger = getSelf().getLogger();
-
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld() || replaySession.isReplayWorldCleanupPending()) {
-        replaySession.stop();
-        logger.error("Playback cannot disable until the replay world has finished closing and been removed");
-        return false;
+game::Status Playback::stop() {
+    {
+        std::lock_guard lock(mMutex);
+        if (mAbruptExit) return game::makeError(game::ErrorCode::Rejected, {}, "Playback.stop", "process exit");
+        if (mState == LifecycleState::Stopped) return game::okStatus();
+        mAccepting->store(false);
+        mState = LifecycleState::Stopping;
+        if (mDriving) return busy("lifecycle transition in progress");
+        mDriving = true;
     }
-
-    exporting::applyExportEcoMode(false);
-    record::Recorder::getInstance().stop();
-    record::Recorder::getInstance().waitForExport();
-    record::Recorder::getInstance().releaseWorkerPool();
-    if (!unhook()) {
-        logger.error("Playback cannot disable because its runtime hooks could not be removed safely");
-        return false;
+    game::Status status;
+    try {
+        status = advanceShutdown();
+    } catch (...) {
+        std::lock_guard lock(mMutex);
+        mDriving = false;
+        if (!mAbruptExit) mState = LifecycleState::StoppingDeferred;
+        throw;
     }
-    return true;
+    std::lock_guard lock(mMutex);
+    mDriving = false;
+    if (mAbruptExit) return game::makeError(game::ErrorCode::Rejected, {}, "Playback.stop", "process exit");
+    if (auto error = std::get_if<game::Error>(&status)) {
+        if (error->code == game::ErrorCode::WrongThread) error->code = game::ErrorCode::Busy;
+        mState = LifecycleState::StoppingDeferred;
+    } else {
+        mState = LifecycleState::Stopped;
+    }
+    return status;
 }
 
+bool Playback::renderReleaseRequested() const noexcept {
+    std::lock_guard lock(mMutex);
+    return !mAbruptExit && mRenderRequested && !mRenderRelease;
+}
+void Playback::renderReleased(game::Status status) {
+    std::lock_guard lock(mMutex);
+    if (mRenderRequested && !mRenderRelease) mRenderRelease = std::move(status);
+}
+
+game::Status Playback::advanceShutdown() {
+    // uninstallEvents fences native callbacks, posted tasks and server work. Draws have a separate admission count.
+    if (mStopStep == 1) {
+        if (auto s = updateCaptureMode(game::PacketCaptureMode::Off); !game::isOk(s)) return s;
+        if (auto s = mHost.clientPackets().uninstallEvents(); !game::isOk(s)) return s;
+        ++mStopStep;
+    }
+    if (mStopStep == 2) {
+        {
+            std::lock_guard lock(mMutex);
+            if (mDraws) return busy("draw in progress");
+        }
+        mEditor->flushProject();
+        ++mStopStep;
+    }
+    if (mStopStep == 3) {
+        if (auto s = mExport->shutdown(); !game::isOk(s)) return s;
+        ++mStopStep;
+    }
+    if (mStopStep == 4) {
+        if (auto s = mHost.audio().stopCapture(); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().drainReceipts(); !game::isOk(s)) return s;
+        if (auto s = mHost.audio().setMasterGain(std::nullopt); !game::isOk(s)) return s;
+        ++mStopStep;
+    }
+    if (mStopStep == 5) {
+        if (auto s = mRecorder->shutdown(); !game::isOk(s)) return s;
+        ++mStopStep;
+    }
+    if (mStopStep == 6) {
+        if (auto s = mReplayer->shutdown(); !game::isOk(s)) return s;
+        ++mStopStep;
+    }
+    if (mStopStep == 7) {
+        {
+            std::lock_guard lock(mMutex);
+            mRenderRequested = true;
+            if (!mRenderRelease) return busy("awaiting render owner release");
+            if (!game::isOk(*mRenderRelease)) {
+                auto status = std::move(*mRenderRelease);
+                mRenderRelease.reset();
+                return status;
+            }
+        }
+        if (auto s = mHost.audio().releaseAudioResources(); !game::isOk(s)) return s;
+        destroyOwners();
+        std::lock_guard lock(mMutex);
+        mRenderRequested = false;
+        mRenderRelease.reset();
+    }
+    return game::okStatus();
+}
 } // namespace playback
-
-LL_REGISTER_MOD(playback::Playback, playback::Playback::getInstance());

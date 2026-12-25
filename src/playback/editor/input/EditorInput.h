@@ -1,6 +1,5 @@
 #pragma once
 
-#include <Windows.h>
 #include <cstdint>
 
 namespace playback::editor::input {
@@ -12,6 +11,11 @@ void               setUiVisible(bool visible);
 
 void               setGameInputCaptured(bool captured);
 [[nodiscard]] bool isGameInputCaptured();
+
+void                   noteGameTouchDown() noexcept;
+[[nodiscard]] uint64_t gameTouchDownSeq() noexcept;
+void                   setGameTouchActive(bool active) noexcept;
+[[nodiscard]] bool     isGameTouchActive() noexcept;
 
 void               setUiKeyboardCaptured(bool captured);
 [[nodiscard]] bool isUiKeyboardCaptured();

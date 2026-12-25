@@ -31,7 +31,7 @@ struct TrackTreeRow {
 class TrackTreeModel {
 public:
     void                                           setSearch(std::string_view query);
-    void                                           rebuild(state::editing::model::EditorStateExt const& state);
+    void rebuild(state::editing::model::EditorStateExt const& state, float rowHeightOverride = 0.0f);
     [[nodiscard]] std::vector<TrackTreeRow> const& rows() const;
 
 private:

@@ -1,6 +1,6 @@
-﻿#pragma once
+#pragma once
 
-#include "playback/visuals/ReplaySampleTime.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <cstdint>
 #include <optional>
@@ -13,8 +13,8 @@ namespace playback::exporting {
 enum class OfflineRenderClockKind : uint8_t { KeepAlive, Capture, Warmup, ExtraRender };
 
 struct OfflineRenderClockSample {
-    visuals::ReplaySampleTime replayTime;
-    visuals::ReplaySampleTime clientTime;
+    core::replay::ReplaySampleTime replayTime;
+    core::replay::ReplaySampleTime clientTime;
     // Time the step adds for the game timer and the renderers' clock. It passes with the step's first render; any
     // further render of the step draws the same instant again and adds none.
     float                     deltaTicks{};
@@ -33,10 +33,12 @@ enum class OfflineRenderClockPublishResult : uint8_t { Published, Unavailable, B
 
 [[nodiscard]] bool hookOfflineRenderClock(bool enable);
 [[nodiscard]] bool isOfflineRenderClockInstalled();
+[[nodiscard]] bool isOfflineRenderClockAvailable();
 
 // Call right before the client update. A client tick the export is waiting for then runs in that update instead of
 // whenever the game's 20 Hz timer next comes due, so the frame that needs it can render in the same pass of the loop.
 void grantPendingOfflineReplayTick();
+void endOfflineReplayTickGrant();
 
 [[nodiscard]] OfflineRenderClockPublishResult
      publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderClockToken& token);

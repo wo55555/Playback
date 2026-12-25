@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- Added `26.10.14` SDK support.
+- Enabled chat commands in replays and added hide/show visibility commands, perspective policies, `F1` UI hide, unlocked gamemode switching, and persistent block overrides with packet suppression.
+- Added a continuous UI scale factor slider (`0.75`–`2.50`, `5%` step) in Settings, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom shortcuts (alongside `Ctrl+Shift+` and numpad equivalents) with toast feedback, and `Shift+Wheel` uniform timeline track height adjustment (`0.65x`–`2.25x`).
+- One experimental Android ARM64 package brings desktop replay editing and export to mobile. A movable, collapsible button opens the replay browser and editor over the live world, and Back closes one panel at a time.
+- The touch editor includes an adaptive toolbar, a three-position timeline with a compact scrubber, a free-camera joystick, an orbit pad, drag-to-look controls, quick actions, and a tabbed inspector.
+- On Android, you can adjust camera roll, fog, and frame alpha and show or hide the first-person hand.
+- Observer mode on Android mirrors the recorded player’s skin, hotbar, and game mode.
+- Pausing an Android replay freezes particles so they no longer age or disappear while paused.
+- Android replays register custom dimensions on supported game versions.
+- Android video export now supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with hardware and software encoders, custom output resolutions, and supersampling (SSAA) independent of the device screen size.
+- On Android, you can capture and mix game audio for export, preview external audio, and adjust replay preview volume.
+- Android now records mod sound effects loaded from memory and plays them back at their original positions in 3D space.
+- Android replay editing now supports cross-version persistent chunk, block, and item replay, frozen-frame timeline scrubbing, viewport screen preview, and block raycast targeting.
+- Android now includes a touch-friendly in-app file and folder picker for importing replays, choosing external audio, and selecting export directories, system share and folder reveal with clipboard and in-app browser fallback, and automatic config and project saving plus recording pause/resume when the app moves to the background.
+
+### Changed
+
+- Replaced the main-menu replay button icon with a crisp `128×128` camera emblem (`18×18` button inset).
+- Refined keyframe markers, unified the bottom timeline range bar, snapped idle pane dividers to single-pixel hairlines, and collapsed the Export coverage indicator into a compact single-line badge when the range is fully covered.
+- Capped the `Auto` UI scale tier at `Large` (`1.5x`) on desktop and aligned timeline wheel controls (`Wheel` vertical scroll, `Ctrl+Wheel` / horizontal wheel pan, `Alt+Wheel` anchored zoom, `Shift+Wheel` track height).
+- Single-press `Esc` now opens the native `openPauseMenu` directly on desktop (bypassing `PostMessageW`) even when keyframes are selected or camera input is captured, while staying suppressed during active video export; holding `Esc` (`0.8 s`) on desktop or double-tapping Back (`2.0 s`) on Android exits the replay.
+- Exiting a replay on both Windows and Android now returns directly to `start_screen` (dismissing both legacy `play_screen` and the OreUI worlds list) and automatically reopens the replay browser.
+- Improved replay performance with visibility fast paths, atomic UI/perspective state mirroring, cached DPI, skipped idle session queries, uncapped interactive seek draining, and collapsed streamer mutex locks.
+- The main menu now has a square replay button beside the other controls, which keep their original size and centered alignment.
+- The compact Android preview no longer goes fullscreen. A Hold button in the upper left pins the raised bottom two-row zoomable timeline clear of the first-person hotbar, moving the directional controls or free camera hides the dock after a short delay, opening the multi-track drawer or modal sheets hides native touch controls, and the tick input bar sits directly above a numeric soft keyboard.
+- Export dialogs, the transport bar, and the multi-track header now size their labels to the current language on both desktop and Android, so Chinese and English text stay fully visible.
+- Desktop video export and external audio playback no longer require a separate media tool.
+- The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
+- Moved the desktop camera selector next to the transport tick control and replaced the edit icon on the tick chip with a text label alongside the tick number.
+- Refined the Android multi-track header to show a labeled Add Track button and ordered the quick actions as Add Key, Split, and Marker.
+- Increased padding and control spacing in the desktop fullscreen floating transport bar.
+
+### Fixed
+
+- Interpolated camera movement now stays smooth across ticks and playback speed changes in replay previews.
+- On Android, the recording player’s first-person view now hides the followed entity and restores the native hotbar and, when player attributes were recorded, the survival HUD.
+- Guarded replay world deletion against active server teardown (fixing a `0xDEADC0DE` crash) and deleted temporary worlds immediately while syncing the level list cache.
+- Retried `Busy` subchunk applies with timeout logging instead of aborting replays on both Windows and Android.
+- Seeking, pausing, and freeze tracks now keep the world on the mapped tick, including across dimension changes, and a failed replay world stops instead of continuing in a broken session.
+- The compact timeline stays visible when the free camera jumps, the Android preview no longer covers the live world with a viewport matte, and the editor scale follows the game interface scale.
+- Replay worlds now open paused at tick zero and stay on the initial snapshot until playback is resumed.
+- The desktop editor now uses the selected language as soon as it starts.
+- Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
+- Fixed desktop and timeline icon glyphs sitting misaligned relative to adjacent labels and controls in the transport bar, track headers, and dropdown chips.
+- Fixed camera perspective and mode keyframe labels overlapping keyframe markers on the timeline by increasing vertical clearance and aligning labels below each marker.
+
 ## [0.4.4-mc26.20] - 2026-12-13
 
 ### Added
@@ -19,16 +69,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out at supersampled resolution before downscaling, so sky edges get partial alpha without a key-colored fringe. The Export page's Background card turns it on, says why it is unavailable (unsupported renderer, non-Overworld dimension, camera underwater, or incompatible format), and shows the current sky and key color with a link to the World page.
 - Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
 - Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
-
 ### Changed
 
-- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
 - Export settings moved from the export dialog to the inspector's Export page, which the Export tab, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
 - PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
 - Regrouped the preview toolbar controls and added a three-part editor status bar with a save status indicator and tooltip in the top bar.
 - Redesigned the timeline toolbar with playback controls centered beneath the preview, trimmed duplicate toolbar buttons, and added disabled-control tooltips explaining why actions are unavailable.
+- The `26.60` build now requires LeviLamina `>=26.60.12 <26.61.0` after switching item-descriptor conversion to the exported SDK symbol.
+- Restored the centered solid floating panel style over a translucent backdrop scrim for the Replay Browser so the live game title screen remains visible around the replay list.
+- Unified the active button highlight across the timeline tool strip and inspector icon rails with a symmetric centered style, anchored the timeline tool strip to the top without the redundant shortcut badge, and increased scene tab height and padding.
+- Unified cross-platform recording, packet replay, camera math, wire encoding, and recording save/rename dialogs into shared core modules used across Windows and Android.
 
+### Fixed
+
+- The followed entity keeps its name in the subject dropdown and pinned row while it is unloaded, instead of showing its raw id.
+- Editing roll on a camera keyframe keeps a yaw or pitch value that is still being typed.
+- Video export offers the software encoder for every codec before encoder detection has reported, instead of only the PNG encoder.
+- Seeking no longer replays a failed block placement from a chunk packet whose successful placements were all replaced by a later chunk.
+- Hiding the hotbar during a first-person replay no longer forces the spectator HUD; the observer's own HUD is left as it is.
+- Custom mod state recorded before the first replay chunk opens is kept as that chunk's starting state instead of being replayed as a one-shot event, and an in-memory sound that finishes after recording has already stopped is left out of the recording.
+- A game packet that arrives without its data is left out of the recording instead of being written as an empty packet, so the packets after it keep their place in the recording.
+- Subchunk requests from the game are now read with their dimension, requested count, offsets and center as fixed-width numbers, so a request whose numbers do not fit in a single byte is answered instead of ignored.
+- Reading the local dimension id on Android no longer looks in the wrong place: the lookup follows the component pool the same way the game does, and it starts from the player itself rather than eight bytes into it, so a missing component no longer stops the game thread.
+- Seeking an Android replay no longer stalls for 30 seconds and then lands on the wrong tick while the local dimension id is still unknown; the recorded dimension is used until a real id can be read.
+- Opening a replay world on Android no longer freezes the game on the first frames after the player appears, while the dimension id is not yet available.
+- Export frames that fall outside every camera clip now keep the free camera's viewpoint instead of jumping to wherever the player was parked by the last scrub.
+- Fixed local singleplayer recording forwarding integrated server chunk loads into client chunk tracking.
 ### Fixed
 
 - Video export now waits for visible terrain to finish loading and skips chunk fade-in so chunks no longer appear empty or pop into view in the opening frames.
@@ -43,10 +110,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Following a player in third-person preview no longer shows the hotbar.
 - The editor playhead now returns to its pre-export position after an export finishes or is cancelled instead of jumping to the out point.
 - Exporting without camera keyframes now matches the preview camera's field of view instead of narrowing to 70 degrees.
-- Video exports no longer fail camera verification or stall frames when third-party camera mods tilt the view with banking, recoil, shake, or camera-bone animations.
 - Report the active export camera mode, followed actor, HUD visibility, and running export state accurately through the compatibility API during video export.
+- Video exports no longer fail camera verification or stall frames when third-party camera mods tilt the view with banking, recoil, shake, or camera-bone animations.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
 - Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
+- Auto UI scale now defaults to Huge (175%) on displays 1300px tall or larger (1440p, 1600p, and 4K) so high-resolution screens open at a comfortable default size.
+- Leaving a world on Android while recording or holding a pending recording now automatically saves the `.playback` archive before clearing world state.
+- Finishing a recording on Android now opens the save/rename prompt reliably without getting dismissed on the first frame.
+- Android start screen and overlay panels now span the full display height rather than clamping to half the screen.
+- Android replay camera hooks now update camera position, forward vector, and field of view cleanly without single-frame jitter when previewing or scrubbing.
+- Recorded local players, remote players, and entities in Android replays now spawn, display skins, and move cleanly with consistent eye/feet height and chunk-rollover snapshot ordering.
+- Touch free-camera virtual thumbstick and altitude controls now appear across all touch layout classes and work alongside simultaneous multi-touch viewport look dragging.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
@@ -479,7 +553,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...v0.5.0
 [0.4.4-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...v0.4.4-mc26.20
 [0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
 [0.4.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.1-mc26.20...v0.4.2-mc26.20

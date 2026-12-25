@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "CameraTimelineEvaluator.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <atomic>
 #include <cstdint>
@@ -26,7 +27,7 @@ struct CameraTimelineSample {
 using CameraTimelineAppliedFlag = std::shared_ptr<std::atomic_bool>;
 
 struct CameraTimelineRenderContext {
-    visuals::ReplaySampleTime           time;
+    core::replay::ReplaySampleTime      time;
     CameraTimelineSource                source{CameraTimelineSource::Preview};
     uint64_t                            renderToken{};
     std::optional<CameraTimelineSample> sample;
@@ -54,9 +55,10 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
 [[nodiscard]] CameraTimelineHandle currentCameraTimeline(CameraTimelineSource source) noexcept;
 
 [[nodiscard]] std::optional<CameraTimelineSample> sampleCameraTimeline(
-    CameraTimelineSource             source,
-    visuals::ReplaySampleTime const& time,
-    std::string_view                 cameraId = {}
+    CameraTimelineSource                          source,
+    core::replay::ReplaySampleTime const&         time,
+    std::string_view                              cameraId   = {},
+    std::optional<core::replay::ReplaySampleTime> entityTime = std::nullopt
 ) noexcept;
 
 [[nodiscard]] bool hasCameraTimeline(CameraTimelineSource source) noexcept;
@@ -69,7 +71,9 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
 void                   setPreviewCameraApplied(bool applied) noexcept;
 
 // Remembers the most recently applied preview pose so the free camera can be parked there on pause.
-void                                           setLastPreviewPose(CameraRenderState const& pose) noexcept;
+void                                           bumpPreviewPoseGeneration() noexcept;
+[[nodiscard]] uint64_t                         previewPoseGeneration() noexcept;
+void                                           setLastPreviewPose(CameraRenderState const& pose, uint64_t generation = 0) noexcept;
 [[nodiscard]] std::optional<CameraRenderState> takeLastPreviewPose() noexcept;
 
 [[nodiscard]] CameraTimelineRenderContextHandle publishCameraTimelineRenderContext(CameraTimelineRenderContext context);

@@ -1,7 +1,9 @@
-﻿#pragma once
+#pragma once
 
 #include "IFrameWriter.h"
 
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 
 namespace playback::exporting {

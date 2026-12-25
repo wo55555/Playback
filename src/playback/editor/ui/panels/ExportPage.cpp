@@ -1,9 +1,10 @@
 #include "ExportPage.h"
 
 #include "ExportPageLayout.h"
-
 #include "InspectorCards.h"
-#include "playback/Playback.h"
+#include "playback/audio/ExternalAudioMixer.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -14,121 +15,241 @@
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportPlanCompiler.h"
-#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportSummary.h"
+#include "playback/game/System.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
 #include "playback/utils/ShellUtils.h"
+#include "playback/utils/TimeUtils.h"
 
 #include "imgui.h"
-#include "ll/api/i18n/I18n.h"
 
 #include <algorithm>
-#include <array>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <ctime>
-#include <exception>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace playback::editor::ui {
 
-using namespace ll::i18n_literals;
-
-namespace {
+using namespace playback::i18n::literals;
 
 namespace ex = playback::exporting;
 
-// The export range colour from the timeline, used only for the range line's mark and the range bar.
-constexpr ImU32 kRangeGold = IM_COL32(0xe0, 0xb0, 0x40, 0xff);
+namespace {
 
-constexpr auto const& kFpsPresets = ex::ExportFpsChoices;
-// From this many scenes on, the scene chips get 全选 / 清空 buttons.
-constexpr std::size_t kManySceneChips = 3;
-
-struct ResolutionPreset {
-    char const* label;
-    uint32_t    width;
-    uint32_t    height;
-};
-constexpr ResolutionPreset kResolutionPresets[] = {
-    {"720p",  1280, 720 },
-    {"1080p", 1920, 1080},
-    {"1440p", 2560, 1440},
-    {"4K",    3840, 2160},
-};
-
-constexpr ex::ExportContainer kContainers[] = {
-    ex::ExportContainer::Mp4,
-    ex::ExportContainer::Mkv,
-    ex::ExportContainer::Mov,
-    ex::ExportContainer::WebM,
-    ex::ExportContainer::Gif,
-    ex::ExportContainer::PngSequence,
-};
-constexpr ex::ExportVideoCodec kCodecs[] = {
-    ex::ExportVideoCodec::H264,
-    ex::ExportVideoCodec::H265,
-    ex::ExportVideoCodec::Av1,
-    ex::ExportVideoCodec::Vp9,
-    ex::ExportVideoCodec::ProRes,
-    ex::ExportVideoCodec::Gif,
-    ex::ExportVideoCodec::Png,
-};
-constexpr ex::ExportEncoderBackend kBackends[] = {
-    ex::ExportEncoderBackend::Auto,
-    ex::ExportEncoderBackend::Software,
-    ex::ExportEncoderBackend::Nvenc,
-    ex::ExportEncoderBackend::Amf,
-    ex::ExportEncoderBackend::Qsv,
-    ex::ExportEncoderBackend::MediaFoundation,
-};
-constexpr ex::AudioCodec kAudioCodecs[]         = {ex::AudioCodec::Aac, ex::AudioCodec::Opus, ex::AudioCodec::Flac};
-constexpr char const*    kAudioCodecLabels[]    = {"AAC", "Opus", "FLAC"};
-constexpr uint32_t       kAudioBitrates[]       = {128, 192, 256, 320};
-constexpr uint32_t       kTimelapseIntervals[]  = {50, 250, 1000, 5000, 60000};
-constexpr char const*    kTimelapseLabels[]     = {"0.05s", "0.25s", "1s", "5s", "60s"};
-constexpr uint32_t       kSsaaFactors[]         = {1, 2, 4};
-constexpr char const*    kSsaaLabels[]          = {"1x", "2x", "4x"};
-constexpr char const*    kExportLangPrefix      = "playback.refactorEditor.export.";
-constexpr int            kMaxWarmupFrames       = 3600;
-constexpr int            kMinExportDimension    = 16;
-constexpr int            kMaxExportFps          = ex::MaxExportFps;
-constexpr std::size_t    kExportNameBufferBytes = 128;
+constexpr auto const& kFpsPresets        = ex::ExportFpsChoices;
+constexpr char const* kExportLangPrefix  = "playback.refactorEditor.export.";
+constexpr int         kMaxExportFps      = ex::MaxExportFps;
+constexpr float       kMinLabelColumn    = 56.0f;
+constexpr float       kMinControlWidth   = 120.0f;
+constexpr float       kSegmentPad        = 8.0f;
+constexpr float       kCompactSegmentPad = 4.0f;
 
 float gLabelWidth = 0.0f;
+// Window-local x of the current row's control column.
+float gControlX = 0.0f;
+// Window-local x where the current row starts.
+float gRowStartX = 0.0f;
+// Optional button height override for compact modal segments.
+float gCompactControlHeight = 0.0f;
+
+[[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
+    return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
+}
+
+std::chrono::year_month_day today() {
+    std::time_t const now   = std::time(nullptr);
+    std::tm const     local = playback::utils::localTime(now);
+    return std::chrono::year_month_day{
+        std::chrono::year{local.tm_year + 1900},
+        std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)},
+        std::chrono::day{static_cast<unsigned>(local.tm_mday)}
+    };
+}
+
+std::string shortDuration(double seconds) {
+    if (seconds < 60.0) {
+        return "playback.refactorEditor.export.durationSecondsShort"_tr(
+            std::max(1, static_cast<int>(std::ceil(seconds)))
+        );
+    }
+    return "playback.refactorEditor.export.durationMinutesShort"_tr(
+        std::max(1, static_cast<int>(std::lround(seconds / 60.0)))
+    );
+}
+
+std::string batchName(std::string const& desired, std::unordered_set<std::string>& used) {
+    std::string const base      = ex::sanitizeFileName(desired);
+    std::string       candidate = base;
+    for (int n = 2; !used.insert(candidate).second; ++n) candidate = base + " (" + std::to_string(n) + ")";
+    return candidate;
+}
+
+template <typename... Args>
+std::string trExportOr(char const* subKey, char const* fallbackFmt, Args&&... args) {
+    std::string const fullKey = std::string(kExportLangPrefix) + subKey;
+    if (playback::i18n::Catalog::instance().hasKey(fullKey)) {
+        return playback::i18n::tr(fullKey, std::forward<Args>(args)...);
+    }
+    if constexpr (sizeof...(Args) == 0) {
+        return std::string(fallbackFmt);
+    } else {
+        try {
+            return std::vformat(fallbackFmt, std::make_format_args(args...));
+        } catch (std::format_error const&) {
+            return std::string(fallbackFmt);
+        }
+    }
+}
+
+void pushPrimaryCtaStyle(bool disabled) {
+    if (disabled) {
+        ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonDisabled);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonDisabled);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonDisabled);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kButtonDisabledText);
+        ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonDisabledBorder);
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonPrimary);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonPrimaryHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonPrimaryActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kButtonPrimaryText);
+        ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonPrimaryBorder);
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, disabled ? 1.0f : ImGui::GetStyle().DisabledAlpha);
+}
+
+void popPrimaryCtaStyle() {
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(5);
+}
+
+void drawDashedLine(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 color, float dashLen, float gapLen, float thickness) {
+    float const dx   = b.x - a.x;
+    float const dy   = b.y - a.y;
+    float const dist = std::hypot(dx, dy);
+    if (dist <= 0.5f) return;
+    float const ux    = dx / dist;
+    float const uy    = dy / dist;
+    float const cycle = std::max(1.0f, dashLen + gapLen);
+    for (float t = 0.0f; t < dist; t += cycle) {
+        float const tEnd = std::min(dist, t + dashLen);
+        dl->AddLine({a.x + ux * t, a.y + uy * t}, {a.x + ux * tEnd, a.y + uy * tEnd}, color, thickness);
+    }
+}
+
+void drawDashedRect(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 color, float dashLen, float gapLen, float thickness) {
+    drawDashedLine(dl, min, {max.x, min.y}, color, dashLen, gapLen, thickness);
+    drawDashedLine(dl, {max.x, min.y}, max, color, dashLen, gapLen, thickness);
+    drawDashedLine(dl, max, {min.x, max.y}, color, dashLen, gapLen, thickness);
+    drawDashedLine(dl, {min.x, max.y}, min, color, dashLen, gapLen, thickness);
+}
+
+void drawHatchedRect(
+    ImDrawList* dl,
+    ImVec2      min,
+    ImVec2      max,
+    ImU32       bgCol,
+    ImU32       hatchCol,
+    ImU32       borderCol,
+    float       step,
+    float       thickness
+) {
+    if (max.x <= min.x || max.y <= min.y) return;
+    dl->AddRectFilled(min, max, bgCol);
+    dl->PushClipRect(min, max, true);
+    float const h = max.y - min.y;
+    for (float x = min.x - h; x < max.x + h; x += std::max(2.0f, step)) {
+        dl->AddLine({x, max.y}, {x + h, min.y}, hatchCol, thickness);
+    }
+    dl->PopClipRect();
+    dl->AddRect(min, max, borderCol, 0.0f, 0, thickness);
+}
+
+float computeWidestExportLabel(bool supportsVideo, float scale, float ctrlH) {
+    float widestLabel = 0.0f;
+    for (char const* key :
+         {"playback.refactorEditor.export.format",
+          "playback.refactorEditor.export.videoCodec",
+          "playback.refactorEditor.export.encoder",
+          "playback.refactorEditor.export.quality",
+          "playback.refactorEditor.export.resolution",
+          "playback.refactorEditor.export.frameRate",
+          "playback.refactorEditor.export.ssaa",
+          "playback.refactorEditor.export.name",
+          "playback.refactorEditor.export.folder",
+          "playback.refactorEditor.export.startTick",
+          "playback.refactorEditor.export.endTick",
+          "playback.refactorEditor.export.presetBuiltInLabel",
+          "playback.refactorEditor.export.audioCodec",
+          "playback.refactorEditor.export.audioBitrate",
+          "playback.refactorEditor.export.audioChannels"}) {
+        widestLabel = std::max(widestLabel, ImGui::CalcTextSize(export_page_detail::trKey(key).c_str()).x);
+    }
+    if (supportsVideo) {
+        widestLabel = std::max(
+            widestLabel,
+            ImGui::CalcTextSize("playback.refactorEditor.export.format"_tr().c_str()).x + 4.0f * scale + ctrlH
+        );
+    }
+    return widestLabel;
+}
+
+} // namespace
+
+namespace export_page_detail {
+
+bool gSupportsVideoExport = true;
+bool gSupportsSolidSky    = false;
+
+void setSupportsVideoExport(bool supported) noexcept { gSupportsVideoExport = supported; }
+
+bool supportsVideoExport() noexcept { return gSupportsVideoExport; }
+
+void setSupportsSolidSky(bool supported) noexcept { gSupportsSolidSky = supported; }
+
+bool supportsSolidSky() noexcept { return gSupportsSolidSky; }
+
+std::vector<ex::ExportPreset> pngSequenceBuiltInPresets();
 
 // Keys from the exporting layer are either full or relative to the export section.
 std::string trKey(char const* key) {
     if (!key || *key == '\0') return {};
     std::string full = key;
     if (!full.starts_with("playback.")) full = kExportLangPrefix + full;
-    return std::string(ll::i18n::getInstance().get(full, {}));
+    auto text = playback::i18n::lookup(full);
+    if (text != full) return text;
+    // Older language packs may lack the capture-specific readiness messages.
+    bool const zh = playback::i18n::Catalog::instance().activeLocale().starts_with("zh");
+    if (full == "playback.refactorEditor.export.captureUnavailable") {
+        return zh ? "导出时钟或画面采集尚未就绪。" : "The export clock or frame capture is not ready.";
+    }
+    if (full == "playback.refactorEditor.export.gameAudioUnavailable") {
+        return zh ? "无法采集游戏音频。请关闭游戏音频开关后再导出。"
+                  : "Game audio capture is unavailable. Turn off game audio to export.";
+    }
+    if (full == "playback.refactorEditor.export.gameAudioUnavailableShort") {
+        return zh ? "游戏音频不可用" : "Game audio unavailable";
+    }
+    return text;
 }
 
 std::string pathUtf8(std::filesystem::path const& path) {
     auto const u8 = path.u8string();
     return {reinterpret_cast<char const*>(u8.data()), u8.size()};
-}
-
-float controlHeight() { return std::round(28.0f * metrics::scale()); }
-
-std::chrono::year_month_day today() {
-    std::time_t const now = std::time(nullptr);
-    std::tm           local{};
-    localtime_s(&local, &now);
-    return std::chrono::year_month_day{
-        std::chrono::year{local.tm_year + 1900},
-        std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)},
-        std::chrono::day{static_cast<unsigned>(local.tm_mday)}
-    };
 }
 
 std::string containerLabel(ex::ExportContainer container) {
@@ -149,65 +270,27 @@ std::string containerLabel(ex::ExportContainer container) {
     }
 }
 
-std::string backendLabel(ex::ExportEncoderBackend backend) {
-    switch (backend) {
-    case ex::ExportEncoderBackend::Auto:
-        return "playback.refactorEditor.export.backendAuto"_tr();
-    case ex::ExportEncoderBackend::Software:
-        return trKey(ex::summarySoftwareLangKey());
-    case ex::ExportEncoderBackend::Nvenc:
-        return "NVENC";
-    case ex::ExportEncoderBackend::Amf:
-        return "AMF";
-    case ex::ExportEncoderBackend::Qsv:
-        return "Quick Sync";
-    case ex::ExportEncoderBackend::MediaFoundation:
-    default:
-        return "Media Foundation";
-    }
+// "×" when the font has it, otherwise a plain "x".
+char const* timesSign() { return ImGui::GetFont()->IsGlyphInFont(0x00D7) ? "×" : "x"; }
+
+void pushButtonColors(bool active) {
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? theme::kButtonPrimary : theme::kButtonSubtle);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? theme::kButtonPrimaryHover : theme::kButtonSubtleHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? theme::kButtonPrimaryActive : theme::kButtonSubtleActive);
+    ImGui::PushStyleColor(ImGuiCol_Text, active ? theme::kButtonPrimaryText : theme::kText);
 }
 
-std::string shortDuration(double seconds) {
-    if (seconds < 60.0) {
-        return "playback.refactorEditor.export.durationSecondsShort"_tr(
-            std::max(1, static_cast<int>(std::ceil(seconds)))
-        );
-    }
-    return "playback.refactorEditor.export.durationMinutesShort"_tr(
-        std::max(1, static_cast<int>(std::lround(seconds / 60.0)))
-    );
-}
-
-// The short encoder name for the quality line: the hardware family, or the FFmpeg encoder without "lib".
-std::string encoderShortName(std::string const& encoderName) {
-    auto const backend = ex::backendOfEncoder(encoderName);
-    if (backend != ex::ExportEncoderBackend::Software && backend != ex::ExportEncoderBackend::Auto) {
-        return backendLabel(backend);
-    }
-    return encoderName.starts_with("lib") ? encoderName.substr(3) : encoderName;
-}
-
-// Window-local x of the current row's control column.
-float gControlX = 0.0f;
-
-// Window-local x where the current row starts.
-float gRowStartX = 0.0f;
-
-constexpr float kMinLabelColumn  = 56.0f;
-constexpr float kMinControlWidth = 120.0f;
-constexpr float kSegmentPad      = 8.0f;
-constexpr float kCompactSegmentPad = 4.0f;
-
-auto& getLogger() { return playback::Playback::getInstance().getSelf().getLogger(); }
-
-[[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
-    return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
-}
+void setLabelWidth(float width) { gLabelWidth = width; }
 
 float labelColumn(float avail) { return rowLayoutFor(avail).labelWidth; }
 
 // Narrow panels put the label above the control instead.
 bool rowStacks(float avail) { return rowLayoutFor(avail).stacked; }
+
+void setControlRow(float startX, float controlX) {
+    gRowStartX = startX;
+    gControlX  = controlX;
+}
 
 // Moves a line below the control, such as a hint, into the control column.
 void alignControl() {
@@ -235,20 +318,13 @@ void rowLabel(char const* label) {
     ImGui::SetNextItemWidth(-FLT_MIN);
 }
 
-void pushButtonColors(bool active) {
-    ImGui::PushStyleColor(ImGuiCol_Button, active ? theme::kAccent : theme::kButtonSubtle);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? theme::kAccentHover : theme::kButtonSubtleHover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? theme::kAccent : theme::kButtonSubtleActive);
-    ImGui::PushStyleColor(ImGuiCol_Text, active ? theme::kIconHighlight : theme::kText);
-}
-
 // Equal segments that stack when a label would not fit. A non-null reason grays that segment and becomes its tooltip.
 bool segmented(
     char const*                  id,
     std::span<std::string const> labels,
     int&                         index,
     std::span<char const* const> reasons,
-    std::span<std::string const> shortLabels = {}
+    std::span<std::string const> shortLabels
 ) {
     float const        gap   = 2.0f * metrics::scale();
     auto const         count = static_cast<int>(labels.size());
@@ -291,7 +367,8 @@ bool segmented(
     if (static std::unordered_set<std::string> logged; logged.insert(id).second) {
         float need = gap * static_cast<float>(count - 1);
         for (float const w : textWidths) need += w + kSegmentPad;
-        getLogger().debug(
+        playback::log::debug(
+            game::activeContext(),
             "Export page segments {}: available {:.1f}px, labels need {:.1f}px with {:.0f}px padding, {}",
             id,
             availW,
@@ -315,7 +392,8 @@ bool segmented(
         pushButtonColors(i == index);
         ImGui::BeginDisabled(reason != nullptr);
         float const width = stack ? -FLT_MIN : widths[static_cast<std::size_t>(i)];
-        if (ImGui::Button(shown[static_cast<std::size_t>(i)].c_str(), {width, controlHeight()}) && i != index) {
+        float const btnH  = gCompactControlHeight > 0.0f ? gCompactControlHeight : metrics::control();
+        if (ImGui::Button(shown[static_cast<std::size_t>(i)].c_str(), {width, btnH}) && i != index) {
             index   = i;
             changed = true;
         }
@@ -335,149 +413,11 @@ bool segmented(
     return changed;
 }
 
-template <class T, class LabelFn, class ReasonFn>
-bool reasonCombo(char const* id, std::span<T const> values, T& current, LabelFn&& label, ReasonFn&& reason) {
-    bool              changed = false;
-    std::string const preview = label(current);
-    if (widgets::beginCombo(id, preview.c_str())) {
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            T const           value = values[i];
-            char const* const why   = reason(value);
-            ImGui::PushID(static_cast<int>(i));
-            ImGui::BeginDisabled(why != nullptr);
-            if (ImGui::Selectable(label(value).c_str(), value == current) && value != current) {
-                current = value;
-                changed = true;
-            }
-            ImGui::EndDisabled();
-            if (why) widgets::itemTooltip(trKey(why).c_str());
-            ImGui::PopID();
-        }
-        widgets::endCombo();
-    }
-    return changed;
-}
-
-bool clampedIntInput(char const* id, uint32_t& value, int minimum, int maximum) {
-    int current = static_cast<int>(value);
-    if (!ImGui::InputInt(id, &current, 0, 0)) return false;
-    value = static_cast<uint32_t>(std::clamp(current, minimum, maximum));
-    return true;
-}
-
-std::string batchName(std::string const& desired, std::unordered_set<std::string>& used) {
-    std::string const base      = ex::sanitizeFileName(desired);
-    std::string       candidate = base;
-    for (int n = 2; !used.insert(candidate).second; ++n) candidate = base + " (" + std::to_string(n) + ")";
-    return candidate;
-}
-
-void drawRangeMark() {
-    float const  scale = metrics::scale();
-    ImVec2 const pos   = ImGui::GetCursorScreenPos();
-    float const  lineH = ImGui::GetTextLineHeight();
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        {pos.x, pos.y + 3.0f * scale},
-        {pos.x + 3.0f * scale, pos.y + lineH - 3.0f * scale},
-        kRangeGold,
-        1.5f * scale
-    );
-    ImGui::SetCursorScreenPos({pos.x + 9.0f * scale, pos.y});
-}
-
-// Slim bar showing the chosen range against the whole replay, with the playhead marked.
-// Returns the tick to seek to when a click or drag ends; `dragTick` follows the mouse while scrubbing.
-std::optional<int> rangePreview(int start, int end, int current, int total, float width, int& dragTick) {
-    float const  h       = 6.0f * metrics::scale();
-    float const  w       = std::max(1.0f, width);
-    float const  slotH   = ImGui::GetFrameHeight();
-    ImVec2 const slot    = ImGui::GetCursorScreenPos();
-    bool const   pressed = ImGui::InvisibleButton("##export-range-bar", {w, slotH});
-    bool const   hovered = ImGui::IsItemHovered();
-    bool const   active  = ImGui::IsItemActive();
-    if (hovered && total > 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    widgets::itemTooltip("playback.refactorEditor.export.rangePreviewHint"_tr().c_str());
-
-    ImVec2 const min{slot.x, slot.y + (slotH - h) * 0.5f};
-    auto*        drawList = ImGui::GetWindowDrawList();
-    drawList->AddRectFilled(min, {min.x + w, min.y + h}, theme::kInputBg, h * 0.5f);
-    if (total <= 0) {
-        dragTick = -1;
-        return std::nullopt;
-    }
-
-    auto const tickFromMouse = [&]() {
-        float const t = std::clamp((ImGui::GetMousePos().x - min.x) / w, 0.0f, 1.0f);
-        return std::clamp(static_cast<int>(std::lround(t * static_cast<float>(total))), 0, total);
-    };
-
-    std::optional<int> committedTick;
-    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) dragTick = tickFromMouse();
-    if (ImGui::IsItemDeactivated()) {
-        if (dragTick >= 0 && !ImGui::IsKeyPressed(ImGuiKey_Escape, false)) committedTick = dragTick;
-        dragTick = -1;
-    } else if (pressed && dragTick < 0 && !ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        committedTick = tickFromMouse();
-    } else if (!active && dragTick >= 0) {
-        dragTick = -1;
-    }
-
-    auto const at = [&](int tick) {
-        return min.x + w * static_cast<float>(std::clamp(tick, 0, total)) / static_cast<float>(total);
-    };
-    if (end > start) drawList->AddRectFilled({at(start), min.y}, {at(end), min.y + h}, kRangeGold, h * 0.5f);
-    float const px = at(dragTick >= 0 ? dragTick : current);
-    drawList->AddLine({px, min.y - 2.0f}, {px, min.y + h + 2.0f}, theme::kPlayhead, 2.0f);
-    return committedTick;
-}
-
-// "×" when the font has it, otherwise a plain "x".
-char const* timesSign() { return ImGui::GetFont()->IsGlyphInFont(0x00D7) ? "×" : "x"; }
-
-// "1920×1080 · 60 FPS · H.264", the dim line next to a user preset's name.
-std::string presetSummary(ex::ExportPreset const& preset) {
-    int64_t const     den = std::max<int64_t>(1, preset.frameRate.denominator);
-    long long const   fps = std::llround(static_cast<double>(preset.frameRate.numerator) / static_cast<double>(den));
-    std::string const res = std::to_string(preset.resolutionX) + timesSign() + std::to_string(preset.resolutionY);
-    return res + " · " + std::to_string(fps) + " FPS · " + std::string(ex::codecDisplayName(preset.videoCodec));
-}
-
-// 取消 and a primary button, right-aligned and stacked full width when they don't fit.
-// Returns 1 for the primary button, -1 for 取消, 0 otherwise. `danger` draws the primary as red text.
-int dialogButtons(
-    std::string const& cancel,
-    std::string const& primary,
-    bool               primaryEnabled,
-    char const*        disabledReason,
-    bool               danger
-) {
-    float const scale    = metrics::scale();
-    float const h        = controlHeight();
-    float const gap      = 6.0f * scale;
-    float const pad      = 14.0f * scale;
-    float const cancelW  = ImGui::CalcTextSize(cancel.c_str()).x + pad * 2.0f;
-    float const primaryW = ImGui::CalcTextSize(primary.c_str()).x + pad * 2.0f;
-    float const avail    = ImGui::GetContentRegionAvail().x;
-    bool const  stack    = cancelW + gap + primaryW > avail;
-    if (!stack) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - cancelW - gap - primaryW);
-    int result = 0;
-    pushButtonColors(false);
-    if (ImGui::Button(cancel.c_str(), {stack ? -FLT_MIN : cancelW, h})) result = -1;
-    ImGui::PopStyleColor(4);
-    if (!stack) ImGui::SameLine(0.0f, gap);
-    pushButtonColors(!danger);
-    if (danger) ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
-    ImGui::BeginDisabled(!primaryEnabled);
-    if (ImGui::Button(primary.c_str(), {stack ? -FLT_MIN : primaryW, h})) result = 1;
-    ImGui::EndDisabled();
-    ImGui::PopStyleColor(danger ? 5 : 4);
-    if (!primaryEnabled && disabledReason) widgets::itemTooltip(trKey(disabledReason).c_str());
-    return result;
-}
-
-} // namespace
+} // namespace export_page_detail
 
 void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick) {
+    bool const supportsVideo = ffmpegAvailable && playback::ui::traits().supportsVideoEncoding;
+    export_page_detail::setSupportsVideoExport(supportsVideo);
     ensureInitialized();
     totalTicks = std::max(0, totalTicks);
     bool const hasSceneRange =
@@ -488,7 +428,7 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
     mState.singleClipId.clear();
     mState.selectedSceneIds.clear();
     mRangeOpen = true;
-    if (!ffmpegAvailable && mState.settings.container != ex::ExportContainer::PngSequence) {
+    if (!supportsVideo && mState.settings.container != ex::ExportContainer::PngSequence) {
         mState.settings.container = ex::ExportContainer::PngSequence;
         settingsChanged();
     }
@@ -497,15 +437,49 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
 
 void ExportPage::ensureInitialized() {
     if (mInitialized) return;
-    mInitialized      = true;
-    mCaps             = ex::detectedEncoderCapabilities();
-    auto changes      = ex::initializeExportPage(mState, mCaps);
-    mCustomResolution = false;
-    if (changes.empty()) {
-        mState.normalizeNote.clear();
+    mInitialized = true;
+    if (auto const paths = game::system::storagePaths(game::activeContext()); game::isOk(paths)) {
+        ex::applyDefaultOutputDirectory(mState.settings, core::util::utf8ToPath(std::get<game::StoragePaths>(paths).exports));
+    }
+    bool const supportsVideo =
+        export_page_detail::supportsVideoExport() && playback::ui::traits().supportsVideoEncoding;
+    if (supportsVideo) {
+        mCaps             = ex::detectedEncoderCapabilities();
+        auto changes      = ex::initializeExportPage(mState, mCaps);
+        mCustomResolution = false;
+        if (changes.empty()) {
+            mState.normalizeNote.clear();
+            return;
+        }
+        mState.normalizeNote.show(std::move(changes), mState.settings);
         return;
     }
-    mState.normalizeNote.show(std::move(changes), mState.settings);
+    mCaps.reset();
+    auto const pngPresets    = export_page_detail::pngSequenceBuiltInPresets();
+    auto const nativeIt      = std::find_if(pngPresets.begin(), pngPresets.end(), [](ex::ExportPreset const& preset) {
+        return preset.id == "builtin.png-native";
+    });
+    bool const nativeSurface = playback::ui::traits().exportsAtNativeSurfaceSize;
+    if (nativeSurface && nativeIt != pngPresets.end()) {
+        selectPreset(*nativeIt);
+    } else if (!pngPresets.empty()) {
+        selectPreset(pngPresets.front());
+    } else {
+        mState.settings.container = ex::ExportContainer::PngSequence;
+        settingsChanged();
+    }
+    ex::ensureExportResolution(mState.settings);
+    mState.normalizeNote.clear();
+}
+
+void ExportPage::drainPendingFolderPick() {
+    std::optional<std::filesystem::path> picked;
+    {
+        std::lock_guard lock(mPendingFolderPick->mutex);
+        picked = std::move(mPendingFolderPick->path);
+        mPendingFolderPick->path.reset();
+    }
+    if (picked) mState.settings.outputDirectory = std::move(*picked);
 }
 
 void ExportPage::presetSingleClip(std::string const& clipId) {
@@ -537,13 +511,29 @@ void ExportPage::settingsChanged() {
     mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
-void ExportPage::updateReadiness(PanelContext const& ctx) {
+void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
     if (!state.project) return;
-    auto const& project = *state.project;
-    auto&       s       = mState.settings;
-    mCaps               = ex::detectedEncoderCapabilities();
+    auto const& project       = *state.project;
+    auto&       s             = mState.settings;
+    auto const  traits        = playback::ui::traits();
+    bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    export_page_detail::setSupportsVideoExport(supportsVideo);
+    export_page_detail::setSupportsSolidSky(state.capabilities.supportsSolidSky);
+    if (supportsVideo) {
+        mCaps = ex::detectedEncoderCapabilities();
+    } else {
+        mCaps.reset();
+    }
     ensureInitialized();
+    drainPendingFolderPick();
+    if (!supportsVideo && s.container != ex::ExportContainer::PngSequence) {
+        s.container = ex::ExportContainer::PngSequence;
+        settingsChanged();
+    }
+    if (!traits.supportsExternalAudio && s.externalAudio) {
+        s.externalAudio = false;
+    }
 
     // Keep the choices in line with the project as it is now.
     auto const  orderedClips = state::editing::ClipOps::collectAllClipsWithCamera(project);
@@ -562,19 +552,21 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
         mState.singleClipId = orderedClips.front().clip->id;
     }
     int const  totalTicks = std::max(0, state.totalTicks);
-    int const  inTick     = ctx.commands.exportStartTick();
-    int const  outTick    = ctx.commands.exportEndTick();
+    int const  inTick     = ctx.ui.exportUi.startTick.value_or(-1);
+    int const  outTick    = ctx.ui.exportUi.endTick.value_or(-1);
     bool const hasRange   = inTick >= 0 && outTick > inTick && outTick <= totalTicks;
     s.startTick           = hasRange ? inTick : 0;
     s.endTick             = hasRange ? outTick : totalTicks;
     s.frameRate           = {fps(), 1};
     s.videoCrf.reset();
-    if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
+    // 0×0 is the surface size here, and supersampleFits treats 0 as "does not fit", so keep SSAA at 1.
+    if (traits.exportsAtNativeSurfaceSize) s.ssaa = 1;
+    else if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
     mState.normalizeNote.track(s);
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
     bool const fixedTimelapseActive = s.timelapse && !timelapseTrackActive;
-    bool const hasExternalTracks    = !project.audioTracks.empty();
+    bool const hasExternalTracks    = audio::external::hasPlayableExternalAudio(project.audioTracks);
 
     // Default file name: world, date and the scene being exported.
     {
@@ -688,10 +680,13 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
         return a.sceneId == b.sceneId && a.settings == b.settings;
     });
     if (!sameProject || !sameJobs) {
-        mCompiledProject = state.project;
-        mCompiledJobs    = mJobs;
-        mFrameCount      = 0;
-        mTimelineValid   = !mJobs.empty();
+        mCompiledProject    = state.project;
+        mCompiledJobs       = mJobs;
+        mFrameCount         = 0;
+        mTimelineValid      = !mJobs.empty();
+        mPreflight          = ExportRangePreflight{};
+        mPreflight.jobCount = static_cast<int>(mJobs.size());
+        bool firstPlan      = true;
         for (auto const& job : mJobs) {
             auto const* scene    = state::editing::ClipOps::findScene(project, job.sceneId);
             auto const  compiled = scene ? ex::ExportPlanCompiler::compile(
@@ -700,29 +695,60 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
                                           )
                                          : ex::ExportPlanCompiler::compile(job.settings, project);
             if (!compiled) {
-                mTimelineValid = false;
+                mTimelineValid   = false;
+                mPreflight.valid = false;
                 break;
             }
-            mFrameCount += compiled.plan->frameCount;
+            mFrameCount   += compiled.plan->frameCount;
+            auto const& p  = *compiled.plan;
+            if (firstPlan) {
+                mPreflight.requestedStartTick = p.requestedStartTick;
+                mPreflight.requestedEndTick   = p.requestedEndTick;
+                mPreflight.effectiveStartTick = p.effectiveStartTick;
+                mPreflight.effectiveEndTick   = p.effectiveEndTick;
+                mPreflight.leadingGapTicks    = p.leadingGapTicks;
+                mPreflight.trailingGapTicks   = p.trailingGapTicks;
+                mPreflight.interiorGapTicks   = p.interiorGapTicks;
+                firstPlan                     = false;
+            } else {
+                mPreflight.requestedStartTick  = std::min(mPreflight.requestedStartTick, p.requestedStartTick);
+                mPreflight.requestedEndTick    = std::max(mPreflight.requestedEndTick, p.requestedEndTick);
+                mPreflight.effectiveStartTick  = std::min(mPreflight.effectiveStartTick, p.effectiveStartTick);
+                mPreflight.effectiveEndTick    = std::max(mPreflight.effectiveEndTick, p.effectiveEndTick);
+                mPreflight.leadingGapTicks    += p.leadingGapTicks;
+                mPreflight.trailingGapTicks   += p.trailingGapTicks;
+                mPreflight.interiorGapTicks   += p.interiorGapTicks;
+            }
         }
+        mPreflight.valid = mTimelineValid && !firstPlan;
     }
 
-    mReadiness = ex::exportReadiness(
+    bool const        isPngOnly            = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
+    std::string const softwareSummaryLabel = isPngOnly
+                                               ? std::string{}
+                                               : (mCaps ? export_page_detail::trKey(ex::summarySoftwareLangKey())
+                                                        : "playback.refactorEditor.export.encoderDetectingShort"_tr());
+    mReadiness                             = ex::exportReadiness(
         base,
         mCaps,
-        hasExternalTracks,
-        mCaps ? trKey(ex::summarySoftwareLangKey()) : "playback.refactorEditor.export.encoderDetectingShort"_tr(),
-        ex::queryTransparentBackground(base)
+        hasExternalTracks && traits.supportsExternalAudio,
+        softwareSummaryLabel,
+        ex::queryTransparentBackground(base, state.capabilities.supportsSolidSky),
+        {.exportAvailable           = state.capabilities.videoExport,
+                                     .gameAudioCaptureAvailable = traits.supportsGameAudioCapture}
     );
     if (mReadiness.ready) {
-        bool const formatAvailable =
-            s.container == ex::ExportContainer::PngSequence || state.capabilities.ffmpegVideoExport;
-        bool const validCapture = s.resolutionX >= kMinExportDimension && s.resolutionY >= kMinExportDimension
-                               && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)
-                               && s.warmupFrames <= static_cast<uint32_t>(kMaxWarmupFrames)
-                               && s.extraRenders <= ex::MaxExportExtraRenders;
+        bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
+        bool const nativeSize =
+            traits.exportsAtNativeSurfaceSize && s.resolutionX == 0 && s.resolutionY == 0 && s.ssaa == 1;
+        bool const validCapture = nativeSize
+                               || ((s.resolutionX >= export_page_detail::kMinExportDimension
+                                    && s.resolutionY >= export_page_detail::kMinExportDimension
+                                    && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa))
+                                   && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
+                                   && s.extraRenders <= ex::MaxExportExtraRenders);
         char const* problem = nullptr;
-        if (!state.capabilities.videoExport || !formatAvailable) {
+        if (!formatAvailable) {
             problem = "playback.refactorEditor.export.ffmpegUnavailable";
         } else if (!mTimelineValid) {
             problem = "playback.refactorEditor.export.invalidTimeline";
@@ -738,11 +764,15 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
     }
 }
 
-void ExportPage::draw(PanelContext const& ctx) {
+std::optional<int> ExportPage::adjustClipTargetTick() const noexcept {
+    if (!mPreflight.valid || !mPreflight.hasGap()) return std::nullopt;
+    if (mPreflight.leadingGapTicks > 0) return static_cast<int>(mPreflight.effectiveStartTick);
+    if (mPreflight.trailingGapTicks > 0) return static_cast<int>(mPreflight.effectiveEndTick);
+    return static_cast<int>(mPreflight.effectiveStartTick);
+}
+
+void ExportPage::handleResumeAndScroll(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
-    if (!state.project) return;
-    auto const& project = *state.project;
-    auto&       s       = mState.settings;
     // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
     // restore the cards' scroll and drop the note about the last change.
     bool const exportActive = ex::isExportActive(state.exportStatus.state);
@@ -759,58 +789,21 @@ void ExportPage::draw(PanelContext const& ctx) {
             bool const restoring = mCardsScroll.arm();
             mLogScrollRestore    = mResume.afterExport && restoring;
             if (mResume.afterExport && !restoring) {
-                getLogger().info("Export page cards scroll after the export: nothing to restore");
+                playback::log::info(game::activeContext(), "Export page cards scroll after the export: nothing to restore");
             }
         }
     }
     updateReadiness(ctx);
+}
 
-    // Layout: the cards scroll, the footer stays pinned under them.
-    float const scale = metrics::scale();
-    ImGui::PushStyleVar(
-        ImGuiStyleVar_FramePadding,
-        {6.0f * scale, std::max(0.0f, (controlHeight() - ImGui::GetFontSize()) * 0.5f)}
-    );
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
-    gLabelWidth = 0.0f;
-    for (char const* key :
-         {"playback.refactorEditor.export.format",
-          "playback.refactorEditor.export.videoCodec",
-          "playback.refactorEditor.export.encoder",
-          "playback.refactorEditor.export.quality",
-          "playback.refactorEditor.export.resolution",
-          "playback.refactorEditor.export.frameRate",
-          "playback.refactorEditor.export.ssaa",
-          "playback.refactorEditor.export.name",
-          "playback.refactorEditor.export.folder",
-          "playback.refactorEditor.export.startTick",
-          "playback.refactorEditor.export.endTick",
-          "playback.refactorEditor.export.presetBuiltInLabel",
-          "playback.refactorEditor.export.audioCodec",
-          "playback.refactorEditor.export.audioBitrate",
-          "playback.refactorEditor.export.audioChannels"}) {
-        gLabelWidth = std::max(gLabelWidth, ImGui::CalcTextSize(trKey(key).c_str()).x);
-    }
-    // The format label carries the "?" button.
-    gLabelWidth = std::max(
-        gLabelWidth,
-        ImGui::CalcTextSize("playback.refactorEditor.export.format"_tr().c_str()).x + 4.0f * scale + controlHeight()
-    );
-
-    float const panelLeft = ImGui::GetWindowPos().x - metrics::rail();
-    float const footerH   = mFooterHeight > 0.0f ? mFooterHeight : 110.0f * scale;
-    float const cardsH    = std::max(80.0f * scale, ImGui::GetContentRegionAvail().y - footerH);
-    // The footer stays put, so the inspector body never scrolls on this page. The cards area takes the wheel itself:
-    // the cards are child windows of their own and the wheel has to reach it from any of them.
-    ImGui::SetScrollY(0.0f);
-    ImGui::BeginChild("##ExportCards", {0.0f, cardsH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
+void ExportPage::handleCardsScroll(EditorFrameContext const& ctx, float scale) {
     if (auto const target = mCardsScroll.frame(ImGui::GetScrollY(), ImGui::GetScrollMaxY())) {
         ImGui::SetScrollY(*target);
     }
     if (auto const outcome = std::exchange(mCardsScroll.outcome, std::nullopt); outcome && mLogScrollRestore) {
         mLogScrollRestore = false;
-        getLogger().info(
+        playback::log::info(
+            game::activeContext(),
             "Export page cards scroll after the export: {} {:.0f}px, now {:.0f}px of {:.0f}px ({} tries, {} short "
             "frames)",
             outcome->restored ? "restored" : "gave up on",
@@ -821,6 +814,87 @@ void ExportPage::draw(PanelContext const& ctx) {
             outcome->waited
         );
     }
+    if (float const wheel = ImGui::GetIO().MouseWheel;
+        wheel != 0.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        float const step       = std::min(ImGui::GetFontSize() * 5.0f, ImGui::GetWindowHeight() * 0.67f);
+        float const nextScroll = std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY());
+        mCardsScroll.setUserScroll(nextScroll);
+        ImGui::SetScrollY(nextScroll);
+    }
+    // A finger drag is a left-button drag, which NoScrollWithMouse ignores. A desktop mouse keeps the wheel only.
+    // Sample item-active on the press frame: ImGui later sets ActiveId to the window MoveId even for NoMove windows,
+    // so a live IsAnyItemActive() stays true for a blank-space drag and the scroll never engages.
+    ImGuiIO const& io    = ImGui::GetIO();
+    bool const touchDown = io.MouseSource == ImGuiMouseSource_TouchScreen && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (touchDown && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        bool const blankHere = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::IsAnyItemActive();
+        mCardsPressOnItem    = !blankHere;
+    }
+    if (touchDown && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        float const delta = mCardsDragScroll.update(true, ImGui::GetMousePos().y, mCardsPressOnItem, scale);
+        if (delta != 0.0f) {
+            float const nextScroll = std::clamp(ImGui::GetScrollY() - delta, 0.0f, ImGui::GetScrollMaxY());
+            mCardsScroll.setUserScroll(nextScroll);
+            ImGui::SetScrollY(nextScroll);
+        }
+    } else {
+        if (!touchDown) mCardsPressOnItem = false;
+        (void)mCardsDragScroll.update(false, 0.0f, false, scale);
+    }
+    // Two fingers pan by the gesture delta when their centre is inside this cards area.
+    if (ctx.gesture.twoFingerPanActive) {
+        ImVec2 const center{ctx.gesture.pinchCenterX, ctx.gesture.pinchCenterY};
+        ImVec2 const areaMin = ImGui::GetWindowPos();
+        ImVec2 const areaMax{areaMin.x + ImGui::GetWindowSize().x, areaMin.y + ImGui::GetWindowSize().y};
+        if (center.x >= areaMin.x && center.x < areaMax.x && center.y >= areaMin.y && center.y < areaMax.y) {
+            float const nextScroll =
+                std::clamp(ImGui::GetScrollY() - ctx.gesture.panDeltaY, 0.0f, ImGui::GetScrollMaxY());
+            mCardsScroll.setUserScroll(nextScroll);
+            ImGui::SetScrollY(nextScroll);
+        }
+    }
+}
+
+void ExportPage::triggerStartExport(EditorFrameContext const& ctx) {
+    auto const& status = ctx.state.exportStatus;
+    mCardsScroll.hold();
+    mResume.startExport(static_cast<int>(status.state), std::filesystem::hash_value(status.outputPath));
+    mState.normalizeNote.clear();
+    auto jobs = mJobs;
+    for (auto& job : jobs) {
+        job.settings.outputName =
+            ex::uniqueOutputName(job.settings.outputDirectory, job.settings.outputName, job.settings.container);
+    }
+    playback::state::EditorAction action{playback::state::EditorActionType::StartExport};
+    action.exportJobs = std::move(jobs);
+    ctx.submitAction(std::move(action));
+}
+
+void ExportPage::draw(EditorFrameContext const& ctx) {
+    auto const& state = ctx.state;
+    if (!state.project) return;
+    handleResumeAndScroll(ctx);
+
+    // Layout: the cards scroll, the footer stays pinned under them.
+    float const scale = metrics::scale();
+    float const ctrlH = metrics::control();
+    ImGui::PushStyleVar(
+        ImGuiStyleVar_FramePadding,
+        {6.0f * scale, std::max(0.0f, (ctrlH - ImGui::GetFontSize()) * 0.5f)}
+    );
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+    bool const supportsVideo =
+        state.capabilities.ffmpegVideoExport && playback::ui::traits().supportsVideoEncoding;
+    export_page_detail::setLabelWidth(computeWidestExportLabel(supportsVideo, scale, ctrlH));
+
+    float const panelLeft = ImGui::GetWindowPos().x - metrics::rail();
+    float const footerH   = mFooterHeight > 0.0f ? mFooterHeight : 110.0f * scale;
+    float const cardsH    = std::max(80.0f * scale, ImGui::GetContentRegionAvail().y - footerH);
+    // The footer stays put, so the inspector body never scrolls on this page. The cards area takes the wheel itself:
+    // the cards are child windows of their own and the wheel has to reach it from any of them.
+    ImGui::SetScrollY(0.0f);
+    ImGui::BeginChild("##ExportCards", {0.0f, cardsH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector("playback.refactorEditor.inspector.export"_tr(), mReadiness.summary, headerOpts);
     drawPresetsCard();
@@ -831,1089 +905,55 @@ void ExportPage::draw(PanelContext const& ctx) {
     drawOutputCard();
     drawAdvancedCard(ctx);
     drawPresetPopups();
-    if (float const wheel = ImGui::GetIO().MouseWheel;
-        wheel != 0.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-        float const step = std::min(ImGui::GetFontSize() * 5.0f, ImGui::GetWindowHeight() * 0.67f);
-        mCardsScroll.cancel();
-        ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY()));
-    }
+    handleCardsScroll(ctx, scale);
     ImGui::EndChild();
 
     float const footerTop = ImGui::GetCursorPosY();
     drawFooter(ctx);
     mFooterHeight = ImGui::GetCursorPosY() - footerTop;
-    drawFormatTable(mInspectorLeft > 0.0f ? mInspectorLeft : panelLeft);
+    if (supportsVideo) {
+        drawFormatTable(mInspectorLeft > 0.0f ? mInspectorLeft : panelLeft);
+    }
     ImGui::PopStyleVar(3);
 }
 
-void ExportPage::selectPreset(ex::ExportPreset const& preset) {
-    ex::ExportPreset const copy    = preset;
-    auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
-    mCustomResolution              = false;
-    if (changes.empty()) {
-        mState.normalizeNote.clear();
-        return;
-    }
-    mState.normalizeNote.show(std::move(changes), mState.settings);
-}
-
-void ExportPage::openPresetDialog(PresetDialog dialog, std::string targetId, std::string const& name) {
-    std::size_t length = std::min(name.size(), mPresetNameBuffer.size() - 1);
-    // Never cut a UTF-8 sequence in half.
-    while (length > 0 && length < name.size() && (static_cast<unsigned char>(name[length]) & 0xc0) == 0x80) --length;
-    std::fill(mPresetNameBuffer.begin(), mPresetNameBuffer.end(), '\0');
-    std::copy_n(name.data(), length, mPresetNameBuffer.data());
-    mPresetDialog        = dialog;
-    mPresetTargetId      = std::move(targetId);
-    mPresetDialogPending = true;
-    mFormatTableOpen     = false;
-}
-
-void ExportPage::savePresetStore() {
-    bool                  saved = false;
-    std::filesystem::path path;
-    ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
-        path = store.path();
-        try {
-            saved = store.save();
-        } catch (std::exception const&) {
-            saved = false;
-        }
-    });
-    mPresetStoreError = saved ? std::string{} : "playback.refactorEditor.export.presetSaveFailed"_tr(pathUtf8(path));
-}
-
-void ExportPage::drawPresetsCard() {
-    float const         scale  = metrics::scale();
-    std::string const   title  = "playback.refactorEditor.export.cardPresets"_tr();
-    std::string const   action = "playback.refactorEditor.export.presetSaveAs"_tr();
-    CollapsibleCardSpec spec{"##export-presets", title.c_str()};
-    if (ex::presetModified(mState)) spec.badge = "playback.refactorEditor.export.presetModified"_tr();
-    spec.actionLabel       = action.c_str();
-    bool       saveClicked = false;
-    bool const open        = beginCollapsibleCard(spec, mPresetsOpen, &saveClicked);
-    if (saveClicked) {
-        std::string const defaultName = "playback.refactorEditor.export.presetDefaultName"_tr();
-        std::string const unique =
-            ex::withUserExportPresets([&](auto const& store) { return store.uniqueName(defaultName); });
-        openPresetDialog(PresetDialog::Save, {}, unique);
-    }
-    if (!open) return;
-
-    std::string const selectedId = mState.preset ? mState.preset->id : std::string{};
-    auto*             drawList   = ImGui::GetWindowDrawList();
-
-    // Built-ins: chips with a dim lock, wrapping like the scene chips.
-    // The chips use the whole card width so several fit on a line in a narrow inspector.
-    ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
-    {
-        constexpr float          chipPad = 4.0f;
-        float const              lockGap = metrics::iconTextGap();
-        float const              gap     = std::round(3.0f * scale);
-        float const              availW  = ImGui::GetContentRegionAvail().x;
-        float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
-        std::string const        locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
-        auto const&              presets = ex::builtInExportPresets();
-        std::vector<std::string> names;
-        std::vector<float>       widths;
-        for (auto const& preset : presets) {
-            names.push_back(trKey(preset.name.c_str()));
-            widths.push_back(
-                std::min(availW, chipPad * 2.0f + lockW + lockGap + ImGui::CalcTextSize(names.back().c_str()).x)
-            );
-        }
-        auto const lines = export_layout::flowLines(widths, gap, availW);
-        for (std::size_t i = 0; i < presets.size(); ++i) {
-            auto const&        preset = presets[i];
-            std::string const& name   = names[i];
-            float const        w      = widths[i];
-            if (i > 0 && lines[i] == lines[i - 1]) ImGui::SameLine(0.0f, gap);
-            ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {1.0f, 0.5f});
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {chipPad, ImGui::GetStyle().FramePadding.y});
-            bool const clicked = property::choiceChip((name + "##" + preset.id).c_str(), preset.id == selectedId, w);
-            ImGui::PopStyleVar(2);
-            ImVec2 const min = ImGui::GetItemRectMin();
-            ImVec2 const max = ImGui::GetItemRectMax();
-            drawList->AddText(
-                {min.x + chipPad, std::round((min.y + max.y - ImGui::GetFontSize()) * 0.5f)},
-                theme::kTextDim,
-                ICON_LOCK
-            );
-            widgets::itemTooltip(locked.c_str());
-            if (clicked) selectPreset(preset);
-        }
-    }
-
-    // The user's presets: a row each, with a ⋯ menu.
-    ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetMine"_tr().c_str());
-    auto const presets = ex::withUserExportPresets([](auto const& store) { return store.presets(); });
-    if (presets.empty()) drawWrappedHint("playback.refactorEditor.export.presetMineEmpty"_tr());
-    std::optional<ex::ExportPreset> picked;
-    float const                     rowH    = controlHeight();
-    float const                     btnW    = metrics::iconButton();
-    std::string const               moreTip = "playback.refactorEditor.export.presetMore"_tr();
-    for (auto const& preset : presets) {
-        ImGui::PushID(preset.id.c_str());
-        float const  rowW = ImGui::GetContentRegionAvail().x;
-        float const  selW = std::max(1.0f, rowW - btnW - 4.0f * scale);
-        ImVec2 const pos  = ImGui::GetCursorScreenPos();
-        float const  rowY = ImGui::GetCursorPosY();
-        if (ImGui::Selectable("##preset-row", preset.id == selectedId, ImGuiSelectableFlags_None, {selW, rowH})) {
-            picked = preset;
-        }
-        float const       textY    = std::round(pos.y + (rowH - ImGui::GetFontSize()) * 0.5f);
-        float const       nameW    = ImGui::CalcTextSize(preset.name.c_str()).x;
-        float const       summaryX = pos.x + 6.0f * scale + std::max(nameW + 14.0f * scale, 96.0f * scale);
-        std::string const summary  = presetSummary(preset);
-        std::string const shown    = ellipsizeEnd(summary, std::max(0.0f, pos.x + selW - 4.0f * scale - summaryX));
-        if (shown != summary) widgets::itemTooltip((preset.name + "\n" + summary).c_str());
-        drawList->PushClipRect(pos, {pos.x + selW - 4.0f * scale, pos.y + rowH}, true);
-        drawList->AddText({pos.x + 6.0f * scale, textY}, theme::kText, preset.name.c_str());
-        drawList->AddText({summaryX, textY}, theme::kTextDim, shown.c_str());
-        drawList->PopClipRect();
-        ImGui::SameLine(0.0f, 4.0f * scale);
-        ImGui::SetCursorPosY(rowY + std::max(0.0f, (rowH - btnW) * 0.5f));
-        if (widgets::iconToggle(
-                "##preset-more",
-                ICON_MORE,
-                moreTip.c_str(),
-                mPresetMenuVisible && mPresetTargetId == preset.id
-            )) {
-            mPresetTargetId    = preset.id;
-            mPresetMenuMin     = ImGui::GetItemRectMin();
-            mPresetMenuMax     = ImGui::GetItemRectMax();
-            mPresetMenuPending = true;
-            mFormatTableOpen   = false;
-        }
-        // Pad with an item: moving the cursor past the last item would extend the card without one.
-        float const rowEnd = rowY + rowH + ImGui::GetStyle().ItemSpacing.y;
-        if (ImGui::GetCursorPosY() < rowEnd) {
-            ImGui::Dummy({0.0f, std::max(0.0f, rowEnd - ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y)});
-        }
-        ImGui::PopID();
-    }
-    if (picked) selectPreset(*picked);
-
-    if (mState.preset && !ex::presetModified(mState)) {
-        for (char const* note : mState.preset->notes) drawWrappedHint(trKey(note));
-    }
-    if (!mPresetStoreError.empty()) drawWrappedHint(mPresetStoreError);
-    endCollapsibleCard();
-}
-
-void ExportPage::drawPresetPopups() {
-    float const       scale         = metrics::scale();
-    std::string const renameLabel   = "playback.refactorEditor.export.presetRename"_tr();
-    std::string const overwriteText = "playback.refactorEditor.export.presetOverwrite"_tr();
-    std::string const deleteLabel   = "playback.refactorEditor.export.presetDelete"_tr();
-    std::string const cancelLabel   = "playback.refactorEditor.export.presetCancel"_tr();
-
-    // The ⋯ menu opens under its button, right edges aligned.
-    float menuW = 0.0f;
-    for (auto const* label : {&renameLabel, &overwriteText, &deleteLabel}) {
-        menuW = std::max(menuW, ImGui::CalcTextSize(label->c_str()).x);
-    }
-    menuW += 40.0f * scale;
-    if (mPresetMenuPending) {
-        mPresetMenuPending = false;
-        widgets::openAnchoredPopup("##preset-menu", {mPresetMenuMax.x - menuW, mPresetMenuMin.y}, mPresetMenuMax);
-    }
-    mPresetMenuVisible = false;
-    if (widgets::beginAnchoredPopup("##preset-menu", menuW)) {
-        mPresetMenuVisible = true;
-        auto const targetName = ex::withUserExportPresets([&](auto const& store) -> std::optional<std::string> {
-            auto const* target = store.find(mPresetTargetId);
-            return target ? std::optional<std::string>(target->name) : std::nullopt;
-        });
-        if (!targetName) {
-            ImGui::CloseCurrentPopup();
-        } else {
-            if (ImGui::Selectable(renameLabel.c_str())) {
-                openPresetDialog(PresetDialog::Rename, mPresetTargetId, *targetName);
-            }
-            if (ImGui::Selectable(overwriteText.c_str())) {
-                bool const overwritten = ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
-                    return store.overwrite(mPresetTargetId, ex::capturePreset(mState.settings, *targetName));
-                });
-                if (overwritten) {
-                    ex::rebaselinePreset(mState, mPresetTargetId);
-                    savePresetStore();
-                }
-            }
-            ImGui::Separator();
-            ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
-            if (ImGui::Selectable(deleteLabel.c_str())) {
-                openPresetDialog(PresetDialog::Delete, mPresetTargetId, *targetName);
-            }
-            ImGui::PopStyleColor();
-        }
-        widgets::endAnchoredPopup();
-    }
-
-    if (mPresetDialogPending) {
-        mPresetDialogPending = false;
-        ImGui::OpenPopup("##preset-dialog");
-    }
-    if (mPresetDialog == PresetDialog::None) return;
-    float const width = 320.0f * scale;
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
-    ImGui::SetNextWindowSizeConstraints({width, 0.0f}, {width, FLT_MAX});
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 12.0f * scale});
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * scale);
-    bool const open = ImGui::BeginPopupModal(
-        "##preset-dialog",
-        nullptr,
-        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings
-    );
-    ImGui::PopStyleVar(2);
-    if (!open) {
-        mPresetDialog = PresetDialog::None;
-        return;
-    }
-
-    std::optional<std::string> targetName;
-    if (mPresetDialog != PresetDialog::Save) {
-        targetName = ex::withUserExportPresets([&](auto const& store) -> std::optional<std::string> {
-            auto const* target = store.find(mPresetTargetId);
-            return target ? std::optional<std::string>(target->name) : std::nullopt;
-        });
-    }
-    bool close = mPresetDialog != PresetDialog::Save && !targetName;
-    if (!close && mPresetDialog == PresetDialog::Delete) {
-        ImGui::TextUnformatted("playback.refactorEditor.export.presetDeleteTitle"_tr().c_str());
-        ImGui::Dummy({0.0f, 4.0f * scale});
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetDeleteConfirm"_tr(*targetName).c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::Dummy({0.0f, 8.0f * scale});
-        int const choice = dialogButtons(cancelLabel, deleteLabel, true, nullptr, true);
-        if (choice == 1) {
-            std::string const id = mPresetTargetId;
-            ex::withUserExportPresets([&](ex::ExportPresetStore& store) { store.remove(id); });
-            if (mState.preset && mState.preset->id == id) mState.preset.reset();
-            savePresetStore();
-        }
-        close = choice != 0;
-    } else if (!close) {
-        bool const saving = mPresetDialog == PresetDialog::Save;
-        ImGui::TextUnformatted((saving ? "playback.refactorEditor.export.presetSaveTitle"_tr()
-                                       : "playback.refactorEditor.export.presetRenameTitle"_tr())
-                                   .c_str());
-        ImGui::Dummy({0.0f, 4.0f * scale});
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetNameLabel"_tr().c_str());
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        bool const entered = ImGui::InputTextWithHint(
-            "##preset-name",
-            "playback.refactorEditor.export.presetNamePlaceholder"_tr().c_str(),
-            mPresetNameBuffer.data(),
-            mPresetNameBuffer.size(),
-            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll
-        );
-        std::string const name  = ex::trimmedPresetName(mPresetNameBuffer.data());
-        bool const        valid = !name.empty();
-        if (valid && !(targetName && *targetName == name)) {
-            std::string const unique =
-                ex::withUserExportPresets([&](auto const& store) { return store.uniqueName(name); });
-            if (unique != name) {
-                ImGui::PushTextWrapPos(0.0f);
-                ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetNameTaken"_tr(unique).c_str());
-                ImGui::PopTextWrapPos();
-            }
-        }
-        ImGui::Dummy({0.0f, 8.0f * scale});
-        int choice = dialogButtons(
-            cancelLabel,
-            "playback.refactorEditor.export.presetSave"_tr(),
-            valid,
-            "playback.refactorEditor.export.presetNameEmpty",
-            false
-        );
-        if (entered && valid) choice = 1;
-        if (choice == 1) {
-            if (saving) {
-                std::string const id = ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
-                    return store.add(ex::capturePreset(mState.settings, name)).id;
-                });
-                ex::rebaselinePreset(mState, id);
-            } else {
-                ex::withUserExportPresets([&](ex::ExportPresetStore& store) { store.rename(mPresetTargetId, name); });
-            }
-            savePresetStore();
-        }
-        close = choice != 0;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        close = true;
-        widgets::consumeEscape();
-    }
-    if (close) {
-        ImGui::CloseCurrentPopup();
-        mPresetDialog = PresetDialog::None;
-    }
-    ImGui::EndPopup();
-}
-
-void ExportPage::drawRangeCard(PanelContext const& ctx) {
-    auto const&       state   = ctx.state;
-    auto const&       project = *state.project;
-    auto&             s       = mState.settings;
-    std::string const title   = "playback.refactorEditor.export.cardRange"_tr();
-    if (!beginCollapsibleCard({"##export-range", title.c_str()}, mRangeOpen)) return;
-
-    auto const       orderedClips = state::editing::ClipOps::collectAllClipsWithCamera(project);
-    std::array const labels{
-        "playback.refactorEditor.export.rangeEnabledClips"_tr(),
-        "playback.refactorEditor.export.rangeSequenceInOut"_tr(),
-        "playback.refactorEditor.export.rangeSingleClip"_tr(),
-    };
-    char const* const scenesReason =
-        mState.sceneScope == 1 ? "playback.refactorEditor.export.disabledRangeScenes" : nullptr;
-    std::array const reasons{
-        static_cast<char const*>(nullptr),
-        scenesReason,
-        scenesReason           ? scenesReason
-        : orderedClips.empty() ? "playback.refactorEditor.export.disabledSingleClipNone"
-                               : nullptr,
-    };
-    std::array const shortLabels{
-        "playback.refactorEditor.export.rangeEnabledClipsShort"_tr(),
-        "playback.refactorEditor.export.rangeSequenceInOutShort"_tr(),
-        "playback.refactorEditor.export.rangeSingleClipShort"_tr(),
-    };
-    int mode = static_cast<int>(s.rangeMode);
-    if (segmented("##range-mode", labels, mode, reasons, shortLabels)) {
-        s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
-    }
-
-    auto const& scenes = project.scenes;
-    if (scenes.size() > 1) {
-        float const scale  = metrics::scale();
-        float const gap    = 4.0f * scale;
-        float const availW = ImGui::GetContentRegionAvail().x;
-        float       usedW  = 0.0f;
-        auto const  chip   = [&](std::string const& label, bool active) {
-            float const w = ImGui::CalcTextSize(label.c_str()).x + 16.0f * scale;
-            if (usedW > 0.0f && usedW + gap + w <= availW) ImGui::SameLine(0.0f, gap);
-            else usedW = 0.0f;
-            usedW += (usedW > 0.0f ? gap : 0.0f) + w;
-            return property::choiceChip(label.c_str(), active, w);
-        };
-        if (chip("playback.refactorEditor.export.scopeActiveScene"_tr() + "##scene-active", mState.sceneScope == 0)) {
-            mState.sceneScope = 0;
-            mState.selectedSceneIds.clear();
-        }
-        for (std::size_t i = 0; i < scenes.size(); ++i) {
-            auto const&       scene = scenes[i];
-            auto const        it    = std::ranges::find(mState.selectedSceneIds, scene.id);
-            bool const        on    = mState.sceneScope == 1 && it != mState.selectedSceneIds.end();
-            std::string const label =
-                ex::exportSceneLabel(scene.name, "playback.refactorEditor.export.sceneFallback"_tr(i + 1)) + "##scene-"
-                + scene.id;
-            if (chip(label, on)) {
-                if (on) mState.selectedSceneIds.erase(it);
-                else {
-                    if (mState.sceneScope == 0) mState.selectedSceneIds.clear();
-                    mState.selectedSceneIds.push_back(scene.id);
-                }
-                mState.sceneScope = mState.selectedSceneIds.empty() ? 0 : 1;
-                if (mState.sceneScope == 1) s.rangeMode = ex::ExportRangeMode::EnabledClips;
-            }
-        }
-        if (scenes.size() >= kManySceneChips) {
-            std::string const all    = "playback.refactorEditor.export.selectAllScenes"_tr();
-            std::string const none   = "playback.refactorEditor.export.clearScenes"_tr();
-            bool const        allOn  = mState.sceneScope == 1 && mState.selectedSceneIds.size() == scenes.size();
-            bool const        noneOn = mState.sceneScope == 0;
-            float const       allW   = ImGui::CalcTextSize(all.c_str()).x + 16.0f * scale;
-            float const       noneW  = ImGui::CalcTextSize(none.c_str()).x + 16.0f * scale;
-            float const       rowW   = ImGui::GetContentRegionAvail().x;
-            bool const        stack  = allW + gap + noneW > rowW;
-            if (!stack) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rowW - allW - gap - noneW);
-            ImGui::BeginDisabled(allOn);
-            if (property::choiceChip((all + "##scenes-all").c_str(), false, stack ? -1.0f : allW)) {
-                mState.selectedSceneIds.clear();
-                for (auto const& scene : scenes) mState.selectedSceneIds.push_back(scene.id);
-                mState.sceneScope = 1;
-                s.rangeMode       = ex::ExportRangeMode::EnabledClips;
-            }
-            ImGui::EndDisabled();
-            if (allOn) widgets::itemTooltip("playback.refactorEditor.export.scenesAllSelected"_tr().c_str());
-            if (!stack) ImGui::SameLine(0.0f, gap);
-            ImGui::BeginDisabled(noneOn);
-            if (property::choiceChip((none + "##scenes-none").c_str(), false, stack ? -1.0f : noneW)) {
-                mState.selectedSceneIds.clear();
-                mState.sceneScope = 0;
-            }
-            ImGui::EndDisabled();
-            if (noneOn) widgets::itemTooltip("playback.refactorEditor.export.scenesNoneSelected"_tr().c_str());
-        }
-    }
-    int const totalTicks = std::max(0, state.totalTicks);
-
-    if (s.rangeMode == ex::ExportRangeMode::SingleClip && !orderedClips.empty()) {
-        rowLabel("playback.refactorEditor.export.singleClip"_tr().c_str());
-        std::string preview;
-        for (std::size_t i = 0; i < orderedClips.size(); ++i) {
-            if (orderedClips[i].clip && orderedClips[i].clip->id == mState.singleClipId)
-                preview = orderedClips[i].clip->name;
-        }
-        if (widgets::beginCombo("##export-single-clip", preview.c_str())) {
-            for (std::size_t i = 0; i < orderedClips.size(); ++i) {
-                auto const* clip = orderedClips[i].clip;
-                if (!clip) continue;
-                ImGui::PushID(static_cast<int>(i));
-                std::string const name =
-                    clip->name.empty() ? "playback.refactorEditor.defaults.clip"_tr(i + 1) : clip->name;
-                if (ImGui::Selectable(name.c_str(), clip->id == mState.singleClipId)) mState.singleClipId = clip->id;
-                ImGui::PopID();
-            }
-            widgets::endCombo();
-        }
-    } else if (s.rangeMode == ex::ExportRangeMode::SequenceInOut) {
-        int const   start = static_cast<int>(s.startTick);
-        int const   end   = static_cast<int>(s.endTick);
-        float const gap   = 4.0f * metrics::scale();
-        float const halfW = std::floor((ImGui::GetContentRegionAvail().x - gap) * 0.5f);
-        if (property::choiceChip(
-                ("playback.refactorEditor.export.startRangeChip"_tr(widgets::formatTick(start)) + "##export-in")
-                    .c_str(),
-                state.currentTick == start,
-                halfW,
-                theme::kTextDim
-            )) {
-            ctx.commands.seekTo(start);
-        }
-        widgets::itemTooltip("playback.refactorEditor.timeline.jumpToInPoint"_tr().c_str());
-        ImGui::SameLine(0.0f, gap);
-        if (property::choiceChip(
-                ("playback.refactorEditor.export.endRangeChip"_tr(widgets::formatTick(end)) + "##export-out").c_str(),
-                state.currentTick == end,
-                -1.0f,
-                theme::kTextDim
-            )) {
-            ctx.commands.seekTo(end);
-        }
-        widgets::itemTooltip("playback.refactorEditor.timeline.jumpToOutPoint"_tr().c_str());
-
-        // Typed ticks apply as they are entered; an in point past the out point moves the out point to the end,
-        // like marking the in point on the timeline does.
-        std::string const usePlayhead = "playback.refactorEditor.export.usePlayhead"_tr();
-        std::string const jumpToFrame = "playback.refactorEditor.export.jumpToFrame"_tr();
-        auto const        tickRow     = [&](char const* labelKey, char const* id, bool isIn) {
-            rowLabel(trKey(labelKey).c_str());
-            float const btnW = metrics::iconButton();
-            float const fieldW = std::max(1.0f, ImGui::GetContentRegionAvail().x - 2.0f * (btnW + gap));
-            float const stepsW = 2.0f * (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x)
-                               + ImGui::CalcTextSize("000000").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-            bool const steps = fieldW >= stepsW;
-            ImGui::SetNextItemWidth(fieldW);
-            ImGui::PushID(id);
-            int        value = isIn ? start : end;
-            bool const typed = ImGui::InputInt(
-                "##tick",
-                &value,
-                steps ? 1 : 0,
-                steps ? 10 : 0,
-                ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll
-            );
-            // The field shows the stored tick again once a frame, so the last typed value is kept for the frame the
-            // field is left on.
-            bool const left  = ImGui::IsItemDeactivatedAfterEdit();
-            int&       draft = isIn ? mTickDraftIn : mTickDraftOut;
-            if (typed) draft = value;
-            if (typed || left) {
-                if (auto const range = ex::editedTickRange({start, end}, totalTicks, isIn, draft, left)) {
-                    ctx.commands.setExportRange(range->in, range->out);
-                }
-            }
-            ImGui::SameLine(0.0f, gap);
-            if (widgets::iconButton("##use-playhead", ICON_CLOCK, usePlayhead.c_str())) {
-                ctx.commands.markExportPoint(isIn);
-            }
-            ImGui::SameLine(0.0f, gap);
-            if (widgets::iconButton("##jump", ICON_EYE, jumpToFrame.c_str())) ctx.commands.seekTo(isIn ? start : end);
-            ImGui::PopID();
-        };
-        tickRow("playback.refactorEditor.export.startTick", "##export-start-tick", true);
-        tickRow("playback.refactorEditor.export.endTick", "##export-end-tick", false);
-    }
-
-    if (s.rangeMode != ex::ExportRangeMode::SingleClip) {
-        rowLabel("playback.refactorEditor.export.multiClipOutput"_tr().c_str());
-        std::array const outputLabels{
-            "playback.refactorEditor.export.mergeClips"_tr(),
-            "playback.refactorEditor.export.separateClips"_tr(),
-        };
-        std::array<char const*, 2> const noReasons{};
-        int                              split = mState.splitClips ? 1 : 0;
-        if (segmented("##split-clips", outputLabels, split, noReasons)) mState.splitClips = split == 1;
-        widgets::itemTooltip("playback.refactorEditor.export.multiClipOutputHint"_tr().c_str());
-    }
-
-    if (mTimelineValid) {
-        double const seconds = static_cast<double>(mFrameCount) / static_cast<double>(fps());
-        std::string  line    = "playback.refactorEditor.export.rangeDuration"_tr(seconds, mFrameCount);
-        if (mJobs.size() > 1) line += " · " + "playback.refactorEditor.export.rangeFiles"_tr(mJobs.size());
-        drawRangeMark();
-        drawFittedHint(line);
-    } else {
-        drawWrappedHint("playback.refactorEditor.export.invalidTimeline"_tr());
-    }
-
-    if (s.rangeMode == ex::ExportRangeMode::SequenceInOut) {
-        float const       scale  = metrics::scale();
-        float const       gap    = 4.0f * scale;
-        std::string const full   = "playback.refactorEditor.export.fullRange"_tr();
-        float const       chipW  = ImGui::CalcTextSize(full.c_str()).x + 16.0f * scale;
-        float const       chipH  = std::round(ImGui::GetFontSize() + 8.0f * scale);
-        float const       avail  = ImGui::GetContentRegionAvail().x;
-        bool const        stack  = avail - chipW - gap < 80.0f * scale;
-        int const         start  = static_cast<int>(s.startTick);
-        int const         end    = static_cast<int>(s.endTick);
-        float const       rowY   = ImGui::GetCursorPosY();
-        bool const        isFull = start == 0 && end == totalTicks;
-        if (auto const seekTick = rangePreview(
-                start,
-                end,
-                state.currentTick,
-                totalTicks,
-                stack ? avail : avail - chipW - gap,
-                mRangeDragTick
-            )) {
-            ctx.commands.seekTo(*seekTick);
-        }
-        if (!stack) {
-            ImGui::SameLine(0.0f, gap);
-            ImGui::SetCursorPosY(rowY + std::max(0.0f, (ImGui::GetFrameHeight() - chipH) * 0.5f));
-        }
-        ImGui::BeginDisabled(isFull);
-        if (property::choiceChip((full + "##export-full-range").c_str(), false, stack ? -1.0f : chipW)) {
-            ctx.commands.clearExportRange();
-        }
-        ImGui::EndDisabled();
-        if (isFull) widgets::itemTooltip("playback.refactorEditor.export.fullRangeActive"_tr().c_str());
-    }
-    endCollapsibleCard();
-}
-
-void ExportPage::drawVideoCard(PanelContext const& ctx) {
-    auto&             s     = mState.settings;
-    std::string const title = "playback.refactorEditor.export.tabVideo"_tr();
-    if (!beginCollapsibleCard({"##export-video", title.c_str()}, mVideoOpen)) return;
-    bool const  ffmpeg = ctx.state.capabilities.ffmpegVideoExport;
-    float const scale  = metrics::scale();
-    float const h      = controlHeight();
-
-    {
-        float const startX  = ImGui::GetCursorPosX();
-        float const avail   = ImGui::GetContentRegionAvail().x;
-        bool const  stacked = rowStacks(avail);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.format"_tr().c_str());
-        ImGui::SameLine(0.0f, 4.0f * scale);
-        pushButtonColors(mFormatTableOpen);
-        if (ImGui::Button("?##export-format-table", {h, h})) mFormatTableOpen = !mFormatTableOpen;
-        ImGui::PopStyleColor(4);
-        mFormatButtonMin = ImGui::GetItemRectMin();
-        mFormatButtonMax = ImGui::GetItemRectMax();
-        if (!mFormatTableOpen) widgets::itemTooltip("playback.refactorEditor.export.formatTableButton"_tr().c_str());
-        gControlX = stacked ? startX : startX + labelColumn(avail);
-        if (!stacked) ImGui::SameLine(gControlX);
-        ImGui::SetNextItemWidth(-FLT_MIN);
-    }
-    if (reasonCombo<ex::ExportContainer>(
-            "##export-container",
-            kContainers,
-            s.container,
-            containerLabel,
-            [&](ex::ExportContainer container) -> char const* {
-                return !ffmpeg && container != ex::ExportContainer::PngSequence
-                         ? "playback.refactorEditor.export.ffmpegUnavailable"
-                         : nullptr;
-            }
-        )) {
-        settingsChanged();
-    }
-
-    rowLabel("playback.refactorEditor.export.videoCodec"_tr().c_str());
-    if (reasonCombo<ex::ExportVideoCodec>(
-            "##export-codec",
-            kCodecs,
-            s.videoCodec,
-            [](ex::ExportVideoCodec codec) { return std::string(ex::codecDisplayName(codec)); },
-            [&](ex::ExportVideoCodec codec) { return ex::videoCodecDisabledReason(s.container, codec); }
-        )) {
-        mState.codecChoice.video = s.videoCodec;
-        settingsChanged();
-    }
-    // Each note sits under the row whose value it describes, such as the backend note under the encoder row.
-    auto const drawNormalizeNotes = [&](std::initializer_list<ex::NormalizeChange> rowChanges) {
-        if (!mState.normalizeNote.visible()) return;
-        // One short line per change in the control column; the full sentence is in the tooltip.
-        constexpr std::array kAudioNames{"AAC", "Opus", "FLAC"};
-        for (auto const change : mState.normalizeNote.changes) {
-            if (std::ranges::find(rowChanges, change) == rowChanges.end()) continue;
-            std::string line;
-            if (change == ex::NormalizeChange::VideoCodec) {
-                line = "playback.refactorEditor.export.normalizeVideoCodecTo"_tr(
-                    std::string(ex::codecDisplayName(s.videoCodec))
-                );
-            } else if (change == ex::NormalizeChange::AudioCodec) {
-                line = "playback.refactorEditor.export.normalizeAudioCodecTo"_tr(
-                    std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
-                );
-            } else if (change == ex::NormalizeChange::Backend) {
-                line = s.encoder == ex::ExportEncoderBackend::Auto
-                         ? "playback.refactorEditor.export.normalizeBackendShort"_tr()
-                         : "playback.refactorEditor.export.normalizeBackendTo"_tr(backendLabel(s.encoder));
-            } else {
-                line = trKey(ex::normalizeChangeLangKey(change));
-            }
-            alignControl();
-            drawWrappedHint(line);
-            widgets::itemTooltip(trKey(ex::normalizeChangeLangKey(change)).c_str());
-        }
-    };
-    drawNormalizeNotes(
-        {ex::NormalizeChange::VideoCodec, ex::NormalizeChange::AudioCodec, ex::NormalizeChange::TransparentBackground}
-    );
-
-    rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
-    if (reasonCombo<ex::ExportEncoderBackend>(
-            "##export-encoder",
-            kBackends,
-            s.encoder,
-            backendLabel,
-            [&](ex::ExportEncoderBackend backend) { return ex::backendDisabledReason(s.videoCodec, backend, mCaps); }
-        )) {
-        mState.codecChoice.encoder = s.encoder;
-        settingsChanged();
-    }
-    drawNormalizeNotes({ex::NormalizeChange::Backend});
-    alignControl();
-    alignControl();
-    bool const hardwareExists = std::ranges::any_of(kBackends, [&](ex::ExportEncoderBackend backend) {
-        return backend != ex::ExportEncoderBackend::Auto && backend != ex::ExportEncoderBackend::Software
-            && !std::string_view(ex::encoderNameFor(s.videoCodec, backend)).empty();
-    });
-    if (!hardwareExists) {
-        drawWrappedHint("playback.refactorEditor.export.encoderFormatSoftwareOnly"_tr());
-    } else if (!mCaps) {
-        drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
-    } else if (auto const hardware = ex::availableBackends(s.videoCodec, *mCaps);
-               std::ranges::any_of(hardware, [](ex::ExportEncoderBackend backend) {
-                   return backend != ex::ExportEncoderBackend::Software;
-               })) {
-        std::string const separator = "playback.refactorEditor.export.encoderListSeparator"_tr();
-        std::string       names;
-        int               count = 0;
-        for (auto const backend : hardware) {
-            if (backend == ex::ExportEncoderBackend::Software) continue;
-            if (!names.empty()) names += separator;
-            names += backendLabel(backend);
-            ++count;
-        }
-        // One line: the names when they fit, otherwise the count with the names in a tooltip.
-        std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
-        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
-            ImGui::TextDisabled("%s", full.c_str());
-        } else {
-            drawFittedHint(
-                "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)),
-                names.c_str()
-            );
-        }
-    } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
-                   return std::ranges::any_of(
-                       ex::availableBackends(codec, *mCaps),
-                       [](ex::ExportEncoderBackend backend) { return backend != ex::ExportEncoderBackend::Software; }
-                   );
-               })) {
-        drawWrappedHint(
-            "playback.refactorEditor.export.encoderNoHardwareForCodec"_tr(
-                std::string(ex::codecDisplayName(s.videoCodec))
-            )
-        );
-    } else {
-        drawWrappedHint("playback.refactorEditor.export.encoderSoftwareOnly"_tr());
-    }
-
-    std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
-    rowLabel("playback.refactorEditor.export.quality"_tr().c_str());
-    {
-        std::array const labels{
-            "playback.refactorEditor.export.qualityLow"_tr(),
-            "playback.refactorEditor.export.qualityMedium"_tr(),
-            "playback.refactorEditor.export.qualityHigh"_tr(),
-            "playback.refactorEditor.export.qualityLossless"_tr(),
-        };
-        std::array<char const*, 4> reasons{};
-        for (std::size_t i = 0; i < reasons.size(); ++i) {
-            reasons[i] = ex::qualityDisabledReason(s.videoCodec, encoderName, static_cast<ex::ExportQuality>(i));
-        }
-        int quality = static_cast<int>(s.quality);
-        if (segmented("##export-quality", labels, quality, reasons)) {
-            s.quality = static_cast<ex::ExportQuality>(quality);
-            settingsChanged();
-        }
-        if (ex::qualityRowDisabledReason(s.videoCodec, encoderName) == nullptr && !encoderName.empty()) {
-            alignControl();
-            std::string const param = encoderShortName(encoderName) + " · "
-                                    + ex::qualityParamLabel(encoderName, s.quality, s.transparentBackground);
-            drawFittedHint(param);
-        }
-    }
-    drawNormalizeNotes({ex::NormalizeChange::Quality});
-
-    rowLabel("playback.refactorEditor.export.resolution"_tr().c_str());
-    {
-        int preset = static_cast<int>(std::size(kResolutionPresets));
-        for (int i = 0; i < static_cast<int>(std::size(kResolutionPresets)); ++i) {
-            if (kResolutionPresets[i].width == s.resolutionX && kResolutionPresets[i].height == s.resolutionY)
-                preset = i;
-        }
-        bool const        custom  = preset == static_cast<int>(std::size(kResolutionPresets)) || mCustomResolution;
-        std::string const preview =
-            custom ? "playback.refactorEditor.export.custom"_tr() : std::string(kResolutionPresets[preset].label);
-        if (widgets::beginCombo("##export-resolution", preview.c_str())) {
-            for (int i = 0; i < static_cast<int>(std::size(kResolutionPresets)); ++i) {
-                auto const&       item  = kResolutionPresets[i];
-                std::string const label = std::string(item.label) + "  " + std::to_string(item.width) + " "
-                                        + timesSign() + " " + std::to_string(item.height) + "##res" + std::to_string(i);
-                if (ImGui::Selectable(label.c_str(), !custom && preset == i)) {
-                    s.resolutionX     = item.width;
-                    s.resolutionY     = item.height;
-                    mCustomResolution = false;
-                }
-            }
-            if (ImGui::Selectable(("playback.refactorEditor.export.custom"_tr() + "##res-custom").c_str(), custom)) {
-                mCustomResolution = true;
-            }
-            widgets::endCombo();
-        }
-        if (custom) {
-            alignControl();
-            float const gap    = 4.0f * scale;
-            float const xW     = ImGui::CalcTextSize(timesSign()).x;
-            float const fieldW = std::floor((ImGui::GetContentRegionAvail().x - xW - gap * 2.0f) * 0.5f);
-            ImGui::SetNextItemWidth(fieldW);
-            clampedIntInput(
-                "##export-width",
-                s.resolutionX,
-                kMinExportDimension,
-                static_cast<int>(ex::MaxExportResolution)
-            );
-            ImGui::SameLine(0.0f, gap);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", timesSign());
-            ImGui::SameLine(0.0f, gap);
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            clampedIntInput(
-                "##export-height",
-                s.resolutionY,
-                kMinExportDimension,
-                static_cast<int>(ex::MaxExportResolution)
-            );
-        }
-    }
-
-    rowLabel("playback.refactorEditor.export.frameRate"_tr().c_str());
-    {
-        std::array const labels{
-            std::string("30"),
-            std::string("60"),
-            std::string("120"),
-            "playback.refactorEditor.export.custom"_tr()
-        };
-        std::array<char const*, 4> const noReasons{};
-        segmented("##export-fps", labels, mState.fpsPreset, noReasons);
-        if (mState.fpsPreset == static_cast<int>(std::size(kFpsPresets))) {
-            alignControl();
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            if (ImGui::InputInt("##export-fps-custom", &mState.customFps, 0, 0)) {
-                mState.customFps = std::clamp(mState.customFps, 1, kMaxExportFps);
-            }
-        }
-    }
-
-    rowLabel("playback.refactorEditor.export.ssaa"_tr().c_str());
-    {
-        std::array const labels{std::string(kSsaaLabels[0]), std::string(kSsaaLabels[1]), std::string(kSsaaLabels[2])};
-        std::array<char const*, 3> reasons{};
-        int                        index = 0;
-        for (std::size_t i = 0; i < reasons.size(); ++i) {
-            if (!ex::supersampleFits(s.resolutionX, s.resolutionY, kSsaaFactors[i])) {
-                reasons[i] = "playback.refactorEditor.export.disabledSsaaTooLarge";
-            }
-            if (kSsaaFactors[i] == s.ssaa) index = static_cast<int>(i);
-        }
-        if (segmented("##export-ssaa", labels, index, reasons)) s.ssaa = kSsaaFactors[index];
-        widgets::itemTooltip("playback.refactorEditor.export.ssaaHint"_tr().c_str());
-    }
-    endCollapsibleCard();
-}
-
-void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
-    auto&             s     = mState.settings;
-    std::string const title = "playback.refactorEditor.export.cardBackground"_tr();
-    if (!beginCollapsibleCard({"##export-background", title.c_str()}, mBackgroundOpen)) return;
-    char const* const reason      = ex::transparentDisabledReason(ex::queryTransparentBackground(s));
-    bool              transparent = s.transparentBackground;
-    if (property::switchRow(
-            "##export-transparent",
-            "playback.refactorEditor.export.transparentBackground"_tr(),
-            transparent,
-            reason == nullptr,
-            controlHeight()
-        )) {
-        s.transparentBackground = !transparent;
-        settingsChanged();
-    }
-    if (reason) {
-        widgets::itemTooltip(trKey(reason).c_str());
-        drawWrappedHint(trKey(reason));
-    }
-
-    auto const& project  = *ctx.state.project;
-    bool const  solidSky = project.skyMode == playback::state::editing::model::SkyMode::Solid;
-    auto const  hexColor = [](uint32_t rgb) {
-        std::array<char, 8> buf{};
-        std::snprintf(buf.data(), buf.size(), "#%06X", static_cast<unsigned>(rgb & 0xFFFFFF));
-        return std::string(buf.data());
-    };
-    std::string const skyValue =
-        solidSky
-            ? "playback.refactorEditor.export.backgroundSkySolid"_tr(hexColor(static_cast<uint32_t>(project.skyColor)))
-            : "playback.refactorEditor.export.backgroundSkyVanilla"_tr();
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
-    ImGui::TextUnformatted("playback.refactorEditor.export.backgroundSky"_tr(skyValue).c_str());
-    ImGui::PopStyleColor();
-    if (solidSky) {
-        float const scale = metrics::scale();
-        float const lineH = ImGui::GetTextLineHeight();
-        float const size  = std::round(lineH * 0.75f);
-        int const   rgb   = project.skyColor;
-        ImGui::SameLine(0.0f, 6.0f * scale);
-        ImVec2 const pos = ImGui::GetCursorScreenPos();
-        ImVec2 const min{pos.x, pos.y + std::round((lineH - size) * 0.5f)};
-        ImVec2 const max{min.x + size, min.y + size};
-        auto* const  draw = ImGui::GetWindowDrawList();
-        draw->AddRectFilled(min, max, IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF), 2.0f * scale);
-        draw->AddRect(min, max, theme::kBorder, 2.0f * scale);
-        ImGui::Dummy({size, lineH});
-    }
-    if (s.transparentBackground) {
-        uint32_t const key = ex::transparentKeyColor(solidSky, static_cast<uint32_t>(project.skyColor));
-        drawWrappedHint("playback.refactorEditor.export.backgroundKeyNote"_tr(hexColor(key)));
-    }
-    std::string const link = "playback.refactorEditor.export.backgroundEditInWorld"_tr();
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
-    ImGui::TextUnformatted(link.c_str());
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        ImVec2 const min = ImGui::GetItemRectMin();
-        ImVec2 const max = ImGui::GetItemRectMax();
-        ImGui::GetWindowDrawList()->AddLine({min.x, max.y}, max, theme::kAccent, 1.0f);
-    }
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) mWorldPageRequested = true;
-    endCollapsibleCard();
-}
-
-void ExportPage::drawAudioCard(PanelContext const& ctx) {
-    auto&      s                    = mState.settings;
-    bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(*ctx.state.project);
-    bool const fixedTimelapse       = s.timelapse && !timelapseTrackActive;
-    bool const muxes                = ex::containerMuxesAudio(s.container);
-    auto const codecIndex           = static_cast<std::size_t>(s.audioCodec);
-
-    std::string const channels = s.audioStereo ? "playback.refactorEditor.export.audioStereo"_tr()
-                                               : "playback.refactorEditor.export.audioMono"_tr();
-    std::string       badge;
-    if (!s.audio && !s.externalAudio) {
-        badge = "playback.refactorEditor.export.audioSummaryOff"_tr();
-    } else if (!muxes) {
-        badge = "WAV · " + channels;
-    } else {
-        badge = kAudioCodecLabels[std::min(codecIndex, std::size(kAudioCodecLabels) - 1)];
-        if (ex::audioCodecUsesBitrate(s.audioCodec)) badge += " · " + std::to_string(s.audioBitrateKbps) + " kbps";
-        badge += " · " + channels;
-    }
-    std::string const   title = "playback.refactorEditor.export.tabAudio"_tr();
-    CollapsibleCardSpec spec{"##export-audio", title.c_str(), badge};
-    spec.badgeCompact  = badge.substr(0, badge.rfind(" · "));
-    bool gameAudio     = s.audio && !fixedTimelapse;
-    spec.switchValue   = &gameAudio;
-    spec.switchEnabled = !fixedTimelapse;
-    bool const open    = beginCollapsibleCard(spec, mState.audioOpen);
-    if (!fixedTimelapse && gameAudio != s.audio) s.audio = gameAudio;
-    if (!open) return;
-
-    if (fixedTimelapse) drawWrappedHint("playback.refactorEditor.export.gameAudioDisabledTimelapseHint"_tr());
-    if (!muxes) {
-        drawWrappedHint(trKey("playback.refactorEditor.export.disabledAudioSidecar"));
-    } else {
-        rowLabel("playback.refactorEditor.export.audioCodec"_tr().c_str());
-        std::array const           labels{std::string("AAC"), std::string("Opus"), std::string("FLAC")};
-        std::array<char const*, 3> reasons{};
-        for (std::size_t i = 0; i < reasons.size(); ++i) {
-            reasons[i] = ex::audioCodecDisabledReason(s.container, kAudioCodecs[i]);
-        }
-        int codec = static_cast<int>(codecIndex);
-        if (segmented("##export-audio-codec", labels, codec, reasons)) {
-            s.audioCodec             = kAudioCodecs[codec];
-            mState.codecChoice.audio = s.audioCodec;
-            settingsChanged();
-        }
-
-        rowLabel("playback.refactorEditor.export.audioBitrate"_tr().c_str());
-        std::array<std::string, 4> bitrateLabels;
-        std::array<char const*, 4> bitrateReasons{};
-        int                        bitrate = 1;
-        for (std::size_t i = 0; i < bitrateLabels.size(); ++i) {
-            bitrateLabels[i] = std::to_string(kAudioBitrates[i]) + "k";
-            if (!ex::audioCodecUsesBitrate(s.audioCodec)) {
-                bitrateReasons[i] = "playback.refactorEditor.export.disabledBitrateLossless";
-            }
-            if (kAudioBitrates[i] == s.audioBitrateKbps) bitrate = static_cast<int>(i);
-        }
-        if (segmented("##export-audio-bitrate", bitrateLabels, bitrate, bitrateReasons)) {
-            s.audioBitrateKbps = kAudioBitrates[bitrate];
-        }
-    }
-
-    rowLabel("playback.refactorEditor.export.audioChannels"_tr().c_str());
-    {
-        std::array const labels{
-            "playback.refactorEditor.export.audioStereo"_tr(),
-            "playback.refactorEditor.export.audioMono"_tr()
-        };
-        std::array<char const*, 2> const noReasons{};
-        int                              mono = s.audioStereo ? 0 : 1;
-        if (segmented("##export-audio-channels", labels, mono, noReasons)) s.audioStereo = mono == 0;
-    }
-    ImGui::Checkbox("playback.refactorEditor.export.externalAudio"_tr().c_str(), &s.externalAudio);
-    widgets::itemTooltip("playback.refactorEditor.export.externalAudioHint"_tr().c_str());
-    endCollapsibleCard();
-}
-
-void ExportPage::drawOutputCard() {
-    auto&             s     = mState.settings;
-    std::string const title = "playback.refactorEditor.export.output"_tr();
-    if (!beginCollapsibleCard({"##export-output", title.c_str()}, mOutputOpen)) return;
-    float const scale = metrics::scale();
-
-    rowLabel("playback.refactorEditor.export.name"_tr().c_str());
-    std::array<char, kExportNameBufferBytes> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%s", mState.name.name.c_str());
-    if (ImGui::InputTextWithHint("##export-name", mState.name.defaultName.c_str(), buffer.data(), buffer.size())) {
-        mState.name.name = buffer.data();
-        ex::noteNameEdited(mState.name);
-    }
-    if (!ImGui::IsItemActive()) {
-        std::string const& shown = mState.name.name.empty() ? mState.name.defaultName : mState.name.name;
-        if (ImGui::CalcTextSize(shown.c_str()).x > ImGui::GetItemRectSize().x - ImGui::GetStyle().FramePadding.x * 2.0f)
-            widgets::itemTooltip(shown.c_str());
-    }
-
-    rowLabel("playback.refactorEditor.export.folder"_tr().c_str());
-    std::string const changeLabel = "playback.refactorEditor.export.changeFolder"_tr();
-    float const       buttonW = ImGui::CalcTextSize(changeLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    float const       gap     = 4.0f * scale;
-    bool const        stacked = ImGui::GetContentRegionAvail().x < buttonW + gap + 80.0f * scale;
-    std::string const folder  = pathUtf8(s.outputDirectory);
-    float const fieldW = stacked ? ImGui::GetContentRegionAvail().x : ImGui::GetContentRegionAvail().x - buttonW - gap;
-    std::string shown  = ellipsizeMiddle(folder, std::max(1.0f, fieldW - ImGui::GetStyle().FramePadding.x * 2.0f));
-    shown.resize(std::max<std::size_t>(shown.size() + 1, 2));
-    ImGui::SetNextItemWidth(fieldW);
-    ImGui::InputText("##export-folder", shown.data(), shown.size(), ImGuiInputTextFlags_ReadOnly);
-    std::error_code ec;
-    auto const      absolute = std::filesystem::absolute(s.outputDirectory, ec);
-    widgets::itemTooltip((ec ? folder : pathUtf8(absolute.lexically_normal())).c_str());
-    if (!stacked) ImGui::SameLine(0.0f, gap);
-    else alignControl();
-    pushButtonColors(false);
-    if (ImGui::Button(
-            (changeLabel + "##export-folder-pick").c_str(),
-            {stacked ? -FLT_MIN : buttonW, controlHeight()}
-        )) {
-        if (auto picked = playback::utils::pickFolder(s.outputDirectory)) s.outputDirectory = std::move(*picked);
-    }
-    ImGui::PopStyleColor(4);
-    endCollapsibleCard();
-}
-
-void ExportPage::drawAdvancedCard(PanelContext const& ctx) {
-    auto&             s     = mState.settings;
-    std::string const title = "playback.refactorEditor.export.tabAdvanced"_tr();
-    if (!beginCollapsibleCard({"##export-advanced", title.c_str()}, mState.advancedOpen)) return;
-
-    rowLabel("playback.refactorEditor.export.encodeSpeed"_tr().c_str());
-    {
-        std::array const labels{
-            "playback.refactorEditor.export.encodeQuality"_tr(),
-            "playback.refactorEditor.export.encodeFast"_tr(),
-            "playback.refactorEditor.export.encodeFastest"_tr(),
-        };
-        std::array<char const*, 3> const noReasons{};
-        int                              speed = static_cast<int>(s.encodeSpeed);
-        if (segmented("##export-speed", labels, speed, noReasons))
-            s.encodeSpeed = static_cast<ex::VideoEncodeSpeed>(speed);
-        widgets::itemTooltip("playback.refactorEditor.export.encodeSpeedHint"_tr().c_str());
-    }
-    rowLabel("playback.refactorEditor.export.warmupFrames"_tr().c_str());
-    clampedIntInput("##export-warmup", s.warmupFrames, 0, kMaxWarmupFrames);
-    widgets::itemTooltip("playback.refactorEditor.export.warmupHint"_tr().c_str());
-    rowLabel("playback.refactorEditor.export.extraRenders"_tr().c_str());
-    clampedIntInput("##export-extra-renders", s.extraRenders, 0, static_cast<int>(ex::MaxExportExtraRenders));
-    widgets::itemTooltip("playback.refactorEditor.export.extraRendersHint"_tr().c_str());
-    ImGui::Checkbox("playback.refactorEditor.export.hideHud"_tr().c_str(), &s.hideHud);
-    widgets::itemTooltip("playback.refactorEditor.export.hideHudHint"_tr().c_str());
-
-    bool const trackActive = keyframe::hasActiveTimelapseTrack(*ctx.state.project);
-    ImGui::BeginDisabled(trackActive);
-    ImGui::Checkbox("playback.refactorEditor.export.timelapse"_tr().c_str(), &s.timelapse);
-    ImGui::EndDisabled();
-    widgets::itemTooltip(
-        trackActive ? "playback.refactorEditor.export.timelapseTrackOverrideHint"_tr().c_str()
-                    : "playback.refactorEditor.export.timelapseHint"_tr().c_str()
-    );
-    if (s.timelapse && !trackActive) {
-        rowLabel("playback.refactorEditor.export.timelapseInterval"_tr().c_str());
-        std::array<std::string, std::size(kTimelapseLabels)>       labels;
-        std::array<char const*, std::size(kTimelapseLabels)> const noReasons{};
-        int                                                        interval = -1;
-        for (std::size_t i = 0; i < labels.size(); ++i) {
-            labels[i] = kTimelapseLabels[i];
-            if (kTimelapseIntervals[i] == s.timelapseIntervalMs) interval = static_cast<int>(i);
-        }
-        if (segmented("##export-timelapse-interval", labels, interval, noReasons)) {
-            s.timelapseIntervalMs =
-                std::clamp(kTimelapseIntervals[interval], ex::MinTimelapseIntervalMs, ex::MaxTimelapseIntervalMs);
-        }
-        widgets::itemTooltip("playback.refactorEditor.export.timelapseIntervalHint"_tr().c_str());
-    }
-    endCollapsibleCard();
-}
-
-void ExportPage::drawFooter(PanelContext const& ctx) {
-    auto const& state        = ctx.state;
-    auto const& status       = state.exportStatus;
-    bool const  exportActive = ex::isExportActive(status.state);
-    auto const& s            = mState.settings;
+void ExportPage::drawFooter(EditorFrameContext const& ctx) {
+    auto const& state         = ctx.state;
+    auto const& status        = state.exportStatus;
+    bool const  exportActive  = ex::isExportActive(status.state);
+    auto const& s             = mState.settings;
+    auto const  traits        = playback::ui::traits();
+    bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    bool const  isPngOnly     = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
+    bool const  encoderReady  = mCaps.has_value() || isPngOnly;
+    float const ctrlH         = metrics::control();
 
     ImGui::Separator();
-    if (mTimelineValid && mFrameCount > 0 && !mCaps) {
+    if (mTimelineValid && mFrameCount > 0 && !encoderReady) {
         // The estimate depends on the encoder, so it waits for detection.
         drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
     } else if (mTimelineValid && mFrameCount > 0) {
         auto const        stats       = ex::userExportStats();
         std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
-        std::string       line        = "playback.refactorEditor.export.estimateApprox"_tr(
-            ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
-        );
-        line += "playback.refactorEditor.export.estimateBasis"_tr();
+        uint32_t          nativeW     = 0;
+        uint32_t          nativeH     = 0;
+        if (traits.exportsAtNativeSurfaceSize && ImGui::GetCurrentContext() != nullptr) {
+            ImVec2 const display = ImGui::GetIO().DisplaySize;
+            if (display.x > 0.0f && display.y > 0.0f) {
+                nativeW = static_cast<uint32_t>(std::lround(display.x));
+                nativeH = static_cast<uint32_t>(std::lround(display.y));
+            }
+        }
+        auto const  bytes = ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats, nativeW, nativeH);
+        std::string line;
+        if (isPngOnly) {
+            double const durationSec = static_cast<double>(mFrameCount) / static_cast<double>(std::max(1, fps()));
+            line = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount) + " · "
+                 + "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
+        } else {
+            line  = "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
+            line += "playback.refactorEditor.export.estimateBasis"_tr();
+        }
         if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, stats)) {
             line += " · " + "playback.refactorEditor.export.estimateTime"_tr(shortDuration(*seconds));
         } else {
@@ -1922,36 +962,27 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
         drawWrappedHint(line);
     }
     if (!mReadiness.ready && mReadiness.issueLangKey) {
-        drawNoticeLine(trKey(mReadiness.issueLangKey), theme::kWarning, ICON_WARNING);
+        drawNoticeLine(export_page_detail::trKey(mReadiness.issueLangKey), theme::kWarning, ICON_WARNING);
     } else {
         ImGui::TextUnformatted(mReadiness.summary.c_str());
     }
 
     std::string const startLabel = std::string(ICON_EXPORT) + "  " + "playback.refactorEditor.export.export"_tr();
-    ImGui::BeginDisabled(!mReadiness.ready || exportActive);
-    pushButtonColors(true);
-    bool const start = ImGui::Button((startLabel + "##export-start").c_str(), {-FLT_MIN, controlHeight()});
-    ImGui::PopStyleColor(4);
+    bool const        disabled   = !mReadiness.ready || exportActive;
+    ImGui::BeginDisabled(disabled);
+    pushPrimaryCtaStyle(disabled);
+    bool const start = ImGui::Button((startLabel + "##export-start").c_str(), {-FLT_MIN, ctrlH});
+    popPrimaryCtaStyle();
     ImGui::EndDisabled();
-    if (!mReadiness.ready && mReadiness.issueLangKey) widgets::itemTooltip(trKey(mReadiness.issueLangKey).c_str());
-    if (start) {
-        mCardsScroll.hold();
-        mResume.startExport(static_cast<int>(status.state), std::filesystem::hash_value(status.outputPath));
-        mState.normalizeNote.clear();
-        auto jobs = mJobs;
-        for (auto& job : jobs) {
-            job.settings.outputName =
-                ex::uniqueOutputName(job.settings.outputDirectory, job.settings.outputName, job.settings.container);
-        }
-        playback::state::EditorAction action{playback::state::EditorActionType::StartExport};
-        action.exportJobs = std::move(jobs);
-        ctx.submitAction(std::move(action));
+    if (!mReadiness.ready && mReadiness.issueLangKey) {
+        widgets::itemTooltip(export_page_detail::trKey(mReadiness.issueLangKey).c_str());
     }
-    if (status.state == ex::ExportState::Completed && !status.outputPath.empty()) {
-        pushButtonColors(false);
+    if (start) triggerStartExport(ctx);
+    if (traits.supportsRevealPath && status.state == ex::ExportState::Completed && !status.outputPath.empty()) {
+        export_page_detail::pushButtonColors(false);
         if (ImGui::Button(
                 (std::string(ICON_FOLDER_OPEN) + "  " + "playback.refactorEditor.export.showInFolder"_tr()).c_str(),
-                {-FLT_MIN, controlHeight()}
+                {-FLT_MIN, ctrlH}
             )) {
             playback::utils::revealInExplorer(status.outputPath);
         }
@@ -1959,16 +990,550 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
     }
 }
 
+void ExportPage::drawCoverageComparison(EditorFrameContext const& /*ctx*/, float width, bool compact) {
+    float const scale  = metrics::scale();
+    float const cardW  = std::max(120.0f * scale, width);
+    float const pad    = compact ? 8.0f * scale : 10.0f * scale;
+    float const lineH  = ImGui::GetTextLineHeight();
+    float const barH   = compact ? 10.0f * scale : 12.0f * scale;
+    float const rowGap = compact ? 4.0f * scale : 6.0f * scale;
+
+    ImVec2 const cardPos = ImGui::GetCursorScreenPos();
+    auto* const  dl      = ImGui::GetWindowDrawList();
+
+    if (!mPreflight.valid) {
+        std::string const emptyMsg = trExportOr("coverageEmpty", "当前导出范围没有有效帧，请调整区间或启用片段");
+        float const       wrapW    = std::max(40.0f, cardW - 2.0f * pad);
+        ImVec2 const      textSz   = ImGui::CalcTextSize(emptyMsg.c_str(), nullptr, false, wrapW);
+        float const       cardH    = pad * 2.0f + textSz.y;
+        dl->AddRectFilled(cardPos, {cardPos.x + cardW, cardPos.y + cardH}, theme::kSurfaceRaised, 6.0f * scale);
+        dl->AddRect(cardPos, {cardPos.x + cardW, cardPos.y + cardH}, theme::kBorderSubtle, 6.0f * scale);
+        ImGui::Dummy({cardW, cardH});
+        ImGui::SetCursorScreenPos({cardPos.x + pad, cardPos.y + pad});
+        ImGui::PushTextWrapPos(cardPos.x + pad + wrapW);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
+        ImGui::TextUnformatted(emptyMsg.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorScreenPos({cardPos.x, cardPos.y + cardH});
+        ImGui::Dummy({0.0f, 0.0f});
+        return;
+    }
+
+    if (!mPreflight.hasGap()) {
+        std::string const hintText = trExportOr("coverageComplete", "完整覆盖所选导出范围");
+        float const       padX     = compact ? 8.0f * scale : 10.0f * scale;
+        float const       padY     = compact ? 5.0f * scale : 6.0f * scale;
+        float const       dotR     = std::max(2.5f, 3.0f * scale);
+        float const       dotGap   = 6.0f * scale;
+        float const       textX    = cardPos.x + padX + dotR * 2.0f + dotGap;
+        float const       textMaxW = std::max(40.0f, cardPos.x + cardW - padX - textX);
+        ImVec2 const      textSz   = ImGui::CalcTextSize(hintText.c_str(), nullptr, false, textMaxW);
+        float const       badgeH   = std::max(lineH + padY * 2.0f, textSz.y + padY * 2.0f);
+        float const       rounding = 6.0f * scale;
+        dl->AddRectFilled(
+            cardPos,
+            {cardPos.x + cardW, cardPos.y + badgeH},
+            theme::withAlpha(theme::kSuccess, 0x14),
+            rounding
+        );
+        dl->AddRect(
+            cardPos,
+            {cardPos.x + cardW, cardPos.y + badgeH},
+            theme::withAlpha(theme::kSuccess, 0x2e),
+            rounding
+        );
+        dl->AddCircleFilled(
+            {cardPos.x + padX + dotR, cardPos.y + badgeH * 0.5f},
+            dotR,
+            theme::kSuccess
+        );
+        ImGui::Dummy({cardW, badgeH});
+        ImGui::SetCursorScreenPos({textX, cardPos.y + (badgeH - textSz.y) * 0.5f});
+        ImGui::PushTextWrapPos(textX + textMaxW);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kSuccess);
+        ImGui::TextUnformatted(hintText.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorScreenPos({cardPos.x, cardPos.y + badgeH});
+        ImGui::Dummy({0.0f, 0.0f});
+        return;
+    }
+
+    std::string const reqLabel = trExportOr("requestedRange", "请求");
+    std::string const effLabel = trExportOr("effectiveRange", "实际");
+    std::string const reqTicks =
+        std::to_string(mPreflight.requestedStartTick) + " - " + std::to_string(mPreflight.requestedEndTick) + "t";
+    std::string const effTicks =
+        std::to_string(mPreflight.effectiveStartTick) + " - " + std::to_string(mPreflight.effectiveEndTick) + "t";
+
+    std::string hintText;
+    ImU32       hintColor = theme::kGapWarning;
+    if (mPreflight.leadingGapTicks > 0 && mPreflight.trailingGapTicks == 0 && mPreflight.interiorGapTicks == 0) {
+        hintText = trExportOr(
+            "coverageLeadingGap",
+            "片头缺口 {} 刻，将从 {} 刻开始",
+            mPreflight.leadingGapTicks,
+            mPreflight.effectiveStartTick
+        );
+        hintColor = theme::kGapWarning;
+    } else if (mPreflight.leadingGapTicks == 0 && mPreflight.trailingGapTicks > 0 && mPreflight.interiorGapTicks == 0) {
+        hintText = trExportOr(
+            "coverageTrailingGap",
+            "片尾缺口 {} 刻，将在 {} 刻结束",
+            mPreflight.trailingGapTicks,
+            mPreflight.effectiveEndTick
+        );
+        hintColor = theme::kGapWarning;
+    } else {
+        hintText = trExportOr(
+            "coverageMultiGap",
+            "存在 {} 刻缺口，有效范围 {}–{} 刻",
+            mPreflight.totalGapTicks(),
+            mPreflight.effectiveStartTick,
+            mPreflight.effectiveEndTick
+        );
+        hintColor = theme::kGapWarning;
+    }
+
+    float const  innerW = std::max(40.0f, cardW - 2.0f * pad);
+    ImVec2 const hintSz = ImGui::CalcTextSize(hintText.c_str(), nullptr, false, innerW);
+    float const  row1H  = lineH + 2.0f * scale + barH;
+    float const  row2H  = lineH + 2.0f * scale + barH;
+    float const  cardH  = pad * 2.0f + row1H + rowGap + row2H + rowGap + hintSz.y;
+
+    dl->AddRectFilled(cardPos, {cardPos.x + cardW, cardPos.y + cardH}, theme::kSurfaceRaised, 6.0f * scale);
+    dl->AddRect(cardPos, {cardPos.x + cardW, cardPos.y + cardH}, theme::kBorderSubtle, 6.0f * scale);
+    ImGui::Dummy({cardW, cardH});
+
+    int64_t const spanStart = std::min(mPreflight.requestedStartTick, mPreflight.effectiveStartTick);
+    int64_t const spanEnd   = std::max(mPreflight.requestedEndTick, mPreflight.effectiveEndTick);
+    int64_t const span      = std::max<int64_t>(1, spanEnd - spanStart);
+    float const   barX      = cardPos.x + pad;
+    float const   barW      = innerW;
+    auto const    toX       = [&](int64_t tick) {
+        float const t = static_cast<float>(std::clamp(tick - spanStart, int64_t{0}, span)) / static_cast<float>(span);
+        return barX + barW * t;
+    };
+
+    // Row 1: requested range with gold dashed outline.
+    float y = cardPos.y + pad;
+    dl->AddText({barX, y}, theme::kTextSecondary, reqLabel.c_str());
+    float const reqTicksW = ImGui::CalcTextSize(reqTicks.c_str()).x;
+    dl->AddText({barX + barW - reqTicksW, y}, theme::kExportBracket, reqTicks.c_str());
+    y += lineH + 2.0f * scale;
+    dl->AddRectFilled({barX, y}, {barX + barW, y + barH}, theme::kInputBg, 3.0f * scale);
+    float const reqX0 = toX(mPreflight.requestedStartTick);
+    float const reqX1 = std::max(reqX0 + 2.0f * scale, toX(mPreflight.requestedEndTick));
+    drawDashedRect(
+        dl,
+        {reqX0, y + 0.5f},
+        {reqX1, y + barH - 0.5f},
+        theme::kExportBracket,
+        4.0f * scale,
+        3.0f * scale,
+        std::max(1.0f, 1.25f * scale)
+    );
+
+    // Row 2: effective range with 45-degree hatched orange gaps and gold solid effective segment.
+    y += barH + rowGap;
+    dl->AddText({barX, y}, theme::kTextSecondary, effLabel.c_str());
+    float const effTicksW = ImGui::CalcTextSize(effTicks.c_str()).x;
+    dl->AddText({barX + barW - effTicksW, y}, theme::kExportBracket, effTicks.c_str());
+    y += lineH + 2.0f * scale;
+    dl->AddRectFilled({barX, y}, {barX + barW, y + barH}, theme::kInputBg, 3.0f * scale);
+
+    float const effX0 = toX(mPreflight.effectiveStartTick);
+    float const effX1 = std::max(effX0 + 2.0f * scale, toX(mPreflight.effectiveEndTick));
+    if (mPreflight.leadingGapTicks > 0 && effX0 > reqX0 + 1.0f) {
+        drawHatchedRect(
+            dl,
+            {reqX0, y + 0.5f},
+            {effX0, y + barH - 0.5f},
+            theme::withAlpha(theme::kGapWarning, 0x22),
+            theme::kGapHatch,
+            theme::kGapWarning,
+            5.0f * scale,
+            std::max(1.0f, scale)
+        );
+    }
+    if (mPreflight.trailingGapTicks > 0 && reqX1 > effX1 + 1.0f) {
+        drawHatchedRect(
+            dl,
+            {effX1, y + 0.5f},
+            {reqX1, y + barH - 0.5f},
+            theme::withAlpha(theme::kGapWarning, 0x22),
+            theme::kGapHatch,
+            theme::kGapWarning,
+            5.0f * scale,
+            std::max(1.0f, scale)
+        );
+    }
+    dl->AddRectFilled({effX0, y}, {effX1, y + barH}, theme::kExportBand, 2.0f * scale);
+    dl->AddRect({effX0, y}, {effX1, y + barH}, theme::kExportBracket, 2.0f * scale, 0, std::max(1.0f, 1.5f * scale));
+    if (mPreflight.interiorGapTicks > 0 && mPreflight.leadingGapTicks == 0 && mPreflight.trailingGapTicks == 0) {
+        float const midX  = (effX0 + effX1) * 0.5f;
+        float const markW = std::max(6.0f * scale, std::min(18.0f * scale, (effX1 - effX0) * 0.2f));
+        drawHatchedRect(
+            dl,
+            {midX - markW * 0.5f, y + 1.0f},
+            {midX + markW * 0.5f, y + barH - 1.0f},
+            theme::withAlpha(theme::kGapWarning, 0x22),
+            theme::kGapHatch,
+            theme::kGapWarning,
+            4.0f * scale,
+            std::max(1.0f, scale)
+        );
+    }
+
+    // Bottom hint line.
+    y += barH + rowGap;
+    ImGui::SetCursorScreenPos({barX, y});
+    ImGui::PushTextWrapPos(barX + innerW);
+    ImGui::PushStyleColor(ImGuiCol_Text, hintColor);
+    ImGui::TextUnformatted(hintText.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    ImGui::SetCursorScreenPos({cardPos.x, cardPos.y + cardH});
+    ImGui::Dummy({0.0f, 0.0f});
+}
+
+void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID previewTex, bool isCompact) {
+    auto const& state = ctx.state;
+    if (!state.project) return;
+    handleResumeAndScroll(ctx);
+
+    float const scale        = metrics::scale();
+    float const compactScale = std::clamp(ImGui::GetIO().DisplaySize.x / 1280.0f, 0.72f, 1.45f);
+    float const sScale       = isCompact ? compactScale : scale;
+    float const ctrlH = isCompact ? std::min(metrics::control(), std::round(44.0f * compactScale)) : metrics::control();
+    auto const& status        = state.exportStatus;
+    bool const  exportActive  = ex::isExportActive(status.state);
+    auto const  traits        = playback::ui::traits();
+    bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    auto&       s             = mState.settings;
+
+    if (isCompact) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, 8.0f * compactScale});
+    }
+    ImGui::PushStyleVar(
+        ImGuiStyleVar_FramePadding,
+        {6.0f * sScale, std::max(0.0f, (ctrlH - ImGui::GetFontSize()) * 0.5f)}
+    );
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+    export_page_detail::setLabelWidth(computeWidestExportLabel(supportsVideo, scale, ctrlH));
+
+    float const availW    = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    bool const  twoColumn = !isCompact && availW >= 680.0f * scale;
+    mModalCompact         = !twoColumn;
+
+    float const footerH = mModalFooterHeight > 0.0f ? mModalFooterHeight : (ctrlH + 24.0f * scale);
+    float const bodyH   = std::max(120.0f * scale, ImGui::GetContentRegionAvail().y - footerH);
+
+    auto const drawAllCards = [&]() {
+        drawPresetsCard();
+        drawRangeCard(ctx);
+        drawVideoCard(ctx);
+        drawBackgroundCard(ctx);
+        drawAudioCard(ctx);
+        drawOutputCard();
+        drawAdvancedCard(ctx);
+        drawPresetPopups();
+    };
+
+    if (twoColumn) {
+        float const colGap = 14.0f * scale;
+        float const leftW  = std::floor((availW - colGap) * 0.46f);
+        float const rightW = std::max(1.0f, availW - colGap - leftW);
+
+        ImGui::BeginChild("##ExportModalLeft", {leftW, bodyH}, ImGuiChildFlags_None);
+        float const prevAvailW      = ImGui::GetContentRegionAvail().x;
+        bool const  coverageCompact = mPreflight.valid && !mPreflight.hasGap();
+        float const badgeReserve    = ImGui::GetTextLineHeight() + 12.0f * scale + ImGui::GetStyle().ItemSpacing.y * 3.0f;
+        float const maxPrevH        = coverageCompact ? std::max(90.0f * scale, bodyH - badgeReserve)
+                                                      : std::max(90.0f * scale, bodyH * 0.56f);
+        float       prevW           = prevAvailW;
+        float       prevH      = std::round(prevW * 9.0f / 16.0f);
+        if (prevH > maxPrevH) {
+            prevH = maxPrevH;
+            prevW = std::round(prevH * 16.0f / 9.0f);
+        }
+        ImVec2 const boxPos = ImGui::GetCursorScreenPos();
+        float const  offX   = std::max(0.0f, (prevAvailW - prevW) * 0.5f);
+        ImVec2 const pMin{boxPos.x + offX, boxPos.y};
+        ImVec2 const pMax{pMin.x + prevW, pMin.y + prevH};
+        auto* const  dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(pMin, pMax, theme::kSurfaceCanvas, 6.0f * scale);
+        if (previewTex != ImTextureID{}) {
+            dl->AddImageRounded(previewTex, pMin, pMax, {0.0f, 0.0f}, {1.0f, 1.0f}, IM_COL32_WHITE, 6.0f * scale);
+        } else {
+            std::string const label = "16:9";
+            ImVec2 const      sz    = ImGui::CalcTextSize(label.c_str());
+            dl->AddText(
+                {pMin.x + (prevW - sz.x) * 0.5f, pMin.y + (prevH - sz.y) * 0.5f},
+                theme::kTextDim,
+                label.c_str()
+            );
+        }
+        dl->AddRect(pMin, pMax, theme::kBorderSubtle, 6.0f * scale);
+        ImGui::Dummy({prevAvailW, prevH});
+        ImGui::Spacing();
+        drawCoverageComparison(ctx, prevAvailW, false);
+        ImGui::EndChild();
+
+        ImGui::SameLine(0.0f, colGap);
+
+        ImGui::SetScrollY(0.0f);
+        ImGui::BeginChild(
+            "##ExportModalParams",
+            {rightW, bodyH},
+            ImGuiChildFlags_None,
+            ImGuiWindowFlags_NoScrollWithMouse
+        );
+        drawAllCards();
+        handleCardsScroll(ctx, scale);
+        ImGui::EndChild();
+    } else {
+        ImGui::SetScrollY(0.0f);
+        ImGui::BeginChild(
+            "##ExportModalParams",
+            {0.0f, bodyH},
+            ImGuiChildFlags_None,
+            ImGuiWindowFlags_NoScrollWithMouse
+        );
+        float const innerW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        // Clickable preset summary bar to toggle between compact and detailed views.
+        std::string const resText =
+            (s.resolutionX == 0 && s.resolutionY == 0)
+                ? "playback.refactorEditor.export.nativeResolution"_tr()
+                : (std::to_string(s.resolutionX) + export_page_detail::timesSign() + std::to_string(s.resolutionY));
+        std::string const summaryBar =
+            export_page_detail::containerLabel(s.container) + " · " + resText + " · " + std::to_string(fps()) + "fps";
+        std::string const toggleText =
+            mCompactShowDetails ? trExportOr("compactHideDetails", "收起") : trExportOr("compactShowDetails", "详情");
+        ImGui::PushStyleColor(ImGuiCol_Button, theme::kSurfaceRaised);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kSurfaceHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kSurfaceActive);
+        if (ImGui::Button((summaryBar + "  [" + toggleText + "]##export-compact-summary").c_str(), {innerW, ctrlH})) {
+            mCompactShowDetails = !mCompactShowDetails;
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::Spacing();
+
+        if (!mCompactShowDetails) {
+            auto const&      project      = *state.project;
+            auto const       orderedClips = state::editing::ClipOps::collectAllClipsWithCamera(project);
+            std::array const labels{
+                "playback.refactorEditor.export.rangeEnabledClipsShort"_tr(),
+                "playback.refactorEditor.export.rangeSequenceInOutShort"_tr(),
+                "playback.refactorEditor.export.rangeSingleClipShort"_tr(),
+            };
+            char const* const scenesReason =
+                mState.sceneScope == 1 ? "playback.refactorEditor.export.disabledRangeScenes" : nullptr;
+            std::array const reasons{
+                static_cast<char const*>(nullptr),
+                scenesReason,
+                scenesReason           ? scenesReason
+                : orderedClips.empty() ? "playback.refactorEditor.export.disabledSingleClipNone"
+                                       : nullptr,
+            };
+            int mode              = static_cast<int>(s.rangeMode);
+            gCompactControlHeight = ctrlH;
+            if (export_page_detail::segmented("##compact-range-mode", labels, mode, reasons)) {
+                s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
+            }
+            gCompactControlHeight = 0.0f;
+            if (s.rangeMode == ex::ExportRangeMode::SequenceInOut) {
+                int const   totalTicks = std::max(0, state.totalTicks);
+                int const   start      = static_cast<int>(s.startTick);
+                int const   end        = static_cast<int>(s.endTick);
+                float const gap        = 6.0f * compactScale;
+                float const halfW      = std::floor((innerW - gap) * 0.5f);
+                ImGui::PushStyleColor(ImGuiCol_Border, theme::withAlpha(theme::kExportBracket, 0x80));
+                export_page_detail::pushButtonColors(false);
+                if (ImGui::Button(
+                        ("playback.refactorEditor.export.startRangeChip"_tr(widgets::formatTick(start))
+                         + "##compact-in")
+                            .c_str(),
+                        {halfW, ctrlH}
+                    )) {
+                    ctx.dispatch(
+                        state::editor::actions::OpenTickInput{
+                            state::editor::TickInputTarget::ExportIn,
+                            start,
+                            0,
+                            totalTicks
+                        }
+                    );
+                }
+                ImGui::PopStyleColor(4);
+                ImGui::SameLine(0.0f, gap);
+                export_page_detail::pushButtonColors(false);
+                if (ImGui::Button(
+                        ("playback.refactorEditor.export.endRangeChip"_tr(widgets::formatTick(end)) + "##compact-out")
+                            .c_str(),
+                        {-FLT_MIN, ctrlH}
+                    )) {
+                    ctx.dispatch(
+                        state::editor::actions::OpenTickInput{
+                            state::editor::TickInputTarget::ExportOut,
+                            end,
+                            0,
+                            totalTicks
+                        }
+                    );
+                }
+                ImGui::PopStyleColor(4);
+                ImGui::PopStyleColor();
+            }
+            ImGui::Spacing();
+            drawCoverageComparison(ctx, innerW, true);
+        } else {
+            drawCoverageComparison(ctx, innerW, true);
+            ImGui::Spacing();
+            drawAllCards();
+        }
+        handleCardsScroll(ctx, scale);
+        ImGui::EndChild();
+    }
+
+    // Pinned modal footer.
+    float const footerTop = ImGui::GetCursorPosY();
+    ImGui::Separator();
+    ImGui::Spacing();
+    bool const        hasGap      = mPreflight.valid && mPreflight.hasGap();
+    bool const        ctaDisabled = !mReadiness.ready || exportActive;
+    std::string const ctaLabel    = std::string(ICON_EXPORT) + "  "
+                               + (hasGap ? trExportOr(
+                                               "startEffectiveRange",
+                                               "按 {}–{} 导出",
+                                               mPreflight.effectiveStartTick,
+                                               mPreflight.effectiveEndTick
+                                           )
+                                         : "playback.refactorEditor.export.export"_tr());
+
+    if (twoColumn) {
+        float const ctaW      = std::max(150.0f * scale, ImGui::CalcTextSize(ctaLabel.c_str()).x + 28.0f * scale);
+        float const leftAreaW = std::max(1.0f, availW - ctaW - 12.0f * scale);
+        ImGui::BeginGroup();
+        if (!mReadiness.ready && mReadiness.issueLangKey) {
+            drawNoticeLine(export_page_detail::trKey(mReadiness.issueLangKey), theme::kWarning, ICON_WARNING);
+        } else if (hasGap) {
+            std::string const gapSummary = trExportOr(
+                "summaryGapShort",
+                "存在 {} 刻缺口，将导出 {}–{} 刻",
+                mPreflight.totalGapTicks(),
+                mPreflight.effectiveStartTick,
+                mPreflight.effectiveEndTick
+            );
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + leftAreaW);
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::kGapWarning);
+            ImGui::TextUnformatted(gapSummary.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+            ImGui::SameLine(0.0f, 8.0f * scale);
+            export_page_detail::pushButtonColors(false);
+            if (ImGui::Button((trExportOr("adjustClip", "调整片段") + "##modal-adjust-clip").c_str())) {
+                mAdjustClipRequested = true;
+            }
+            ImGui::PopStyleColor(4);
+        } else if (mPreflight.valid) {
+            std::string const completeSummary = trExportOr("summaryComplete", "完整覆盖 · {}", mReadiness.summary);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + leftAreaW);
+            ImGui::TextUnformatted(completeSummary.c_str());
+            ImGui::PopTextWrapPos();
+        } else {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + leftAreaW);
+            ImGui::TextUnformatted(mReadiness.summary.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(availW - ctaW);
+        ImGui::BeginDisabled(ctaDisabled);
+        pushPrimaryCtaStyle(ctaDisabled);
+        if (ImGui::Button((ctaLabel + "##modal-export-start").c_str(), {ctaW, ctrlH})) {
+            triggerStartExport(ctx);
+        }
+        popPrimaryCtaStyle();
+        ImGui::EndDisabled();
+    } else {
+        if (!mReadiness.ready && mReadiness.issueLangKey) {
+            drawNoticeLine(export_page_detail::trKey(mReadiness.issueLangKey), theme::kWarning, ICON_WARNING);
+        }
+        if (hasGap) {
+            float const gap    = 8.0f * scale;
+            float const adjW   = std::floor((availW - gap) * 0.36f);
+            float const startW = std::max(1.0f, availW - gap - adjW);
+            export_page_detail::pushButtonColors(false);
+            if (ImGui::Button(
+                    (trExportOr("adjustClip", "调整片段") + "##compact-adjust-clip").c_str(),
+                    {adjW, ctrlH}
+                )) {
+                mAdjustClipRequested = true;
+            }
+            ImGui::PopStyleColor(4);
+            ImGui::SameLine(0.0f, gap);
+            ImGui::BeginDisabled(ctaDisabled);
+            pushPrimaryCtaStyle(ctaDisabled);
+            if (ImGui::Button((ctaLabel + "##compact-export-start").c_str(), {startW, ctrlH})) {
+                triggerStartExport(ctx);
+            }
+            popPrimaryCtaStyle();
+            ImGui::EndDisabled();
+        } else {
+            ImGui::BeginDisabled(ctaDisabled);
+            pushPrimaryCtaStyle(ctaDisabled);
+            if (ImGui::Button((ctaLabel + "##compact-export-start").c_str(), {-FLT_MIN, ctrlH})) {
+                triggerStartExport(ctx);
+            }
+            popPrimaryCtaStyle();
+            ImGui::EndDisabled();
+        }
+    }
+    mModalFooterHeight = ImGui::GetCursorPosY() - footerTop;
+    mModalCompact      = false;
+
+    if (supportsVideo) drawFormatTable(0.0f);
+    ImGui::PopStyleVar(3);
+    if (isCompact) {
+        ImGui::PopStyleVar();
+    }
+}
+
 void ExportPage::drawFormatTable(float panelLeftX) {
     if (!mFormatTableOpen) return;
-    float const scale   = metrics::scale();
-    float const anchorY = (mFormatButtonMin.y + mFormatButtonMax.y) * 0.5f;
-    // Centred on the button with last frame's size, kept inside the preview.
-    float top = anchorY - mFormatTableSize.y * 0.5f;
-    if (mPreviewMax.y > mPreviewMin.y) {
-        top = std::clamp(top, mPreviewMin.y, std::max(mPreviewMin.y, mPreviewMax.y - mFormatTableSize.y));
+    float const  scale    = metrics::scale();
+    float const  margin   = 12.0f * scale;
+    ImVec2 const display  = ImGui::GetIO().DisplaySize;
+    float const  safeMinX = margin;
+    float const  safeMaxX = std::max(safeMinX + 1.0f, display.x - margin);
+    float const  safeMinY = margin;
+    float const  safeMaxY = std::max(safeMinY + 1.0f, display.y - margin);
+    float const  anchorY  = (mFormatButtonMin.y + mFormatButtonMax.y) * 0.5f;
+
+    float posX = 0.0f;
+    if (panelLeftX > 0.0f && panelLeftX - margin - mFormatTableSize.x >= safeMinX) {
+        posX = panelLeftX - margin - mFormatTableSize.x;
+    } else if (mFormatButtonMax.x + margin + mFormatTableSize.x <= safeMaxX) {
+        posX = mFormatButtonMax.x + margin;
+    } else {
+        posX = std::clamp(
+            mFormatButtonMin.x - margin - mFormatTableSize.x,
+            safeMinX,
+            std::max(safeMinX, safeMaxX - mFormatTableSize.x)
+        );
     }
-    ImGui::SetNextWindowPos({panelLeftX - 12.0f * scale, top}, ImGuiCond_Always, {1.0f, 0.0f});
+
+    float top = anchorY - mFormatTableSize.y * 0.5f;
+    if (panelLeftX > 0.0f && mPreviewMax.y > mPreviewMin.y) {
+        float const minY = std::max(safeMinY, mPreviewMin.y);
+        float const maxY = std::min(safeMaxY, mPreviewMax.y);
+        top              = std::clamp(top, minY, std::max(minY, maxY - mFormatTableSize.y));
+    } else {
+        top = std::clamp(top, safeMinY, std::max(safeMinY, safeMaxY - mFormatTableSize.y));
+    }
+    ImGui::SetNextWindowPos({posX, top}, ImGuiCond_Always, {0.0f, 0.0f});
     ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::kTooltipBg);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kTooltipBorder);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10.0f * scale, 8.0f * scale});
@@ -1985,7 +1550,7 @@ void ExportPage::drawFormatTable(float panelLeftX) {
         ImGui::TableSetupColumn("playback.refactorEditor.export.formatTableAlpha"_tr().c_str());
         ImGui::TableSetupColumn("playback.refactorEditor.export.tabAudio"_tr().c_str());
         ImGui::TableHeadersRow();
-        for (auto const container : kContainers) {
+        for (auto const container : export_page_detail::kContainers) {
             std::string codecs;
             std::string alpha;
             for (auto const codec : ex::codecsForContainer(container)) {
@@ -2002,12 +1567,12 @@ void ExportPage::drawFormatTable(float panelLeftX) {
             std::string audio;
             for (auto const codec : ex::audioCodecsForContainer(container)) {
                 if (!audio.empty()) audio += ", ";
-                audio += kAudioCodecLabels[static_cast<std::size_t>(codec)];
+                audio += export_page_detail::kAudioCodecLabels[static_cast<std::size_t>(codec)];
             }
             if (audio.empty()) audio = "playback.refactorEditor.export.formatTableSidecar"_tr();
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(containerLabel(container).c_str());
+            ImGui::TextUnformatted(export_page_detail::containerLabel(container).c_str());
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(codecs.c_str());
             ImGui::TableSetColumnIndex(2);
@@ -2025,18 +1590,21 @@ void ExportPage::drawFormatTable(float panelLeftX) {
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
 
-    // Leader line from the popover's edge to the button that opened it.
-    // Runs just above the format row and drops onto the "?" button, so it crosses no label or control.
-    auto* const drawList = ImGui::GetForegroundDrawList();
-    float const lineY = std::clamp(mFormatButtonMin.y - 4.0f * scale, winMin.y + 8.0f * scale, winMax.y - 8.0f * scale);
-    float const buttonX   = std::round((mFormatButtonMin.x + mFormatButtonMax.x) * 0.5f);
-    ImVec2 const points[] = {
-        {winMax.x, lineY             },
-        {buttonX,  lineY             },
-        {buttonX,  mFormatButtonMin.y}
-    };
-    drawList->AddPolyline(points, 3, theme::kTooltipBorder, ImDrawFlags_None, std::max(1.0f, scale));
-    drawList->AddCircleFilled(points[2], 2.5f * scale, theme::kTooltipBorder);
+    // Leader line from the popover's edge to the button that opened it when non-overlapping.
+    if (winMax.x <= mFormatButtonMin.x || winMin.x >= mFormatButtonMax.x) {
+        auto* const drawList = ImGui::GetForegroundDrawList();
+        float const lineY =
+            std::clamp(mFormatButtonMin.y - 4.0f * scale, winMin.y + 8.0f * scale, winMax.y - 8.0f * scale);
+        float const  buttonX  = std::round((mFormatButtonMin.x + mFormatButtonMax.x) * 0.5f);
+        float const  edgeX    = winMax.x <= mFormatButtonMin.x ? winMax.x : winMin.x;
+        ImVec2 const points[] = {
+            {edgeX,   lineY             },
+            {buttonX, lineY             },
+            {buttonX, mFormatButtonMin.y}
+        };
+        drawList->AddPolyline(points, 3, theme::kTooltipBorder, ImDrawFlags_None, std::max(1.0f, scale));
+        drawList->AddCircleFilled(points[2], 2.5f * scale, theme::kTooltipBorder);
+    }
 
     bool const onButton = ImGui::IsMouseHoveringRect(mFormatButtonMin, mFormatButtonMax);
     if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !hovered && !onButton)

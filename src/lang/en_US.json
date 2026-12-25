@@ -1,4 +1,4 @@
-﻿{
+{
     "playback": {
         "command": {
             "playback": {
@@ -55,6 +55,8 @@
             "visibleCount": "Replay files: {}",
             "fileCount": "Replays: {}",
             "selectedCount": "{} files selected",
+            "selectedTag": "Selected",
+            "detailTitle": "Replay Details",
             "selectForDetails": "Select a replay to view details",
             "pathValue": "Path: {}",
             "problemValue": "Issue: {}",
@@ -63,11 +65,14 @@
             },
             "navigation": {
                 "back": "Back to main menu",
+                "backShort": "Back",
                 "search": "Search replay files",
                 "import": "Import",
                 "importTooltip": "Import replay file",
                 "filter": "Filter",
                 "sort": "Sort",
+                "grid": "Grid",
+                "list": "List",
                 "overview": "Overview",
                 "details": "Details",
                 "switchToOverview": "Switch to overview",
@@ -104,11 +109,16 @@
             },
             "action": {
                 "openReplay": "Open replay",
+                "openEditor": "Open Editor",
                 "copyPath": "Copy path",
                 "showInFolder": "Show in folder",
                 "delete": "Delete",
+                "deleteSelected": "Delete Selected ({})",
                 "open": "Open",
-                "edit": "Edit"
+                "edit": "Edit",
+                "rename": "Rename",
+                "viewDetails": "View Details",
+                "clearSelection": "Clear"
             },
             "dialog": {
                 "cancel": "Cancel",
@@ -142,7 +152,26 @@
                 "renameMissingMetadata": "Replay archive is missing metadata.json and cannot be renamed",
                 "parseMetadata": "Unable to parse replay metadata: {}",
                 "renameFile": "Unable to rename replay file: {}"
-            }
+            },
+            "compat": {
+                "playableBadge": "Playable",
+                "brokenBadge": "Broken",
+                "upgradeBadge": "Upgrade",
+                "downgradeBadge": "Downgrade",
+                "upgradeTooltip": "Recorded on Minecraft {} — will open via native upgrade path",
+                "downgradeTooltip": "Recorded on Minecraft {} — newer incompatible content will be skipped",
+                "versionLabel": "Game Version",
+                "compatLabel": "Compatibility",
+                "sameProtocol": "Exact Match",
+                "upgradeMode": "Upgrade (Native)",
+                "downgradeMode": "Downgrade (Skip Incompatible)",
+                "incompatibleMode": "Incompatible"
+            },
+            "sortAndFilter": "Sort & Filter",
+            "more": "More",
+            "newFileName": "New File Name",
+            "renameDuplicateError": "A replay with this name already exists",
+            "renameEmptyError": "Replay name cannot be empty"
         },
         "refactorEditor": {
             "menu": {
@@ -178,7 +207,9 @@
                 "copy": "Copy Keyframes",
                 "paste": "Paste Keyframes at Playhead",
                 "maximizeViewport": "Maximize Viewport",
-                "shortcuts": "Keyboard Shortcuts"
+                "shortcuts": "Keyboard Shortcuts",
+                "settingsEllipsis": "Settings…",
+                "exportEllipsis": "Export…"
             },
             "common": {
                 "ok": "OK",
@@ -447,6 +478,7 @@
                 "startTick": "Start tick",
                 "endTick": "End tick",
                 "resolution": "Resolution",
+                "nativeResolution": "Native resolution",
                 "ssaa": "SSAA",
                 "warmupFrames": "Warm-up frames",
                 "extraRenders": "Extra renders",
@@ -471,7 +503,10 @@
                 "audioBitrate": "Audio bitrate",
                 "externalAudio": "Mix external audio tracks",
                 "externalAudioHint": "Mix enabled timeline audio tracks into the exported video (works even during timelapse).",
+                "captureUnavailable": "The export clock or frame capture is not ready.",
                 "gameAudioDisabledTimelapseHint": "Game audio capture is disabled in fixed-interval timelapse; external audio tracks can still be mixed.",
+                "gameAudioUnavailable": "Game audio capture is unavailable. Turn off game audio to export.",
+                "gameAudioUnavailableShort": "Game audio unavailable",
                 "startRangeChip": "In {}",
                 "endRangeChip": "Out {}",
                 "scopeActiveScene": "Active scene",
@@ -559,7 +594,38 @@
                 "disabledRangeScenes": "Exporting by scene uses the enabled clips. Choose the current scene to use another range.",
                 "disabledSingleClipNone": "There are no clips on the timeline. Add a clip first.",
                 "disabledSsaaTooLarge": "The render size would exceed the limit. Lower the resolution or pick a smaller factor.",
-                "disabledBitrateLossless": "FLAC is lossless and has no bitrate. Choose AAC or Opus to set one."
+                "disabledBitrateLossless": "FLAC is lossless and has no bitrate. Choose AAC or Opus to set one.",
+                "requestedRange": "Requested",
+                "effectiveRange": "Effective",
+                "coverageComplete": "Camera clips cover the requested range",
+                "coverageLeadingGap": "Missing {} leading ticks; first camera clip starts at {}",
+                "coverageTrailingGap": "Missing {} trailing ticks; last camera clip ends at {}",
+                "coverageMultiGap": "{} ticks lack camera coverage (effective {}–{})",
+                "coverageEmpty": "No exportable camera coverage in this range.",
+                "summaryComplete": "Full range · {}",
+                "summaryGapShort": "{} ticks missing · effective {}–{}",
+                "adjustClip": "Adjust Clip",
+                "startEffectiveRange": "Export {}–{}",
+                "recentResult": "Recent Export Result",
+                "receiptTitleFile": "Exported {} file(s)",
+                "receiptTitlePng": "Exported PNG Sequence",
+                "receiptRange": "Actual Range",
+                "receiptFrames": "Frames",
+                "receiptVideo": "Video",
+                "receiptFormat": "Format",
+                "receiptSize": "Size",
+                "receiptElapsed": "Elapsed",
+                "receiptUnknown": "Pending",
+                "backToEditor": "Back to Editor",
+                "copyPath": "Copy Path",
+                "copiedPath": "Path copied",
+                "locateFile": "Show in Folder",
+                "openLocation": "Open Location",
+                "moreParams": "More Options",
+                "takeCurrent": "Current",
+                "jumpTo": "Jump",
+                "compactShowDetails": "Details",
+                "compactHideDetails": "Hide"
             },
             "shortcuts": {
                 "title": "Keyboard Shortcuts",
@@ -580,6 +646,7 @@
                 "addCamera": "Add camera track",
                 "tools": "Select / Razor / Pen tool",
                 "splitClip": "Split clip at playhead",
+                "trimClip": "Trim clip in / out to playhead",
                 "trimClipEdges": "Trim clip in / out to playhead",
                 "toggleClipExport": "Toggle clip export",
                 "selectCamera": "Switch to camera 1 / 2 / 3",
@@ -777,11 +844,14 @@
                 "stopFollow": "Stop following"
             },
             "inspector": {
+                "overlayDrawer": "Overlay",
                 "selection": "Properties",
                 "export": "Export",
                 "settings": "Settings",
                 "settingsSubtitle": "Editor preferences",
                 "viewSettings": "View",
+                "touchVirtualJoystick": "Show built-in virtual joystick while editing",
+                "touchVirtualJoystickHint": "Off by default; use Fly in the top bar for native movement controls. Enable to also show an overlay virtual joystick while the timeline is open.",
                 "uiScale": "Interface scale",
                 "uiScaleAuto": "Auto",
                 "uiScaleSmall": "Small (100%)",
@@ -813,13 +883,21 @@
                 "disableServerResourcePacks": "Disable Server Resource Packs",
                 "disableServerResourcePacksHint": "Takes effect when loading a replay. Reload to apply to the current session.",
                 "serverPacksLoadedHint": "This replay loaded with server resource packs enabled.",
+                "serverPacksFailedHint": "Failed to mount server resource packs for this replay.",
+                "serverPacksUnavailableHint": "Server resource packs are not supported by the current platform runtime.",
                 "serverPacksSkippedHint": "This replay loaded with server resource packs disabled.",
                 "serverPacksNoneHint": "This replay does not contain server resource packs.",
                 "reloadAtCurrentTick": "Reload at Current Tick",
                 "shortcutKeyframeLens": "Shortcut Keyframe Lens",
                 "shortcutKeyframeLensFree": "Free Camera",
                 "shortcutKeyframeLensMatchPreview": "Match Preview",
-                "shortcutKeyframeLensHint": "Choose whether adding a keyframe via shortcut (K) defaults to Free Camera or matches the current preview perspective (1P / 3P / Free)."
+                "shortcutKeyframeLensHint": "Choose whether adding a keyframe via shortcut (K) defaults to Free Camera or matches the current preview perspective (1P / 3P / Free).",
+                "writeTarget": "Target: {}",
+                "keyframeTick": "Keyframe Tick",
+                "clipJumpStart": "Jump to Start",
+                "clipJumpEnd": "Jump to End",
+                "clipSetStart": "Set to Current",
+                "clipSetEnd": "Set to Current"
             },
             "defaults": {
                 "camera": "Camera {}",
@@ -1159,7 +1237,172 @@
                 "whyAbsent": "Not present at this time",
                 "whyNothingHidden": "No entities are hidden",
                 "whyNoEntities": "No entities at this time"
+            },
+            "compactShell": {
+                "exit": "Exit",
+                "properties": "Properties",
+                "export": "Export",
+                "settings": "Settings",
+                "showTimeline": "Show Timeline",
+                "hideTimeline": "Hide Timeline",
+                "addKeyframe": "Add Keyframe",
+                "splitClip": "Split Clip",
+                "undo": "Undo",
+                "redo": "Redo",
+                "orbitPad": "Orbit Camera",
+                "resetOrbit": "Reset Orbit",
+                "world": "World",
+                "save": "Save",
+                "saved": "Saved",
+                "unsaved": "Unsaved",
+                "cameraFree": "Free",
+                "cameraFollow1p": "1P",
+                "cameraFollow3p": "3P",
+                "moveStick": "Move",
+                "ascend": "Up",
+                "descend": "Down",
+                "flySpeed": "Fly {}x",
+                "speed": "{}x",
+                "close": "Close",
+                "guides": "Guides",
+                "deleteSelection": "Delete",
+                "tabSelection": "Inspect",
+                "tabWorld": "World",
+                "tabExport": "Export",
+                "tabSettings": "Settings",
+                "timelineExpand": "Expand Timeline",
+                "timelineCollapse": "Collapse Timeline",
+                "focusPreview": "Clean Preview",
+                "exitFocus": "Exit Preview",
+                "multiTrack": "Tracks",
+                "jogWheel": "Jog",
+                "jogPlayhead": "Timeline",
+                "jogNudge": "Nudge",
+                "jogDelta": "{}f · {}",
+                "collapse": "Collapse",
+                "addMarker": "Marker",
+                "speedTool": "Speed",
+                "more": "More",
+                "updatePose": "Update Pose",
+                "easing": "Ease",
+                "lookAt": "Look At",
+                "duplicate": "Copy",
+                "trimIn": "Trim In",
+                "trimOut": "Trim Out",
+                "clipExport": "Export",
+                "splitShort": "Split",
+                "keyframeShort": "Add Key",
+                "camera": "Camera",
+                "addTrack": "Add Track",
+                "clearExportRange": "Clear Export Range",
+                "snap": "Snap",
+                "flyCam": "Fly",
+                "flyCamTooltip": "Fly Camera (use native game movement and look controls)",
+                "holdTimeline": "Hold Timeline (stay visible while moving)",
+                "holdTimelineActive": "Timeline Held (pinned while moving)",
+                "zoomIn": "Zoom In Timeline",
+                "zoomOut": "Zoom Out Timeline",
+                "zoomReset": "Reset Timeline Zoom to 1x",
+                "exitFlyCam": "Edit",
+                "exitFlyCamTooltip": "Return to timeline editor",
+                "previewToggle": "Preview",
+                "previewToggleTooltip": "Toggle camera track preview (off for free flight)",
+                "addKeyframeTooltip": "Add camera keyframe at current time and pose"
+            },
+            "compat": {
+                "upgradeTag": "Upgrade ({})",
+                "downgradeTag": "Downgrade ({})",
+                "ignoredCount": "Skipped {}",
+                "tooltipHeader": "Cross-version replay: recorded on Minecraft {}",
+                "tooltipUpgrade": "Mode: Upgrade (native engine upgrade path)",
+                "tooltipDowngrade": "Mode: Downgrade (incompatible items are dropped safely)",
+                "tooltipBreakdown": "Skipped: {} frames, {} packets, {} blocks, {} entities, {} items",
+                "tooltipNoDrops": "No incompatible content skipped so far"
+            },
+            "transport": {
+                "tickUnit": "{} t",
+                "tickPrefix": "Tick",
+                "loop": "Loop",
+                "markIn": "In",
+                "markOut": "Out",
+                "jumpToTick": "Jump to Tick",
+                "editExportIn": "Set Export In",
+                "editExportOut": "Set Export Out",
+                "validRange": "Range {}–{}"
+            },
+            "compact": {
+                "menuTitle": "Menu",
+                "cameraProps": "Camera",
+                "playbackSpeed": "Speed",
+                "backToList": "Replays",
+                "multitrack": "Tracks",
+                "hideTimeline": "Hide timeline",
+                "showTimeline": "Show timeline",
+                "collapse": "Collapse",
+                "updateKeyframe": "Update Key"
             }
+        },
+        "settings": {
+            "ui": {
+                "scaleTier": {
+                    "description": "Adjust overall editor UI and text scaling."
+                },
+                "layoutPreference": "Layout Profile",
+                "layoutPreference.description": "Choose between the desktop workspace and the compact touch layout.",
+                "layoutPreference.auto": "Auto",
+                "layoutPreference.desktop": "Desktop",
+                "layoutPreference.compactTouch": "Compact Touch",
+                "simulatedInputMode": "Input Mode Simulation",
+                "simulatedInputMode.description": "Override the detected input device for testing touch or gamepad interactions.",
+                "simulatedInputMode.auto": "Auto",
+                "simulatedInputMode.mouseKeyboard": "Mouse & Keyboard",
+                "simulatedInputMode.touch": "Touch",
+                "simulatedInputMode.gamepad": "Gamepad",
+                "activeStateHint": "Active layout: {} · Input mode: {}"
+            },
+            "viewport": {
+                "infoOverlay": {
+                    "description": "Show camera coordinates, rotation, and FOV over the viewport."
+                }
+            },
+            "record": {
+                "embedServerPacks": "Embed Server Resource Packs",
+                "embedServerPacks.description": "Include server resource packs inside saved replay files.",
+                "localPlayerUpdatesPerSecond": "First-Person Update Rate",
+                "localPlayerUpdatesPerSecond.description": "How many times per second the local player's first-person view is sampled."
+            },
+            "audio": {
+                "previewMuted": {
+                    "description": "Mute all replay audio during editor preview."
+                },
+                "previewVolume": {
+                    "description": "Adjust editor preview audio volume."
+                }
+            }
+        }
+    },
+    "android": {
+        "hud": {
+            "recordStartFailed": "Failed to start recording",
+            "openingReplay": "Opening replay world...",
+            "replays": "Replays",
+            "editor": "Editor",
+            "rec": "REC"
+        }
+    },
+    "editor": {
+        "toast": {
+            "back_again_to_exit": "Press Back again to exit editor"
+        }
+    },
+    "browser": {
+        "local_replays": "Local Replays"
+    },
+    "export": {
+        "preset": {
+            "png_1080p60": "1080p 60 FPS PNG",
+            "png_720p30": "720p 30 FPS PNG",
+            "png_native": "Native PNG"
         }
     }
 }

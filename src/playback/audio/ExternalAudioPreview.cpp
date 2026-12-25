@@ -2,18 +2,13 @@
 
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/audio/PcmAudioOutput.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-
-#include <mmsystem.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -23,15 +18,14 @@ namespace playback::audio::external {
 
 namespace {
 
-constexpr DWORD  kSampleRate             = 48000;
-constexpr WORD   kChannels               = 2;
-constexpr WORD   kBitsPerSample          = 16;
-constexpr size_t kBufferCount            = 4;
-constexpr size_t kFramesPerBuffer        = 960; // 20 ms at 48 kHz
-constexpr size_t kSamplesPerBuffer       = kFramesPerBuffer * kChannels;
-constexpr DWORD  kBytesPerBuffer         = static_cast<DWORD>(kSamplesPerBuffer * sizeof(int16_t));
-constexpr double kBufferDurationSec      = static_cast<double>(kFramesPerBuffer) / static_cast<double>(kSampleRate);
-constexpr double kClockDriftThresholdSec = 0.15;
+constexpr uint32_t kSampleRate             = 48000;
+constexpr uint16_t kChannels               = 2;
+constexpr uint16_t kBitsPerSample          = 16;
+constexpr size_t   kBufferCount            = 4;
+constexpr size_t   kFramesPerBuffer        = 960; // 20 ms at 48 kHz
+constexpr size_t   kSamplesPerBuffer       = kFramesPerBuffer * kChannels;
+constexpr double   kBufferDurationSec      = static_cast<double>(kFramesPerBuffer) / static_cast<double>(kSampleRate);
+constexpr double   kClockDriftThresholdSec = 0.08;
 
 bool sameSpeedTrack(state::editing::model::SpeedTrack const& a, state::editing::model::SpeedTrack const& b) noexcept {
     if (a.present != b.present || a.enabled != b.enabled || a.locked != b.locked
@@ -53,9 +47,16 @@ bool sameSpeedTrack(state::editing::model::SpeedTrack const& a, state::editing::
     return true;
 }
 
-class ExternalPreviewEngine {
+} // namespace
+
+class ExternalAudioPreview::Impl {
 public:
-    ~ExternalPreviewEngine() { shutdown(); }
+    Impl() : mScratchPcm(kSamplesPerBuffer, 0) {}
+
+    void startup() {
+        std::lock_guard lock(mMutex);
+        mPreviewShutDown = false;
+    }
 
     void update(
         state::editing::model::EditorStateExt const& project,
@@ -66,28 +67,30 @@ public:
         float                                        masterVolume,
         bool                                         masterMuted
     ) {
+        std::lock_guard lock(mMutex);
+        if (mPreviewShutDown) return;
         if (!playing || seeking || exporting || masterMuted || !hasPlayableExternalAudio(project.audioTracks)) {
-            stop();
+            stopLocked();
             return;
         }
-
-        std::lock_guard lock(mMutex);
 
         if (!ensureMapping(project)) {
             return;
         }
-        if (!ensureDeviceOpen()) {
+
+        auto& output = mOutput;
+        if (!ensureDeviceOpen(output)) {
             return;
         }
 
-        reclaimCompletedSlots();
+        output.reclaimCompleted();
 
         double const nowOutSec     = mMapping->unscaledTicksAt(replayTick) / 20.0;
-        size_t const inFlightCount = countInFlightSlots();
+        size_t const inFlightCount = output.inFlightCount();
         double const approxPlaySec = mNextWriteOutSec - static_cast<double>(inFlightCount) * kBufferDurationSec;
 
         if (!mStreamAnchored || std::abs(nowOutSec - approxPlaySec) > kClockDriftThresholdSec) {
-            resetStreamLocked();
+            output.reset();
             mNextWriteOutSec = nowOutSec;
             mStreamAnchored  = true;
         } else if (inFlightCount == 0 && nowOutSec > mNextWriteOutSec) {
@@ -95,32 +98,33 @@ public:
         }
 
         float const safeMasterVol = std::isfinite(masterVolume) ? std::clamp(masterVolume, 0.0f, 2.0f) : 1.0f;
+        if (mScratchPcm.size() != kSamplesPerBuffer) {
+            mScratchPcm.resize(kSamplesPerBuffer);
+        }
 
-        for (auto& slot : mSlots) {
-            if (slot.inFlight || !slot.prepared) continue;
-            fillBufferLocked(project, mNextWriteOutSec, safeMasterVol, slot.pcm);
-            slot.header.dwFlags &= ~static_cast<DWORD>(WHDR_DONE);
-            if (waveOutWrite(mWaveOut, &slot.header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-                closeDeviceLocked();
+        size_t const availableSlots = output.availableSlotCount();
+        for (size_t i = 0; i < availableSlots; ++i) {
+            fillBufferLocked(project, mNextWriteOutSec, safeMasterVol, mScratchPcm);
+            if (!output.submitBuffer(mScratchPcm.data(), mScratchPcm.size())) {
+                output.close();
+                mStreamAnchored = false;
                 return;
             }
-            slot.inFlight     = true;
             mNextWriteOutSec += kBufferDurationSec;
         }
     }
 
     void stop() {
         std::lock_guard lock(mMutex);
-        if (mWaveOut != nullptr && (mStreamAnchored || countInFlightSlots() > 0)) {
-            resetStreamLocked();
-        }
-        mStreamAnchored  = false;
-        mNextWriteOutSec = 0.0;
+        if (!mPreviewShutDown) stopLocked();
     }
 
     void shutdown() {
         std::lock_guard lock(mMutex);
-        closeDeviceLocked();
+        if (mPreviewShutDown) return;
+        mPreviewShutDown = true;
+        mOutput.close();
+        mScratchPcm.clear();
         mMapping.reset();
         mCachedSpeedTrack     = {};
         mCachedTimelapseTrack = {};
@@ -130,12 +134,11 @@ public:
     }
 
 private:
-    struct WaveBufferSlot {
-        WAVEHDR              header{};
-        std::vector<int16_t> pcm;
-        bool                 prepared{false};
-        bool                 inFlight{false};
-    };
+    void stopLocked() {
+        if (mOutput.isOpen() && (mStreamAnchored || mOutput.inFlightCount() > 0)) mOutput.reset();
+        mStreamAnchored  = false;
+        mNextWriteOutSec = 0.0;
+    }
 
     bool ensureMapping(state::editing::model::EditorStateExt const& project) {
         if (!mMapping || mCachedTotalTicks != project.totalTicks
@@ -149,77 +152,16 @@ private:
         return mMapping.has_value();
     }
 
-    bool ensureDeviceOpen() {
-        if (mWaveOut != nullptr) return true;
+    static bool ensureDeviceOpen(PcmAudioOutput& output) {
+        if (output.isOpen()) return true;
 
-        WAVEFORMATEX wfx{};
-        wfx.wFormatTag      = WAVE_FORMAT_PCM;
-        wfx.nChannels       = kChannels;
-        wfx.nSamplesPerSec  = kSampleRate;
-        wfx.wBitsPerSample  = kBitsPerSample;
-        wfx.nBlockAlign     = kChannels * (kBitsPerSample / 8);
-        wfx.nAvgBytesPerSec = kSampleRate * wfx.nBlockAlign;
-        wfx.cbSize          = 0;
-
-        if (waveOutOpen(&mWaveOut, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-            mWaveOut = nullptr;
-            return false;
-        }
-
-        for (auto& slot : mSlots) {
-            slot.pcm.assign(kSamplesPerBuffer, 0);
-            slot.header                = {};
-            slot.header.lpData         = reinterpret_cast<LPSTR>(slot.pcm.data());
-            slot.header.dwBufferLength = kBytesPerBuffer;
-            slot.inFlight              = false;
-            if (waveOutPrepareHeader(mWaveOut, &slot.header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-                closeDeviceLocked();
-                return false;
-            }
-            slot.prepared = true;
-        }
-        return true;
-    }
-
-    void closeDeviceLocked() {
-        if (mWaveOut == nullptr) return;
-        waveOutReset(mWaveOut);
-        for (auto& slot : mSlots) {
-            if (slot.prepared) {
-                waveOutUnprepareHeader(mWaveOut, &slot.header, sizeof(WAVEHDR));
-                slot.prepared = false;
-            }
-            slot.inFlight = false;
-            slot.header   = {};
-            slot.pcm.clear();
-        }
-        waveOutClose(mWaveOut);
-        mWaveOut        = nullptr;
-        mStreamAnchored = false;
-    }
-
-    void resetStreamLocked() {
-        if (mWaveOut == nullptr) return;
-        waveOutReset(mWaveOut);
-        for (auto& slot : mSlots) {
-            slot.inFlight = false;
-        }
-    }
-
-    void reclaimCompletedSlots() {
-        for (auto& slot : mSlots) {
-            if (slot.inFlight && (slot.header.dwFlags & WHDR_DONE) != 0) {
-                slot.inFlight = false;
-            }
-        }
-    }
-
-    [[nodiscard]] size_t countInFlightSlots() const noexcept {
-        size_t count = 0;
-        for (auto const& slot : mSlots) {
-            if (slot.inFlight) ++count;
-        }
-        return count;
+        PcmAudioSpec spec{};
+        spec.sampleRate      = kSampleRate;
+        spec.channels        = kChannels;
+        spec.bitsPerSample   = kBitsPerSample;
+        spec.framesPerBuffer = static_cast<uint32_t>(kFramesPerBuffer);
+        spec.bufferCount     = static_cast<uint32_t>(kBufferCount);
+        return output.open(spec);
     }
 
     void fillBufferLocked(
@@ -283,9 +225,10 @@ private:
         }
     }
 
+    PcmAudioOutput                            mOutput;
     std::mutex                                mMutex;
-    HWAVEOUT                                  mWaveOut{nullptr};
-    std::array<WaveBufferSlot, kBufferCount>  mSlots;
+    std::vector<int16_t>                      mScratchPcm;
+    bool                                      mPreviewShutDown{false};
     bool                                      mStreamAnchored{false};
     double                                    mNextWriteOutSec{0.0};
     std::optional<keyframe::SpeedTimeMapping> mMapping;
@@ -294,12 +237,33 @@ private:
     int                                       mCachedTotalTicks{-1};
 };
 
-ExternalPreviewEngine& previewEngine() {
-    static ExternalPreviewEngine instance;
-    return instance;
+ExternalAudioPreview::ExternalAudioPreview() : mImpl(std::make_unique<Impl>()) {}
+
+ExternalAudioPreview::~ExternalAudioPreview() { shutdown(); }
+
+ExternalAudioPreview& ExternalAudioPreview::instance() {
+    // Explicit shutdown on disable; never lock or close the device during static destruction.
+    static auto* sInstance = new ExternalAudioPreview();
+    return *sInstance;
 }
 
-} // namespace
+void ExternalAudioPreview::startup() { mImpl->startup(); }
+
+void ExternalAudioPreview::shutdown() { mImpl->shutdown(); }
+
+void ExternalAudioPreview::stop() { mImpl->stop(); }
+
+void ExternalAudioPreview::update(
+    state::editing::model::EditorStateExt const& project,
+    long double                                  replayTick,
+    bool                                         playing,
+    bool                                         seeking,
+    bool                                         exporting,
+    float                                        masterVolume,
+    bool                                         masterMuted
+) {
+    mImpl->update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+}
 
 void updatePreview(
     state::editing::model::EditorStateExt const& project,
@@ -310,11 +274,14 @@ void updatePreview(
     float                                        masterVolume,
     bool                                         masterMuted
 ) {
-    previewEngine().update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+    ExternalAudioPreview::instance()
+        .update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
 }
 
-void stopPreview() { previewEngine().stop(); }
+void stopPreview() { ExternalAudioPreview::instance().stop(); }
 
-void shutdownPreview() { previewEngine().shutdown(); }
+void startupPreview() { ExternalAudioPreview::instance().startup(); }
+
+void shutdownPreview() { ExternalAudioPreview::instance().shutdown(); }
 
 } // namespace playback::audio::external

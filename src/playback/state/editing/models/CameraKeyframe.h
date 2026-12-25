@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "MathTypes.h"
+#include "playback/core/model/CameraKeyframeMode.h"
 
 #include <optional>
 #include <string>
@@ -19,11 +20,7 @@ enum class CameraInterpolationType : uint8_t {
     CubicBezier,
 };
 
-enum class CameraKeyframeMode : uint8_t {
-    Interpolated = 0,
-    FirstPerson  = 1,
-    ThirdPerson  = 2,
-};
+using playback::core::model::CameraKeyframeMode;
 
 struct CameraKeyframe {
     Vec3  position{0, 80, 0};

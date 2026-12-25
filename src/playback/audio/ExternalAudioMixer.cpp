@@ -3,19 +3,101 @@
 #include "playback/audio/ExportAudioWav.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <system_error>
 
 namespace playback::audio::external {
 
 namespace {
 
-std::string pathToUtf8(std::filesystem::path const& path) {
-    auto const u8 = path.u8string();
-    return std::string(reinterpret_cast<char const*>(u8.data()), u8.size());
+constexpr size_t BlockFrames = 16384;
+constexpr auto   SampleRate  = exportcap::WavWriter::SampleRate;
+static_assert(SampleRate == DecodedAudioAsset::SampleRate);
+
+uint16_t le16(uint8_t const* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t le32(uint8_t const* p) { return le16(p) | (uint32_t{le16(p + 2)} << 16); }
+
+void addFrame(float* out, uint16_t channels, float left, float right) {
+    if (channels == 2) {
+        out[0] += left;
+        out[1] += right;
+    } else {
+        out[0] += (left + right) * 0.5f;
+    }
 }
+
+// Native capture is already at export rate. Never pass this potentially multi-hour stream to the clip decoder.
+struct GameWav {
+    std::ifstream        file;
+    std::vector<uint8_t> bytes;
+    uint16_t             channels{}, stride{}, width{};
+    bool                 floating{};
+
+    bool open(std::filesystem::path const& path, size_t frames) {
+        file.open(path, std::ios::binary | std::ios::ate);
+        auto const length = static_cast<std::streamoff>(file.tellg());
+        uint8_t    buf[18]{};
+        auto       read = [&](int n) { return bool(file.read(reinterpret_cast<char*>(buf), n)); };
+        if (length < 44 || !file.seekg(0) || !read(12) || std::memcmp(buf, "RIFF", 4) || std::memcmp(buf + 8, "WAVE", 4)
+            || int64_t{le32(buf + 4)} + 8 != length)
+            return false;
+
+        int64_t dataOffset = 0;
+        for (int64_t pos = 12; pos < length;) {
+            if (length - pos < 8 || !file.seekg(pos) || !read(8)) return false;
+            pos                  += 8;
+            int64_t const size    = le32(buf + 4);
+            int64_t const padded  = size + (size & 1);
+            if (padded > length - pos) return false;
+            if (!std::memcmp(buf, "fmt ", 4)) {
+                if (stride || (size != 16 && size != 18) || !read(static_cast<int>(size))
+                    || (size == 18 && le16(buf + 16)))
+                    return false;
+                auto const format = le16(buf);
+                channels          = le16(buf + 2);
+                stride            = le16(buf + 12);
+                auto const bits   = le16(buf + 14);
+                floating          = format == 3;
+                if (floating ? bits != 32 : (format != 1 || !bits || bits > 32 || bits % 8)) return false;
+                width = bits / 8;
+                if (!channels || channels > 2 || stride != channels * width || le32(buf + 4) != SampleRate
+                    || le32(buf + 8) != SampleRate * stride)
+                    return false;
+            } else if (!std::memcmp(buf, "data", 4)) {
+                if (!stride || dataOffset || size % stride || static_cast<uint64_t>(size / stride) < frames)
+                    return false;
+                dataOffset = pos;
+            }
+            pos += padded;
+        }
+        return dataOffset && file.seekg(dataOffset);
+    }
+
+    float sample(uint8_t const* p) const {
+        if (floating) return std::bit_cast<float>(le32(p));
+        if (width == 1) return (p[0] - 128) / 128.0f;
+        // Left-align signed PCM in a 32-bit word before scaling.
+        uint32_t value = 0;
+        for (unsigned i = 0; i < width; ++i) value = (value >> 8) | (uint32_t{p[i]} << 24);
+        return static_cast<float>(std::bit_cast<int32_t>(value)) / 2147483648.0f;
+    }
+
+    bool mix(float* out, size_t frames, uint16_t outChannels) {
+        bytes.resize(frames * stride);
+        if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return false;
+        for (size_t i = 0; i < frames; ++i) {
+            auto const* p    = bytes.data() + i * stride;
+            float const left = sample(p);
+            addFrame(out + i * outChannels, outChannels, left, channels == 2 ? sample(p + width) : left);
+        }
+        return true;
+    }
+};
 
 bool isTrackPlayable(state::editing::model::AudioTrack const& track) noexcept {
     return track.enabled && !track.muted && std::isfinite(track.volume) && track.volume > 0.0f;
@@ -74,51 +156,10 @@ bool resolveClipStartInSegment(
     return true;
 }
 
-bool mixAssetRange(
-    DecodedAudioAsset const& asset,
-    double                   srcStartSec,
-    double                   outStartSec,
-    double                   durationSec,
-    float                    gain,
-    uint16_t                 outChannels,
-    size_t                   totalSamples,
-    std::vector<float>&      mixBuffer
-) {
-    if (durationSec <= 0.0 || !std::isfinite(gain) || gain <= 0.0f || asset.frameCount() == 0) return false;
-
-    int64_t const outIdxSigned = std::llround(outStartSec * static_cast<double>(DecodedAudioAsset::SampleRate));
-    int64_t const srcIdxSigned = std::llround(srcStartSec * static_cast<double>(DecodedAudioAsset::SampleRate));
-    int64_t const countSigned  = std::llround(durationSec * static_cast<double>(DecodedAudioAsset::SampleRate));
-    if (countSigned <= 0) return false;
-
-    size_t const outIdx = outIdxSigned > 0 ? static_cast<size_t>(outIdxSigned) : 0;
-    size_t const srcIdx = srcIdxSigned > 0 ? static_cast<size_t>(srcIdxSigned) : 0;
-    size_t       count  = static_cast<size_t>(countSigned);
-
-    if (outIdx >= totalSamples || srcIdx >= asset.frameCount()) return false;
-    count = std::min(count, totalSamples - outIdx);
-    count = std::min(count, static_cast<size_t>(asset.frameCount()) - srcIdx);
-    if (count == 0) return false;
-
-    for (size_t i = 0; i < count; ++i) {
-        float const l = asset.pcmInterleaved[(srcIdx + i) * 2] * gain;
-        float const r = asset.pcmInterleaved[(srcIdx + i) * 2 + 1] * gain;
-        if (outChannels == 2) {
-            mixBuffer[(outIdx + i) * 2]     += l;
-            mixBuffer[(outIdx + i) * 2 + 1] += r;
-        } else {
-            mixBuffer[outIdx + i] += 0.5f * (l + r);
-        }
-    }
-    return true;
-}
-
-double computePreStartElapsedSeconds(
-    exporting::ExportSettings const& settings,
-    int64_t                          firstSegInTick,
-    int                              clipStartTick
-) noexcept {
-    int64_t const deltaTicks = firstSegInTick - static_cast<int64_t>(clipStartTick);
+double computePreStartElapsedSeconds(exporting::CompiledExportPlan const& plan, int clipStartTick) {
+    auto const&   settings   = plan.settings;
+    auto const&   first      = plan.segments.front();
+    int64_t const deltaTicks = first.inTick - static_cast<int64_t>(clipStartTick);
     if (deltaTicks <= 0) return 0.0;
     if (settings.timelapse && settings.timelapseIntervalMs > 0 && settings.frameRate.denominator > 0) {
         double const ticksPerOutputSec =
@@ -126,6 +167,15 @@ double computePreStartElapsedSeconds(
             * (static_cast<double>(settings.frameRate.numerator) / static_cast<double>(settings.frameRate.denominator));
         if (ticksPerOutputSec > 0.0) {
             return static_cast<double>(deltaTicks) / ticksPerOutputSec;
+        }
+    }
+    // The driver has already integrated pre-roll against the original keyframes. Standalone callers
+    // only have the exported frames, so extend their initial rate backwards for constant-speed plans.
+    if (!plan.precomputedFrames.empty() && first.frameCount > 1) {
+        double const step = replayTickAtFrame(plan, first.firstFrame + 1) - replayTickAtFrame(plan, first.firstFrame);
+        if (step > 0.0) {
+            return static_cast<double>(deltaTicks) * settings.frameRate.denominator
+                 / (step * settings.frameRate.numerator);
         }
     }
     return static_cast<double>(deltaTicks) / 20.0;
@@ -159,46 +209,50 @@ bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> con
     return false;
 }
 
-bool mixExternalAudioForExport(
+bool mixExternalAudioForExportWithLoader(
     exporting::CompiledExportPlan const&                  plan,
     std::vector<state::editing::model::AudioTrack> const& tracks,
     std::filesystem::path const&                          gameAudioSidecarWav,
-    std::filesystem::path const&                          outputWavPath
+    std::filesystem::path const&                          outputWavPath,
+    AudioAssetLoaderFn const&                             loader,
+    std::string&                                          error
 ) {
-    if (plan.frameCount == 0 || plan.settings.frameRate.numerator <= 0 || plan.settings.frameRate.denominator <= 0) {
+    error.clear();
+    auto fail = [&](std::string const& message) {
+        error = message;
         return false;
+    };
+    if (!plan.frameCount || plan.settings.frameRate.numerator <= 0 || plan.settings.frameRate.denominator <= 0) {
+        return fail("Invalid audio export frame count or rate");
     }
 
     long double const frameDurLd = static_cast<long double>(plan.settings.frameRate.denominator)
                                  / static_cast<long double>(plan.settings.frameRate.numerator);
-    long double const totalDurationLd = static_cast<long double>(plan.frameCount) * frameDurLd;
-    int64_t const     totalSamplesSigned =
-        std::llround(totalDurationLd * static_cast<long double>(DecodedAudioAsset::SampleRate));
-    if (totalSamplesSigned <= 0) {
-        return false;
+    uint16_t const outChannels = plan.settings.audioStereo ? 2 : 1;
+    auto const     rounded     = std::round(
+        static_cast<long double>(plan.frameCount) * SampleRate * plan.settings.frameRate.denominator
+        / plan.settings.frameRate.numerator
+    );
+    if (rounded < 1 || rounded > (uint64_t{UINT32_MAX} - 36) / sizeof(float) / outChannels) {
+        return fail("Mixed WAV duration is empty or exceeds the RIFF size limit");
+    }
+    size_t const totalSamples = static_cast<size_t>(rounded);
+    bool const   hasGame      = !gameAudioSidecarWav.empty();
+    if (!hasGame && plan.settings.audio) return fail("Missing required game audio WAV path");
+    GameWav game;
+    if (hasGame && !game.open(gameAudioSidecarWav, totalSamples)) {
+        return fail("Unable to open game WAV or invalid/truncated 48 kHz PCM or float sidecar");
     }
 
-    size_t const   totalSamples = static_cast<size_t>(totalSamplesSigned);
-    uint16_t const outChannels  = plan.settings.audioStereo ? 2 : 1;
-    double const   frameDurSec  = static_cast<double>(frameDurLd);
-    double const   totalDurationSec =
-        static_cast<double>(totalSamples) / static_cast<double>(DecodedAudioAsset::SampleRate);
-
-    std::vector<float> mixBuffer(totalSamples * outChannels, 0.0f);
-    bool               anyAudioMixed = false;
-
-    if (!gameAudioSidecarWav.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(gameAudioSidecarWav, ec) && !ec) {
-            auto const gameAsset = loadAudioFileSync(pathToUtf8(gameAudioSidecarWav));
-            if (gameAsset && gameAsset->state == AudioLoadState::Ready && gameAsset->frameCount() > 0) {
-                if (mixAssetRange(*gameAsset, 0.0, 0.0, totalDurationSec, 1.0f, outChannels, totalSamples, mixBuffer)) {
-                    anyAudioMixed = true;
-                }
-            }
-        }
-    }
-
+    struct ClipRange {
+        state::editing::model::AudioClip const*  clip;
+        size_t                                   start;
+        double                                   elapsed;
+        float                                    gain;
+        std::shared_ptr<DecodedAudioAsset const> asset{};
+        size_t                                   source{}, end{};
+    };
+    std::vector<ClipRange> ranges;
     if (!plan.segments.empty()) {
         auto const& firstSeg = plan.segments.front();
         for (auto const& track : tracks) {
@@ -206,78 +260,115 @@ bool mixExternalAudioForExport(
             for (auto const& clip : track.clips) {
                 if (!isClipPlayable(clip)) continue;
 
-                auto const asset = loadAudioFileSync(clip.filePath);
-                if (!asset || asset->state != AudioLoadState::Ready || asset->frameCount() == 0) {
+                double elapsed = 0.0, startSec = 0.0;
+                if (clip.startTick < firstSeg.inTick) {
+                    elapsed = computePreStartElapsedSeconds(plan, clip.startTick);
+                    // Zero duration means play to EOF, so only an explicit end can rule out overlap here.
+                    if (clip.durationSeconds > 0 && clip.durationSeconds <= elapsed) continue;
+                } else if (std::none_of(plan.segments.begin(), plan.segments.end(), [&](auto const& seg) {
+                               return resolveClipStartInSegment(
+                                   plan,
+                                   seg,
+                                   clip.startTick,
+                                   static_cast<double>(frameDurLd),
+                                   startSec
+                               );
+                           })) {
                     continue;
                 }
-
-                double const effectiveDur = effectiveAudioClipDurationSeconds(clip, asset.get());
-                if (effectiveDur <= 0.0) continue;
-
-                double const trimStart =
-                    std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
-                float const gain = track.volume * clip.volume;
-
-                if (static_cast<int64_t>(clip.startTick) < firstSeg.inTick) {
-                    double const preElapsed =
-                        computePreStartElapsedSeconds(plan.settings, firstSeg.inTick, clip.startTick);
-                    if (preElapsed < effectiveDur) {
-                        double const dur = std::min(effectiveDur - preElapsed, totalDurationSec);
-                        if (mixAssetRange(
-                                *asset,
-                                trimStart + preElapsed,
-                                0.0,
-                                dur,
-                                gain,
-                                outChannels,
-                                totalSamples,
-                                mixBuffer
-                            )) {
-                            anyAudioMixed = true;
-                        }
-                    }
-                    continue;
-                }
-
-                for (auto const& seg : plan.segments) {
-                    double outStartSec = 0.0;
-                    if (resolveClipStartInSegment(plan, seg, clip.startTick, frameDurSec, outStartSec)) {
-                        if (outStartSec < totalDurationSec) {
-                            double const dur = std::min(effectiveDur, totalDurationSec - outStartSec);
-                            if (mixAssetRange(
-                                    *asset,
-                                    trimStart,
-                                    outStartSec,
-                                    dur,
-                                    gain,
-                                    outChannels,
-                                    totalSamples,
-                                    mixBuffer
-                                )) {
-                                anyAudioMixed = true;
-                            }
-                        }
-                        break;
-                    }
-                }
+                auto const start = std::round(startSec * SampleRate);
+                if (start < totalSamples)
+                    ranges.push_back({&clip, static_cast<size_t>(start), elapsed, track.volume * clip.volume});
             }
         }
     }
 
-    if (!anyAudioMixed) {
-        return false;
+    // Some containers keep the mix at the original sidecar path. Stage it until the input is closed.
+    std::error_code ec;
+    bool const      inPlace = hasGame
+                      && (gameAudioSidecarWav == outputWavPath
+                          || std::filesystem::equivalent(gameAudioSidecarWav, outputWavPath, ec));
+    auto               target  = outputWavPath;
+    auto               staging = outputWavPath;
+    std::vector<float> mixBuffer(BlockFrames * outChannels);
+    if (inPlace) {
+        staging += ".mix-tmp";
+        if (!std::filesystem::create_directory(staging, ec)) return fail("Unable to stage in-place audio mix");
+        target = staging / "audio.wav";
     }
-
-    for (float& s : mixBuffer) {
-        s = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
-    }
-
     exportcap::WavWriter writer;
-    if (!writer.open(outputWavPath, outChannels)) {
-        return false;
+    bool const           ready    = writer.open(target, outChannels);
+    bool const           created  = writer.isOpen();
+    auto                 abortMix = [&](std::string const& message) {
+        (void)writer.finalize();
+        if (created && std::filesystem::is_regular_file(target, ec)) std::filesystem::remove(target, ec);
+        if (inPlace) std::filesystem::remove(staging, ec);
+        return fail(message);
+    };
+    if (!ready) return abortMix("Unable to open mixed WAV for writing");
+    for (size_t base = 0; base < totalSamples; base += BlockFrames) {
+        size_t const count = std::min(BlockFrames, totalSamples - base);
+        mixBuffer.assign(count * outChannels, 0.0f);
+        if (hasGame && !game.mix(mixBuffer.data(), count, outChannels)) return abortMix("Game WAV read failed");
+        for (auto& range : ranges) {
+            if (range.start >= base + count) continue;
+            if (!range.asset) {
+                auto const& clip = *range.clip;
+                try {
+                    if (loader) range.asset = loader(clip.filePath);
+                } catch (...) {
+                    return abortMix("External audio loader failed: " + clip.filePath);
+                }
+                auto const* asset = range.asset.get();
+                if (!asset || asset->state != AudioLoadState::Ready || !asset->frameCount()
+                    || asset->pcmInterleaved.size() % 2 || !std::isfinite(asset->durationSeconds)
+                    || asset->durationSeconds <= 0) {
+                    return abortMix(
+                        "Unable to decode external audio: " + clip.filePath + (asset ? " " + asset->errorMessage : "")
+                    );
+                }
+                double const duration = effectiveAudioClipDurationSeconds(clip, asset) - range.elapsed;
+                double const trim   = std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
+                auto const   source = std::round((trim + range.elapsed) * SampleRate);
+                if (duration <= 0 || source >= static_cast<double>(asset->frameCount())) {
+                    range.start = totalSamples;
+                    range.asset.reset();
+                    continue;
+                }
+                range.source = static_cast<size_t>(source);
+                size_t const available =
+                    std::min(totalSamples - range.start, asset->pcmInterleaved.size() / 2 - range.source);
+                range.end =
+                    range.start
+                    + static_cast<size_t>(std::min(static_cast<double>(available), std::round(duration * SampleRate)));
+            }
+            for (size_t i = std::max(base, range.start); i < std::min(base + count, range.end); ++i) {
+                auto const* src = range.asset->pcmInterleaved.data() + (range.source + i - range.start) * 2;
+                addFrame(
+                    mixBuffer.data() + (i - base) * outChannels,
+                    outChannels,
+                    src[0] * range.gain,
+                    src[1] * range.gain
+                );
+            }
+            if (range.end <= base + count) {
+                range.start = totalSamples;
+                range.asset.reset();
+            }
+        }
+        for (float& s : mixBuffer) s = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
+        if (!writer.append(mixBuffer.data(), mixBuffer.size())) return abortMix("Mixed WAV write failed");
     }
-    writer.append(mixBuffer.data(), mixBuffer.size());
-    writer.finalize();
+    if (hasGame) {
+        game.file.close();
+        if (game.file.fail()) return abortMix("Failed to close game WAV");
+    }
+    if (!writer.finalize()) return abortMix("Mixed WAV finalization failed");
+    if (inPlace) {
+        std::filesystem::rename(target, outputWavPath, ec);
+        if (ec) return abortMix("Failed to replace game WAV with mixed WAV");
+        std::filesystem::remove(staging, ec);
+    }
     return true;
 }
 

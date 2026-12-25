@@ -1,6 +1,5 @@
-﻿#include "CameraCommands.h"
+#include "CameraCommands.h"
 
-#include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
 
@@ -81,8 +80,6 @@ void AddKeyframe::execute(model::EditorStateExt& state) {
         key = camera->keysByTick.rbegin()->second;
         // New keyframes default to interpolated lens mode rather than inheriting a person keyframe.
         key.mode = model::CameraKeyframeMode::Interpolated;
-    } else if (auto captured = keyframe::captureClientCamera()) {
-        key.fov = captured->fov;
     }
     camera->keysByTick.insert_or_assign(tick, std::move(key));
 }
@@ -455,7 +452,7 @@ void MoveKeyframes::execute(model::EditorStateExt& state) {
 
     auto before = state;
     for (auto const& [cameraId, ticks] : moving) {
-        auto*                                camera = findCamera(state, cameraId);
+        auto*                                              camera = findCamera(state, cameraId);
         std::vector<std::pair<int, model::CameraKeyframe>> lifted;
         for (int const tick : ticks) {
             auto node = camera->keysByTick.extract(tick);
@@ -746,13 +743,13 @@ void SetCameraKeyframeThirdPersonSettings::execute(model::EditorStateExt& state)
         return;
     }
 
-    auto&       target         = key->second;
-    bool const  custom         = mSettings.thirdPersonCustom;
-    float const distance       = std::max(0.0f, sanitizeFinite(mSettings.thirdPersonDistance, target.thirdPersonDistance));
-    float const yaw            = sanitizeFinite(mSettings.thirdPersonYaw, target.thirdPersonYaw);
+    auto&       target   = key->second;
+    bool const  custom   = mSettings.thirdPersonCustom;
+    float const distance = std::max(0.0f, sanitizeFinite(mSettings.thirdPersonDistance, target.thirdPersonDistance));
+    float const yaw      = sanitizeFinite(mSettings.thirdPersonYaw, target.thirdPersonYaw);
     float const pitch = std::clamp(sanitizeFinite(mSettings.thirdPersonPitch, target.thirdPersonPitch), -89.9f, 89.9f);
-    float const roll           = sanitizeFinite(mSettings.thirdPersonRoll, target.thirdPersonRoll);
-    float const fov            = std::clamp(sanitizeFinite(mSettings.thirdPersonFov, target.thirdPersonFov), 1.0f, 179.0f);
+    float const roll  = sanitizeFinite(mSettings.thirdPersonRoll, target.thirdPersonRoll);
+    float const fov   = std::clamp(sanitizeFinite(mSettings.thirdPersonFov, target.thirdPersonFov), 1.0f, 179.0f);
     model::Vec3 offset{
         sanitizeFinite(mSettings.thirdPersonOffset.x, target.thirdPersonOffset.x),
         sanitizeFinite(mSettings.thirdPersonOffset.y, target.thirdPersonOffset.y),
@@ -922,8 +919,8 @@ void UpdateCameraKeyframePose::execute(model::EditorStateExt& state) {
         float const pitch = sanitizeFinite(mPose.pitch, target.pitch);
         float const roll  = sanitizeFinite(mPose.roll, target.roll);
         float const fov   = std::clamp(sanitizeFinite(mPose.fov, target.fov), 1.0f, 179.0f);
-        if (target.position.x == pos.x && target.position.y == pos.y && target.position.z == pos.z
-            && target.yaw == yaw && target.pitch == pitch && target.roll == roll && target.fov == fov) {
+        if (target.position.x == pos.x && target.position.y == pos.y && target.position.z == pos.z && target.yaw == yaw
+            && target.pitch == pitch && target.roll == roll && target.fov == fov) {
             mBefore.reset();
             return;
         }

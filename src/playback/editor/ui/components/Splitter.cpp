@@ -5,6 +5,7 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace playback::editor::ui {
 
@@ -31,11 +32,11 @@ Band drawBand(char const* id, bool vertical) {
     if (hovered || band.active) {
         dl->AddRectFilled(min, max, band.active ? theme::kAccent : theme::withAlpha(theme::kAccent, 0xa0));
     } else if (vertical) {
-        float const x = (min.x + max.x) * 0.5f;
-        dl->AddRectFilled({x - 1, min.y}, {x + 1, max.y}, theme::kBorder);
+        float const x = std::floor((min.x + max.x) * 0.5f);
+        dl->AddRectFilled({x, min.y}, {x + 1.0f, max.y}, theme::kBorder);
     } else {
-        float const y = (min.y + max.y) * 0.5f;
-        dl->AddRectFilled({min.x, y - 1}, {max.x, y + 1}, theme::kBorder);
+        float const y = std::floor((min.y + max.y) * 0.5f);
+        dl->AddRectFilled({min.x, y}, {max.x, y + 1.0f}, theme::kBorder);
     }
     dl->PopClipRect();
     return band;

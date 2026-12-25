@@ -2,7 +2,7 @@
   "format_version": 3,
   "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
   "tooth": "github.com/wo55555/Playback",
-  "version": "0.4.4-mc26.20",
+  "version": "0.5.0",
   "info": {
     "name": "Playback",
     "description": "Open-source Minecraft Bedrock replay mod with recording, cinematic camera keyframes, and experimental video export.",
@@ -19,16 +19,16 @@
   },
   "variants": [
     {
-      "label": "client",
+      "label": "client_mc26_10",
       "platform": "win-x64",
       "dependencies": {
-        "github.com/LiteLDev/LeviLamina#client": "26.20.*"
+        "github.com/LiteLDev/LeviLamina#client": "26.10.*"
       },
       "assets": [
         {
           "type": "zip",
           "urls": [
-            "https://{{tooth}}/releases/download/v{{version}}/Playback-client-windows-x64.zip"
+            "https://{{tooth}}/releases/download/v{{version}}/Playback-mc26.10-windows-x64.zip"
           ],
           "placements": [
             {
@@ -41,18 +41,107 @@
       ],
       "preserve_files": [
         "mods/playback/data/"
+      ]
+    },
+    {
+      "label": "client_mc26_20",
+      "platform": "win-x64",
+      "dependencies": {
+        "github.com/LiteLDev/LeviLamina#client": "26.20.*"
+      },
+      "assets": [
+        {
+          "type": "zip",
+          "urls": [
+            "https://{{tooth}}/releases/download/v{{version}}/Playback-mc26.20-windows-x64.zip"
+          ],
+          "placements": [
+            {
+              "type": "dir",
+              "src": "playback/",
+              "dest": "mods/playback/"
+            }
+          ]
+        }
       ],
-      "remove_files": [],
-      "scripts": {
-        "pre_install": [],
-        "install": [],
-        "post_install": [],
-        "pre_pack": [],
-        "post_pack": [],
-        "pre_uninstall": [],
-        "uninstall": [],
-        "post_uninstall": []
-      }
+      "preserve_files": [
+        "mods/playback/data/"
+      ]
+    },
+    {
+      "label": "client_mc26_40",
+      "platform": "win-x64",
+      "dependencies": {
+        "github.com/LiteLDev/LeviLamina#client": ">=26.40.5 <26.41.0"
+      },
+      "assets": [
+        {
+          "type": "zip",
+          "urls": [
+            "https://{{tooth}}/releases/download/v{{version}}/Playback-mc26.40-windows-x64.zip"
+          ],
+          "placements": [
+            {
+              "type": "dir",
+              "src": "playback/",
+              "dest": "mods/playback/"
+            }
+          ]
+        }
+      ],
+      "preserve_files": [
+        "mods/playback/data/"
+      ]
+    },
+    {
+      "label": "client_mc26_50",
+      "platform": "win-x64",
+      "dependencies": {
+        "github.com/LiteLDev/LeviLamina#client": "26.51.*"
+      },
+      "assets": [
+        {
+          "type": "zip",
+          "urls": [
+            "https://{{tooth}}/releases/download/v{{version}}/Playback-mc26.50-windows-x64.zip"
+          ],
+          "placements": [
+            {
+              "type": "dir",
+              "src": "playback/",
+              "dest": "mods/playback/"
+            }
+          ]
+        }
+      ],
+      "preserve_files": [
+        "mods/playback/data/"
+      ]
+    },
+    {
+      "label": "client_mc26_60",
+      "platform": "win-x64",
+      "dependencies": {
+        "github.com/LiteLDev/LeviLamina#client": ">=26.60.12 <26.61.0"
+      },
+      "assets": [
+        {
+          "type": "zip",
+          "urls": [
+            "https://{{tooth}}/releases/download/v{{version}}/Playback-mc26.60-windows-x64.zip"
+          ],
+          "placements": [
+            {
+              "type": "dir",
+              "src": "playback/",
+              "dest": "mods/playback/"
+            }
+          ]
+        }
+      ],
+      "preserve_files": [
+        "mods/playback/data/"
+      ]
     }
   ]
 }

@@ -3,7 +3,7 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,7 +12,7 @@
 namespace playback::editor::ui {
 
 using namespace playback::state::editing::model;
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -39,11 +39,11 @@ bool cameraMatchesSearch(const CameraEntity& camera, std::string_view query) {
 
 void TrackTreeModel::setSearch(std::string_view query) { mSearch = query; }
 
-void TrackTreeModel::rebuild(const EditorStateExt& state) {
+void TrackTreeModel::rebuild(const EditorStateExt& state, float rowHeightOverride) {
     mRows.clear();
     mRows.reserve(state.cameras.size() + state.audioTracks.size() + 4);
 
-    float const rowHeight = metrics::cameraRow();
+    float const rowHeight = (rowHeightOverride > 0.0f) ? rowHeightOverride : metrics::cameraRow();
 
     for (int index = 0; index < static_cast<int>(state.cameras.size()); ++index) {
         const auto& camera = state.cameras[index];

@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/core/format/ReplayCompatibility.h"
+
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -21,16 +23,19 @@ enum class ReplayBrowserOperation {
 };
 
 struct ReplayBrowserEntry {
-    std::filesystem::path           path;
-    std::string                     replayId;
-    std::string                     replayName;
-    std::string                     worldName;
-    int                             durationTicks{};
-    int                             totalTicks{};
-    std::uintmax_t                  fileSize{};
-    std::filesystem::file_time_type lastModified{};
-    bool                            canOpen{};
-    std::string                     problem;
+    std::filesystem::path                 path;
+    std::string                           replayId;
+    std::string                           replayName;
+    std::string                           worldName;
+    std::string                           gameVersion;
+    int                                   protocolVersion{};
+    core::format::ReplayCompatibilityMode compatibilityMode{core::format::ReplayCompatibilityMode::Incompatible};
+    int                                   durationTicks{};
+    int                                   totalTicks{};
+    std::uintmax_t                        fileSize{};
+    std::filesystem::file_time_type       lastModified{};
+    bool                                  canOpen{};
+    std::string                           problem;
 
     [[nodiscard]] std::string displayName() const {
         return replayName.empty() || replayName == "Unnamed" ? path.stem().string() : replayName;

@@ -1,0 +1,156 @@
+#pragma once
+
+#include "playback/io/ArchiveEntryWriter.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace playback::core::io::packs {
+
+// A server resource pack; directory is empty while the client has not loaded it.
+struct ServerPackSource {
+    std::string           uuid;
+    std::string           version;
+    std::string           folder;
+    std::filesystem::path directory;
+    int                   origin{-1};
+};
+
+struct ServerPackSnapshot {
+    std::vector<ServerPackSource>      announced;
+    std::vector<std::filesystem::path> cacheDirectories;
+};
+
+struct EmbedJobResult {
+    size_t present{};
+    size_t zipped{};
+    size_t failed{};
+};
+
+struct PackExportStats {
+    size_t   packs{};
+    size_t   entries{};
+    uint64_t bytes{};
+};
+
+struct EmbeddedPackIndex {
+    std::unordered_set<std::string> folders;
+    std::unordered_set<std::string> keys;
+    size_t                          files{};
+};
+
+struct InspectedEmbeddedPacks {
+    std::string       indexText;
+    EmbeddedPackIndex index;
+};
+
+struct PreparedPackMount {
+    std::filesystem::path mountDir;
+    std::filesystem::path embeddedDir;
+    std::filesystem::path localCacheDir;
+    EmbeddedPackIndex     index;
+    size_t                files{};
+    bool                  fromCache{false};
+    size_t                mountedFolders{};
+};
+
+struct PackCopyResult {
+    uint64_t files{};
+    uint64_t bytes{};
+};
+
+// Pure path/key/manifest helpers.
+[[nodiscard]] std::filesystem::path                        fromUtf8(std::string_view text);
+[[nodiscard]] std::string                                  toUtf8(std::filesystem::path const& path);
+[[nodiscard]] std::string                                  lowercase(std::string_view text);
+[[nodiscard]] std::string                                  packKey(std::string_view uuid, std::string_view version);
+[[nodiscard]] std::string                                  folderFor(std::string const& key);
+[[nodiscard]] bool                                         isSafeComponent(std::string_view component);
+[[nodiscard]] bool                                         isFolderName(std::string_view folder);
+[[nodiscard]] std::optional<std::vector<std::string_view>> splitSafePath(std::string_view relative);
+[[nodiscard]] std::optional<std::string>                   manifestKey(std::filesystem::path const& packDir);
+[[nodiscard]] std::optional<EmbeddedPackIndex>             parseEmbeddedPackIndex(std::string_view indexJson);
+[[nodiscard]] std::optional<PackCopyResult>
+copyPackDirectory(std::filesystem::path const& source, std::filesystem::path const& destination);
+
+// Pack worker thread: zips each loaded pack into <recordDir>/resource_packs/<folder>.zip.
+EmbedJobResult embedServerPacks(
+    std::filesystem::path const& recordDir,
+    ServerPackSnapshot const&    snapshot,
+    std::atomic<bool> const*     stopRequested = nullptr
+);
+
+// Before export: zips announced packs that were never embedded from the recorded cache directories.
+// Returns how many announced packs are still missing afterwards.
+size_t completeServerPacks(std::filesystem::path const& recordDir);
+
+// Export thread: clones each pack zip (or leftover pack directory) into resource_packs/<folder>/... of dest.
+// Throws on an invalid index or incomplete pack so the caller can discard the archive and retain staging.
+[[nodiscard]] PackExportStats
+writeReplayResourcePacks(playback::io::ArchiveEntryWriter& writer, std::filesystem::path const& recordDir);
+
+// Independent of AsyncArchiveWriter so pack I/O cannot stall chunk writes.
+class PackEmbedWorker {
+public:
+    explicit PackEmbedWorker(std::filesystem::path recordDir);
+    ~PackEmbedWorker();
+
+    PackEmbedWorker(PackEmbedWorker const&)            = delete;
+    PackEmbedWorker& operator=(PackEmbedWorker const&) = delete;
+    PackEmbedWorker(PackEmbedWorker&&)                 = delete;
+    PackEmbedWorker& operator=(PackEmbedWorker&&)      = delete;
+
+    void submit(ServerPackSnapshot snapshot);
+
+    // Runs the queued jobs to completion, then stops the thread.
+    void finish();
+
+    // Drops queued jobs, stops the running one and removes its partial zip.
+    void cancel();
+
+private:
+    void workerLoop();
+
+    std::filesystem::path           mRecordDir;
+    std::mutex                      mMutex;
+    std::condition_variable         mCv;
+    std::vector<ServerPackSnapshot> mQueue;
+    std::string                     mLastSignature;
+    bool                            mFinishing{false};
+    bool                            mCancelled{false};
+    std::atomic<bool>               mStopRequested{false};
+    std::thread                     mThread;
+};
+
+// Inspects resource_packs/index.json inside replayFile. Returns nullopt if the archive cannot be opened,
+// lacks resource_packs/index.json, or indexes zero folders; throws std::runtime_error if unreadable or malformed.
+[[nodiscard]] std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem::path const& replayFile);
+
+// Reuses <sharedTempDir>/replay_cache/<cacheKey> or extracts embedded packs in parallel into
+// <sharedTempDir>/replay_packs/<8hex>/embedded and validates manifest.json per folder.
+// Returns nullopt if zero valid pack manifests remain.
+[[nodiscard]] std::optional<PreparedPackMount> materializeReplayPackMount(
+    std::filesystem::path const&  replayFile,
+    InspectedEmbeddedPacks const& inspected,
+    std::filesystem::path const&  sharedTempDir
+);
+
+// Convenience helper calling inspectReplayEmbeddedPacks then materializeReplayPackMount.
+[[nodiscard]] std::optional<PreparedPackMount>
+prepareReplayPackMount(std::filesystem::path const& replayFile, std::filesystem::path const& sharedTempDir);
+
+// Moves a valid mount into <sharedTempDir>/replay_cache/<key>, writes complete, and prunes LRU to 3 entries,
+// or deletes mountDir on failure.
+void releaseReplayPackMount(std::filesystem::path const& mountDir, std::filesystem::path const& sharedTempDir);
+
+} // namespace playback::core::io::packs

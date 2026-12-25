@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -27,6 +28,14 @@ buildDefaultExportName(std::string_view worldName, std::chrono::year_month_day d
 uniqueOutputName(std::filesystem::path const& dir, std::string_view name, ExportContainer container);
 
 [[nodiscard]] std::filesystem::path utf8Path(std::string_view text);
+
+// Exclusively creates an empty sibling of targetPath. The caller owns the returned file until removed or renamed.
+[[nodiscard]] std::optional<std::filesystem::path> reserveUniqueScratchPath(
+    std::filesystem::path const& targetPath,
+    std::string_view             suffixTag,
+    std::string_view             extension,
+    std::string*                 error = nullptr
+);
 
 // The file the export records game audio into. Formats without an audio stream keep it as "<name>.audio.wav"; for
 // the others it is muxed and deleted, so it gets a name of its own that never matches a kept sidecar.

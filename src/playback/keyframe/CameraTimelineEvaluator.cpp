@@ -6,6 +6,7 @@
 #include "KeyframeTrack.h"
 #include "SpeedTimelineEvaluator.h"
 #include "TimelapseTimelineEvaluator.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include <algorithm>
@@ -58,7 +59,8 @@ CameraTimelineEvaluator::CameraTimelineEvaluator(
     std::vector<int>                      dimensionTransitionTicks,
     SubjectViewSampler                    subjectSampler,
     EntityPoseSampler                     entityPoseSampler,
-    CameraRayClipper                      cameraRayClipper
+    CameraRayClipper                      cameraRayClipper,
+    EntityTimeFallback                    entityTimeFallback
 )
 : mProject(std::move(project)),
   mManualCameraId(std::move(manualCameraId)),
@@ -67,7 +69,8 @@ CameraTimelineEvaluator::CameraTimelineEvaluator(
   mDimensionTransitionTicks(std::move(dimensionTransitionTicks)),
   mSubjectSampler(std::move(subjectSampler)),
   mEntityPoseSampler(std::move(entityPoseSampler)),
-  mCameraRayClipper(std::move(cameraRayClipper)) {
+  mCameraRayClipper(std::move(cameraRayClipper)),
+  mEntityTimeFallback(std::move(entityTimeFallback)) {
     std::erase_if(mDimensionTransitionTicks, [this](int tick) { return tick < 0 || tick > mProject.totalTicks; });
     std::sort(mDimensionTransitionTicks.begin(), mDimensionTransitionTicks.end());
     mDimensionTransitionTicks.erase(
@@ -309,20 +312,24 @@ size_t CameraTimelineEvaluator::dimensionSegmentForTick(long double tick) const 
     return static_cast<size_t>(std::distance(mDimensionTransitionTicks.begin(), boundary));
 }
 
-std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
-    CameraEntity const&              camera,
-    long double                      tick,
-    bool                             clamp,
-    bool                             allowBeforeFirst,
-    visuals::ReplaySampleTime const* sampleTimeForLookAt
+CameraTimelineEvaluator::CameraTrackSegment const* CameraTimelineEvaluator::findKeyframeSegment(
+    CameraEntity const& camera,
+    long double         tick,
+    bool                allowBeforeFirst
 ) const {
     auto const tracks = mKeyframeTracks.find(camera.id);
-    if (tracks == mKeyframeTracks.end() || tracks->second.empty()) return std::nullopt;
+    if (tracks == mKeyframeTracks.end()) return nullptr;
     auto const curSegment = dimensionSegmentForTick(tick);
 
     CameraTrackSegment const* matched = nullptr;
     for (auto const& segment : tracks->second) {
         if (segment.dimensionSegment != curSegment) continue;
+        if (!mHoldOutsideTracks) {
+            if (segment.firstTick < segment.lastTick && segment.firstTick <= tick && tick <= segment.lastTick) {
+                return &segment;
+            }
+            continue;
+        }
         if (static_cast<long double>(segment.firstTick) <= tick) {
             matched = &segment;
         } else if (allowBeforeFirst && !matched) {
@@ -330,6 +337,22 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
             break;
         }
     }
+    return matched;
+}
+
+core::replay::ReplaySampleTime CameraTimelineEvaluator::resolveEntityTime(SampleTimes const& times) const {
+    if (times.entity) return *times.entity;
+    return mEntityTimeFallback ? mEntityTimeFallback().value_or(times.camera) : times.camera;
+}
+
+std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
+    CameraEntity const& camera,
+    long double         tick,
+    bool                clamp,
+    bool                allowBeforeFirst,
+    SampleTimes const*  timesForLookAt
+) const {
+    auto const* matched = findKeyframeSegment(camera, tick, allowBeforeFirst);
     if (!matched) return std::nullopt;
 
     auto const mappedTick = mapSegmentSampleTick(*matched, tick);
@@ -347,7 +370,7 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
     auto state = handler.state();
     if (!state) return std::nullopt;
 
-    if (sampleTimeForLookAt && mEntityPoseSampler) {
+    if (timesForLookAt && mEntityPoseSampler) {
         auto const firstIt = camera.keysByTick.find(matched->firstTick);
         auto const lastIt  = camera.keysByTick.find(matched->lastTick);
         if (firstIt != camera.keysByTick.end() && lastIt != camera.keysByTick.end()) {
@@ -400,9 +423,12 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
             bool const  leftLookAt  = leftKey.lookAtEnabled;
             bool const  rightLookAt = hasRight && rightIt->second.lookAtEnabled;
             if (leftLookAt || rightLookAt) {
+                auto const                        entityTime = resolveEntityTime(*timesForLookAt);
                 state::editing::model::Vec3 const camPos{state->x, state->y, state->z};
-                auto sampleAim = [&](std::string const& target, float offsetY) -> std::optional<std::pair<float, float>> {
-                    auto const pose = mEntityPoseSampler(*sampleTimeForLookAt, target);
+
+                auto sampleAim = [&](std::string const& target,
+                                     float              offsetY) -> std::optional<std::pair<float, float>> {
+                    auto const pose = mEntityPoseSampler(entityTime, target);
                     if (!pose) return std::nullopt;
                     return aimAngles(camPos, {pose->x, pose->y + offsetY, pose->z});
                 };
@@ -443,18 +469,18 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
 }
 
 std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerson(
-    CameraEntity const&              camera,
-    visuals::ReplaySampleTime const& time,
-    bool                             clamp,
-    bool                             allowBeforeFirst,
-    CameraKeyframe const*            activeKey,
-    std::string*                     outSubject
+    CameraEntity const&   camera,
+    SampleTimes const&    times,
+    bool                  clamp,
+    bool                  allowBeforeFirst,
+    CameraKeyframe const* activeKey,
+    std::string*          outSubject
 ) const {
     if (!mEntityPoseSampler) return std::nullopt;
     auto const tracks = mCustomThirdPersonTracks.find(camera.id);
     if (tracks == mCustomThirdPersonTracks.end() || tracks->second.empty()) return std::nullopt;
 
-    long double const                    tick    = time.value();
+    long double const                    tick    = times.camera.value();
     CustomThirdPersonTrackSegment const* matched = nullptr;
     for (auto const& entry : tracks->second) {
         if (static_cast<long double>(entry.segment.firstTick) <= tick) {
@@ -485,7 +511,7 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerso
     bool const         followRotation = activeKey ? activeKey->thirdPersonFollowRotation : matched->followRotation;
     bool const         collideBlocks  = activeKey ? activeKey->thirdPersonCollideBlocks : matched->collideBlocks;
 
-    auto const subjectEye = mEntityPoseSampler(time, subject);
+    auto const subjectEye = mEntityPoseSampler(resolveEntityTime(times), subject);
     if (!subjectEye) return std::nullopt;
 
     state::editing::model::Vec3 const offset{params->x, params->y, params->z};
@@ -512,21 +538,22 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerso
 }
 
 std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, visuals::ReplaySampleTime const& time) const {
+CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, SampleTimes const& times) const {
+    auto const& time          = times.camera;
     auto const [keyTick, key] = keyEntryAtOrBefore(camera, time.floorTick());
     if (!key) return std::nullopt;
     if (key->mode == CameraKeyframeMode::Interpolated) {
-        // Interpolated keyframes hold only through the end of their own dimension interval.
+        // Export holds end at dimension boundaries.
         if (dimensionSegmentForTick(static_cast<long double>(keyTick)) != dimensionSegmentForTick(time.value())) {
             return std::nullopt;
         }
-        auto state = sampleKeyframes(camera, time.value(), true, false, &time);
+        auto state = sampleKeyframes(camera, time.value(), true, false, &times);
         if (!state) return std::nullopt;
-        return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
+        return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated, std::nullopt};
     }
     if (key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom) {
         std::string resolvedSubject;
-        auto        state = sampleCustomThirdPerson(camera, time, true, false, key, &resolvedSubject);
+        auto        state = sampleCustomThirdPerson(camera, times, true, false, key, &resolvedSubject);
         if (!state) return std::nullopt;
         return CameraTimelineEvaluation{
             *state,
@@ -550,6 +577,7 @@ CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
         if (!key) continue;
         if (key->mode == CameraKeyframeMode::Interpolated) {
             if (dimensionSegmentForTick(static_cast<long double>(keyTick)) != curSegment) continue;
+            if (!mHoldOutsideTracks && !findKeyframeSegment(camera, tick, false)) continue;
             return CameraShot{&camera, CameraKeyframeMode::Interpolated, {}, false};
         }
         // Person keyframes (including custom third-person) extend across dimension boundaries until the next keyframe.
@@ -559,8 +587,12 @@ CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
     return {};
 }
 
-std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals::ReplaySampleTime const& time) const {
+std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(
+    core::replay::ReplaySampleTime const&         time,
+    std::optional<core::replay::ReplaySampleTime> entityTime
+) const {
     if (mFreeView || !time.isValid()) return std::nullopt;
+    SampleTimes const times{time, entityTime};
     auto const tick       = time.floorTick();
     auto const curSegment = dimensionSegmentForTick(time.value());
 
@@ -578,20 +610,20 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
             return std::nullopt;
         }
         // A track with nothing to show here (subject absent, etc.) yields to lower ones.
-        if (auto evaluation = sampleTrack(camera, time)) return evaluation;
+        if (auto evaluation = sampleTrack(camera, times)) return evaluation;
     }
 
     if (mManualCameraId && !mManualCameraId->empty()) {
-        if (auto evaluation = sampleCameraById(*mManualCameraId, time)) return evaluation;
+        if (auto evaluation = sampleCameraById(*mManualCameraId, time, entityTime)) return evaluation;
     }
     if (!mHoldOutsideTracks) return std::nullopt;
     for (auto const& camera : mProject.cameras) {
         if (!isUsableCamera(camera) || !cameraCoversTick(camera, tick)) continue;
-        if (auto state = sampleKeyframes(camera, time.value(), true, true, &time)) {
-            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
+        if (auto state = sampleKeyframes(camera, time.value(), true, true, &times)) {
+            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated, std::nullopt};
         }
         std::string resolvedSubject;
-        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr, &resolvedSubject)) {
+        if (auto state = sampleCustomThirdPerson(camera, times, true, true, nullptr, &resolvedSubject)) {
             return CameraTimelineEvaluation{
                 *state,
                 camera.id,
@@ -602,11 +634,11 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
     }
     for (auto const& camera : mProject.cameras) {
         if (!isUsableCamera(camera)) continue;
-        if (auto state = sampleKeyframes(camera, time.value(), true, true, &time)) {
-            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
+        if (auto state = sampleKeyframes(camera, time.value(), true, true, &times)) {
+            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated, std::nullopt};
         }
         std::string resolvedSubject;
-        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr, &resolvedSubject)) {
+        if (auto state = sampleCustomThirdPerson(camera, times, true, true, nullptr, &resolvedSubject)) {
             return CameraTimelineEvaluation{
                 *state,
                 camera.id,
@@ -619,7 +651,7 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
 }
 
 std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleKeyframePath(visuals::ReplaySampleTime const& time) const {
+CameraTimelineEvaluator::sampleKeyframePath(core::replay::ReplaySampleTime const& time) const {
     if (!time.isValid()) return std::nullopt;
     auto const tick       = time.floorTick();
     auto const curSegment = dimensionSegmentForTick(time.value());
@@ -629,15 +661,19 @@ CameraTimelineEvaluator::sampleKeyframePath(visuals::ReplaySampleTime const& tim
         if (!key || key->mode != CameraKeyframeMode::Interpolated) continue;
         if (dimensionSegmentForTick(static_cast<long double>(keyTick)) != curSegment) continue;
         if (auto state = sampleKeyframes(camera, time.value(), true, false, nullptr)) {
-            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
+            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated, std::nullopt};
         }
     }
     return std::nullopt;
 }
 
-std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, visuals::ReplaySampleTime const& time) const {
+std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sampleCameraById(
+    std::string_view                              cameraId,
+    core::replay::ReplaySampleTime const&         time,
+    std::optional<core::replay::ReplaySampleTime> entityTime
+) const {
     if (cameraId.empty() || !time.isValid()) return std::nullopt;
+    SampleTimes const times{time, entityTime};
     auto const camera = std::ranges::find(mProject.cameras, cameraId, &CameraEntity::id);
     if (camera == mProject.cameras.end() || !isUsableCamera(*camera)) return std::nullopt;
 
@@ -645,7 +681,7 @@ CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, visuals::Re
     (void)keyTick;
     if (key && key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom) {
         std::string resolvedSubject;
-        if (auto state = sampleCustomThirdPerson(*camera, time, true, true, key, &resolvedSubject)) {
+        if (auto state = sampleCustomThirdPerson(*camera, times, true, true, key, &resolvedSubject)) {
             return CameraTimelineEvaluation{
                 *state,
                 camera->id,
@@ -654,11 +690,14 @@ CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, visuals::Re
             };
         }
     }
-    if (auto state = sampleKeyframes(*camera, time.value(), true, true, &time)) {
-        return CameraTimelineEvaluation{*state, camera->id, CameraKeyframeMode::Interpolated};
+    if (auto state = sampleKeyframes(*camera, time.value(), true, true, &times)) {
+        return CameraTimelineEvaluation{*state, camera->id, CameraKeyframeMode::Interpolated, std::nullopt};
     }
+    // A gap in a free-camera preview must not revive a different third-person run.
+    auto const fallbackMode = key ? key->mode : camera->keysByTick.begin()->second.mode;
+    if (!mHoldOutsideTracks && fallbackMode == CameraKeyframeMode::Interpolated) return std::nullopt;
     std::string resolvedSubject;
-    if (auto state = sampleCustomThirdPerson(*camera, time, true, true, nullptr, &resolvedSubject)) {
+    if (auto state = sampleCustomThirdPerson(*camera, times, true, true, nullptr, &resolvedSubject)) {
         return CameraTimelineEvaluation{
             *state,
             camera->id,

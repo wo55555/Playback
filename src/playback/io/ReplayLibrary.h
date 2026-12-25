@@ -1,4 +1,6 @@
-﻿#pragma once
+#pragma once
+
+#include "playback/core/format/ReplayCompatibility.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -18,16 +20,19 @@ enum class ReplaySort {
 };
 
 struct ReplaySummary {
-    std::filesystem::path           path;
-    std::string                     replayId;
-    std::string                     replayName;
-    std::string                     worldName;
-    int                             durationTicks = 0;
-    int                             totalTicks    = 0;
-    std::uintmax_t                  fileSize      = 0;
-    std::filesystem::file_time_type lastModified{};
-    bool                            canOpen = false;
-    std::string                     problem;
+    std::filesystem::path                 path;
+    std::string                           replayId;
+    std::string                           replayName;
+    std::string                           worldName;
+    std::string                           gameVersion;
+    int                                   protocolVersion   = 0;
+    core::format::ReplayCompatibilityMode compatibilityMode = core::format::ReplayCompatibilityMode::Incompatible;
+    int                                   durationTicks     = 0;
+    int                                   totalTicks        = 0;
+    std::uintmax_t                        fileSize          = 0;
+    std::filesystem::file_time_type       lastModified{};
+    bool                                  canOpen = false;
+    std::string                           problem;
 
     [[nodiscard]] std::string displayName() const;
     [[nodiscard]] bool        matches(std::string_view filter) const;
@@ -48,9 +53,11 @@ public:
     [[nodiscard]] static std::vector<ReplaySummary>
     filterReplays(std::vector<ReplaySummary> const& replays, std::string_view filter);
 
+    // Paths and archive filenames are exact. Only a bare stem may match either archive extension.
     [[nodiscard]] static std::optional<ReplaySummary> findReplay(std::string_view replayIdOrPath);
 
     [[nodiscard]] static bool importReplay(std::filesystem::path const& source, std::string& error);
+    // Non-default fileSize and lastModified values are checked against the archive before deletion.
     [[nodiscard]] static bool deleteReplay(ReplaySummary const& replay, std::string& error);
     [[nodiscard]] static bool showInFolder(ReplaySummary const& replay);
 

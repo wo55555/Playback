@@ -2,25 +2,176 @@ on:
   pull_request:
     branches:
       - main
+      - develop
+      - experiment
   push:
     branches:
       - main
+      - develop
+      - experiment
   workflow_dispatch:
+    inputs:
+      target_id:
+        description: "Specific target id from targets/matrix.json, 'android', or 'all' for every active target plus Android"
+        required: false
+        default: "all"
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      build_android: ${{ steps.plan.outputs.build_android }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Architecture checks
+        run: python3 scripts/check_arch.py
+
+      - name: Symbol contract & profile checks
+        run: python3 scripts/check_symbols.py --static
+
+      - id: plan
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target_id }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          import json, os, pathlib, subprocess
+
+          ANDROID_PATH_PREFIXES = (
+              "android/",
+              "src/playback/platform/android/",
+              "src/playback/core/",
+              "src/playback/ui/",
+              "src/playback/editor/ui/",
+              "src/playback/screen/",
+              "src/playback/state/",
+              "src/playback/ports/",
+              "src/playback/audio/",
+              "src/playback/exporting/",
+              "src/playback/media/",
+              "tests/testing/",
+              "tests/unit/",
+              "tests/integration/",
+              "tests/platform/android/",
+          )
+          ANDROID_EXACT_PATHS = {
+              "targets/matrix.json",
+              ".github/workflows/build.yml",
+              "scripts/build_ffmpeg_android.sh",
+          }
+
+          matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
+          active = [
+              t for t in matrix["targets"]
+              if t.get("tier") == "active" and t.get("packaging") == "levilamina"
+          ]
+          by_id = {t["id"]: t for t in matrix["targets"]}
+          event = os.environ.get("EVENT_NAME", "")
+
+          selected = []
+          build_android = False
+          if event == "workflow_dispatch":
+              req = (os.environ.get("INPUT_TARGET") or "all").strip()
+              if req == "all":
+                  selected = active
+                  build_android = True
+              elif req == "android":
+                  build_android = True
+              elif req in by_id:
+                  target = by_id[req]
+                  if target.get("os") == "android":
+                      build_android = True
+                  elif target.get("packaging") == "levilamina":
+                      selected = [target]
+                  else:
+                      raise SystemExit(f"Unsupported packaging for target_id: {req}")
+              else:
+                  raise SystemExit(f"Unknown target_id: {req}")
+          elif event == "pull_request":
+              labels = json.loads(os.environ.get("PR_LABELS") or "[]")
+              diff = []
+              base = os.environ.get("BASE_SHA", "")
+              head = os.environ.get("HEAD_SHA", "")
+              if base and head:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{base}..{head}"], text=True
+                  ).splitlines()
+
+              if "target:all" in labels:
+                  selected = active
+                  build_android = True
+              else:
+                  for label in labels:
+                      if label.startswith("target:"):
+                          tid = label[len("target:"):]
+                          if tid == "android":
+                              build_android = True
+                          elif tid in by_id:
+                              target = by_id[tid]
+                              if target.get("os") == "android":
+                                  build_android = True
+                              elif target.get("packaging") == "levilamina":
+                                  selected.append(target)
+                  if not selected and diff:
+                      for t in active:
+                          if t.get("profile") in diff:
+                              selected.append(t)
+                  if not selected:
+                      selected = [by_id[matrix["default_pr_target"]]]
+                  if not build_android and diff:
+                      build_android = any(
+                          p.startswith(ANDROID_PATH_PREFIXES) or p in ANDROID_EXACT_PATHS
+                          for p in diff
+                      )
+          else:
+              selected = active
+              build_android = True
+
+          # Deduplicate Windows levilamina targets while preserving order
+          seen = set()
+          unique = []
+          for t in selected:
+              if t.get("packaging") != "levilamina":
+                  continue
+              if t["id"] not in seen:
+                  seen.add(t["id"])
+                  unique.append({
+                      "id": t["id"],
+                      "mc_version": t["mc_version"],
+                      "os": t["os"],
+                      "arch": t["arch"],
+                      "toolchain": t["toolchain"],
+                      "runner": t["ci_runner"],
+                  })
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("targets=" + json.dumps(unique, separators=(",", ":")) + "\n")
+              out.write(f"build_android={'true' if build_android else 'false'}\n")
+
   build:
-    runs-on: windows-2025
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.targets != '[]' }}
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: xmake-io/github-action-setup-xmake@v1
-        # with:
-        #   xmake-version: branch@master
 
       - run: |
           xmake global --policies=package.precompiled:n
@@ -50,17 +201,25 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/AppData/Local/.xmake/packages
-          key: xmake-packages-source-windows-2025-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua') }}
+          key: xmake-packages-${{ matrix.target.id }}-${{ matrix.target.runner }}-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua', 'targets/matrix.json') }}
 
       - name: Setup LLVM
+        if: matrix.target.toolchain == 'clang-cl'
         uses: ZhongRuoyu/setup-llvm@v0
         with:
           llvm-version: 22
 
       - run: |
-          xmake f -a x64 -m release -p windows -v --target_type=client -y
+          xmake f -a ${{ matrix.target.arch }} -m release -p ${{ matrix.target.os }} -v --target_type=client --target_id=${{ matrix.target.id }} -y
         env:
           XMAKE_PKG_CACHEDIR: ${{ runner.temp }}/xmake-package-cache-${{ github.run_id }}
+
+      - name: Run unit & integration tests
+        run: |
+          xmake build playback_unit_tests
+          xmake build playback_integration_tests
+          xmake run playback_unit_tests
+          xmake run playback_integration_tests
 
       - run: |
           xmake -v -y
@@ -69,13 +228,122 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-${{ matrix.target.id }}
           path: |
-            bin/
+            build/bin/
+
+  build-android:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.build_android == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Ensure Android build tools are installed
+        run: |
+          missing_pkgs=()
+          command -v ninja >/dev/null 2>&1 || missing_pkgs+=(ninja-build)
+          command -v nasm >/dev/null 2>&1 || missing_pkgs+=(nasm)
+          command -v pkg-config >/dev/null 2>&1 || missing_pkgs+=(pkg-config)
+          command -v make >/dev/null 2>&1 || missing_pkgs+=(make)
+          command -v bzip2 >/dev/null 2>&1 || missing_pkgs+=(bzip2)
+          command -v curl >/dev/null 2>&1 || missing_pkgs+=(curl)
+          command -v tar >/dev/null 2>&1 || missing_pkgs+=(tar)
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${missing_pkgs[@]}"
+          fi
+
+      - id: ndk
+        name: Resolve Android NDK
+        run: |
+          ndk_home=""
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            ndk_home="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "${ANDROID_NDK_ROOT}" ]; then
+            ndk_home="${ANDROID_NDK_ROOT}"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk" ]; then
+            latest="$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)"
+            if [ -n "${latest}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk/${latest}" ]; then
+              ndk_home="${ANDROID_SDK_ROOT}/ndk/${latest}"
+            fi
+          fi
+          if [ -z "${ndk_home}" ]; then
+            sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${sdkmanager}" ]; then
+              echo "sdkmanager not found at ${sdkmanager}" >&2
+              exit 1
+            fi
+            yes | "${sdkmanager}" --licenses >/dev/null || true
+            "${sdkmanager}" "ndk;28.2.13676358"
+            ndk_home="${sdk_root}/ndk/28.2.13676358"
+          fi
+          if [ ! -f "${ndk_home}/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK toolchain missing at ${ndk_home}/build/cmake/android.toolchain.cmake" >&2
+            exit 1
+          fi
+          echo "NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
+          echo "id=$(basename "${ndk_home}")" >> "$GITHUB_OUTPUT"
+          echo "home=${ndk_home}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: build-android-ffmpeg
+          key: android-ffmpeg-arm64-v1-${{ steps.ndk.outputs.id }}-${{ hashFiles('scripts/build_ffmpeg_android.sh') }}
+
+      - name: Build Android FFmpeg (arm64-v8a)
+        run: |
+          bash scripts/build_ffmpeg_android.sh --ndk "${{ steps.ndk.outputs.home }}" --prefix "$PWD/build-android-ffmpeg" --work "${{ runner.temp }}/ffmpeg-android-work" --cache "${{ runner.temp }}/ffmpeg-android-cache" --api 26
+
+      - uses: actions/cache@v6
+        with:
+          path: build-android/_deps
+          key: android-deps-v1-${{ steps.ndk.outputs.id }}-${{ hashFiles('android/CMakeLists.txt') }}
+          restore-keys: |
+            android-deps-v1-${{ steps.ndk.outputs.id }}-
+
+      - name: Configure Android ARM64
+        run: |
+          cmake -S android -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLAYBACK_STRIP_LEVIPACK=ON \
+            -DPLAYBACK_BUILD_TESTS=ON \
+            -DPLAYBACK_ANDROID_FFMPEG_DIR="$PWD/build-android-ffmpeg"
+
+      - name: Build Android ARM64
+        run: |
+          cmake --build build-android --target playback_android playback_android_levipack playback_android_unit_tests playback_android_integration_tests -j
+
+      - name: Verify Android .levipack
+        run: |
+          shopt -s nullglob
+          packs=(build-android/playback-android-*-arm64-v8a.levipack)
+          if [ "${#packs[@]}" -ne 1 ]; then
+            echo "Expected 1 .levipack file, found ${#packs[@]}" >&2
+            exit 1
+          fi
+          python3 -m unittest discover -s tests/scripts -v
+          python3 scripts/verify_levipack.py "${packs[0]}" --require-stripped --write-sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-android-arm64
+          path: |
+            build-android/playback-android-*-arm64-v8a.levipack
+            build-android/playback-android-*-arm64-v8a.levipack.sha256
 
   notify-discord:
     needs:
+      - plan
       - build
+      - build-android
     if: ${{ always() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
@@ -84,7 +352,9 @@ jobs:
         shell: pwsh
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
           REPOSITORY: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
@@ -97,13 +367,14 @@ jobs:
             exit 0
           }
 
-          $succeeded = $env:BUILD_RESULT -eq "success"
+          $results = @($env:PLAN_RESULT, $env:BUILD_RESULT, $env:ANDROID_RESULT) | Where-Object { $_ -ne "skipped" }
+          $succeeded = ($results.Count -gt 0) -and (($results | Where-Object { $_ -ne "success" }).Count -eq 0)
           $payload = @{
             username = "Playback GitHub"
             allowed_mentions = @{ parse = @() }
             embeds = @(
               @{
-                title = if ($succeeded) { "Main build succeeded" } else { "Main build $($env:BUILD_RESULT)" }
+                title = if ($succeeded) { "$($env:REF_NAME) build succeeded" } else { "$($env:REF_NAME) build failed" }
                 url = $env:RUN_URL
                 color = if ($succeeded) { 5763719 } else { 15548997 }
                 fields = @(

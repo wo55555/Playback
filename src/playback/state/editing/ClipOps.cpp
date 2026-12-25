@@ -1,6 +1,6 @@
 ﻿#include "ClipOps.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 #include "playback/state/editing/CameraBindingOps.h"
 
 #include <algorithm>
@@ -9,7 +9,7 @@
 
 namespace playback::state::editing::ClipOps {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -143,6 +143,7 @@ void copySceneScopeFields(Dst& dst, Src const& src) {
     dst.skyMode                = src.skyMode;
     dst.skyColor               = src.skyColor;
     dst.visibility             = src.visibility;
+    dst.blockOverrides         = src.blockOverrides;
     dst.audioTracks            = src.audioTracks;
     dst.exportInTick   = src.exportInTick;
     dst.exportOutTick  = src.exportOutTick;

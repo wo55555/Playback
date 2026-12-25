@@ -3,6 +3,7 @@
 #include "ExportTypes.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace playback::exporting {
 
@@ -35,9 +36,24 @@ transparentBackgroundBlock(TransparentBackgroundConditions const& conditions) no
     return solidSkyEnabled ? solidSkyColor & 0xFFFFFF : DefaultTransparentKeyColor;
 }
 
-[[nodiscard]] char const* transparentBackgroundBlockMessage(TransparentBackgroundBlock block) noexcept;
+[[nodiscard]] inline char const* transparentBackgroundBlockMessage(TransparentBackgroundBlock block) noexcept {
+    switch (block) {
+    case TransparentBackgroundBlock::Renderer:
+        return "Transparent background needs the vanilla renderer; turn off Vibrant Visuals and ray tracing";
+    case TransparentBackgroundBlock::SkyInactive:
+        return "Transparent background only works in the Overworld with the camera out of water and lava";
+    case TransparentBackgroundBlock::FormatWithoutAlpha:
+        return "The selected format cannot store transparency; use PNG, ProRes 4444 or VP9 WebM";
+    case TransparentBackgroundBlock::None:
+        break;
+    }
+    return "";
+}
 
 // Live check against the current renderer and the last rendered view; for the export page and export start.
-[[nodiscard]] TransparentBackgroundBlock queryTransparentBackground(ExportSettings const& settings) noexcept;
+[[nodiscard]] TransparentBackgroundBlock queryTransparentBackground(
+    ExportSettings const& settings,
+    std::optional<bool>   rendererSupportedOverride = std::nullopt
+) noexcept;
 
 } // namespace playback::exporting

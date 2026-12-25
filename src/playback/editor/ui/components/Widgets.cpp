@@ -4,14 +4,19 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/iconfont.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/ui/component/Overlay.h"
+#include "playback/ui/foundation/Interaction.h"
+#include "playback/ui/foundation/Painter.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <numbers>
 #include <optional>
@@ -20,7 +25,7 @@
 
 namespace playback::editor::ui::widgets {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -61,7 +66,9 @@ struct InkBounds {
 // Union of glyph ink over a run; CJK ideographs sit below the Latin cap height that 'H' alone reports.
 [[nodiscard]] std::optional<InkBounds> textInkBounds(char const* text) {
     if (!text) return std::nullopt;
-    ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(ImGui::GetFontSize());
+    float const  size  = ImGui::GetFontSize();
+    ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(size);
+    float const  scale = (baked && baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
     if (!baked) return std::nullopt;
     std::optional<InkBounds> bounds;
     for (char const* cursor = text; *cursor != '\0';) {
@@ -71,10 +78,12 @@ struct InkBounds {
         if (!codepoint || *codepoint == ' ') continue;
         ImFontGlyph const* glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
         if (!glyph || !glyph->Visible) continue;
-        if (!bounds) bounds = InkBounds{glyph->Y0, glyph->Y1};
+        float const y0 = glyph->Y0 * scale;
+        float const y1 = glyph->Y1 * scale;
+        if (!bounds) bounds = InkBounds{y0, y1};
         else {
-            bounds->y0 = std::min(bounds->y0, glyph->Y0);
-            bounds->y1 = std::max(bounds->y1, glyph->Y1);
+            bounds->y0 = std::min(bounds->y0, y0);
+            bounds->y1 = std::max(bounds->y1, y1);
         }
     }
     return bounds;
@@ -110,35 +119,21 @@ void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight
 }
 
 void itemTooltip(char const* text) {
+    if (!metrics::activeUiMetrics().enableHoverTooltips) return;
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
     hoverTooltip(text);
 }
 
+static ImVec2 tooltipPad() { return {8.0f * metrics::scale(), 5.0f * metrics::scale()}; }
+
 static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth);
 
-void hoverTooltip(char const* text) {
-    if (!text) return;
-
-    // Panels are separate windows, so a real tooltip window can land behind one; this list draws last.
-    ImVec2 const pad     = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
-    ImVec2 const display = ImGui::GetIO().DisplaySize;
-    // Long hints wrap into a paragraph rather than one line wider than the screen.
-    float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, display.x - pad.x * 4.0f));
-    ImVec2 const textSize  = ImGui::CalcTextSize(text, nullptr, false, wrapWidth);
-    ImVec2 const mouse     = ImGui::GetMousePos();
-    float const  width     = textSize.x + pad.x * 2.0f;
-    float const  height    = textSize.y + pad.y * 2.0f;
-    float const  offset    = 16.0f * metrics::scale();
-    ImVec2       origin{mouse.x + offset, mouse.y + offset};
-    if (origin.x + width > display.x) origin.x = std::max(0.0f, mouse.x - width - offset * 0.5f);
-    if (origin.y + height > display.y) origin.y = std::max(0.0f, mouse.y - height - offset * 0.5f);
-    drawTooltipBox(text, origin, {width, height}, wrapWidth);
-}
+void hoverTooltip(char const* text) { playback::ui::tooltip(text); }
 
 void hoverTooltipBelow(char const* text, float startX, float top, float left, float right) {
-    if (!text) return;
+    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
 
-    ImVec2 const pad       = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
+    ImVec2 const pad       = tooltipPad();
     float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, right - left - pad.x * 2.0f));
     ImVec2 const textSize  = ImGui::CalcTextSize(text, nullptr, false, wrapWidth);
     float const  width     = textSize.x + pad.x * 2.0f;
@@ -147,19 +142,21 @@ void hoverTooltipBelow(char const* text, float startX, float top, float left, fl
 }
 
 static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth) {
-    ImVec2 const pad = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
-    // Lifted well above the panel greys with a shadow: at kBgHeader the box vanished against the panels.
+    float const  scale    = metrics::scale();
+    ImVec2 const pad      = tooltipPad();
+    float const  rounding = theme::kButtonRounding * scale;
+    // Lifted above the obsidian panels with a soft shadow and crisp hairline border.
     auto*        drawList = ImGui::GetForegroundDrawList();
     ImVec2 const max{origin.x + size.x, origin.y + size.y};
-    float const  shadow = 3.0f * metrics::scale();
+    float const  shadow = 3.0f * scale;
     drawList->AddRectFilled(
         {origin.x + shadow * 0.5f, origin.y + shadow},
         {max.x + shadow * 0.5f, max.y + shadow},
         theme::kTooltipShadow,
-        theme::kFrameRounding * 2.0f
+        rounding
     );
-    drawList->AddRectFilled(origin, max, theme::kTooltipBg, theme::kFrameRounding * 2.0f);
-    drawList->AddRect(origin, max, theme::kTooltipBorder, theme::kFrameRounding * 2.0f);
+    drawList->AddRectFilled(origin, max, theme::kTooltipBg, rounding);
+    drawList->AddRect(origin, max, theme::kTooltipBorder, rounding, 0, 1.0f);
     drawList->AddText(nullptr, 0.0f, {origin.x + pad.x, origin.y + pad.y}, theme::kText, text, nullptr, wrapWidth);
 }
 
@@ -172,38 +169,58 @@ struct ButtonFrame {
     ImU32  color;
 };
 
-// Square hit box with the shared hover/held/active fill; callers only add the glyph on top.
+// Quiet borderless square chrome: transparent at rest, tonal pill on hover, soft accent pill when active.
 ButtonFrame squareButton(char const* id, bool enabled, bool active) {
     ButtonFrame frame{};
     frame.size   = iconButtonSize();
     frame.origin = ImGui::GetCursorScreenPos();
 
-    ImGui::BeginDisabled(!enabled);
-    frame.clicked      = ImGui::InvisibleButton(id, {frame.size, frame.size});
-    bool const hovered = ImGui::IsItemHovered();
-    bool const held    = ImGui::IsItemActive();
-    ImGui::EndDisabled();
+    auto const res = playback::ui::interact(
+        id,
+        core::ui::RectF{frame.origin.x, frame.origin.y, frame.size, frame.size},
+        playback::ui::InteractionOptions{.enabled = enabled, .advanceCursor = true}
+    );
+    frame.clicked = res.clicked;
 
-    ImU32 fill   = active ? theme::withAlpha(theme::kAccent, 0x48) : IM_COL32(0, 0, 0, 0);
-    ImU32 border = active ? theme::withAlpha(theme::kAccent, 0x98) : IM_COL32(0, 0, 0, 0);
-    if (enabled && held) {
-        fill   = active ? theme::kAccent : theme::kButtonActive;
-        border = active ? theme::kButtonPrimaryBorder : theme::kButtonBorder;
-    } else if (enabled && hovered) {
-        fill   = active ? theme::withAlpha(theme::kAccent, 0x70) : theme::withAlpha(theme::kButtonHover, 0xb0);
-        border = active ? theme::kButtonPrimaryBorder : theme::kButtonBorder;
+    ImU32 fill   = IM_COL32(0x00, 0x00, 0x00, 0x00);
+    ImU32 border = IM_COL32(0x00, 0x00, 0x00, 0x00);
+    if (active) {
+        if (!enabled) {
+            fill   = theme::withAlpha(theme::kAccent, 0x1c);
+            border = theme::withAlpha(theme::kAccent, 0x38);
+        } else if (res.held) {
+            fill   = theme::withAlpha(theme::kAccent, 0x57);
+            border = theme::withAlpha(theme::kAccentHover, 0xad);
+        } else if (res.hovered) {
+            fill   = theme::withAlpha(theme::kAccent, 0x42);
+            border = theme::withAlpha(theme::kAccent, 0x94);
+        } else {
+            fill   = theme::withAlpha(theme::kAccent, 0x2e);
+            border = theme::withAlpha(theme::kAccent, 0x73);
+        }
     }
 
-    float const rounding = theme::kButtonRounding * metrics::scale();
+    float const  rounding = theme::kButtonRounding * metrics::scale();
     ImVec2 const maxPos{frame.origin.x + frame.size, frame.origin.y + frame.size};
     auto*        drawList = ImGui::GetWindowDrawList();
     if ((fill & IM_COL32_A_MASK) != 0) {
         drawList->AddRectFilled(frame.origin, maxPos, fill, rounding);
     }
+    if (!active && enabled) {
+        playback::ui::paintStateOverlay(drawList, res.visualRect, res.state, core::ui::Palette::kTextPrimary, rounding);
+    }
     if ((border & IM_COL32_A_MASK) != 0) {
         drawList->AddRect(frame.origin, maxPos, border, rounding, 0, 1.0f);
     }
-    frame.color = !enabled ? theme::kTextDim : (hovered || active) ? theme::kIconHighlight : theme::kIconInactive;
+
+    constexpr ImU32 kActiveIconTint = IM_COL32(0x7d, 0xb5, 0xff, 0xff);
+    if (!enabled) {
+        frame.color = theme::kTextDim;
+    } else if (active) {
+        frame.color = (res.hovered || res.held) ? theme::kText : kActiveIconTint;
+    } else {
+        frame.color = (res.hovered || res.held) ? theme::kText : theme::kIconInactive;
+    }
     return frame;
 }
 
@@ -215,8 +232,8 @@ bool iconButtonImpl(char const* id, char const* icon, char const* tooltip, bool 
     return frame.clicked;
 }
 
-// Play-style triangles: the centroid, not the bounding box, is what the eye reads as the centre.
-void addTriangle(
+// Rounded convex triangle for transport icons so corners read sleek rather than razor-sharp.
+void addRoundedTriangle(
     ImDrawList*   drawList,
     ImVec2 const& c,
     float         left,
@@ -225,25 +242,81 @@ void addTriangle(
     bool          pointsRight,
     ImU32         color
 ) {
-    if (pointsRight) {
-        drawList->AddTriangleFilled({c.x + left, c.y - h}, {c.x + left, c.y + h}, {c.x + right, c.y}, color);
-    } else {
-        drawList->AddTriangleFilled({c.x + right, c.y - h}, {c.x + right, c.y + h}, {c.x + left, c.y}, color);
+    std::array<ImVec2, 3> const v = pointsRight
+        ? std::array<ImVec2, 3>{{{c.x + left, c.y - h}, {c.x + right, c.y}, {c.x + left, c.y + h}}}
+        : std::array<ImVec2, 3>{{{c.x + right, c.y - h}, {c.x + right, c.y + h}, {c.x + left, c.y}}};
+
+    float const targetCut = std::max(0.75f, h * 0.22f);
+    ImVec2      poly[9]{};
+    for (int i = 0; i < 3; ++i) {
+        ImVec2 const& curr = v[static_cast<std::size_t>(i)];
+        ImVec2 const& prev = v[static_cast<std::size_t>((i + 2) % 3)];
+        ImVec2 const& next = v[static_cast<std::size_t>((i + 1) % 3)];
+        ImVec2 const  dPrev{prev.x - curr.x, prev.y - curr.y};
+        ImVec2 const  dNext{next.x - curr.x, next.y - curr.y};
+        float const   lenPrev = std::hypot(dPrev.x, dPrev.y);
+        float const   lenNext = std::hypot(dNext.x, dNext.y);
+        if (lenPrev <= 1e-4f || lenNext <= 1e-4f) {
+            poly[i * 3 + 0] = curr;
+            poly[i * 3 + 1] = curr;
+            poly[i * 3 + 2] = curr;
+            continue;
+        }
+        float const  cut = std::min(targetCut, 0.35f * std::min(lenPrev, lenNext));
+        ImVec2 const qIn{curr.x + dPrev.x * (cut / lenPrev), curr.y + dPrev.y * (cut / lenPrev)};
+        ImVec2 const qOut{curr.x + dNext.x * (cut / lenNext), curr.y + dNext.y * (cut / lenNext)};
+        ImVec2 const mid{
+            0.25f * qIn.x + 0.5f * curr.x + 0.25f * qOut.x,
+            0.25f * qIn.y + 0.5f * curr.y + 0.25f * qOut.y
+        };
+        poly[i * 3 + 0] = qIn;
+        poly[i * 3 + 1] = mid;
+        poly[i * 3 + 2] = qOut;
     }
+    drawList->AddConvexPolyFilled(poly, 9, color);
 }
 
 void addBar(ImDrawList* drawList, ImVec2 const& c, float left, float right, float h, ImU32 color) {
-    float const rounding = (right - left) * 0.35f;
+    float const rounding = (right - left) * 0.42f;
     drawList->AddRectFilled({c.x + left, c.y - h}, {c.x + right, c.y + h}, color, rounding);
 }
 
 } // namespace
 
+ImU32 drawRailButtonChrome(
+    ImDrawList*   drawList,
+    ImVec2 const& minPos,
+    float         size,
+    bool          active,
+    bool          hovered,
+    bool          held,
+    bool          enabled
+) {
+    float const  scale    = metrics::scale();
+    float const  rounding = std::min(theme::kButtonRounding * scale, size * 0.28f);
+    ImVec2 const maxPos{minPos.x + size, minPos.y + size};
+    if (active) {
+        ImU32 const fill   = !enabled ? theme::withAlpha(theme::kAccent, 0x1c)
+                                      : theme::withAlpha(theme::kAccent, held ? 0x52 : (hovered ? 0x42 : 0x32));
+        ImU32 const border = !enabled ? theme::withAlpha(theme::kAccent, 0x38)
+                                      : theme::withAlpha(theme::kAccentHover, held ? 0xb8 : (hovered ? 0x9e : 0x80));
+        drawList->AddRectFilled(minPos, maxPos, fill, rounding);
+        drawList->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
+    } else if (enabled && (hovered || held)) {
+        drawList->AddRectFilled(minPos, maxPos, IM_COL32(0xff, 0xff, 0xff, held ? 0x1e : 0x12), rounding);
+    }
+    if (!enabled) return theme::kTextDim;
+    if (active) return theme::kIconHighlight;
+    return (hovered || held) ? theme::kIconActive : theme::kIconInactive;
+}
+
 float textOffsetInBox(float boxHeight) {
-    float const fontSize = ImGui::GetFontSize();
-    if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(fontSize)) {
+    float const  fontSize = ImGui::GetFontSize();
+    ImFontBaked* baked    = ImGui::GetFont()->GetFontBaked(fontSize);
+    float const  scale    = (baked && baked->Size > 0.0f) ? (fontSize / baked->Size) : 1.0f;
+    if (baked) {
         if (ImFontGlyph const* cap = baked->FindGlyphNoFallback('H')) {
-            return std::floor((boxHeight - (cap->Y0 + cap->Y1)) * 0.5f + 0.5f);
+            return std::floor((boxHeight - (cap->Y0 + cap->Y1) * scale) * 0.5f + 0.5f);
         }
     }
     return std::floor((boxHeight - fontSize) * 0.5f + 0.5f);
@@ -271,33 +344,48 @@ float textInkCentre(float drawY, char const* text) {
 }
 
 void drawVectorIcon(ImDrawList* drawList, ImVec2 const& centre, float boxSize, ImU32 color, VectorIcon icon) {
-    // Tuned to land at the same ink height as the Lucide glyphs beside them.
+    // Transport icons sit in a ~0.46-0.50 optical box so triangles and bars stay sleek and light.
+    float const th     = boxSize * 0.235f;
     float const h      = boxSize * 0.285f;
     float const stroke = std::max(1.5f, boxSize * 0.045f);
     switch (icon) {
     case VectorIcon::Play:
-        addTriangle(drawList, centre, -h * 0.62f, h * 1.24f, h, true, color);
+        addRoundedTriangle(drawList, centre, -th * 0.62f, th * 0.98f, th, true, color);
         break;
-    case VectorIcon::Pause:
-        addBar(drawList, centre, -h * 0.9f, -h * 0.3f, h, color);
-        addBar(drawList, centre, h * 0.3f, h * 0.9f, h, color);
+    case VectorIcon::Pause: {
+        float const barH = th * 0.94f;
+        float const barW = th * 0.36f;
+        float const gap  = th * 0.42f;
+        addBar(drawList, centre, -gap * 0.5f - barW, -gap * 0.5f, barH, color);
+        addBar(drawList, centre, gap * 0.5f, gap * 0.5f + barW, barH, color);
         break;
+    }
     case VectorIcon::StepBack:
-        addTriangle(drawList, centre, -h * 1.15f, -h * 0.05f, h * 0.85f, false, color);
-        addTriangle(drawList, centre, h * 0.05f, h * 1.15f, h * 0.85f, false, color);
+        addRoundedTriangle(drawList, centre, -th * 1.02f, -th * 0.08f, th * 0.80f, false, color);
+        addRoundedTriangle(drawList, centre, th * 0.08f, th * 1.02f, th * 0.80f, false, color);
         break;
     case VectorIcon::StepForward:
-        addTriangle(drawList, centre, -h * 1.15f, -h * 0.05f, h * 0.85f, true, color);
-        addTriangle(drawList, centre, h * 0.05f, h * 1.15f, h * 0.85f, true, color);
+        addRoundedTriangle(drawList, centre, -th * 1.02f, -th * 0.08f, th * 0.80f, true, color);
+        addRoundedTriangle(drawList, centre, th * 0.08f, th * 1.02f, th * 0.80f, true, color);
         break;
-    case VectorIcon::SkipStart:
-        addBar(drawList, centre, -h * 1.15f, -h * 0.75f, h, color);
-        addTriangle(drawList, centre, -h * 0.5f, h * 1.15f, h, false, color);
+    case VectorIcon::SkipStart: {
+        float const barW   = std::max(1.5f, th * 0.28f);
+        float const gap    = th * 0.22f;
+        float const triW   = th * 1.24f;
+        float const startX = -(barW + gap + triW) * 0.5f;
+        addBar(drawList, centre, startX, startX + barW, th * 0.90f, color);
+        addRoundedTriangle(drawList, centre, startX + barW + gap, startX + barW + gap + triW, th * 0.88f, false, color);
         break;
-    case VectorIcon::SkipEnd:
-        addTriangle(drawList, centre, -h * 1.15f, h * 0.5f, h, true, color);
-        addBar(drawList, centre, h * 0.75f, h * 1.15f, h, color);
+    }
+    case VectorIcon::SkipEnd: {
+        float const barW   = std::max(1.5f, th * 0.28f);
+        float const gap    = th * 0.22f;
+        float const triW   = th * 1.24f;
+        float const startX = -(barW + gap + triW) * 0.5f;
+        addRoundedTriangle(drawList, centre, startX, startX + triW, th * 0.88f, true, color);
+        addBar(drawList, centre, startX + triW + gap, startX + triW + gap + barW, th * 0.90f, color);
         break;
+    }
     case VectorIcon::Maximize: {
         float const r = h * 0.95f;
         drawList->AddRect({centre.x - r, centre.y - r}, {centre.x + r, centre.y + r}, color, stroke, 0, stroke);
@@ -453,6 +541,89 @@ void drawVectorIcon(ImDrawList* drawList, ImVec2 const& centre, float boxSize, I
         drawList->AddRectFilled({leftX, botY - thick}, {rightX, botY}, color, cornerR);
         break;
     }
+    case VectorIcon::Pin:
+    case VectorIcon::PinFilled: {
+        // 45-degree diagonal pushpin tilted bottom-left: flat cap, narrow neck, wide shoulder flange, fine needle.
+        constexpr float kInvSqrt2 = 0.70710678f;
+        auto const      pt        = [&](float along, float perp) -> ImVec2 {
+            return {
+                centre.x + (kInvSqrt2 * along - kInvSqrt2 * perp) * h,
+                centre.y + (-kInvSqrt2 * along - kInvSqrt2 * perp) * h,
+            };
+        };
+        ImVec2 const capTopL    = pt(0.88f, 0.36f);
+        ImVec2 const capTopR    = pt(0.88f, -0.36f);
+        ImVec2 const capBotR    = pt(0.64f, -0.36f);
+        ImVec2 const capBotL    = pt(0.64f, 0.36f);
+        ImVec2 const neckTopL   = pt(0.64f, 0.20f);
+        ImVec2 const neckTopR   = pt(0.64f, -0.20f);
+        ImVec2 const neckBotR   = pt(0.18f, -0.20f);
+        ImVec2 const neckBotL   = pt(0.18f, 0.20f);
+        ImVec2 const flangeTopL = pt(-0.04f, 0.62f);
+        ImVec2 const flangeTopR = pt(-0.04f, -0.62f);
+        ImVec2 const flangeBotR = pt(-0.22f, -0.62f);
+        ImVec2 const flangeBotL = pt(-0.22f, 0.62f);
+        ImVec2 const needleBase = pt(-0.22f, 0.0f);
+        ImVec2 const needleTip  = pt(-0.96f, 0.0f);
+
+        if (icon == VectorIcon::PinFilled) {
+            drawList->AddQuadFilled(capTopL, capTopR, capBotR, capBotL, color);
+            drawList->AddQuadFilled(neckTopL, neckTopR, neckBotR, neckBotL, color);
+            drawList->AddQuadFilled(neckBotL, neckBotR, flangeTopR, flangeTopL, color);
+            drawList->AddQuadFilled(flangeTopL, flangeTopR, flangeBotR, flangeBotL, color);
+            drawList->AddLine(needleBase, needleTip, color, std::max(1.5f, stroke * 1.15f));
+        } else {
+            ImVec2 const outline[]{
+                capTopL,
+                capTopR,
+                capBotR,
+                neckTopR,
+                neckBotR,
+                flangeTopR,
+                flangeBotR,
+                flangeBotL,
+                flangeTopL,
+                neckBotL,
+                neckTopL,
+                capBotL,
+            };
+            drawList->AddPolyline(outline, 12, color, ImDrawFlags_Closed, stroke);
+            drawList->AddLine(needleBase, needleTip, color, stroke);
+        }
+        break;
+    }
+    case VectorIcon::MultiTrack: {
+        // Three horizontal mini-track lanes with staggered rounded clip blocks.
+        float const leftX       = centre.x - h * 0.88f;
+        float const rightX      = centre.x + h * 0.88f;
+        float const spanW       = rightX - leftX;
+        float const blockHalfH  = std::max(1.6f, h * 0.21f);
+        float const blockR      = blockHalfH * 0.65f;
+        float const railStroke  = std::max(1.0f, stroke * 0.65f);
+        ImVec4      railCol     = ImGui::ColorConvertU32ToFloat4(color);
+        railCol.w              *= 0.35f;
+        ImU32 const railColor   = ImGui::ColorConvertFloat4ToU32(railCol);
+
+        float const rowYs[3]{centre.y - h * 0.60f, centre.y, centre.y + h * 0.60f};
+        for (float const ry : rowYs) {
+            drawList->AddLine({leftX, ry}, {rightX, ry}, railColor, railStroke);
+        }
+        auto const addClip = [&](int row, float t0, float t1) {
+            float const ry = rowYs[row];
+            drawList->AddRectFilled(
+                {leftX + spanW * t0, ry - blockHalfH},
+                {leftX + spanW * t1, ry + blockHalfH},
+                color,
+                blockR
+            );
+        };
+        addClip(0, 0.00f, 0.56f);
+        addClip(0, 0.70f, 0.96f);
+        addClip(1, 0.18f, 0.84f);
+        addClip(2, 0.04f, 0.38f);
+        addClip(2, 0.50f, 1.00f);
+        break;
+    }
     }
 }
 
@@ -472,17 +643,16 @@ bool vectorIconButton(char const* id, VectorIcon icon, char const* tooltip, bool
 void drawIconCentred(ImDrawList* drawList, char const* icon, ImVec2 const& origin, float boxSize, ImU32 color) {
     float const iconSize = iconGlyphSize();
     // CalcTextSize reports the line box; the glyph's own X0/Y0/X1/Y1 are the ink bounds to centre on.
-    ImFontGlyph const* glyph = nullptr;
-    if (auto const codepoint = decodeUtf8(icon)) {
-        if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(iconSize)) {
-            glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
-        }
-    }
+    ImFontBaked*       baked     = ImGui::GetFont()->GetFontBaked(iconSize);
+    float const        scale     = (baked && baked->Size > 0.0f) ? (iconSize / baked->Size) : 1.0f;
+    auto const         codepoint = decodeUtf8(icon);
+    ImFontGlyph const* glyph =
+        baked && codepoint ? baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint)) : nullptr;
 
     ImVec2 position{origin.x, origin.y};
     if (glyph) {
-        position.x += (boxSize - (glyph->X1 + glyph->X0)) * 0.5f;
-        position.y += (boxSize - (glyph->Y1 + glyph->Y0)) * 0.5f;
+        position.x += (boxSize - (glyph->X0 + glyph->X1) * scale) * 0.5f;
+        position.y += (boxSize - (glyph->Y0 + glyph->Y1) * scale) * 0.5f;
         // Half-pixel positions blur the glyph and read as misalignment next to snapped text.
         position.y = std::floor(position.y + 0.5f);
     } else {
@@ -494,21 +664,20 @@ void drawIconCentred(ImDrawList* drawList, char const* icon, ImVec2 const& origi
 }
 
 void drawIconAtCentre(ImDrawList* drawList, char const* icon, ImVec2 const& centre, ImU32 color) {
-    float const        iconSize = iconGlyphSize();
-    ImFontGlyph const* glyph    = nullptr;
-    if (auto const codepoint = decodeUtf8(icon)) {
-        if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(iconSize)) {
-            glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
-        }
-    }
+    float const        iconSize  = iconGlyphSize();
+    ImFontBaked*       baked     = ImGui::GetFont()->GetFontBaked(iconSize);
+    float const        scale     = (baked && baked->Size > 0.0f) ? (iconSize / baked->Size) : 1.0f;
+    auto const         codepoint = decodeUtf8(icon);
+    ImFontGlyph const* glyph =
+        baked && codepoint ? baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint)) : nullptr;
     if (!glyph) {
         ImVec2 const fallback = ImGui::CalcTextSize(icon);
         drawIconCentred(drawList, icon, {centre.x - fallback.x * 0.5f, centre.y - fallback.y * 0.5f}, 0.0f, color);
         return;
     }
     ImVec2 const position{
-        std::floor(centre.x - (glyph->X0 + glyph->X1) * 0.5f + 0.5f),
-        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * 0.5f + 0.5f)
+        std::floor(centre.x - (glyph->X0 + glyph->X1) * scale * 0.5f + 0.5f),
+        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * scale * 0.5f + 0.5f)
     };
     drawList->AddText(ImGui::GetFont(), iconSize, position, color, icon);
 }
@@ -543,13 +712,19 @@ bool dropdownChip(char const* id, char const* label, char const* tooltip, bool e
     ImGui::EndDisabled();
 
     auto*       drawList = ImGui::GetWindowDrawList();
-    ImU32 const fill     = held ? theme::kInputBgActive : hovered ? theme::kInputBgHover : theme::kInputBg;
-    ImU32 const border   = (enabled && (hovered || held)) ? theme::kButtonBorder : theme::kFineDivider;
+    ImU32 const fill     = !enabled ? IM_COL32(0xff, 0xff, 0xff, 0x05)
+                         : held     ? IM_COL32(0xff, 0xff, 0xff, 0x21)
+                         : hovered  ? IM_COL32(0xff, 0xff, 0xff, 0x17)
+                                    : IM_COL32(0xff, 0xff, 0xff, 0x0a);
+    ImU32 const border =
+        (enabled && (hovered || held)) ? IM_COL32(0xff, 0xff, 0xff, 0x29) : IM_COL32(0xff, 0xff, 0xff, 0x12);
     float const rounding = theme::kButtonRounding * metrics::scale();
     drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, fill, rounding);
     drawList->AddRect(origin, {origin.x + width, origin.y + height}, border, rounding, 0, 1.0f);
     ImU32 const textColor = enabled ? theme::kText : theme::kTextDim;
-    ImU32 const iconColor = enabled ? (hovered ? theme::kIconHighlight : theme::kIconInactive) : theme::kTextDim;
+    ImU32 const iconColor =
+        enabled ? ((hovered || held) ? theme::kText : theme::withAlpha(theme::kText, 0xd9)) : theme::kTextDim;
+    ImU32 const caretColor = enabled ? ((hovered || held) ? theme::kText : theme::kTextSecondary) : theme::kTextDim;
 
     // Icon aligns to the text's optical middle, not the chip's, so chips match timeline rows.
     ImVec2 const textPos{
@@ -558,18 +733,22 @@ bool dropdownChip(char const* id, char const* label, char const* tooltip, bool e
     };
     float x = origin.x + padX;
     if (icon) {
-        drawIconAtCentre(drawList, icon, {x + iconBox * 0.5f, textInkCentre(textPos.y, label)}, iconColor);
+        drawIconAtCentre(drawList, icon, {x + iconBox * 0.5f, origin.y + height * 0.5f}, iconColor);
         x += iconBox + padX * 0.5f;
     }
     drawList->AddText(textPos, textColor, label);
     x += textWidth + padX * 0.5f;
 
-    // The caret is a stroked chevron so it matches the other vector marks instead of a text glyph.
-    float const  stroke = std::max(1.5f, height * 0.045f);
+    // Compact stroked polyline chevron avoids an overlapping AA seam at the apex.
+    float const  stroke = std::max(1.35f, height * 0.045f);
     ImVec2 const c{x + caretW * 0.5f, origin.y + height * 0.5f};
-    float const  w = height * 0.11f;
-    drawList->AddLine({c.x - w, c.y - w * 0.5f}, {c.x, c.y + w * 0.5f}, iconColor, stroke);
-    drawList->AddLine({c.x, c.y + w * 0.5f}, {c.x + w, c.y - w * 0.5f}, iconColor, stroke);
+    float const  w = height * 0.10f;
+    ImVec2 const chevron[3]{
+        {c.x - w, c.y - w * 0.45f},
+        {c.x,     c.y + w * 0.45f},
+        {c.x + w, c.y - w * 0.45f}
+    };
+    drawList->AddPolyline(chevron, 3, caretColor, ImDrawFlags_None, stroke);
 
     itemTooltip(tooltip);
     return clicked;
@@ -588,15 +767,45 @@ std::unordered_map<ImGuiID, PopupAnchor>& popupAnchors() {
     return anchors;
 }
 
+constexpr ImU32 kPopupSurfaceBg  = IM_COL32(0x18, 0x1c, 0x24, 0xfc);
+constexpr ImU32 kPopupSurfaceRim = IM_COL32(0xff, 0xff, 0xff, 0x1c); // ~11% hairline rim
+
 // Whole pixels: a constrained popup size is truncated, so fractional padding would leave the popup a fraction shorter
 // than its content and bring up a scrollbar.
 [[nodiscard]] ImVec2 menuWindowPadding() {
-    return {std::round(10.0f * metrics::scale()), std::round(6.0f * metrics::scale())};
+    float const pad = std::round(8.0f * metrics::scale());
+    return {pad, pad};
 }
 
-void pushMenuItemSpacing() {
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * metrics::scale(), 6.0f * metrics::scale()});
+void pushPopupWindowStyle() {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, menuWindowPadding());
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.0f * metrics::scale());
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, kPopupSurfaceBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, kPopupSurfaceRim);
 }
+
+void popPopupWindowStyle() {
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
+
+void pushMenuBodyStyle() {
+    // Keep ImGuiCol_Border at the bottom of the color stack so EndPopup/EndMenu/EndCombo renders the popup rim with it.
+    ImGui::PushStyleColor(ImGuiCol_Border, kPopupSurfaceRim);
+    ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(0xff, 0xff, 0xff, 0x0e));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0xff, 0xff, 0xff, 0x16));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, theme::withAlpha(theme::kAccent, 0x38));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * metrics::scale(), 5.0f * metrics::scale()});
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * metrics::scale());
+}
+
+void popMenuBodyStyleBeforeEnd() {
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
+}
+
+void popMenuBodyBorderAfterEnd() { ImGui::PopStyleColor(1); }
 
 } // namespace
 
@@ -621,7 +830,7 @@ bool beginAnchoredPopup(char const* popupId, float minWidth) {
     auto const    anchor = store.find(id);
     if (anchor != store.end() && ImGui::IsPopupOpen(popupId)) {
         auto const*  viewport = ImGui::GetMainViewport();
-        float const  gap      = 2.0f * metrics::scale();
+        float const  gap      = 4.0f * metrics::scale();
         float const  width    = std::min(
             std::max(anchor->second.max.x - anchor->second.min.x, minWidth),
             std::max(1.0f, viewport->WorkSize.x)
@@ -646,21 +855,22 @@ bool beginAnchoredPopup(char const* popupId, float minWidth) {
             {std::max(width, viewport->WorkSize.x), std::max(1.0f, viewport->WorkSize.y)}
         );
     }
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, menuWindowPadding());
+    pushPopupWindowStyle();
     bool const open = ImGui::BeginPopup(popupId);
-    ImGui::PopStyleVar();
+    popPopupWindowStyle();
     if (!open) {
         if (anchor != store.end() && !ImGui::IsPopupOpen(popupId)) store.erase(anchor);
         return false;
     }
     if (anchor != store.end()) anchor->second.size = ImGui::GetWindowSize();
-    pushMenuItemSpacing();
+    pushMenuBodyStyle();
     return true;
 }
 
 void endAnchoredPopup() {
-    ImGui::PopStyleVar();
+    popMenuBodyStyleBeforeEnd();
     ImGui::EndPopup();
+    popMenuBodyBorderAfterEnd();
 }
 
 void consumeEscape() {
@@ -684,31 +894,34 @@ void closeTopPopupOnEscape() {
 }
 
 bool beginMenu(char const* label, bool enabled) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, menuWindowPadding());
+    pushPopupWindowStyle();
     bool const open = ImGui::BeginMenu(label, enabled);
-    ImGui::PopStyleVar();
-    if (open) pushMenuItemSpacing();
+    popPopupWindowStyle();
+    if (open) pushMenuBodyStyle();
     return open;
 }
 
 void endMenu() {
-    ImGui::PopStyleVar();
+    popMenuBodyStyleBeforeEnd();
     ImGui::EndMenu();
+    popMenuBodyBorderAfterEnd();
 }
 
 bool beginCombo(char const* id, char const* preview) {
     // Combo popups take their horizontal padding from FramePadding.x to line up with the preview text.
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, menuWindowPadding());
+    pushPopupWindowStyle();
     ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, menuWindowPadding().x);
     bool const open = ImGui::BeginCombo(id, preview);
-    ImGui::PopStyleVar(2);
-    if (open) pushMenuItemSpacing();
+    ImGui::PopStyleVar(1);
+    popPopupWindowStyle();
+    if (open) pushMenuBodyStyle();
     return open;
 }
 
 void endCombo() {
-    ImGui::PopStyleVar();
+    popMenuBodyStyleBeforeEnd();
     ImGui::EndCombo();
+    popMenuBodyBorderAfterEnd();
 }
 
 void noActiveProjectPlaceholder() {

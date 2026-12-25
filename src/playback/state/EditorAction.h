@@ -17,6 +17,8 @@ namespace playback::state {
 
 enum class EditorActionType {
     TogglePause,
+    // value (paused).
+    SetPaused,
     Seek,
     DecreaseSpeed,
     IncreaseSpeed,
@@ -45,6 +47,12 @@ enum class EditorActionType {
     SetFollowThirdPerson,
     AdjustThirdPersonOrbit,
     ResetThirdPersonOrbit,
+    AdjustFreeCamera,
+    ToggleEditorUi,
+    // value (hidden).
+    SetEditorUiHidden,
+    // value (allowed).
+    SetAllowFreeCamThirdPerson,
     UndoEditorEdit,
     RedoEditorEdit,
     AddFreeCamera,
@@ -249,6 +257,11 @@ struct EditorAction {
     float                                    orbitDeltaYaw{0.0f};
     float                                    orbitDeltaPitch{0.0f};
     float                                    orbitDeltaDistance{0.0f};
+    float                                    freeCamForward{};
+    float                                    freeCamRight{};
+    float                                    freeCamUp{};
+    float                                    freeCamDeltaYaw{};
+    float                                    freeCamDeltaPitch{};
     int                                      kind{};
     bool                                     value{};
     bool                                     muted{false};
@@ -268,6 +281,7 @@ struct EditorAction {
     std::vector<std::string>                            entityKeys;
     std::optional<editing::model::SceneVisibility>      visibility;
     size_t                                   historySteps{1};
+    bool                                     preserveLiveCameraInput{false};
 };
 
 } // namespace playback::state

@@ -1,6 +1,6 @@
-﻿#pragma once
+#pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/components/Animator.h"
 #include "playback/editor/ui/components/TimelineScale.h"
 #include "playback/editor/ui/components/TrackTreeModel.h"
@@ -9,40 +9,59 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+namespace playback::keyframe {
+class SpeedTimeMapping;
+}
+
 namespace playback::editor::ui {
 
 class TimelinePanel {
 public:
-    void draw(PanelContext const& ctx, bool allowInput);
+    struct DisplayOptions {
+        bool compactSheetMode{
+            false
+        }; // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
+        bool hideTopToolbar{false};
+        bool hideToolStrip{false};
+        bool showOverviewMinimap{false}; // Reserved layout option; overview cues now live inside the bottom range bar
+    };
 
-    void seekTo(PanelContext const& ctx, int tick);
-    void seekRelative(PanelContext const& ctx, int tickDelta);
-    void seekSmartEdge(PanelContext const& ctx, bool toEnd);
-    void seekAdjacentEditPoint(PanelContext const& ctx, bool forward);
-    bool addKeyframeAtPlayhead(PanelContext const& ctx);
+    void draw(EditorFrameContext const& ctx, bool allowInput);
+    void draw(EditorFrameContext const& ctx, bool allowInput, DisplayOptions const& options);
+    void drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput, float rightReservedWidth = 0.0f);
+
+    void seekTo(EditorFrameContext const& ctx, int tick);
+    void seekRelative(EditorFrameContext const& ctx, int tickDelta);
+    void seekSmartEdge(EditorFrameContext const& ctx, bool toEnd);
+    void seekAdjacentEditPoint(EditorFrameContext const& ctx, bool forward);
+    bool addKeyframeAtPlayhead(EditorFrameContext const& ctx);
     // Always a camera keyframe, even while a speed, freeze or other non-camera track is selected.
-    bool                      addCameraKeyframeAtPlayhead(PanelContext const& ctx);
-    [[nodiscard]] std::string addCameraKeyframeBlockedReason(PanelContext const& ctx) const;
-    bool deleteSelection(PanelContext const& ctx);
-    bool selectAllKeyframes(PanelContext const& ctx);
+    bool                      addCameraKeyframeAtPlayhead(EditorFrameContext const& ctx);
+    [[nodiscard]] std::string addCameraKeyframeBlockedReason(EditorFrameContext const& ctx) const;
+    bool deleteSelection(EditorFrameContext const& ctx);
+    bool selectAllKeyframes(EditorFrameContext const& ctx);
     // Copies the selected keyframes; paste keeps their spacing and lands the earliest one on the playhead.
-    bool copySelection(PanelContext const& ctx);
-    bool pasteAtPlayhead(PanelContext const& ctx);
-    bool               addMarkerAtPlayhead(PanelContext const& ctx);
-    [[nodiscard]] bool canSplitClipAtPlayhead(PanelContext const& ctx) const;
-    bool               splitClipAtPlayhead(PanelContext const& ctx);
-    [[nodiscard]] bool canTrimClipAtPlayhead(PanelContext const& ctx, bool trimIn) const;
-    bool               trimClipAtPlayhead(PanelContext const& ctx, bool trimIn);
-    void seekAdjacentMarker(PanelContext const& ctx, bool forward);
+    bool copySelection(EditorFrameContext const& ctx);
+    bool pasteAtPlayhead(EditorFrameContext const& ctx);
+    bool               addMarkerAtPlayhead(EditorFrameContext const& ctx);
+    [[nodiscard]] bool canSplitClipAtPlayhead(EditorFrameContext const& ctx) const;
+    bool               splitClipAtPlayhead(EditorFrameContext const& ctx);
+    [[nodiscard]] bool canTrimClipAtPlayhead(EditorFrameContext const& ctx, bool trimIn) const;
+    bool               trimClipAtPlayhead(EditorFrameContext const& ctx, bool trimIn);
+    void seekAdjacentMarker(EditorFrameContext const& ctx, bool forward);
     void zoomIn();
     void zoomOut();
     void resetZoom();
@@ -50,7 +69,7 @@ public:
     [[nodiscard]] float trackListWidthRatio() const { return mTrackListWidthRatio; }
     [[nodiscard]] float zoomScale() const { return mZoomScale; }
     // Height of the toolbar at this panel width: one row, or two once the groups have to wrap.
-    [[nodiscard]] float toolbarHeight(PanelContext const& ctx, float width) const;
+    [[nodiscard]] float toolbarHeight(EditorFrameContext const& ctx, float width) const;
     [[nodiscard]] float horizontalScroll() const { return mScrollX; }
     void                setViewPreferences(float trackListWidthRatio, float zoomScale, float horizontalScroll);
 
@@ -58,12 +77,12 @@ public:
     void               setSnapEnabled(bool enabled) { mSnapEnabled = enabled; }
     void               toggleSnap() { mSnapEnabled = !mSnapEnabled; }
 
-    [[nodiscard]] TimelineTool tool() const { return mTool; }
-    void                       setTool(TimelineTool tool) { mTool = tool; }
+    [[nodiscard]] state::editor::TimelineTool tool() const { return mTool; }
+    void                       setTool(state::editor::TimelineTool tool) { mTool = tool; }
 
-    void applyPendingSelection(PanelContext const& ctx);
-    void              flushDebouncedSeek(PanelContext const& ctx);
-    [[nodiscard]] int displayTick(PanelContext const& ctx) const;
+    void              applyPendingSelection(EditorFrameContext const& ctx);
+    void              flushDebouncedSeek(EditorFrameContext const& ctx);
+    [[nodiscard]] int displayTick(EditorFrameContext const& ctx) const;
     void queueCameraKeyframeSelection(std::string cameraId, int tick);
     void queueSpeedKeyframeSelection(int tick);
     void queueFreezeKeyframeSelection(int tick);
@@ -73,21 +92,69 @@ public:
 
 private:
     struct Layout {
-        ImVec2 fullMin{};
-        ImVec2 fullMax{};
-        float  titleBottom{};
-        float  sceneTabBottom{};
-        float  rulerTop{};
-        float  headerHeight{};
-        float  bodyTop{};
-        float  camerasTop{};
-        float  bodyBottom{};
-        float  toolStripRight{};
-        float  listLeft{};
-        float  listWidth{};
-        float  canvasLeft{};
-        float  canvasWidth{};
+        ImVec2                fullMin{};
+        ImVec2                fullMax{};
+        float                 titleBottom{};
+        float                 sceneTabBottom{};
+        float                 rulerTop{};
+        float                 headerHeight{};
+        float                 bodyTop{};
+        float                 camerasTop{};
+        float                 bodyBottom{};
+        float                 toolStripRight{};
+        float                 listLeft{};
+        float                 listWidth{};
+        float                 canvasLeft{};
+        float                 canvasWidth{};
+        bool                  compactSheetMode{false};
+        bool                  hideTopToolbar{false};
         timeline_toolbar::Fit toolbarFit{};
+    };
+
+    struct DrawPass {
+        EditorFrameContext const&                                  ctx;
+        Layout const&                                        layout;
+        TimelineScale const&                                 scale;
+        ImDrawList*                                          drawList{nullptr};
+        bool                                                 allowInput{false};
+        float                                                uiScale{1.0f};
+        ImVec2                                               mouse{};
+        bool                                                 shiftSnap{false};
+        float                                                keyRadius{};
+        float                                                keyHitRadius{};
+        float                                                keyHitExtra{};
+        ImVec2                                               boxMin{};
+        ImVec2                                               boxMax{};
+        int                                                  displayTick{};
+        bool                                                 clickConsumed{false};
+        std::vector<state::editing::model::SelectedKeyframe> boxHits;
+        std::vector<state::editing::model::SelectedClipCut>  cutBoxHits;
+        std::vector<int>                                     timeOfDayBoxHits;
+        std::vector<int>                                     weatherBoxHits;
+        state::editing::model::SelectedClip const*           selectedClip{nullptr};
+        keyframe::SpeedTimeMapping const*                    audioTimeMapping{nullptr};
+
+        [[nodiscard]] bool boxContains(float x, float centerY) const {
+            return x + keyRadius >= boxMin.x && x - keyRadius <= boxMax.x && centerY + keyRadius >= boxMin.y
+                && centerY - keyRadius <= boxMax.y;
+        }
+
+        [[nodiscard]] int tickFromMouse() const {
+            return std::clamp(scale.tickAt(ImGui::GetMousePos().x), 0, ctx.state.totalTicks);
+        }
+    };
+
+    struct RowMetrics {
+        float rowTop{};
+        float rowBottom{};
+        float blockTop{};
+        float blockBot{};
+        float keyCenterY{};
+        float cornerFontSize{};
+        float cornerH{};
+        float cornerCenterY{};
+        float eyeIconSize{};
+        float belowFontSize{};
     };
 
     struct ClipboardKey {
@@ -96,18 +163,18 @@ private:
         state::editing::model::CameraKeyframe pose;
     };
 
-    void                      submitSeek(PanelContext const& ctx, int tick);
-    void                      submitSeekNow(PanelContext const& ctx, int tick);
-    void                      syncSeekState(PanelContext const& ctx);
-    void                      updatePendingSeek(PanelContext const& ctx);
-    [[nodiscard]] bool        isSeekInFlight(PanelContext const& ctx) const;
-    [[nodiscard]] std::string resolveKeyframeTargetCamera(PanelContext const& ctx) const;
+    void                      submitSeek(EditorFrameContext const& ctx, int tick);
+    void                      submitSeekNow(EditorFrameContext const& ctx, int tick);
+    void                      syncSeekState(EditorFrameContext const& ctx);
+    void                      updatePendingSeek(EditorFrameContext const& ctx);
+    [[nodiscard]] bool        isSeekInFlight(EditorFrameContext const& ctx) const;
+    [[nodiscard]] std::string resolveKeyframeTargetCamera(EditorFrameContext const& ctx) const;
     // Single-camera clips go to `targetCameraId` when given; multi-camera clips return to their own tracks.
-    bool pasteKeyframes(PanelContext const& ctx, int anchorTick, std::string const& targetCameraId);
+    bool pasteKeyframes(EditorFrameContext const& ctx, int anchorTick, std::string const& targetCameraId);
     // Shift-drag snapping onto keyframes, markers, the playhead, in/out and segment edges within a few pixels.
     // The thing being dragged is excluded so it does not stick to its own position.
     int snapToEditPoints(
-        PanelContext const&                                 ctx,
+        EditorFrameContext const&                                 ctx,
         int                                                 tick,
         float                                               pixelsPerTick,
         bool                                                includePlayhead,
@@ -122,12 +189,12 @@ private:
         std::function<bool(int)> const&                     skipTimeOfDayKey     = {},
         std::function<bool(int)> const&                     skipWeatherKey       = {}
     );
-    bool addMarkerAt(PanelContext const& ctx, int tick);
-    bool addFreezeKeyframeAt(PanelContext const& ctx, int tick);
-    bool addTimelapseKeyframeAt(PanelContext const& ctx, int tick);
-    bool addTimeOfDayKeyframeAt(PanelContext const& ctx, int tick);
-    bool addWeatherKeyframeAt(PanelContext const& ctx, int tick);
-    bool promptAndAddAudioClip(PanelContext const& ctx, std::string const& trackId, int tick);
+    bool addMarkerAt(EditorFrameContext const& ctx, int tick);
+    bool addFreezeKeyframeAt(EditorFrameContext const& ctx, int tick);
+    bool addTimelapseKeyframeAt(EditorFrameContext const& ctx, int tick);
+    bool addTimeOfDayKeyframeAt(EditorFrameContext const& ctx, int tick);
+    bool addWeatherKeyframeAt(EditorFrameContext const& ctx, int tick);
+    bool promptAndAddAudioClip(EditorFrameContext const& ctx, std::string const& trackId, int tick);
     // Selections that point at objects an queued action has not created yet; applied once they exist.
     void                      clearPendingSelection();
     void queueKeyframeSelection(std::vector<state::editing::model::SelectedKeyframe> keys);
@@ -142,36 +209,53 @@ private:
     void                      queueAudioTrackSelection(std::string trackId);
     void                      queueAudioClipSelection(std::string trackId, std::string clipId);
     [[nodiscard]] std::string markerAt(
-        PanelContext const&  ctx,
+        EditorFrameContext const&  ctx,
         Layout const&        layout,
         TimelineScale const& scale,
         ImVec2               mouse
     ) const;
-    void drawMarkers(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale);
+    void drawMarkers(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale);
 
-    void drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick);
-    void drawSceneTabs(PanelContext const& ctx, Layout const& layout, bool allowInput);
-    void drawToolStrip(PanelContext const& ctx, Layout const& layout, bool allowInput);
-    void drawTrackHeaders(PanelContext const& ctx, Layout const& layout, bool allowInput);
+    void drawTitleRow(EditorFrameContext const& ctx, Layout const& layout, int displayTick);
+    void drawSceneTabs(EditorFrameContext const& ctx, Layout const& layout, bool allowInput);
+    void drawToolStrip(EditorFrameContext const& ctx, Layout const& layout, bool allowInput);
+    void drawTrackHeaders(EditorFrameContext const& ctx, Layout const& layout, bool allowInput);
     // Drawn after the track rows so the row bands do not cover it.
-    void drawRuler(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale, int displayTick);
-    void drawTrackGrid(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale);
+    void drawRuler(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale, int displayTick);
+    void drawTrackGrid(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale);
     // In/out markers for the export range, drawn over the canvas and draggable by their handles.
-    void drawExportRange(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale, bool allowInput);
+    void drawExportRange(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale, bool allowInput);
 
-    void drawContextMenus(PanelContext const& ctx);
+    void drawContextMenus(EditorFrameContext const& ctx);
 
-    void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
-    [[nodiscard]] timeline_toolbar::GroupWidths toolbarWidths(PanelContext const& ctx) const;
-    float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal);
-    void  drawTransportGroup(PanelContext const& ctx, float height, float startX);
-    void  drawExportRangeGroup(PanelContext const& ctx, float rowY, float startX);
+    [[nodiscard]] int snapTick(int tick, int totalTicks) const;
+
+    void drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, RowMetrics const& rowMetrics);
+    void drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, RowMetrics const& rowMetrics);
+
+    void handleCanvasLongPress(DrawPass& pass);
+    void updateActiveDrags(DrawPass& pass);
+    void updatePlayheadAndBoxSelect(DrawPass& pass);
+
+    void drawRangeBar(EditorFrameContext const& ctx, Layout const& layout, bool allowInput);
+    [[nodiscard]] timeline_toolbar::GroupWidths toolbarWidths(EditorFrameContext const& ctx) const;
+    float drawTimecodeReadout(EditorFrameContext const& ctx, float height, int displayTick, bool showTotal);
+    void  drawTransportGroup(EditorFrameContext const& ctx, float height, float startX);
+    void  drawExportRangeGroup(EditorFrameContext const& ctx, float rowY, float startX);
+    void  drawTransportSpeedPopup(EditorFrameContext const& ctx);
+    void  drawTransportIoPopup(EditorFrameContext const& ctx);
 
     TrackTreeModel mTrackTree;
     Animator       mAnimator;
-    TimelineTool   mTool{TimelineTool::Select};
+    state::editor::TimelineTool   mTool{state::editor::TimelineTool::Select};
     std::string    mLastActiveSceneId;
     float          mZoomScale{1.0f};
+    float          mTrackHeightScale{1.0f};
     float          mScrollX{};
     float          mScrollY{};
     float                                 mTrackListWidthRatio{0.18f};
@@ -185,6 +269,12 @@ private:
     std::chrono::steady_clock::time_point mDebouncedSeekDeadline{};
     bool                                  mHasLastPaused{false};
     bool                                  mLastPaused{false};
+    bool                                  mTransportTickEditing{false};
+    int                                   mTransportTickEditValue{0};
+    bool                                  mTransportTickFocusPending{false};
+    int                                   mTransportRepeatDelta{0};
+    std::chrono::steady_clock::time_point mTransportRepeatStart{};
+    std::chrono::steady_clock::time_point mTransportRepeatLast{};
     std::string                           mLastProjectPath;
     int                                   mRulerDragTick{-1};
     std::string    mTrackSearch;
@@ -351,6 +441,18 @@ private:
         std::vector<std::pair<int, int>>      slices;
         double                                outputSeconds{};
     } mOutputDurationCache;
+
+    struct PendingAudioPick {
+        struct Result {
+            std::string           trackId;
+            int                   tick{0};
+            std::filesystem::path path;
+        };
+
+        std::mutex            mutex;
+        std::optional<Result> result;
+    };
+    std::shared_ptr<PendingAudioPick> mPendingAudioPick{std::make_shared<PendingAudioPick>()};
 };
 
 } // namespace playback::editor::ui

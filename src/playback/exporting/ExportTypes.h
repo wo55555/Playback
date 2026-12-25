@@ -49,6 +49,7 @@ enum class ExportEncoderBackend : uint8_t {
     Amf             = 3,
     Qsv             = 4,
     MediaFoundation = 5,
+    MediaCodec      = 6,
 };
 
 enum class ExportQuality : uint8_t {
@@ -228,6 +229,17 @@ struct ExportStatus {
     uint32_t              batchIndex{0};
     uint32_t              batchTotal{0};
     std::string           batchLabel;
+    int64_t               requestedStartTick{0};
+    int64_t               requestedEndTick{0};
+    int64_t               effectiveStartTick{0};
+    int64_t               effectiveEndTick{0};
+    uint64_t              outputBytes{0};
+    double                elapsedSeconds{0.0};
+    uint32_t              outputWidth{0};
+    uint32_t              outputHeight{0};
+    FrameRate             outputFrameRate{};
+    ExportContainer       outputContainer{ExportContainer::Mp4};
+    ExportVideoCodec      outputCodec{ExportVideoCodec::H264};
 };
 
 struct ExportFramePlan {
@@ -261,8 +273,20 @@ struct CompiledExportPlan {
     int64_t                            replayTickStartNumerator{};
     int64_t                            replayTickStepNumerator{};
     int64_t                            replayTickDenominator{1};
+    int64_t                            requestedStartTick{0};
+    int64_t                            requestedEndTick{0};
+    int64_t                            effectiveStartTick{0};
+    int64_t                            effectiveEndTick{0};
+    int64_t                            leadingGapTicks{0};
+    int64_t                            trailingGapTicks{0};
+    int64_t                            interiorGapTicks{0};
     std::vector<CompiledExportSegment> segments;
     std::vector<ExportFramePlan>       precomputedFrames;
+
+    [[nodiscard]] constexpr int64_t totalGapTicks() const noexcept {
+        return leadingGapTicks + trailingGapTicks + interiorGapTicks;
+    }
+    [[nodiscard]] constexpr bool hasRangeGap() const noexcept { return totalGapTicks() > 0; }
 
     [[nodiscard]] std::optional<ExportFramePlan> frame(uint64_t frameIndex) const;
 };

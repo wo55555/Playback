@@ -1,12 +1,18 @@
 ﻿#include "PlayerPicker.h"
 
+#include "SubjectLabel.h"
+
+#include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/ui/component/SearchBar.h"
+#include "playback/ui/foundation/Context.h"
 
 #include "imgui.h"
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cctype>
@@ -18,7 +24,7 @@
 #include <vector>
 
 namespace playback::editor::ui {
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -37,17 +43,6 @@ struct PickerUi {
 std::unordered_map<ImGuiID, PickerUi>& pickerUi() {
     static std::unordered_map<ImGuiID, PickerUi> states;
     return states;
-}
-
-struct SearchEdit {
-    int move{0};
-};
-
-int searchCallback(ImGuiInputTextCallbackData* data) {
-    if (data->EventFlag != ImGuiInputTextFlags_CallbackHistory) return 0;
-    auto* edit = static_cast<SearchEdit*>(data->UserData);
-    edit->move = data->EventKey == ImGuiKey_UpArrow ? -1 : 1;
-    return 0;
 }
 
 [[nodiscard]] std::string_view trim(std::string_view text) {
@@ -89,8 +84,8 @@ int searchCallback(ImGuiInputTextCallbackData* data) {
 }
 
 [[nodiscard]] std::string entityIdTag(std::string_view choice) {
-    if (choice.starts_with(replay::ReplaySession::EntityChoicePrefix)) {
-        return "#" + std::string(choice.substr(replay::ReplaySession::EntityChoicePrefix.size()));
+    if (choice.starts_with(core::replay::EntityChoicePrefix)) {
+        return "#" + std::string(choice.substr(core::replay::EntityChoicePrefix.size()));
     }
     return std::string(choice);
 }
@@ -317,25 +312,17 @@ void moveHighlight(std::vector<Row> const& rows, int& highlight, int direction) 
 std::string playerSubjectLabel(
     std::span<state::ReplayPlayerView const> players,
     std::span<state::ReplayEntityView const> entities,
-    std::string_view                         uuid
+    std::string_view                         uuid,
+    std::string_view                         cachedLabel
 ) {
-    if (uuid.empty()) return "playback.refactorEditor.playerPicker.recorder"_tr();
-    // A mob picked in the viewport or list; fall back to the session cache or id when currently unloaded.
-    if (replay::ReplaySession::parseEntityChoice(uuid)) {
-        for (auto const& entity : entities) {
-            if (entity.choice == uuid) return entity.label;
-        }
-        return replay::ReplaySession::getInstance().replaySubjectLabel(std::string{uuid});
-    }
-    for (auto const& player : players) {
-        if (player.uuid != uuid) continue;
-        std::string label = rawName(player);
-        if (player.name.empty() || player.name == player.uuid || nameIsDuplicated(players, label)) {
-            label += "  " + uuidPrefix(player.uuid);
-        }
-        return label;
-    }
-    return "playback.refactorEditor.playerPicker.unnamed"_tr() + "  " + uuidPrefix(uuid);
+    return resolveSubjectLabel(
+        players,
+        entities,
+        uuid,
+        cachedLabel,
+        "playback.refactorEditor.playerPicker.recorder"_tr(),
+        "playback.refactorEditor.playerPicker.unnamed"_tr()
+    );
 }
 
 namespace {
@@ -371,6 +358,8 @@ struct ListOptions {
     bool             focusSearch{};
     bool             mixed{};
     int              maxRows{kPopupRows};
+    // Name published for `current` when that entity is not in this frame's list.
+    std::string_view cachedLabel{};
 };
 
 // Search row plus list. Shared by the anchored popup and the inspector's embedded list.
@@ -388,47 +377,40 @@ void drawListBody(
         ui.highlight = -1;
         if (options.popup) ui.search[0] = '\0';
     }
+    float const  rowHeight = metrics::subRow();
+    float const  inner     = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float const  iconBox   = metrics::iconButton();
+    ImVec2 const origin    = ImGui::GetCursorScreenPos();
+
+    bool const hasQuery = ui.search[0] != '\0';
+    ImGui::PushID("##player-picker-search");
+    ImGuiID const searchInputId = ImGui::GetID("##search-input");
+    ImGui::PopID();
+    bool const wasSearchActive = ImGui::GetActiveID() == searchInputId;
+
     // An inspector list only takes the keyboard when asked, so editor shortcuts keep working.
     if ((options.popup && appearing) || options.focusSearch) ImGui::SetKeyboardFocusHere();
 
-    float const rowHeight = metrics::subRow();
-    float const inner     = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    ImVec2 const origin   = ImGui::GetCursorScreenPos();
-    auto*        drawList = ImGui::GetWindowDrawList();
-    drawList->AddRectFilled(
-        origin,
-        {origin.x + inner, origin.y + rowHeight},
-        theme::kInputBg,
-        theme::kFrameRounding
-    );
+    std::string searchQuery(ui.search);
+    if (playback::ui::searchBar(
+            "##player-picker-search",
+            searchQuery,
+            {
+                .hint     = "playback.refactorEditor.playerPicker.searchHint"_tr(),
+                .widthPx  = inner,
+                .heightPx = rowHeight,
+            }
+        )) {
+        std::snprintf(ui.search, sizeof(ui.search), "%s", searchQuery.c_str());
+    }
 
-    float const iconBox = metrics::iconButton();
-    widgets::drawIconAtCentre(
-        drawList,
-        ICON_SEARCH,
-        {origin.x + iconBox * 0.5f, origin.y + rowHeight * 0.5f},
-        theme::kTextDim
-    );
+    bool const submitted =
+        wasSearchActive && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+    int const move = !wasSearchActive                        ? 0
+                   : ImGui::IsKeyPressed(ImGuiKey_UpArrow)   ? -1
+                   : ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1
+                                                             : 0;
 
-    bool const        hasQuery = ui.search[0] != '\0';
-    float const       closeBox = hasQuery ? iconBox : 0.0f;
-    SearchEdit        edit;
-    ImGui::SetCursorScreenPos({origin.x + iconBox, origin.y + (rowHeight - ImGui::GetFrameHeight()) * 0.5f});
-    ImGui::SetNextItemWidth(std::max(1.0f, inner - iconBox - closeBox));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
-    bool const submitted = ImGui::InputTextWithHint(
-        "##player-picker-search",
-        "playback.refactorEditor.playerPicker.searchHint"_tr().c_str(),
-        ui.search,
-        sizeof(ui.search),
-        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory
-            | ImGuiInputTextFlags_EscapeClearsAll,
-        searchCallback,
-        &edit
-    );
-    ImGui::PopStyleColor(3);
     bool const escape = options.popup && ImGui::IsKeyPressed(ImGuiKey_Escape);
     if (hasQuery && escape) {
         // EscapeClearsAll already emptied the buffer. Swallow this press so the popup stays open.
@@ -437,19 +419,6 @@ void drawListBody(
         ImGui::CloseCurrentPopup();
     }
 
-    if (hasQuery) {
-        ImGui::SetCursorScreenPos({origin.x + inner - iconBox, origin.y});
-        if (ImGui::InvisibleButton("##player-picker-clear", {iconBox, rowHeight})) {
-            ui.search[0] = '\0';
-            ImGui::SetKeyboardFocusHere(-1);
-        }
-        widgets::drawIconAtCentre(
-            drawList,
-            ICON_CLOSE,
-            {origin.x + inner - iconBox * 0.5f, origin.y + rowHeight * 0.5f},
-            ImGui::IsItemHovered() ? theme::kIconHighlight : theme::kTextDim
-        );
-    }
     ImGui::SetCursorScreenPos({origin.x, origin.y + rowHeight + 4.0f * scale});
 
     if ((appearing || current != ui.lastCurrent) && !options.mixed && !current.empty()) {
@@ -486,7 +455,7 @@ void drawListBody(
     }
     int const choices = selectableCount(rows);
     if (ui.highlight >= choices) ui.highlight = choices - 1;
-    if (edit.move != 0) moveHighlight(rows, ui.highlight, edit.move);
+    if (move != 0) moveHighlight(rows, ui.highlight, move);
     int const highlightedRow = selectableIndex(rows, ui.highlight);
 
     bool currentMissing = !options.mixed && !current.empty() && current != recorderUuid;
@@ -554,7 +523,7 @@ void drawListBody(
             if (!pinned && !row.selectable) tip += "\n" + "playback.refactorEditor.playerPicker.absentHint"_tr();
             widgets::hoverTooltip(tip.c_str());
         }
-        if (edit.move != 0 && selected) ImGui::SetScrollHereY(0.5f);
+        if (move != 0 && selected) ImGui::SetScrollHereY(0.5f);
         if (!pinned && pressed && row.selectable) {
             result.picked = true;
             result.uuid   = row.uuid;
@@ -564,7 +533,7 @@ void drawListBody(
     if (currentMissing) {
         Row pinned;
         pinned.kind  = Row::Kind::Note;
-        pinned.label = playerSubjectLabel(players, entities, current);
+        pinned.label = playerSubjectLabel(players, entities, current, options.cachedLabel);
         drawRow(pinned, -1, true);
     }
     for (int index = 0; index < static_cast<int>(rows.size()); ++index) {
@@ -619,17 +588,22 @@ bool drawPlayerPicker(
     std::string_view                         current,
     bool                                     following,
     PlayerPickerResult&                      result,
-    bool                                     mixed
+    bool                                     mixed,
+    std::string_view                         cachedLabel
 ) {
     result           = {};
     ImGuiID const id = ImGui::GetID(popupId);
 
-    // Wide enough for the longest name, never narrower than the trigger, capped to a third of the screen.
-    float const font     = metrics::font();
-    float const viewport = ImGui::GetMainViewport()->WorkSize.x;
-    float const padding  = ImGui::GetStyle().WindowPadding.x * 2.0f + 20.0f * metrics::scale();
-    float const ceiling  = std::max(font * 22.0f, viewport * 0.34f);
-    float const width    = std::clamp(
+    core::ui::RectF safeRect = core::ui::computeSafeRect(playback::ui::ctx().displayMetrics);
+    if (safeRect.empty()) {
+        ImGuiViewport const* vp = ImGui::GetMainViewport();
+        safeRect                = {vp->WorkPos.x, vp->WorkPos.y, vp->WorkSize.x, vp->WorkSize.y};
+    }
+    // Wide enough for the longest name, never narrower than the trigger, capped to a third of the safe area.
+    float const font    = metrics::font();
+    float const padding = ImGui::GetStyle().WindowPadding.x * 2.0f + 20.0f * metrics::scale();
+    float const ceiling = std::max(font * 22.0f, safeRect.w * 0.34f);
+    float const width   = std::clamp(
         std::max(widgets::anchoredPopupTriggerWidth(popupId), preferredContentWidth(players, entities) + padding),
         font * 22.0f,
         ceiling
@@ -639,13 +613,22 @@ bool drawPlayerPicker(
         return false;
     }
 
+    ImVec2 const winPos   = ImGui::GetWindowPos();
+    ImVec2 const winSize  = ImGui::GetWindowSize();
+    float const  clampedX = std::clamp(winPos.x, safeRect.x, std::max(safeRect.x, safeRect.right() - winSize.x));
+    float const  clampedY = std::clamp(winPos.y, safeRect.y, std::max(safeRect.y, safeRect.bottom() - winSize.y));
+    if (clampedX != winPos.x || clampedY != winPos.y) {
+        ImGui::SetWindowPos({clampedX, clampedY});
+    }
+
     ListOptions options;
     options.mode      = mode;
     options.following = following;
     options.popup     = true;
     options.appearing = ImGui::IsWindowAppearing();
-    options.mixed     = mixed;
-    options.maxRows   = kPopupRows;
+    options.mixed       = mixed;
+    options.maxRows     = kPopupRows;
+    options.cachedLabel = cachedLabel;
     drawListBody(pickerUi()[id], players, entities, current, options, result);
     if (result.picked || result.stop) ImGui::CloseCurrentPopup();
 
@@ -661,7 +644,8 @@ bool drawPlayerList(
     std::string_view                         current,
     bool                                     focusSearch,
     PlayerPickerResult&                      result,
-    bool                                     mixed
+    bool                                     mixed,
+    std::string_view                         cachedLabel
 ) {
     result                 = {};
     ImGuiID const id       = ImGui::GetID(listId);
@@ -673,6 +657,7 @@ bool drawPlayerList(
     options.focusSearch = focusSearch;
     options.mixed       = mixed;
     options.maxRows     = kEmbeddedRows;
+    options.cachedLabel = cachedLabel;
     drawListBody(entry->second, players, entities, current, options, result);
     ImGui::PopID();
     return result.picked;

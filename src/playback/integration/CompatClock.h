@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 
 namespace playback::integration {
 
@@ -82,6 +84,25 @@ struct CompatSessionSnapshot {
     uint64_t recordedPlayerRuntimeId{0};
     uint64_t followedActorRuntimeId{0};
 };
+
+class ICompatRecorderSource {
+public:
+    virtual ~ICompatRecorderSource() = default;
+
+    [[nodiscard]] virtual bool    isRecordingActive() const noexcept    = 0;
+    [[nodiscard]] virtual bool    isRecordingPaused() const noexcept    = 0;
+    [[nodiscard]] virtual int64_t recordingCurrentTick() const noexcept = 0;
+    virtual bool                  recordModData(
+                         std::string_view         channelName,
+                         uint32_t                 kind,
+                         uint32_t                 version,
+                         int64_t                  actorRuntimeId,
+                         std::span<uint8_t const> payload
+                     ) = 0;
+};
+
+void                                 setCompatRecorderSource(ICompatRecorderSource* source) noexcept;
+[[nodiscard]] ICompatRecorderSource* compatRecorderSource() noexcept;
 
 // Updates the live replay clock exposed through PlaybackState; jumped marks a seek or restart.
 void setCompatReplayClock(int64_t tick, bool jumped) noexcept;

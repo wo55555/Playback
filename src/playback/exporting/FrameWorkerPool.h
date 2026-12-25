@@ -22,11 +22,15 @@ public:
     // Splits [0, rows) across the pool and the calling thread, returning once every chunk has finished.
     void runRows(uint32_t rows, std::function<void(uint32_t, uint32_t)> const& body);
 
-    [[nodiscard]] uint32_t workerCount() const noexcept { return static_cast<uint32_t>(mThreads.size()) + 1; }
+    // Call outside the loader lock and row callbacks. The next parallel run starts fresh workers.
+    void shutdown();
+
+    [[nodiscard]] uint32_t workerCount() const noexcept { return mWorkerCount; }
 
 private:
     void workerLoop();
 
+    uint32_t const           mWorkerCount;
     std::vector<std::thread> mThreads;
     // One body pointer is shared with the pool, so concurrent callers have to take turns.
     std::mutex                                     mRunMutex;
@@ -43,5 +47,6 @@ private:
 };
 
 [[nodiscard]] FrameWorkerPool& frameWorkerPool();
+void                           shutdownSharedFrameWorkerPool();
 
 } // namespace playback::exporting

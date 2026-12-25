@@ -1,5 +1,7 @@
-﻿#pragma once
+#pragma once
 
+#include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -29,7 +31,7 @@ struct EditorHistoryEvent {
     size_t                 steps{1};
 };
 
-struct EditorCapabilities {
+struct EditorCapabilities : core::replay::ReplaySessionCapabilities {
     bool cameraEditing{};
     bool videoEditing{};
     bool videoExport{};
@@ -62,23 +64,46 @@ struct ReplayEntityView {
     uint8_t filter{};
 };
 
+struct ViewportEntityView {
+    std::string choice;
+    std::string label;
+    float       x{};
+    float       y{};
+    float       z{};
+    float       height{};
+    float       distance{};
+    bool        recorder{};
+    bool        player{};
+    bool        mob{};
+    uint8_t     filter{};
+};
+
 struct EditorState {
-    bool                                                         replayVisible{};
-    bool                                                         editorVisible{};
-    bool                                                         hudVisible{};
-    bool                                                         paused{};
-    bool                                                         seekPending{};
-    bool                                                         followingRecordedPlayer{};
-    bool                                                         followThirdPerson{};
-    bool                                                         replayHasServerResourcePacks{};
-    bool                                                         loadedWithServerResourcePacksDisabled{};
-    bool                                                         disableServerResourcePacks{};
-    std::string                                                  replaySubjectChoice;
+    bool                                    replayVisible{};
+    bool                                    editorVisible{};
+    bool                                    hudVisible{};
+    bool                                    editorUiHidden{false};
+    bool                                    paused{};
+    bool                                    seekPending{};
+    bool                                    followingRecordedPlayer{};
+    bool                                    followThirdPerson{};
+    bool                                    allowFreeCamThirdPerson{false};
+    bool                                    replayHasServerResourcePacks{};
+    bool                                    loadedWithServerResourcePacksDisabled{};
+    core::replay::ServerResourcePackStatus  serverResourcePackStatus{core::replay::ServerResourcePackStatus::None};
+    bool                                    disableServerResourcePacks{};
+    std::string                             recordedGameVersion;
+    core::format::ReplayCompatibilityReport compatibilityReport{};
+    std::string                             replaySubjectChoice;
+    // Last published name of replaySubjectChoice. Kept when that entity is unloaded this frame.
+    std::string replaySubjectLabel;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
     bool                                                         previewFreeView{}; // the free camera covers the clips
+    bool                                                         timelinePreviewActive{};
     std::vector<ReplayPlayerView>                                replayPlayers;
     std::vector<ReplayEntityView>                                replayEntities;
+    std::vector<ViewportEntityView>                              viewportEntities;
     float                                                        playbackSpeed{1.0f};
     int                                                          currentTick{};
     int                                                          totalTicks{};

@@ -1,0 +1,713 @@
+#include "WorldInternal.h"
+#include "playback/game/caps/ActorAccessCap.h"
+#include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/world/actor/player/LayeredAbilities.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
+#include "mc/network/MinecraftPackets.h"
+#include "mc/network/packet/ItemData.h"
+#include "mc/network/packet/ItemRegistryPacket.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/storage/LevelData.h"
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+#include "mc/world/actor/player/Player.h"
+#include <stdexcept>
+#include "mc/deps/nbt/CompoundTag.h"
+#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
+#include "mc/entity/components/ActorHeadRotationComponent.h"
+#include "mc/entity/components/MobBodyRotationComponent.h"
+#include "mc/entity/components/MovementInterpolatorComponent.h"
+#include "mc/network/packet/AddActorPacket.h"
+#include "mc/network/packet/AddItemActorPacket.h"
+#include "mc/network/packet/InventorySlotPacket.h"
+#define PLAYBACK_WINDOWS_WORLD_ACTOR
+#include "playback/platform/windows/abi/WorldAbiCompat.h"
+#undef PLAYBACK_WINDOWS_WORLD_ACTOR
+#include "mc/deps/core/math/Vec2.h"
+#include "mc/legacy/ActorRuntimeID.h"
+#include "mc/world/ContainerID.h"
+#include "mc/world/actor/Actor.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/attribute/Attribute.h"
+#include "mc/world/attribute/AttributeData.h"
+#include "mc/world/attribute/AttributeInstance.h"
+#include "mc/world/attribute/AttributeInstanceConstRef.h"
+#include "mc/world/attribute/AttributeInstanceHandle.h"
+#include "mc/world/attribute/AttributeModifier.h"
+#include "mc/world/attribute/BaseAttributeMap.h"
+#include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/NetworkItemStackDescriptor.h"
+#include <bit>
+#include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/ecs/strict/StrictEntityContext.h"
+#include "mc/deps/vanilla_components/OnGroundFlagComponent.h"
+#include "mc/deps/vanilla_components/StateVectorComponent.h"
+#include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/FallFlyTicksComponent.h"
+#include "mc/entity/components/ItemInUseComponent.h"
+#include "mc/entity/components/ItemInUseTicksDuringMovementComponent.h"
+#include "mc/entity/components/MovementWasCorrectedComponent.h"
+#include "mc/entity/components/RenderPositionComponent.h"
+#include "mc/entity/components/RenderRotationComponent.h"
+#include "mc/entity/components/WalkDistComponent.h"
+#include "mc/platform/UUID.h"
+#include "mc/world/actor/BuiltInActorComponents.h"
+
+#if PLAYBACK_WINDOWS_HAS_MOB_EQUIPMENT_PAYLOAD
+// These headers declare descriptor assignment without supplying its definition.
+NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(NetworkItemStackDescriptor const&) = default;
+#endif
+
+namespace playback::game::world {
+using namespace native;
+using namespace internal;
+
+namespace internal {
+ActorKey keyOf(Actor& a) { return {a.getOrCreateUniqueID().rawID, static_cast<uint64_t>(a.getRuntimeID().rawID)}; }
+} // namespace internal
+
+namespace {
+using game::compat::dimensionIdValue;
+
+struct LiveActorTransform {
+    ::Vec3 position;
+    ::Vec2 rotation;
+    float  headYaw, bodyYaw;
+};
+LiveActorTransform readLiveActorTransform(Actor const& actor) {
+    auto        position     = actor.getPosition();
+    auto        rotation     = actor.getRotation();
+    auto const& context      = actor.getEntityContext();
+    auto const  interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
+    // The interpolation target can lead passengers by three ticks. Keep vehicle and rider together.
+    bool const useInterpolator = interpolator && !actor.hasPassenger();
+    if (useInterpolator) {
+        if (interpolator->mPositionSteps > 0) position = *interpolator->mPos;
+        if (interpolator->mRotationSteps > 0) rotation = *interpolator->mRot;
+    }
+    float headYaw = rotation.y;
+    if (auto const head = context.tryGetComponent<ActorHeadRotationComponent>()) headYaw = head->mYHeadRot;
+    if (useInterpolator && interpolator->mHeadYawSteps > 0) headYaw = interpolator->mHeadYaw;
+    float bodyYaw = rotation.y;
+    if (auto const body = context.tryGetComponent<MobBodyRotationComponent>()) bodyYaw = body->mYBodyRot;
+    return {position, rotation, headYaw, bodyYaw};
+}
+
+void syncAddActorPacketTransform(::Packet& packet, Actor const& actor) {
+    // Client spawn data is stale by the time a later snapshot is taken.
+    switch (packet.getId()) {
+    case MinecraftPacketIds::AddItemActor: {
+        auto& addItem     = static_cast<AddItemActorPacket&>(packet);
+        addItem.mPos      = readLiveActorTransform(actor).position;
+        addItem.mVelocity = actor.getPosDelta();
+        break;
+    }
+    case MinecraftPacketIds::AddActor: {
+        auto const transform    = readLiveActorTransform(actor);
+        auto&      addActor     = static_cast<AddActorPacket&>(packet);
+        addActor.mPos           = transform.position;
+        addActor.mRot           = transform.rotation;
+        addActor.mYHeadRotation = transform.headYaw;
+        addActor.mYBodyRotation = transform.bodyYaw;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+std::shared_ptr<::Packet> makeHudSlotPacket(ContainerID container, int slot, ItemStack const& item) {
+#if PLAYBACK_WINDOWS_HAS_INVENTORY_SLOT_PAYLOAD
+    return std::make_shared<InventorySlotPacket>(InventorySlotPacketPayload(container, slot, item));
+#else
+    return std::make_shared<InventorySlotPacket>(container, static_cast<uint>(slot), item);
+#endif
+}
+
+std::shared_ptr<::Packet> makeHudAttributePacket(Player& player, ActorRuntimeID runtimeId) {
+    auto const attributes = {
+        &SharedAttributes::HEALTH(),
+        &SharedAttributes::ABSORPTION(),
+        &Player::HUNGER(),
+        &Player::SATURATION(),
+        &Player::LEVEL(),
+        &Player::EXPERIENCE(),
+    };
+    std::vector<AttributeInstanceHandle> handles;
+    handles.reserve(attributes.size());
+    for (auto const* attribute : attributes) {
+        auto const instance = player.getAttribute(*attribute);
+        if (!instance.mPtr) continue;
+        AttributeInstanceHandle handle;
+        handle.mAttributeID = attribute->mIDValue;
+        handles.push_back(handle);
+    }
+    auto const zeroTick = []() noexcept { return std::bit_cast<PlayerInputTick>(uint64_t{0}); };
+#if PLAYBACK_WINDOWS_HAS_UPDATE_ATTRIBUTES_PAYLOAD
+    // Construct the payload in place: AttributeModifier has no exported copy constructor.
+    return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
+        UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, zeroTick())
+    ));
+#else
+    return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, zeroTick());
+#endif
+}
+void pinMotion(
+    Actor&        actor,
+    ::Vec3 const& pos,
+    ::Vec3 const& prev,
+    Vec2 const&   rot,
+    float         head,
+    float         body,
+    bool          riding
+) {
+    auto& context = actor.getEntityContext();
+    actor.setYHeadRotations(head, head);
+    if (auto yaw = context.tryGetComponent<MobBodyRotationComponent>()) {
+        yaw->mYBodyRot  = body;
+        yaw->mYBodyRotO = body;
+    }
+    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rot;
+    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rot;
+    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rot;
+    // The vehicle owns the passenger's position, including the seat offset.
+    if (!riding) {
+        auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
+        state.mPos      = pos;
+        state.mPosPrev  = prev;
+        state.mPosDelta = pos - prev;
+        if (auto position = context.tryGetComponent<RenderPositionComponent>()) position->mValue = pos;
+        visuals::syncReplayEntityBoundingBox(actor, {pos.x, pos.y, pos.z});
+    }
+    if (auto interp = context.tryGetComponent<MovementInterpolatorComponent>()) {
+        if (!riding) {
+            *interp->mPos          = pos;
+            interp->mPositionSteps = 0;
+        }
+        *interp->mRot          = rot;
+        interp->mHeadYaw       = head;
+        interp->mRotationSteps = 0;
+        interp->mHeadYawSteps  = 0;
+    }
+}
+
+Packet mainHandPacket(Actor& actor, int slot) {
+    return encode(MobEquipmentPacket(actor.getRuntimeID(), actor.getCarriedItem(), slot, slot, ContainerID::Inventory));
+}
+
+void appendEquipment(std::vector<Packet>& out, Actor& actor) {
+    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
+    auto const runtime = actor.getRuntimeID();
+    int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+    out.push_back(mainHandPacket(actor, slot));
+    out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+
+    using Slot = SharedTypes::Legacy::EquipmentSlot;
+    auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment);
+    if (!packet) throw std::runtime_error("Unable to create snapshot armor packet");
+    auto& armor = static_cast<MobArmorEquipmentPacket&>(*packet);
+    armor.mRuntimeId = runtime;
+    armor.mHead  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Head));
+    armor.mTorso = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Torso));
+    armor.mLegs  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Legs));
+    armor.mFeet  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Feet));
+    armor.mBody  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Body));
+    out.push_back(encode(armor));
+}
+
+Actor*   resolve(ActorKey k) {
+    auto* p = local();
+    auto* a = keyOf(*p) == k ? p : p->getLevel().fetchEntity(ActorUniqueID{k.uniqueId}, false);
+    return a && a->getDimensionId() == p->getDimensionId() && keyOf(*a) == k ? a : nullptr;
+}
+} // namespace
+
+namespace {
+namespace actor {
+Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) try {
+    WORLD_GUARD();
+    auto p = MinecraftPackets::createPacket(MinecraftPacketIds::ItemRegistryPacket);
+    if (!p || p->getId() != MinecraftPacketIds::ItemRegistryPacket) return unavailable(__func__);
+    auto& items = *static_cast<ItemRegistryPacket&>(*p).mItems;
+    items       = ItemData::fromItemRegistry(local()->getLevel().getItemRegistry());
+    if (items.empty()) return failed(__func__);
+    auto body = encode(*p).payload;
+    if (!decode(p->getId(), body)) return failed(__func__);
+    return body;
+} catch (...) {
+    return failed(__func__);
+}
+} // namespace actor
+} // namespace
+namespace {
+struct ActorKeyHash {
+    size_t operator()(ActorKey key) const noexcept {
+        return static_cast<uint64_t>(key.uniqueId) ^ std::rotl(key.runtimeId, 32);
+    }
+};
+
+void visitWorldActors(LocalPlayer& p, auto&& visit) {
+    auto add = [&](Actor* a) {
+        if (a && a->getDimensionId() == p.getDimensionId()) visit(*a, keyOf(*a));
+    };
+    add(&p);
+    for (auto* a : p.getLevel().getRuntimeActorList()) add(a);
+    p.getLevel().forEachPlayer([&](Player& player) {
+        add(&player);
+        return true;
+    });
+}
+
+ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detail) {
+    auto       t = readLiveActorTransform(a);
+    ActorState s{
+        k.uniqueId,
+        k.runtimeId,
+        g.dimensionId,
+        a.getTypeName(),
+        a.getNameTag(),
+        {t.position.x, t.position.y, t.position.z},
+        t.rotation.y,
+        t.rotation.x,
+        t.headYaw,
+        a.isPlayer(),
+        a.isOnGround(),
+        t.bodyYaw,
+        a.isAlive(),
+        {}
+    };
+    if (detail == ActorDetail::WithSpawn) {
+        auto spawn = a.tryCreateAddActorPacket();
+        if (a.isPlayer()) {
+            auto& player = static_cast<Player&>(a);
+            if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
+                spawn = std::make_unique<AddPlayerPacket>(player);
+            auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
+            auto& level = player.getLevel();
+            addPlayer.mPlayerGameType = static_cast<GameType>(core::protocol::resolvePlayerGameType(
+                static_cast<int32_t>(player.getPlayerGameType()), static_cast<int32_t>(level.getDefaultGameType())
+            ));
+        }
+        if (spawn) {
+            syncAddActorPacketTransform(*spawn, a);
+            s.spawnPacket = encode(*spawn);
+        }
+    }
+    return s;
+}
+} // namespace
+namespace {
+namespace actor {
+Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
+    WORLD_GUARD();
+    std::vector<ActorKey>       out;
+    std::unordered_set<int64_t> seen;
+    visitWorldActors(*local(), [&](Actor&, ActorKey k) {
+        if (seen.insert(k.uniqueId).second) out.push_back(k);
+    });
+    return out;
+}
+Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCaptureOptions const& options) try {
+    WORLD_GUARD();
+    ActorCaptureBatch out;
+    auto*             p       = local();
+    auto const        exclude = options.excludeActor;
+    std::unordered_set<ActorKey, ActorKeyHash> known(options.knownActors.begin(), options.knownActors.end());
+    std::unordered_set<int64_t>  seenUniqueIds;
+    std::unordered_set<uint64_t> seenRuntimeIds;
+    seenUniqueIds.reserve(known.size());
+    seenRuntimeIds.reserve(known.size());
+    out.actors.reserve(known.size());
+    visitWorldActors(*p, [&](Actor& a, ActorKey k) {
+        if (!k.uniqueId || !k.runtimeId || seenUniqueIds.contains(k.uniqueId) || seenRuntimeIds.contains(k.runtimeId))
+            return;
+        if (dimensionIdValue(a.getDimensionId()) != g.dimensionId || resolve(k) != &a) return;
+        seenUniqueIds.insert(k.uniqueId);
+        seenRuntimeIds.insert(k.runtimeId);
+        bool const captureLocal = options.includeLocalActor && &a == p;
+        if ((exclude.uniqueId || exclude.runtimeId)
+            && (k.uniqueId == exclude.uniqueId || k.runtimeId == exclude.runtimeId)) {
+            if (captureLocal) out.localActor = buildActorState(a, k, g, options.localDetail);
+            return;
+        }
+        auto const detail     = known.contains(k) ? ActorDetail::Pose : options.unknownDetail;
+        bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
+        auto       state      = buildActorState(a, k, g, localSpawn ? ActorDetail::WithSpawn : detail);
+        if (captureLocal) {
+            out.localActor = state;
+            if (options.localDetail == ActorDetail::Pose) out.localActor->spawnPacket.reset();
+            if (detail == ActorDetail::Pose) state.spawnPacket.reset();
+        }
+        out.actors.push_back(std::move(state));
+    });
+    if (out.localActor && p) {
+        auto& snapshot = *out.localActor;
+        snapshot.swinging = [](auto& player) -> bool {
+            if constexpr (requires { player.mSwingingHand.get(); }) {
+                return player.mSwingingHand.get().has_value();
+            } else if constexpr (requires { player.mSwingingHand; }) {
+                return player.mSwingingHand.has_value();
+            } else {
+                return player.mSwinging;
+            }
+        }(*p);
+        snapshot.swingTime = p->mSwingTime;
+    }
+    if (out.localActor && options.previousLocalSlot) {
+        int const slot = p->getSelectedItemSlot();
+        if (options.needsLocalMainHand(slot)) out.localMainHand = mainHandPacket(*p, slot);
+    }
+    return out;
+} catch (...) {
+    return failed(__func__);
+}
+Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey k, ActorDetail detail) try {
+    WORLD_GUARD();
+    auto* a = resolve(k);
+    if (!a) return std::optional<ActorState>{};
+    return std::optional{buildActorState(*a, k, g, detail)};
+} catch (...) {
+    return failed(__func__);
+}
+Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, ActorDetail d) {
+    WORLD_GUARD();
+    return readActorState(c, g, keyOf(*local()), d);
+}
+Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey k) try {
+    WORLD_GUARD();
+    auto* a = resolve(k);
+    if (!a || !a->isPlayer()) return invalid(__func__);
+    auto&               p = static_cast<Player&>(*a);
+    int const           selected = p.getSelectedItemSlot();
+    if (selected < 0 || selected >= 9) return invalid(__func__);
+    std::vector<Packet> out;
+    for (int i = 0; i < 36; ++i)
+        out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
+    for (int i = 0; i < 4; ++i)
+        out.push_back(encode(
+            *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
+        ));
+    out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
+    PlayerHotbarPacket bar;
+    bar.mSelectedSlot     = selected;
+    bar.mShouldSelectSlot = true;
+    bar.mContainerId      = ContainerID::Inventory;
+    out.push_back(encode(bar));
+    out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
+    appendEquipment(out, p);
+    if (&p == local()) {
+        // The snapshot appends this batch after all spawns and remaps local references together.
+        auto actors = enumerateActors(c, g);
+        if (auto error = errorOf(actors)) return *error;
+        for (auto const& key : std::get<0>(actors)) {
+            if (key.uniqueId == k.uniqueId) continue;
+            auto* actor = resolve(key);
+            if (!actor || !actor->isAlive()) continue;
+            if (!actor->isPlayer() && (!actor->hasCategory(ActorCategory::Mob) || !actor->tryCreateAddActorPacket()))
+                continue;
+            appendEquipment(out, *actor);
+        }
+    }
+    return out;
+} catch (...) {
+    return failed(__func__);
+}
+
+struct AnimationTrack {
+    visuals::EntityRenderKey      key;
+    core::replay::WalkAnimTracker walk;
+    bool                          walking{};
+    bool                          moved{};
+    bool                          recordedPlayer{};
+    bool                          onGround{};
+};
+
+void syncGround(Actor& a, bool onGround) {
+    auto& ctx = a.getEntityContext();
+    if (onGround) {
+        if (!ctx.hasComponent<OnGroundFlagComponent>()) ctx.getRegistry().emplace<OnGroundFlagComponent>(ctx.mEntity);
+    } else {
+        ctx.removeComponent<OnGroundFlagComponent>();
+    }
+}
+
+void stepGlide(Actor& a, bool snap) {
+    auto& ctx = a.getEntityContext();
+    bool const gliding = a.getStatusFlag(ActorFlags::Gliding);
+    auto ticks = ctx.tryGetComponent<FallFlyTicksComponent>();
+    if (!ticks && gliding) {
+        ctx.getRegistry().emplace<FallFlyTicksComponent>(ctx.mEntity);
+        ticks = ctx.tryGetComponent<FallFlyTicksComponent>();
+    }
+    if (ticks) ticks->mValue = core::replay::stepFallFlyTicks(ticks->mValue, gliding, snap);
+}
+
+void publishWalk(Actor& a, AnimationTrack const& track, float previousSpeed, float previousPos) {
+    auto const& state = track.walk;
+    if (auto* walk = compat::walkAnimationComponent(a)) {
+        walk->mWalkAnimSpeedO = state.speedOld;
+        walk->mWalkAnimSpeed  = state.speedNew;
+        walk->mWalkAnimPos    = state.pos;
+    }
+    visuals::queueReplayEntityWalkAnimation(track.key, previousSpeed, state.speedNew, previousPos, state.pos);
+}
+
+std::optional<visuals::EntityRenderKey> renderKey(Actor& a) {
+    auto strict = a.getLevel().fetchStrictEntity(a.getOrCreateUniqueID(), false);
+    auto entity = *strict.mEntity;
+    if (entity.isNull()) return std::nullopt;
+    return visuals::EntityRenderKey{strict.mRegistryId, entity.mRawId};
+}
+
+struct ReplayAnimations {
+    std::weak_ptr<core::replay::EntityRenderPoseStore const> source;
+    WorldGuard                                  guard{};
+    int                                         committed{-1};
+    std::unordered_map<int64_t, AnimationTrack> tracks;
+    core::replay::ItemUseTickTracker            itemUse;
+
+    void clear() {
+        for (auto const& [id, track] : tracks) visuals::removeReplayEntityWalkAnimation(track.key);
+        tracks.clear();
+        itemUse.beginTick(false);
+        committed = -1;
+    }
+
+    // A late observation of a pose commit can invalidate stale baselines, but must never
+    // decrement an item that may have started during the intervening native tick.
+    void sync(Context& c, WorldGuard g, std::optional<bool> bulkCatchUp = {}) {
+        core::replay::EntityPoseSampler sampler;
+        {
+            std::lock_guard lock(c.mutex);
+            sampler = c.entityPoseSampler;
+        }
+        int const tick = sampler.store ? static_cast<int>(sampler.store->lastCommittedTick()) : -1;
+        if (guard != g || tick < committed || source.lock() != sampler.store) {
+            clear();
+            source = sampler.store;
+            guard = g;
+        }
+        if (bulkCatchUp.has_value() && tick != committed) finish(tick, *bulkCatchUp, true);
+    }
+
+    void finish(int tick, bool bulkCatchUp, bool atTickBoundary) {
+        itemUse.beginTick(bulkCatchUp);
+        auto& level = local()->getLevel();
+        bool const followPlayer = visuals::hasReplaySubject() && visuals::isReplaySubjectPlayer()
+                               && !visuals::isReplaySubjectRecorder();
+        visuals::ReplaySubjectPosture posture{};
+        for (auto it = tracks.begin(); it != tracks.end();) {
+            auto& [id, track] = *it;
+            auto* a = level.fetchEntity(ActorUniqueID{id}, false);
+            if (!a || a == local() || dimensionIdValue(a->getDimensionId()) != guard.dimensionId
+                || renderKey(*a) != track.key) {
+                visuals::removeReplayEntityWalkAnimation(track.key);
+                it = tracks.erase(it);
+                continue;
+            }
+            ++it;
+            syncGround(*a, track.onGround);
+            bool const moved = std::exchange(track.moved, false);
+            if (moved) track.walk.lastTick = tick;
+            if (track.walking && !bulkCatchUp) {
+                auto const prev = track.walk;
+                auto const result = core::replay::decayIdleWalkAnimation(track.walk, tick);
+                if (result != core::replay::WalkIdleResult::Skipped) {
+                    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>())
+                        dist->mPrevious = dist->mCurrent;
+                    publishWalk(*a, track, prev.speedNew, prev.pos);
+                    track.walking = result != core::replay::WalkIdleResult::Settled;
+                }
+            }
+            if (!track.recordedPlayer || !a->isPlayer()) continue;
+            // Sleeping and sneaking can change on ticks without a movement sample.
+            if (followPlayer && visuals::isReplaySubject(track.key)) {
+                posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
+                posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
+                posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
+                posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
+                posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
+                posture.actorSleeping = a->isSleeping();
+            }
+            if (!moved || bulkCatchUp) stepGlide(*a, bulkCatchUp);
+            if (!atTickBoundary) continue;
+            auto& ctx = a->getEntityContext();
+            if (auto use = ctx.tryGetComponent<ItemInUseComponent>()) {
+                use->mDuration = itemUse.step(
+                    id, track.recordedPlayer, use->mItem.get().get(), use->mDuration,
+                    ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
+                );
+            }
+        }
+        if (followPlayer) {
+            bool const snap = bulkCatchUp || committed < 0 || tick - committed != 1;
+            visuals::noteReplaySubjectPosture(tick, snap, posture);
+        }
+        visuals::commitReplayEntityPoses(tick);
+        committed = tick;
+    }
+};
+
+Status applyEntityMoveSample(Context& c, WorldGuard g, ReplayAnimations& anim, core::format::EntityMoveSample const& s) {
+    WORLD_GUARD();
+    auto* a = local()->getLevel().fetchEntity(ActorUniqueID{s.actorUniqueId}, false);
+    if (!a || a->getDimensionId() != local()->getDimensionId()) return stale(__func__);
+    if (!finite({s.x, s.y, s.z}) || !finite({s.pitch, s.yaw, s.headYaw}) || !std::isfinite(s.bodyYaw))
+        return invalid(__func__);
+    if (a == local()) return stale(__func__);
+    anim.sync(c, g);
+    auto const prev = a->getPosition();
+    bool const riding = compat::isActorRiding(*a);
+    pinMotion(*a, {s.x, s.y, s.z}, prev, {s.pitch, s.yaw}, s.headYaw, s.bodyYaw, riding);
+    syncGround(*a, s.onGround);
+    auto const key = renderKey(*a);
+    if (!key) return okStatus();
+    auto [it, inserted] = anim.tracks.try_emplace(s.actorUniqueId, AnimationTrack{*key});
+    auto& track = it->second;
+    if (!inserted && track.key != *key) {
+        visuals::removeReplayEntityWalkAnimation(track.key);
+        anim.itemUse.endUse(s.actorUniqueId);
+        track = AnimationTrack{*key};
+    }
+    track.onGround = s.onGround;
+    track.recordedPlayer = s.isPlayer && a->isPlayer();
+    if (std::exchange(track.moved, true)) return okStatus();
+    if (track.recordedPlayer) stepGlide(*a, false);
+    float const dx = s.x - prev.x, dz = s.z - prev.z;
+    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>()) {
+        dist->mPrevious = dist->mCurrent;
+        if (!riding) dist->mCurrent += std::hypot(dx, dz);
+    }
+    auto const old = track.walk;
+    // The pose store supplies the final tick number at commit (seek may coalesce samples).
+    core::replay::stepWalkAnimation(track.walk, dx, dz, riding, anim.committed);
+    track.walking = true;
+    publishWalk(*a, track, old.speedNew, old.pos);
+    return okStatus();
+}
+Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim, uint64_t id) {
+    WORLD_GUARD();
+    auto& l = local()->getLevel();
+    auto* a = l.getRuntimeEntity(ActorRuntimeID{id}, false);
+    if (!a || a->getDimensionId() != local()->getDimensionId()) return stale(__func__);
+    auto strict = l.fetchStrictEntity(a->getOrCreateUniqueID(), false);
+    auto entity = *strict.mEntity;
+    if (!entity.isNull()) visuals::removeReplayEntityPose({strict.mRegistryId, entity.mRawId});
+    auto const uid = a->getOrCreateUniqueID().rawID;
+    anim.itemUse.endUse(uid);
+    anim.tracks.erase(uid);
+    if (auto* walk = compat::walkAnimationComponent(*a)) {
+        walk->mWalkAnimSpeedO   = 0.0f;
+        walk->mWalkAnimSpeed    = 0.0f;
+        walk->mWalkAnimPos      = 0.0f;
+        walk->mMovementThisTick = 0.0f;
+    }
+    auto& parts                              = a->mBuiltInComponents;
+    parts->mStateVectorComponent->mPosPrev   = a->getPosition();
+    parts->mActorRotationComponent->mRotPrev = a->getRotation();
+    if (auto i = a->getEntityContext().tryGetComponent<MovementInterpolatorComponent>()) {
+        *i->mPos          = a->getPosition();
+        *i->mRot          = a->getRotation();
+        i->mPositionSteps = 0;
+        i->mRotationSteps = 0;
+        i->mHeadYawSteps  = 0;
+    }
+    a->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
+    return okStatus();
+}
+Status finishReplayActorTick(Context& c, WorldGuard g, ReplayAnimations& anim, bool bulkCatchUp) {
+    WORLD_GUARD();
+    anim.sync(c, g, bulkCatchUp);
+    return okStatus();
+}
+
+Status holdItemUseBetweenTicks(Context& c, WorldGuard g, ReplayAnimations& anim) {
+    WORLD_GUARD();
+    anim.sync(c, g);
+    for (auto const& [id, track] : anim.tracks) {
+        if (!track.recordedPlayer) continue;
+        auto* a = local()->getLevel().fetchEntity(ActorUniqueID{id}, false);
+        if (a && a != local() && a->isPlayer() && a->getDimensionId() == local()->getDimensionId()
+            && renderKey(*a) == track.key) {
+            if (auto use = a->getEntityContext().tryGetComponent<ItemInUseComponent>()) {
+                use->mDuration = anim.itemUse.holdBaseline(id, track.recordedPlayer, use->mItem.get().get(), use->mDuration);
+                continue;
+            }
+        }
+        anim.itemUse.endUse(id);
+    }
+    return okStatus();
+}
+
+void setEntityPoseSampler(Context& c, core::replay::EntityPoseSampler sampler) noexcept {
+    std::lock_guard lock(c.mutex);
+    c.entityPoseSampler = sampler;
+}
+
+} // namespace actor
+} // namespace
+#undef WORLD_GUARD
+} // namespace playback::game::world
+
+namespace playback::platform::windows::drivers {
+class WindowsWorldActorDriver final : public game::IActorAccessCap {
+    game::Context&                       mContext;
+    game::world::actor::ReplayAnimations mAnimations;
+
+public:
+    explicit WindowsWorldActorDriver(game::Context& c) : mContext(c) {}
+
+    void setEntityPoseSampler(core::replay::EntityPoseSampler sampler) noexcept override {
+        game::world::actor::setEntityPoseSampler(mContext, std::move(sampler));
+    }
+    game::Result<game::world::ActorCaptureBatch> captureActorStates(
+        game::WorldGuard guard, game::world::ActorCaptureOptions const& options
+    ) override {
+        return game::world::actor::captureActorStates(mContext, guard, options);
+    }
+    game::Result<std::optional<game::ActorState>> readLocalActor(game::WorldGuard guard, game::ActorDetail detail) override {
+        return game::world::actor::readLocalActor(mContext, guard, detail);
+    }
+    game::Result<std::vector<game::ActorKey>> enumerateActors(game::WorldGuard guard) override {
+        return game::world::actor::enumerateActors(mContext, guard);
+    }
+    game::Result<std::optional<game::ActorState>> readActorState(
+        game::WorldGuard guard, game::ActorKey key, game::ActorDetail detail
+    ) override {
+        return game::world::actor::readActorState(mContext, guard, key, detail);
+    }
+    game::Result<std::vector<game::Packet>> readInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
+        return game::world::actor::readInventoryAndHud(mContext, guard, key);
+    }
+    game::Result<std::string> serializeItemRegistry(game::WorldGuard guard) override {
+        return game::world::actor::serializeItemRegistry(mContext, guard);
+    }
+    game::Status applyEntityMoveSample(game::WorldGuard guard, core::format::EntityMoveSample const& sample) override {
+        return game::world::actor::applyEntityMoveSample(mContext, guard, mAnimations, sample);
+    }
+    game::Status resetEntityInterpolation(game::WorldGuard guard, std::uint64_t runtimeId) override {
+        return game::world::actor::resetEntityInterpolation(mContext, guard, mAnimations, runtimeId);
+    }
+    // Called after the pose commit once the shared actor capability exposes the tick boundary.
+    game::Status finishReplayActorTick(game::WorldGuard guard, bool bulkCatchUp) override {
+        return game::world::actor::finishReplayActorTick(mContext, guard, mAnimations, bulkCatchUp);
+    }
+    game::Status holdItemUseBetweenTicks(game::WorldGuard guard) override {
+        return game::world::actor::holdItemUseBetweenTicks(mContext, guard, mAnimations);
+    }
+};
+
+std::unique_ptr<game::IActorAccessCap> makeWorldActorDriver(game::Context& c) {
+    return std::make_unique<WindowsWorldActorDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

@@ -1,9 +1,8 @@
 #include "StatusPanel.h"
 
+#include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/panels/StatusBarText.h"
-
-#include "ll/api/i18n/I18n.h"
 
 #include "imgui.h"
 
@@ -17,7 +16,7 @@
 
 namespace playback::editor::ui {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -25,10 +24,11 @@ namespace sb = status_bar;
 
 std::string trKey(char const* key) {
     if (!key || *key == '\0') return {};
-    return std::string(ll::i18n::getInstance().get(key, {}));
+    return playback::i18n::lookup(key);
 }
 
-char const* toolHintLangKey(TimelineTool tool) {
+char const* toolHintLangKey(state::editor::TimelineTool tool) {
+    using state::editor::TimelineTool;
     switch (tool) {
     case TimelineTool::BoxSelect:
         return "playback.refactorEditor.timeline.toolHintBoxSelect";
@@ -65,7 +65,7 @@ std::string pathText(std::filesystem::path const& path) {
 
 } // namespace
 
-void StatusPanel::draw(PanelContext const& ctx) {
+void StatusPanel::draw(EditorFrameContext const& ctx) {
     auto const& state        = ctx.state;
     auto const& exportStatus = state.exportStatus;
 
@@ -75,9 +75,8 @@ void StatusPanel::draw(PanelContext const& ctx) {
             std::min(exportStatus.totalFrames, std::max(exportStatus.submittedFrames, exportStatus.writtenFrames));
         percent = static_cast<int>(completed * 100 / exportStatus.totalFrames);
     }
-    bool const canOpenExport = state.capabilities.videoExport && state.totalTicks > 0;
-    auto const status =
-        sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.commands.exportReadiness());
+    bool const  canOpenExport = state::editor::canOpenExport(ctx.ui);
+    auto const  status = sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.ui.exportUi.readiness);
     std::string rightText;
     std::string rightTooltip;
     switch (status.kind) {
@@ -102,7 +101,7 @@ void StatusPanel::draw(PanelContext const& ctx) {
         break;
     }
 
-    std::string const        leftText = trKey(toolHintLangKey(ctx.commands.timelineTool()));
+    std::string const        leftText = trKey(toolHintLangKey(ctx.ui.timelineTool));
     std::vector<std::string> parts;
     for (auto const& part : sb::selectionSummary(sb::countSelection(ctx.selection))) {
         std::string text = trKey(part.langKey);
@@ -121,8 +120,8 @@ void StatusPanel::draw(PanelContext const& ctx) {
     drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, theme::kBgHeader);
     drawList->AddLine(origin, {origin.x + width, origin.y}, theme::kBorder);
 
-    float const pad     = 10.0f * metrics::scale();
-    float const gap     = 16.0f * metrics::scale();
+    float const pad     = 12.0f * metrics::scale();
+    float const gap     = 18.0f * metrics::scale();
     float const textY   = origin.y + (height - ImGui::GetFontSize()) * 0.5f;
     auto const  measure = [](std::string_view text) {
         return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
@@ -153,7 +152,7 @@ void StatusPanel::draw(PanelContext const& ctx) {
     bool const hovered = ImGui::IsItemHovered();
     if (status.opensExportPage) {
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) ctx.commands.openExportDialog();
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) ctx.dispatch(state::editor::actions::OpenExportDialog{});
     }
     ImU32 const color = hovered && status.opensExportPage ? theme::kIconHighlight : toneColor(status.tone);
     drawList->AddText({rightX, textY}, color, right.c_str());

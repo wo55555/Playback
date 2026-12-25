@@ -1,7 +1,5 @@
 ﻿#pragma once
 
-#include "playback/exporting/ExportEcoMode.h"
-
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -191,10 +189,9 @@ finishOfflineRenderSceneSubmission(detail::OfflineRenderSceneSubmissionTicket en
         && (state & detail::OfflineRenderSceneReadyBit) == 0;
 }
 
-inline void setExportActivityActive(bool active) noexcept {
-    if (detail::gExportActivityActive.exchange(active, std::memory_order_acq_rel) != active) {
-        applyExportEcoMode(active);
-    }
+// True when the flag changed. The caller applies Eco Mode only then, so a repeated end does not toggle it twice.
+[[nodiscard]] inline bool setExportActivityActive(bool active) noexcept {
+    return detail::gExportActivityActive.exchange(active, std::memory_order_acq_rel) != active;
 }
 
 [[nodiscard]] inline bool isExportActivityActive() noexcept {

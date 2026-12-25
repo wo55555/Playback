@@ -1,9 +1,11 @@
 #include "InspectorCards.h"
 #include "playback/editor/ui/components/TextWrap.h"
 
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/ui/foundation/Context.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -120,8 +122,8 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
     if (actionClicked) *actionClicked = false;
     float const scale    = metrics::scale();
     float const fontSize = ImGui::GetFontSize();
-    float const padX     = 8.0f * scale;
-    float const padY     = 6.0f * scale;
+    float const padX     = 10.0f * scale;
+    float const padY     = 8.0f * scale;
     float const rounding = theme::kButtonRounding * scale;
     float const headerH  = metrics::cardHeader();
     float const availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -264,22 +266,31 @@ void endCollapsibleCard() {
 }
 
 void drawSideTooltip(char const* text, ImVec2 anchorMin, ImVec2 anchorMax) {
+    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
     float const  scale    = metrics::scale();
     ImVec2 const pad      = {6.0f * scale, 4.0f * scale};
     ImVec2 const textSize = ImGui::CalcTextSize(text);
     ImVec2 const size{textSize.x + pad.x * 2.0f, textSize.y + pad.y * 2.0f};
     float const  gap   = 4.0f * scale;
     float const  leftX = ImGui::GetWindowPos().x;
-    ImVec2       origin{anchorMin.x - gap - size.x, std::round((anchorMin.y + anchorMax.y - size.y) * 0.5f)};
+    core::ui::RectF safeRect = core::ui::computeSafeRect(playback::ui::ctx().displayMetrics);
+    if (safeRect.empty()) {
+        ImVec2 const ds = ImGui::GetIO().DisplaySize;
+        safeRect        = {0.0f, 0.0f, ds.x, ds.y};
+    }
+    ImVec2 origin{anchorMin.x - gap - size.x, std::round((anchorMin.y + anchorMax.y - size.y) * 0.5f)};
     if (origin.x < leftX) {
-        // Above the anchor, kept inside the window, or inside the display when wider than the window (a UUID).
+        // Above the anchor, kept inside the window, or inside the safe area when wider than the window (a UUID).
         float const rightX = leftX + ImGui::GetWindowWidth();
         float const x      = std::min(std::max(leftX, anchorMax.x - size.x), rightX - size.x);
-        origin             = {
-            std::clamp(x, 0.0f, std::max(0.0f, ImGui::GetIO().DisplaySize.x - size.x)),
-            anchorMin.y - gap - size.y
-        };
+        origin             = {x, anchorMin.y - gap - size.y};
     }
+    float const minX = safeRect.x;
+    float const maxX = std::max(minX, safeRect.right() - size.x);
+    float const minY = safeRect.y;
+    float const maxY = std::max(minY, safeRect.bottom() - size.y);
+    origin.x         = std::clamp(origin.x, minX, maxX);
+    origin.y         = std::clamp(origin.y, minY, maxY);
 
     auto*        drawList = ImGui::GetForegroundDrawList();
     ImVec2 const max{origin.x + size.x, origin.y + size.y};

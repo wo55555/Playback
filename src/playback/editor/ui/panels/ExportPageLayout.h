@@ -111,6 +111,10 @@ struct ScrollKeeper {
         active = false;
         held   = 0;
     }
+    void setUserScroll(float scroll) {
+        cancel();
+        saved = scroll;
+    }
     [[nodiscard]] bool restoring() const { return active; }
 
     // Once a frame the area is drawn, before anything moves its scroll. Returns the scroll to set this frame, if any.
@@ -134,6 +138,51 @@ struct ScrollKeeper {
         ++attempts;
         return saved;
     }
+};
+
+// A finger drag arrives as a left-button drag, and the cards area does not scroll with the mouse. Tracks one press:
+// after the finger has moved threshold pixels vertically from where it went down, each frame returns how far it moved
+// since the previous frame. A press that starts on a control (itemActive before the drag engages) never scrolls.
+// Release clears the press, so the next one starts over.
+struct DragScroll {
+    static constexpr float DefaultThresholdDp = 8.0f;
+
+    explicit DragScroll(float thresholdDp = DefaultThresholdDp) : mThresholdDp(thresholdDp) {}
+
+    // dragActive is the button still being down. scale turns the dp threshold into pixels. Returns this frame's
+    // vertical delta once engaged, otherwise 0.
+    [[nodiscard]] float update(bool dragActive, float mouseY, bool itemActive, float scale = 1.0f) {
+        if (!dragActive) {
+            mTracking = false;
+            mEngaged  = false;
+            return 0.0f;
+        }
+        if (!mTracking) {
+            if (itemActive) return 0.0f;
+            mTracking = true;
+            mEngaged  = false;
+            mOriginY  = mouseY;
+            mLastY    = mouseY;
+            return 0.0f;
+        }
+        float const delta = mouseY - mLastY;
+        mLastY            = mouseY;
+        if (!mEngaged) {
+            if (itemActive) return 0.0f;
+            if (std::abs(mouseY - mOriginY) < mThresholdDp * scale) return 0.0f;
+            mEngaged = true;
+        }
+        return delta;
+    }
+
+    [[nodiscard]] bool engaged() const { return mEngaged; }
+
+private:
+    float mThresholdDp;
+    bool  mTracking{};
+    bool  mEngaged{};
+    float mOriginY{};
+    float mLastY{};
 };
 
 // Tells when the page is drawn again after it was away. Another page leaves a gap in the frame count. An export
@@ -163,9 +212,10 @@ struct ResumeWatch {
     // Once a frame the page is drawn; true when it is back after being away.
     bool update(int frame, double seconds, int state, std::size_t output) {
         bool const seen     = lastFrame >= 0;
-        bool const away     = seen && (frame - lastFrame > 1 || seconds - lastSeconds > PauseSeconds);
+        bool const paused   = seen && seconds - lastSeconds > PauseSeconds;
+        bool const away     = seen && frame - lastFrame > 1;
         bool const changed  = seen && state != lastState;
-        bool const exported = pending && (state != startState || output != startOutput);
+        bool const exported = pending && (state != startState || output != startOutput || paused);
         afterExport         = changed || exported || (pending && away);
         if (pending && (afterExport || ++pendingFrames > StartFrames)) pending = false;
         lastFrame   = frame;

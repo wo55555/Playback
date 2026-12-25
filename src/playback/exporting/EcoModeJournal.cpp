@@ -1,8 +1,8 @@
 #include "playback/exporting/EcoModeJournal.h"
 
+#include "playback/utils/PathUtf8.h"
+#include "playback/io/ProcessIdentity.h"
 #include "playback/utils/PathUtils.h"
-
-#include <Windows.h>
 
 #include <cstdint>
 #include <fstream>
@@ -15,8 +15,9 @@ namespace playback::exporting {
 
 namespace {
 
-constexpr std::wstring_view JournalPrefix = L"eco-mode-restore-";
-constexpr std::wstring_view JournalSuffix = L".marker";
+constexpr std::string_view JournalPrefix = "eco-mode-restore-";
+constexpr std::string_view JournalSuffix = ".marker";
+constexpr std::string_view PartialSuffix = ".partial";
 
 struct Journal {
     uint64_t              pid{};
@@ -24,32 +25,16 @@ struct Journal {
     std::filesystem::path host;
 };
 
-uint64_t creationTimeOf(HANDLE process) {
-    FILETIME created{};
-    FILETIME ignored{};
-    if (!GetProcessTimes(process, &created, &ignored, &ignored, &ignored)) return 0;
-    return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+std::filesystem::path ownJournalPath(uint64_t pid) {
+    std::string name;
+    name.reserve(JournalPrefix.size() + 20 + JournalSuffix.size());
+    name.append(JournalPrefix);
+    name.append(std::to_string(pid));
+    name.append(JournalSuffix);
+    return utils::PathUtils::getSharedTempDir() / core::util::utf8ToPath(name);
 }
 
-std::filesystem::path hostExecutable() {
-    std::wstring buffer(MAX_PATH, L'\0');
-    for (;;) {
-        auto const length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (length == 0) return {};
-        if (length < buffer.size()) {
-            buffer.resize(length);
-            return buffer;
-        }
-        buffer.resize(buffer.size() * 2);
-    }
-}
-
-std::filesystem::path ownJournalPath() {
-    auto name = std::wstring(JournalPrefix) + std::to_wstring(GetCurrentProcessId()) + std::wstring(JournalSuffix);
-    return utils::PathUtils::getSharedTempDir() / name;
-}
-
-bool isJournalName(std::wstring const& name) {
+bool isJournalName(std::string_view name) {
     return name.size() > JournalPrefix.size() + JournalSuffix.size() && name.starts_with(JournalPrefix)
         && name.ends_with(JournalSuffix);
 }
@@ -59,38 +44,28 @@ bool readJournal(std::filesystem::path const& path, Journal& journal) {
     std::string   host;
     if (!(in >> journal.pid >> journal.created) || !std::getline(in >> std::ws, host)) return false;
     if (!host.empty() && host.back() == '\r') host.pop_back();
-    journal.host = std::filesystem::path(std::u8string(host.begin(), host.end()));
+    journal.host = core::util::utf8ToPath(host);
     return !journal.host.empty();
-}
-
-bool isOwnerRunning(Journal const& journal) {
-    HANDLE process =
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(journal.pid));
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
-
-    bool const running = creationTimeOf(process) == journal.created && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-    CloseHandle(process);
-    return running;
 }
 
 } // namespace
 
 bool writeEcoModeJournal() noexcept {
     try {
-        auto const host = hostExecutable();
-        if (host.empty()) return false;
+        auto const stamp = io::currentProcess();
+        if (!stamp || stamp->executablePath.empty()) return false;
 
-        auto const            journal = ownJournalPath();
+        auto const            journal = ownJournalPath(stamp->pid);
         std::error_code       ec;
         std::filesystem::path partial  = journal;
-        partial                       += L".partial";
+        partial                        += core::util::utf8ToPath(PartialSuffix);
         std::filesystem::create_directories(journal.parent_path(), ec);
 
         {
             std::ofstream out(partial, std::ios::binary | std::ios::trunc);
-            auto const    utf8 = host.u8string();
-            out << GetCurrentProcessId() << ' ' << creationTimeOf(GetCurrentProcess()) << '\n';
-            out.write(reinterpret_cast<char const*>(utf8.data()), static_cast<std::streamsize>(utf8.size()));
+            auto const    utf8 = core::util::pathToUtf8(stamp->executablePath);
+            out << stamp->pid << ' ' << stamp->createdAt << '\n';
+            out.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
             out << '\n';
             out.flush();
             if (!out) {
@@ -113,20 +88,24 @@ bool writeEcoModeJournal() noexcept {
 
 void clearEcoModeJournal() noexcept {
     try {
+        auto const stamp = io::currentProcess();
+        if (!stamp) return;
         std::error_code ec;
-        std::filesystem::remove(ownJournalPath(), ec);
+        std::filesystem::remove(ownJournalPath(stamp->pid), ec);
     } catch (...) {}
 }
 
 std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept {
     std::vector<std::filesystem::path> interrupted;
     try {
-        auto const      host = hostExecutable();
+        auto const stamp = io::currentProcess();
+        if (!stamp || stamp->executablePath.empty()) return interrupted;
+
         std::error_code ec;
         auto const      directory = utils::PathUtils::getSharedTempDir();
         for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
             auto const path = it->path();
-            if (!isJournalName(path.filename().wstring())) continue;
+            if (!isJournalName(core::util::pathToUtf8(path.filename()))) continue;
 
             Journal journal;
             if (!readJournal(path, journal)) {
@@ -135,7 +114,10 @@ std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept {
                 continue;
             }
             // Another game install keeps its own Eco Mode setting.
-            if (journal.host != host || isOwnerRunning(journal)) continue;
+            if (journal.host != stamp->executablePath
+                || io::isProcessRunning(journal.pid, journal.created)) {
+                continue;
+            }
             interrupted.push_back(path);
         }
     } catch (...) {}

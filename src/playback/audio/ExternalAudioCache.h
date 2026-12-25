@@ -26,13 +26,30 @@ struct DecodedAudioAsset {
     [[nodiscard]] uint8_t  samplePeakRange(double startSec, double endSec) const noexcept;
 };
 
-void setFfmpegSearchDirectory(std::filesystem::path directory);
-
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path);
+
+class ExternalAudioCache {
+public:
+    ExternalAudioCache();
+    ~ExternalAudioCache();
+
+    static ExternalAudioCache&                             instance();
+    void                                                   startup();
+    void                                                   shutdown();
+    void                                                   clear();
+    [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> getOrRequest(std::string const& utf8Path);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> mImpl;
+};
 
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path);
 
 void clearAudioCache();
+
+// Call on startup to allow requests again after shutdown.
+void startupAudioCache();
 
 void shutdownAudioCache();
 

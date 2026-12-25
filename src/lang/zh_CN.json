@@ -1,4 +1,4 @@
-﻿{
+{
     "playback": {
         "command": {
             "playback": {
@@ -55,6 +55,8 @@
             "visibleCount": "共 {} 个回放文件",
             "fileCount": "回放文件：{}",
             "selectedCount": "已选择 {} 个文件",
+            "selectedTag": "已选中",
+            "detailTitle": "回放详情",
             "selectForDetails": "选择一个回放以查看详细信息",
             "pathValue": "路径：{}",
             "problemValue": "异常：{}",
@@ -63,11 +65,14 @@
             },
             "navigation": {
                 "back": "返回主菜单",
+                "backShort": "返回",
                 "search": "搜索回放文件",
                 "import": "导入",
                 "importTooltip": "导入回放文件",
                 "filter": "筛选",
                 "sort": "排序",
+                "grid": "网格",
+                "list": "列表",
                 "overview": "概况",
                 "details": "详情",
                 "switchToOverview": "切换到概况",
@@ -104,11 +109,16 @@
             },
             "action": {
                 "openReplay": "打开回放",
+                "openEditor": "打开编辑器",
                 "copyPath": "复制路径",
                 "showInFolder": "在文件夹中显示",
                 "delete": "删除",
+                "deleteSelected": "删除所选 ({})",
                 "open": "打开",
-                "edit": "编辑"
+                "edit": "编辑",
+                "rename": "重命名",
+                "viewDetails": "查看详情",
+                "clearSelection": "取消选择"
             },
             "dialog": {
                 "cancel": "取消",
@@ -142,7 +152,26 @@
                 "renameMissingMetadata": "回放归档中缺少 metadata.json，无法重命名",
                 "parseMetadata": "无法解析回放元数据：{}",
                 "renameFile": "重命名文件失败：{}"
-            }
+            },
+            "compat": {
+                "playableBadge": "可播放",
+                "brokenBadge": "已损坏",
+                "upgradeBadge": "升版",
+                "downgradeBadge": "降版",
+                "upgradeTooltip": "录制于 Minecraft {} — 将通过游戏原生升级路径打开",
+                "downgradeTooltip": "录制于 Minecraft {} — 不兼容的新版本内容将被自动跳过",
+                "versionLabel": "游戏版本",
+                "compatLabel": "版本兼容",
+                "sameProtocol": "同协议直通",
+                "upgradeMode": "升版本（原生升级）",
+                "downgradeMode": "降版本（跳过不兼容项）",
+                "incompatibleMode": "不兼容"
+            },
+            "sortAndFilter": "排序与筛选",
+            "more": "更多",
+            "newFileName": "新文件名",
+            "renameDuplicateError": "已存在同名回放文件",
+            "renameEmptyError": "回放名称不能为空"
         },
         "refactorEditor": {
             "menu": {
@@ -178,7 +207,9 @@
                 "copy": "复制关键帧",
                 "paste": "在播放头处粘贴关键帧",
                 "maximizeViewport": "最大化视口",
-                "shortcuts": "快捷键"
+                "shortcuts": "快捷键",
+                "settingsEllipsis": "设置…",
+                "exportEllipsis": "导出…"
             },
             "common": {
                 "ok": "确定",
@@ -447,6 +478,7 @@
                 "startTick": "起始游戏刻",
                 "endTick": "结束游戏刻",
                 "resolution": "输出分辨率",
+                "nativeResolution": "原生分辨率",
                 "ssaa": "SSAA",
                 "warmupFrames": "预热帧数",
                 "extraRenders": "额外渲染次数",
@@ -471,7 +503,10 @@
                 "audioBitrate": "音频码率",
                 "externalAudio": "混入外部音频轨道",
                 "externalAudioHint": "将启用的时间轴外部音频轨道混入导出结果（延时导出时同样生效）。",
+                "captureUnavailable": "导出时钟或画面采集尚未就绪。",
                 "gameAudioDisabledTimelapseHint": "固定间隔延时模式下不采集游戏音频，但仍可混入外部音频轨道。",
+                "gameAudioUnavailable": "无法采集游戏音频。请关闭游戏音频开关后再导出。",
+                "gameAudioUnavailableShort": "游戏音频不可用",
                 "startRangeChip": "入点 {}",
                 "endRangeChip": "出点 {}",
                 "scopeActiveScene": "当前场景",
@@ -559,7 +594,38 @@
                 "disabledRangeScenes": "按场景导出时只使用启用的片段。选择“当前场景”可使用其他范围。",
                 "disabledSingleClipNone": "时间线上没有片段。请先添加片段。",
                 "disabledSsaaTooLarge": "渲染尺寸会超出上限。可降低分辨率或选择更小的倍数。",
-                "disabledBitrateLossless": "FLAC 为无损编码，没有码率。改用 AAC 或 Opus 可设置码率。"
+                "disabledBitrateLossless": "FLAC 为无损编码，没有码率。改用 AAC 或 Opus 可设置码率。",
+                "requestedRange": "请求",
+                "effectiveRange": "实际",
+                "coverageComplete": "相机片段完整覆盖请求区间",
+                "coverageLeadingGap": "片头少 {} 刻，首个相机片段从 {} 开始",
+                "coverageTrailingGap": "片尾少 {} 刻，最后相机片段止于 {}",
+                "coverageMultiGap": "请求区间有 {} 刻无相机覆盖（实际 {}–{}）",
+                "coverageEmpty": "没有可导出的区间，请检查入点和出点。",
+                "summaryComplete": "范围完整 · {}",
+                "summaryGapShort": "少 {} 刻 · 实际 {}–{} 刻",
+                "adjustClip": "调整片段",
+                "startEffectiveRange": "按 {}–{} 导出",
+                "recentResult": "最近导出结果",
+                "receiptTitleFile": "已导出 {} 个文件",
+                "receiptTitlePng": "已导出 PNG 序列",
+                "receiptRange": "实际区间",
+                "receiptFrames": "帧数",
+                "receiptVideo": "视频",
+                "receiptFormat": "格式",
+                "receiptSize": "大小",
+                "receiptElapsed": "耗时",
+                "receiptUnknown": "待统计",
+                "backToEditor": "返回编辑",
+                "copyPath": "复制路径",
+                "copiedPath": "已复制路径",
+                "locateFile": "定位文件",
+                "openLocation": "打开位置",
+                "moreParams": "更多参数",
+                "takeCurrent": "取当前",
+                "jumpTo": "跳到",
+                "compactShowDetails": "详情",
+                "compactHideDetails": "收起"
             },
             "shortcuts": {
                 "title": "快捷键",
@@ -580,6 +646,7 @@
                 "addCamera": "新建相机轨",
                 "tools": "选择 / 剃刀 / 钢笔工具",
                 "splitClip": "在播放头处分割片段",
+                "trimClip": "裁剪片段入点 / 出点至播放头",
                 "trimClipEdges": "裁剪片段入点 / 出点至播放头",
                 "toggleClipExport": "切换片段导出状态",
                 "selectCamera": "切换到相机 1 / 2 / 3",
@@ -777,11 +844,14 @@
                 "stopFollow": "停止跟随"
             },
             "inspector": {
+                "overlayDrawer": "浮层抽屉",
                 "selection": "属性",
                 "export": "导出",
                 "settings": "设置",
                 "settingsSubtitle": "编辑器偏好",
                 "viewSettings": "视图",
+                "touchVirtualJoystick": "编辑态显示内置虚拟摇杆",
+                "touchVirtualJoystickHint": "默认关闭；推荐使用右上角「飞行」进入原生移动取景。开启后可在时间轴展开时额外显示内置虚拟摇杆。",
                 "uiScale": "界面缩放",
                 "uiScaleAuto": "自动",
                 "uiScaleSmall": "小 (100%)",
@@ -813,13 +883,21 @@
                 "disableServerResourcePacks": "禁用服务器资源包",
                 "disableServerResourcePacksHint": "在加载录像时生效；点击下方按钮可在当前位置重载应用。",
                 "serverPacksLoadedHint": "当前录像已加载服务器资源包。",
+                "serverPacksFailedHint": "无法挂载当前录像的服务器资源包。",
+                "serverPacksUnavailableHint": "当前平台的运行环境不支持服务器资源包。",
                 "serverPacksSkippedHint": "当前录像已跳过服务器资源包。",
                 "serverPacksNoneHint": "当前录像不包含服务器资源包。",
                 "reloadAtCurrentTick": "在当前位置重载录像",
                 "shortcutKeyframeLens": "快捷键关键帧默认镜头",
                 "shortcutKeyframeLensFree": "默认自由视角",
                 "shortcutKeyframeLensMatchPreview": "优先预览人称",
-                "shortcutKeyframeLensHint": "选择使用快捷键（K）添加关键帧时，是默认添加自由镜头，还是优先应用当前预览的镜头人称（第一/第三人称/自由）。"
+                "shortcutKeyframeLensHint": "选择使用快捷键（K）添加关键帧时，是默认添加自由镜头，还是优先应用当前预览的镜头人称（第一/第三人称/自由）。",
+                "writeTarget": "写入目标：{}",
+                "keyframeTick": "关键帧所在刻",
+                "clipJumpStart": "跳到起刻",
+                "clipJumpEnd": "跳到止刻",
+                "clipSetStart": "设为当前刻",
+                "clipSetEnd": "设为当前刻"
             },
             "defaults": {
                 "camera": "相机 {}",
@@ -1159,7 +1237,172 @@
                 "whyAbsent": "当前时间不在场",
                 "whyNothingHidden": "没有隐藏的实体",
                 "whyNoEntities": "当前时间没有实体"
+            },
+            "compactShell": {
+                "exit": "退出",
+                "properties": "属性",
+                "export": "导出",
+                "settings": "设置",
+                "showTimeline": "显示时间轴",
+                "hideTimeline": "隐藏时间轴",
+                "addKeyframe": "添加关键帧",
+                "splitClip": "分割片段",
+                "undo": "撤销",
+                "redo": "重做",
+                "orbitPad": "旋转视角",
+                "resetOrbit": "重置视角",
+                "world": "世界",
+                "save": "保存",
+                "saved": "已保存",
+                "unsaved": "未保存",
+                "cameraFree": "自由视角",
+                "cameraFollow1p": "第一人称",
+                "cameraFollow3p": "第三人称",
+                "moveStick": "移动",
+                "ascend": "上升",
+                "descend": "下降",
+                "flySpeed": "飞行 {}x",
+                "speed": "{}x",
+                "close": "关闭",
+                "guides": "构图线",
+                "deleteSelection": "删除",
+                "tabSelection": "属性",
+                "tabWorld": "世界",
+                "tabExport": "导出",
+                "tabSettings": "设置",
+                "timelineExpand": "展开时间轴",
+                "timelineCollapse": "收起时间轴",
+                "focusPreview": "纯享预览",
+                "exitFocus": "退出纯享",
+                "multiTrack": "多轨",
+                "jogWheel": "飞轮",
+                "jogPlayhead": "时间轴",
+                "jogNudge": "微调帧",
+                "jogDelta": "{} 帧 · {}",
+                "collapse": "收起",
+                "addMarker": "标记",
+                "speedTool": "速度",
+                "more": "更多",
+                "updatePose": "更新姿态",
+                "easing": "缓动",
+                "lookAt": "看向",
+                "duplicate": "复制",
+                "trimIn": "裁入",
+                "trimOut": "裁出",
+                "clipExport": "导出",
+                "splitShort": "分割",
+                "keyframeShort": "添加关键帧",
+                "camera": "相机",
+                "addTrack": "添加轨道",
+                "clearExportRange": "清除导出区间",
+                "snap": "吸附",
+                "flyCam": "飞行",
+                "flyCamTooltip": "进入原生飞行取景（使用游戏原生移动与视角控制）",
+                "holdTimeline": "固定时间轴（移动时不隐藏）",
+                "holdTimelineActive": "已固定时间轴（移动时常驻显示）",
+                "zoomIn": "放大时间轴",
+                "zoomOut": "缩小时间轴",
+                "zoomReset": "重置时间轴缩放为 1x",
+                "exitFlyCam": "返回",
+                "exitFlyCamTooltip": "退出飞行取景，返回时间轴编辑",
+                "previewToggle": "预览",
+                "previewToggleTooltip": "切换相机轨自动预览（关闭时可自由飞行）",
+                "addKeyframeTooltip": "在当前时间与视角添加相机关键帧"
+            },
+            "compat": {
+                "upgradeTag": "升版 ({})",
+                "downgradeTag": "降版 ({})",
+                "ignoredCount": "已跳过 {}",
+                "tooltipHeader": "跨版本回放：录制于 Minecraft {}",
+                "tooltipUpgrade": "模式：升版本（复用游戏原生升级路径）",
+                "tooltipDowngrade": "模式：降版本（不兼容内容已安全跳过）",
+                "tooltipBreakdown": "已跳过：{} 未知帧、{} 网络包、{} 方块、{} 实体、{} 物品",
+                "tooltipNoDrops": "目前尚未跳过任何不兼容内容"
+            },
+            "transport": {
+                "tickUnit": "{} 刻",
+                "tickPrefix": "游戏刻",
+                "loop": "循环",
+                "markIn": "设入",
+                "markOut": "设出",
+                "jumpToTick": "跳到游戏刻",
+                "editExportIn": "设置导出入点",
+                "editExportOut": "设置导出出点",
+                "validRange": "合法范围 {}–{}"
+            },
+            "compact": {
+                "menuTitle": "菜单",
+                "cameraProps": "相机属性",
+                "playbackSpeed": "播放速度",
+                "backToList": "返回列表",
+                "multitrack": "多轨",
+                "hideTimeline": "隐藏时间轴",
+                "showTimeline": "显示时间轴",
+                "collapse": "收起",
+                "updateKeyframe": "更新此帧"
             }
+        },
+        "settings": {
+            "ui": {
+                "scaleTier": {
+                    "description": "调整编辑器整体界面与文字缩放比例。"
+                },
+                "layoutPreference": "界面布局",
+                "layoutPreference.description": "在桌面工作区布局与紧凑触控布局之间切换。",
+                "layoutPreference.auto": "自动",
+                "layoutPreference.desktop": "桌面",
+                "layoutPreference.compactTouch": "紧凑触控",
+                "simulatedInputMode": "输入模式模拟",
+                "simulatedInputMode.description": "覆盖检测到的输入设备类型，用于测试触控或手柄交互。",
+                "simulatedInputMode.auto": "自动",
+                "simulatedInputMode.mouseKeyboard": "键鼠",
+                "simulatedInputMode.touch": "触控",
+                "simulatedInputMode.gamepad": "手柄",
+                "activeStateHint": "当前布局：{} · 输入模式：{}"
+            },
+            "viewport": {
+                "infoOverlay": {
+                    "description": "在视口叠加显示相机坐标、旋转角与视野信息。"
+                }
+            },
+            "record": {
+                "embedServerPacks": "内嵌服务器资源包",
+                "embedServerPacks.description": "在保存的录像文件中打包服务器资源包。",
+                "localPlayerUpdatesPerSecond": "第一人称采样率",
+                "localPlayerUpdatesPerSecond.description": "每秒采样本地玩家第一人称视角的次数。"
+            },
+            "audio": {
+                "previewMuted": {
+                    "description": "在编辑器预览期间静音所有回放音频。"
+                },
+                "previewVolume": {
+                    "description": "调整编辑器预览音频的播放音量。"
+                }
+            }
+        }
+    },
+    "android": {
+        "hud": {
+            "recordStartFailed": "无法开始录制",
+            "openingReplay": "正在打开回放世界…",
+            "replays": "回放",
+            "editor": "编辑器",
+            "rec": "录制"
+        }
+    },
+    "editor": {
+        "toast": {
+            "back_again_to_exit": "再按一次返回退出编辑器"
+        }
+    },
+    "browser": {
+        "local_replays": "本地回放"
+    },
+    "export": {
+        "preset": {
+            "png_1080p60": "1080p 60 FPS PNG",
+            "png_720p30": "720p 30 FPS PNG",
+            "png_native": "原生分辨率 PNG"
         }
     }
 }

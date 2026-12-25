@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cstdint>
-#include <unordered_set>
+#include "playback/core/replay/EntityVisibilityDiff.h"
 
 class Actor;
 
@@ -9,23 +8,13 @@ namespace playback::visuals {
 
 // Resolved form of a scene's visibility settings, pushed by the editor controller whenever the active scene's
 // settings or the replay's entity list change.
-struct EntityVisibilitySnapshot {
-    std::unordered_set<int64_t> hiddenUniqueIds; // ActorUniqueID::rawID
-
-    bool hidePlayers{false};
-    bool hideSpectators{false};
-    bool hideHostileMobs{false};
-    bool hidePassiveMobs{false};
-    bool hideItemDrops{false};
-    bool hideXpOrbs{false};
-    bool hideProjectiles{false};
-    bool hideOtherEntities{false};
-    bool hideParticles{false};
-};
+using EntityVisibilitySnapshot = core::replay::EntityVisibilityState;
 
 // Installs the render, effects, name tag and particle hooks. Installed with the mod; every hook is a no-op outside
 // a replay.
-void hookReplayEntityVisibility(bool enable);
+[[nodiscard]] bool tryHookReplayEntityVisibility(bool enable);
+void               hookReplayEntityVisibility(bool enable);
+[[nodiscard]] bool isReplayParticleHideHooked() noexcept;
 
 // Thread-safe; render threads read the latest snapshot without locking.
 void setEntityVisibility(EntityVisibilitySnapshot snapshot);
@@ -35,15 +24,7 @@ void clearEntityVisibility();
 [[nodiscard]] bool isReplayEntityFilteredOut(Actor const& actor) noexcept;
 
 // The render filter category that decides whether an actor is drawn; spectators count as players.
-enum class EntityFilterCategory : uint8_t {
-    Players,
-    HostileMobs,
-    PassiveMobs,
-    ItemDrops,
-    XpOrbs,
-    Projectiles,
-    Other,
-};
+using EntityFilterCategory = core::replay::EntityFilterCategory;
 
 [[nodiscard]] EntityFilterCategory replayEntityFilterCategory(Actor const& actor);
 

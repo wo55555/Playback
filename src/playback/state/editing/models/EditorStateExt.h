@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/core/model/BlockOverride.h"
 #include "CameraEntity.h"
 #include "SceneVisibility.h"
 #include "Track.h"
@@ -8,6 +9,9 @@
 #include <vector>
 
 namespace playback::state::editing::model {
+
+using playback::core::model::BlockOverrideEntry;
+using playback::core::model::BlockOverrideSet;
 
 struct Scene {
     std::string id;
@@ -26,6 +30,7 @@ struct Scene {
     SkyMode                   skyMode{SkyMode::Vanilla};
     int                       skyColor{DefaultSkyColor};
     SceneVisibility           visibility;
+    BlockOverrideSet          blockOverrides;
     std::vector<AudioTrack>   audioTracks;
 
     int exportInTick{-1};
@@ -58,6 +63,7 @@ struct EditorStateExt {
     SkyMode                   skyMode{SkyMode::Vanilla};
     int                       skyColor{DefaultSkyColor};
     SceneVisibility           visibility;
+    BlockOverrideSet          blockOverrides;
     std::vector<AudioTrack>   audioTracks;
     int                       exportInTick{-1};
     int                       exportOutTick{-1};

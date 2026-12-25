@@ -1,5 +1,7 @@
-﻿#include "FrameTap.h"
+#include "FrameTap.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <utility>
 
 namespace playback::visuals {
@@ -140,7 +142,11 @@ std::optional<FrameTapBackendCapture> FrameTap::beginCapture() {
         capture.session   = mActive->handle;
         capture.ticket    = *mActive->armedTicket;
         capture.captureId = mNextCaptureId++;
+        capture.config    = mActive->config;
         mActive->armedTicket.reset();
+        // Started notifications are optional; a slow or absent observer must not stall capture.
+        auto const capacity = std::max<std::size_t>(1, capture.config.capacity);
+        while (mActive->startedCaptures.size() >= capacity) mActive->startedCaptures.pop_front();
         mActive->startedCaptures.emplace_back(capture);
         ++mActive->inFlightFrames;
         ++mActive->submittedFrames;

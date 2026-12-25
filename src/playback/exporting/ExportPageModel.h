@@ -6,6 +6,7 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/TransparentBackground.h"
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,8 +113,12 @@ editedTickRange(ExportTickRange current, int totalTicks, bool editingIn, int val
 // First use in a session: selects the built-in 1080p H.264 preset. Returns what normalizeSettings changed.
 std::vector<NormalizeChange>
 initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> const& caps);
-// Puts back 1920×1080 when either side of the output resolution is 0.
+// Puts back 1920×1080 when either side of the output resolution is 0. A host that exports at the native surface
+// size keeps 0×0 and forces SSAA to 1: 0×0 already means "the surface size" to the plan compiler.
 void ensureExportResolution(ExportSettings& settings);
+// First use only: an empty root (PC) or a directory the user already chose is left alone. Otherwise the
+// still-default output directory becomes the platform export root.
+void applyDefaultOutputDirectory(ExportSettings& settings, std::filesystem::path const& root);
 // Makes the current settings the selection's baseline, e.g. after saving them as preset `id`.
 void rebaselinePreset(ExportPageState& state, std::string id);
 // True when a preset was picked and a setting has been edited since; drives the 已修改 badge.
@@ -150,12 +155,20 @@ struct ExportReadiness {
     char const* issueLangKey{};
 };
 
+// Runtime capabilities are independent of encoder support and do not change the requested settings.
+struct ExportAvailability {
+    bool exportAvailable{true}; // Both the export clock and frame capture are ready.
+    bool gameAudioCaptureAvailable{true};
+};
+
+// Pass job settings: timelapse denotes a fixed interval after applying any keyframed override.
 [[nodiscard]] ExportReadiness exportReadiness(
     ExportSettings const&                     settings,
     std::optional<EncoderCapabilities> const& caps,
     bool                                      hasExternalAudioTracks,
     std::string_view                          softwareLabel    = {},
-    TransparentBackgroundBlock                transparentBlock = TransparentBackgroundBlock::None
+    TransparentBackgroundBlock                transparentBlock = TransparentBackgroundBlock::None,
+    ExportAvailability                        availability     = {}
 );
 
 } // namespace playback::exporting

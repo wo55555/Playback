@@ -1,0 +1,50 @@
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Tags main's head; every active target in targets/matrix.json is released under that one tag.
+  tag:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: tag
+        shell: pwsh
+        run: |
+          $matrix = Get-Content targets/matrix.json -Raw | ConvertFrom-Json
+          $version = $matrix.version
+          if (-not $version) { throw "version not found in targets/matrix.json" }
+          if ((Get-Content CHANGELOG.md -Raw) -notmatch "(?m)^## \[$([regex]::Escape($version))\]") {
+            throw "CHANGELOG.md has no section for $version"
+          }
+          $tooth = (Get-Content tooth.json -Raw | ConvertFrom-Json).version
+          if ($tooth -ne $version) {
+            throw "tooth.json version $tooth does not match targets/matrix.json $version; run xmake f and commit it"
+          }
+          $androidManifest = (Get-Content android/manifest.json -Raw | ConvertFrom-Json).version
+          if ($androidManifest -ne $version) {
+            throw "android/manifest.json version $androidManifest does not match targets/matrix.json $version"
+          }
+
+          $tag = "v$version"
+          if (git ls-remote --tags origin "refs/tags/$tag") { throw "Tag $tag already exists" }
+          git tag $tag
+          git push origin "refs/tags/$tag"
+          if ($LASTEXITCODE) { throw "Pushing $tag failed" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+  release:
+    needs: tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}

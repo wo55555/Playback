@@ -1,25 +1,23 @@
 #pragma once
 
+#include "ExportKeyframeApplier.h"
 #include "ExportTypes.h"
-#include "OfflineRenderClockHooks.h"
-#include "OfflineRenderFrameExecutor.h"
+#include "OfflineRenderRetryPolicy.h"
 #include "OfflineRenderWaitReason.h"
+#include "playback/core/replay/OfflineTickGate.h"
+#include "playback/game/PlatformHost.h"
 
-#include "playback/replay/EntityVisibilitySync.h"
-#include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
-
-namespace playback::replay {
-class ReplaySession;
-}
 
 namespace playback::exporting {
 
@@ -49,6 +47,12 @@ enum class OfflineRenderBoundaryError : uint8_t {
 
 enum class OfflineRenderStepResult : uint8_t { Waiting, Backpressured, FrameSubmitted, Failed };
 
+struct OfflineRenderFrameExecutorStatus {
+    bool        open{}, renderSizeChanged{}, uiStable{};
+    uint32_t    renderWidth{}, renderHeight{};
+    std::string message;
+};
+
 struct OfflineRenderBoundaryStatus {
     OfflineRenderBoundaryState       state{OfflineRenderBoundaryState::Closed};
     OfflineRenderBoundaryError       error{OfflineRenderBoundaryError::None};
@@ -61,11 +65,18 @@ struct OfflineRenderBoundaryStatus {
 
 class OfflineRenderBoundary {
 public:
-    explicit OfflineRenderBoundary(replay::ReplaySession& replay);
+    OfflineRenderBoundary(game::IPlatformHost& host, core::replay::Replayer& replayer);
+    OfflineRenderBoundary(game::Context& context, core::replay::Replayer& replayer);
+    [[nodiscard]] game::IPlatformHost& host() noexcept { return mHost; }
     ~OfflineRenderBoundary();
 
     OfflineRenderBoundary(OfflineRenderBoundary const&)            = delete;
     OfflineRenderBoundary& operator=(OfflineRenderBoundary const&) = delete;
+
+    [[nodiscard]] bool         beforeTick(game::TickSample const&, int before);
+    void                       afterTick(game::TickSample const&, int after);
+    [[nodiscard]] game::Status pollClose();
+    [[nodiscard]] auto         takePacing() { return mGate.takePacing(); }
 
     [[nodiscard]] bool open(
         uint32_t                                     capacity,
@@ -87,93 +98,104 @@ public:
 
 private:
     [[nodiscard]] OfflineRenderStepResult
-    waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result = OfflineRenderStepResult::Waiting) noexcept;
-    [[nodiscard]] int                                     targetTick(ExportFramePlan const& frame) const;
-    [[nodiscard]] std::optional<OfflineRenderClockSample> clockSample(ExportFramePlan const& frame) const;
-    void                                                  prepareExportObserver(ExportFramePlan const& frame);
-    void                                                  updateExportCamera(ExportFramePlan const& frame);
-    void updateExportCameraAt(visuals::ReplaySampleTime const& time, bool allowObserverFallback);
-    [[nodiscard]] OfflineRenderStepResult                 advanceWarmup(ExportFramePlan const& frame);
-    [[nodiscard]] bool                                    warmupComplete() const;
-    [[nodiscard]] bool                                    hasStep(OfflineRenderClockKind kind) const;
-    // A step that is still published is a fault.
-    [[nodiscard]] bool publishStep(ExportFramePlan const& frame, OfflineRenderClockKind kind);
-    // Renders the frame's scene without a capture a fixed number of times; nothing measures whether it has settled.
-    [[nodiscard]] bool advanceExtraRenders(ExportFramePlan const& frame);
+    waiting(OfflineRenderWaitReason reason, OfflineRenderStepResult result = OfflineRenderStepResult::Waiting);
+    [[nodiscard]] int                               targetTick(ExportFramePlan const& frame) const;
+    [[nodiscard]] std::optional<game::RenderSample> clockSample(ExportFramePlan const& frame) const;
+    void                                            prepareExportObserver(ExportFramePlan const& frame);
+    void                                            updateExportCamera(ExportFramePlan const& frame);
+    void updateExportCameraAt(core::replay::ReplaySampleTime const& time, bool allowObserverFallback);
+    [[nodiscard]] OfflineRenderStepResult advanceWarmup(ExportFramePlan const& frame);
+    [[nodiscard]] bool                    warmupComplete() const;
+    enum class Step { Pending, Complete, Failed };
+    [[nodiscard]] Step                               render(ExportFramePlan const&, game::RenderPass);
+    [[nodiscard]] game::Status                       beginBinding();
+    [[nodiscard]] game::Status                       endBinding();
+    [[nodiscard]] game::Status                       releaseGate();
     [[nodiscard]] bool                               advanceChunkSettle(ExportFramePlan const& frame);
     void                                             resetChunkSettleState() noexcept;
+    void                                             setExportChunkFadeSkip(bool enabled);
     void                                             snapExportChunkFade();
     [[nodiscard]] std::optional<std::pair<int, int>> currentExportChunk() const;
-    // How long finishDownload may block for the capture of the render that has just returned; zero is a plain poll.
-    [[nodiscard]] std::chrono::milliseconds submittedCaptureWait();
-    void               clearStep();
+    // Fixed accumulation passes after the chunk queues settle.
+    [[nodiscard]] bool advanceExtraRenders(ExportFramePlan const& frame);
     void               fault(OfflineRenderBoundaryError error, std::string message);
-    void                                    restoreForcedSky();
-    void applyExportWorldEnv(double replayTick, std::optional<float> partialTick = std::nullopt);
+    void               applyExportWorldEnv(double replayTick, std::optional<float> partialTick = std::nullopt);
+    [[nodiscard]] std::chrono::steady_clock::time_point now() const;
 
-    // The clock hooks hold one render step at a time.
-    struct PublishedStep {
-        OfflineRenderClockToken token;
-        OfflineRenderClockKind  kind{OfflineRenderClockKind::KeepAlive};
+    // Render callbacks only deposit receipts. Each binding gets fresh storage.
+    struct Receipts {
+        std::mutex                               mutex;
+        std::optional<game::RenderReceipt>       render;
+        std::optional<game::FrameCaptureReceipt> capture;
     };
-
-    replay::ReplaySession&                         mReplay;
-    uint32_t                                       mCaptureCapacity{};
-    bool                                           mCaptureArmed{};
-    // Each render of the capture step is blocked on once; a capture that misses that wait is polled for.
-    bool                                           mSubmittedCaptureAwaited{};
-    OfflineRenderFrameExecutor                     mExecutor;
-    std::optional<ExportFramePlan>                 mPendingFrame;
-    std::optional<ExportFramePlan>                 mLastSubmittedFrame;
-    std::optional<visuals::FrameTicket>            mCompletedFrameTicket;
-    std::optional<runtime::OfflineReplayTickToken> mReplayTickToken;
-    std::optional<PublishedStep>                   mStep;
+    game::IPlatformHost&                   mHost;
+    core::replay::Replayer&                mReplay;
+    core::runtime::OfflineTickGate         mGate;
+    std::optional<game::Ticket>            mStep, mArmedCapture;
+    std::shared_ptr<Receipts>              mReceipts;
+    game::WorldGuard                       mGuard{};
+    game::OfflineRenderSettings            mSettings{};
+    OfflineRenderFrameExecutorStatus       mRenderStatus;
+    std::optional<game::ChunkSettleSample> mChunks;
+    uint32_t                               mWidth{}, mHeight{}, mExtraRenders{};
+    std::optional<uint32_t>                mAlphaKey;
+    int                                    mTickBefore{};
+    bool mHideHud{}, mSkipFade{}, mSnapFade{}, mSceneReady{}, mTimelineOpen{}, mClosing{}, mReleaseGatePending{};
+    bool mStepTimeSpent{};
+    OfflineRenderRetryPolicy                             mRetry;
+    uint32_t                                             mRetries{};
+    std::chrono::steady_clock::time_point                mRetryStartedAt{}, mSubmittedAt{};
+    std::optional<std::chrono::steady_clock::time_point> mMissedAt;
+    ExportKeyframeApplier                                mKeyframes;
+    std::optional<ExportFramePlan>                       mPendingFrame;
+    std::optional<ExportFramePlan>                       mLastSubmittedFrame;
+    std::optional<visuals::FrameTicket>                  mCompletedFrameTicket;
+    std::optional<core::runtime::OfflineReplayTickToken> mReplayTickToken;
     // Set once a step of the pending frame carried the time since the last submitted frame.
-    bool                                           mFrameTimeSpent{};
-    int64_t                                        mMaximumReplayTick{};
+    bool    mFrameTimeSpent{};
+    int64_t mMaximumReplayTick{};
     // The configured warm-up budget; it is owed again after every dimension change.
-    uint32_t                                       mWarmupFrames{};
-    uint32_t                                       mWarmupFramesRemaining{};
-    uint32_t                                       mWarmupStableFrames{};
-    uint32_t                                       mExtraRendersDone{};
-    bool                                           mExtraRendersComplete{};
-    bool                                           mChunkSettleComplete{};
-    bool                                           mInitialChunkSettleDone{false};
-    uint32_t                                       mChunkSettlePasses{};
-    uint32_t                                       mChunkSettleZeroStreak{};
-    std::chrono::steady_clock::time_point          mChunkSettleStartedAt{};
-    std::chrono::steady_clock::time_point          mChunkSettleEndedAt{};
-    std::chrono::steady_clock::time_point          mChunkSettleLastProgressAt{};
-    std::chrono::steady_clock::time_point          mChunkSettleLastQueueChangeAt{};
-    std::uint64_t                                  mChunkSettleLastChunkQueueSize{};
-    std::uint64_t                                  mChunkSettleLastTerrainQueueSize{};
-    size_t                                         mChunkSettleBestInFlight{};
-    std::uint64_t                                  mChunkSettleLastProgressCount{0};
-    std::optional<std::pair<int, int>>             mLastSettledChunk;
+    uint32_t                                             mWarmupFrames{};
+    uint32_t                                             mWarmupFramesRemaining{};
+    uint32_t                                             mWarmupStableFrames{};
+    uint32_t                                             mExtraRendersDone{};
+    bool                                                 mExtraRendersComplete{};
+    bool                                                 mChunkSettleComplete{};
+    bool                                                 mInitialChunkSettleDone{};
+    uint32_t                                             mChunkSettlePasses{};
+    uint32_t                                             mChunkSettleZeroStreak{};
+    std::optional<std::chrono::steady_clock::time_point> mChunkSettleStartedAt;
+    std::chrono::steady_clock::time_point                mChunkSettleEndedAt{};
+    std::chrono::steady_clock::time_point                mChunkSettleLastProgressAt{};
+    std::chrono::steady_clock::time_point                mChunkSettleLastQueueChangeAt{};
+    uint64_t                                             mChunkSettleLastChunkQueueSize{};
+    uint64_t                                             mChunkSettleLastTerrainQueueSize{};
+    size_t                                               mChunkSettleBestInFlight{};
+    uint64_t                                             mChunkSettleLastProgressCount{};
+    std::optional<std::pair<int, int>>                   mLastSettledChunk;
     // Track preparation, chunk settling, extra renders and capture separately.
-    std::chrono::steady_clock::time_point mFrameStartedAt{};
-    std::chrono::steady_clock::time_point mExtraRendersStartedAt{};
-    std::chrono::steady_clock::time_point mExtraRendersEndedAt{};
-    uint64_t                              mPrepareMicros{};
+    std::chrono::steady_clock::time_point  mFrameStartedAt{};
+    std::chrono::steady_clock::time_point  mLastFrameProgressAt{}, mLastProgressLogAt{};
+    std::chrono::steady_clock::time_point  mExtraRendersStartedAt{};
+    std::chrono::steady_clock::time_point  mExtraRendersEndedAt{};
+    uint64_t                               mPrepareMicros{};
     uint64_t                               mChunkSettleMicros{};
-    uint64_t                              mExtraRenderMicros{};
-    uint64_t                              mCaptureMicros{};
-    uint64_t                              mExtraRenderPasses{};
+    uint64_t                               mExtraRenderMicros{};
+    uint64_t                               mCaptureMicros{};
+    uint64_t                               mExtraRenderPasses{};
     uint64_t                               mTotalChunkSettlePasses{};
-    uint64_t                              mCaptureWaits{};
-    uint64_t                              mCaptureWaitsMissed{};
-    uint64_t                              mProfiledFrames{};
-    std::chrono::steady_clock::time_point mRenderWaitStartedAt{};
-    std::chrono::steady_clock::time_point mRenderWaitLastLoggedAt{};
-    std::chrono::steady_clock::time_point mReplayTickRequestedAt{};
-    std::chrono::steady_clock::time_point mWarmupStartedAt{};
-    std::chrono::steady_clock::time_point mWarmupLastLoggedAt{};
-    bool                                  mTickGateOpen{};
-    bool                                  mTickGateSuspendedForDimension{};
-    bool                                  mDimensionLoadingForced{};
-    bool                                  mTimelineInitialized{};
-    bool                                  mInitializationTickObserved{};
-    bool                                  mTimelapse{};
+    uint64_t                               mCaptureWaits{};
+    uint64_t                               mCaptureWaitsMissed{};
+    uint64_t                               mProfiledFrames{};
+    std::chrono::steady_clock::time_point  mRenderWaitStartedAt{};
+    std::chrono::steady_clock::time_point  mReplayTickRequestedAt{};
+    std::chrono::steady_clock::time_point  mWarmupStartedAt{};
+    std::chrono::steady_clock::time_point  mWarmupLastLoggedAt{};
+    bool                                   mTickGateSuspendedForDimension{};
+    bool                                   mDimensionRebound{};
+    bool                                   mTimelineInitialized{};
+    bool                                   mInitializationTickObserved{};
+    bool                                   mTimelapse{};
     bool                                   mPendingCutHandled{};
     state::editing::model::TimeOfDayTrack  mExportTimeOfDayTrack;
     state::editing::model::WeatherTrack    mExportWeatherTrack;
@@ -182,14 +204,11 @@ private:
     state::editing::model::WeatherOverride mExportWeatherOverride{state::editing::model::WeatherOverride::Recorded};
     state::editing::model::SkyMode         mExportSkyMode{state::editing::model::SkyMode::Vanilla};
     int                                    mExportSkyColor{state::editing::model::DefaultSkyColor};
-    // Solid sky state from before a transparent export forced it; restored when the export ends.
-    std::optional<std::pair<bool, uint32_t>> mSkyBeforeExport;
     state::editing::model::SceneVisibility mExportVisibility;
-    replay::EntityVisibilitySync           mExportVisibilitySync;
     OfflineRenderBoundaryState             mState{OfflineRenderBoundaryState::Closed};
-    OfflineRenderBoundaryError            mError{OfflineRenderBoundaryError::None};
-    OfflineRenderWaitReason               mLastWaitReason{OfflineRenderWaitReason::Unknown};
-    std::string                           mMessage;
+    OfflineRenderBoundaryError             mError{OfflineRenderBoundaryError::None};
+    OfflineRenderWaitReason                mLastWaitReason{OfflineRenderWaitReason::Unknown};
+    std::string                            mMessage;
 };
 
 } // namespace playback::exporting

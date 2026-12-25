@@ -1,0 +1,373 @@
+#include "playback/platform/windows/mc/Context.h"
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/GuiData.h"
+#include "mc/client/renderer/game/GameRenderer.h"
+#include "mc/deps/renderer/ViewportInfo.h"
+#include "mc/entity/components/DimensionStateComponent.h"
+#include "mc/entity/components/LoadingStateComponent.h"
+#include "playback/exporting/ExportEcoMode.h"
+#include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/RenderCompat.h"
+#include "playback/platform/windows/render/ImGuiRenderer.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+#include <algorithm>
+
+namespace playback::game {
+namespace native {
+namespace {
+using namespace exporting;
+template <class F, class T>
+void deliver(Context& c, F& f, T value) {
+    ++c.renderCallbacks;
+    invokeSafe(f, std::move(value));
+    --c.renderCallbacks;
+}
+void finish(Context& c, uint64_t seq, FrameCaptureReceipt receipt) {
+    auto node = c.captures.extract(seq);
+    if (node.empty()) return;
+    auto& cap              = node.mapped();
+    auto& r                = cap.request;
+    receipt.ticket         = cap.ticket;
+    receipt.frameIndex     = r.frameIndex;
+    receipt.ptsNumerator   = r.ptsNumerator;
+    receipt.ptsDenominator = r.ptsDenominator;
+    if (client::sessionState(c).guard != cap.guard) receipt.error = stale("render.requestFrameCapture");
+    if (receipt.error.code != ErrorCode::None) receipt.rgbaBytes.clear();
+    deliver(c, cap.done, std::move(receipt));
+}
+void completeStep(Context& c, bool submitted, Error error = {}) {
+    if (!c.step) return;
+    auto step = std::move(*c.step);
+    c.step.reset();
+    RenderReceipt receipt;
+    receipt.ticket         = step.ticket;
+    receipt.frameIndex     = step.sample.frameIndex;
+    receipt.clockApplied   = wasOfflineRenderClockSampleApplied(step.clock);
+    receipt.sceneSubmitted = submitted && receipt.clockApplied;
+    receipt.error          = std::move(error);
+    clearOfflineRenderClockSample(step.clock);
+    visuals::setExportChunkFadeSkip(false);
+    if (c.renderGuard != client::sessionState(c).guard) receipt.error = stale("render.renderSample");
+    if (auto ci = clientInstance()) {
+        receipt.uiStable = ci->isInWorldAndNotShowingAnyMenuScreens() && !ci->isShowingLoadingScreen()
+                        && !ci->isShowingProgressScreen() && !ci->isShowingWorldProgressScreen();
+        receipt.renderSizeChanged = c.offline && c.offline->width;
+        auto m                    = render::surfaceMetrics(c);
+        if (auto* surface = std::get_if<SurfaceMetrics>(&m)) receipt.surface = *surface;
+        auto stats     = visuals::sampleExportRenderChunkSettle(&*ci, c.renderGuard.dimensionId);
+        receipt.chunks = ChunkSettleSample{
+            stats.inFlight,
+            stats.builtChunks,
+            stats.chunkQueueSize,
+            stats.terrainChunkQueueSize,
+            visuals::getRenderChunkProgressCounter(),
+            stats.cullPending
+        };
+    }
+    deliver(c, step.done, std::move(receipt));
+}
+} // namespace
+void sceneComplete(Context& c, bool submitted) {
+    if (!c.onOwner()) {
+        if (submitted) c.sceneResult.store(1);
+        else {
+            int empty = -1;
+            c.sceneResult.compare_exchange_strong(empty, 0);
+        }
+        return;
+    }
+    if (submitted) {
+        ++c.frameIndex;
+        c.renderedFov.reset();
+    }
+    if (c.step) completeStep(c, submitted);
+    pollFrames(c);
+}
+void pollFrames(Context& c) {
+    if (!c.onOwner() || !c.renderer || c.renderCallbacks) return;
+    if (c.thumbnail) {
+        std::optional<FrameCaptureReceipt> receipt;
+        {
+            std::lock_guard l(c.thumbnail->mutex);
+            receipt = std::move(c.thumbnail->result);
+        }
+        if (receipt) {
+            c.thumbnail.reset();
+            finish(c, receipt->ticket.sequence, std::move(*receipt));
+        }
+    }
+    if (!c.tapOpen || !c.renderer) return;
+    while (c.tapOpen) {
+        auto frame = c.renderer->collectExportFrame();
+        if (!frame) break;
+        auto it = std::ranges::find_if(c.captures, [&](auto& kv) {
+            auto& cap = kv.second;
+            return cap.armed && cap.request.frameIndex == frame->ticket.frameIndex;
+        });
+        if (it == c.captures.end()) continue;
+        FrameCaptureReceipt out;
+        out.width      = frame->width;
+        out.height     = frame->height;
+        out.alphaKeyed = frame->alphaKeyed;
+        auto& request  = it->second.request;
+        auto  pitch    = uint64_t(out.width) * 4;
+        if (!out.width || !out.height || pitch > frame->rowPitch
+            || uint64_t(frame->rowPitch) * out.height > frame->pixels.size()
+            || (request.targetWidth && (request.targetWidth != out.width || request.targetHeight != out.height))
+            || (request.alphaKey && !out.alphaKeyed))
+            out.error = failed("render.download");
+        else {
+            out.rgbaBytes.resize(pitch * out.height);
+            for (uint32_t i = 0; i < out.height; ++i) {
+                auto* row = out.rgbaBytes.data() + pitch * i;
+                std::copy_n(frame->pixels.data() + size_t(frame->rowPitch) * i, pitch, row);
+                if (frame->pixelFormat == visuals::FramePixelFormat::Bgra8)
+                    for (size_t x = 0; x < pitch; x += 4) std::swap(row[x], row[x + 2]);
+            }
+        }
+        finish(c, it->first, std::move(out));
+    }
+    if (c.tapOpen) {
+        auto status = c.renderer->exportCaptureStatus();
+        if (status.state == visuals::FrameTapState::Faulted || status.state == visuals::FrameTapState::Cancelled) {
+            while (!c.captures.empty()) {
+                FrameCaptureReceipt out;
+                out.error = error(ErrorCode::Failed, "render.FrameTap", status.message);
+                finish(c, c.captures.begin()->first, std::move(out));
+            }
+        }
+    }
+}
+} // namespace native
+namespace render {
+namespace {
+using namespace native;
+using namespace exporting;
+
+class WindowsRenderDriver final : public game::IRenderCap {
+    game::Context& mContext;
+
+public:
+    explicit WindowsRenderDriver(game::Context& context) : mContext(context) {}
+    Result<SurfaceMetrics> surfaceMetrics() override;
+    Result<Ticket> requestFrameCapture(
+        WorldGuard, FrameCaptureRequest const&, std::function<void(FrameCaptureReceipt)>
+    ) override;
+    Status beginOfflineRender(WorldGuard, OfflineRenderSettings const&) override;
+    Result<Ticket> renderSample(WorldGuard, RenderSample const&, std::function<void(RenderReceipt)>) override;
+    Status endOfflineRender() override;
+    Status releaseRenderResources() override;
+};
+
+Result<SurfaceMetrics> WindowsRenderDriver::surfaceMetrics() {
+    auto& c = mContext;
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto ci = clientInstance();
+    if (!ci) return unavailable(__func__);
+    auto const& viewport = ci->getViewportInfo();
+    auto        x = viewport.size->x, y = viewport.size->y;
+    auto        gui = ci->getGuiData();
+    if (!(x >= 1 && y >= 1)) {
+        x = gui->mScreenSizeData->totalScreenSize->x;
+        y = gui->mScreenSizeData->totalScreenSize->y;
+    }
+    if (!(x >= 1 && y >= 1 && x <= 16384 && y <= 16384)) return unavailable(__func__);
+    return SurfaceMetrics{uint32_t(std::lround(x)), uint32_t(std::lround(y)), float(gui->getGuiScale())};
+}
+Result<Ticket> WindowsRenderDriver::requestFrameCapture(
+    WorldGuard                               g,
+    FrameCaptureRequest const&               r,
+    std::function<void(FrameCaptureReceipt)> done
+) {
+    auto& c = mContext;
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (!done || r.ptsDenominator <= 0 || bool(r.targetWidth) != bool(r.targetHeight) || r.targetWidth > 16384
+        || r.targetHeight > 16384 || r.alphaKey.value_or(0) > 0xffffff || r.purpose > CapturePurpose::Export)
+        return invalid(__func__);
+    if (!c.renderer) return unavailable(__func__);
+    if (c.ending) return busy(__func__);
+    auto ticket = c.ticket();
+    if (r.purpose == CapturePurpose::Thumbnail) {
+        if (c.thumbnail || c.tapOpen) return busy(__func__);
+        auto mailbox = std::make_shared<Context::Thumbnail>();
+        if (!c.renderer->requestThumbnailReceipt(ticket.sequence, [mailbox, ticket](FrameCaptureReceipt receipt) {
+                receipt.ticket = ticket;
+                std::lock_guard l(mailbox->mutex);
+                mailbox->result = std::move(receipt);
+            }))
+            return busy(__func__);
+        c.thumbnail = std::move(mailbox);
+    } else {
+        if (!c.offline || c.renderGuard != g) return stale(__func__);
+        if (c.thumbnail || c.captures.size() >= c.offline->capacity) return busy(__func__);
+        for (auto& [_, cap] : c.captures)
+            if (cap.request.frameIndex == r.frameIndex) return busy(__func__);
+        if (c.tapOpen && r.alphaKey != c.alphaKey) return invalid(__func__);
+        if (!c.tapOpen) {
+            if (!c.renderer->openExportCapture(c.offline->capacity, c.offline->sampleCount, r.alphaKey))
+                return busy(__func__);
+            c.tapOpen  = true;
+            c.alphaKey = r.alphaKey;
+        }
+    }
+    c.captures.emplace(ticket.sequence, Context::Capture{ticket, g, r, std::move(done)});
+    return ticket;
+}
+Status WindowsRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& s) {
+    auto& c = mContext;
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (c.offline || c.ending || c.renderCallbacks) return busy(__func__);
+    if (!s.capacity || !s.sampleCount || bool(s.width) != bool(s.height) || (!s.width && s.sampleCount != 1)
+        || uint64_t(s.width) * s.sampleCount > 16384 || uint64_t(s.height) * s.sampleCount > 16384)
+        return invalid(__func__);
+    if (!c.renderer || !isOfflineRenderClockAvailable()) return unavailable(__func__);
+    auto metrics = surfaceMetrics();
+    if (auto* e = errorOf(metrics)) return *e;
+    auto m          = std::get<SurfaceMetrics>(metrics);
+    auto ci         = clientInstance();
+    auto vp         = ci->getViewportInfo();
+    auto gui        = ci->getGuiData();
+    auto uiWidth    = int(gui->mScreenSizeData->totalScreenSize->x);
+    auto uiHeight   = int(gui->mScreenSizeData->totalScreenSize->y);
+    bool throttle   = ci->isClientUpdateAndRenderThrottlingEnabled(),
+         low        = ci->getGameRenderer().mUseLowFrequencyUIRender;
+    int   threshold = ci->getClientUpdateAndRenderThrottlingThreshold();
+    float scalar    = ci->getClientUpdateAndRenderThrottlingScalar();
+    c.restoreRender = [=] {
+        resetOfflineRenderClock();
+        endOfflineRenderTime();
+        if (s.ecoMode) applyExportEcoMode(false);
+        if (auto current = clientInstance()) {
+            if (s.disableThrottling) {
+                current->getGameRenderer().mUseLowFrequencyUIRender = low;
+                current->setClientUpdateAndRenderThrottling(throttle, threshold, scalar);
+            }
+            if (s.width) {
+                auto& game = current->getMinecraftGame_DEPRECATED();
+                game.setRenderingSize(m.width, m.height);
+                compat::restoreUiSizeFromExport(game, uiWidth, uiHeight, m.dpiScale);
+                current->setViewportInfo(vp);
+            }
+        }
+    };
+    try {
+        beginOfflineRenderTime();
+        if (s.ecoMode) applyExportEcoMode(true);
+        if (s.disableThrottling) {
+            ci->getGameRenderer().mUseLowFrequencyUIRender = false;
+            ci->setClientUpdateAndRenderThrottling(false, threshold, scalar);
+        }
+        if (s.width) {
+            auto  w = int(s.width * s.sampleCount), h = int(s.height * s.sampleCount);
+            auto& game = ci->getMinecraftGame_DEPRECATED();
+            game.setRenderingSize(w, h);
+            compat::setUiSizeForExport(game, w, h);
+            vp.size->x   = float(w);
+            vp.size->y   = float(h);
+            vp.offset->x = 0;
+            vp.offset->y = 0;
+            ci->setViewportInfo(vp);
+        }
+        c.renderGuard = g;
+        c.offline     = s;
+        return okStatus();
+    } catch (...) {
+        std::exchange(c.restoreRender, {})();
+        return failed(__func__);
+    }
+}
+Result<Ticket> WindowsRenderDriver::renderSample(
+    WorldGuard g, RenderSample const& s, std::function<void(RenderReceipt)> done
+) {
+    auto& c = mContext;
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (!c.offline || c.renderGuard != g || !c.renderer) return unavailable(__func__);
+    if (c.step || c.ending) return busy(__func__);
+    if (!done || !s.replayTime.isValid() || !s.clientTime.isValid() || !std::isfinite(s.deltaTicks) || s.deltaTicks < 0
+        || s.wholeTicks < 0 || s.pass > RenderPass::Capture || bool(s.capture) != (s.pass == RenderPass::Capture))
+        return invalid(__func__);
+    Context::Capture* cap = nullptr;
+    if (s.capture) {
+        auto it = c.captures.find(s.capture->sequence);
+        if (it == c.captures.end() || it->second.ticket != *s.capture || it->second.guard != g
+            || it->second.request.frameIndex != s.frameIndex || it->second.request.purpose != CapturePurpose::Export)
+            return invalid(__func__);
+        cap = &it->second;
+    }
+    using Kind = OfflineRenderClockKind;
+    OfflineRenderClockToken token;
+    auto                    result = publishOfflineRenderClockSample(
+        {s.replayTime,
+                            s.clientTime,
+                            s.deltaTicks,
+                            s.wholeTicks,
+                            s.frameIndex,
+         cap                            ? Kind::Capture
+                            : s.pass == RenderPass::Warmup ? Kind::Warmup
+                                                           : Kind::ExtraRender},
+        token
+    );
+    if (result == OfflineRenderClockPublishResult::Busy) return busy(__func__);
+    if (result != OfflineRenderClockPublishResult::Published) return failed(__func__);
+    if (cap) {
+        auto& r = cap->request;
+        if (!cap->armed && !c.renderer->armExportCapture({r.frameIndex, r.ptsNumerator, r.ptsDenominator})) {
+            clearOfflineRenderClockSample(token);
+            return busy(__func__);
+        }
+        cap->armed = true;
+        markOfflineRenderClockCaptureArmed(token);
+    }
+    visuals::setExportChunkFadeSkip(s.skipChunkFade);
+    if (s.snapChunkFade) visuals::snapLoadedRenderChunkFade(&*clientInstance(), g.dimensionId);
+    if (s.forceFinishDimensionLoading) compat::forceFinishDimensionLoadingComponents(local()->getEntityContext());
+    auto ticket = c.ticket();
+    c.step      = Context::Step{ticket, s, token, std::move(done)};
+    return ticket;
+}
+Status WindowsRenderDriver::endOfflineRender() {
+    auto& c = mContext;
+    if (!c.onOwner()) return wrongThread(__func__);
+    if (c.renderCallbacks || c.ending) return busy(__func__);
+    c.ending    = true;
+    auto cancel = error(ErrorCode::Cancelled, __func__, "Offline render ended");
+    if (c.step) completeStep(c, false, cancel);
+    if (c.tapOpen) {
+        c.renderer->closeExportCapture();
+        c.tapOpen = false;
+    }
+    for (auto it = c.captures.begin(); it != c.captures.end();) {
+        auto& cap = (it++)->second;
+        if (cap.request.purpose == CapturePurpose::Export) {
+            FrameCaptureReceipt receipt;
+            receipt.error = cancel;
+            finish(c, cap.ticket.sequence, std::move(receipt));
+        }
+    }
+    if (c.restoreRender) std::exchange(c.restoreRender, {})();
+    c.offline.reset();
+    c.ending = false;
+    return okStatus();
+}
+Status WindowsRenderDriver::releaseRenderResources() {
+    auto& c = mContext;
+    auto status = endOfflineRender();
+    if (!isOk(status)) return status;
+    if (c.thumbnail) {
+        auto id = c.captures.begin()->first;
+        c.renderer->cancelReplayThumbnailCapture(id);
+        pollFrames(c);
+        if (c.thumbnail) return busy(__func__);
+    }
+    return okStatus();
+}
+} // namespace
+} // namespace render
+} // namespace playback::game
+
+namespace playback::platform::windows::drivers {
+std::unique_ptr<game::IRenderCap> makeRenderDriver(game::Context& c) {
+    return std::make_unique<game::render::WindowsRenderDriver>(c);
+}
+} // namespace playback::platform::windows::drivers

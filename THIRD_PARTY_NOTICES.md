@@ -4,9 +4,12 @@ Playback uses the following third-party projects. Their licenses remain with the
 
 | Project                                                      | Version or range          | License                                                                 |
 | ------------------------------------------------------------ | ------------------------- | ----------------------------------------------------------------------- |
-| [LeviLamina](https://github.com/LiteLDev/LeviLamina)         | `26.20.*`                 | LGPL-3.0 for non-closed-source portions                                 |
+| [LeviLamina](https://github.com/LiteLDev/LeviLamina)         | Windows: `26.10.*`, `26.20.*`, `>=26.40.5 <26.41.0`, `26.51.*`, `>=26.60.12 <26.61.0` | LGPL-3.0 for non-closed-source portions                                 |
 | [SymbolProvider](https://github.com/LiteLDev/SymbolProvider) | `1.3.0` (via LeviLamina)  | Public Domain statement in source; no standalone license file           |
 | [Dear ImGui](https://github.com/ocornut/imgui)               | `1.92.7`                  | MIT                                                                     |
+| [Lucide Icons](https://github.com/lucide-icons/lucide)       | Bundled UI icon font (`assets/fonts/lucide.ttf`) | [ISC](https://github.com/lucide-icons/lucide/blob/main/LICENSE) |
+| [FreeType](https://freetype.org/)                            | Android: `2.13.3` (optional) | FreeType License (FTL) or GPL-2.0                                   |
+| [Snappy](https://github.com/google/snappy)                   | Bundled on Windows and Android (Android: `1.2.2`) | BSD-3-Clause                                      |
 | [libzip](https://github.com/nih-at/libzip)                   | `1.11.4`                  | BSD-3-Clause                                                            |
 | [OpenSSL](https://www.openssl.org/)                          | `1.1.1w`                  | OpenSSL and SSLeay licenses                                             |
 | [stduuid](https://github.com/mariusbancila/stduuid)          | `1.2.3`                   | MIT                                                                     |
@@ -21,7 +24,7 @@ Playback uses the following third-party projects. Their licenses remain with the
 | [AMF](https://github.com/GPUOpen-LibrariesAndSDKs/AMF)       | `1.5.x` headers (via FFmpeg) | MIT                                                                  |
 | [zlib](https://zlib.net/)                                    | `1.3.x` (via FFmpeg)      | zlib                                                                    |
 
-The complete Dear ImGui, FFmpeg, x264, x265, SVT-AV1, libvpx, libvpl, nv-codec-headers, AMF, and zlib license texts are distributed in `licenses/`. Other dependencies are resolved by xmake from their upstream packages; consult each linked project for its complete license text and source code. Playback packages a statically linked FFmpeg command-line executable under `tools/ffmpeg.exe`. It is built with the MSYS2 MINGW64 toolchain against MSYS2's static x264, x265, SVT-AV1, libvpx, libvpl, and zlib packages, and enables the NVENC, AMF, and Quick Sync hardware encoders, which load the GPU driver at runtime. The build recipe is in this repository's `xmake.lua`.
+The complete Dear ImGui, FFmpeg, x264, x265, SVT-AV1, libvpx, libvpl, nv-codec-headers, AMF, and zlib license texts are distributed in `licenses/`. Other dependencies are resolved by xmake from their upstream packages; consult each linked project for its complete license text and source code. On Windows, Playback bundles 5 self-contained in-process FFmpeg 8.1.2 shared libraries (`avutil-60.dll`, `swresample-6.dll`, `swscale-9.dll`, `avcodec-62.dll`, `avformat-62.dll`) built with the MSYS2 MINGW64 toolchain against static x264, x265, SVT-AV1, libvpx, libvpl, and zlib, with NVENC, AMF, Quick Sync, and Media Foundation hardware encoder support (build recipe in this repository's `xmake.lua`). On Android (arm64-v8a), Playback statically links FFmpeg 8.1.2 (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) with static x264, libvpx, zlib, and Android `MediaCodec` (JNI) into `libplayback_android.so` (build recipe in `scripts/build_ffmpeg_android.sh`).
 
 Playback does not redistribute `LeviLamina.dll` or LeviMC's closed-source components. The LeviLamina repository provides `COPYING` and `COPYING.LESSER` for its LGPL-3.0 portions, while `EULA.en.md` and `EULA.zh.md` cover LeviMC closed-source software such as PreLoader and PeEditor.
 

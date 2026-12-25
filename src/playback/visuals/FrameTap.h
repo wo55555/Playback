@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "FrameCaptureTypes.h"
 
@@ -58,6 +58,7 @@ struct FrameTapBackendCapture {
     FrameTicket     ticket;
     uint64_t        captureId{};
     FrameSubmission submission;
+    FrameTapConfig  config{};
 };
 
 class FrameTap {
@@ -79,7 +80,7 @@ public:
     [[nodiscard]] bool     hasArmedCapture() const;
     [[nodiscard]] bool     requiresRenderPass() const;
     [[nodiscard]] uint32_t captureCapacity() const;
-    [[nodiscard]] uint32_t captureDownsample() const;
+    [[nodiscard]] uint32_t                captureDownsample() const;
     [[nodiscard]] std::optional<uint32_t> captureAlphaKey() const;
 
     // Graphics backends call these methods; they never block the Present thread.

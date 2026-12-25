@@ -1,7 +1,8 @@
-﻿#pragma once
+#pragma once
 
 #include "IFrameWriter.h"
 
+#include <cstdint>
 #include <memory>
 
 namespace playback::exporting {
@@ -16,6 +17,7 @@ public:
     FfmpegVideoWriter& operator=(FfmpegVideoWriter const&) = delete;
 
     [[nodiscard]] static bool             isAvailable();
+    // Reserves an exclusive sibling file; the destination is published only after a successful close.
     [[nodiscard]] bool                    open(CompiledExportPlan const& plan) override;
     [[nodiscard]] FrameWriterSubmitResult trySubmit(visuals::CapturedFrame& frame) override;
     [[nodiscard]] bool                    requestFinish() override;

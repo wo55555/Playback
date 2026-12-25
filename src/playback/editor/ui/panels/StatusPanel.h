@@ -1,12 +1,12 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 
 namespace playback::editor::ui {
 
 class StatusPanel {
 public:
-    void draw(PanelContext const& ctx);
+    void draw(EditorFrameContext const& ctx);
 };
 
 } // namespace playback::editor::ui

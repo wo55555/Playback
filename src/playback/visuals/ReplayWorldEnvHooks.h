@@ -1,4 +1,6 @@
-#pragma once
+﻿#pragma once
+
+#include "playback/core/replay/ReplayWeatherMode.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -8,14 +10,7 @@ class IClientInstance;
 
 namespace playback::visuals {
 
-enum class ReplayWeatherMode : uint8_t {
-    Recorded = 0,
-    Clear    = 1,
-    Overcast = 2,
-    Rain     = 3,
-    Snow     = 4,
-    Thunder  = 5,
-};
+using core::replay::ReplayWeatherMode;
 
 enum class ReplaySkyInactiveReason : uint8_t {
     None        = 0,
@@ -54,7 +49,7 @@ struct ExportRenderChunkSettleSnapshot {
 };
 
 [[nodiscard]] ExportRenderChunkSettleSnapshot
-                            sampleExportRenderChunkSettle(::IClientInstance* client, int dimensionId) noexcept;
+sampleExportRenderChunkSettle(::IClientInstance* client, int dimensionId) noexcept;
 void                        setExportChunkFadeSkip(bool enabled) noexcept;
 void                        snapLoadedRenderChunkFade(::IClientInstance* client, int dimensionId) noexcept;
 [[nodiscard]] size_t        countInFlightRenderChunks(::IClientInstance* client, int dimensionId) noexcept;

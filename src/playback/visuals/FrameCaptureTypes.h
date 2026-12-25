@@ -7,6 +7,9 @@
 
 namespace playback::visuals {
 
+// Shared with the GPU downsample shader through its constant buffer (matches AlphaKey::AlphaKeyTolerance).
+inline constexpr uint8_t kAlphaKeyTolerance = 0;
+
 enum class FramePixelFormat : uint8_t { Rgba8, Bgra8 };
 enum class FrameColorSpace : uint8_t { SdrSrgb };
 

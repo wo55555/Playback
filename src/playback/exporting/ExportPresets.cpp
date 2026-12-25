@@ -1,10 +1,14 @@
 #include "playback/exporting/ExportPresets.h"
 
+#include "playback/io/FilePublication.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
-#include <sstream>
 #include <system_error>
 
 namespace playback::exporting {
@@ -124,7 +128,7 @@ template <class T>
     preset.container = parseEnum<ExportContainer, 6>(field(object, "container"), containerName, defaults.container);
     preset.videoCodec =
         parseEnum<ExportVideoCodec, 7>(field(object, "videoCodec"), videoCodecName, defaults.videoCodec);
-    preset.encoder     = parseEnum<ExportEncoderBackend, 6>(field(object, "encoder"), backendName, defaults.encoder);
+    preset.encoder     = parseEnum<ExportEncoderBackend, 7>(field(object, "encoder"), backendName, defaults.encoder);
     preset.quality     = parseEnum<ExportQuality, 4>(field(object, "quality"), qualityName, defaults.quality);
     preset.resolutionX = readNumber<uint32_t>(object, "resolutionX", defaults.resolutionX, 1, MaxExportResolution);
     preset.resolutionY = readNumber<uint32_t>(object, "resolutionY", defaults.resolutionY, 1, MaxExportResolution);
@@ -266,24 +270,50 @@ void ExportPresetStore::warn(std::string const& message) const {
 }
 
 bool ExportPresetStore::load() {
-    mPresets.clear();
-    mStats  = {};
-    mNextId = 1;
+    bool const retry = mLoadStatus == PresetLoadStatus::LoadFailed;
+    mLoadStatus      = PresetLoadStatus::LoadFailed;
     std::error_code ec;
-    if (!std::filesystem::exists(mFile, ec)) return true;
+    if (!std::filesystem::exists(mFile, ec)) {
+        if (ec || retry) {
+            warn("Export presets are unavailable; saving is blocked until reload succeeds");
+            return false;
+        }
+        mPresets.clear();
+        mStats      = {};
+        mNextId     = 1;
+        mLoadStatus = PresetLoadStatus::NotFound;
+        return true;
+    }
 
-    std::ifstream     input(mFile, std::ios::binary);
-    std::stringstream buffer;
-    buffer << input.rdbuf();
-    json root = json::parse(buffer.str(), nullptr, false);
-    if (!input || root.is_discarded() || !root.is_object() || !field(root, "version").is_number_integer()) {
+    // Check the entire read before treating any bytes as corrupt or making a .bad copy.
+    auto const size = std::filesystem::file_size(mFile, ec);
+    if (ec || !std::in_range<std::streamsize>(size) || !std::in_range<std::size_t>(size)) {
+        warn("Export preset file size is unavailable or invalid; saving is blocked until reload succeeds");
+        return false;
+    }
+    std::ifstream input(mFile, std::ios::binary);
+    if (!input) {
+        warn("Export presets could not be opened; saving is blocked until reload succeeds");
+        return false;
+    }
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) || input.peek() != EOF || input.bad()) {
+        warn("Export presets could not be read; saving is blocked until reload succeeds");
+        return false;
+    }
+    json root = json::parse(bytes, nullptr, false);
+    if (root.is_discarded() || !root.is_object() || !field(root, "version").is_number_integer()) {
         auto bad  = mFile;
         bad      += ".bad";
         std::filesystem::copy_file(mFile, bad, std::filesystem::copy_options::overwrite_existing, ec);
-        warn("Export presets file is unreadable and was ignored; a copy was kept as " + bad.string());
+        if (ec) warn("Export presets are invalid and could not be backed up: " + ec.message());
+        else warn("Export presets are invalid; a copy was kept as " + bad.string());
         return false;
     }
 
+    mPresets.clear();
+    mStats              = {};
+    mNextId             = 1;
     auto const& presets = field(root, "presets");
     if (presets.is_array()) {
         for (auto const& entry : presets) {
@@ -297,7 +327,7 @@ bool ExportPresetStore::load() {
     if (stats.is_object()) {
         auto const& pps = field(stats, "pixelsPerSecond");
         if (pps.is_number() && pps.get<double>() > 0.0) mStats.pixelsPerSecond = pps.get<double>();
-        mStats.samples = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
+        mStats.samples          = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
         auto const& corrections = field(stats, "sizeCorrection");
         auto const& model       = field(stats, "estimateModel");
         bool const  sameModel   = model.is_number_integer() && model.get<int>() == ExportStats::EstimateModel;
@@ -309,10 +339,12 @@ bool ExportPresetStore::load() {
             }
         }
     }
+    mLoadStatus = PresetLoadStatus::Loaded;
     return true;
 }
 
 bool ExportPresetStore::save() const {
+    if (mLoadStatus == PresetLoadStatus::LoadFailed) return false;
     json presets = json::array();
     for (auto const& preset : mPresets) presets.push_back(toJson(preset));
     json root{
@@ -336,20 +368,39 @@ bool ExportPresetStore::save() const {
 
     std::error_code ec;
     if (mFile.has_parent_path()) std::filesystem::create_directories(mFile.parent_path(), ec);
-    auto temp  = mFile;
-    temp      += ".tmp";
-    {
-        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-        output << root.dump(4);
-        if (!output) {
-            warn("Export presets could not be written to " + temp.string());
-            return false;
-        }
+    if (ec) {
+        warn("Export preset directory could not be created: " + ec.message());
+        return false;
+    }
+    auto const                   bytes = root.dump(4);
+    static std::atomic<uint64_t> counter{};
+    auto const                   token = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::filesystem::path        temp;
+    std::FILE*                   output = nullptr;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        auto const id  = counter.fetch_add(1, std::memory_order_relaxed);
+        temp           = mFile;
+        temp          += ".tmp-" + std::to_string(token) + "-" + std::to_string(id);
+        output         = io::openExclusiveBinaryFile(temp, ec);
+        if (output || ec != std::errc::file_exists) break;
+    }
+    if (!output) {
+        warn("Export presets could not be opened for writing at " + temp.string() + ": " + ec.message());
+        return false;
+    }
+    bool const written = std::fwrite(bytes.data(), 1, bytes.size(), output) == bytes.size();
+    bool const flushed = std::fflush(output) == 0 && !std::ferror(output);
+    bool const closed  = std::fclose(output) == 0;
+    if (!written || !flushed || !closed) {
+        std::filesystem::remove(temp, ec);
+        warn("Export presets could not be written to " + temp.string());
+        return false;
     }
     std::filesystem::rename(temp, mFile, ec);
     if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
         warn("Export presets could not be saved to " + mFile.string() + ": " + ec.message());
-        std::filesystem::remove(temp, ec);
         return false;
     }
     return true;

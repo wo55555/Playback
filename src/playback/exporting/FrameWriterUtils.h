@@ -54,6 +54,64 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
     }
 }
 
+inline void bilinearResampleRows(
+    uint8_t const* source,
+    uint32_t       sourceWidth,
+    uint32_t       sourceHeight,
+    uint32_t       sourceRowPitch,
+    bool           swapRedBlue,
+    uint8_t*       destination,
+    uint32_t       targetWidth,
+    uint32_t       targetHeight,
+    uint32_t       firstRow,
+    uint32_t       lastRow
+) noexcept {
+    uint32_t const redIndex  = swapRedBlue ? 2 : 0;
+    uint32_t const blueIndex = swapRedBlue ? 0 : 2;
+    double const   scaleX    = static_cast<double>(sourceWidth) / targetWidth;
+    double const   scaleY    = static_cast<double>(sourceHeight) / targetHeight;
+    double const   maxX      = static_cast<double>(sourceWidth - 1);
+    double const   maxY      = static_cast<double>(sourceHeight - 1);
+
+    for (uint32_t y = firstRow; y < lastRow; ++y) {
+        double const   sy  = std::clamp((static_cast<double>(y) + 0.5) * scaleY - 0.5, 0.0, maxY);
+        uint32_t const y0  = static_cast<uint32_t>(sy);
+        uint32_t const y1  = std::min(y0 + 1, sourceHeight - 1);
+        double const   fy  = sy - static_cast<double>(y0);
+        double const   iy  = 1.0 - fy;
+        auto const*    r0  = source + static_cast<size_t>(y0) * sourceRowPitch;
+        auto const*    r1  = source + static_cast<size_t>(y1) * sourceRowPitch;
+        auto*          out = destination + static_cast<size_t>(y) * targetWidth * 4;
+
+        for (uint32_t x = 0; x < targetWidth; ++x, out += 4) {
+            double const   sx  = std::clamp((static_cast<double>(x) + 0.5) * scaleX - 0.5, 0.0, maxX);
+            uint32_t const x0  = static_cast<uint32_t>(sx);
+            uint32_t const x1  = std::min(x0 + 1, sourceWidth - 1);
+            double const   fx  = sx - static_cast<double>(x0);
+            double const   ix  = 1.0 - fx;
+            double const   w00 = ix * iy;
+            double const   w10 = fx * iy;
+            double const   w01 = ix * fy;
+            double const   w11 = fx * fy;
+
+            auto const* p00 = r0 + static_cast<size_t>(x0) * 4;
+            auto const* p10 = r0 + static_cast<size_t>(x1) * 4;
+            auto const* p01 = r1 + static_cast<size_t>(x0) * 4;
+            auto const* p11 = r1 + static_cast<size_t>(x1) * 4;
+
+            auto const sample = [&](uint32_t channel) -> uint8_t {
+                double const value = p00[channel] * w00 + p10[channel] * w10
+                                   + p01[channel] * w01 + p11[channel] * w11;
+                return static_cast<uint8_t>(std::clamp(static_cast<int>(value + 0.5), 0, 255));
+            };
+            out[0] = sample(redIndex);
+            out[1] = sample(1);
+            out[2] = sample(blueIndex);
+            out[3] = sample(3);
+        }
+    }
+}
+
 [[nodiscard]] inline bool normalizeFrame(visuals::CapturedFrame& frame, uint32_t targetWidth, uint32_t targetHeight) {
     bool const needsKey = frame.alphaKey.has_value() && !frame.alphaKeyed;
     if (targetWidth == 0 && targetHeight == 0) {
@@ -70,36 +128,78 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
     if (!validateFrame(frame)) return false;
 
     if (needsKey) {
-        // Keying has to see every source sample, so it replaces the plain downsample instead of following it.
-        if (frame.width < targetWidth || frame.height < targetHeight) return false;
-        auto           keyed  = visuals::framePixelBufferPool().acquire(static_cast<size_t>(targetBytes));
         auto const*    pixels = reinterpret_cast<uint8_t const*>(frame.pixels.data());
-        auto* const    target = reinterpret_cast<uint8_t*>(keyed.data());
         bool const     bgra   = frame.pixelFormat == visuals::FramePixelFormat::Bgra8;
         uint32_t const key    = *frame.alphaKey;
-        std::function<void(uint32_t, uint32_t)> const rows = [&](uint32_t firstRow, uint32_t lastRow) {
-            keyDownsampleRows(
-                pixels,
-                frame.width,
-                frame.height,
-                frame.rowPitch,
-                bgra,
-                key,
-                target,
-                targetWidth,
-                targetHeight,
-                firstRow,
-                lastRow
-            );
-        };
-        frameWorkerPool().runRows(targetHeight, rows);
+        auto           output = visuals::framePixelBufferPool().acquire(static_cast<size_t>(targetBytes));
+        auto* const    target = reinterpret_cast<uint8_t*>(output.data());
+
+        if (frame.width < targetWidth || frame.height < targetHeight) {
+            // Key at source resolution first so bit-exact sky samples are removed before bilinear upscaling.
+            uint32_t const sourcePackedPitch = frame.width * 4;
+            size_t const   sourcePackedBytes = static_cast<size_t>(sourcePackedPitch) * frame.height;
+            auto           keyedSource       = visuals::framePixelBufferPool().acquire(sourcePackedBytes);
+            auto* const    keyedPtr          = reinterpret_cast<uint8_t*>(keyedSource.data());
+            std::function<void(uint32_t, uint32_t)> const keyRows = [&](uint32_t firstRow, uint32_t lastRow) {
+                keyDownsampleRows(
+                    pixels,
+                    frame.width,
+                    frame.height,
+                    frame.rowPitch,
+                    bgra,
+                    key,
+                    keyedPtr,
+                    frame.width,
+                    frame.height,
+                    firstRow,
+                    lastRow
+                );
+            };
+            frameWorkerPool().runRows(frame.height, keyRows);
+
+            std::function<void(uint32_t, uint32_t)> const scaleRows = [&](uint32_t firstRow, uint32_t lastRow) {
+                bilinearResampleRows(
+                    keyedPtr,
+                    frame.width,
+                    frame.height,
+                    sourcePackedPitch,
+                    false,
+                    target,
+                    targetWidth,
+                    targetHeight,
+                    firstRow,
+                    lastRow
+                );
+            };
+            frameWorkerPool().runRows(targetHeight, scaleRows);
+            visuals::framePixelBufferPool().release(std::move(keyedSource));
+        } else {
+            // Keying has to see every source sample, so it replaces the plain downsample instead of following it.
+            std::function<void(uint32_t, uint32_t)> const rows = [&](uint32_t firstRow, uint32_t lastRow) {
+                keyDownsampleRows(
+                    pixels,
+                    frame.width,
+                    frame.height,
+                    frame.rowPitch,
+                    bgra,
+                    key,
+                    target,
+                    targetWidth,
+                    targetHeight,
+                    firstRow,
+                    lastRow
+                );
+            };
+            frameWorkerPool().runRows(targetHeight, rows);
+        }
+
         frame.width       = targetWidth;
         frame.height      = targetHeight;
         frame.rowPitch    = static_cast<uint32_t>(targetRowPitch);
         frame.pixelFormat = visuals::FramePixelFormat::Rgba8;
         frame.alphaKeyed  = true;
         visuals::framePixelBufferPool().release(std::move(frame.pixels));
-        frame.pixels = std::move(keyed);
+        frame.pixels = std::move(output);
         return true;
     }
 
@@ -124,7 +224,6 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
     // Present hands back the swap-chain size, rarely an integer multiple of the output.
     bool const boxDownsample =
         !sameSize && !integerDownsample && frame.width >= targetWidth && frame.height >= targetHeight;
-    if (!sameSize && !integerDownsample && !boxDownsample) return false;
 
     auto output = visuals::framePixelBufferPool().acquire(static_cast<size_t>(targetBytes));
     if (integerDownsample) {
@@ -230,7 +329,7 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
             }
         };
         frameWorkerPool().runRows(targetHeight, rows);
-    } else {
+    } else if (sameSize) {
         for (uint32_t y = 0; y < targetHeight; ++y) {
             for (uint32_t x = 0; x < targetWidth; ++x) {
                 auto* out = reinterpret_cast<uint8_t*>(output.data()) + (static_cast<size_t>(y) * targetWidth + x) * 4;
@@ -239,6 +338,23 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
                 }
             }
         }
+    } else {
+        bool const swapRedBlue = frame.pixelFormat == visuals::FramePixelFormat::Bgra8;
+        std::function<void(uint32_t, uint32_t)> const rows = [&](uint32_t firstRow, uint32_t lastRow) {
+            bilinearResampleRows(
+                source,
+                frame.width,
+                frame.height,
+                frame.rowPitch,
+                swapRedBlue,
+                reinterpret_cast<uint8_t*>(output.data()),
+                targetWidth,
+                targetHeight,
+                firstRow,
+                lastRow
+            );
+        };
+        frameWorkerPool().runRows(targetHeight, rows);
     }
 
     frame.width       = targetWidth;

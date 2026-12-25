@@ -1,17 +1,21 @@
 #pragma once
 
+#include "playback/ui/HostUi.h"
+
 #include <filesystem>
-#include <optional>
 
 namespace playback::utils {
 
-// Opens Explorer on `path`: selects it when it is a file, opens it when it is a folder.
+// Opens Explorer / platform file manager on `path`: selects it when it is a file, opens it when it is a folder.
 bool revealInExplorer(std::filesystem::path const& path);
 
-// Modal folder picker. Returns nothing when the user cancels or the dialog cannot be shown.
-[[nodiscard]] std::optional<std::filesystem::path> pickFolder(std::filesystem::path const& initial);
+// Asynchronous folder picker.
+void requestPickFolder(std::filesystem::path const& initial, core::ui::FilePickCallback callback);
 
-// Modal audio file picker. Returns nothing when the user cancels or the dialog cannot be shown.
-[[nodiscard]] std::optional<std::filesystem::path> pickAudioFile(std::filesystem::path const& initial = {});
+// Asynchronous audio file picker.
+void requestPickAudioFile(core::ui::FilePickCallback callback, std::filesystem::path const& initial = {});
+
+// Asynchronous replay archive picker.
+void requestPickReplayFile(core::ui::FilePickCallback callback, std::filesystem::path const& initial = {});
 
 } // namespace playback::utils

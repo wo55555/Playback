@@ -1,0 +1,31 @@
+#pragma once
+
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/platform/windows/game/compat/McSdkCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/Packet.h"
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <utility>
+
+#define WORLD_GUARD()                                                                                                  \
+    if (auto problem = check(c, g, __func__); problem.code != ErrorCode::None) return problem
+
+namespace playback::game::world::internal {
+
+inline constexpr int32_t kFirstCustomDimensionId = 1000;
+
+struct Synthetic {
+    void const* old;
+    explicit Synthetic(void const* p) : old(std::exchange(Context::syntheticPacket, p)) {}
+    ~Synthetic() { Context::syntheticPacket = old; }
+};
+
+std::shared_ptr<::Packet> decode(MinecraftPacketIds id, std::string_view bytes);
+Packet                    encode(::Packet const& packet);
+Status                    dispatch(Context& c, std::shared_ptr<::Packet> packet);
+ActorKey                  keyOf(Actor& a);
+
+} // namespace playback::game::world::internal
