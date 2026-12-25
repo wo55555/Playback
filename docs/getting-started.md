@@ -108,9 +108,9 @@ Playback publishes a single universal Android ARM64 package, `playback-android-0
 3. Launch Minecraft. Once loaded, Playback provides:
    - **Floating launcher pill** — A collapsible, draggable pill overlay to start, pause, or stop recording and jump to the replay browser when not in a menu.
    - **Native Replay Browser** — Browse, import, rename, delete, and launch `.playback` archives directly from the main menu or pill.
-   - **Touch-first compact workspace** — Safe-area-aware top bar, draggable three-detent bottom timeline sheet (with collapsed mini-scrubber), slide-over inspector drawer with horizontal tabs (**Properties**, **World**, **Settings**), and quick-action rail.
+   - **Touch-first compact workspace** — Safe-area-aware top bar, draggable three-detent bottom timeline sheet (with collapsed mini-scrubber), slide-over inspector drawer with horizontal tabs (**Properties**, **World**, **Export**, **Settings**), and quick-action rail.
    - **Touch camera controls** — Drag on the viewport to look, use the **Fly** button in the top bar for native movement controls, or enable the built-in virtual camera joystick and third-person **Orbit Camera** pad in **Settings**.
-   - **Back-button dismissal** — Pressing Android's system Back button dismisses open menus, popups, and drawers step-by-step before exiting.
+   - **Back-button dismissal** — Pressing Android's system Back button closes open overlays and clears the selection first; double-tapping Back within 2.0 s exits the replay and returns directly to the main menu with the replay browser reopened.
 
 > [!NOTE]
 > Android supports in-process offline video and audio export alongside recording, replay playback, and touch-first camera/timeline editing.
@@ -134,7 +134,7 @@ record stop
 1. Return to the main menu and select **Playback** (or open the browser from the Android floating pill).
 2. Choose a `.playback` or compatible `.zip` replay in the browser.
 3. Wait for the isolated replay world and initial chunks to load.
-4. Use the timeline to play, pause, seek, change speed, or jump to either end. Use **File > Exit Replay** (or **Exit** in the compact bar) to leave.
+4. Use the timeline to play, pause, seek, change speed, or jump to either end. Use **File > Exit Replay** (or **Exit** in the compact bar) to leave; exiting returns directly to the main menu (`start_screen`, bypassing both the legacy play menu and the OreUI worlds list) and automatically reopens the replay browser.
 
 ## Camera Editing
 
@@ -170,27 +170,34 @@ The inspector's **World** page controls what is rendered in both preview and exp
 | `Ctrl+Left` / `Ctrl+Right`      | Seek 1 tick                     |
 | `Up` / `Down`                   | Next / previous edit point      |
 | `J` / `L`                       | Slower / faster playback        |
-| `-` / `=`                       | Zoom timeline out / in          |
-| `Alt+Wheel`                     | Zoom timeline around the cursor |
-| `\`                             | Zoom timeline to fit            |
-| `K`                             | Add a camera keyframe           |
-| `Ctrl+Shift+N`                  | Add a camera track              |
-| `1` / `2` / `3`                 | Switch to camera 1 / 2 / 3      |
-| `I` / `O`                       | Mark the export in / out point  |
-| `Delete` / `Backspace`          | Delete the selected item        |
-| `Ctrl+Z` / `Ctrl+Y`             | Undo / redo                     |
-| `Ctrl+S`                        | Save the project                |
-| `Ctrl+E`                        | Open the Export inspector page  |
-| `Ctrl+Shift+F`                  | Maximize / restore the viewport |
-| `Ctrl+Shift+-` / `Ctrl+Shift+=` | Smaller / larger interface      |
-| `Ctrl+Shift+0`                  | Reset the interface scale       |
-| `Esc` (hold 0.8 s)              | Exit the replay and save        |
+| `-` / `=`                       | Zoom timeline out / in                     |
+| `Ctrl+Wheel` / Horizontal wheel | Pan timeline horizontally                  |
+| `Alt+Wheel`                     | Zoom timeline around the cursor            |
+| `Shift+Wheel`                   | Adjust track height uniformly (0.65x–2.25x)|
+| `\`                             | Zoom timeline to fit                       |
+| `K`                             | Add a camera keyframe                      |
+| `Ctrl+Shift+N`                  | Add a camera track                         |
+| `1` / `2` / `3`                 | Switch to camera 1 / 2 / 3                 |
+| `I` / `O`                       | Mark the export in / out point             |
+| `Delete` / `Backspace`          | Delete the selected item                   |
+| `Ctrl+Z` / `Ctrl+Y`             | Undo / redo                                |
+| `Ctrl+S`                        | Save the project                           |
+| `Ctrl+E`                        | Open the Export inspector page             |
+| `Ctrl+Shift+F`                  | Maximize / restore the viewport            |
+| `Ctrl+-` / `Ctrl+=`             | Smaller / larger interface (with toast)    |
+| `Ctrl+0`                        | Reset the interface scale (with toast)     |
+| `Esc` (tap)                     | Close overlay / open native pause menu     |
+| `Esc` (hold 0.8 s)              | Exit the replay and save                   |
 
-Keyboard input belongs to the editor while it is open. Hold the left mouse button over the game viewport to drive the observer camera; shortcuts pause while it is held.
+Keyboard input belongs to the editor while it is open. Hold the left mouse button over the game viewport to drive the observer camera; shortcuts pause while it is held. Bare `Wheel` over the timeline scrolls tracks vertically.
+
+In **Settings**, a continuous UI scale slider (`0.75`–`2.50`, `5%` step) adjusts the interface size directly, while the `Auto` tier is capped at **Large** (`1.5x`) on desktop. `Ctrl+Shift+-` / `Ctrl+Shift+=` / `Ctrl+Shift+0` and numpad equivalents also work for zooming with toast feedback.
+
+A single `Esc` press closes open popups, modals, drawers, or a maximized viewport; otherwise, on desktop it opens the native pause menu immediately (even if keyframes are selected or camera input is captured). During active video export, `Esc` never opens the pause menu. Hold `Esc` (`0.8 s`) on desktop to exit the replay editor and return directly to the main menu (`start_screen`) with the replay browser reopened.
 
 ## Experimental Video Export
 
-The options below describe Windows export. Available encoders vary by platform and device.
+The export options below apply across Windows and Android; available encoders and container backends vary by platform and device.
 
 Open the inspector's **Export** tab (or press `Ctrl+E`, choose **File > Export...**, or trigger a clip/scene export action). Settings live directly in the inspector **Export** page, and the progress view supports **Pause** / **Resume** and **Cancel Export**:
 

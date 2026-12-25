@@ -7,15 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Interpolated camera movement now stays smooth across ticks and playback speed changes in replay previews.
-- On Android, the recording player’s first-person view now hides the followed entity and restores the native hotbar and, when player attributes were recorded, the survival HUD.
-
-## [0.5.0] - 2026-12-19
+## [0.5.0] - 2026-12-25
 
 ### Added
 
+- Added `26.10.14` SDK support.
+- Enabled chat commands in replays and added hide/show visibility commands, perspective policies, `F1` UI hide, unlocked gamemode switching, and persistent block overrides with packet suppression.
+- Added a continuous UI scale factor slider (`0.75`–`2.50`, `5%` step) in Settings, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom shortcuts (alongside `Ctrl+Shift+` and numpad equivalents) with toast feedback, and `Shift+Wheel` uniform timeline track height adjustment (`0.65x`–`2.25x`).
 - One experimental Android ARM64 package brings desktop replay editing and export to mobile. A movable, collapsible button opens the replay browser and editor over the live world, and Back closes one panel at a time.
 - The touch editor includes an adaptive toolbar, a three-position timeline with a compact scrubber, a free-camera joystick, an orbit pad, drag-to-look controls, quick actions, and a tabbed inspector.
 - On Android, you can adjust camera roll, fog, and frame alpha and show or hide the first-person hand.
@@ -30,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Replaced the main-menu replay button icon with a crisp `128×128` camera emblem (`18×18` button inset).
+- Refined keyframe markers, unified the bottom timeline range bar, snapped idle pane dividers to single-pixel hairlines, and collapsed the Export coverage indicator into a compact single-line badge when the range is fully covered.
+- Capped the `Auto` UI scale tier at `Large` (`1.5x`) on desktop and aligned timeline wheel controls (`Wheel` vertical scroll, `Ctrl+Wheel` / horizontal wheel pan, `Alt+Wheel` anchored zoom, `Shift+Wheel` track height).
+- Single-press `Esc` now opens the native `openPauseMenu` directly on desktop (bypassing `PostMessageW`) even when keyframes are selected or camera input is captured, while staying suppressed during active video export; holding `Esc` (`0.8 s`) on desktop or double-tapping Back (`2.0 s`) on Android exits the replay.
+- Exiting a replay on both Windows and Android now returns directly to `start_screen` (dismissing both legacy `play_screen` and the OreUI worlds list) and automatically reopens the replay browser.
+- Improved replay performance with visibility fast paths, atomic UI/perspective state mirroring, cached DPI, skipped idle session queries, uncapped interactive seek draining, and collapsed streamer mutex locks.
 - The main menu now has a square replay button beside the other controls, which keep their original size and centered alignment.
 - The compact Android preview no longer goes fullscreen. A Hold button in the upper left pins the raised bottom two-row zoomable timeline clear of the first-person hotbar, moving the directional controls or free camera hides the dock after a short delay, opening the multi-track drawer or modal sheets hides native touch controls, and the tick input bar sits directly above a numeric soft keyboard.
 - Export dialogs, the transport bar, and the multi-track header now size their labels to the current language on both desktop and Android, so Chinese and English text stay fully visible.
@@ -41,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Interpolated camera movement now stays smooth across ticks and playback speed changes in replay previews.
+- On Android, the recording player’s first-person view now hides the followed entity and restores the native hotbar and, when player attributes were recorded, the survival HUD.
+- Guarded replay world deletion against active server teardown (fixing a `0xDEADC0DE` crash) and deleted temporary worlds immediately while syncing the level list cache.
+- Retried `Busy` subchunk applies with timeout logging instead of aborting replays on both Windows and Android.
 - Seeking, pausing, and freeze tracks now keep the world on the mapped tick, including across dimension changes, and a failed replay world stops instead of continuing in a broken session.
 - The compact timeline stays visible when the free camera jumps, the Android preview no longer covers the live world with a viewport matte, and the editor scale follows the game interface scale.
 - Replay worlds now open paused at tick zero and stay on the initial snapshot until playback is resumed.

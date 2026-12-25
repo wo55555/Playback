@@ -61,6 +61,8 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ## 运行展示
 
+### Windows x64
+
 <p align="center">
   <strong>主菜单入口</strong><br>
   <img src="docs/images/showcase/zh-cn/main-menu.webp" alt="Minecraft 主菜单中的 Playback 入口" width="900">
@@ -81,31 +83,40 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
   <img src="docs/images/showcase/zh-cn/timeline-editor.webp" alt="Playback 游戏内时间线编辑器" width="900">
 </p>
 
+### Android ARM64（实验性）
+
+<p align="center">
+  <strong>触控回放浏览器</strong><br>
+  <img src="docs/images/showcase/android/zh-cn/replay-browser.webp" alt="Playback Android 回放浏览器" width="900">
+</p>
+
+<p align="center">
+  <strong>触控优先时间线编辑器</strong><br>
+  <img src="docs/images/showcase/android/zh-cn/timeline-editor.webp" alt="Playback Android 时间线编辑器" width="900">
+</p>
+
+<p align="center">
+  <strong>导出页</strong><br>
+  <img src="docs/images/showcase/android/zh-cn/export-page.webp" alt="Playback Android 视频导出页" width="900">
+</p>
+
 > [!NOTE]
 > 目前的 UI 仍在积极开发中，当前 UI 界面不代表最终效果。
 
 ## Minecraft 基岩版回放与相机功能
 
-- **游戏录制** — 捕获已加载区块、方块实体、实体移动、玩家状态、时间和经过筛选的客户端安全数据包。
-- **多人服务器区块兼容** — 保留本地世界的区块处理方式，并针对采用其他区块传输方式的服务器，在客户端完成解码后录制可移植的回放数据。
-- **低开销写入** — 异步写入回放快照和时间线数据，减少录制过程中的卡顿。
-- **便携归档** — 将录制结果导出为便于保存和分享的回放文件。
-- **隔离回放** — 通过原生主菜单回放浏览器，在独立的本地回放世界中打开录制内容。
-- **回放浏览器** — 支持搜索、导入、筛选、排序、重命名、删除和打开回放，并提供平铺与列表视图。
-- **回放缩略图** — 在游戏未打开菜单时尝试为录制内容捕获预览图。
-- **时间线控制** — 支持播放、暂停、跳转、倍速调整和快速定位。
-- **时间线编辑器** — 提供可缩放轨道、可调整面板、相机/序列/实体片段编辑，以及撤销与重做；工程随回放数据保存，重新打开时自动恢复。
-- **服务器自定义方块与维度** — 注册从服务器录制的方块类型，并按名称解析自定义维度，让模组服务器的世界以自身的几何、材质和维度布局回放。
-- **电影相机关键帧** — 记录位置、偏航、俯仰、滚转和 FOV，并支持平滑、线性、缓入缓出、保持、Hermite 与三次贝塞尔插值。
-- **维度感知相机路径** — 每次维度变化都会切断相机轨道，预览和导出不会在不同世界之间错误插值。
-- **第一人称跟随** — 以录制者、其他玩家或任意实体的视角观看回放，并还原录制时的 HUD、手持地图、视角摇晃以及传送门和睡觉效果。
-- **世界可见性与天空控制** — 在检查器的“世界”页按实体单独隐藏/显示、按类别与粒子过滤渲染，在原版渲染器下启用纯色天空与透明背景导出，并支持预览构图辅助线（三分线、中心十字、安全框）。
-- **预览控制** — 选择显示的 HUD 元素与玩家/生物名称标签，调整预览音量、静音和暂停时静音，不影响导出音频；第一人称跟随录制者时可预览已录制的容器与服务器表单。
-- **扩展视频导出（Windows）** — 检查器“导出”页支持内置与自定义预设、暂停/继续、MP4/MKV/MOV/WebM/GIF/PNG 序列、H.264/H.265/AV1/VP9/ProRes（在受支持的 GPU 上自动调用硬件编码）、可选单声道/立体声 AAC、Opus 或 FLAC 音频（或附属 WAV）、SSAA、预热帧、每帧额外渲染次数，并在 Windows 上内置 FFmpeg 8.1.2。
-- **D3D11 与 D3D12 采集（Windows）** — 支持两种原生渲染后端；D3D12 支持 1x/2x/4x SSAA，D3D11 使用 1x。
-- **实验性 Android ARM64 与触控工作区** — 单个通用 `.levipack` 通过运行时符号适配支持 Minecraft 基岩版 `1.26.1x`–`1.26.6x`；配备适配安全区顶栏的触控紧凑编辑器外壳、可折叠悬浮启动胶囊、三段可拖拽时间轴抽屉，以及虚拟相机摇杆与旋转触控板。
-- **双语界面** — 为命令、原生回放界面和资源包主菜单按钮提供英文及简体中文本地化。
-- **第三方模组 SDK** — 提供带版本控制且零依赖的 V1 C ABI 与配套纯头文件 C++20 [playback-sdk](https://github.com/wo55555/playback-sdk)，帮助客户端模组无缝适配 HUD、相机、时间轴时钟以及纯客户端自定义状态与事件的录制回放。
+- **录制与归档** — 异步捕获区块（含多人传输模式）、实体、方块实体、玩家状态、时间与缩略图，输出便携回放文件。
+- **自定义方块与维度** — 注册服务器自定义方块并按名称解析自定义维度，还原模组世界。
+- **回放浏览器与回放** — 在主菜单浏览器（平铺/列表、搜索、导入、筛选、排序、重命名、删除）中打开隔离本地回放世界。
+- **时间线编辑器** — 支持播放/暂停/跳转/倍速、可缩放轨道、可调面板、相机/序列/实体片段编辑、撤销/重做与工程持久化。
+- **电影相机关键帧** — 记录位置、偏航、俯仰、滚转与 FOV，支持平滑、线性、缓入缓出、保持、Hermite 与三次贝塞尔插值，并在维度变化处自动切断。
+- **第一人称跟随** — 以录制者、玩家或实体视角还原 HUD、手持地图、视角摇晃及传送门/睡觉效果（跟随录制者时可预览容器与表单）。
+- **世界与渲染过滤** — 支持按实体显隐、类别与粒子过滤、构图辅助线，以及原版渲染器纯色天空/透明背景导出。
+- **预览控制** — 独立控制 HUD、名称标签、预览音量、静音与暂停静音，不影响导出音频。
+- **视频导出（Windows 与 Android）** — 内置进程内 FFmpeg 8.1.2（Android 集成 `x264`、`libvpx`、`MediaCodec`；Windows 支持硬件编码），提供预设、暂停/继续、MP4/MKV/MOV/WebM/GIF/PNG 序列、H.264/H.265/AV1/VP9/ProRes、AAC/Opus/FLAC 或附属 WAV、自定义分辨率、预热帧与额外渲染。
+- **Windows D3D 采集** — 支持原生 D3D12（1x/2x/4x SSAA）与 D3D11（1x）。
+- **Android ARM64（实验性）** — 通用 `.levipack`（运行时符号适配 `1.26.1x`–`1.26.6x`），配备触控优先界面、安全区顶栏、悬浮胶囊、可拖拽时间轴抽屉及虚拟摇杆/旋转触控板。
+- **双语与模组 SDK** — 英文/简体中文界面，并提供零依赖 V1 C ABI 与纯头文件 C++20 [playback-sdk](https://github.com/wo55555/playback-sdk)。
 
 ## 本版更新
 
@@ -196,7 +207,7 @@ Playback 是面向 Windows x64（LeviLamina）与实验性 Android ARM64（PreLo
 
 ### Playback 可以将回放导出为视频吗？
 
-可以，两个平台均支持实验性视频导出。Windows 版的“导出”页支持 MP4、MKV、MOV、WebM、GIF 与 PNG 序列，视频编码支持 H.264、H.265、AV1、VP9 与 ProRes（支持时可启用 NVIDIA、AMD、Intel 或 Media Foundation 硬件编码），音频可选单声道或立体声的 AAC、Opus 或 FLAC（GIF 与 PNG 序列使用附属 `.audio.wav`）。在原版渲染器下支持通过 PNG 序列、ProRes 4444（MOV/MKV）或 VP9（WebM）保留透明背景。预览音量和静音不影响导出。
+可以，两个平台均通过内置的进程内 FFmpeg 8.1.2 支持实验性离线视频导出。“导出”页支持 MP4、MKV、MOV、WebM、GIF 与 PNG 序列，视频编码支持 H.264、H.265、AV1、VP9 与 ProRes（依平台与容器支持情况而定；Windows 支持 NVIDIA、AMD、Intel 或 Media Foundation 硬件编码，Android 静态链接 `x264`、`libvpx` 与 `MediaCodec`），音频可选单声道或立体声的 AAC、Opus 或 FLAC（GIF 与 PNG 序列使用附属 `.audio.wav`），并支持自定义分辨率与 SSAA。在原版渲染器下支持通过 PNG 序列、ProRes 4444（MOV/MKV）或 VP9（WebM）保留透明背景。预览音量和静音不影响导出。
 
 ### 相机关键帧会跨维度插值吗？
 

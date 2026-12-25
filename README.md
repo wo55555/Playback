@@ -61,6 +61,8 @@ See the [installation and usage guide](docs/getting-started.md) for screenshots,
 
 ## Showcase
 
+### Windows x64
+
 <p align="center">
   <strong>Main menu integration</strong><br>
   <img src="docs/images/showcase/en/main-menu.webp" alt="Playback entry on the Minecraft main menu" width="900">
@@ -81,31 +83,40 @@ See the [installation and usage guide](docs/getting-started.md) for screenshots,
   <img src="docs/images/showcase/en/timeline-editor.webp" alt="Playback in-game timeline editor" width="900">
 </p>
 
+### Android ARM64 (Experimental)
+
+<p align="center">
+  <strong>Touch replay browser</strong><br>
+  <img src="docs/images/showcase/android/en/replay-browser.webp" alt="Playback Android replay browser" width="900">
+</p>
+
+<p align="center">
+  <strong>Touch-first timeline editor</strong><br>
+  <img src="docs/images/showcase/android/en/timeline-editor.webp" alt="Playback Android timeline editor" width="900">
+</p>
+
+<p align="center">
+  <strong>Export page</strong><br>
+  <img src="docs/images/showcase/android/en/export-page.webp" alt="Playback Android video export page" width="900">
+</p>
+
 > [!NOTE]
 > The UI is still under active development, and the current interface does not represent the final design.
 
 ## Minecraft Bedrock Replay and Camera Features
 
-- **Session capture** — Records loaded chunks, block actors, entity movement, player state, time, and selected client-safe game packets.
-- **Multiplayer chunk compatibility** — Preserves local-world chunk handling while capturing portable replay data after client decoding on servers that use alternate chunk transport modes.
-- **Low-impact recording** — Writes replay snapshots and timeline data asynchronously to reduce recording stalls.
-- **Portable archives** — Exports recordings as replay files that are easy to store and share.
-- **Isolated playback** — Opens recordings from a native main-menu browser in a dedicated local replay world.
-- **Replay browser** — Searches, imports, filters, sorts, renames, deletes, and opens replay files, with grid and list views.
-- **Replay thumbnails** — Captures a preview image during recording when the game is in a menu-free state.
-- **Timeline controls** — Supports play, pause, seek, speed control, and quick navigation during replay.
-- **Timeline editor** — Provides zoomable tracks, resizable panels, camera/sequence/entity-segment editing, and undo/redo, with projects saved next to the replay data and restored on reopen.
-- **Server custom blocks and dimensions** — Registers block types recorded from the server and resolves custom dimensions by name, so modded worlds replay with their own geometry, materials, and dimension layout.
-- **Cinematic camera keyframes** — Captures position, yaw, pitch, roll, and FOV with Smooth, Linear, Ease, Hold, Hermite, and Cubic Bezier interpolation.
-- **Dimension-aware camera paths** — Splits camera tracks at every dimension change so preview and export never interpolate through unrelated worlds.
-- **First-person follow** — Views the replay through the recorder, another player, or any entity, with the recorded HUD, held maps, view bobbing, and portal and sleep effects.
-- **World visibility & sky controls** — Provides a World inspector page with per-entity hide/show, category and particle render filters, solid-color sky / transparent-background export on the vanilla renderer, and preview composition guides (rule of thirds, center cross, safe frame).
-- **Preview controls** — Choose visible HUD elements, Player and Mob Name Tags, and adjust preview volume, mute, and silence while paused without changing exported audio. Recorded containers and server forms are previewed when following the recorder in first person.
-- **Expanded video export (Windows)** — Inspector Export page with built-in and custom presets, pause/resume, MP4/MKV/MOV/WebM/GIF/PNG sequences, H.264/H.265/AV1/VP9/ProRes (with GPU hardware encoding where supported), optional mono/stereo AAC, Opus, or FLAC audio (or sidecar WAV), SSAA, warm-up frames, extra renders, and bundled FFmpeg 8.1.2.
-- **D3D11 and D3D12 capture (Windows)** — Supports the native renderer on both backends; D3D12 supports 1x/2x/4x SSAA and D3D11 uses 1x.
-- **Experimental Android ARM64 & touch workspace** — Single universal `.levipack` supporting Minecraft Bedrock `1.26.1x`–`1.26.6x` via runtime symbol adaptation, touch-first compact editor shell with safe-area bars, collapsible floating launcher pill, draggable timeline sheet, and virtual camera joystick/orbit pad.
-- **Bilingual UI** — Localizes commands, the native replay UI, and the resource-pack main-menu button in English and Simplified Chinese.
-- **Third-party mod SDK** — Exposes a versioned, zero-dependency V1 C ABI and the companion header-only C++20 [playback-sdk](https://github.com/wo55555/playback-sdk) so client mods can adapt HUDs, cameras, clocks, and custom client-only state or events to replay and export.
+- **Recording & archives** — Captures chunks (including multiplayer transport modes), entities, block actors, player state, time, and thumbnails asynchronously into portable replay files.
+- **Custom blocks & dimensions** — Registers server-recorded custom blocks and resolves custom dimensions by name for modded worlds.
+- **Replay browser & playback** — Opens replays in an isolated local world via a main-menu browser (grid/list, search, import, filter, sort, rename, delete).
+- **Timeline editor** — Play/pause/seek/speed, zoomable tracks, resizable panels, camera/sequence/entity editing, undo/redo, and persistent project files.
+- **Camera keyframes** — Position, yaw, pitch, roll, and FOV with Smooth, Linear, Ease, Hold, Hermite, and Cubic Bezier curves, split cleanly at dimension changes.
+- **First-person follow** — Views through the recorder, players, or entities with HUD, maps, view bobbing, portal/sleep effects, plus recorded containers and forms (recorder only).
+- **World & render filters** — Per-entity hide/show, category and particle filters, composition guides, and vanilla solid-color sky / transparent-background export.
+- **Preview controls** — Independent HUD, name-tag, volume, mute, and pause-silence toggles that leave exported audio untouched.
+- **Video export (Windows & Android)** — Bundled in-process FFmpeg 8.1.2 (`x264`, `libvpx`, `MediaCodec` on Android; HW encoding on Windows) with presets, pause/resume, MP4/MKV/MOV/WebM/GIF/PNG sequences, H.264/H.265/AV1/VP9/ProRes, AAC/Opus/FLAC or sidecar WAV, custom resolution, warm-up frames, and extra renders.
+- **Windows D3D capture** — Supports native D3D12 (1x/2x/4x SSAA) and D3D11 (1x).
+- **Android ARM64 (experimental)** — Universal `.levipack` (`1.26.1x`–`1.26.6x` runtime symbol adaptation) with touch-first UI, safe-area bars, floating pill, draggable timeline sheet, and virtual joystick/orbit pad.
+- **Bilingual & mod SDK** — English/Simplified Chinese UI plus a zero-dependency V1 C ABI and header-only C++20 [playback-sdk](https://github.com/wo55555/playback-sdk).
 
 ## Latest Changes
 
@@ -196,7 +207,7 @@ Yes. Playback is client-only and can record the chunks, entities, and selected p
 
 ### Can Playback export a replay to video?
 
-Yes. Both platforms support experimental offline export. On Windows, the Export page supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with H.264, H.265, AV1, VP9, or ProRes video (using NVIDIA, AMD, Intel, or Media Foundation hardware encoders when supported) and optional mono or stereo AAC, Opus, or FLAC audio (or a sidecar `.audio.wav` for GIF and PNG sequences). Transparent backgrounds are supported on the vanilla renderer via PNG sequences, ProRes 4444 (MOV/MKV), or VP9 (WebM). Preview volume and mute do not affect exports.
+Yes. Both platforms support experimental offline export using bundled in-process FFmpeg 8.1.2. The Export page supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with H.264, H.265, AV1, VP9, or ProRes video (where supported by the platform/container; NVIDIA, AMD, Intel, or Media Foundation hardware encoders on Windows, and statically linked `x264`, `libvpx`, and `MediaCodec` on Android), optional mono or stereo AAC, Opus, or FLAC audio (or a sidecar `.audio.wav` for GIF and PNG sequences), custom resolutions, and SSAA. Transparent backgrounds are supported on the vanilla renderer via PNG sequences, ProRes 4444 (MOV/MKV), or VP9 (WebM). Preview volume and mute do not affect exports.
 
 ### Do camera keyframes interpolate across dimensions?
 
