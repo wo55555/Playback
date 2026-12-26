@@ -675,6 +675,48 @@ TEST(ReplayCameraControllerTest, AdjustsFreeCameraAndThirdPersonOrbit) {
     EXPECT_NEAR(cam.thirdPersonOrbitSnapshot().yaw, 0.0f, 0.01f);
 }
 
+TEST(ReplayCameraControllerTest, FreeCameraRollSanitizesWrapsCapturesAndResets) {
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    float const inf = std::numeric_limits<float>::infinity();
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(190.0f), -170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(-190.0f), 170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(nan, 15.0f), 15.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(inf, 190.0f), -170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(nan, nan), 0.0f);
+    EXPECT_FALSE(std::signbit(core::camera::sanitizeCameraRoll(-0.0f)));
+
+    ReplayCameraController cam;
+    cam.seedFreeCamera(10.0f, 75.0f, -5.0f, 0.0f, 0.0f, 70.0f);
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 150.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 150.0f);
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 40.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, -170.0f);
+    cam.adjustFreeCamera(1.0f, 0.0f, 0.0f, 12.0f, -4.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, -170.0f);
+
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, {}).roll, -170.0f);
+    cam.setFullscreenNativeControl(true, true);
+    LivePose const live{10.0f, 75.0f, -5.0f, 12.0f, -4.0f, 70.0f, true};
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, live).roll, -170.0f);
+    EXPECT_FLOAT_EQ(cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live).roll, -170.0f);
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 25.0f, true);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+    EXPECT_FALSE(std::signbit(cam.freeCamera().roll));
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 30.0f);
+    ASSERT_FLOAT_EQ(cam.freeCamera().roll, 30.0f);
+    cam.reset();
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 22.0f);
+    cam.setFollowThirdPerson(true);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(false);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, {}).roll, 0.0f);
+}
+
 TEST(ReplayCameraControllerTest, FollowExitAndTeleportClearThirdPersonAndOrbit) {
     for (bool teleport : {false, true}) {
         ReplayCameraController cam;

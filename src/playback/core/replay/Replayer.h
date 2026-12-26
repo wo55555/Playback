@@ -161,7 +161,15 @@ public:
     [[nodiscard]] bool                              isFollowThirdPerson() const noexcept;
     void                                            setFollowThirdPerson(bool thirdPerson);
     void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance);
-    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch);
+    void adjustFreeCamera(
+        float forward,
+        float right,
+        float up,
+        float deltaYaw,
+        float deltaPitch,
+        float deltaRoll = 0.0f,
+        bool  resetRoll = false
+    );
     void resetThirdPersonOrbit();
     void requestParkObserver(keyframe::CameraRenderState const& pose);
     void requestTeleportToRecordedPlayer();

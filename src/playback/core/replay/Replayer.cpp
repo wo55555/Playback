@@ -1687,7 +1687,7 @@ std::optional<CapturedCameraPose> Replayer::captureClientCamera() const {
     if (!mActive.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mMutex);
     auto const      pose = mCamera.freeCamera();
-    return CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, 0.0f, pose.fov};
+    return CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
 }
 
 OrbitCameraSnapshot Replayer::thirdPersonOrbitSnapshot() const {
@@ -1758,9 +1758,17 @@ void Replayer::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float de
     mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance, followedAnchor);
 }
 
-void Replayer::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
+void Replayer::adjustFreeCamera(
+    float forward,
+    float right,
+    float up,
+    float deltaYaw,
+    float deltaPitch,
+    float deltaRoll,
+    bool  resetRoll
+) {
     std::lock_guard lock(mMutex);
-    mCamera.adjustFreeCamera(forward, right, up, deltaYaw, deltaPitch);
+    mCamera.adjustFreeCamera(forward, right, up, deltaYaw, deltaPitch, deltaRoll, resetRoll);
 }
 
 void Replayer::resetThirdPersonOrbit() {

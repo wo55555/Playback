@@ -328,6 +328,12 @@ struct FreeCameraPose {
     return wrapped;
 }
 
+[[nodiscard]] inline float sanitizeCameraRoll(float roll, float fallback = 0.0f) noexcept {
+    float const safe    = std::isfinite(roll) ? roll : (std::isfinite(fallback) ? fallback : 0.0f);
+    float const wrapped = wrapDegrees180(safe);
+    return wrapped == 0.0f ? 0.0f : wrapped;
+}
+
 [[nodiscard]] inline FreeCameraPose applyFreeCameraStep(
     FreeCameraPose pose,
     float          forward,

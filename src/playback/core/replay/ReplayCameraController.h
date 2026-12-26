@@ -35,6 +35,7 @@ public:
         float yaw{0.0f};
         float pitch{0.0f};
         float fov{70.0f};
+        float roll{0.0f};
     };
 
     struct FrameCameraOutput {
@@ -45,6 +46,7 @@ public:
         float yaw{0.0f};
         float pitch{0.0f};
         float fov{70.0f};
+        float roll{0.0f};
         bool  clearOverride{false};
         bool  preserveLiveUserInput{false};
         bool  setThirdPerson{false};
@@ -88,7 +90,15 @@ public:
                                         ) noexcept;
     void resetThirdPersonOrbit() noexcept;
 
-    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
+    void adjustFreeCamera(
+        float forward,
+        float right,
+        float up,
+        float deltaYaw,
+        float deltaPitch,
+        float deltaRoll = 0.0f,
+        bool  resetRoll = false
+    ) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
     void confirmOverrideCleared() noexcept;
     [[nodiscard]] bool hasActiveOverride() const noexcept { return mWasApplyingOverride; }
