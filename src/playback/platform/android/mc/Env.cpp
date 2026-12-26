@@ -131,9 +131,11 @@ bool AndroidGameRuntime::passesWorldWriteGuardOnGameThread(EnvironmentGuard cons
 
     if (guard.world.sessionId && game::currentGuard(game::activeContext()) != guard.world) return false;
     std::lock_guard lock(mDimensionMutex);
-    return (guard.expectedLevelId.empty() || mObservedLevelId.empty() || mObservedLevelId == guard.expectedLevelId)
-        && (guard.expectedWorldName.empty() || mObservedWorldName.empty()
-            || mObservedWorldName == guard.expectedWorldName);
+    if (!guard.expectedLevelId.empty()) {
+        return mObservedLevelId.empty() || mObservedLevelId == guard.expectedLevelId;
+    }
+    return guard.expectedWorldName.empty() || mObservedWorldName.empty()
+        || mObservedWorldName == guard.expectedWorldName;
 }
 
 void AndroidGameRuntime::applyWorldTimeAsync(

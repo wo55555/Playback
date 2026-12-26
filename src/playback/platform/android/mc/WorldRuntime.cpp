@@ -749,6 +749,10 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
             mWorldSessionId.store(0, std::memory_order_release);
             mObservedLevelId.clear();
             mObservedWorldName.clear();
+            mLocalGameType.store(-1, std::memory_order_release);
+            setLevelDefaultGameType(-1);
+            mPauseScreenSeen.store(false, std::memory_order_release);
+            mPauseControlsBound.store(false, std::memory_order_release);
         }
         mClientLevel.store(nullptr, std::memory_order_release);
         game::publishLevel(mClientLevel.load(), mClientNetworkHandler.load(), worldSessionId());

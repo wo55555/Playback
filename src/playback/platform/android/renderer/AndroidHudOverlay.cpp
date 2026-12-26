@@ -46,6 +46,7 @@ struct HudFrame {
     game::WorldGuard guard{};
     bool inWorld{}, showPill{}, canEdit{};
     bool screenPreview{}, dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
+    bool suppressEditorDraw{};
     std::string banner;
 };
 
@@ -471,7 +472,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         if (action == Action::Browser) {
             binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
         } else if (session.inWorld) {
-            if (action == Action::Editor && replayer && !recorder.isActive()) {
+            if (action == Action::Editor && replayer && !recorder.isActive() && replay) {
                 binding->editorContext.submit({.type = state::EditorActionType::CloseReplayBrowser});
                 replayer->enterLiveSession();
                 break;
@@ -508,7 +509,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     // Only the game thread reads the live presentation and recording dialog state.
     frame.screenPreview = context.presentationGuard == session.guard && context.presentation.visibility.screenPreview;
     frame.dialogVisible = binding->recordingVm.isDialogVisible();
-    frame.canEdit = replayer && !recorder.isActive();
+    frame.canEdit = replayer && !recorder.isActive() && replay;
     if (replayer) frame.banner = replayer->replayWorldStatusBanner();
     else if (simulation.isolated && !simulation.joined)
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
@@ -549,6 +550,8 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .nonSpectatorMode    = nonSpectatorMode,
     });
     frame.consumeAllInput = decision.consumeAllInput;
+    frame.suppressEditorDraw =
+        decision.nativeMenuYield || decision.editorUiHiddenYield || decision.nonSpectatorYield;
     frame.showEditorUiRecovery =
         decision.editorUiHiddenYield && !decision.nonSpectatorYield && !nativeMenuOpen && !exportingNow;
     bool const editorConsumesEscape =
@@ -631,6 +634,11 @@ bool suppressOverlayForGameScreen() {
     if (published.guard.sessionId != sessionId) return true;
     if (published.dialogVisible) return false;
     return !(published.screenPreview && (flags & AndroidGameRuntime::kTopScreenFlagReplayPoppable) != 0);
+}
+
+bool suppressEditorOverlayForPolicy() {
+    std::lock_guard lock(hudMutex);
+    return published.suppressEditorDraw;
 }
 
 void drawHudOverlay(int width, int height, float scale) {

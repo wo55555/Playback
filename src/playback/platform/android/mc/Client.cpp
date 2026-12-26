@@ -2064,8 +2064,8 @@ bool AndroidGameRuntime::shutdown() {
             mClientInstance.store(nullptr, std::memory_order_release);
             game::activeContext().clientInstance.store(nullptr);
             mLocalDimensionId.store(-1, std::memory_order_release);
-            mLocalGameType.store(0, std::memory_order_release);
-            setLevelDefaultGameType(0);
+            mLocalGameType.store(-1, std::memory_order_release);
+            setLevelDefaultGameType(-1);
             setReplayDefaultGameType(0);
             mLocalDimensionReadLatch.reset();
             mLoggedDimensionId.store(false, std::memory_order_release);

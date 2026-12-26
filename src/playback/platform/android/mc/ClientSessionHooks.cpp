@@ -539,7 +539,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         std::lock_guard lock(mTickDedupMutex);
         if (mStopping.load(std::memory_order_acquire)) return ret;
         if (active && (!wasActive || worldSessionId() == 0)) {
-            setLevelDefaultGameType(0);
+            setLevelDefaultGameType(-1);
+            mLocalGameType.store(-1, std::memory_order_release);
             (void)ensureConnectionId();
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
@@ -601,7 +602,12 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     int const rawPlayerGameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
         ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : -1;
-    auto const gameType = core::protocol::resolvePlayerGameType(rawPlayerGameType, levelDefaultGameType());
+    int const     defaultGameType = (inGame && worldSessionId() != 0) ? levelDefaultGameType() : -1;
+    int32_t const gameType =
+        (core::protocol::isExplicitPlayerGameType(rawPlayerGameType)
+         || core::protocol::isExplicitPlayerGameType(defaultGameType))
+            ? core::protocol::resolvePlayerGameType(rawPlayerGameType, defaultGameType)
+            : -1;
     mLocalGameType.store(gameType, std::memory_order_release);
     if (inGame && isSanePtr(lp)) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;

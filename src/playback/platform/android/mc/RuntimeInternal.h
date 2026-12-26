@@ -35,7 +35,7 @@
 
 namespace playback::platform::android::detail {
 
-inline std::atomic<int32_t> mLevelDefaultGameType{0};
+inline std::atomic<int32_t> mLevelDefaultGameType{-1};
 inline std::atomic<int32_t> mReplayDefaultGameType{0};
 inline thread_local bool mInFirstPersonHandPass{};
 

@@ -893,7 +893,7 @@ private:
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
     std::atomic<int32_t> mLocalDimensionId{-1};
-    std::atomic<int32_t> mLocalGameType{};
+    std::atomic<int32_t> mLocalGameType{-1};
     // Stays false until a real id is published, then true until the world is left or reset.
     LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
     std::atomic<bool>                       mDimensionTransitionScreen{false};

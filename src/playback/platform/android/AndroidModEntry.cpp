@@ -22,6 +22,7 @@
 
 namespace playback::platform::android {
 [[nodiscard]] bool suppressOverlayForGameScreen();
+[[nodiscard]] bool suppressEditorOverlayForPolicy();
 
 class PlaybackAndroidMod final {
 public:
@@ -211,7 +212,9 @@ private:
             input.onUiVisibleChanged(false);
             return;
         }
-        mPlayback.draw({static_cast<uint32_t>(width), static_cast<uint32_t>(height), scale}, ImGui::GetIO().DeltaTime);
+        if (!suppressEditorOverlayForPolicy()) {
+            mPlayback.draw({static_cast<uint32_t>(width), static_cast<uint32_t>(height), scale}, ImGui::GetIO().DeltaTime);
+        }
         drawHudOverlay(width, height, scale);
         filePickerOverlay().draw(width, height, scale);
         auto rects = collectOverlayHitRects();
