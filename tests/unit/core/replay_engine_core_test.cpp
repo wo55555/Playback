@@ -717,6 +717,45 @@ TEST(ReplayCameraControllerTest, FreeCameraRollSanitizesWrapsCapturesAndResets) 
     EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, {}).roll, 0.0f);
 }
 
+TEST(ReplayCameraControllerTest, FullscreenNativeControlHoldsRollOverrideUntilReset) {
+    ReplayCameraController cam;
+    cam.seedFreeCamera(10.0f, 75.0f, -5.0f, 30.0f, -10.0f, 70.0f);
+    cam.setFullscreenNativeControl(true, true);
+
+    LivePose const matchingLive{10.0f, 75.0f, -5.0f, 30.0f, -10.0f, 70.0f, true};
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f, false);
+
+    // Must keep the roll override active even after the native pose matches (x, y, z, yaw, pitch).
+    for (int i = 0; i < 10; ++i) {
+        auto const out = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, matchingLive);
+        EXPECT_TRUE(out.applyOverride);
+        EXPECT_FALSE(out.clearOverride);
+        EXPECT_FLOAT_EQ(out.roll, 20.0f);
+        EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, matchingLive).roll, 20.0f);
+    }
+
+    // Native movement still updates x/y/z/yaw/pitch while holding the tilt.
+    LivePose const movedLive{12.0f, 76.0f, -3.0f, 45.0f, -5.0f, 70.0f, true};
+    auto const     movedOut = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_TRUE(movedOut.applyOverride);
+    EXPECT_FALSE(movedOut.clearOverride);
+    EXPECT_FLOAT_EQ(movedOut.x, 12.0f);
+    EXPECT_FLOAT_EQ(movedOut.yaw, 45.0f);
+    EXPECT_FLOAT_EQ(movedOut.roll, 20.0f);
+
+    // Resetting roll pushes the zeroed pose and then clears the override back to native control.
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    auto const resetPush = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_TRUE(resetPush.applyOverride);
+    EXPECT_FALSE(resetPush.clearOverride);
+    EXPECT_FLOAT_EQ(resetPush.roll, 0.0f);
+
+    auto const resetClear = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_FALSE(resetClear.applyOverride);
+    EXPECT_TRUE(resetClear.clearOverride);
+    EXPECT_FLOAT_EQ(resetClear.roll, 0.0f);
+}
+
 TEST(ReplayCameraControllerTest, FollowExitAndTeleportClearThirdPersonAndOrbit) {
     for (bool teleport : {false, true}) {
         ReplayCameraController cam;

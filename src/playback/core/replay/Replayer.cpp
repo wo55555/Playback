@@ -1683,7 +1683,16 @@ core::model::Vec3 Replayer::clipCameraRay(core::model::Vec3 const& anchor, core:
 }
 
 std::optional<CapturedCameraPose> Replayer::captureClientCamera() const {
-    if (auto captured = mDriver.captureClientCamera()) return captured;
+    if (auto captured = mDriver.captureClientCamera()) {
+        if (mActive.load(std::memory_order_acquire) && std::fabs(captured->roll) <= 1e-3f) {
+            std::lock_guard lock(mMutex);
+            if (!mCamera.isFollowingRecordedPlayer() && !mCamera.timelinePreviewActive()) {
+                float const freeRoll = mCamera.freeCamera().roll;
+                if (std::fabs(freeRoll) > 1e-3f) captured->roll = freeRoll;
+            }
+        }
+        return captured;
+    }
     if (!mActive.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mMutex);
     auto const      pose = mCamera.freeCamera();

@@ -492,7 +492,8 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     std::optional<core::replay::ReplaySampleTime> const& entityTime,
     bool                                                 paused,
     bool                                                 following,
-    game::CameraPose const*                              park
+    game::CameraPose const*                              park,
+    game::CameraPose const*                              unpausedRollPose = nullptr
 ) noexcept {
     auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
 
@@ -510,16 +511,27 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
         return {};
     }
 
-    if (!time) {
-        gParkedObserverCamera.reset();
+    auto const applyUnpausedRoll = [&]() noexcept {
+        if (!following && unpausedRollPose && observerStillParked()) {
+            auto const& p = *unpausedRollPose;
+            gParkedObserverCamera = keyframe::CameraRenderState{
+                p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov
+            };
+            applyPreviewCameraEcs(*gParkedObserverCamera);
+        } else {
+            gParkedObserverCamera.reset();
+        }
         clear();
+    };
+
+    if (!time) {
+        applyUnpausedRoll();
         return {};
     }
 
     auto sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time, {}, entityTime);
     if (!sample) {
-        gParkedObserverCamera.reset();
-        clear();
+        applyUnpausedRoll();
         return {};
     }
 
@@ -600,7 +612,11 @@ LL_TYPE_INSTANCE_HOOK(
     auto const* park   = samples.cameraPaused && inputs.parked ? &*view->camera.pose : nullptr;
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
-    bool const following = inputs.source.following;
+    bool const  following    = inputs.source.following;
+    auto const* unpausedRoll = !samples.cameraPaused && !following && inputs.parked
+                                    && std::fabs(view->camera.pose->roll) > 1e-3f
+                                 ? &*view->camera.pose
+                                 : nullptr;
     integration::setCompatReplayPartial(partialTick);
     if (samples.entityTime && following) (void)visuals::sampleReplaySubjectViewWeight(*samples.entityTime);
     auto pose = samples.entityTime ? platform::windows::mc::renderEntityPoses(*samples.entityTime) : nullptr;
@@ -623,8 +639,14 @@ LL_TYPE_INSTANCE_HOOK(
         ~FollowCameraReset() { gFollowCamera.reset(); }
     } followCameraReset;
 
-    auto const context =
-        makePreviewRenderContext(samples.cameraTime, samples.entityTime, samples.cameraPaused, following, park);
+    auto const context = makePreviewRenderContext(
+        samples.cameraTime,
+        samples.entityTime,
+        samples.cameraPaused,
+        following,
+        park,
+        unpausedRoll
+    );
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         origin(partialTick);

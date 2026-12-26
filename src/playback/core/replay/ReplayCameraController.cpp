@@ -614,10 +614,10 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         bool const holdPark = mPreviewParkPending && !arrived && mParkHoldFrames < kMaxParkHoldFrames
                            && (livePose.valid || in.observerSyncPending || !mPendingNativeSyncPushed);
         if (holdPark) ++mParkHoldFrames;
-        if (mPendingNativeSyncFrames > 0 || holdPark) {
-            if (mPendingNativeSyncFrames > 0) --mPendingNativeSyncFrames;
-            mPendingNativeSyncPushed = true;
-            mLastAppliedPose         = {
+        // The native observer has no roll axis, so matching (x, y, z, yaw, pitch) must not drop an active tilt.
+        bool const holdRollOverride     = std::fabs(mFreePose.roll) > 1e-3f;
+        auto const emitFreePoseOverride = [&]() noexcept {
+            mLastAppliedPose = {
                 mFreePose.x,
                 mFreePose.y,
                 mFreePose.z,
@@ -637,17 +637,24 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             out.roll             = mLastAppliedPose.roll;
             mWasApplyingOverride = true;
             cameraToApply        = mLastAppliedPose;
+        };
+        if (mPendingNativeSyncFrames > 0 || holdPark) {
+            if (mPendingNativeSyncFrames > 0) --mPendingNativeSyncFrames;
+            mPendingNativeSyncPushed = true;
+            emitFreePoseOverride();
         } else {
             resetPreviewPark();
             mPendingNativeSyncPushed = false;
-            if (mWasApplyingOverride) {
-                out.clearOverride         = true;
-                out.preserveLiveUserInput = walkedAwayAfterArrival || rotatedAwayDuringPark;
-                confirmOverrideCleared();
-            }
             if (nativePose && livePose.valid) {
                 syncFreeCameraFromLivePose(livePose);
                 cameraToApply = mLastAppliedPose;
+            }
+            if (holdRollOverride) {
+                emitFreePoseOverride();
+            } else if (mWasApplyingOverride) {
+                out.clearOverride         = true;
+                out.preserveLiveUserInput = walkedAwayAfterArrival || rotatedAwayDuringPark;
+                confirmOverrideCleared();
             }
         }
     } else {
