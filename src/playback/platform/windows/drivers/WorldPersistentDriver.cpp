@@ -8,6 +8,8 @@
 #include <vector>
 #include "mc/world/actor/player/Player.h"
 #include "mc/deps/nbt/CompoundTag.h"
+#include "mc/deps/nbt/CompoundTagVariant.h"
+#include "mc/deps/nbt/IntTag.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
@@ -22,6 +24,9 @@
 #include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/block/BlockChangeContext.h"
 #include "mc/world/level/block/StatelessBlockChangeContext.h"
 #include "mc/world/level/block/block_serialization_utils/BlockSerializationUtils.h"
@@ -210,8 +215,10 @@ Status applyPersistentBlockUpdates(
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) try {
     WORLD_GUARD();
-    auto& source = local()->getDimensionBlockSource();
-    auto  change = []<typename T = BlockChangeContext>() {
+    auto&       source      = local()->getDimensionBlockSource();
+    auto&       chunkSource = local()->getDimension().mChunkSource;
+    if (!chunkSource) return unavailable(__func__);
+    auto        change      = []<typename T = BlockChangeContext>() {
         if constexpr (requires { T::structureChange(); }) return T::structureChange();
         else {
             T ctx{};
@@ -219,9 +226,31 @@ Status applyPersistentBlockUpdates(
             return ctx;
         }
     }();
-    for (auto& e : entries) {
+    std::size_t deferredCount = 0;
+    std::size_t failedCount   = 0;
+    for (auto const& e : entries) {
+        if (e.layer > 1) {
+            ++failedCount;
+            continue;
+        }
+        auto chunk = chunkSource->getExistingChunk(ChunkPos{e.x >> 4, e.z >> 4});
+        if (!chunk || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
+            ++deferredCount;
+            continue;
+        }
         auto tag = CompoundTag::fromBinaryNbt(e.blockNbt, true);
-        if (!tag || e.layer > 1) return invalid(__func__);
+        if (!tag) {
+            ++failedCount;
+            continue;
+        }
+        BlockPos pos{e.x, e.y, e.z};
+        if (!tag->contains("version")) {
+            auto const& refTags = source.getBlock(pos).mSerializationId->mTags;
+            if (auto const it = refTags.find(std::string_view{"version"});
+                it != refTags.end() && it->second.hold<IntTag>()) {
+                tag->mTags.try_emplace("version", IntTag{it->second.get<IntTag>().data});
+            }
+        }
         auto [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
         if (state != BlockSerializationUtils::NBTState::Success || !block) {
             log::warn(
@@ -233,16 +262,19 @@ Status applyPersistentBlockUpdates(
                 e.z,
                 e.layer
             );
-            return failed(__func__);
+            ++failedCount;
+            continue;
         }
-        BlockPos    pos{e.x, e.y, e.z};
         auto const& existing = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
         if (existing == *block) continue;
         if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
             log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
-            return failed(__func__);
+            ++failedCount;
+            continue;
         }
     }
+    if (failedCount > 0) return failed(__func__);
+    if (deferredCount > 0) return unavailable(__func__);
     return okStatus();
 } catch (...) {
     return failed(__func__);

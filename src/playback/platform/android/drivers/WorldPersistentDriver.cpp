@@ -342,10 +342,11 @@ Status AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
             g.dimensionId,
             {entries.begin(), entries.end()}
         };
-        return applied(
-            rt.applyPersistentBlockUpdatesOnGameThread(batch).applied == entries.size(),
-            "applyPersistentBlockUpdates"
-        );
+        auto const result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
+        if (result.dropped > 0) return failed("applyPersistentBlockUpdates");
+        if (result.wrongDimension > 0) return failed("applyPersistentBlockUpdates");
+        if (result.deferred > 0) return unavailable("applyPersistentBlockUpdates");
+        return okStatus();
     });
 }
 Status AndroidWorldPersistentDriver::applyPersistentItemUpdate(

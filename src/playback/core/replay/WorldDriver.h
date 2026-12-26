@@ -302,9 +302,20 @@ private:
     std::atomic<bool>                            mHasBlockOverrides{false};
     mutable std::mutex                           mBlockOverridesMutex;
     model::BlockOverrideSet                      mBlockOverrides;
+    void resetAppliedBlockOverrides() noexcept {
+        mAppliedBlockOverridesRevision = 0;
+        mAppliedBlockOverridesGuard    = {};
+        mBlockOverridesRetryCooldown   = 0;
+        mBlockOverridesRetryRevision   = 0;
+        mBlockOverridesRetryGuard      = {};
+    }
+
     uint64_t                                     mBlockOverridesRevision{0};
     uint64_t                                     mAppliedBlockOverridesRevision{0};
     game::WorldGuard                             mAppliedBlockOverridesGuard{};
+    uint32_t                                     mBlockOverridesRetryCooldown{0};
+    uint64_t                                     mBlockOverridesRetryRevision{0};
+    game::WorldGuard                             mBlockOverridesRetryGuard{};
     struct PersistentOp {
         game::WorldGuard                                                                                 guard;
         std::variant<std::vector<format::PersistentBlockUpdateEntry>, format::PersistentItemUpdateEntry> data;

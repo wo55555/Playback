@@ -203,16 +203,33 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     );
     if (!setBlock || !setExtraBlock) return {0, 0, 0, count};
 
+    void* const chunkSource = hasChunkSourceBinding() && dimension >= 0
+                                ? resolveDimensionChunkSource(mClientInstance.load(), a, dimension, nullptr, nullptr)
+                                : nullptr;
+    if (hasChunkSourceBinding() && dimension >= 0 && !isSanePtr(chunkSource)) return {0, 0, count, 0};
+
     // W4.9: structure change context, shared by all primary-layer writes in this batch.
     alignas(abi::ChangeContext::Alignment) uint8_t changeCtx[abi::ChangeContext::Size]{};
     constexpr uint32_t structure = abi::ChangeContext::Structure;
     std::memcpy(changeCtx + abi::ChangeContext::StructureOff, &structure, sizeof(structure));
     changeCtx[abi::ChangeContext::FlagOff] = 1;
 
-    uint32_t applied = 0;
-    uint32_t dropped = 0;
+    uint32_t applied  = 0;
+    uint32_t deferred = 0;
+    uint32_t dropped  = 0;
     for (auto const& entry : batch.entries) {
         try {
+            if (entry.layer > 1) {
+                ++dropped;
+                continue;
+            }
+            if (chunkSource) {
+                auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
+                if (!isSanePtr(chunk.sp.ptr)) {
+                    ++deferred;
+                    continue;
+                }
+            }
             auto const tag = readPersistentTag(a, entry.blockNbt);
             if (!tag) {
                 ++dropped;
@@ -232,7 +249,7 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             ++dropped;
         }
     }
-    return {applied, 0, 0, dropped};
+    return {applied, 0, deferred, dropped};
 }
 
 bool AndroidGameRuntime::hasBlockRaycastHooks() const noexcept {
