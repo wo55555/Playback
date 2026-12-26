@@ -3,11 +3,14 @@
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 
 #include "playback/core/replay/BlockOverridePolicy.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/abi/Structs.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
+#include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/utils/Log.h"
 
 #include <atomic>
@@ -58,10 +61,83 @@ HookState& hookState() noexcept {
         && detail::isValidVtable(a.vtableVarIntDataOutput, a);
 }
 
-void captureBlockOverride(BlockPos const* pos, void const* block, uint32_t layer) noexcept {
+using GetDimensionIdFn = int32_t (*)(void*);
+
+[[nodiscard]] void* resolveBlockSourceLevel(void* blockSource, AndroidGameAnchors const& a) noexcept {
+    if (detail::isCodePtrInImage(a.blockSourceGetLevelVa, a)) {
+        auto const fn = reinterpret_cast<detail::CiPtrFn>(
+            detail::resolveInstanceVtableFn(blockSource, a.blockSourceGetLevelSlot, a.blockSourceGetLevelVa, a)
+        );
+        return fn ? fn(blockSource) : nullptr;
+    }
+    if (a.blockSourceLevelOff >= 0) {
+        return detail::readField<void*>(blockSource, static_cast<int32_t>(a.blockSourceLevelOff));
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool hasBlockSourceDimensionIdAnchor(AndroidGameAnchors const& a) noexcept {
+    return detail::isCodePtrInImage(a.blockSourceGetDimensionIdVa, a)
+        || (a.blockSourceDimensionOff >= 0
+            && (a.dimensionGetIdSlot >= 0 || detail::isCodePtrInImage(a.dimensionGetIdVa, a)));
+}
+
+[[nodiscard]] std::optional<int32_t>
+readBlockSourceDimensionId(void* blockSource, AndroidGameAnchors const& a) noexcept {
+    if (detail::isCodePtrInImage(a.blockSourceGetDimensionIdVa, a)) {
+        auto const fn = reinterpret_cast<GetDimensionIdFn>(detail::resolveInstanceVtableFn(
+            blockSource,
+            a.blockSourceGetDimensionIdSlot,
+            a.blockSourceGetDimensionIdVa,
+            a
+        ));
+        if (fn) return fn(blockSource);
+    }
+    if (a.blockSourceDimensionOff >= 0
+        && (a.dimensionGetIdSlot >= 0 || detail::isCodePtrInImage(a.dimensionGetIdVa, a))) {
+        void* const dimPtr = detail::readField<void*>(blockSource, static_cast<int32_t>(a.blockSourceDimensionOff));
+        if (!detail::isSanePtr(dimPtr)) return std::nullopt;
+        auto const fn = reinterpret_cast<GetDimensionIdFn>(
+            detail::resolveInstanceVtableFn(dimPtr, a.dimensionGetIdSlot, a.dimensionGetIdVa, a)
+        );
+        if (fn) return fn(dimPtr);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] void* resolveLocalBlockSource(
+    void*                     ci,
+    AndroidGameAnchors const& a,
+    int32_t                   localDim
+) noexcept {
+    if (!detail::isSanePtr(ci) || !detail::isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return nullptr;
+    void* const player = reinterpret_cast<detail::CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+    if (!detail::isSanePtr(player)) return nullptr;
+    if (detail::isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a)) {
+        void* const source =
+            reinterpret_cast<detail::CiPtrFn>(mc::stripTag(a.actorGetDimensionBlockSourceVa))(player);
+        if (detail::isSanePtr(source)) return source;
+    }
+    if (localDim < 0 || !detail::isCodePtrInImage(a.ciGetLevelVa, a)
+        || !detail::isCodePtrInImage(a.clientLevelGetDimensionVa, a)
+        || !detail::isCodePtrInImage(a.dimGetBlockSourceVa, a)) {
+        return nullptr;
+    }
+    void* const level = reinterpret_cast<detail::CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
+    if (!detail::isSanePtr(level)) return nullptr;
+    auto const lookup = reinterpret_cast<GetDimensionFn>(
+        detail::resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+    );
+    if (!lookup) return nullptr;
+    WeakRefSret const dimRef = lookup(level, localDim);
+    if (!detail::isSanePtr(dimRef.ptr)) return nullptr;
+    return reinterpret_cast<detail::CiPtrFn>(mc::stripTag(a.dimGetBlockSourceVa))(dimRef.ptr);
+}
+
+void captureBlockOverride(void* blockSource, BlockPos const* pos, void const* block, uint32_t layer) noexcept {
     try {
         if (core::replay::isInternalBlockWrite()) return;
-        if (!detail::isSanePtr(pos) || !detail::isSanePtr(block)) return;
+        if (!detail::isSanePtr(blockSource) || !detail::isSanePtr(pos) || !detail::isSanePtr(block)) return;
 
         auto& rt = AndroidGameRuntime::instance();
         if (!rt.isInitialized() || rt.isStopping() || !rt.isOnGameThread()) return;
@@ -77,14 +153,39 @@ void captureBlockOverride(BlockPos const* pos, void const* block, uint32_t layer
                 mode.exportTimeline || context.offline.has_value() || exporting::isExportActivityActive()
                 || exporting::isOfflineRenderActivityActive();
             active = mode.isolated && mode.joined && session.inWorld && !exportActive && session.gameType >= 0
-                  && session.gameType != 6;
+                  && session.gameType != 6 && !session.levelId.empty()
+                  && core::replay::isReplayWorldId(session.levelId);
         }
         if (!active) return;
 
-        int32_t const dim = rt.readLocalDimensionId();
-        if (dim < 0) return;
+        int32_t dim = rt.readLocalDimensionId();
+        if (dim < 0 || !rt.isInWorld() || rt.isDimensionTransitionScreenVisible()) return;
 
-        auto const& a   = rt.anchors();
+        auto const& a  = rt.anchors();
+        void* const ci = context.clientInstance.load(std::memory_order_acquire);
+        bool const  hasLevelAnchor =
+            (detail::isCodePtrInImage(a.blockSourceGetLevelVa, a) || a.blockSourceLevelOff >= 0)
+            && detail::isCodePtrInImage(a.ciGetLevelVa, a);
+        bool const hasDimAnchor = hasBlockSourceDimensionIdAnchor(a);
+        if (hasLevelAnchor && hasDimAnchor) {
+            if (!detail::isSanePtr(ci)) return;
+            void* const localLevel = reinterpret_cast<detail::CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
+            void* const bsLevel    = resolveBlockSourceLevel(blockSource, a);
+            if (!detail::isSanePtr(localLevel) || !detail::isSanePtr(bsLevel)
+                || mc::stripTag(bsLevel) != mc::stripTag(localLevel)) {
+                return;
+            }
+            auto const bsDim = readBlockSourceDimensionId(blockSource, a);
+            if (!bsDim || *bsDim < 0) return;
+            dim = *bsDim;
+        } else {
+            // Safe fallback when BlockSource level/dimension anchors are unresolved: require exact
+            // pointer identity against the local player's active dimension BlockSource so
+            // integrated-server or other-dimension writes are rejected and `dim` matches `blockSource`.
+            void* const localSource = resolveLocalBlockSource(ci, a, dim);
+            if (!detail::isSanePtr(localSource) || mc::stripTag(blockSource) != mc::stripTag(localSource)) return;
+        }
+
         std::string nbt = game::world::internal::saveCompound(
             rt,
             static_cast<uint8_t const*>(block) + a.blockSerializationIdOff
@@ -115,7 +216,7 @@ bool setBlockDetour(
     bool const ok = orig(self, pos, block, updateFlags, syncMessage, changeCtx);
     if (!ok) return false;
     if (core::replay::isInternalBlockWrite() || isStructureChangeContext(changeCtx)) return true;
-    captureBlockOverride(pos, block, 0u);
+    captureBlockOverride(self, pos, block, 0u);
     return true;
 }
 
@@ -125,7 +226,7 @@ bool setExtraBlockDetour(void* self, BlockPos const* pos, void const* block, int
     bool const ok = orig(self, pos, block, updateFlags);
     if (!ok) return false;
     if (core::replay::isInternalBlockWrite()) return true;
-    captureBlockOverride(pos, block, 1u);
+    captureBlockOverride(self, pos, block, 1u);
     return true;
 }
 

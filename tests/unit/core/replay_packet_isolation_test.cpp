@@ -136,8 +136,8 @@ TEST(ReplayPacketIsolationTest, DropsLocalServerWorldPacketsWhenEnabledDuringDim
     auto context                        = joinedReplay();
     context.dropLocalServerWorldPackets = true;
     context.dimensionTransitionPending  = true;
-    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
-    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Forward);
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetTime), ReplayPacketIsolation::Drop);
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddActor), ReplayPacketIsolation::Drop);
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddItemActor), ReplayPacketIsolation::Drop);
@@ -209,11 +209,57 @@ TEST(ReplayPacketIsolationTest, AndroidWorldDropForwardsMovePlayerDuringDimensio
 
     context.dimensionTransitionPending = true;
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
-    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Forward);
     EXPECT_EQ(
         decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
         ReplayPacketIsolation::Drop
     );
+}
+
+TEST(ReplayPacketIsolationTest, DimensionTransitionAllowsTerrainChunksOnly) {
+    // Dev-P1-05: allow chunk streams during dimension transition while keeping other world state blocked.
+    auto context                        = joinedReplay();
+    context.dropLocalServerWorldPackets = true;
+    context.dimensionTransitionPending  = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetTime), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddItemActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddPlayer), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::RemoveActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MoveAbsoluteActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MoveDeltaActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetActorData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetActorMotion), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::LevelEvent), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::GameRulesChanged), ReplayPacketIsolation::Drop);
+
+    context.dimensionTransitionPending = false;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Drop);
+}
+
+TEST(ReplayPacketIsolationTest, ItemRegistryReplacesWithRecordedWhenAvailable) {
+    // Dev-P1-03: recordedItemRegistryAvailable replaces ItemRegistryPacket with the recorded payload.
+    auto context                          = joinedReplay();
+    context.recordedItemRegistryAvailable = true;
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket),
+        ReplayPacketIsolation::ReplaceWithRecorded
+    );
+    context.recordedItemRegistryAvailable = false;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, CustomRuntimeAllowsRegistrationAndDropsBusinessPostJoin) {
+    // Par-P1-15: post-join CustomRuntimePacket forwards registration handshakes and drops business packets.
+    auto context                      = joinedReplay();
+    context.customRuntimeRegistration = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Forward);
+    context.customRuntimeRegistration = false;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Drop);
 }
 
 } // namespace

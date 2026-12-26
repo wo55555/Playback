@@ -325,6 +325,28 @@ TEST(ReplayWorldEnvCoreTest, EvaluatesSolidSkyForDimensionLiquidAndRenderer) {
     check(false, Reason::Renderer);
 }
 
+TEST(ReplayWorldEnvCoreTest, SolidSkySuppressedWhenCameraUnderLiquid) {
+    namespace vis = playback::visuals;
+    using Reason  = vis::ReplaySkyInactiveReason;
+
+    vis::SolidSkyEvalInputs input{
+        .active            = true,
+        .solidSkyEnabled   = true,
+        .rendererSupported = true,
+        .hasDimension      = true,
+        .dimensionId       = 0,
+        .cameraUnderLiquid = true,
+    };
+    auto const suppressed = vis::evaluateReplaySolidSky(input);
+    EXPECT_FALSE(suppressed.apply);
+    EXPECT_EQ(suppressed.reason, Reason::UnderLiquid);
+
+    input.cameraUnderLiquid = false;
+    auto const allowed      = vis::evaluateReplaySolidSky(input);
+    EXPECT_TRUE(allowed.apply);
+    EXPECT_EQ(allowed.reason, Reason::None);
+}
+
 TEST(RecordIndicatorAndUiLayoutTest, RestoresLastVisibleIndicatorPositionAndTracksLayoutMetrics) {
     IndicatorAndUiLayoutGuard guard;
     namespace cfg = playback::configuration;

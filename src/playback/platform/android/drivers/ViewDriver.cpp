@@ -1961,7 +1961,10 @@ void restorePresentationImpl(
             saved.weather = nullptr;
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
             presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
-            c.presentationGuard = guard = current;
+            {
+                std::scoped_lock lock(c.mutex);
+                c.presentationGuard = guard = current;
+            }
             if (dimensionChangeOnly && !presentationHooks.restorePending && !presentationHooks.closing) return;
         }
     }
@@ -1991,9 +1994,16 @@ void restorePresentationImpl(
             saved.perspective.reset();
         } else pending = true;
     }
-    if (c.presentation.visibility.screenPreview) {
-        if (rt.setContainerKeepOpen(c.baselinePreview)) c.presentation.visibility.screenPreview = false;
-        else pending = true;
+    bool screenPreview = false;
+    {
+        std::scoped_lock lock(c.mutex);
+        screenPreview = c.presentation.visibility.screenPreview;
+    }
+    if (screenPreview) {
+        if (rt.setContainerKeepOpen(c.baselinePreview)) {
+            std::scoped_lock lock(c.mutex);
+            c.presentation.visibility.screenPreview = false;
+        } else pending = true;
     }
     environmentVisuals({});
     if (sameSession && c.baseline) {
@@ -2011,8 +2021,11 @@ void restorePresentationImpl(
     if (pending || saved.player || saved.weather || c.baseline)
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding unresolved presentation baselines after teardown or retry limit");
     saved = {};
-    c.presentationGuard.reset();
-    c.presentation = {};
+    {
+        std::scoped_lock lock(c.mutex);
+        c.presentationGuard.reset();
+        c.presentation = {};
+    }
     c.baseline.reset();
     finish();
 }
@@ -2211,7 +2224,8 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         }
         bool const firstApply = !c.presentationGuard;
         if (firstApply) {
-            c.baselineHud       = rt.isForceHideHud();
+            c.baselineHud = rt.isForceHideHud();
+            std::scoped_lock lock(c.mutex);
             c.presentationGuard = g;
         }
         // Native writes still need rollback on exit or switch.
@@ -2221,7 +2235,10 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
             // A despawn or failed subject switch must not leave the previous player's HUD active.
             if (saved.player) restoreForApply(ClearCameraMode::RestoreAndCancel);
-            else if (firstApply) c.presentationGuard.reset();
+            else if (firstApply) {
+                std::scoped_lock lock(c.mutex);
+                c.presentationGuard.reset();
+            }
             return unavailable(handError ? "firstPersonHands" : "observerSkinHud", error);
         }
         if (nativeFree) {
@@ -2272,14 +2289,20 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         visuals::setHudHiddenForExport(v.hideHud);
         rt.setForceHideHud(visuals::isWholeHudHiddenNow() || c.baselineHud);
         if (auto reason = baseline ? writeEnvironment(c, g, e, *baseline) : nullptr) {
-            copy.environment = c.presentation.environment;
-            c.presentation = std::move(copy);
+            {
+                std::scoped_lock lock(c.mutex);
+                copy.environment = c.presentation.environment;
+                c.presentation   = std::move(copy);
+            }
             restoreForApply(ClearCameraMode::RestoreAndCancel);
             return unavailable("environment", reason);
         }
         environmentVisuals(e);
-        c.baseline     = needsBaseline(e) ? baseline : std::nullopt;
-        c.presentation = std::move(copy);
+        c.baseline = needsBaseline(e) ? baseline : std::nullopt;
+        {
+            std::scoped_lock lock(c.mutex);
+            c.presentation = std::move(copy);
+        }
         auto* subject = o.followActive ? subjectPlayer(c.level.load(), c.presentation.observer, a) : nullptr;
         std::optional<int> drivenHudMode;
         if (subject && !camera.thirdPerson && !visuals::isWholeHudHiddenNow()

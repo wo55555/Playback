@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
@@ -34,6 +35,15 @@
 
 namespace playback::core::replay {
 namespace {
+constexpr float kPlayerEyeHeight = 1.62f;
+
+LivePoseSample eyePoseToFeetPose(LivePoseSample pose, protocol::DimensionHeightBounds const& bounds) {
+    pose.y = std::clamp(
+        pose.y - kPlayerEyeHeight, static_cast<float>(bounds.minY), static_cast<float>(bounds.maxY - 1)
+    );
+    return pose;
+}
+
 void addDrops(uint32_t& total, std::size_t count) {
     total += static_cast<uint32_t>(std::min<std::size_t>(std::numeric_limits<uint32_t>::max() - total, count));
 }
@@ -278,8 +288,12 @@ WorldDriver::ensureDimension(int32_t dimensionId, std::optional<LivePoseSample> 
 void WorldDriver::beginDimensionChange(int32_t dimensionId) { ensureDimension(dimensionId, std::nullopt); }
 
 SnapshotPrepareResult WorldDriver::prepareSnapshot(int32_t, format::PlaybackSnapshotContext const& ctx) {
+    // PlaybackSnapshotContext::y is eye height; ChangeDimension expects feet height.
     LivePoseSample const pose{ctx.x, ctx.y, ctx.z, ctx.yaw, ctx.pitch, 70.0f, true};
-    auto const           outcome = ensureDimension(ctx.dimensionId, pose);
+    auto const bounds = protocol::WorldConfigurationStore{}.resolveHeightBounds(
+        ctx.dimensionId, std::pair{ctx.dimensionMinHeight, ctx.dimensionMaxHeight}
+    );
+    auto const outcome = ensureDimension(ctx.dimensionId, eyePoseToFeetPose(pose, bounds));
     if (outcome == WorldSync::DimensionEnsureOutcome::Ready) return SnapshotPrepareResult::Ready;
     if (outcome == WorldSync::DimensionEnsureOutcome::Pending) return SnapshotPrepareResult::Deferred;
     return SnapshotPrepareResult::Failed;
@@ -565,7 +579,7 @@ void WorldDriver::syncLevelSimPause(bool freeze) {
     auto       mode            = mSync.simulationMode();
     bool const dimTransition   = mSync.isDimensionTransitionPending();
     auto const session         = mHost.clientSession().sessionState();
-    bool const allowLiveServer = game::isNonSpectatorSession(session);
+    bool const allowLiveServer = game::isNonSpectatorInteractiveSession(session, mode);
     bool const effectiveFreeze = freeze && !allowLiveServer;
     bool const suppress        = mode.joined && !dimTransition && !allowLiveServer;
     if (mode.levelPaused == effectiveFreeze && mode.dimensionTransitionPending == dimTransition
@@ -622,10 +636,10 @@ void WorldDriver::onSeekFinished(int landedTick, bool resumeAfterSeek) {
 
 void WorldDriver::onExportTimeline(bool active) {
     mExportInitializing = mExportTimelineActive = active;
-    syncLevelSimPause(shouldFreezeLevel());
     auto mode           = mSync.simulationMode();
     mode.exportTimeline = active;
     mSync.setSimulationMode(mode);
+    syncLevelSimPause(shouldFreezeLevel());
     if (active && capabilities().supportsScreenPreview) closeScreenPreview();
 }
 
@@ -685,11 +699,16 @@ void WorldDriver::injectSnapshotPackets(
 }
 
 void WorldDriver::observeStartGameType(std::string_view payload) {
-    auto const start = protocol::parseStartGameIdentity(payload);
-    if (start && protocol::isExplicitPlayerGameType(start->gameType)) {
+    protocol::StartGameEnvironmentValues env{};
+    if (protocol::parseStartGameEnvironment(payload, env)
+        && protocol::isExplicitPlayerGameType(env.worldDefaultGameType)) {
+        mRecordedWorldDefaultGameType = env.worldDefaultGameType;
+    } else {
+        auto const start = protocol::parseStartGameIdentity(payload);
+        if (!start || !protocol::isExplicitPlayerGameType(start->gameType)) return;
         mRecordedWorldDefaultGameType = start->gameType;
-        mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
     }
+    mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
 }
 
 void WorldDriver::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
@@ -831,39 +850,62 @@ void WorldDriver::setBlockOverrides(model::BlockOverrideSet overrides) {
 
 bool WorldDriver::hasBlockOverrides() const noexcept { return mHasBlockOverrides.load(std::memory_order_acquire); }
 
+// Leave only retryable entries in the batch. Count each terminal failure once.
+void WorldDriver::applyBlockBatch(
+    game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
+) {
+    ScopedInternalBlockWriteGuard internalWriteGuard;
+    auto result = mHost.persistentWorld().applyPersistentBlockUpdates(guard, updates);
+    if (auto const* error = game::errorOf(result)) {
+        if (error->code != game::ErrorCode::Unavailable && error->code != game::ErrorCode::Busy) {
+            report(*error);
+            addDrops(mDroppedBlocks, updates.size());
+            updates.clear();
+            return;
+        }
+    } else {
+        auto& outcome = std::get<game::PersistentBlockApplyOutcome>(result);
+        if (outcome.failed) {
+            addDrops(mDroppedBlocks, outcome.failed);
+            log::warn(mHost.context(), "Failed to apply {} persistent block update(s)", outcome.failed);
+        }
+        updates = std::move(outcome.deferred);
+    }
+    if (updates.empty()) return;
+    if (retries >= limit) {
+        log::warn(
+            mHost.context(),
+            "Dropping {} deferred block update(s) in dimension {} after {} retries",
+            updates.size(),
+            guard.dimensionId,
+            retries
+        );
+        addDrops(mDroppedBlocks, updates.size());
+        updates.clear();
+    }
+}
+
 void WorldDriver::reapplyBlockOverrides(bool force) {
     if (!hasJoinedReplayWorld() || shouldInterruptCurrentTick()) return;
     if (!mHost.clientSession().capabilityBits().has(game::CapBit::PersistentBlocks)) return;
 
     auto const guard = activeGuard();
-    if (!force && mAppliedBlockOverridesGuard == guard && mAppliedBlockOverridesRevision != 0) {
-        std::lock_guard lock(mBlockOverridesMutex);
-        if (mAppliedBlockOverridesRevision == mBlockOverridesRevision) return;
-    }
-
     std::vector<model::BlockOverrideEntry> entriesSnapshot;
     uint64_t                               revision = 0;
     {
         std::lock_guard lock(mBlockOverridesMutex);
         revision = mBlockOverridesRevision;
         if (!force && mAppliedBlockOverridesGuard == guard && mAppliedBlockOverridesRevision == revision) return;
-        entriesSnapshot = mBlockOverrides.entries;
-    }
-    if (entriesSnapshot.empty()) {
-        mAppliedBlockOverridesGuard    = guard;
-        mAppliedBlockOverridesRevision = revision;
-        mBlockOverridesRetryCooldown   = 0;
-        mBlockOverridesRetryRevision   = 0;
-        mBlockOverridesRetryGuard      = {};
-        return;
-    }
-    if (!force && mBlockOverridesRetryGuard == guard && mBlockOverridesRetryRevision == revision
-        && mBlockOverridesRetryCooldown > 0) {
-        --mBlockOverridesRetryCooldown;
-        return;
+        if (force || mBlockOverridesRetryGuard != guard || mBlockOverridesRetryRevision != revision) {
+            resetAppliedBlockOverrides();
+            entriesSnapshot = mBlockOverrides.entries;
+        } else if (mBlockOverridesRetryCooldown > 0) {
+            --mBlockOverridesRetryCooldown;
+            return;
+        }
     }
 
-    std::vector<format::PersistentBlockUpdateEntry> updates;
+    auto updates = std::exchange(mDeferredOverrides, {});
     updates.reserve(entriesSnapshot.size());
     for (auto const& entry : entriesSnapshot) {
         if (entry.dim != guard.dimensionId) continue;
@@ -880,33 +922,22 @@ void WorldDriver::reapplyBlockOverrides(bool force) {
         );
     }
 
-    if (updates.empty()) {
-        mAppliedBlockOverridesGuard    = guard;
-        mAppliedBlockOverridesRevision = revision;
-        mBlockOverridesRetryCooldown   = 0;
-        mBlockOverridesRetryRevision   = 0;
-        mBlockOverridesRetryGuard      = {};
-        return;
-    }
-
-    ScopedInternalBlockWriteGuard internalWriteGuard;
-    auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(guard, updates);
-    if (game::isOk(status)) {
-        mAppliedBlockOverridesGuard    = guard;
-        mAppliedBlockOverridesRevision = revision;
-        mBlockOverridesRetryCooldown   = 0;
-        mBlockOverridesRetryRevision   = 0;
-        mBlockOverridesRetryGuard      = {};
-        log::info(mHost.context(), "Applied {} persistent block override(s)", updates.size());
-        return;
-    }
-    auto const* err      = game::errorOf(status);
-    bool const  deferred = err && err->code == game::ErrorCode::Unavailable;
-    if (!deferred) {
-        addDrops(mDroppedBlocks, updates.size());
-        report(status);
-    }
     constexpr uint32_t kBlockOverridesRetryInterval = 30u;
+    constexpr uint32_t kMaxOverrideRetries          = 4u;
+    auto const         submittedCount               = updates.size();
+    auto const         dropsBefore                  = mDroppedBlocks;
+    if (!updates.empty()) applyBlockBatch(guard, updates, mBlockOverridesRetries, kMaxOverrideRetries);
+    if (updates.empty()) {
+        if (submittedCount > 0 && mDroppedBlocks == dropsBefore) {
+            log::info(mHost.context(), "Applied {} persistent block override(s)", submittedCount);
+        }
+        resetAppliedBlockOverrides();
+        mAppliedBlockOverridesGuard    = guard;
+        mAppliedBlockOverridesRevision = revision;
+        return;
+    }
+    mDeferredOverrides = std::move(updates);
+    ++mBlockOverridesRetries;
     mBlockOverridesRetryCooldown = kBlockOverridesRetryInterval;
     mBlockOverridesRetryRevision = revision;
     mBlockOverridesRetryGuard    = guard;
@@ -971,21 +1002,19 @@ void WorldDriver::flushPendingPersistentOps() {
         || !mStreamer.isSettled() || !mChunks.isSettled())
         return;
     // Preserve the admission guard and ordering even if a provider call changes the current session.
-    auto const ops = std::exchange(mPendingPersistentOps, {});
-    for (auto const& op : ops) {
-        if (auto const* blocks = std::get_if<std::vector<format::PersistentBlockUpdateEntry>>(&op.data)) {
-            if (!mHasBlockOverrides.load(std::memory_order_acquire)) {
-                ScopedInternalBlockWriteGuard internalWriteGuard;
-                auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, *blocks);
-                if (!game::isOk(status)) addDrops(mDroppedBlocks, blocks->size());
-                report(status);
-            } else {
-                auto const filtered = filterPersistentBlockUpdates(op.guard.dimensionId, *blocks);
-                if (filtered.empty()) continue;
-                ScopedInternalBlockWriteGuard internalWriteGuard;
-                auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, filtered);
-                if (!game::isOk(status)) addDrops(mDroppedBlocks, filtered.size());
-                report(status);
+    // Bound retries by flushes because the replay clock can be frozen during seek/export.
+    constexpr uint32_t kMaxBlockRetries = 120u;
+    auto ops = std::exchange(mPendingPersistentOps, {});
+    for (auto& op : ops) {
+        if (auto* blocks = std::get_if<std::vector<format::PersistentBlockUpdateEntry>>(&op.data)) {
+            if (mHasBlockOverrides.load(std::memory_order_acquire)) {
+                *blocks = filterPersistentBlockUpdates(op.guard.dimensionId, *blocks);
+                if (blocks->empty()) continue;
+            }
+            applyBlockBatch(op.guard, *blocks, op.retries, kMaxBlockRetries);
+            if (!blocks->empty() && op.guard == activeGuard()) {
+                ++op.retries;
+                mPendingPersistentOps.push_back(std::move(op));
             }
         } else {
             auto const& item   = std::get<format::PersistentItemUpdateEntry>(op.data);

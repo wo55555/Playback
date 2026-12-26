@@ -151,6 +151,10 @@ struct WorldSessionSpy final : CountingCap<IWorldSessionCap> {
     Status registerDimension(WorldGuard guard, DimensionProfile const& profile) override {
         return record().registerDimension(guard, profile);
     }
+    Status prepareReplayLaunchConfig(LaunchConfigPayloads const& payloads) override {
+        return record().prepareReplayLaunchConfig(payloads);
+    }
+    Status clearReplayLaunchConfig() override { return record().clearReplayLaunchConfig(); }
     Status launchReplayWorld(LaunchWorldRequest const& request) override { return record().launchReplayWorld(request); }
     Result<LaunchStatus> launchStatus() override { return record().launchStatus(); }
     Status leaveReplayWorld(WorldGuard guard) override { return record().leaveReplayWorld(guard); }
@@ -257,7 +261,7 @@ struct PersistentWorldSpy final : CountingCap<IPersistentWorldCap> {
     Result<PersistentUpdates> readPersistentUpdates(WorldGuard guard, std::uint16_t id, std::string_view payload) override {
         return record().readPersistentUpdates(guard, id, payload);
     }
-    Status applyPersistentBlockUpdates(WorldGuard guard,
+    Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(WorldGuard guard,
         std::span<core::format::PersistentBlockUpdateEntry const> updates) override {
         return record().applyPersistentBlockUpdates(guard, updates);
     }
@@ -624,7 +628,12 @@ void checkPersistent(IPlatformHost& host, FakeBackend& backend) {
     auto const decoded = std::get<0>(persistent.readPersistentUpdates(guard, 7, "update"));
     EXPECT_EQ(decoded.blocks, source.blocks);
     ASSERT_EQ(decoded.items, source.items);
-    ASSERT_TRUE(isOk(persistent.applyPersistentBlockUpdates(guard, decoded.blocks)));
+    auto const blockResult = persistent.applyPersistentBlockUpdates(guard, decoded.blocks);
+    ASSERT_TRUE(isOk(blockResult));
+    auto const& blockOutcome = std::get<PersistentBlockApplyOutcome>(blockResult);
+    EXPECT_EQ(blockOutcome.applied, decoded.blocks.size());
+    EXPECT_EQ(blockOutcome.failed, 0u);
+    EXPECT_TRUE(blockOutcome.deferred.empty());
     ASSERT_TRUE(isOk(persistent.applyPersistentItemUpdate(guard, decoded.items.front())));
     backend.advance();
     for (auto invalid : {WorldGuard{}, guard}) {
@@ -1005,6 +1014,33 @@ TEST(CapabilitiesContractTest, WorldDriverFinishesActorTicksDuringPlaybackAndBul
     EXPECT_EQ(ticks[1], std::make_pair(guard, true));
     backend.advance();
     expectError(world::finishReplayActorTick(backend.ctx, guard, false));
+}
+
+TEST(CapabilitiesContractTest, ReplayLaunchConfigPrepareAndClear) {
+    FakeBackend backend;
+    LaunchConfigPayloads const payloads{
+        .startGame = "start",
+        .itemRegistry = "items",
+        .resourcePacksInfo = "packs-info",
+        .resourcePackStack = "pack-stack",
+        .enableServerResourcePacks = true,
+    };
+    ASSERT_TRUE(isOk(world::prepareReplayLaunchConfig(backend.ctx, payloads)));
+    auto prepared = backend.replay();
+    ASSERT_TRUE(prepared.launchConfig.has_value());
+    EXPECT_EQ(prepared.launchConfig->startGame, "start");
+    EXPECT_EQ(prepared.launchConfig->itemRegistry, "items");
+    EXPECT_EQ(prepared.launchConfig->resourcePacksInfo, "packs-info");
+    EXPECT_EQ(prepared.launchConfig->resourcePackStack, "pack-stack");
+    EXPECT_TRUE(prepared.launchConfig->enableServerResourcePacks);
+    EXPECT_FALSE(prepared.launchConfigCleared);
+    EXPECT_EQ(prepared.launchConfigClearCount, 0u);
+    ASSERT_TRUE(isOk(world::clearReplayLaunchConfig(backend.ctx)));
+    auto cleared = backend.replay();
+    ASSERT_TRUE(cleared.launchConfig.has_value());
+    EXPECT_EQ(cleared.launchConfig->startGame, "start");
+    EXPECT_TRUE(cleared.launchConfigCleared);
+    EXPECT_EQ(cleared.launchConfigClearCount, 1u);
 }
 
 TEST(CapabilitiesContractTest, DirectPlatformHostInjectionRoutesProductionConsumersThroughOverrides) {

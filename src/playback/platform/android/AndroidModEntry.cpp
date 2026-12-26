@@ -13,7 +13,6 @@
 #include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 
-#include <algorithm>
 #include <android/looper.h>
 #include <imgui.h>
 #include <pl/Mod.hpp>
@@ -23,6 +22,19 @@
 namespace playback::platform::android {
 [[nodiscard]] bool suppressOverlayForGameScreen();
 [[nodiscard]] bool suppressEditorOverlayForPolicy();
+namespace mc {
+[[nodiscard]] std::string resolveStartupLocale(game::Context&);
+bool dispatchClientTickWithSync(game::Context&, int delta, game::WorldGuard& tickGuard, int64_t& tickStartNs);
+int64_t syncSessionBeforeUpdate(
+    game::Context&,
+    game::SessionState const& previous,
+    game::SessionState const& current,
+    bool& eglReady,
+    bool& launchReady,
+    game::WorldGuard const& tickGuard,
+    int64_t tickStartNs
+);
+} // namespace mc
 
 class PlaybackAndroidMod final {
 public:
@@ -41,8 +53,10 @@ public:
             if (root.empty()) return false;
             mBootstrap.configure(ctx.javaVm());
             prefetchAndroidGameAnchorsAsync();
-            auto result = i18n::loadDirectory(root / "lang", game::system::activeLocale(mContext));
+            auto activeLocale = mc::resolveStartupLocale(mContext);
+            auto result = i18n::loadDirectory(root / "lang", activeLocale);
             if (!result.ok) log::warn(mContext, "Android i18n: {}", result.error);
+            i18n::setActiveLocale(activeLocale);
             return true;
         } catch (...) { return false; }
     }
@@ -116,17 +130,7 @@ private:
         try {
             if (mBootstrap.installRuntime([this] { update(); })) {
                 game::runtime().setTickCallback([this](int delta, uint32_t) {
-                    auto const guard = game::currentGuard(mContext);
-                    game::WorldGuard published;
-                    {
-                        std::lock_guard lock(mContext.mutex);
-                        published = mContext.session.guard;
-                    }
-                    if (guard != published)
-                        mc::dispatchSessionChanged(mContext, game::client::sessionState(mContext));
-                    mTickGuard = guard;
-                    mTickStartNs = game::system::steadyNowNs(mContext);
-                    return mc::dispatchClientTick(mContext, {++mContext.clientTick, delta * .05, mTickStartNs, guard, {}});
+                    return mc::dispatchClientTickWithSync(mContext, delta, mTickGuard, mTickStartNs);
                 });
                 mPhase = Phase::Starting;
                 return true;
@@ -169,20 +173,9 @@ private:
             if (mPhase == Phase::Stopping) return pumpStop();
             if (mPhase != Phase::Running) return;
             auto session = game::client::sessionState(mContext);
-            bool ready = AndroidEglOverlay::instance().isEglReady();
-            bool launch = game::runtime().canLaunchReplayWorld();
-            if (session.guard != mLastSession.guard || session.networkReady != mLastSession.networkReady
-                || ready != mEglReady || launch != mLaunchReady) {
-                mc::dispatchSessionChanged(mContext, session);
-                mEglReady = ready;
-                mLaunchReady = launch;
-            }
-            auto now = game::system::steadyNowNs(mContext);
-            if (mTickStartNs && session.guard == mTickGuard && now > mTickStartNs) {
-                constexpr float tickNs = 50'000'000.f;
-                auto const fraction = static_cast<float>(now - mTickStartNs) / tickNs;
-                mc::dispatchLocalViewFrame(mContext, std::clamp(fraction, 0.f, 1.f));
-            }
+            auto const now = mc::syncSessionBeforeUpdate(
+                mContext, mLastSession, session, mEglReady, mLaunchReady, mTickGuard, mTickStartNs
+            );
             updateHudOverlay(mPlayback, session);
             mLastSession = std::move(session);
             mc::dispatchClientUpdate(mContext, {now, mLastSession.guard});

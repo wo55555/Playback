@@ -211,7 +211,12 @@ Result<std::optional<std::string>> AndroidSystemDriver::readPreference(Preferenc
     auto            path = preference(file);
     if (path.empty()) return unavailable("readPreference");
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) && !ec) return std::optional<std::string>{};
+    bool            exists = std::filesystem::exists(path, ec);
+    if (!ec && !exists && file == PreferenceFile::EditorLayout) {
+        path   = modDirectory() / "editor-layout.json";
+        exists = std::filesystem::exists(path, ec);
+    }
+    if (!exists && !ec) return std::optional<std::string>{};
     std::ifstream input(path, std::ios::binary);
     if (!input) return failure(ErrorCode::Failed, "readPreference", "Cannot open preference");
     std::string data(std::istreambuf_iterator<char>{input}, {});

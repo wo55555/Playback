@@ -166,7 +166,8 @@ enum class ReplayPacketIsolation : uint8_t {
 // One decision for every native server packet observed while a replay can be running. Movement corrections stay
 // dropped through a dimension change when movement filtering is enabled, while the move itself is kept until the
 // replay world has joined and during that change so the client can finish the transition. Local server world packets
-// are dropped only when the caller asks for full world-packet suppression rather than delegating to downstream hooks.
+// are dropped only when the caller asks for full world-packet suppression rather than delegating to downstream hooks,
+// except chunk streams while a dimension transition is pending so the native switch handshake can complete.
 [[nodiscard]] constexpr ReplayPacketIsolation
 decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_t id) noexcept {
     if (!context.replayActive || context.injected) return ReplayPacketIsolation::Forward;
@@ -188,6 +189,10 @@ decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_
         return ReplayPacketIsolation::Forward;
     }
     if (context.dropLocalServerWorldPackets && isNativeServerPacketReplacedByReplay(id)) {
+        if (context.dimensionTransitionPending
+            && (id == PacketIds::FullChunkData || id == PacketIds::SubChunkPacket)) {
+            return ReplayPacketIsolation::Forward;
+        }
         return ReplayPacketIsolation::Drop;
     }
     return ReplayPacketIsolation::Forward;

@@ -1740,5 +1740,216 @@ TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
     EXPECT_FALSE(fake::replayState(ctx).listener.valid);
 }
 
+struct PersistentOutcomeHost final : game::IPlatformHost, game::IPersistentWorldCap {
+    explicit PersistentOutcomeHost(game::IPlatformHost& target) : base(target) {}
+
+    struct Call {
+        game::WorldGuard                                guard{};
+        std::vector<format::PersistentBlockUpdateEntry> updates;
+    };
+
+    game::IPlatformHost& base;
+    std::vector<Call>    calls;
+    std::function<game::Result<game::PersistentBlockApplyOutcome>(
+        game::WorldGuard, std::span<format::PersistentBlockUpdateEntry const>
+    )>
+        handler;
+
+    game::Context&                context() noexcept override { return base.context(); }
+    game::Context const&          context() const noexcept override { return std::as_const(base).context(); }
+    game::ISystemCap&             system() noexcept override { return base.system(); }
+    game::IClientSessionCap&      clientSession() noexcept override { return base.clientSession(); }
+    game::IWorldSessionCap&       worldSession() noexcept override { return base.worldSession(); }
+    game::IClientPacketCap&       clientPackets() noexcept override { return base.clientPackets(); }
+    game::IWorldPacketCap&        worldPackets() noexcept override { return base.worldPackets(); }
+    game::IActorAccessCap&        actors() noexcept override { return base.actors(); }
+    game::ITerrainAccessCap&      terrain() noexcept override { return base.terrain(); }
+    game::IPersistentWorldCap&    persistentWorld() noexcept override { return *this; }
+    game::ICameraPresentationCap& camera() noexcept override { return base.camera(); }
+    game::IRenderCap&             render() noexcept override { return base.render(); }
+    game::IAudioCap&              audio() noexcept override { return base.audio(); }
+
+    game::Result<game::PersistentUpdates> readPersistentUpdates(
+        game::WorldGuard g, std::uint16_t id, std::string_view payload
+    ) override {
+        return base.persistentWorld().readPersistentUpdates(g, id, payload);
+    }
+    game::Result<game::PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
+        game::WorldGuard g, std::span<format::PersistentBlockUpdateEntry const> updates
+    ) override {
+        calls.push_back({g, {updates.begin(), updates.end()}});
+        if (handler) return handler(g, updates);
+        return base.persistentWorld().applyPersistentBlockUpdates(g, updates);
+    }
+    game::Status applyPersistentItemUpdate(
+        game::WorldGuard g, format::PersistentItemUpdateEntry const& update
+    ) override {
+        return base.persistentWorld().applyPersistentItemUpdate(g, update);
+    }
+};
+
+using PersistentOutcomeTest = BasicWorldDriverTest<PersistentOutcomeHost>;
+
+std::string buildStartGamePayload(int32_t playerGameType, int32_t levelGameType) {
+    format::ByteBuffer buf;
+    buf.writeVarInt64(-1);
+    buf.writeUnsignedVarInt64(1ULL);
+    buf.writeVarInt(playerGameType);
+    buf.writeFloat(1.0f);
+    buf.writeFloat(64.0f);
+    buf.writeFloat(-2.0f);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(90.0f);
+    buf.writeUnsignedInt64(7ULL);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeString("minecraft:plains");
+    buf.writeVarInt(0);
+    buf.writeVarInt(1);
+    buf.writeVarInt(levelGameType);
+    buf.writeBool(false);
+    buf.writeVarInt(2);
+    buf.writeVarInt(0);
+    buf.writeVarInt(64);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeVarInt(-1);
+    buf.writeUnsignedVarInt(0u);
+    buf.writeBool(false);
+    buf.writeString("");
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeUnsignedVarInt(0u);
+    return std::move(buf.mBuffer);
+}
+
+TEST_F(WorldDriverTest, PrepareSnapshotConvertsEyeHeightToClampedFeetHeight) {
+    join();
+
+    format::PlaybackSnapshotContext snapshot{};
+    snapshot.dimensionId        = 1;
+    snapshot.dimensionMinHeight = 0;
+    snapshot.dimensionMaxHeight = 128;
+    snapshot.x                  = 12.5f;
+    snapshot.y                  = 65.62f;
+    snapshot.z                  = -4.0f;
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    auto req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_EQ(req->targetDimensionId, 1);
+    EXPECT_FLOAT_EQ(req->spawnPos.x, 12.5f);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 64.0f);
+    EXPECT_FLOAT_EQ(req->spawnPos.z, -4.0f);
+
+    driver.sync().resetDimensionTracking();
+    snapshot.dimensionMinHeight = 16;
+    snapshot.y                  = 17.0f; // 17.0 - 1.62 = 15.38 < 16
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 16.0f);
+
+    driver.sync().resetDimensionTracking();
+    snapshot.dimensionId        = 2;
+    snapshot.dimensionMinHeight = 0;
+    snapshot.dimensionMaxHeight = 256;
+    snapshot.y                  = 260.0f; // 260.0 - 1.62 = 258.38 > 255
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_EQ(req->targetDimensionId, 2);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 255.0f);
+}
+
+TEST_F(PersistentOutcomeTest, FlushRequeuesDeferredPreservingGuardAndOrderCountsFailedAndDropsAfterCap) {
+    join(Mode::Upgrade);
+    auto const guard = driver.sync().activeGuard();
+    auto drops = [&] {
+        format::ReplayCompatibilityReport report{};
+        driver.mergeCompatibilityStats(report);
+        return report.droppedBlocks;
+    };
+
+    driver.applyPersistentBlockUpdates({
+        0,
+        {{1, 2, 3, 0, "a"}, {4, 5, 6, 0, "b"}, {7, 8, 9, 0, "c"}}
+    });
+    driver.applyPersistentBlockUpdates({
+        0,
+        {{10, 11, 12, 0, "d"}}
+    });
+
+    std::size_t flushCall = 0;
+    platform.handler = [&](game::WorldGuard, std::span<format::PersistentBlockUpdateEntry const> updates) {
+        game::PersistentBlockApplyOutcome outcome;
+        ++flushCall;
+        if (flushCall == 1) {
+            outcome.deferred = {updates[2], updates[0]};
+            outcome.failed   = 1;
+        } else if (flushCall == 2) {
+            outcome.deferred = {updates[0]};
+        } else if (flushCall == 4) {
+            outcome.applied = updates.size();
+        } else {
+            outcome.deferred.assign(updates.begin(), updates.end());
+        }
+        return outcome;
+    };
+
+    // Flush 1: batch 1 fails 1 and defers {7, 1}; batch 2 defers {10}.
+    driver.drainPendingInjection(std::nullopt, false);
+    ASSERT_EQ(platform.calls.size(), 2u);
+    EXPECT_EQ(platform.calls[0].guard, guard);
+    EXPECT_EQ(platform.calls[1].guard, guard);
+    EXPECT_EQ(drops(), 1u);
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    // Flush 2: preserves guard, batch order, and deferred element order; batch 2 succeeds.
+    driver.drainPendingInjection(std::nullopt, false);
+    ASSERT_EQ(platform.calls.size(), 4u);
+    EXPECT_EQ(platform.calls[2].guard, guard);
+    ASSERT_EQ(platform.calls[2].updates.size(), 2u);
+    EXPECT_EQ(platform.calls[2].updates[0].x, 7);
+    EXPECT_EQ(platform.calls[2].updates[1].x, 1);
+    EXPECT_EQ(platform.calls[3].guard, guard);
+    ASSERT_EQ(platform.calls[3].updates.size(), 1u);
+    EXPECT_EQ(platform.calls[3].updates[0].x, 10);
+    EXPECT_EQ(drops(), 1u);
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    // Flushes 3..120 keep deferring without inflating droppedBlocks or settling.
+    for (int flush = 3; flush <= 120; ++flush) {
+        driver.drainPendingInjection(std::nullopt, false);
+        EXPECT_EQ(drops(), 1u);
+        EXPECT_FALSE(driver.isReplaySettled());
+    }
+
+    // Flush 121 hits kMaxBlockRetries (120), drops the 2 remaining entries, and settles.
+    driver.drainPendingInjection(std::nullopt, false);
+    EXPECT_EQ(drops(), 3u);
+    EXPECT_TRUE(driver.isReplaySettled());
+    auto const finalCallCount = platform.calls.size();
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    EXPECT_EQ(platform.calls.size(), finalCallCount);
+}
+
+TEST_F(WorldDriverTest, ObserveStartGameTypePrefersExplicitWorldDefaultGameType) {
+    join();
+
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/6, /*levelGameType=*/1));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 1);
+
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/5, /*levelGameType=*/2));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 2);
+
+    // Non-explicit worldDefaultGameType (5) falls back to explicit player identity gameType (6).
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/6, /*levelGameType=*/5));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 6);
+}
+
 } // namespace
 } // namespace playback::core::replay

@@ -243,6 +243,9 @@ private:
     void                              discardQueuedDispatches();
     void                              clearPendingPersistentOps();
     void                              flushPendingPersistentOps();
+    void applyBlockBatch(
+        game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
+    );
     [[nodiscard]] std::vector<format::PersistentBlockUpdateEntry> filterPersistentBlockUpdates(
         int32_t                                             dimensionId,
         std::span<format::PersistentBlockUpdateEntry const> entries
@@ -308,6 +311,8 @@ private:
         mBlockOverridesRetryCooldown   = 0;
         mBlockOverridesRetryRevision   = 0;
         mBlockOverridesRetryGuard      = {};
+        mBlockOverridesRetries         = 0;
+        mDeferredOverrides.clear();
     }
 
     uint64_t                                     mBlockOverridesRevision{0};
@@ -316,9 +321,12 @@ private:
     uint32_t                                     mBlockOverridesRetryCooldown{0};
     uint64_t                                     mBlockOverridesRetryRevision{0};
     game::WorldGuard                             mBlockOverridesRetryGuard{};
+    uint32_t                                     mBlockOverridesRetries{};
+    std::vector<format::PersistentBlockUpdateEntry> mDeferredOverrides;
     struct PersistentOp {
         game::WorldGuard                                                                                 guard;
         std::variant<std::vector<format::PersistentBlockUpdateEntry>, format::PersistentItemUpdateEntry> data;
+        uint32_t retries{};
     };
     std::vector<PersistentOp> mPendingPersistentOps;
     uint32_t                  mDroppedPackets{};

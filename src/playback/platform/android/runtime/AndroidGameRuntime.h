@@ -100,7 +100,8 @@ struct DimensionTeleportResult {
 using DimensionCompletion = std::function<void(DimensionTeleportResult)>;
 
 struct PersistentBlockApplyResult {
-    uint32_t applied{}, wrongDimension{}, deferred{}, dropped{};
+    uint32_t                                              applied{}, wrongDimension{}, dropped{};
+    std::vector<core::format::PersistentBlockUpdateEntry> deferred;
 };
 
 // View supplies level names as an additional check for queued native writes.
@@ -390,6 +391,66 @@ public:
                        applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
     [[nodiscard]] bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
+    struct PendingItemRegistry {
+        uint64_t    generation{};
+        std::string bytes;
+    };
+
+    void setReplayLaunchConfig(
+        std::string startGame,
+        std::string itemRegistry,
+        std::string resourcePacksInfo,
+        std::string resourcePackStack,
+        bool        enableServerResourcePacks
+    ) {
+        std::lock_guard lock(mReplayLaunchMutex);
+        ++mReplayLaunchGeneration;
+        mReplayLaunchActive              = true;
+        mReplayEnableServerResourcePacks = enableServerResourcePacks;
+        mReplayStartGameBytes            = std::move(startGame);
+        mReplayItemRegistryBytes         = std::move(itemRegistry);
+        mReplayResourcePacksInfoBytes    = std::move(resourcePacksInfo);
+        mReplayResourcePackStackBytes    = std::move(resourcePackStack);
+        mHasRecordedItemRegistry.store(!mReplayItemRegistryBytes.empty(), std::memory_order_release);
+        mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
+    }
+
+    void clearReplayLaunchConfig() {
+        std::lock_guard lock(mReplayLaunchMutex);
+        ++mReplayLaunchGeneration;
+        mReplayLaunchActive              = false;
+        mReplayEnableServerResourcePacks = false;
+        mReplayStartGameBytes.clear();
+        mReplayItemRegistryBytes.clear();
+        mReplayResourcePacksInfoBytes.clear();
+        mReplayResourcePackStackBytes.clear();
+        mHasRecordedItemRegistry.store(false, std::memory_order_release);
+        mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
+        mLoggedStartGameAnchorWarning.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool hasRecordedItemRegistry() const noexcept {
+        return mHasRecordedItemRegistry.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::optional<PendingItemRegistry> claimPendingItemRegistry() {
+        std::lock_guard lock(mReplayLaunchMutex);
+        if (!mReplayLaunchActive || mReplayItemRegistryBytes.empty()) return std::nullopt;
+        return PendingItemRegistry{mReplayLaunchGeneration, std::exchange(mReplayItemRegistryBytes, {})};
+    }
+
+    void restorePendingItemRegistry(PendingItemRegistry pending) {
+        if (pending.bytes.empty()) return;
+        std::lock_guard lock(mReplayLaunchMutex);
+        if (!mReplayLaunchActive || mReplayLaunchGeneration != pending.generation) return;
+        if (!mReplayItemRegistryBytes.empty()) return;
+        mReplayItemRegistryBytes = std::move(pending.bytes);
+    }
+
+    [[nodiscard]] bool takeStartGameAnchorWarningOnce() noexcept {
+        return !mLoggedStartGameAnchorWarning.exchange(true, std::memory_order_acq_rel);
+    }
+
     using LaunchWorldCallback = std::function<void(bool, std::string)>;
     void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);
     void cancelPendingWorldLaunch();
@@ -547,6 +608,7 @@ public:
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool                        hasObservedLocalDimension() const noexcept;
     [[nodiscard]] bool                        isDimensionTransitionScreenVisible() const noexcept;
+    [[nodiscard]] bool                        isWaitingForDimensionAck() const noexcept;
     [[nodiscard]] DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
     void               requestDimensionTeleport(DimensionTeleportRequest request, DimensionCompletion completion);
     void               cancelObserverServerTeleport(std::shared_ptr<std::atomic_bool> const& cancel) noexcept;
@@ -903,7 +965,7 @@ private:
     std::string                             mObservedWorldName;
     bool                                    mClientAvailable{false};
     bool                                    mLocalPlayerAvailable{false};
-    bool                                    mLocalDimensionWaitingForAck{false};
+    std::atomic<bool>                       mLocalDimensionWaitingForAck{false};
     uint64_t                                mLocalIdentityWorldSessionId{0};
     std::optional<int64_t>                  mLocalPlayerUniqueId;
     uint64_t                                mLocalPlayerRuntimeId{0};
@@ -1149,6 +1211,18 @@ private:
     std::unique_ptr<PackOwnership> mPackOwnership;
     std::filesystem::path          mActivePackMountDir;
     std::filesystem::path          mActivePackSharedTempDir;
+
+    mutable std::mutex mReplayLaunchMutex;
+    uint64_t           mReplayLaunchGeneration{0};
+    bool               mReplayLaunchActive{false};
+    bool               mReplayEnableServerResourcePacks{false};
+    std::string        mReplayStartGameBytes;
+    std::string        mReplayItemRegistryBytes;
+    std::string        mReplayResourcePacksInfoBytes;
+    std::string        mReplayResourcePackStackBytes;
+    std::atomic<bool>  mHasRecordedItemRegistry{false};
+    std::atomic<bool>  mLoggedItemRegistrySubWarning{false};
+    std::atomic<bool>  mLoggedStartGameAnchorWarning{false};
 };
 
 } // namespace playback::platform::android

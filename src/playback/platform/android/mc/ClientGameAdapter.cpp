@@ -1,6 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/audio/AudioHooks.h"
+#include "playback/configuration/ConfigStore.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
@@ -9,6 +10,7 @@
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/utils/Log.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -21,6 +23,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace playback::platform::android {
@@ -555,4 +558,72 @@ void dispatchDimensionTransitionPending(game::Context& c, int32_t id) {
     deliver(c, &game::Events::dimensionPending, id);
 }
 void dispatchLocalViewFrame(game::Context& c, float dt) { deliver(c, &game::Events::localViewSample, dt); }
+std::string resolveStartupLocale(game::Context& c) {
+    std::string activeLocale = game::system::activeLocale(c);
+    auto        preference   = game::system::readPreference(c, game::PreferenceFile::Config);
+    if (auto* text = std::get_if<0>(&preference)) {
+        if (*text) {
+            configuration::Config config;
+            config.locale.clear();
+            if (configuration::parseConfigJson(**text, config)) {
+                if (!config.locale.empty() && config.locale != "auto") activeLocale = std::move(config.locale);
+            } else {
+                playback::log::warn(c, "Android config.json is malformed; using system locale");
+            }
+        }
+    } else if (auto* error = game::errorOf(preference)) {
+        playback::log::warn(c, "Android config.json unavailable ({}); using system locale", error->reason);
+    }
+    return activeLocale;
+}
+bool dispatchClientTickWithSync(game::Context& c, int delta, game::WorldGuard& tickGuard, int64_t& tickStartNs) {
+    auto const       guard = game::currentGuard(c);
+    game::WorldGuard published;
+    {
+        std::lock_guard lock(c.mutex);
+        published = c.session.guard;
+    }
+    if (guard != published) dispatchSessionChanged(c, game::client::sessionState(c));
+    tickGuard   = guard;
+    tickStartNs = game::system::steadyNowNs(c);
+    return dispatchClientTick(c, {++c.clientTick, delta * .05, tickStartNs, guard, {}});
+}
+int64_t syncSessionBeforeUpdate(
+    game::Context&            c,
+    game::SessionState const& previous,
+    game::SessionState const& current,
+    bool&                     eglReady,
+    bool&                     launchReady,
+    game::WorldGuard const&   tickGuard,
+    int64_t                   tickStartNs
+) {
+    bool const ready  = AndroidEglOverlay::instance().isEglReady();
+    bool const launch = game::runtime().canLaunchReplayWorld();
+    if (game::hasSessionStateChanged(previous, current) || ready != eglReady || launch != launchReady) {
+        dispatchSessionChanged(c, current);
+        eglReady    = ready;
+        launchReady = launch;
+    }
+    bool recordFormClose = false;
+    if (current.guard == previous.guard && current.inWorld && previous.screenName == "third_party_server_screen"
+        && current.screenName != previous.screenName) {
+        std::lock_guard lock(c.mutex);
+        recordFormClose = c.mode == game::PacketCaptureMode::Recording;
+    }
+    if (recordFormClose) {
+        // Local form responses have no server echo. ClientboundCloseScreen has an empty body.
+        game::PacketView close{};
+        close.guard        = current.guard;
+        close.connectionId = current.connectionId;
+        close.packetId     = core::protocol::PacketIds::ClientboundCloseScreen;
+        dispatchPacket(c, close);
+    }
+    auto const now = game::system::steadyNowNs(c);
+    if (tickStartNs && current.guard == tickGuard && now > tickStartNs) {
+        constexpr float tickNs   = 50'000'000.f;
+        auto const      fraction = static_cast<float>(now - tickStartNs) / tickNs;
+        dispatchLocalViewFrame(c, std::clamp(fraction, 0.f, 1.f));
+    }
+    return now;
+}
 } // namespace playback::platform::android::mc

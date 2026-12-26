@@ -1,5 +1,30 @@
 #include "WorldInternal.h"
 #include "playback/game/caps/PacketBridgeCap.h"
+#include "mc/client/model/GeometryGroup.h"
+#include "mc/deps/core/file/PathView.h"
+#include "mc/deps/core/resource/ResourceLocation.h"
+#include "mc/deps/core/string/HashedString.h"
+#include "mc/deps/nbt/IntTag.h"
+#include "mc/network/packet/ItemData.h"
+#include "mc/network/packet/ItemRegistryPacket.h"
+#include "mc/network/packet/StartGamePacket.h"
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+#include "mc/world/level/block/definition/ServerBlockProperty.h"
+#endif
+#include "mc/resources/MinEngineVersion.h"
+#include "mc/resources/ResourcePackManager.h"
+#include "mc/world/item/registry/ItemRegistryManager.h"
+#include "mc/world/item/registry/ItemRegistryRef.h"
+#include "mc/world/level/block/Block.h"
+#include "mc/world/level/block/BlockType.h"
+#include "mc/world/level/block/components/BlockComponentDescription.h"
+#include "mc/world/level/block/definition/BlockComponentGroupDescription.h"
+#include "mc/world/level/block/definition/BlockDefinition.h"
+#include "mc/world/level/block/definition/BlockDefinitionGroup.h"
+#include "mc/world/level/block/definition/BlockDescription.h"
+#include "mc/world/level/block/registry/BlockTypeRegistry.h"
+#include <nlohmann/json.hpp>
+#include <unordered_set>
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/network/packet/AddPlayerPacket.h"
@@ -58,6 +83,199 @@ std::shared_ptr<::Packet> decode(MinecraftPacketIds id, std::string_view bytes) 
     ReadOnlyBinaryStream in(bytes, false);
     if (!p || p->getId() != id || !p->read(in) || !in.ensureReadCompleted()) return {};
     return p;
+}
+
+std::shared_ptr<ReplayPackPackets const> activeReplayPackPackets(Context& c) {
+    return c.replayLaunch.packPackets.load(std::memory_order_acquire);
+}
+
+bool hasRecordedItemRegistry(Context& c) {
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    return launch.active && launch.recordedItemRegistry;
+}
+
+std::optional<PendingItemRegistry> claimPendingItemRegistry(Context& c) {
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    if (!launch.active || launch.itemRegistryBytes.empty()) return std::nullopt;
+    return PendingItemRegistry{launch.generation, std::exchange(launch.itemRegistryBytes, {})};
+}
+
+void restorePendingItemRegistry(Context& c, PendingItemRegistry pending) {
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    if (launch.active && launch.generation == pending.generation && launch.itemRegistryBytes.empty())
+        launch.itemRegistryBytes = std::move(pending.bytes);
+}
+
+std::shared_ptr<::ItemRegistryPacket> decodePendingItemRegistry(PendingItemRegistry const& pending) try {
+    if (pending.bytes.empty()) return {};
+    auto read = [&] {
+        return std::static_pointer_cast<::ItemRegistryPacket>(
+            decode(MinecraftPacketIds::ItemRegistryPacket, pending.bytes)
+        );
+    };
+    if (!ItemRegistryManager::getItemRegistry().mWeakRegistry.expired()) return read();
+    auto client = clientInstance();
+    if (!client) return {};
+    auto registry = client->getItemRegistry();
+    if (registry.mWeakRegistry.expired()) return {};
+    ItemRegistryManager::ScopedItemRegistry scope(registry.mWeakRegistry);
+    return read();
+} catch (...) {
+    return {};
+}
+
+namespace {
+auto blockPropertyName(auto const& prop) -> std::string const& {
+    if constexpr (requires { prop.mName; prop.mTag; }) {
+        return prop.mName.get();
+    } else {
+        return prop.first;
+    }
+}
+
+auto blockPropertyTag(auto const& prop) -> CompoundTag const& {
+    if constexpr (requires { prop.mName; prop.mTag; }) {
+        return prop.mTag.get();
+    } else {
+        return prop.second;
+    }
+}
+
+void preloadRecordedBlockGeometry(auto const& properties) {
+    auto client = clientInstance();
+    if (!client) return;
+    auto geometry = client->getGeometryGroup();
+    std::unordered_set<std::string> paths;
+    auto collect = [&](auto const& self, CompoundTagVariant const& value) -> void {
+        if (auto const* text = std::get_if<StringTag>(&value.mTagStorage)) {
+            auto const& name = static_cast<std::string const&>(*text);
+            auto const marker = name.find(".block.");
+            if (!name.starts_with("geometry.") || marker == std::string::npos || marker <= 9) return;
+            auto path = "models/blocks/" + name.substr(9, marker - 9) + '/' + name.substr(marker + 7);
+            std::replace(path.begin(), path.end(), '.', '_');
+            paths.insert(path + ".geometry.json");
+        } else if (auto const* compound = std::get_if<CompoundTag>(&value.mTagStorage)) {
+            for (auto const& [key, nested] : *compound) self(self, nested);
+        }
+    };
+    for (auto const& prop : properties) {
+        for (auto const& [key, value] : blockPropertyTag(prop)) collect(collect, value);
+    }
+    auto const version = MinEngineVersion::fromString("0.0.0");
+    auto& resources = client->getResourcePackManager();
+    for (auto const& path : paths) {
+        std::string content;
+        if (resources.load(ResourceLocation{Core::PathView{path}}, content))
+            geometry->loadModelPackFromStringSync(path, content, version);
+    }
+}
+
+std::unordered_map<std::string, std::string> legacyBlockTextures() {
+    std::unordered_map<std::string, std::string> result;
+    auto client = clientInstance();
+    if (!client) return result;
+    compat::forEachBlocksJsonResource(*client, [&](std::string const& content) {
+        auto root = nlohmann::ordered_json::parse(content, nullptr, false);
+        if (!root.is_object()) return;
+        for (auto const& [name, value] : root.items()) {
+            auto const texture = value.find("textures");
+            if (texture == value.end()) continue;
+            std::string alias;
+            if (texture->is_string()) {
+                alias = texture->get<std::string>();
+            } else if (texture->is_object()) {
+                for (auto face : {"north", "up", "south", "east", "west", "down"}) {
+                    auto candidate = texture->find(face);
+                    if (candidate != texture->end() && candidate->is_string()) {
+                        alias = candidate->get<std::string>();
+                        break;
+                    }
+                }
+            }
+            if (!alias.empty()) result.emplace(name, std::move(alias));
+        }
+    });
+    return result;
+}
+} // namespace
+
+Status applyRecordedCustomBlocks(Context& c, Level& level) try {
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    if (!launch.active || launch.customBlocksApplied || !launch.startGame) return okStatus();
+    // Registration mutates native storage in stages; a second hook must never repeat a partial registration.
+    launch.customBlocksApplied = true;
+    auto const& properties = *launch.startGame->mBlockProperties;
+    if (properties.empty()) return okStatus();
+    level.initializeBlockDefinitionGroup();
+    auto* definitions = level.getBlockDefinitions();
+    if (!definitions) return unavailable(__func__);
+    auto& registry = BlockTypeRegistry::get();
+    std::optional<unsigned int> updaterVersion;
+    auto const findUpdaterVersion = [&](BlockType const& type) {
+        if (updaterVersion) return false;
+        for (auto const& permutation : *type.mBlockPermutations) {
+            if (!permutation) continue;
+            auto const& id = permutation->mSerializationId;
+            if (!id->contains("version", ::Tag::Type::Int)) continue;
+            updaterVersion = static_cast<unsigned int>(id->at("version").get<IntTag>().data);
+            return false;
+        }
+        return true;
+    };
+    [&]<class RegistryT = BlockTypeRegistry>(RegistryT& reg) {
+        if constexpr (requires { reg.forEachBlockType(findUpdaterVersion); }) {
+            reg.forEachBlockType(findUpdaterVersion);
+        } else {
+            for (auto const& entry : *reg.mBlockLookupMap) {
+                if (entry.second && !findUpdaterVersion(*entry.second)) break;
+            }
+        }
+    }(registry);
+    if (!updaterVersion) return unavailable(__func__);
+
+    preloadRecordedBlockGeometry(properties);
+    definitions->digestServerBlockProperties(properties);
+    std::vector<std::string> names;
+    std::vector<BlockDefinition const*> added;
+    for (auto const& prop : properties) {
+        auto const& name = blockPropertyName(prop);
+        names.push_back(name);
+        if (registry.lookupByName(HashedString{name}, false)) continue;
+        auto const* definition = definitions->tryGetBlockDefinition(name);
+        if (!definition) continue;
+        auto type = definitions->registerDataDrivenBlock(definition->mDescription);
+        if (!type) continue;
+        type->createBlockPermutations(*updaterVersion);
+        definitions->initBlockTypeFromDefinition(*type, *definition);
+        added.push_back(definition);
+    }
+
+    auto const textures = legacyBlockTextures();
+    std::vector<compat::BlockVisualInjectItem> visuals;
+    for (auto const& name : names) {
+        auto const* definition = definitions->tryGetBlockDefinition(name);
+        auto type = registry.lookupByName(HashedString{name}, false);
+        if (!definition || !type) continue;
+        auto const legacy = textures.find(name);
+        visuals.push_back({
+            const_cast<BlockType*>(&*type),
+            definition->mBaseComponents->getComponentDescription("minecraft:material_instances"),
+            definition->mBaseComponents->getComponentDescription("minecraft:geometry"),
+            legacy == textures.end() ? nullptr : &legacy->second
+        });
+    }
+    (void)compat::injectBlockVisualComponents(visuals);
+    for (auto const* definition : added) definitions->initializeBlockFromDefinition(*definition, level);
+    compat::setupDirectAccessBlocksIfSupported(registry);
+    registry.finalizeBlockComponentStorage();
+    compat::rebuildBlockPaletteFromDefinitions(level, registry, names);
+    return okStatus();
+} catch (...) {
+    return failed(__func__);
 }
 
 Status dispatch(Context& c, std::shared_ptr<::Packet> packet) {

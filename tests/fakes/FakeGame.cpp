@@ -420,6 +420,20 @@ public:
         c.inputs.profiles[profile.dimensionId] = profile;
         return okStatus();
     }
+    Status prepareReplayLaunchConfig(LaunchConfigPayloads const& payloads) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.replay.launchConfig = payloads;
+        c.replay.launchConfigCleared = false;
+        return okStatus();
+    }
+    Status clearReplayLaunchConfig() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.replay.launchConfigCleared = true;
+        ++c.replay.launchConfigClearCount;
+        return okStatus();
+    }
     Status launchReplayWorld(LaunchWorldRequest const& request) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
@@ -881,11 +895,15 @@ public:
         auto it = c.inputs.updatesByPacket.find({id, std::string(payload)});
         return it == c.inputs.updatesByPacket.end() ? c.inputs.persistentUpdates : it->second;
     }
-    Status applyPersistentBlockUpdates(WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates) override {
+    Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
+        WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates
+    ) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.persistentBlocks, g)) return *e;
         c.actions.blocks.insert(c.actions.blocks.end(), updates.begin(), updates.end());
-        return okStatus();
+        PersistentBlockApplyOutcome outcome;
+        outcome.applied = updates.size();
+        return outcome;
     }
     Status applyPersistentItemUpdate(WorldGuard g, core::format::PersistentItemUpdateEntry const& update) override {
         Lock lock(c.mutex);

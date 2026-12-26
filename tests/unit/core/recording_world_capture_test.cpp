@@ -250,7 +250,9 @@ struct WorldCaptureTest : ::testing::Test {
         enterWorld();
         capture.onRecordingStarted(session,{17,{}});
     }
-    void expectWorldState(WorldSnapshotStepResult const& bundle, int32_t time, int32_t rain, int32_t thunder) {
+    void expectWorldState(
+        WorldSnapshotStepResult const& bundle, int32_t time, int32_t rain, int32_t thunder, int32_t expectedMode
+    ) {
         auto const& packets = bundle.entityPackets;
         auto const id = &format::SerializedPacket::packetId;
         ASSERT_EQ(std::ranges::count(packets, ids::SetTime, id), 1);
@@ -264,7 +266,7 @@ struct WorldCaptureTest : ::testing::Test {
             std::ranges::find(packets, ids::UpdatePlayerGameType, id)->payload, &target
         );
         ASSERT_TRUE(mode);
-        EXPECT_EQ(*mode, session.gameType);
+        EXPECT_EQ(*mode, expectedMode);
         EXPECT_EQ(target, protocol::kRecordedPlayerUniqueId);
 
         ASSERT_EQ(std::ranges::count(packets, ids::GameRulesChanged, id), 1);
@@ -474,7 +476,7 @@ TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     EXPECT_EQ(bundle.levelChunkPackets.front().payload,data.level.payload);
     ASSERT_EQ(bundle.subChunkPackets.size(),1u);
     EXPECT_EQ(bundle.subChunkPackets.front().payload,data.subs.front().payload);
-    expectWorldState(bundle, 13000, 32767, 16383);
+    expectWorldState(bundle, 13000, 32767, 16383, 1);
     auto const actor = std::ranges::find(bundle.entityPackets, ids::AddPlayer, &format::SerializedPacket::packetId);
     ASSERT_TRUE(actor != bundle.entityPackets.end());
     EXPECT_EQ(actor->payload, spawn);
@@ -552,7 +554,7 @@ TEST_F(WorldCaptureTest, PassiveSeedSkipsCachedTerrainAndRemapsOnlyAtSnapshotCom
     EXPECT_EQ(result.configurationPackets.front().payload, inputs.itemRegistry);
     EXPECT_EQ(std::ranges::count(result.entityPackets, "list!", &format::SerializedPacket::payload), 1);
     EXPECT_EQ(std::ranges::count(result.entityPackets, "skin!", &format::SerializedPacket::payload), 1);
-    expectWorldState(result, 9000, 0, 0);
+    expectWorldState(result, 9000, 0, 0, 0); // Unknown session mode defaults to survival without StartGame.
 }
 
 TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPass) {
@@ -619,7 +621,7 @@ TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     capture.onRecordingStarted(session,{17,{}});
     auto bundle=capture.stepInitialSnapshot(false,false);
     ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
-    expectWorldState(bundle, 6000, 0, 0);
+    expectWorldState(bundle, 6000, 0, 0, 0);
     EXPECT_TRUE(bundle.context.hasView);
     EXPECT_FLOAT_EQ(bundle.context.y,65.f);
     EXPECT_FLOAT_EQ(bundle.context.fov,80.f);
@@ -628,7 +630,7 @@ TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
     bundle=capture.stepRotationSnapshot(true);
     ASSERT_EQ(bundle.status,Status::Ready);
-    expectWorldState(bundle, 18000, 0, 0);
+    expectWorldState(bundle, 18000, 0, 0, 0);
 }
 
 TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) {

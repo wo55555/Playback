@@ -28,4 +28,22 @@ Packet                    encode(::Packet const& packet);
 Status                    dispatch(Context& c, std::shared_ptr<::Packet> packet);
 ActorKey                  keyOf(Actor& a);
 
+struct PendingItemRegistry {
+    uint64_t    generation{};
+    std::string bytes;
+};
+
+Status prepareReplayLaunchConfig(Context&, LaunchConfigPayloads const&);
+Status clearReplayLaunchConfig(Context&);
+Status applyRecordedCustomBlocks(Context&, Level&);
+std::optional<PendingItemRegistry> claimPendingItemRegistry(Context&);
+void restorePendingItemRegistry(Context&, PendingItemRegistry);
+std::shared_ptr<::ItemRegistryPacket> decodePendingItemRegistry(PendingItemRegistry const&);
+bool hasRecordedItemRegistry(Context&);
+std::shared_ptr<ReplayPackPackets const> activeReplayPackPackets(Context&);
+
+// Owner thread only. Call without holding replayLaunch.mutex.
+Status loadCachedResourcePacks(Context&, ::ResourcePacksInfoPacket const&);
+Status removeCachedResourcePacks(Context&);
+
 } // namespace playback::game::world::internal

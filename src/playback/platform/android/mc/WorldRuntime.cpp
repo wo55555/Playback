@@ -1,5 +1,7 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 
+#include "playback/core/utils/Utf8Truncate.h"
+
 namespace playback::platform::android::detail {
 
 [[nodiscard]] bool hasPersistentNbtHooks(AndroidGameAnchors const& a) noexcept {
@@ -331,22 +333,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             return;
         }
 
-        std::string sanitizedName;
-        sanitizedName.reserve(22);
-        for (unsigned char ch : spec.levelName) {
-            if (ch >= 0x20u && ch <= 0x7Eu) {
-                sanitizedName.push_back(static_cast<char>(ch));
-                if (sanitizedName.size() >= 22u) {
-                    break;
-                }
-            }
-        }
-        while (!sanitizedName.empty() && sanitizedName.back() == ' ') {
-            sanitizedName.pop_back();
-        }
-        if (sanitizedName.empty()) {
-            sanitizedName = "Playback Replay";
-        }
+        std::string const sanitizedName = core::utils::sanitizeWorldDisplayName(spec.levelName, 22);
 
         McLibcxxString levelNameStr{};
         {
@@ -726,6 +713,10 @@ bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
     return mDimensionTransitionScreen.load(std::memory_order_acquire);
 }
 
+bool AndroidGameRuntime::isWaitingForDimensionAck() const noexcept {
+    return mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
+}
+
 auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
     -> decltype(std::declval<AndroidGameRuntime const&>().readDimensionTransitionSnapshot()) {
     std::lock_guard                             lock(mDimensionMutex);
@@ -733,7 +724,7 @@ auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
     snapshot.localDimensionId     = readLocalDimensionId();
     snapshot.playerAvailable      = mLocalPlayerAvailable;
     snapshot.clientAvailable      = mClientAvailable;
-    snapshot.waitingForAck        = mLocalDimensionWaitingForAck;
+    snapshot.waitingForAck        = mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
     snapshot.loadingScreenVisible = isDimensionTransitionScreenVisible();
     snapshot.readyToRender        = isInWorld() && snapshot.clientAvailable && !snapshot.loadingScreenVisible;
     return snapshot;
@@ -762,7 +753,7 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
         mDimensionTransitionScreen.store(false, std::memory_order_release);
         mClientAvailable             = false;
         mLocalPlayerAvailable        = false;
-        mLocalDimensionWaitingForAck = false;
+        mLocalDimensionWaitingForAck.store(false, std::memory_order_release);
         mLocalIdentityWorldSessionId = 0;
         mLocalPlayerUniqueId.reset();
         mLocalPlayerRuntimeId = 0;
@@ -1045,7 +1036,7 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
     if (mStopping.load(std::memory_order_acquire)) return;
     mClientAvailable             = clientAvailable;
     mLocalPlayerAvailable        = isSanePtr(lp);
-    mLocalDimensionWaitingForAck = waiting != 0;
+    mLocalDimensionWaitingForAck.store(waiting != 0, std::memory_order_release);
     mLocalIdentityWorldSessionId = mWorldSessionId.load(std::memory_order_acquire);
     mLocalPlayerUniqueId         = uniqueId;
     mLocalPlayerRuntimeId        = runtimeId;

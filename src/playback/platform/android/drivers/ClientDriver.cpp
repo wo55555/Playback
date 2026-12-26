@@ -245,7 +245,8 @@ SessionState AndroidClientSessionDriver::sessionState() {
     const auto sessionId = rt.worldSessionId();
     {
         std::lock_guard lock(ctx.mutex);
-        state.guard = {ctx.generation, sessionId, dimension.localDimensionId};
+        state.guard         = {ctx.generation, sessionId, dimension.localDimensionId};
+        state.replayPreview = ctx.presentationGuard == state.guard && ctx.presentation.visibility.screenPreview;
     }
     state.screenName             = rt.currentTopScreen();
     state.screenOpen             = !state.screenName.empty() && state.screenName != "hud_screen";
@@ -275,8 +276,7 @@ SessionState AndroidClientSessionDriver::sessionState() {
                 !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
             bool const isNormalWorld =
                 state.inWorld && !activeLevelId.empty() && !core::replay::isReplayWorldId(activeLevelId);
-            bool const isPlayOrOreUi =
-                state.screenName == "play_screen" || state.screenName == "ui://./hbui/index.html";
+            bool const isPlayOrOreUi = game::isReturnToStartPoppableScreen(state.screenName);
             bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
             if (arrivedStart || now >= *deadline || isNormalWorld) {
                 deadline.reset();
@@ -292,8 +292,7 @@ SessionState AndroidClientSessionDriver::sessionState() {
         }
     }
     if (checkReturnToStart) {
-        bool const popped = rt.popTopScreenIfExpected("play_screen")
-                         || rt.popTopScreenIfExpected("ui://./hbui/index.html");
+        bool const popped = rt.popTopScreenIfExpected(state.screenName);
         auto refreshedScreen = rt.currentTopScreen();
         if (refreshedScreen != state.screenName) {
             state.screenName = std::move(refreshedScreen);

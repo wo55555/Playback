@@ -6613,6 +6613,505 @@ void resolveAnimCompAndUseSync(ResolveContext const& ctx, AndroidGameAnchors& ou
     }
 }
 
+bool isMovkWHi16(uint32_t w, uint8_t rd, uint16_t imm16) noexcept {
+    return (w & 0xFFE00000u) == 0x72A00000u && (w & 0x1Fu) == rd && ((w >> 5) & 0xFFFFu) == imm16;
+}
+
+bool isMovkWLo16(uint32_t w, uint8_t rd, uint16_t imm16) noexcept {
+    return (w & 0xFFE00000u) == 0x72800000u && (w & 0x1Fu) == rd && ((w >> 5) & 0xFFFFu) == imm16;
+}
+
+bool isMovzWHi16(uint32_t w, uint16_t imm16, uint8_t* outRd) noexcept {
+    if ((w & 0xFFE00000u) != 0x52A00000u || ((w >> 5) & 0xFFFFu) != imm16) return false;
+    if (outRd) *outRd = static_cast<uint8_t>(w & 0x1Fu);
+    return true;
+}
+
+bool isFmovSW(uint32_t w, uint8_t* outSd, uint8_t* outWn) noexcept {
+    if ((w & 0xFFFFFC00u) != 0x1E270000u) return false;
+    if (outSd) *outSd = static_cast<uint8_t>(w & 0x1Fu);
+    if (outWn) *outWn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+    return true;
+}
+
+bool isFcmpSReg(uint32_t w, uint8_t* outSn, uint8_t* outSm) noexcept {
+    // Matches both fcmp sN, sM (opc2=0x00) and fcmpe sN, sM (opc2=0x10), excluding #0.0 form.
+    if ((w & 0xFFE0FC0Fu) != 0x1E202000u) return false;
+    if (outSn) *outSn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+    if (outSm) *outSm = static_cast<uint8_t>((w >> 16) & 0x1Fu);
+    return true;
+}
+
+bool isCbzW(uint32_t w, uint8_t reg) noexcept {
+    return (w & 0xFF000000u) == 0x34000000u && (w & 0x1Fu) == reg;
+}
+
+bool isCbnzW(uint32_t w, uint8_t reg) noexcept {
+    return (w & 0xFF000000u) == 0x35000000u && (w & 0x1Fu) == reg;
+}
+
+void updateTempFloatMask(uint32_t w, uint32_t& loMask, uint32_t& hiMask, uint32_t& tempMask) noexcept {
+    constexpr uint16_t kTempLo = 0x999Au; // 0.15f (0x3E19999A)
+    constexpr uint16_t kTempHi = 0x3E19u;
+    if (arm64decode::isBl(w) || decBrBlr(w)) {
+        // Caller-saved w0..w18 are clobbered across calls; w19..w28 survive.
+        constexpr uint32_t kCallerSaved = 0x0007FFFFu;
+        loMask &= ~kCallerSaved;
+        hiMask &= ~kCallerSaved;
+        tempMask &= ~kCallerSaved;
+        return;
+    }
+    if (auto const mz = decMovzW(w); mz && mz->rd < 31u) {
+        uint32_t const bit = 1u << mz->rd;
+        tempMask &= ~bit;
+        hiMask &= ~bit;
+        if (mz->imm16 == kTempLo) loMask |= bit;
+        else loMask &= ~bit;
+        return;
+    }
+    uint8_t mzHiRd = 31u;
+    if (isMovzWHi16(w, kTempHi, &mzHiRd) && mzHiRd < 31u) {
+        uint32_t const bit = 1u << mzHiRd;
+        tempMask &= ~bit;
+        loMask &= ~bit;
+        hiMask |= bit;
+        return;
+    }
+    if ((w & 0xFFE00000u) == 0x72A00000u || (w & 0xFFE00000u) == 0x72800000u) {
+        uint8_t const rd = static_cast<uint8_t>(w & 0x1Fu);
+        if (rd < 31u) {
+            uint32_t const bit = 1u << rd;
+            if ((loMask & bit) != 0u && isMovkWHi16(w, rd, kTempHi)) {
+                tempMask |= bit;
+                loMask &= ~bit;
+            } else if ((hiMask & bit) != 0u && isMovkWLo16(w, rd, kTempLo)) {
+                tempMask |= bit;
+                hiMask &= ~bit;
+            } else {
+                loMask &= ~bit;
+                hiMask &= ~bit;
+                tempMask &= ~bit;
+            }
+        }
+        return;
+    }
+    uint32_t const active = loMask | hiMask | tempMask;
+    if (active != 0u) {
+        for (uint32_t reg = 0u; reg < 31u; ++reg) {
+            uint32_t const bit = 1u << reg;
+            if ((active & bit) != 0u && overwritesReg(w, reg)) {
+                loMask &= ~bit;
+                hiMask &= ~bit;
+                tempMask &= ~bit;
+            }
+        }
+    }
+}
+
+void scanBiomeTempPattern(
+    RuntimeImage const&                        img,
+    uintptr_t                                  fn,
+    bool                                       requireCset,
+    std::set<std::pair<uintptr_t, uintptr_t>>& hits
+) {
+    if (!img.isText(fn) || img.isPltStub(fn)) return;
+    auto const [sz, code, cnt] = img.getFuncInsns(fn, 2048u);
+    (void)sz;
+    if (!code || cnt < 8u) return;
+
+    uint32_t loMask   = 0u;
+    uint32_t hiMask   = 0u;
+    uint32_t tempMask = 0u;
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const w = code[i];
+        if (auto const br = decBBl(w, fn + i * 4u); br && br->isBl) {
+            uintptr_t const getBiome = img.resolveVeneer(br->target);
+            if (img.isText(getBiome) && !img.isPltStub(getBiome)) {
+                size_t const ldEnd = std::min(cnt, i + 4u);
+                for (size_t j = i + 1u; j < ldEnd; ++j) {
+                    auto const ld = decLdrbUimm(code[j]);
+                    if (!ld || ld->rn != 0u || ld->off != 0x40 || ld->rt >= 31u) continue;
+                    size_t const cbzEnd = std::min(cnt, j + 5u);
+                    for (size_t k = j + 1u; k < cbzEnd; ++k) {
+                        if (!isCbzW(code[k], ld->rt)) continue;
+                        size_t const blEnd = std::min(cnt, k + 9u);
+                        for (size_t m = k + 1u; m < blEnd; ++m) {
+                            auto const br2 = decBBl(code[m], fn + m * 4u);
+                            if (!br2 || !br2->isBl) continue;
+                            uintptr_t const getTemp = img.resolveVeneer(br2->target);
+                            if (!img.isText(getTemp) || img.isPltStub(getTemp) || getTemp == getBiome) break;
+
+                            uint32_t     locLo   = loMask;
+                            uint32_t     locHi   = hiMask;
+                            uint32_t     locTemp = tempMask;
+                            uint32_t     sMask   = 0u;
+                            bool         matched = false;
+                            size_t const fEnd    = std::min(cnt, m + 13u);
+                            for (size_t t = m + 1u; t < fEnd; ++t) {
+                                uint32_t const wt = code[t];
+                                if (arm64decode::isBl(wt) || decBrBlr(wt) || wt == kInsnRet) break;
+                                uint8_t sd = 31u, wn = 31u;
+                                if (isFmovSW(wt, &sd, &wn)) {
+                                    if (sd < 31u) {
+                                        if (wn < 31u && (locTemp & (1u << wn)) != 0u) sMask |= (1u << sd);
+                                        else sMask &= ~(1u << sd);
+                                    }
+                                    continue;
+                                }
+                                uint8_t sn = 31u, sm = 31u;
+                                if (isFcmpSReg(wt, &sn, &sm) && sn == 0u && sm < 31u && (sMask & (1u << sm)) != 0u) {
+                                    if (!requireCset) {
+                                        matched = true;
+                                    } else if (t + 1u < cnt && (code[t + 1u] & 0x7FE00C00u) == 0x1A800400u) {
+                                        matched = true;
+                                    }
+                                    break;
+                                }
+                                updateTempFloatMask(wt, locLo, locHi, locTemp);
+                            }
+                            if (matched) {
+                                hits.emplace(getBiome, getTemp);
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        updateTempFloatMask(w, loMask, hiMask, tempMask);
+    }
+}
+
+void resolveWeatherBiomeTemperature(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+    if (out.lrpTickRainVa == 0u) return;
+
+    auto const [trSz, trCode, trCnt] = img.getFuncInsns(out.lrpTickRainVa, 64u);
+    (void)trSz;
+    if (!trCode || trCnt == 0u) return;
+
+    uintptr_t calcRainVa = 0u;
+    for (size_t i = 0u; i < trCnt; ++i) {
+        auto const br = decBBl(trCode[i], out.lrpTickRainVa + i * 4u);
+        if (!br || !br->isBl) continue;
+        uintptr_t const tgt = img.resolveVeneer(br->target);
+        if (img.isText(tgt) && !img.isPltStub(tgt)) {
+            calcRainVa = tgt;
+            break;
+        }
+    }
+    if (calcRainVa == 0u) return;
+
+    std::set<std::pair<uintptr_t, uintptr_t>> hits;
+
+    // Primary: calcRainState -> 1st bl (WeatherRenderer::doRainUpdate), and calcRainState itself (inlined builds).
+    auto const [crSz, crCode, crCnt] = img.getFuncInsns(calcRainVa, 512u);
+    (void)crSz;
+    if (crCode && crCnt > 0u) {
+        uintptr_t doRainVa = 0u;
+        for (size_t i = 0u; i < crCnt && i < 64u; ++i) {
+            auto const br = decBBl(crCode[i], calcRainVa + i * 4u);
+            if (!br || !br->isBl) continue;
+            uintptr_t const tgt = img.resolveVeneer(br->target);
+            if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                doRainVa = tgt;
+                break;
+            }
+        }
+        if (doRainVa != 0u) {
+            scanBiomeTempPattern(img, doRainVa, false, hits);
+        }
+        if (hits.empty()) {
+            scanBiomeTempPattern(img, calcRainVa, false, hits);
+        }
+
+        // Backup: inside calcRainState, after `ldrb w?, [x0, #0x40]; cbz`, follow bl into Weather::isRainingAt.
+        if (hits.empty()) {
+            for (size_t i = 0u; i + 2u < crCnt; ++i) {
+                auto const ld = decLdrbUimm(crCode[i]);
+                if (!ld || ld->rn != 0u || ld->off != 0x40 || ld->rt >= 31u) continue;
+                bool sawCbz = false;
+                for (size_t j = i + 1u; j < std::min(crCnt, i + 5u); ++j) {
+                    if (isCbzW(crCode[j], ld->rt)) {
+                        sawCbz = true;
+                        break;
+                    }
+                }
+                if (!sawCbz) continue;
+                for (size_t j = i + 1u; j < std::min(crCnt, i + 16u); ++j) {
+                    auto const br = decBBl(crCode[j], calcRainVa + j * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                        scanBiomeTempPattern(img, tgt, true, hits);
+                    }
+                }
+            }
+        }
+    }
+
+    if (hits.size() == 1u) {
+        out.blockSourceGetBiomeVa = hits.begin()->first;
+        out.biomeGetTemperatureVa = hits.begin()->second;
+    } else {
+        out.notes.push_back(
+            "Biome::getTemperature: expected 1 (getBiome,getTemperature) pair, got " + std::to_string(hits.size())
+        );
+    }
+}
+
+void resolveLrpCameraUnderLiquid(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+    if (out.lrpPreRenderUpdateVa == 0u) return;
+
+    auto const [preSz, preCode, preCnt] = img.getFuncInsns(out.lrpPreRenderUpdateVa, 96u);
+    (void)preSz;
+    if (!preCode || preCnt == 0u) return;
+
+    // Collect candidate LRC::preRenderUpdate callees (skip tiny static-init helpers).
+    std::vector<uintptr_t> callees;
+    for (size_t i = 0u; i < preCnt && callees.size() < 4u; ++i) {
+        auto const br = decBBl(preCode[i], out.lrpPreRenderUpdateVa + i * 4u);
+        if (!br || !br->isBl) continue;
+        uintptr_t const tgt = img.resolveVeneer(br->target);
+        if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+        auto const [st, en] = img.funcBounds(tgt);
+        if (en > st && (en - st) >= 0x200u) {
+            callees.push_back(tgt);
+        }
+    }
+
+    std::set<std::ptrdiff_t> cands;
+    // Pattern A (1.26.40–1.26.66): mov w2,#5; bl fn -> strb [self,#offW]; ... mov w2,#6; bl fn -> strb [self,#offL]
+    //                              -> orr -> tbz -> ldrb [self,#offP] -> strb [self,#offLiq]
+    for (uintptr_t callee : callees) {
+        auto const [sz, code, cnt] = img.getFuncInsns(callee, 2048u);
+        (void)sz;
+        if (!code || cnt < 16u) continue;
+        for (size_t i = 0u; i + 12u < cnt; ++i) {
+            auto const m5 = decMovzW(code[i]);
+            if (!m5 || m5->rd != 2u || m5->imm16 != 5u) continue;
+            uintptr_t fnCheck = 0u;
+            size_t    bl5     = cnt;
+            for (size_t j = i + 1u; j < std::min(cnt, i + 4u); ++j) {
+                if (auto const br = decBBl(code[j], callee + j * 4u); br && br->isBl) {
+                    fnCheck = img.resolveVeneer(br->target);
+                    bl5     = j;
+                    break;
+                }
+            }
+            if (fnCheck == 0u || bl5 >= cnt) continue;
+            std::optional<MemOp> stW;
+            size_t               stWIdx = cnt;
+            for (size_t j = bl5 + 1u; j < std::min(cnt, bl5 + 5u); ++j) {
+                if (auto const s = decStrbUimm(code[j]); s && s->off >= 0x400 && s->off <= 0x1000 && s->rn < 31u) {
+                    stW    = s;
+                    stWIdx = j;
+                    break;
+                }
+            }
+            if (!stW || stWIdx >= cnt) continue;
+            for (size_t j = stWIdx + 1u; j < std::min(cnt, stWIdx + 10u); ++j) {
+                auto const m6 = decMovzW(code[j]);
+                if (!m6 || m6->rd != 2u || m6->imm16 != 6u) continue;
+                size_t bl6 = cnt;
+                for (size_t k = j + 1u; k < std::min(cnt, j + 4u); ++k) {
+                    if (auto const br = decBBl(code[k], callee + k * 4u); br && br->isBl) {
+                        if (img.resolveVeneer(br->target) == fnCheck) bl6 = k;
+                        break;
+                    }
+                }
+                if (bl6 >= cnt) continue;
+                bool         sawLdW  = false;
+                bool         sawStL  = false;
+                bool         sawOrr  = false;
+                bool         sawTbz  = false;
+                bool         sawLdP  = false;
+                size_t const scanEnd = std::min(cnt, bl6 + 16u);
+                for (size_t k = bl6 + 1u; k < scanEnd; ++k) {
+                    uint32_t const wk = code[k];
+                    if (auto const l = decLdrbUimm(wk); l && l->rn == stW->rn) {
+                        if (l->off == stW->off) sawLdW = true;
+                        else if (sawTbz && l->off == stW->off + 2) sawLdP = true;
+                    } else if (auto const s = decStrbUimm(wk); s && s->rn == stW->rn) {
+                        if (s->off == stW->off + 3) sawStL = true;
+                        else if (sawLdW && sawStL && sawOrr && sawTbz && sawLdP && s->off == stW->off + 1) {
+                            cands.insert(static_cast<std::ptrdiff_t>(s->off));
+                            break;
+                        }
+                    } else if (isOrrWReg(wk)) {
+                        sawOrr = true;
+                    } else if (decTbzBit0W(wk, callee + k * 4u, false)) {
+                        sawTbz = true;
+                    }
+                }
+                break;
+            }
+        }
+        if (!cands.empty()) break;
+    }
+
+    // Pattern B (1.26.10–1.26.33): inlined MaterialType::Lava (cmp w?,#6) -> strb [self,#offL]
+    //                              -> ldrb [self,#offW] -> cbnz -> ldrb [self,#offP] -> strb [self,#offLiq]
+    if (cands.empty()) {
+        for (uintptr_t callee : callees) {
+            auto const [sz, code, cnt] = img.getFuncInsns(callee, 2048u);
+            (void)sz;
+            if (!code || cnt < 16u) continue;
+            for (size_t i = 0u; i + 16u < cnt; ++i) {
+                if (!decCmpWImm(code[i], 6u)) continue;
+                size_t const lEnd = std::min(cnt, i + 20u);
+                for (size_t j = i + 1u; j < lEnd; ++j) {
+                    auto const stL = decStrbUimm(code[j]);
+                    if (!stL || stL->rn >= 31u || stL->off < 0x400 || stL->off > 0x1000) continue;
+                    bool         sawLdW  = false;
+                    uint8_t      ldWReg  = 31u;
+                    bool         sawCbnz = false;
+                    bool         sawLdP  = false;
+                    size_t const scanEnd = std::min(cnt, j + 20u);
+                    for (size_t k = j + 1u; k < scanEnd; ++k) {
+                        uint32_t const wk = code[k];
+                        if (auto const l = decLdrbUimm(wk); l && l->rn == stL->rn) {
+                            if (l->off == stL->off - 3 && l->rt < 31u) {
+                                sawLdW = true;
+                                ldWReg = l->rt;
+                            } else if (sawCbnz && l->off == stL->off - 1) {
+                                sawLdP = true;
+                            }
+                        } else if (sawLdW && !sawCbnz && ldWReg < 31u && isCbnzW(wk, ldWReg)) {
+                            sawCbnz = true;
+                        } else if (auto const s = decStrbUimm(wk);
+                                   sawLdW && sawCbnz && sawLdP && s && s->rn == stL->rn && s->off == stL->off - 2) {
+                            cands.insert(static_cast<std::ptrdiff_t>(s->off));
+                            break;
+                        }
+                    }
+                    if (!cands.empty()) break;
+                }
+                if (!cands.empty()) break;
+            }
+            if (!cands.empty()) break;
+        }
+    }
+
+    if (cands.size() == 1u) {
+        out.lrpCameraUnderLiquidOff = *cands.begin();
+    } else {
+        out.notes.push_back(
+            "LevelRendererPlayer::cameraUnderLiquid: expected 1 candidate, got " + std::to_string(cands.size())
+        );
+    }
+}
+
+void resolveBlockSourceDimensionAndLevel(ResolveContext& ctx) {
+    auto const& img     = ctx.img;
+    auto&       out     = ctx.out;
+    auto const& bsSlots = ctx.getSlots("BlockSource");
+    if (bsSlots.empty()) return;
+
+    // 1) BlockSource::getDimensionId: ldr x0,[x0,#dimOff]; ldr x8,[x0]; ldr x1,[x8,#(dimGetIdSlot*8)]; br x1
+    if (out.dimensionGetIdSlot >= 0) {
+        int32_t const dimIdByteOff = out.dimensionGetIdSlot * 8;
+        struct DimIdCand {
+            int            slot   = -1;
+            uintptr_t      fn     = 0;
+            std::ptrdiff_t dimOff = -1;
+        };
+        std::vector<DimIdCand> dimCands;
+        for (size_t s = 0u; s < bsSlots.size(); ++s) {
+            uintptr_t const fn = bsSlots[s];
+            if (!img.isText(fn) || img.isPltStub(fn)) continue;
+            auto const [ins, cnt] = img.getInsns(fn, 4u);
+            if (!ins || cnt != 4u) continue;
+            auto const ldDim = decLdrXUimm(ins[0]);
+            auto const ldVt  = decLdrXUimm(ins[1]);
+            auto const ldFn  = decLdrXUimm(ins[2]);
+            auto const brFn  = decBrBlr(ins[3]);
+            if (!ldDim || !ldVt || !ldFn || !brFn || brFn->isBlr) continue;
+            if (ldDim->rn != 0u || ldDim->rt != 0u || ldDim->off <= 0 || ldDim->off > 0x100) continue;
+            if (ldVt->rn != ldDim->rt || ldVt->off != 0 || ldVt->rt >= 31u) continue;
+            if (ldFn->rn != ldVt->rt || ldFn->off != dimIdByteOff || ldFn->rt >= 31u) continue;
+            if (brFn->rn != ldFn->rt) continue;
+            dimCands.push_back({static_cast<int>(s), fn, static_cast<std::ptrdiff_t>(ldDim->off)});
+        }
+        if (dimCands.size() == 1u) {
+            out.blockSourceGetDimensionIdSlot = dimCands[0].slot;
+            out.blockSourceGetDimensionIdVa   = dimCands[0].fn;
+            out.blockSourceDimensionOff       = dimCands[0].dimOff;
+        } else {
+            out.notes.push_back(
+                "BlockSource::getDimensionId: expected 1 candidate, got " + std::to_string(dimCands.size())
+            );
+        }
+    }
+
+    // 2) BlockSource::getLevel: `ldr x0,[x0,#lvlOff]; ret` (lvlOff != dimOff), confirmed by vcall in lrpTickRain.
+    std::unordered_map<int, std::pair<uintptr_t, std::ptrdiff_t>> lvlGetters;
+    for (size_t s = 0u; s < bsSlots.size(); ++s) {
+        uintptr_t const fn = bsSlots[s];
+        if (!img.isText(fn) || img.isPltStub(fn)) continue;
+        auto const [ins, cnt] = img.getInsns(fn, 2u);
+        if (!ins || cnt != 2u || ins[1] != kInsnRet) continue;
+        auto const ld = decLdrXUimm(ins[0]);
+        if (!ld || ld->rt != 0u || ld->rn != 0u || ld->off <= 0 || ld->off > 0x100) continue;
+        if (out.blockSourceDimensionOff >= 0 && static_cast<std::ptrdiff_t>(ld->off) == out.blockSourceDimensionOff) {
+            continue;
+        }
+        lvlGetters.emplace(static_cast<int>(s), std::make_pair(fn, static_cast<std::ptrdiff_t>(ld->off)));
+    }
+
+    if (!lvlGetters.empty() && out.lrpTickRainVa != 0u) {
+        auto const [trSz, trCode, trCnt] = img.getFuncInsns(out.lrpTickRainVa, 128u);
+        (void)trSz;
+        std::set<int> matchedSlots;
+        for (size_t i = 0u; trCode && i + 2u < trCnt; ++i) {
+            auto const ldVt = decLdrXUimm(trCode[i]);
+            if (!ldVt || ldVt->off != 0 || ldVt->rn >= 31u || ldVt->rt >= 31u) continue;
+            uint8_t const objReg = ldVt->rn;
+            uint8_t const vtReg  = ldVt->rt;
+            for (size_t j = i + 1u; j < std::min(trCnt, i + 4u); ++j) {
+                uint32_t const wj = trCode[j];
+                if (arm64decode::isBl(wj) || decBrBlr(wj) || wj == kInsnRet) break;
+                auto const ldFn = decLdrXUimm(wj);
+                if (ldFn && ldFn->rn == vtReg && ldFn->off >= 0 && (ldFn->off % 8) == 0 && ldFn->rt < 31u) {
+                    int const slot = ldFn->off / 8;
+                    if (lvlGetters.find(slot) != lvlGetters.end()) {
+                        bool sawSelf = false;
+                        for (size_t k = i + 1u; k < std::min(trCnt, j + 4u); ++k) {
+                            uint32_t const wk = trCode[k];
+                            if (auto const mv = decMovXReg(wk); mv && mv->dst == 0u && mv->src == objReg) {
+                                sawSelf = true;
+                            }
+                            if (auto const br = decBrBlr(wk); br && br->isBlr && br->rn == ldFn->rt) {
+                                if (sawSelf) matchedSlots.insert(slot);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (overwritesReg(wj, vtReg)) break;
+            }
+        }
+        if (matchedSlots.size() == 1u) {
+            int const slot              = *matchedSlots.begin();
+            auto const [fn, off]        = lvlGetters[slot];
+            out.blockSourceGetLevelSlot = slot;
+            out.blockSourceGetLevelVa   = fn;
+            out.blockSourceLevelOff     = off;
+        } else {
+            out.notes.push_back(
+                "BlockSource::getLevel: expected 1 vcall-confirmed slot in tickRain, got "
+                + std::to_string(matchedSlots.size())
+            );
+        }
+    }
+}
+
 } // namespace
 
 void resolveEntityRenderAnchors(ResolveContext& ctx) {
@@ -7095,6 +7594,9 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
         }
     }
     resolveAnimCompAndUseSync(ctx, out);
+    resolveWeatherBiomeTemperature(ctx);
+    resolveLrpCameraUnderLiquid(ctx);
+    resolveBlockSourceDimensionAndLevel(ctx);
 }
 
 } // namespace playback::platform::android::anchors_detail

@@ -72,7 +72,9 @@ uint64_t cancelServerObserver(Context& c) {
 
 bool allowServerSubTick(Context& c, Level const* level) {
     std::lock_guard lock(c.mutex);
-    if (!c.simulation.suppressServerSubTick) return true;
+    if (!c.simulation.suppressServerSubTick || !level) return true;
+    auto const& levelId = level->getLevelId();
+    if (!core::replay::isReplayWorldId(levelId) || levelId != c.launch.levelId) return true;
     if (observerPulse.level != level || observerPulse.guard != c.session.guard || !c.events) {
         observerPulse.reset();
         return false;
@@ -216,9 +218,12 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.localRuntimeId         = player->getRuntimeID().rawID;
         s.localPlayerUuid        = std::bit_cast<UuidBytes>(player->getUuid());
         s.localIdentityTrusted   = s.localActorId && s.localRuntimeId && *s.localPlayerUuid != UuidBytes{};
-        s.gameType = core::protocol::resolvePlayerGameType(
-            static_cast<int32_t>(player->getPlayerGameType()), static_cast<int32_t>(level->getDefaultGameType())
-        );
+        auto const rawPlayerType    = static_cast<int32_t>(player->getPlayerGameType());
+        auto const worldDefaultType = static_cast<int32_t>(level->getDefaultGameType());
+        s.gameType = core::protocol::isExplicitPlayerGameType(rawPlayerType)
+                          || core::protocol::isExplicitPlayerGameType(worldDefaultType)
+                        ? core::protocol::resolvePlayerGameType(rawPlayerType, worldDefaultType)
+                        : -1;
         s.localViewSampleRate    = 60;
         s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
                     && bool(player->getDimension().mChunkSource);

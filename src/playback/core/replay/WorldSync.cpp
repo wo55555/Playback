@@ -1,6 +1,9 @@
 #include "playback/core/replay/WorldSync.h"
 
 #include "playback/io/ReplayPackArchive.h"
+#include "playback/io/ZipArchive.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/game/System.h"
@@ -18,12 +21,16 @@ namespace playback::core::replay {
 namespace {
 
 using PackStatus = ServerResourcePackStatus;
+namespace packs = playback::core::io::packs;
 using namespace std::chrono_literals;
 
 constexpr float kLeaveSettleSec   = 0.4f;
 constexpr float kLaunchSettleSec  = 0.5f;
 constexpr float kDeleteGraceSec   = 1.0f;
 constexpr float kLeaveTimeoutSec  = 30.0f;
+constexpr float kAwaitLaunchCancelTimeoutSec = 10.0f;
+constexpr float kShutdownLaunchCancelTimeoutSec = 3.0f;
+constexpr float kLeaveHardTimeoutSec = 35.0f;
 constexpr float kLaunchTimeoutSec = 120.0f;
 constexpr float kDeleteTimeoutSec               = 30.0f;
 constexpr float kMaxTickDtSec                   = 0.25f;
@@ -44,6 +51,70 @@ bool reject(std::string* error, std::string_view reason) {
     return false;
 }
 
+// Match the manual pack identities captured by WorldCapture. Never use packet strings as paths.
+std::vector<game::ResourcePackEntry> declaredPacks(std::string_view payload, bool info) {
+    format::ByteBuffer buf(payload);
+    if (info) {
+        auto mode = buf.getByte();
+        if (!mode || mode.value() >= 5 || (mode.value() && !buf.getBool())) return {};
+        constexpr size_t header = 4 + 16 + 3 * sizeof(uint32_t) + 1;
+        if (buf.mReadPointer + header > payload.size()) return {};
+        buf.mReadPointer += header;
+    }
+    auto count = buf.getUnsignedVarInt();
+    if (!count || count.value() > 4096) return {};
+    std::vector<game::ResourcePackEntry> entries;
+    for (uint32_t i = 0; i < count.value(); ++i) {
+        std::string uuid;
+        if (info) {
+            game::UuidBytes bytes{};
+            for (auto offset : {0, 8}) {
+                auto half = buf.getUnsignedInt64();
+                if (!half) return {};
+                for (int j = 0; j < 8; ++j) bytes[offset + 7 - j] = static_cast<uint8_t>(half.value() >> (8 * j));
+            }
+            uuid = protocol::formatUuidString(bytes);
+        } else {
+            auto id = buf.getString(36);
+            if (!id || id.value().size() != 36) return {};
+            uuid = packs::lowercase(id.value());
+        }
+        auto version = buf.getString(256);
+        if (!version || version.value().empty()) return {};
+        if (info && (!buf.getUnsignedInt64() || !buf.getString(32768) || !buf.getString(32768)
+                     || !buf.getString(32768) || !buf.getBool() || !buf.getBool() || !buf.getBool())) return {};
+        if (!buf.getString(32768)) return {};
+        entries.push_back({std::move(uuid), version.value(), {}, i});
+    }
+    return entries;
+}
+
+bool resolveCachedPacks(
+    std::vector<game::ResourcePackEntry>& entries,
+    std::vector<game::ResourcePackEntry> const& active,
+    std::filesystem::path const& cache
+) {
+    if (entries.empty()) return false;
+    std::erase_if(entries, [&](auto const& entry) {
+        auto const key = packs::packKey(entry.uuid, entry.version);
+        return std::ranges::any_of(active, [&](auto const& pack) { return packs::packKey(pack.uuid, pack.version) == key; });
+    });
+    if (entries.empty()) return true;
+    if (cache.empty()) return false;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(cache / "replay_cache", ec), end; !ec && it != end; it.increment(ec)) {
+        auto const& root = it->path();
+        std::error_code check;
+        if (!std::filesystem::is_regular_file(root / "complete", check)) continue;
+        for (auto& entry : entries) {
+            if (!entry.path.empty()) continue;
+            auto const key = packs::packKey(entry.uuid, entry.version);
+            auto const dir = root / "embedded" / packs::folderFor(key);
+            if (packs::manifestKey(dir) == key) entry.path = util::pathToUtf8(dir);
+        }
+    }
+    return std::ranges::all_of(entries, [](auto const& entry) { return !entry.path.empty(); });
+}
 
 } // namespace
 
@@ -52,6 +123,7 @@ WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
 WorldSync::WorldSync(game::IPlatformHost& host) : mHost(host) {}
 
 WorldSync::~WorldSync() {
+    clearLaunchConfig();
     if (isDimensionTransitionPending()) resetDimensionTracking();
 }
 
@@ -78,7 +150,7 @@ void WorldSync::publishReplayIsolation() { setSimulationMode(mSimulation); }
 void WorldSync::setSimulationMode(game::SimulationMode mode) {
     bool const dimTransition = isDimensionTransitionPending();
     auto const session         = mHost.clientSession().sessionState();
-    bool const allowLiveServer = game::isNonSpectatorSession(session);
+    bool const allowLiveServer = game::isNonSpectatorInteractiveSession(session, mode);
     mode.joined                     = hasJoinedReplayWorld();
     mode.isolated                   = mode.joined || phase() == Phase::Launching;
     mode.dimensionTransitionPending = dimTransition;
@@ -131,8 +203,11 @@ ReplayWorldState WorldSync::worldState() const {
 
 bool WorldSync::onArchiveOpened(ReplayArchiveContext const& archive, std::string* error) {
     protocol::WorldConfigurationStore config;
+    std::string_view info, stack;
     for (auto const& packet : archive.initialConfigPackets) {
         using namespace protocol::PacketIds;
+        if (packet.packetId == ResourcePacksInfo) info = packet.payload;
+        if (packet.packetId == ResourcePackStack) stack = packet.payload;
         if (packet.packetId == StartGame && !config.setStartGamePacket(packet.payload, error)) return false;
         if (packet.packetId == ItemRegistryPacket && !config.setItemRegistryPacket(packet.payload, error)) return false;
         if (packet.packetId == DimensionDataPacket && !config.setDimensionDataPacket(packet.payload, error))
@@ -140,7 +215,11 @@ bool WorldSync::onArchiveOpened(ReplayArchiveContext const& archive, std::string
     }
     std::vector<protocol::DimensionProfile> profiles;
     for (auto const& ctx : archive.snapshotContexts) {
-        if (!ctx.dimensionMinHeight && !ctx.dimensionMaxHeight && ctx.dimensionId < 3) continue;
+        if (!ctx.dimensionMinHeight && !ctx.dimensionMaxHeight && ctx.dimensionId < protocol::kFirstCustomDimensionId) {
+            if (!ctx.dimensionName.empty())
+                profiles.push_back({ctx.dimensionId, ctx.dimensionName, config.resolveHeightBounds(ctx.dimensionId)});
+            continue;
+        }
         profiles.push_back({
             ctx.dimensionId,
             ctx.dimensionName,
@@ -151,11 +230,17 @@ bool WorldSync::onArchiveOpened(ReplayArchiveContext const& archive, std::string
         });
     }
     if (!config.applyRecordedDimensions(profiles, error)) return false;
-    mConfig          = std::move(config);
-    mPersistent      = archive.usingPersistentChunks;
+    mConfig            = std::move(config);
+    mResourcePacksInfo = std::string(info);
+    mResourcePackStack = std::string(stack);
+    mPersistent        = archive.usingPersistentChunks;
     mTargetDimension = archive.snapshotContexts.empty() ? 0 : archive.snapshotContexts.front().dimensionId;
     mArchivePath     = archive.filePath;
     mArchiveHasPacks = archive.hasServerResourcePacks;
+    mDeclaredPacks   = declaredPacks(stack, false);
+    if (mDeclaredPacks.empty() && !stack.empty() && static_cast<uint8_t>(stack.front()) <= 1)
+        mDeclaredPacks = declaredPacks(stack.substr(1), false);
+    if (mDeclaredPacks.empty()) mDeclaredPacks = declaredPacks(info, true);
     mPackStatus      = mArchiveHasPacks && !mHost.clientSession().capabilityBits().has(game::CapBit::ResourcePacks)
                          ? PackStatus::Unavailable
                          : PackStatus::None;
@@ -166,7 +251,6 @@ PackStatus WorldSync::serverResourcePackStatus() const noexcept { return mPackSt
 
 bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error) {
     if (error) error->clear();
-    namespace packs = playback::core::io::packs;
     auto unmount    = [&] {
         if (mPacksInUse) {
             auto status = mHost.system().unmountResourcePacks();
@@ -179,6 +263,7 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
         if (!mMountDir.empty()) packs::releaseReplayPackMount(std::exchange(mMountDir, {}), mPackRoot);
         return true;
     };
+    bool localFallback = false;
     mPackStatus = PackStatus::Failed;
     try {
         if (!unmount()) return reject(error, "Could not release replay packs");
@@ -190,17 +275,37 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
             mPackStatus = PackStatus::Unavailable;
             return true;
         }
+        auto entry = playback::io::readEntryDetailed(replayFile, "resource_packs/index.json", 4u * 1024u * 1024u);
+        localFallback = entry.status == playback::io::ZipEntryReadStatus::NotFound;
         auto paths = mHost.system().storagePaths();
-        if (!game::isOk(paths) || std::get<0>(paths).cache.empty()) return reject(error, "Missing pack cache path");
-        mPackRoot  = util::utf8ToPath(std::get<0>(paths).cache);
-        auto index = packs::inspectReplayEmbeddedPacks(replayFile);
-        if (!index) return reject(error, "Missing embedded pack index");
-        auto mount = packs::materializeReplayPackMount(replayFile, *index, mPackRoot);
+        mPackRoot = game::isOk(paths) ? util::utf8ToPath(std::get<0>(paths).cache) : std::filesystem::path{};
+        if (localFallback) {
+            log::warn(mHost.context(), "No resource_packs/index.json; checking active and cached server packs");
+            mPackStatus = PackStatus::Skipped;
+            auto active = mHost.system().activeResourcePacks();
+            auto entries = mDeclaredPacks;
+            if (!game::isOk(active) || !resolveCachedPacks(entries, std::get<0>(active), mPackRoot)) return true;
+            if (!entries.empty()) {
+                mPacksInUse = true;
+                auto result = mHost.system().mountResourcePacks(entries);
+                if (!game::isOk(result) || !std::get<0>(result).allMounted || !std::get<0>(result).failures.empty())
+                    throw std::runtime_error("Could not mount cached server packs");
+            }
+            mPackStatus = PackStatus::Loaded;
+            return true;
+        }
+        if (entry.status != playback::io::ZipEntryReadStatus::Ok)
+            throw std::runtime_error("Cannot read resource_packs/index.json: " + entry.error);
+        auto parsed = packs::parseEmbeddedPackIndex(entry.data);
+        if (!parsed || parsed->folders.empty()) throw std::runtime_error("Malformed or empty resource_packs/index.json");
+        if (mPackRoot.empty()) return reject(error, "Missing pack cache path");
+        packs::InspectedEmbeddedPacks index{std::move(entry.data), std::move(*parsed)};
+        auto mount = packs::materializeReplayPackMount(replayFile, index, mPackRoot);
         if (!mount) return reject(error, "Could not prepare embedded packs");
         mMountDir   = mount->mountDir;
         auto active = mHost.system().activeResourcePacks();
         if (auto failure = game::errorOf(active)) throw std::runtime_error(failure->reason);
-        auto                                 json = nlohmann::json::parse(index->indexText);
+        auto                                 json = nlohmann::json::parse(index.indexText);
         std::vector<game::ResourcePackEntry> entries;
         for (auto const& pack : json.at("packs")) {
             auto uuid    = pack.at("uuid").get<std::string>();
@@ -225,6 +330,12 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
         mPackStatus = PackStatus::Loaded;
         return true;
     } catch (std::exception const& ex) {
+        if (localFallback) {
+            log::warn(mHost.context(), std::string("Skipping cached server packs: ") + ex.what());
+            unmount();
+            mPackStatus = PackStatus::Skipped;
+            return true;
+        }
         log::error(mHost.context(), ex.what());
         unmount();
         return reject(error, ex.what());
@@ -234,8 +345,16 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
 void WorldSync::releasePacks() {
     mArchivePath.clear();
     mArchiveHasPacks = false;
+    mDeclaredPacks.clear();
     if (mPacksInUse || !mMountDir.empty()) (void)reloadReplayResourcePacks({});
     else mPackStatus = PackStatus::None;
+}
+
+void WorldSync::clearLaunchConfig() const {
+    auto const status = mHost.worldSession().clearReplayLaunchConfig();
+    if (auto const* error = game::errorOf(status); error && error->code != game::ErrorCode::Unavailable) {
+        report(status);
+    }
 }
 
 void WorldSync::requestOrphanSweep() {
@@ -319,7 +438,10 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     };
     auto checked = mConfig.buildReplayWorldSpec(launch, error);
     if (!checked) return false;
-    if (hasJoinedReplayWorld()) mDeleteId = std::move(mLaunch.levelId);
+    if (hasJoinedReplayWorld()) {
+        mDeleteId = std::move(mLaunch.levelId);
+        clearLaunchConfig();
+    }
     mLaunch          = std::move(launch);
     mPreviousGuard   = session.guard;
     mLeavingExisting = !outsideWorld(session);
@@ -329,7 +451,8 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     mTargetSpawnY = mLaunch.spawnY = checked->spawnY;
     mLaunch.spawnZ                 = checked->spawnZ;
     mTargetDimension               = checked->initialDimensionId;
-    mBootstrap                     = mTargetDimension >= protocol::kFirstCustomDimensionId;
+    mBootstrap                     = mTargetDimension != 0;
+    mShutdownRequested             = false;
     if (mBootstrap) {
         mLaunch.initialDimensionId = 0;
         auto bounds                = mConfig.resolveHeightBounds(0);
@@ -352,6 +475,7 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         if (!game::isOk(result)) requestOrphanSweep();
         mDeleteId.clear();
     }
+    clearLaunchConfig();
     auto const path = mLaunch.enableServerResourcePacks ? mArchivePath : std::filesystem::path{};
     if (!reloadReplayResourcePacks(path, error)) {
         mSessionFailed = true;
@@ -360,9 +484,28 @@ bool WorldSync::dispatchLaunch(std::string* error) {
     }
     mLaunch.enableServerResourcePacks =
         mLaunch.enableServerResourcePacks && serverResourcePackStatus() == PackStatus::Loaded;
+    game::LaunchConfigPayloads const payloads{
+        .startGame                 = mConfig.startGamePacket(),
+        .itemRegistry              = mConfig.itemRegistryPacket(),
+        .resourcePacksInfo         = mResourcePacksInfo,
+        .resourcePackStack         = mResourcePackStack,
+        .enableServerResourcePacks = mLaunch.enableServerResourcePacks,
+    };
+    auto const configStatus = mHost.worldSession().prepareReplayLaunchConfig(payloads);
+    if (auto const* failure = game::errorOf(configStatus)) {
+        report(configStatus);
+        if (failure->code != game::ErrorCode::Unavailable) {
+            clearLaunchConfig();
+            mSessionFailed = true;
+            releasePacks();
+            setPhase(Phase::Failed);
+            return reject(error, failure->reason.empty() ? "replay launch config failed" : failure->reason);
+        }
+    }
     auto const result = mHost.worldSession().launchReplayWorld(mLaunch);
     if (auto const* failure = game::errorOf(result)) {
         report(result);
+        clearLaunchConfig();
         requestOrphanSweep();
         mSessionFailed   = true;
         releasePacks();
@@ -407,7 +550,10 @@ void WorldSync::leaveReplayWorld() {
     }
     mLeavingExisting = false;
     resetDimensionTracking();
-    if (phase() == Phase::Idle) releasePacks();
+    if (phase() == Phase::Idle) {
+        clearLaunchConfig();
+        releasePacks();
+    }
 }
 
 void WorldSync::onSessionFailure(std::string_view reason) {
@@ -429,6 +575,7 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
         log::warn(mHost.context(), "Replay cleanup timed out; deferring to orphan sweep");
         requestOrphanSweep();
     }
+    clearLaunchConfig();
     releasePacks();
     mDeleteId.clear();
     mLaunch                     = {};
@@ -451,7 +598,8 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
     }
     if (phase() == Phase::Failed) return outcome;
     auto const session  = mHost.clientSession().sessionState();
-    mElapsed           += dt;
+    float const previousElapsed = mElapsed;
+    mElapsed += dt;
     if (phase() == Phase::Launching && mLeavingExisting) {
         mSettled = canDelete(session) ? mSettled + dt : 0.0f;
         if (mSettled >= kLeaveSettleSec) {
@@ -487,9 +635,10 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         if (mSettled >= kLaunchSettleSec) {
             mAwaitLaunch = false;
             mJoinedGuard = session.guard;
-            for (auto const& profile : mConfig.customRegistrationPlan()) {
+            for (auto const& profile : mConfig.dimensionDefinitionPlan()) {
                 auto result = mHost.worldSession().installDimensionDefinition(session.guard, profile);
-                if (game::isOk(result)) result = mHost.worldSession().registerDimension(session.guard, profile);
+                if (game::isOk(result) && profile.dimensionId >= protocol::kFirstCustomDimensionId)
+                    result = mHost.worldSession().registerDimension(session.guard, profile);
                 if (auto failure = game::errorOf(result)) {
                     failLaunch(failure->reason, outcome);
                     return outcome;
@@ -518,22 +667,28 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
                 failLaunch("Replay dimension change failed", outcome);
         }
     } else if (phase() == Phase::Leaving) {
-        // Keep cancelled launches quarantined until native failure or a matching late join.
+        auto const timeout = mShutdownRequested ? kShutdownLaunchCancelTimeoutSec : kAwaitLaunchCancelTimeoutSec;
         if (mAwaitLaunch) {
             if (matchesLaunch(session)) {
                 auto status  = mHost.worldSession().leaveReplayWorld(session.guard);
                 mAwaitLaunch = false;
                 report(status);
+            } else if (mElapsed >= timeout) {
+                log::warn(mHost.context(), "Timed out waiting for cancelled replay launch: " + mLaunch.levelId);
+                mAwaitLaunch = false;
+                requestOrphanSweep();
             } else {
                 auto result = mHost.worldSession().launchStatus();
                 auto status = std::get_if<game::LaunchStatus>(&result);
                 if (status && status->levelId == mLaunch.levelId && status->progress == game::NativeProgress::Failed)
                     mAwaitLaunch = false;
             }
-        } else if (canDelete(session)) startCleanup(session);
-        else if (mElapsed >= kLeaveTimeoutSec && matchesLaunch(session)) {
-            mElapsed = 0;
-            report(mHost.worldSession().leaveReplayWorld(session.guard));
+        }
+        if (!mAwaitLaunch) {
+            if (canDelete(session)) startCleanup(session);
+            else if (mElapsed >= kLeaveHardTimeoutSec) finishCleanup(true, outcome);
+            else if (mElapsed >= kLeaveTimeoutSec && previousElapsed < kLeaveTimeoutSec && matchesLaunch(session))
+                report(mHost.worldSession().leaveReplayWorld(session.guard));
         }
 
 
@@ -748,11 +903,17 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
 
 void WorldSync::reset() {
     if (phase() != Phase::Idle && phase() != Phase::Failed) {
+        // Replayer::shutdown resets the lifecycle even if stopOwned already requested a leave.
+        mShutdownRequested = true;
         mReload.reset();
+        clearLaunchConfig();
         leaveReplayWorld();
         return;
     }
     mConfig.reset();
+    mResourcePacksInfo.clear();
+    mResourcePackStack.clear();
+    clearLaunchConfig();
     mTargetDimension = 0;
     mBootstrap = mPersistent = mAwaitLaunch = false;
     mLaunch                                 = {};

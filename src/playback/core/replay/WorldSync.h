@@ -5,6 +5,7 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/game/PlatformHost.h"
+#include "playback/game/System.h"
 #include "playback/game/caps/WorldTypes.h"
 
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace playback::core::replay {
 
@@ -98,6 +100,7 @@ private:
     void                    finishCleanup(bool deferred, TickOutcome& outcome);
     void                    requestOrphanSweep();
     void                    releasePacks();
+    void                    clearLaunchConfig() const;
     void                    cancelTransition(bool superseded);
     void                    failTransition(std::string_view reason);
     void                    clearDispatch();
@@ -109,6 +112,7 @@ private:
     int32_t                           mTargetDimension{};
     int32_t                           mTargetSpawnY{};
     bool                              mPersistent{}, mAwaitLaunch{}, mBootstrap{};
+    bool                              mShutdownRequested{};
     std::filesystem::path             mMountDir, mPackRoot;
     std::atomic<Phase>                mPhase{Phase::Idle};
     bool                              mLeavingExisting{};
@@ -128,6 +132,9 @@ private:
 
     std::filesystem::path                 mArchivePath;
     bool                                  mArchiveHasPacks{};
+    std::string                           mResourcePacksInfo;
+    std::string                           mResourcePackStack;
+    std::vector<game::ResourcePackEntry>  mDeclaredPacks;
     bool                                  mPacksInUse{};
     std::atomic<ServerResourcePackStatus> mPackStatus{};
 

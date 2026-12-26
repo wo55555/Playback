@@ -177,9 +177,12 @@ bool parseStartGameEnvironment(std::string_view payload, StartGameEnvironmentVal
     if (!seed || !buf.getByte() || !buf.getByte() || !buf.getString(32768)) return false;
     values.randomSeed = static_cast<int64_t>(seed.value());
     // Dimension, generator, game mode, hardcore, difficulty and spawn position.
-    if (!buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt() || !readFlag(buf, ignored) || !buf.getVarInt()
-        || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt())
+    if (!buf.getVarInt() || !buf.getVarInt()) return false;
+    auto const levelGameType = buf.getVarInt();
+    if (!levelGameType || !readFlag(buf, ignored) || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt()
+        || !buf.getVarInt())
         return false;
+    values.worldDefaultGameType = levelGameType.value();
     if (!readFlag(buf, ignored) || !buf.getVarInt() || !readFlag(buf, ignored) || !readFlag(buf, ignored)
         || !readFlag(buf, ignored))
         return false;

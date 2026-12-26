@@ -50,6 +50,7 @@ inline constexpr int32_t kFirstCustomDimensionId = 1000;
 class WorldConfigurationStore {
 public:
     [[nodiscard]] std::vector<DimensionProfile> customRegistrationPlan() const;
+    [[nodiscard]] std::vector<DimensionProfile> dimensionDefinitionPlan() const;
     void                                        reset() { *this = {}; }
     bool setStartGamePacket(std::string_view payload, std::string* outError = nullptr);
     bool setItemRegistryPacket(std::string_view payload, std::string* outError = nullptr);

@@ -227,6 +227,12 @@ struct AndroidGameAnchors {
     int       blockSourceClipParamsSlot      = -1;
     int       blockSourceClipSlot            = -1;
     uintptr_t blockSourceClipVa              = 0;
+    int            blockSourceGetDimensionIdSlot{-1};
+    std::uintptr_t blockSourceGetDimensionIdVa{0};
+    std::ptrdiff_t blockSourceDimensionOff{-1};
+    int            blockSourceGetLevelSlot{-1};
+    std::uintptr_t blockSourceGetLevelVa{0};
+    std::ptrdiff_t blockSourceLevelOff{-1};
     uintptr_t hitResultWeakRefReleaseVa      = 0;
 
     // Persistent block and item NBT extraction
@@ -362,6 +368,8 @@ struct AndroidGameAnchors {
     int32_t weatherRainTargetOff      = -1;
     int32_t weatherLightningTargetOff = -1;
     int32_t weatherFogLevelOff        = -1;
+    std::uintptr_t blockSourceGetBiomeVa{0};
+    std::uintptr_t biomeGetTemperatureVa{0};
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
@@ -397,6 +405,7 @@ struct AndroidGameAnchors {
     int32_t   lrpViewMatrixOff         = -1;
     int32_t   lrpCameraForwardOff      = -1;
     int32_t   lrpCameraUpOff           = -1;
+    std::ptrdiff_t lrpCameraUnderLiquidOff{-1};
     uintptr_t lrRenderLevelVa  = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
@@ -902,10 +911,6 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasFirstPersonHandsAnchors() const noexcept {
         return inGamePlayScreenShouldRenderItemInHandVa != 0 && inGamePlayScreenRenderItemInHandVa != 0
             && inGamePlayScreenRenderItemInHandVa != inGamePlayScreenShouldRenderItemInHandVa;
-    }
-    [[nodiscard]] bool hasFirstPersonSurvivalHudAnchors() const noexcept {
-        return hscShowSurvivalUiVa != 0 && hscIsCreativeOff >= 0 && hscIsSpectatorOff >= 0
-            && actorIsSpectatorVa != 0;
     }
     [[nodiscard]] bool hasObserverSkinHudAnchors() const noexcept {
         return playerSkinOff >= 0 && playerUpdateSkinVa != 0 && playerSuppliesOff >= 0

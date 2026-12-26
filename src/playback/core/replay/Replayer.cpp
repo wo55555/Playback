@@ -187,6 +187,14 @@ struct SpawnAndCameraSeed {
         }
     }
     context.hasServerResourcePacks = hasEmbeddedPacks || snapshotDeclaresServerResourcePacks(packets);
+    // Preserve the declaration so WorldSync can try local packs or report Skipped on launch and reload.
+    if (context.hasServerResourcePacks && entry.status == playback::io::ZipEntryReadStatus::NotFound) {
+        log::warn(
+            gameContext,
+            "Replayer: {} declares server packs without resource_packs/index.json; falling back to local resources",
+            util::pathToUtf8(filePath)
+        );
+    }
     context.compatibilityReport    = dispatch.compatibilityReport();
     return context;
 }
@@ -1122,8 +1130,10 @@ void Replayer::clearCameraOverrideOwned(CameraClearContext context) {
 }
 
 void Replayer::evaluateCameraPresentationOwned() {
-    auto const world               = mDriver.worldState();
-    bool const sessionNonSpectator = game::isNonSpectatorSession(mHost.clientSession().sessionState());
+    auto const world = mDriver.worldState();
+    bool const sessionNonSpectator = game::isNonSpectatorInteractiveSession(
+        mHost.clientSession().sessionState(), mDriver.sync().simulationMode()
+    );
     if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {
         bool const waiting = mDriver.isWaitingForScreenClose();
         bool       clear   = false;

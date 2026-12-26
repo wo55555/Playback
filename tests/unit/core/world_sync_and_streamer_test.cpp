@@ -326,7 +326,6 @@ TEST_F(WorldSyncTest, NonSpectatorAndDimensionTransitionMatrix) {
                 session.playerAvailable = available;
                 fake::setSessionState(ctx, session);
                 // A real dimension change needs server ticks even while the player is unavailable.
-                bool const live = available && (gameType == 1 || gameType == 0);
                 for (bool paused : {false, true}) {
                     for (bool levelPaused : {false, true}) {
                         for (bool exporting : {false, true}) {
@@ -336,6 +335,7 @@ TEST_F(WorldSyncTest, NonSpectatorAndDimensionTransitionMatrix) {
                             mode.exportTimeline = exporting;
                             sync.setSimulationMode(mode);
 
+                            bool const live  = available && !exporting && (gameType == 1 || gameType == 0);
                             auto const state = fake::replayState(ctx).simulation;
                             EXPECT_TRUE(state.joined);
                             EXPECT_TRUE(state.isolated);
@@ -510,6 +510,360 @@ TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {
     EXPECT_FALSE(sync.takePendingReload({}, &action));
     EXPECT_EQ(action, PendingReloadAction::AbortTimeout);
     EXPECT_FALSE(sync.hasPendingReload());
+}
+
+TEST_F(WorldSyncTest, NetherAndEndBootstrapThroughOverworldAndPreserveTargetSpawnY) {
+    struct LaunchCase {
+        std::int32_t targetDim;
+        std::int32_t targetSpawnY;
+        std::int32_t expectedLaunchSpawnY;
+        bool         clampOverworldMaxY;
+    };
+    std::string error;
+    for (auto const& c : {
+             LaunchCase{1, 110, 110, false},
+             LaunchCase{2, 200, 127, true},
+         }) {
+        if (c.clampOverworldMaxY) {
+            ReplayArchiveContext archive;
+            archive.snapshotContexts = {
+                {.dimensionId = 2, .dimensionMinHeight = 0, .dimensionMaxHeight = 256},
+                {.dimensionId = 0, .dimensionMinHeight = -64, .dimensionMaxHeight = 128},
+            };
+            ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
+        }
+        ASSERT_TRUE(sync.enterReplayWorld({
+            .spawnX             = 12,
+            .spawnY             = c.targetSpawnY,
+            .spawnZ             = -7,
+            .initialDimensionId = c.targetDim,
+        }));
+        auto const launchRequest = fake::replayState(ctx).launchRequest;
+        ASSERT_TRUE(launchRequest);
+        EXPECT_EQ(launchRequest->initialDimensionId, 0);
+        EXPECT_EQ(launchRequest->spawnX, 12);
+        EXPECT_EQ(launchRequest->spawnY, c.expectedLaunchSpawnY);
+        EXPECT_EQ(launchRequest->spawnZ, -7);
+
+        ready();
+        EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
+        auto const activeTick = sync.tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(activeTick.justEnteredReplayWorld);
+        EXPECT_EQ(sync.phase(), Phase::Active);
+        EXPECT_TRUE(sync.isDimensionTransitionPending());
+        EXPECT_FALSE(sync.worldState().ready);
+        EXPECT_TRUE(sync.worldState().transitioning);
+
+        auto const dimReq = fake::replayState(ctx).dimensionRequest;
+        ASSERT_TRUE(dimReq);
+        EXPECT_EQ(dimReq->targetDimensionId, c.targetDim);
+        EXPECT_FLOAT_EQ(dimReq->spawnPos.x, 12.0f);
+        EXPECT_FLOAT_EQ(dimReq->spawnPos.y, static_cast<float>(c.targetSpawnY));
+        EXPECT_FLOAT_EQ(dimReq->spawnPos.z, -7.0f);
+
+        session.guard.dimensionId = c.targetDim;
+        fake::setSessionState(ctx, session);
+        fake::setDimensionChangeStatus(ctx, {Launch::Ready, session.guard.sessionId, c.targetDim, false, {}});
+        auto const pendingTick = sync.tickWorldLifecycle(0.25f);
+        EXPECT_EQ(pendingTick.dimension, Poll::Pending);
+        EXPECT_FALSE(pendingTick.justEnteredReplayWorld);
+        EXPECT_FALSE(sync.worldState().ready);
+
+        auto const arrivedTick = sync.tickWorldLifecycle(0.25f);
+        EXPECT_EQ(arrivedTick.dimension, Poll::Completed);
+        EXPECT_TRUE(arrivedTick.justEnteredReplayWorld);
+        EXPECT_TRUE(sync.worldState().ready);
+        EXPECT_FALSE(sync.worldState().transitioning);
+        EXPECT_EQ(sync.currentDimensionId(), c.targetDim);
+
+        sync.leaveReplayWorld();
+        sync.tickWorldLifecycle(0.25f);
+        for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+        ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+        session = game::client::sessionState(ctx);
+        sync.reset();
+    }
+}
+
+TEST_F(WorldSyncTest, LeavingTimeoutForAwaitLaunchAndHardTimeoutForStuckLeave) {
+    auto countLogs = [&](char const* needle) {
+        return std::ranges::count_if(fake::logMessages(ctx), [&](std::string const& message) {
+            return message.find(needle) != std::string::npos;
+        });
+    };
+    constexpr char kCancelTimeoutLog[] = "Timed out waiting for cancelled replay launch";
+    constexpr char kHardTimeoutLog[]   = "Replay cleanup timed out; deferring to orphan sweep";
+
+    // Normal kAwaitLaunchCancelTimeoutSec (10s).
+    ASSERT_TRUE(sync.enterReplayWorld({}));
+    auto const firstId = fake::replayState(ctx).launchRequest->levelId;
+    session            = game::client::sessionState(ctx);
+    session.leaveDone  = true;
+    fake::setSessionState(ctx, session);
+    sync.leaveReplayWorld();
+    ASSERT_EQ(sync.phase(), Phase::Leaving);
+    for (int i = 0; i < 39; ++i) {
+        sync.tickWorldLifecycle(0.25f);
+        EXPECT_EQ(sync.phase(), Phase::Leaving);
+    }
+    EXPECT_EQ(countLogs(kCancelTimeoutLog), 0);
+    sync.tickWorldLifecycle(0.25f);
+    EXPECT_EQ(countLogs(kCancelTimeoutLog), 1);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{firstId});
+
+    // Shorter kShutdownLaunchCancelTimeoutSec (3s) via reset().
+    sync.reset();
+    ASSERT_TRUE(sync.enterReplayWorld({}));
+    auto const secondId = fake::replayState(ctx).launchRequest->levelId;
+    session             = game::client::sessionState(ctx);
+    session.leaveDone   = true;
+    fake::setSessionState(ctx, session);
+    sync.reset();
+    ASSERT_EQ(sync.phase(), Phase::Leaving);
+    for (int i = 0; i < 11; ++i) {
+        sync.tickWorldLifecycle(0.25f);
+        EXPECT_EQ(sync.phase(), Phase::Leaving);
+    }
+    EXPECT_EQ(countLogs(kCancelTimeoutLog), 1);
+    sync.tickWorldLifecycle(0.25f);
+    EXPECT_EQ(countLogs(kCancelTimeoutLog), 2);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels.back(), secondId);
+
+    // Stuck !canDelete finishes deferred cleanup at kLeaveHardTimeoutSec (35s).
+    sync.reset();
+    session = game::client::sessionState(ctx);
+    join();
+    fake::clearTrace(ctx);
+    auto const stuckSession = session;
+    sync.leaveReplayWorld();
+    fake::setSessionState(ctx, stuckSession);
+    ASSERT_EQ(sync.phase(), Phase::Leaving);
+    ASSERT_FALSE(stuckSession.leaveDone);
+    for (int i = 0; i < 139; ++i) {
+        if (i == 119) fake::failNextCall(ctx, "leaveReplayWorld", game::ErrorCode::Busy, "still leaving");
+        EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+        EXPECT_EQ(sync.phase(), Phase::Leaving);
+    }
+    auto const hard = sync.tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(hard.justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_FALSE(sync.worldState().active);
+    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
+    EXPECT_EQ(countLogs(kHardTimeoutLog), 1);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 2);
+}
+
+TEST_F(WorldSyncTest, MissingPackIndexFallsBackWhileCorruptIndexFailsLaunch) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.cache      = dir.path().string();
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+    auto bytes = [](std::string_view s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+
+    format::ByteBuffer stack;
+    stack.writeUnsignedVarInt(1);
+    stack.writeString("11111111-1111-1111-1111-111111111111");
+    stack.writeString("1.0.0");
+    stack.writeString("");
+    std::string const stackPayload(stack.view());
+
+    auto const  corruptZip = dir.path() / "corrupt.zip";
+    auto const  noIndexZip = dir.path() / "no_index.zip";
+    std::string error;
+    ASSERT_TRUE(io::writeArchive(corruptZip, {{"resource_packs/index.json", bytes("{not-json")}}, error)) << error;
+    ASSERT_TRUE(io::writeArchive(noIndexZip, {{"dummy.txt", bytes("ok")}}, error)) << error;
+
+    ReplayArchiveContext corruptArchive;
+    corruptArchive.filePath               = corruptZip;
+    corruptArchive.hasServerResourcePacks = true;
+    corruptArchive.initialConfigPackets   = {
+        {ids::ResourcePackStack, stackPayload}
+    };
+    ASSERT_TRUE(sync.onArchiveOpened(corruptArchive, &error)) << error;
+    EXPECT_FALSE(sync.enterReplayWorld({.replayFile = corruptZip}, &error));
+    EXPECT_EQ(sync.phase(), Phase::Failed);
+    EXPECT_EQ(sync.serverResourcePackStatus(), Packs::Failed);
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(fake::replayState(ctx).launchRequest);
+
+    sync.reset();
+    ReplayArchiveContext missingIndexArchive;
+    missingIndexArchive.filePath               = noIndexZip;
+    missingIndexArchive.hasServerResourcePacks = true;
+    missingIndexArchive.initialConfigPackets   = {
+        {ids::ResourcePackStack, stackPayload}
+    };
+    ASSERT_TRUE(sync.onArchiveOpened(missingIndexArchive, &error)) << error;
+    ASSERT_TRUE(sync.enterReplayWorld({.replayFile = noIndexZip}, &error)) << error;
+    EXPECT_EQ(sync.phase(), Phase::Launching);
+    EXPECT_EQ(sync.serverResourcePackStatus(), Packs::Skipped);
+    auto const request = fake::replayState(ctx).launchRequest;
+    ASSERT_TRUE(request);
+    EXPECT_FALSE(request->enableServerResourcePacks);
+}
+
+TEST_F(WorldSyncTest, ModifiedVanillaDimensionsInstallWithoutCustomRegistration) {
+    ReplayArchiveContext archive;
+    archive.snapshotContexts = {
+        {.dimensionId        = 0,
+         .dimensionMinHeight = -128,
+         .dimensionMaxHeight = 384,
+         .dimensionName      = "minecraft:overworld_mod"},
+        {.dimensionId = 1, .dimensionName = "minecraft:nether_mod"},
+    };
+    std::string error;
+    ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
+    fake::clearTrace(ctx);
+    join();
+
+    auto const state = fake::replayState(ctx);
+    ASSERT_EQ(state.installed.size(), 2u);
+    EXPECT_EQ(state.installed[0].dimensionId, 0);
+    EXPECT_EQ(state.installed[0].name, "minecraft:overworld_mod");
+    EXPECT_EQ(state.installed[0].bounds.minY, -128);
+    EXPECT_EQ(state.installed[0].bounds.maxY, 384);
+    EXPECT_FALSE(state.installed[0].bounds.custom);
+    EXPECT_EQ(state.installed[1].dimensionId, 1);
+    EXPECT_EQ(state.installed[1].name, "minecraft:nether_mod");
+    EXPECT_EQ(state.installed[1].bounds.minY, 0);
+    EXPECT_EQ(state.installed[1].bounds.maxY, 128);
+    EXPECT_FALSE(state.installed[1].bounds.custom);
+    EXPECT_TRUE(state.registered.empty());
+
+    auto const trace = fake::traceSnapshot(ctx);
+    EXPECT_EQ(std::ranges::count(trace, "installDimensionDefinition"), 2);
+    EXPECT_EQ(std::ranges::count(trace, "registerDimension"), 0);
+}
+
+TEST_F(WorldSyncTest, ExportTimelineDoesNotYieldToNonSpectatorGameType) {
+    join();
+    session.playerAvailable = true;
+    for (int gameType : {0, 1, 2, 6}) {
+        session.gameType = gameType;
+        fake::setSessionState(ctx, session);
+        for (bool paused : {false, true}) {
+            for (bool levelPaused : {false, true}) {
+                auto mode           = sync.simulationMode();
+                mode.paused         = paused;
+                mode.levelPaused    = levelPaused;
+                mode.exportTimeline = true;
+                sync.setSimulationMode(mode);
+
+                auto const state = fake::replayState(ctx).simulation;
+                EXPECT_TRUE(state.joined);
+                EXPECT_TRUE(state.isolated);
+                EXPECT_TRUE(state.exportTimeline);
+                EXPECT_TRUE(state.suppressServerSubTick);
+                EXPECT_EQ(state.paused, paused);
+                EXPECT_EQ(state.levelPaused, levelPaused);
+            }
+        }
+    }
+
+    session.gameType = 1;
+    fake::setSessionState(ctx, session);
+    auto interactive           = sync.simulationMode();
+    interactive.levelPaused    = true;
+    interactive.exportTimeline = false;
+    sync.setSimulationMode(interactive);
+    auto const state = fake::replayState(ctx).simulation;
+    EXPECT_FALSE(state.exportTimeline);
+    EXPECT_FALSE(state.suppressServerSubTick);
+    EXPECT_FALSE(state.levelPaused);
+}
+
+TEST_F(WorldSyncTest, DispatchLaunchPreparesLaunchConfigBeforeLaunchAndCleanupAndResetClearIt) {
+    playback::testing::ScopedTempDir dir;
+    auto const                       file = dir.path() / "replay.zip";
+    game::StoragePaths               paths;
+    paths.cache      = dir.path().string();
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+    auto        bytes = [](std::string_view s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    std::string error;
+    ASSERT_TRUE(
+        io::writeArchive(
+            file,
+            {
+                {"resource_packs/index.json",
+                 bytes(
+                     R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})"
+                 )},
+                {"resource_packs/abcdef012345/manifest.json",
+                 bytes(
+                     R"({"format_version":2,"header":{"uuid":"11111111-1111-1111-1111-111111111111","version":[1,0,0]}})"
+                 )}
+            },
+            error
+        )
+    ) << error;
+
+    format::ByteBuffer stack;
+    stack.writeUnsignedVarInt(1);
+    stack.writeString("11111111-1111-1111-1111-111111111111");
+    stack.writeString("1.0.0");
+    stack.writeString("");
+    std::string const infoPayload  = "packs-info";
+    std::string const stackPayload(stack.view());
+
+    ReplayArchiveContext archive;
+    archive.filePath               = file;
+    archive.hasServerResourcePacks = true;
+    archive.initialConfigPackets   = {
+        {ids::ResourcePacksInfo, infoPayload },
+        {ids::ResourcePackStack, stackPayload},
+    };
+    ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
+
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(sync.enterReplayWorld({.replayFile = file}, &error)) << error;
+    auto const trace      = fake::traceSnapshot(ctx);
+    auto const prepareIt  = std::ranges::find(trace, "prepareReplayLaunchConfig");
+    auto const launchIt   = std::ranges::find(trace, "launchReplayWorld");
+    ASSERT_NE(prepareIt, trace.end());
+    ASSERT_NE(launchIt, trace.end());
+    EXPECT_LT(prepareIt, launchIt);
+
+    auto const launchedState = fake::replayState(ctx);
+    ASSERT_TRUE(launchedState.launchConfig);
+    EXPECT_EQ(launchedState.launchConfig->resourcePacksInfo, infoPayload);
+    EXPECT_EQ(launchedState.launchConfig->resourcePackStack, stackPayload);
+    EXPECT_TRUE(launchedState.launchConfig->enableServerResourcePacks);
+    EXPECT_FALSE(launchedState.launchConfigCleared);
+
+    ready();
+    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
+    ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
+
+    auto const clearsBeforeCleanup = fake::replayState(ctx).launchConfigClearCount;
+    sync.leaveReplayWorld();
+    // worldsRoot exists and the fake never creates the world dir, so deletedOnDisk finishes on the first CleaningUp tick.
+    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+
+    auto const cleanedState = fake::replayState(ctx);
+    EXPECT_TRUE(cleanedState.launchConfigCleared);
+    EXPECT_GT(cleanedState.launchConfigClearCount, clearsBeforeCleanup);
+
+    auto const clearsBeforeReset = cleanedState.launchConfigClearCount;
+    sync.reset();
+    auto const resetState = fake::replayState(ctx);
+    EXPECT_TRUE(resetState.launchConfigCleared);
+    EXPECT_EQ(resetState.launchConfigClearCount, clearsBeforeReset + 1);
 }
 
 struct PacketStreamerTest : ::testing::Test {

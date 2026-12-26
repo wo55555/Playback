@@ -654,6 +654,36 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
     EXPECT_TRUE(shown.consumeAllInput);
 }
 
+TEST(HudAndOverlayPolicyTest, ReplayWorldPauseScreenWithBrowserVisibleDoesNotYieldNativeMenu) {
+    // Call sites (EditorRuntimeHost, ImGuiRenderer, AndroidHudOverlay) derive nativeMenuOpen
+    // as nonHudScreen && !browserVisible && !recordDialogVisible && !replayScreenPreview.
+    auto const deriveNativeMenuOpen = [](bool nonHudScreen, bool browserVisible, bool recordDialogVisible,
+                                         bool replayScreenPreview) noexcept {
+        return nonHudScreen && !browserVisible && !recordDialogVisible && !replayScreenPreview;
+    };
+
+    // pause_screen in a replay world with browserVisible == true must not trigger nativeMenuYield.
+    OverlayFrameInputs withBrowser{};
+    withBrowser.allowUi        = true;
+    withBrowser.browserVisible = true;
+    withBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withBrowser.browserVisible, false, false);
+    auto const browserDecision = evaluateOverlayFramePolicy(withBrowser);
+    EXPECT_FALSE(browserDecision.nativeMenuYield);
+    EXPECT_TRUE(browserDecision.browserOpen);
+    EXPECT_TRUE(browserDecision.uiActive);
+    EXPECT_TRUE(browserDecision.consumeAllInput);
+
+    // Same pause_screen with browserVisible == false yields to the native menu.
+    OverlayFrameInputs withoutBrowser{};
+    withoutBrowser.allowUi        = true;
+    withoutBrowser.browserVisible = false;
+    withoutBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withoutBrowser.browserVisible, false, false);
+    auto const pausedDecision     = evaluateOverlayFramePolicy(withoutBrowser);
+    EXPECT_TRUE(pausedDecision.nativeMenuYield);
+    EXPECT_FALSE(pausedDecision.browserOpen);
+    EXPECT_FALSE(pausedDecision.uiActive);
+}
+
 TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurface) {
     OverlaySessionQueryInputs idle{};
     EXPECT_FALSE(shouldQueryFrameSessionState(idle));

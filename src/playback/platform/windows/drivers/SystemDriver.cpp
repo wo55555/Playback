@@ -1,4 +1,5 @@
-#include "playback/platform/windows/mc/Context.h"
+#include "playback/platform/windows/drivers/WorldInternal.h"
+#include "playback/io/ReplayPackArchive.h"
 #include "ll/api/Versions.h"
 #include "ll/api/mod/NativeMod.h"
 #include "mc/deps/core/file/Path.h"
@@ -6,6 +7,7 @@
 #include "mc/deps/core/resource/PackOrigin.h"
 #include "mc/deps/core/resource/PackType.h"
 #include "mc/deps/core/sem_ver/SemVersion.h"
+#include "mc/network/packet/PackInfoData.h"
 #include "mc/platform/UUID.h"
 #include "mc/resources/CompositePackSource.h"
 #include "mc/resources/DirectoryPackSource.h"
@@ -324,9 +326,84 @@ Result<ResourcePackMountReport> WindowsSystemDriver::mountResourcePacks(std::spa
 } catch (...) {
     return failed(__func__);
 }
+// The factory owns the directory sources. Cache operations may replace the entire
+// composite; restore our mounts ahead of download-cache sources until WorldSync releases them.
+Status refreshMountedSources(Context& c, ResourcePackRepository& repo) {
+    if (!c.mounted.empty()) {
+        auto& cache = repo.mSources->mCachePackSource;
+        if (!cache) return unavailable(__func__);
+        auto& sources = *cache->mPackSources;
+        std::erase_if(sources, [&](auto* p) { return std::ranges::find(c.mounted, p) != c.mounted.end(); });
+        sources.insert(sources.begin(), c.mounted.begin(), c.mounted.end());
+    }
+    repo.refreshPacks();
+    return okStatus();
+}
+} // namespace
+
+namespace world::internal {
+Status removeCachedResourcePacks(Context& c) try {
+    if (!c.onOwner()) return native::wrongThread(__func__);
+    {
+        std::lock_guard lock(c.replayLaunch.mutex);
+        if (c.replayLaunch.cachedPackKeys.empty()) return okStatus();
+    }
+    auto ci = clientInstance();
+    if (!ci) return native::unavailable(__func__);
+    auto& repository = ci->getResourcePackRepository();
+    repository.removePacksLoadedFromCache();
+    auto status = refreshMountedSources(c, static_cast<ResourcePackRepository&>(repository));
+    if (!isOk(status)) return status;
+    std::lock_guard lock(c.replayLaunch.mutex);
+    c.replayLaunch.cachedPackKeys.clear();
+    return okStatus();
+} catch (...) {
+    return native::failed(__func__);
+}
+
+Status loadCachedResourcePacks(Context& c, ::ResourcePacksInfoPacket const& info) try {
+    if (!c.onOwner()) return native::wrongThread(__func__);
+    auto const& packs = compat::resourcePacksOf(info);
+    if (packs.empty()) return removeCachedResourcePacks(c);
+    auto ci = clientInstance();
+    if (!ci) return native::unavailable(__func__);
+    auto& repository = ci->getResourcePackRepository();
+    auto keys = compat::collectPacksInfoKeys(info);
+    std::vector<std::string> identities;
+    identities.reserve(packs.size());
+    for (auto const& pack : packs) {
+        auto const& id = *pack.mPackIdVersion;
+        identities.push_back(core::io::packs::packKey(id.mId->asString(), id.mVersion->asString()));
+    }
+    auto previous = removeCachedResourcePacks(c);
+    if (!isOk(previous)) return previous;
+    {
+        // Mark ownership before entering the SDK: a failed add can partially mutate the repository.
+        std::lock_guard lock(c.replayLaunch.mutex);
+        c.replayLaunch.cachedPackKeys = std::move(identities);
+    }
+    try {
+        repository.addCachedResourcePacks(&keys);
+        auto status = refreshMountedSources(c, static_cast<ResourcePackRepository&>(repository));
+        if (isOk(status)) return status;
+        auto rollback = removeCachedResourcePacks(c);
+        return isOk(rollback) ? status : rollback;
+    } catch (...) {
+        auto rollback = removeCachedResourcePacks(c);
+        if (!isOk(rollback)) return rollback;
+        throw;
+    }
+} catch (...) {
+    return native::failed(__func__);
+}
+} // namespace world::internal
+
+namespace {
 Status WindowsSystemDriver::unmountResourcePacks() try {
     auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
+    auto status = world::internal::removeCachedResourcePacks(c);
+    if (!isOk(status)) return status;
     if (c.mounted.empty()) return okStatus();
     auto ci = clientInstance();
     if (!ci) return unavailable(__func__);
@@ -335,7 +412,7 @@ Status WindowsSystemDriver::unmountResourcePacks() try {
     if (!cache) return unavailable(__func__);
     auto& sources = *cache->mPackSources;
     std::erase_if(sources, [&](auto* p) {
-        return std::ranges::find(c.mounted, static_cast<void const*>(p)) != c.mounted.end();
+        return std::ranges::find(c.mounted, p) != c.mounted.end();
     });
     repo.refreshPacks();
     c.mounted.clear();

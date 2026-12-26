@@ -23,6 +23,9 @@
 #include <unordered_map>
 #include <vector>
 #include "mc/network/packet/DimensionDataPacket.h"
+#include "mc/network/packet/ResourcePackStackPacket.h"
+#include "mc/network/packet/ResourcePacksInfoPacket.h"
+#include "mc/network/packet/StartGamePacket.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/DimensionManager.h"
 #include "mc/world/level/GeneratorType.h"
@@ -39,6 +42,79 @@
 namespace playback::game::world {
 using namespace native;
 using namespace internal;
+
+namespace internal {
+Status clearReplayLaunchConfig(Context& c) try {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto& launch = c.replayLaunch;
+    {
+        std::lock_guard lock(launch.mutex);
+        ++launch.generation;
+        launch.packPackets.store(nullptr, std::memory_order_release);
+        launch.active               = false;
+        launch.serverPacksEnabled   = false;
+        launch.customBlocksApplied  = false;
+        launch.recordedItemRegistry = false;
+        launch.startGame.reset();
+        launch.startGameBytes.clear();
+        launch.itemRegistryBytes.clear();
+        launch.resourcePacksInfoBytes.clear();
+        launch.resourcePackStackBytes.clear();
+    }
+    // The repository helper owns cachedPackKeys and retains them if removal needs a retry.
+    return removeCachedResourcePacks(c);
+} catch (...) {
+    return failed(__func__);
+}
+
+Status prepareReplayLaunchConfig(Context& c, LaunchConfigPayloads const& payloads) try {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto cleared = internal::clearReplayLaunchConfig(c);
+    if (!isOk(cleared)) return cleared;
+
+    auto bytes = payloads;
+    std::shared_ptr<::StartGamePacket const> start;
+    if (!bytes.startGame.empty()) {
+        start = std::static_pointer_cast<::StartGamePacket>(decode(MinecraftPacketIds::StartGame, bytes.startGame));
+        if (!start) return invalid(__func__);
+    }
+    std::shared_ptr<ReplayPackPackets const> packs;
+    if (bytes.enableServerResourcePacks && !bytes.resourcePacksInfo.empty() && !bytes.resourcePackStack.empty()) {
+        auto info = std::static_pointer_cast<::ResourcePacksInfoPacket>(
+            decode(MinecraftPacketIds::ResourcePacksInfo, bytes.resourcePacksInfo)
+        );
+        auto stack = std::static_pointer_cast<::ResourcePackStackPacket>(
+            decode(MinecraftPacketIds::ResourcePackStack, bytes.resourcePackStack)
+        );
+        if (!info || !stack) return invalid(__func__);
+        packs = std::make_shared<ReplayPackPackets const>(ReplayPackPackets{std::move(info), std::move(stack)});
+        auto loaded = loadCachedResourcePacks(c, *packs->info);
+        if (!isOk(loaded)) {
+            auto rollback = internal::clearReplayLaunchConfig(c);
+            return isOk(rollback) ? loaded : rollback;
+        }
+    }
+
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    ++launch.generation;
+    launch.startGame              = std::move(start);
+    launch.startGameBytes         = std::move(bytes.startGame);
+    launch.serverPacksEnabled     = bytes.enableServerResourcePacks;
+    launch.resourcePacksInfoBytes = std::move(bytes.resourcePacksInfo);
+    launch.resourcePackStackBytes = std::move(bytes.resourcePackStack);
+    // ItemRegistryPacket::read requires the login thread's live registry.
+    launch.itemRegistryBytes      = std::move(bytes.itemRegistry);
+    launch.recordedItemRegistry   = !launch.itemRegistryBytes.empty();
+    launch.active                 = true;
+    launch.packPackets.store(std::move(packs), std::memory_order_release);
+    return okStatus();
+} catch (...) {
+    auto rollback = internal::clearReplayLaunchConfig(c);
+    if (!isOk(rollback)) return rollback;
+    return failed(__func__);
+}
+} // namespace internal
 
 namespace {
 using core::replay::RecordedDimensionHeightRange;
@@ -481,6 +557,12 @@ public:
     }
     game::Status registerDimension(game::WorldGuard guard, game::DimensionProfile const& profile) override {
         return game::world::session::registerDimension(mContext, guard, profile);
+    }
+    game::Status prepareReplayLaunchConfig(game::LaunchConfigPayloads const& payloads) override {
+        return game::world::internal::prepareReplayLaunchConfig(mContext, payloads);
+    }
+    game::Status clearReplayLaunchConfig() override {
+        return game::world::internal::clearReplayLaunchConfig(mContext);
     }
     game::Status launchReplayWorld(game::LaunchWorldRequest const& request) override {
         return game::world::session::launchReplayWorld(mContext, request);

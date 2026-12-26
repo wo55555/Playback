@@ -112,10 +112,10 @@ namespace {
     return std::string(buf);
 }
 
-[[nodiscard]] std::string formatSignedHex(int32_t val) {
+[[nodiscard]] std::string formatSignedHex(int64_t val) {
     if (val < 0) return "null";
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "\"0x%x\"", static_cast<unsigned int>(val));
+    std::snprintf(buf, sizeof(buf), "\"0x%llx\"", static_cast<unsigned long long>(val));
     return std::string(buf);
 }
 
@@ -264,6 +264,10 @@ namespace {
     X(dimGetBlockSourceVa)                                                                                             \
     X(blockSourceGetBlockEntityVa)                                                                                     \
     X(blockSourceClipVa)                                                                                               \
+    X(blockSourceGetDimensionIdVa)                                                                                     \
+    X(blockSourceGetLevelVa)                                                                                           \
+    X(blockSourceGetBiomeVa)                                                                                           \
+    X(biomeGetTemperatureVa)                                                                                           \
     X(hitResultWeakRefReleaseVa)                                                                                       \
     X(actorGetPositionVa)                                                                                              \
     X(actorGetYawLeafVa)                                                                                               \
@@ -529,6 +533,10 @@ namespace {
     X(blockSourceGetBlockEntitySlot)                                                                                   \
     X(blockSourceClipParamsSlot)                                                                                       \
     X(blockSourceClipSlot)                                                                                             \
+    X(blockSourceGetDimensionIdSlot)                                                                                   \
+    X(blockSourceDimensionOff)                                                                                         \
+    X(blockSourceGetLevelSlot)                                                                                         \
+    X(blockSourceLevelOff)                                                                                             \
     X(actorGetPositionSlot)                                                                                            \
     X(actorStateVectorOff)                                                                                             \
     X(actorGetYawLeafSlot)                                                                                             \
@@ -549,6 +557,7 @@ namespace {
     X(lrpViewMatrixOff)                                                                                                \
     X(lrpCameraForwardOff)                                                                                             \
     X(lrpCameraUpOff)                                                                                                  \
+    X(lrpCameraUnderLiquidOff)                                                                                         \
     X(lrpPreRenderUpdateSlot)                                                                                          \
     X(lrcRenderSlot)                                                                                                   \
     X(optionsSetPlayerViewPerspectiveSlot)                                                                             \
@@ -1083,6 +1092,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"blockSourceGetBlockEntity\": " << blockSourceGetBlockEntitySlot << ",\n";
     os << "    \"blockSourceClipParams\": " << blockSourceClipParamsSlot << ",\n";
     os << "    \"blockSourceClip\": " << blockSourceClipSlot << ",\n";
+    os << "    \"blockSourceGetDimensionId\": " << blockSourceGetDimensionIdSlot << ",\n";
+    os << "    \"blockSourceGetLevel\": " << blockSourceGetLevelSlot << ",\n";
     os << "    \"dimensionGetId\": " << dimensionGetIdSlot << ",\n";
     os << "    \"dimensionGetTimeOfDay\": " << dimensionGetTimeOfDaySlot << ",\n";
     os << "    \"theEndDimensionTick\": " << theEndDimensionTickSlot << ",\n";
@@ -1198,6 +1209,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lrpViewMatrixOff\": " << formatSignedHex(lrpViewMatrixOff) << ",\n";
     os << "    \"lrpCameraForwardOff\": " << formatSignedHex(lrpCameraForwardOff) << ",\n";
     os << "    \"lrpCameraUpOff\": " << formatSignedHex(lrpCameraUpOff) << ",\n";
+    os << "    \"lrpCameraUnderLiquidOff\": " << formatSignedHex(lrpCameraUnderLiquidOff) << ",\n";
+    os << "    \"blockSourceDimensionOff\": " << formatSignedHex(blockSourceDimensionOff) << ",\n";
+    os << "    \"blockSourceLevelOff\": " << formatSignedHex(blockSourceLevelOff) << ",\n";
     os << "    \"mscScreenModelOff\": " << formatSignedHex(mscScreenModelOff) << ",\n";
     os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";
@@ -1278,6 +1292,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"dimGetBlockSource\": " << formatRvaHex(dimGetBlockSourceVa, loadBias) << ",\n";
     os << "    \"blockSourceGetBlockEntity\": " << formatRvaHex(blockSourceGetBlockEntityVa, loadBias) << ",\n";
     os << "    \"blockSourceClip\": " << formatRvaHex(blockSourceClipVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetDimensionId\": " << formatRvaHex(blockSourceGetDimensionIdVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetLevel\": " << formatRvaHex(blockSourceGetLevelVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetBiome\": " << formatRvaHex(blockSourceGetBiomeVa, loadBias) << ",\n";
+    os << "    \"biomeGetTemperature\": " << formatRvaHex(biomeGetTemperatureVa, loadBias) << ",\n";
     os << "    \"hitResultWeakRefRelease\": " << formatRvaHex(hitResultWeakRefReleaseVa, loadBias) << ",\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
     os << "    \"loopbackSendToClient\": " << formatRvaHex(loopbackSendToClientVa, loadBias) << ",\n";

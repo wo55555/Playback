@@ -209,14 +209,18 @@ Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16
 } catch (...) {
     return failed(__func__);
 }
-Status applyPersistentBlockUpdates(
+Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
     Context&                                                  c,
     WorldGuard                                                g,
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) try {
-    WORLD_GUARD();
+    if (auto problem = check(c, g, __func__); problem.code != ErrorCode::None) {
+        if (problem.code == ErrorCode::Busy) return unavailable(__func__);
+        return problem;
+    }
     auto&       source      = local()->getDimensionBlockSource();
-    auto&       chunkSource = local()->getDimension().mChunkSource;
+    auto&       dimension   = local()->getDimension();
+    auto&       chunkSource = dimension.mChunkSource;
     if (!chunkSource) return unavailable(__func__);
     auto        change      = []<typename T = BlockChangeContext>() {
         if constexpr (requires { T::structureChange(); }) return T::structureChange();
@@ -226,21 +230,20 @@ Status applyPersistentBlockUpdates(
             return ctx;
         }
     }();
-    std::size_t deferredCount = 0;
-    std::size_t failedCount   = 0;
-    for (auto const& e : entries) {
-        if (e.layer > 1) {
-            ++failedCount;
+    PersistentBlockApplyOutcome outcome;
+    for (auto const& e : entries) try {
+        if (e.layer > 1 || e.y < dimension.mHeightRange->mMin || e.y >= dimension.mHeightRange->mMax) {
+            ++outcome.failed;
             continue;
         }
         auto chunk = chunkSource->getExistingChunk(ChunkPos{e.x >> 4, e.z >> 4});
         if (!chunk || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
-            ++deferredCount;
+            outcome.deferred.push_back(e);
             continue;
         }
         auto tag = CompoundTag::fromBinaryNbt(e.blockNbt, true);
         if (!tag) {
-            ++failedCount;
+            ++outcome.failed;
             continue;
         }
         BlockPos pos{e.x, e.y, e.z};
@@ -262,22 +265,26 @@ Status applyPersistentBlockUpdates(
                 e.z,
                 e.layer
             );
-            ++failedCount;
+            ++outcome.failed;
             continue;
         }
         auto const& existing = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
-        if (existing == *block) continue;
-        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
-            log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
-            ++failedCount;
+        if (existing == *block) {
+            ++outcome.applied;
             continue;
         }
+        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
+            log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
+            ++outcome.failed;
+            continue;
+        }
+        ++outcome.applied;
+    } catch (...) {
+        ++outcome.failed;
     }
-    if (failedCount > 0) return failed(__func__);
-    if (deferredCount > 0) return unavailable(__func__);
-    return okStatus();
+    return outcome;
 } catch (...) {
-    return failed(__func__);
+    return unavailable(__func__);
 }
 Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::PersistentItemUpdateEntry const& e) try {
     WORLD_GUARD();
@@ -310,7 +317,7 @@ public:
     ) override {
         return game::world::persistent::readPersistentUpdates(mContext, guard, id, payload);
     }
-    game::Status applyPersistentBlockUpdates(
+    game::Result<game::PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
         game::WorldGuard guard, std::span<core::format::PersistentBlockUpdateEntry const> updates
     ) override {
         return game::world::persistent::applyPersistentBlockUpdates(mContext, guard, updates);

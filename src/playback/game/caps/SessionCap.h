@@ -20,7 +20,7 @@ struct SessionState {
     std::int64_t localActorId{};
     std::uint64_t localRuntimeId{};
     std::optional<UuidBytes> localPlayerUuid;
-    std::int32_t gameType{}, localViewSampleRate{};
+    std::int32_t gameType{-1}, localViewSampleRate{};
     std::string worldName, levelId, screenName;
 };
 [[nodiscard]] constexpr bool isNonSpectatorSession(SessionState const& s) noexcept {
@@ -41,6 +41,22 @@ struct SimulationMode {
     std::optional<std::uint64_t> grantTick;
     bool dimensionTransitionPending{};
 };
+[[nodiscard]] constexpr bool
+isNonSpectatorInteractiveSession(SessionState const& s, SimulationMode const& mode) noexcept {
+    return !mode.exportTimeline && isNonSpectatorSession(s);
+}
+[[nodiscard]] inline bool
+hasSessionStateChanged(SessionState const& a, SessionState const& b) noexcept {
+    return a.guard != b.guard || a.networkReady != b.networkReady || a.inWorld != b.inWorld
+        || a.inServer != b.inServer || a.playerAvailable != b.playerAvailable || a.worldReady != b.worldReady
+        || a.screenOpen != b.screenOpen || a.screenName != b.screenName
+        || a.waitingForDimensionAck != b.waitingForDimensionAck || a.leaveDone != b.leaveDone
+        || a.localRuntimeId != b.localRuntimeId || a.gameType != b.gameType
+        || a.replayPreview != b.replayPreview || a.levelId != b.levelId || a.worldName != b.worldName;
+}
+[[nodiscard]] constexpr bool isReturnToStartPoppableScreen(std::string_view screenName) noexcept {
+    return screenName == "play_screen" || screenName.starts_with("ui://");
+}
 
 class IClientSessionCap {
 public:
@@ -56,6 +72,14 @@ public:
 };
 [[nodiscard]] IClientSessionCap& clientSessionCap(Context&) noexcept;
 
+struct LaunchConfigPayloads {
+    std::string startGame;
+    std::string itemRegistry;
+    std::string resourcePacksInfo;
+    std::string resourcePackStack;
+    bool        enableServerResourcePacks{};
+};
+
 class IWorldSessionCap {
 public:
     virtual ~IWorldSessionCap() = default;
@@ -64,6 +88,8 @@ public:
     [[nodiscard]] virtual Result<std::optional<std::string>> readDimensionDefinitions(WorldGuard) = 0;
     [[nodiscard]] virtual Status installDimensionDefinition(WorldGuard, DimensionProfile const&) = 0;
     [[nodiscard]] virtual Status registerDimension(WorldGuard, DimensionProfile const&) = 0;
+    [[nodiscard]] virtual Status prepareReplayLaunchConfig(LaunchConfigPayloads const&) = 0;
+    [[nodiscard]] virtual Status clearReplayLaunchConfig() = 0;
     [[nodiscard]] virtual Status launchReplayWorld(LaunchWorldRequest const&) = 0;
     [[nodiscard]] virtual Result<LaunchStatus> launchStatus() = 0;
     [[nodiscard]] virtual Status leaveReplayWorld(WorldGuard) = 0;
@@ -90,6 +116,12 @@ namespace world {
 [[nodiscard]] inline Result<std::optional<std::string>> readDimensionDefinitions(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).readDimensionDefinitions(guard); }
 [[nodiscard]] inline Status installDimensionDefinition(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).installDimensionDefinition(guard, profile); }
 [[nodiscard]] inline Status registerDimension(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).registerDimension(guard, profile); }
+[[nodiscard]] inline Status prepareReplayLaunchConfig(Context& ctx, LaunchConfigPayloads const& payloads) {
+    return worldSessionCap(ctx).prepareReplayLaunchConfig(payloads);
+}
+[[nodiscard]] inline Status clearReplayLaunchConfig(Context& ctx) {
+    return worldSessionCap(ctx).clearReplayLaunchConfig();
+}
 [[nodiscard]] inline Status launchReplayWorld(Context& ctx, LaunchWorldRequest const& request) { return worldSessionCap(ctx).launchReplayWorld(request); }
 [[nodiscard]] inline Result<LaunchStatus> launchStatus(Context& ctx) { return worldSessionCap(ctx).launchStatus(); }
 [[nodiscard]] inline Status leaveReplayWorld(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).leaveReplayWorld(guard); }

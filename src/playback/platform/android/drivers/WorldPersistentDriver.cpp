@@ -248,7 +248,8 @@ public:
     explicit AndroidWorldPersistentDriver(game::Context& c) : mContext(c) {}
 
     Result<PersistentUpdates> readPersistentUpdates(WorldGuard, std::uint16_t id, std::string_view payload) override;
-    Status applyPersistentBlockUpdates(WorldGuard, std::span<core::format::PersistentBlockUpdateEntry const>) override;
+    Result<PersistentBlockApplyOutcome>
+    applyPersistentBlockUpdates(WorldGuard, std::span<core::format::PersistentBlockUpdateEntry const>) override;
     Status applyPersistentItemUpdate(WorldGuard, core::format::PersistentItemUpdateEntry const&) override;
 };
 
@@ -332,22 +333,28 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
 } catch (...) {
     return failed("readPersistentUpdates");
 }
-Status AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
+Result<PersistentBlockApplyOutcome> AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
     WorldGuard                                                g,
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) {
-    return onGameThread(mContext, "applyPersistentBlockUpdates", g, [&](Runtime& rt) -> Status {
-        if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
-        core::format::PersistentBlockUpdates batch{
-            g.dimensionId,
-            {entries.begin(), entries.end()}
-        };
-        auto const result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
-        if (result.dropped > 0) return failed("applyPersistentBlockUpdates");
-        if (result.wrongDimension > 0) return failed("applyPersistentBlockUpdates");
-        if (result.deferred > 0) return unavailable("applyPersistentBlockUpdates");
-        return okStatus();
-    });
+    return onGameThread<PersistentBlockApplyOutcome>(
+        mContext,
+        "applyPersistentBlockUpdates",
+        g,
+        [&](Runtime& rt) -> Result<PersistentBlockApplyOutcome> {
+            if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
+            core::format::PersistentBlockUpdates batch{
+                g.dimensionId,
+                {entries.begin(), entries.end()}
+            };
+            auto result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
+            PersistentBlockApplyOutcome outcome{};
+            outcome.applied  = result.applied;
+            outcome.failed   = static_cast<std::size_t>(result.dropped) + result.wrongDimension;
+            outcome.deferred = std::move(result.deferred);
+            return outcome;
+        }
+    );
 }
 Status AndroidWorldPersistentDriver::applyPersistentItemUpdate(
     WorldGuard g, core::format::PersistentItemUpdateEntry const& entry

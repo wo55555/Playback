@@ -116,6 +116,8 @@ public:
     Result<std::optional<std::string>> readDimensionDefinitions(WorldGuard) override;
     Status installDimensionDefinition(WorldGuard, DimensionProfile const&) override;
     Status registerDimension(WorldGuard, DimensionProfile const&) override;
+    Status prepareReplayLaunchConfig(LaunchConfigPayloads const&) override;
+    Status clearReplayLaunchConfig() override;
     Status launchReplayWorld(LaunchWorldRequest const&) override;
     Result<LaunchStatus> launchStatus() override;
     Status leaveReplayWorld(WorldGuard) override;
@@ -329,6 +331,42 @@ Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfi
         }
         return okStatus();
     });
+}
+
+Status AndroidWorldSessionDriver::prepareReplayLaunchConfig(LaunchConfigPayloads const& payloads) {
+    auto& rt = runtime();
+    rt.setReplayLaunchConfig(
+        payloads.startGame,
+        payloads.itemRegistry,
+        payloads.resourcePacksInfo,
+        payloads.resourcePackStack,
+        payloads.enableServerResourcePacks
+    );
+    if (!payloads.itemRegistry.empty() || !payloads.resourcePacksInfo.empty()) {
+        log::info(
+            mContext,
+            "AndroidWorldSessionDriver: staged replay launch config itemRegistry={}B resourcePacksInfo={}B "
+            "resourcePackStack={}B serverPacks={}",
+            payloads.itemRegistry.size(),
+            payloads.resourcePacksInfo.size(),
+            payloads.resourcePackStack.size(),
+            payloads.enableServerResourcePacks
+        );
+    }
+    if (!payloads.startGame.empty() && rt.takeStartGameAnchorWarningOnce()) {
+        log::warn(
+            mContext,
+            "AndroidWorldSessionDriver: StartGame payload staged ({}B), but Android custom block definition "
+            "registration is pending native anchors",
+            payloads.startGame.size()
+        );
+    }
+    return okStatus();
+}
+
+Status AndroidWorldSessionDriver::clearReplayLaunchConfig() {
+    runtime().clearReplayLaunchConfig();
+    return okStatus();
 }
 
 Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& request) {

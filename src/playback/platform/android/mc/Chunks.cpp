@@ -1,6 +1,8 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/platform/android/abi/Structs.h"
+#include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
@@ -13,17 +15,167 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace playback::platform::android {
 
 using namespace detail;
 
 namespace {
+
+enum class ApplyBlockStatus { Applied, Idempotent, Deferred, Failed };
+
+struct CompoundVersionScan {
+    bool                   valid{false};
+    bool                   hasVersionKey{false};
+    std::optional<int32_t> intVersion{};
+    size_t                 endTagOffset{0};
+};
+
+[[nodiscard]] CompoundVersionScan scanCompoundVersion(std::string_view binaryNbt) noexcept {
+    CompoundVersionScan out{};
+    constexpr uint8_t   kTagEnd      = 0x00u;
+    constexpr uint8_t   kTagInt      = 0x03u;
+    constexpr uint8_t   kTagCompound = 0x0au;
+
+    std::string_view cursor = binaryNbt;
+    uint8_t          root   = 0;
+    std::string_view rootKey;
+    if (!core::replay::detail::readLeU8(cursor, root) || root != kTagCompound) return out;
+    if (!core::replay::detail::readNbtStringPayload(cursor, rootKey)) return out;
+
+    while (true) {
+        uint8_t          tagType = 0;
+        std::string_view key;
+        if (!core::replay::detail::readLeU8(cursor, tagType)) return out;
+        if (tagType == kTagEnd) {
+            out.valid        = true;
+            out.endTagOffset = binaryNbt.size() - cursor.size() - 1u;
+            return out;
+        }
+        if (!core::replay::detail::readNbtStringPayload(cursor, key)) return out;
+        if (key == "version") {
+            out.hasVersionKey = true;
+            if (tagType == kTagInt) {
+                int32_t ver = 0;
+                if (!core::replay::detail::readLeI32(cursor, ver)) return out;
+                out.intVersion = ver;
+                continue;
+            }
+        }
+        if (!core::replay::detail::skipNbtPayload(cursor, tagType, 1u)) return out;
+    }
+}
+
+[[nodiscard]] std::string patchCompoundVersion(
+    std::string_view           binaryNbt,
+    CompoundVersionScan const& scan,
+    int32_t                    version
+) {
+    if (!scan.valid || scan.hasVersionKey || scan.endTagOffset >= binaryNbt.size()) return {};
+    constexpr char kVersionHeader[] = "\x03\x07\x00version";
+    std::string    out;
+    out.reserve(scan.endTagOffset + (sizeof(kVersionHeader) - 1u) + sizeof(version) + 1u);
+    out.append(binaryNbt.data(), scan.endTagOffset);
+    out.append(kVersionHeader, sizeof(kVersionHeader) - 1u);
+    out.append(reinterpret_cast<char const*>(&version), sizeof(version));
+    out.push_back('\x00');
+    return out;
+}
+
+[[nodiscard]] std::optional<int32_t> readRuntimeBlockVersion(
+    AndroidGameRuntime&       rt,
+    void*                     clientInstance,
+    AndroidGameAnchors const& a
+) noexcept {
+    if (a.levelBlockPaletteOff < 0 || a.blockSerializationIdOff < 0 || !isValidVtable(a.vtableCompoundTag, a)
+        || (!isCodePtrInImage(a.compoundTagWriteVa, a) && !isCodePtrInImage(a.nbtIoWriteVa, a))
+        || !rt.isPacketCodecReady() || rt.mcDeleteFn() == nullptr || !isValidVtable(a.vtableBinaryStream, a)
+        || !isValidVtable(a.vtableVarIntDataOutput, a) || !isSanePtr(clientInstance)
+        || !isCodePtrInImage(a.ciGetLevelVa, a)) {
+        return std::nullopt;
+    }
+    try {
+        void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(clientInstance);
+        if (!isSanePtr(level)) return std::nullopt;
+        std::string sampleNbt = game::world::internal::saveBlock(rt, level, 0u);
+        if (sampleNbt.empty() && a.blockPaletteSeqVecOff >= 0) {
+            void* const palette = readField<void*>(level, a.levelBlockPaletteOff);
+            if (!isSanePtr(palette)) return std::nullopt;
+            auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+            auto const end   = mc::stripTag(
+                readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t)))
+            );
+            if (!isSaneAddr(begin) || !isSaneAddr(end) || end <= begin || (end - begin) % sizeof(void*) != 0) {
+                return std::nullopt;
+            }
+            auto const        count   = std::min<size_t>((end - begin) / sizeof(void*), 64u);
+            auto const* const entries = reinterpret_cast<void const* const*>(begin);
+            for (size_t i = 0; i < count; ++i) {
+                if (!isSanePtr(entries[i])) continue;
+                sampleNbt = game::world::internal::saveCompound(
+                    rt,
+                    static_cast<uint8_t const*>(entries[i]) + a.blockSerializationIdOff
+                );
+                if (!sampleNbt.empty()) break;
+            }
+        }
+        if (sampleNbt.empty()) return std::nullopt;
+        return scanCompoundVersion(sampleNbt).intVersion;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+struct PersistentBlockWarnThrottle {
+    static constexpr uint32_t kInitialBurst = 8u;
+    std::atomic<uint32_t>     count{0u};
+    std::atomic<int64_t>      lastLogMs{0};
+
+    bool shouldLog() noexcept {
+        auto const n = count.fetch_add(1u, std::memory_order_relaxed);
+        if (n < kInitialBurst) return true;
+        auto const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()
+        )
+                               .count();
+        auto prev = lastLogMs.load(std::memory_order_relaxed);
+        if (nowMs - prev < 5000) return false;
+        return lastLogMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed);
+    }
+};
+
+void warnPersistentBlockFailure(
+    PersistentBlockWarnThrottle& throttle,
+    char const*                  stage,
+    int32_t                      x,
+    int32_t                      y,
+    int32_t                      z,
+    uint32_t                     layer,
+    int32_t                      state
+) noexcept {
+    if (!throttle.shouldLog()) return;
+    try {
+        playback::log::warn(
+            game::activeContext(),
+            "Persistent block update failed: stage={}, pos=({}, {}, {}), layer={}, state={}",
+            stage,
+            x,
+            y,
+            z,
+            layer,
+            state
+        );
+    } catch (...) {
+    }
+}
 
 void* resolveDimensionChunkSource(
     void*                     clientInstance,
@@ -181,11 +333,11 @@ bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
 PersistentBlockApplyResult
 AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
     auto const count = static_cast<uint32_t>(batch.entries.size());
-    if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, 0, count};
+    if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, count, {}};
     int32_t const dimension = readLocalDimensionId();
-    if (dimension >= 0 && dimension != batch.dimensionId) return {0, count, 0, 0};
+    if (dimension >= 0 && dimension != batch.dimensionId) return {0, count, 0, {}};
     void* const source = localBlockSourceOnGameThread();
-    if (!isSanePtr(source)) return {0, 0, 0, count};
+    if (!isSanePtr(source)) return {0, 0, count, {}};
 
     struct BlockPos {
         int32_t x, y, z;
@@ -201,12 +353,12 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     auto const setExtraBlock = reinterpret_cast<SetExtraBlock>(
         resolveInstanceVtableFn(source, a.blockSourceSetExtraBlockSlot, a.blockSourceSetExtraBlockVa, a)
     );
-    if (!setBlock || !setExtraBlock) return {0, 0, 0, count};
+    if (!setBlock || !setExtraBlock) return {0, 0, count, {}};
 
     void* const chunkSource = hasChunkSourceBinding() && dimension >= 0
                                 ? resolveDimensionChunkSource(mClientInstance.load(), a, dimension, nullptr, nullptr)
                                 : nullptr;
-    if (hasChunkSourceBinding() && dimension >= 0 && !isSanePtr(chunkSource)) return {0, 0, count, 0};
+    if (hasChunkSourceBinding() && dimension >= 0 && !isSanePtr(chunkSource)) return {0, 0, 0, batch.entries};
 
     // W4.9: structure change context, shared by all primary-layer writes in this batch.
     alignas(abi::ChangeContext::Alignment) uint8_t changeCtx[abi::ChangeContext::Size]{};
@@ -214,42 +366,119 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     std::memcpy(changeCtx + abi::ChangeContext::StructureOff, &structure, sizeof(structure));
     changeCtx[abi::ChangeContext::FlagOff] = 1;
 
-    uint32_t applied  = 0;
-    uint32_t deferred = 0;
-    uint32_t dropped  = 0;
+    uint32_t               applied            = 0;
+    uint32_t               idempotent         = 0;
+    uint32_t               deferred           = 0;
+    uint32_t               dropped            = 0;
+    uint32_t               nbtDecodeFailed    = 0;
+    uint32_t               tryGetBlockFailed  = 0;
+    uint32_t               setBlockFailed     = 0;
+    uint32_t               invalidLayerFailed = 0;
+    bool                   versionLookedUp    = false;
+    std::optional<int32_t> runtimeBlockVersion{};
+
+    static PersistentBlockWarnThrottle nbtDecodeThrottle;
+    static PersistentBlockWarnThrottle tryGetBlockThrottle;
+    static PersistentBlockWarnThrottle setBlockThrottle;
+    static PersistentBlockWarnThrottle summaryThrottle;
+
+    // Missing AndroidGameAnchors: blockSourceGetBlock{Slot,Va} and blockSourceGetExtraBlock{Slot,Va}.
+    // Once Wave B adds those anchors, resolve existing Block const* per layer for both exact
+    // version backfill (Par-P1-09) and pre-write idempotent skip (Par-P2-02).
+    auto const applyEntry = [&](core::format::PersistentBlockUpdateEntry const& entry) -> ApplyBlockStatus {
+        if (entry.layer > 1) {
+            ++invalidLayerFailed;
+            return ApplyBlockStatus::Failed;
+        }
+        if (chunkSource) {
+            auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
+            if (!isSanePtr(chunk.sp.ptr)) return ApplyBlockStatus::Deferred;
+            if (a.levelChunkLoadStateOff < 0 || a.levelChunkStateLoadedVal == 0
+                || __atomic_load_n(static_cast<uint8_t const*>(chunk.sp.ptr) + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                       != a.levelChunkStateLoadedVal) {
+                return ApplyBlockStatus::Deferred;
+            }
+        }
+        std::string_view nbtView = entry.blockNbt;
+        std::string      patchedNbt;
+        auto const       versionScan = scanCompoundVersion(nbtView);
+        if (versionScan.valid && !versionScan.hasVersionKey) {
+            if (!versionLookedUp) {
+                versionLookedUp     = true;
+                runtimeBlockVersion = readRuntimeBlockVersion(*this, mClientInstance.load(), a);
+            }
+            if (runtimeBlockVersion) {
+                patchedNbt = patchCompoundVersion(nbtView, versionScan, *runtimeBlockVersion);
+                if (!patchedNbt.empty()) nbtView = patchedNbt;
+            }
+        }
+        auto const tag = readPersistentTag(a, nbtView);
+        if (!tag) {
+            ++nbtDecodeFailed;
+            warnPersistentBlockFailure(nbtDecodeThrottle, "nbt_decode", entry.x, entry.y, entry.z, entry.layer, 0);
+            return ApplyBlockStatus::Failed;
+        }
+        auto const result = tryGetBlock(tag.get(), nullptr);
+        if (result.state != 2 || !result.block) {
+            ++tryGetBlockFailed;
+            warnPersistentBlockFailure(
+                tryGetBlockThrottle,
+                "try_get_block",
+                entry.x,
+                entry.y,
+                entry.z,
+                entry.layer,
+                result.state
+            );
+            return ApplyBlockStatus::Failed;
+        }
+        BlockPos const pos{entry.x, entry.y, entry.z};
+        // Par-P2-02: compare against getBlock/getExtraBlock and return ApplyBlockStatus::Idempotent
+        // when blockSourceGetBlock{Slot,Va} / blockSourceGetExtraBlock{Slot,Va} are resolved.
+        bool const written = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
+                                              : setExtraBlock(source, &pos, result.block, 3);
+        if (!written) {
+            ++setBlockFailed;
+            warnPersistentBlockFailure(setBlockThrottle, "set_block", entry.x, entry.y, entry.z, entry.layer, 0);
+            return ApplyBlockStatus::Failed;
+        }
+        return ApplyBlockStatus::Applied;
+    };
+
+    std::vector<core::format::PersistentBlockUpdateEntry> deferredEntries;
     for (auto const& entry : batch.entries) {
         try {
-            if (entry.layer > 1) {
-                ++dropped;
-                continue;
+            switch (applyEntry(entry)) {
+            case ApplyBlockStatus::Applied: ++applied; break;
+            case ApplyBlockStatus::Idempotent: ++idempotent; break;
+            case ApplyBlockStatus::Deferred:
+                ++deferred;
+                deferredEntries.push_back(entry);
+                break;
+            case ApplyBlockStatus::Failed: ++dropped; break;
             }
-            if (chunkSource) {
-                auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
-                if (!isSanePtr(chunk.sp.ptr)) {
-                    ++deferred;
-                    continue;
-                }
-            }
-            auto const tag = readPersistentTag(a, entry.blockNbt);
-            if (!tag) {
-                ++dropped;
-                continue;
-            }
-            auto const result = tryGetBlock(tag.get(), nullptr);
-            if (result.state != 2 || !result.block) {
-                ++dropped;
-                continue;
-            }
-            BlockPos const pos{entry.x, entry.y, entry.z};
-            bool const     written = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
-                                                      : setExtraBlock(source, &pos, result.block, 3);
-            if (written) ++applied;
-            else ++dropped;
         } catch (...) {
             ++dropped;
         }
     }
-    return {applied, 0, deferred, dropped};
+    if ((dropped > 0 || deferred > 0) && summaryThrottle.shouldLog()) {
+        playback::log::warn(
+            game::activeContext(),
+            "Persistent block update summary: dim={} total={} applied={} idempotent={} deferred={} dropped={} "
+            "(nbt_decode={} try_get_block={} set_block={} invalid_layer={})",
+            dimension,
+            count,
+            applied,
+            idempotent,
+            deferred,
+            dropped,
+            nbtDecodeFailed,
+            tryGetBlockFailed,
+            setBlockFailed,
+            invalidLayerFailed
+        );
+    }
+    return {applied + idempotent, 0, dropped, std::move(deferredEntries)};
 }
 
 bool AndroidGameRuntime::hasBlockRaycastHooks() const noexcept {
