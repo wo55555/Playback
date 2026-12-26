@@ -42,6 +42,68 @@ class WindowsFfmpegPreload(unittest.TestCase):
         self.assertFalse(self.check_entry('', self.call + ' exporting::startEncoderDetection();'))
 
 
+class ReplaySessionContract(unittest.TestCase):
+    fields = ('nativeMenuOpen', 'editorUiHidden', 'nonSpectatorMode')
+    exact = 'session.worldName == mLaunch.worldName'
+    filtered = 'for (auto ch : spec.levelName) if (ch >= 0x20u && ch <= 0x7Eu) name.push_back(ch);'
+
+    def check(self, *, caller='', runtime='auto name = spec.levelName;', comparison=exact,
+              edit='replayer && simulation.joined && !recorder.isActive()'):
+        files = {
+            'editor/Caller.h': caller,
+            'platform/android/renderer/AndroidHudOverlay.cpp': f'frame.canEdit = {edit};',
+            'platform/android/mc/WorldRuntime.cpp': runtime,
+            'core/replay/WorldSync.cpp': f'bool WorldSync::matchesLaunch(Session const& session) const {{\n'
+                                         f'    return session.levelId == mLaunch.levelId && {comparison};\n}}',
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(check_arch, 'ROOT', Path(tmp)):
+            for rel, text in files.items():
+                path = Path(tmp) / 'src/playback' / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding='utf-8')
+            return check_arch.check_replay_session_contract()
+
+    def test_inline_and_local_policy_inputs(self):
+        inline = ', '.join(f'.{key} = read(flag())' for key in self.fields)
+        local = ''.join(f'frame.{key} = sample();' for key in self.fields)
+        self.assertEqual(self.check(caller=f'''
+            auto evaluateOverlayFramePolicy(OverlayFrameInputs const& in) noexcept {{ return in; }}
+            // evaluateOverlayFramePolicy({{}});
+            evaluateOverlayFramePolicy({{{inline}}});
+            OverlayFrameInputs frame{{}}; {local} evaluateOverlayFramePolicy(frame);
+        '''), [])
+
+    def test_each_call_must_supply_every_field(self):
+        for key in self.fields:
+            with self.subTest(missing=key):
+                inline = ', '.join(f'.{k} = read()' for k in self.fields if k != key)
+                local = ''.join(f'f.{k} = read();' for k in self.fields if k != key)
+                errors = self.check(caller=f'''
+                    evaluateOverlayFramePolicy({{{inline} /* , .{key} = true */ }});
+                    OverlayFrameInputs f{{}}; {local} other.{key} = true;
+                    evaluateOverlayFramePolicy(f); f.{key} = true; evaluateOverlayFramePolicy(f);
+                ''')
+                self.assertEqual(errors, [f'[overlay-policy] src/playback/editor/Caller.h: missing {key}'] * 2)
+
+    def test_exact_identity_rejects_each_lossy_conversion(self):
+        for runtime in (self.filtered, 'auto name = spec.levelName.substr(0, 22);',
+                        'for (auto ch : spec.levelName) { if (name.size() >= 22u) break; }'):
+            with self.subTest(runtime=runtime):
+                self.assertIn('requires exact worldName', '\n'.join(self.check(runtime=runtime)))
+
+    def test_id_only_or_lossless_launch(self):
+        self.assertEqual(self.check(runtime=self.filtered, comparison='!session.inServer'), [])
+        self.assertEqual(self.check(runtime='auto name = spec.levelName; // if (ch <= 0x7E) ...'), [])
+
+    def test_fallback_editor_requires_replay(self):
+        for edit in ('replayer && !recorder.isActive()', '!replay && replayer', 'replay || replayer',
+                     'replayer /* && simulation.joined */'):
+            with self.subTest(edit=edit):
+                self.assertIn('frame.canEdit', '\n'.join(self.check(edit=edit)))
+        for edit in ('false', 'replayer && replayer->isReplayWorldReady()', 'simulation.joined && replayer'):
+            self.assertEqual(self.check(edit=edit), [])
+
+
 class RenderClockDiscipline(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

@@ -74,6 +74,22 @@ struct WorldSyncTest : ::testing::Test {
         fake::setLaunchWorldStatus(ctx, {Launch::Ready, session.levelId, {}});
     }
 
+    void joinWithReportedName(std::string const& archived, std::string const& reported) {
+        ReplayWorldSpec spec{};
+        spec.levelName = archived;
+        ASSERT_TRUE(sync.enterReplayWorld(spec));
+        ready();
+        ASSERT_FALSE(session.levelId.empty());
+        // The native display name can differ from the archive even for the same launch ID.
+        session.worldName = reported;
+        fake::setSessionState(ctx, session);
+        EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
+        ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
+        EXPECT_EQ(sync.activeGuard(), session.guard);
+        EXPECT_TRUE(sync.worldState().ready);
+        expectIsolation(true, true, true);
+    }
+
     void join() {
         ASSERT_TRUE(sync.enterReplayWorld({}));
         ready();
@@ -88,6 +104,22 @@ struct WorldSyncTest : ::testing::Test {
     }
 };
 
+TEST_F(WorldSyncTest, MatchingLevelIdAcceptsFilteredUtf8Name) {
+    joinWithReportedName("Map我的世界", "Map");
+}
+
+TEST_F(WorldSyncTest, MatchingLevelIdAcceptsTruncatedName) {
+    joinWithReportedName("12345678901234567890123", "1234567890123456789012");
+}
+
+TEST_F(WorldSyncTest, MatchingLevelIdAcceptsFallbackName) {
+    joinWithReportedName("我的世界", "Playback Replay");
+}
+
+TEST_F(WorldSyncTest, MatchingLevelIdAcceptsIntactUtf8Name) {
+    joinWithReportedName("我的世界", "我的世界");
+}
+
 TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedCleanup) {
     ASSERT_TRUE(sync.enterReplayWorld({}));
     EXPECT_EQ(std::get<0>(game::world::launchStatus(ctx)).progress, Launch::Pending);
@@ -101,6 +133,7 @@ TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedC
     auto unrelated    = session;
     unrelated.levelId = "other";
     fake::setSessionState(ctx, unrelated);
+    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
     EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
     fake::setSessionState(ctx, session);
     EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);

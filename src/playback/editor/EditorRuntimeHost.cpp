@@ -4,6 +4,7 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/Recorder.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
@@ -136,13 +137,36 @@ void EditorRuntimeHost::publish() {
     if (!model.exportStatus.batchTotal) model.exportStatus = mExport.exportStatus();
     model.capabilities.videoExport &= mVideoExportReady;
     model.capabilities.ffmpegVideoExport &= model.capabilities.videoExport;
+    bool const exportActive        = mExport.isExportActive();
+    bool const recordDialogVisible = mRecordingVm->isDialogVisible();
+    bool       nativeMenuOpen      = false;
+    bool       nonSpectatorMode    = false;
+    if (core::ui::shouldQueryFrameSessionState({
+            .editorVisible       = model.editorVisible,
+            .browserVisible      = model.browser.visible,
+            .recordDialogVisible = recordDialogVisible,
+            .exportActive        = exportActive,
+        })) {
+        auto const session = mHost.clientSession().sessionState();
+        bool const nonHudScreen = session.inWorld && !model.browser.visible && !recordDialogVisible && session.screenOpen
+                               && !session.screenName.empty() && session.screenName != "hud_screen";
+        bool const poppableScreen = nonHudScreen && core::replay::isReplayPoppableScreen(session.screenName);
+        bool const screenPreview =
+            session.replayPreview
+            || (poppableScreen && mReplayer.hasJoinedReplayWorld() && mReplayer.presentation().visibility.screenPreview);
+        nativeMenuOpen   = nonHudScreen && !(screenPreview && poppableScreen);
+        nonSpectatorMode = model.editorVisible && game::isNonSpectatorSession(session);
+    }
     auto const frame = core::ui::evaluateOverlayFramePolicy({
-        .transitioning = mReplayer.isReplayWorldTransitioning(),
-        .browserVisible = model.browser.visible,
-        .editorVisible = model.editorVisible,
-        .exportActive = mExport.isExportActive(),
-        .recordDialogVisible = mRecordingVm->isDialogVisible(),
-        .autoPreviewEnabled = mAutoPreview.load(),
+        .transitioning       = mReplayer.isReplayWorldTransitioning(),
+        .browserVisible      = model.browser.visible,
+        .editorVisible       = model.editorVisible,
+        .exportActive        = exportActive,
+        .recordDialogVisible = recordDialogVisible,
+        .autoPreviewEnabled  = mAutoPreview.load(),
+        .nativeMenuOpen      = nativeMenuOpen,
+        .editorUiHidden      = model.editorVisible && model.editorUiHidden,
+        .nonSpectatorMode    = nonSpectatorMode,
     });
     mReplayer.setFullscreenNativeControl(frame.nativeEditControl, frame.suppressPreview);
     model.browser.visible = frame.browserOpen;

@@ -823,6 +823,84 @@ def _windows_projection_slots(code: str) -> bool:
                                  r'gProjectionQueue\.enqueueFrame\(\);\}return origin\(\w+\);', submit))
 
 
+_YIELD_FIELDS = ('nativeMenuOpen', 'editorUiHidden', 'nonSpectatorMode')
+
+
+def _overlay_inputs(code: str, call: re.Match) -> set[str]:
+    """Read a designated initializer or assignments to the local passed at this call."""
+    depth = 1
+    for token in re.compile(r'[()]').finditer(code, call.end()):
+        depth += 1 if token[0] == '(' else -1
+        if not depth:
+            arg = code[call.end():token.start()].strip()
+            break
+    else:
+        return set()
+    if re.fullmatch(r'\w+', arg):
+        prefix = code[:call.start()]
+        declarations = list(re.finditer(rf'\bOverlayFrameInputs\s+(?:const\s+)?{arg}\b', prefix))
+        if not declarations:
+            return set()
+        local = prefix[declarations[-1].end():]
+        init, _, rest = local.partition(';')
+        fields = set(re.findall(rf'\b{arg}\s*\.\s*(\w+)\s*=(?!=)', rest))
+    else:
+        init, fields = arg, set()
+    fields.update(re.findall(r'[{,]\s*\.\s*(\w+)\s*=(?!=)', init))
+    return fields
+
+
+def check_replay_session_contract() -> list[str]:
+    errors = []
+    root = ROOT / 'src/playback'
+    android = root / 'platform/android'
+    hud = android / 'renderer/AndroidHudOverlay.cpp'
+    runtime = android / 'mc/WorldRuntime.cpp'
+    sync = root / 'core/replay/WorldSync.cpp'
+    sources = {}
+    for path in sorted(root.rglob('*')):
+        if path.suffix not in CPP_FILES or not path.is_file():
+            continue
+        text = path.read_text(encoding='utf-8-sig')
+        if path not in (hud, runtime, sync) and 'evaluateOverlayFramePolicy' not in text:
+            continue
+        code = _contract_code(text)
+        sources[path] = code
+        rel = path.relative_to(ROOT).as_posix()
+        for call in re.finditer(r'\bevaluateOverlayFramePolicy\s*\(', code):
+            if re.match(r'\s*OverlayFrameInputs\s+const\s*&', code[call.end():]):
+                continue  # policy definition
+            fields = _overlay_inputs(code, call)
+            missing = [field for field in _YIELD_FIELDS if field not in fields]
+            if missing:
+                errors.append(f'[overlay-policy] {rel}: missing {", ".join(missing)}')
+
+    missing_sources = [path for path in (hud, runtime, sync) if path not in sources]
+    if missing_sources:
+        errors.extend(f'[replay-session] missing {path.relative_to(ROOT).as_posix()}' for path in missing_sources)
+        return errors
+
+    # Keep unrelated SSO handling (e.g. world paths) out of the name check.
+    _, matches = _render_body(sources[sync], r'matchesLaunch\s*\([^)]*\)\s*const')
+    exact = re.search(r'\b\w+\.worldName==mLaunch\.worldName|mLaunch\.worldName==\w+\.worldName', matches)
+    launch = re.sub(r'\s+', '', sources[runtime]).partition('spec.levelName')[2]
+    name = launch.partition('MsmStartLocalServerFn')[0]
+    lossy = re.search(r'(?:[<>]=?(?:0x7e|126)u?\b|(?:>=?|==)22u?\b|substr\(0,22u?\b)', name, re.I)
+    if exact and lossy:
+        errors.append('[replay-session] Android WorldRuntime filters/truncates levelName but WorldSync requires exact worldName')
+
+    # A replayer object exists in ordinary saves too. Require a positive replay
+    # predicate in every assignment, or remove the fallback editor action entirely.
+    for assignment in re.finditer(r'\bframe\s*\.\s*canEdit\s*=\s*(?!=)([^;]+);', sources[hud]):
+        expr = re.sub(r'\s+', '', assignment[1])
+        terms = expr.split('&&')
+        allowed = {'false', 'replay', 'simulation.joined', 'replayer->isReplayWorldReady()',
+                   'replayer->hasJoinedReplayWorld()'}
+        if '||' in expr or '?' in expr or not allowed.intersection(terms):
+            errors.append('[replay-session] AndroidHudOverlay frame.canEdit requires a replay-world guard')
+    return errors
+
+
 def check_render_clock_discipline() -> list[str]:
     def source(path: pathlib.Path) -> str:
         return _contract_code(path.read_text(encoding='utf-8-sig')) if path.is_file() else ''
@@ -2309,6 +2387,7 @@ def main() -> int:
     errors.extend(check_game_headers())
     errors.extend(check_parity_contract(groups))
     errors.extend(check_render_clock_discipline())
+    errors.extend(check_replay_session_contract())
     check_no_game_defs_in_mc(errors)
     errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())

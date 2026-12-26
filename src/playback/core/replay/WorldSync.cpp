@@ -93,8 +93,7 @@ bool WorldSync::matchesLaunch(game::SessionState const& session) const {
     return session.inWorld && !session.inServer && session.guard.sessionId
         && session.guard.generation == mPreviousGuard.generation
         && (!mPreviousGuard.sessionId || session.guard.sessionId != mPreviousGuard.sessionId)
-        && !mLaunch.levelId.empty() && session.levelId == mLaunch.levelId
-        && (session.worldName.empty() || session.worldName == mLaunch.worldName);
+        && !mLaunch.levelId.empty() && session.levelId == mLaunch.levelId;
 }
 
 bool WorldSync::matchesActive(game::SessionState const& session) const {
