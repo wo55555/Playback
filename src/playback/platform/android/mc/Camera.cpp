@@ -598,7 +598,15 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         if (gActiveRenderPoseScope && !gActiveRenderPoseScope->committed())
             writeObserverPose(renderFields, eye, ov.pitch, ov.yaw);
     } else if (ov.active) {
-        keyframe::CameraRenderState const pose{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.f, ov.fov};
+        keyframe::CameraRenderState const pose{
+            ov.x,
+            ov.y,
+            ov.z,
+            ov.yaw,
+            ov.pitch,
+            presentationHooks.roll.load(std::memory_order_acquire),
+            ov.fov,
+        };
         standalone.emplace(*this, mClientInstance.load(std::memory_order_acquire), pose);
     }
     if (orig) orig(lrc, camState);

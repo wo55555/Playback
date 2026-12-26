@@ -881,6 +881,8 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     domainAct.freeCamUp         = act.up;
                     domainAct.freeCamDeltaYaw   = act.deltaYaw;
                     domainAct.freeCamDeltaPitch = act.deltaPitch;
+                    domainAct.freeCamDeltaRoll  = act.deltaRoll;
+                    domainAct.freeCamResetRoll  = act.resetRoll;
                     pendingDomainAction         = std::move(domainAct);
                     return false;
                 },

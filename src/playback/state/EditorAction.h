@@ -282,6 +282,8 @@ struct EditorAction {
     std::optional<editing::model::SceneVisibility>      visibility;
     size_t                                   historySteps{1};
     bool                                     preserveLiveCameraInput{false};
+    float                                    freeCamDeltaRoll{0.0f};
+    bool                                     freeCamResetRoll{false};
 };
 
 } // namespace playback::state

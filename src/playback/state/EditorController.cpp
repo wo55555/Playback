@@ -461,7 +461,9 @@ void EditorController::tick(bool hudVisible) {
                 action.freeCamRight,
                 action.freeCamUp,
                 action.freeCamDeltaYaw,
-                action.freeCamDeltaPitch
+                action.freeCamDeltaPitch,
+                action.freeCamDeltaRoll,
+                action.freeCamResetRoll
             );
             break;
         case EditorActionType::ResetThirdPersonOrbit:
