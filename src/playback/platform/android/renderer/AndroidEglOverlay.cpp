@@ -2050,14 +2050,24 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen,
     mLastFrameTime  = now;
     io.DeltaTime    = std::clamp(dt, 1.0f / 240.0f, 0.25f);
 
-    AndroidInputBridge::instance().drainFrameToImGui(io, w, h, dpiScale, monotonicNowMs());
+    bool const drainedPointerActive =
+        AndroidInputBridge::instance().drainFrameToImGui(io, w, h, dpiScale, monotonicNowMs());
+    bool const anyMouseReleased = ImGui::IsMouseReleased(ImGuiMouseButton_Left)
+                               || ImGui::IsMouseReleased(ImGuiMouseButton_Right)
+                               || ImGui::IsMouseReleased(ImGuiMouseButton_Middle);
+    bool const anyPointerActive = drainedPointerActive || ImGui::IsAnyMouseDown() || anyMouseReleased;
+
+    static core::ui::InputCapabilities sEffectiveInputCaps{};
+    if (!mHasAppliedStyleScale || !anyPointerActive) {
+        sEffectiveInputCaps = core::ui::globalInputModeTracker().capabilities();
+    }
 
     core::ui::DisplayMetrics dm{};
     dm.framebufferWidth  = w;
     dm.framebufferHeight = h;
     dm.dpiScale          = dpiScale;
     dm.fontScale         = fontScale();
-    dm.setInputCapabilities(core::ui::globalInputModeTracker().capabilities());
+    dm.setInputCapabilities(sEffectiveInputCaps);
     dm.preference          = editor::ui::currentLayoutPreference();
     dm.safeArea            = safeAreaInsets();
     float const safeW      = w - dm.safeArea.left - dm.safeArea.right;

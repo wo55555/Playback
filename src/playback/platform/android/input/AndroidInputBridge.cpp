@@ -1016,7 +1016,7 @@ void AndroidInputBridge::releaseAllForPause() {
     mPassthroughTouchQueue.push_back(cancel);
 }
 
-void AndroidInputBridge::drainFrameToImGui(
+bool AndroidInputBridge::drainFrameToImGui(
     ImGuiIO& io,
     float    surfaceWidth,
     float    surfaceHeight,
@@ -1048,6 +1048,11 @@ void AndroidInputBridge::drainFrameToImGui(
         mGesture.reset();
         mPassthroughGesture.reset();
     }
+
+    bool const drainedPointerEvent = !touches.empty() || !passthroughTouches.empty()
+                                  || std::any_of(mice.begin(), mice.end(), [](QueuedMouse const& ev) {
+                                         return ev.hasButton || ev.scrollX != 0.0f || ev.scrollY != 0.0f;
+                                     });
 
     auto& tracker = core::ui::globalInputModeTracker();
     if (!touches.empty() || !passthroughTouches.empty()) {
@@ -1291,6 +1296,9 @@ void AndroidInputBridge::drainFrameToImGui(
         }
         mParkCursorNextFrame = false;
     }
+
+    return drainedPointerEvent || !mActivePointers.empty() || mPrimaryPointerId.has_value()
+        || mPassthroughGesture.activeTouchCount() > 0;
 }
 
 } // namespace playback::platform::android
