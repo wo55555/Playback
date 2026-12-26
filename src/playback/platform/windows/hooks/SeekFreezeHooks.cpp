@@ -48,7 +48,7 @@ LL_TYPE_INSTANCE_HOOK(
             .exportActive               = mode.exportTimeline || exporting::isExportActivityActive()
                                         || exporting::isOfflineRenderActivityActive(),
             .seekPending                = seeking,
-            .dimensionTransitionPending = (mode.joined && !mode.suppressServerSubTick) || session.waitingForDimensionAck,
+            .dimensionTransitionPending = (mode.joined && mode.dimensionTransitionPending) || session.waitingForDimensionAck,
             .waitingForScreenClose      = session.screenOpen || session.loadingScreenVisible,
         },
         std::chrono::steady_clock::now()

@@ -67,6 +67,7 @@ struct WorldSyncTest : ::testing::Test {
         session.worldReady      = true;
         session.networkReady    = true;
         session.playerAvailable = true;
+        session.gameType        = 6;
         session.levelId         = request->levelId;
         session.worldName       = request->worldName;
         fake::setSessionState(ctx, session);
@@ -239,6 +240,45 @@ TEST_F(WorldSyncTest, ResetCancelsPendingDimensionAndClearsIsolation) {
     EXPECT_EQ(std::get<0>(game::world::dimensionStatus(ctx)).progress, Launch::Idle);
     EXPECT_FALSE(sync.isDimensionTransitionPending());
     expectIsolation(false, false, false);
+}
+
+TEST_F(WorldSyncTest, AllowsLiveServerInNonSpectatorModeWithoutDimensionTransition) {
+    join();
+    auto expectMode = [&](bool suppress, bool dimTransition) {
+        auto const state = fake::replayState(ctx).simulation;
+        EXPECT_TRUE(state.isolated);
+        EXPECT_TRUE(state.joined);
+        EXPECT_EQ(state.suppressServerSubTick, suppress);
+        EXPECT_EQ(state.dimensionTransitionPending, dimTransition);
+    };
+
+    // Joined Spectator (gameType == 6).
+    expectMode(true, false);
+
+    // Switch to Creative (gameType == 1).
+    session.gameType = 1;
+    fake::setSessionState(ctx, session);
+    sync.setSimulationMode(sync.simulationMode());
+    expectMode(false, false);
+
+    // Switch back to Spectator (gameType == 6).
+    session.gameType = 6;
+    fake::setSessionState(ctx, session);
+    sync.setSimulationMode(sync.simulationMode());
+    expectMode(true, false);
+
+    // During dimension transition even in Spectator (gameType == 6).
+    ASSERT_EQ(sync.ensureDimension(1), Ensure::Pending);
+    expectMode(false, true);
+
+    // Reset dimension transition and verify playerAvailable == false with gameType == 0 stays suppressed.
+    sync.resetDimensionTracking();
+    expectMode(true, false);
+    session.gameType        = 0;
+    session.playerAvailable = false;
+    fake::setSessionState(ctx, session);
+    sync.setSimulationMode(sync.simulationMode());
+    expectMode(true, false);
 }
 
 TEST_F(WorldSyncTest, MapsPackStatusAndRollsBackPartialMount) {

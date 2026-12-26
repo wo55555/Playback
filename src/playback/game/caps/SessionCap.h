@@ -36,6 +36,7 @@ struct SimulationMode {
     bool exportTimeline{}, gateClientTicks{};
     float timeScale{1.f};
     std::optional<std::uint64_t> grantTick;
+    bool dimensionTransitionPending{};
 };
 
 class IClientSessionCap {

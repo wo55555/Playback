@@ -266,7 +266,7 @@ void dispatchPacket(
         context.injected                   = injected;
         context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
         context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
-        context.dropLocalServerWorldPackets = false;
+        context.dropLocalServerWorldPackets = true;
         if (!gDispatcherCallbacksEnabled.load()) {
             original(dispatcher, source, callback, packet);
             return;

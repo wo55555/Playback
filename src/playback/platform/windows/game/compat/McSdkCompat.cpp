@@ -587,7 +587,7 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
         core::protocol::ReplayPacketIsolationContext context;
         context.replayActive               = mode.isolated;
         context.worldJoined                = mode.joined;
-        context.dimensionTransitionPending = mode.joined && !mode.suppressServerSubTick;
+        context.dimensionTransitionPending = mode.joined && mode.dimensionTransitionPending;
         context.injected                   = game::Context::syntheticPacket == &packet;
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {

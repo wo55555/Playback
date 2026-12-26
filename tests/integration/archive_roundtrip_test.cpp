@@ -567,6 +567,9 @@ TEST(ArchiveRoundtripTest, ReplayerPlaysBackRecordedEntitiesAndChunks) {
     ASSERT_TRUE(launch);
     ASSERT_NE(launch->levelId, previousId);
     EXPECT_EQ(fake::replayState(ctx).deletedLevels, (std::vector<std::string>{previousId}));
+    state          = game::client::sessionState(ctx);
+    state.gameType = 6;
+    fake::setSessionState(ctx, state);
     testing::makeReadyReplayWorld(session);
     while (fake::runNextTask(ctx)) {}
     state = game::client::sessionState(ctx);
