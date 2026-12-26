@@ -310,14 +310,17 @@ SessionState AndroidClientSessionDriver::sessionState() {
             lastReturnToStartPop = std::chrono::steady_clock::now();
         }
     }
-    if (!hasWorldIdentity) return state;
+    state.gameType = -1;
+    if (!hasWorldIdentity) {
+        return state;
+    }
     state.worldName  = world.worldName;
     state.levelId    = world.levelId;
     state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
                     && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
                     && state.guard.dimensionId >= 0;
     if (identity.worldSessionId == state.guard.sessionId) {
-        state.gameType       = identity.gameType;
+        state.gameType       = identity.playerAvailable ? identity.gameType : -1;
         state.localActorId   = identity.uniqueId.value_or(0);
         state.localRuntimeId = identity.runtimeId.value_or(0);
         if (identity.uuid)

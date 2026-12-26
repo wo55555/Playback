@@ -284,7 +284,8 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     auto next           = probe(c, s);
     bool sessionChanged = change || s.worldReady != old.worldReady || s.networkReady != old.networkReady
                        || s.screenName != old.screenName || s.waitingForDimensionAck != old.waitingForDimensionAck
-                       || s.leaveDone != old.leaveDone || s.localRuntimeId != old.localRuntimeId;
+                       || s.leaveDone != old.leaveDone || s.localRuntimeId != old.localRuntimeId
+                       || s.gameType != old.gameType;
     bool announce, recordFormClose;
     {
         std::lock_guard l(c.mutex);

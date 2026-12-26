@@ -36,7 +36,9 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     original(lrp, camera, alpha);
     auto& rt = AndroidGameRuntime::instance();
     if (!isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
-    auto const ctx = keyframe::currentCameraTimelineRenderContext();
+    auto const ctx      = keyframe::currentCameraTimelineRenderContext();
+    bool const isExport = ctx && ctx->source == keyframe::CameraTimelineSource::Export;
+    if (!isExport && game::isNonSpectatorSession(game::client::sessionState(game::activeContext()))) return;
     std::optional<keyframe::CameraRenderState> orientation;
     if (ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state))
         orientation = ctx->sample->state;

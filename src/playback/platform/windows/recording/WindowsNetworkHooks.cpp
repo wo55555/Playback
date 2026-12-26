@@ -259,13 +259,15 @@ void dispatchPacket(
         if (customRuntime && !injected && worldJoined && payload.empty()) {
             ensureCustomPayload();
         }
+        auto const session      = game::client::sessionState(game::activeContext());
+        bool const nonSpectator = game::isNonSpectatorSession(session);
         core::protocol::ReplayPacketIsolationContext context;
         context.replayActive               = true;
         context.worldJoined                = worldJoined;
-        context.dimensionTransitionPending = game::client::sessionState(game::activeContext()).waitingForDimensionAck;
+        context.dimensionTransitionPending = session.waitingForDimensionAck;
         context.injected                   = injected;
         context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
-        context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
+        context.filterMovementPackets       = !nonSpectator && game::compat::shouldFilterMovePacketsInDispatcher();
         context.dropLocalServerWorldPackets = true;
         if (!gDispatcherCallbacksEnabled.load()) {
             original(dispatcher, source, callback, packet);

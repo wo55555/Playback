@@ -585,11 +585,13 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         state::EditorContext const*                         editor = nullptr;
         std::optional<int64_t>                              subjectId;
         bool                                                thirdPerson = false;
-        bool                                                preview     = false;
+        bool                                                preview      = false;
+        bool                                                nonSpectator = false;
         if (active && onGame) {
             auto&           c = game::activeContext();
+            nonSpectator      = game::isNonSpectatorSession(game::client::sessionState(c));
             std::lock_guard lock(c.mutex);
-            preview = c.simulation.joined && !c.simulation.exportTimeline
+            preview = c.simulation.joined && !c.simulation.exportTimeline && !nonSpectator
                    && (!existing || existing->source != keyframe::CameraTimelineSource::Export);
             inputs.simPaused   = c.simulation.paused;
             inputs.levelPaused = c.simulation.levelPaused;
@@ -634,7 +636,7 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         auto const& renderContext = context ? context : existing;
         if (renderContext && renderContext->sample && core::camera::isFiniteCameraState(renderContext->sample->state))
             renderCameraPose = renderContext->sample->state;
-        else if (mCameraOverrideActive.load(std::memory_order_acquire))
+        else if (!nonSpectator && mCameraOverrideActive.load(std::memory_order_acquire))
             renderCameraPose = mc::readCameraOverride(*this);
         auto const render = [&] {
             std::optional<ScopedFramePartial> scope;

@@ -557,6 +557,10 @@ struct PlaybackCorrectPlayerMovePredictionHook
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
         core::protocol::ReplayPacketIsolationContext context;
         context.replayActive = platform::windows::mc::isolate(&packet);
+        if (context.replayActive) {
+            bool const nonSpectator       = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
+            context.filterMovementPackets = !nonSpectator;
+        }
         if (core::protocol::decideReplayPacketIsolation(
                 context,
                 static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
@@ -589,6 +593,10 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
         context.worldJoined                = mode.joined;
         context.dimensionTransitionPending = mode.joined && mode.dimensionTransitionPending;
         context.injected                   = game::Context::syntheticPacket == &packet;
+        if (context.replayActive && !context.injected) {
+            bool const nonSpectator       = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
+            context.filterMovementPackets = !nonSpectator;
+        }
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {
             return;

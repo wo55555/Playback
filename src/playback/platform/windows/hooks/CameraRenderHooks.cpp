@@ -7,6 +7,7 @@
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraProjectionMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -430,7 +431,8 @@ void applyObserverCamera(
 
 // Server sync drift must not cancel parking; only player input does.
 bool observerStillParked() noexcept {
-    return platform::windows::mc::simulationMode().joined && !editor::input::isGameInputCaptured();
+    return platform::windows::mc::simulationMode().joined && !editor::input::isGameInputCaptured()
+        && !game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
 }
 
 float nearPlaneOf(mce::Camera const& camera) noexcept {
@@ -575,8 +577,9 @@ LL_TYPE_INSTANCE_HOOK(
     // Preview rendering runs on the context owner.
     auto& c = game::activeContext();
     auto const mode = platform::windows::mc::simulationMode();
+    bool const nonSpectator = game::isNonSpectatorSession(game::client::sessionState(c));
     auto const view = c.presentation.load();
-    if (!mode.joined || mode.exportTimeline || !c.onOwner()) {
+    if (!mode.joined || mode.exportTimeline || !c.onOwner() || nonSpectator) {
         previewState = {};
         integration::setCompatReplayPartial(std::nullopt);
         gParkedObserverCamera.reset();

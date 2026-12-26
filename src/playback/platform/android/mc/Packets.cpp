@@ -1127,12 +1127,17 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
             }
 
             if (isolating) {
+                bool nonSpectator = false;
+                if (packetId == core::protocol::PacketIds::MovePlayer
+                    || packetId == core::protocol::PacketIds::CorrectPlayerMovePredictionPacket) {
+                    nonSpectator = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
+                }
                 core::protocol::ReplayPacketIsolationContext context;
                 context.replayActive                = isolating;
                 context.worldJoined                 = mReplayWorldJoined.load(std::memory_order_acquire);
                 context.dimensionTransitionPending  = mDimensionTransitionScreen.load(std::memory_order_acquire);
                 context.injected                    = isInjected;
-                context.filterMovementPackets       = true;
+                context.filterMovementPackets       = !nonSpectator;
                 context.dropLocalServerWorldPackets = true;
                 if (core::protocol::decideReplayPacketIsolation(context, packetId)
                     == core::protocol::ReplayPacketIsolation::Drop) {
