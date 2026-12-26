@@ -381,7 +381,7 @@ if is_plat("windows") and not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
--- Verify target profile files exist and keep root multi-variant tooth.json in sync.
+-- Verify target profile files exist and keep root multi-variant lip.toml in sync.
 local function sync_and_verify_manifests(io, os, path, json, matrix, active_targets)
     local playback_version = matrix.version
     if not playback_version then
@@ -394,32 +394,101 @@ local function sync_and_verify_manifests(io, os, path, json, matrix, active_targ
         end
     end
 
-    local file = path.join(os.projectdir(), "tooth.json")
+    local file = path.join(os.projectdir(), "lip.toml")
     local text = io.readfile(file)
     if not text then
         return
     end
-    local synced = text:gsub('("version"%s*:%s*)"[^"]*"', '%1"' .. playback_version .. '"', 1)
-    if synced ~= text then
+    local normalized = text:gsub("\r\n", "\n")
+    local first_table = normalized:find("\n%[")
+    local header = first_table and normalized:sub(1, first_table - 1) or normalized
+    local body = first_table and normalized:sub(first_table) or ""
+    local synced_header, count = header:gsub('(version%s*=%s*)"[^"]*"', '%1"' .. playback_version .. '"', 1)
+    if count == 0 then
+        os.raise("lip.toml missing top-level version field")
+    end
+    local synced = synced_header .. body
+    if synced ~= normalized then
         io.writefile(file, synced)
-        print("tooth.json updated to " .. playback_version)
+        print("lip.toml updated to " .. playback_version)
     end
-    local decoded = json.decode(synced)
+    if not synced_header:match("^format%s*=%s*4%f[%D]") and not synced_header:match("\nformat%s*=%s*4%f[%D]") then
+        os.raise("lip.toml must declare format = 4")
+    end
+
     local variants = {}
-    for _, variant in ipairs(decoded.variants or {}) do
-        variants[variant.label] = variant
+    local current_label = nil
+    local current_sub = nil
+    for raw_line in (synced .. "\n"):gmatch("(.-)\n") do
+        local line = raw_line:match("^%s*(.-)%s*$")
+        local array_name = line:match("^%[%[variants%.(.-)%]%]$")
+        local table_name = (not array_name) and line:match("^%[variants%.(.-)%]$") or nil
+        if array_name then
+            local base, sub = array_name:match("^(.-)%.([^.]+)$")
+            if base and sub then
+                current_label = base
+                current_sub = sub
+            else
+                current_label = array_name
+                current_sub = ""
+                variants[current_label] = variants[current_label] or {deps = {}, urls = {}, types = {}, platform = nil}
+            end
+        elseif table_name then
+            local base, sub = table_name:match("^(.-)%.([^.]+)$")
+            if base and sub then
+                current_label = base
+                current_sub = sub
+            end
+        elseif line:match("^%[") then
+            current_label = nil
+            current_sub = nil
+        elseif current_label and variants[current_label] and line ~= "" and not line:match("^#") then
+            local v = variants[current_label]
+            if current_sub == "" then
+                local plat = line:match('^platform%s*=%s*"([^"]*)"$')
+                if plat then
+                    v.platform = plat
+                end
+            elseif current_sub == "deps" then
+                local k, val = line:match('^"([^"]+)"%s*=%s*"([^"]*)"$')
+                if k and val then
+                    v.deps[k] = val
+                end
+            elseif current_sub == "assets" then
+                local atype = line:match('^type%s*=%s*"([^"]*)"$')
+                if atype then
+                    table.insert(v.types, atype)
+                end
+                local url = line:match('^urls%s*=%s*%[%s*"([^"]*)"%s*%]$')
+                if url then
+                    table.insert(v.urls, url)
+                end
+            end
+        end
     end
+
     for _, entry in ipairs(active_targets) do
         local variant = variants[entry.tooth_label]
-        local dep = variant and variant.dependencies and variant.dependencies["github.com/LiteLDev/LeviLamina#client"]
-        local url = variant and variant.assets and variant.assets[1] and variant.assets[1].urls and variant.assets[1].urls[1] or ""
+        local pkg = entry.tooth_ll_pkg
+        local dep = variant and pkg and variant.deps[pkg]
+        local url = variant and variant.urls[1] or ""
         if dep ~= entry.tooth_ll_dep or not url:find("/" .. entry.asset_name, 1, true) then
             os.raise(
-                "tooth.json variant " .. entry.tooth_label ..
-                " must depend on LeviLamina " .. entry.tooth_ll_dep ..
+                "lip.toml variant " .. entry.tooth_label ..
+                " must depend on " .. tostring(pkg) .. " = " .. entry.tooth_ll_dep ..
                 " and download " .. entry.asset_name
             )
         end
+    end
+
+    local android_variant = variants['""']
+    local android_url = android_variant and android_variant.urls[1] or ""
+    local android_type = android_variant and android_variant.types[1] or ""
+    if not android_variant or android_variant.platform ~= "android-arm64" or android_type ~= "mcmod"
+        or not android_url:find("{{id}}", 1, true)
+        or not android_url:find("{{version}}", 1, true)
+        or not android_url:find("/Playback-client-android-arm64.mcmod", 1, true) then
+        os.raise('lip.toml default variant "" must target android-arm64 and download Playback-client-android-arm64.mcmod as type mcmod')
     end
 end
 

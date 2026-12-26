@@ -8,6 +8,7 @@ import pathlib
 import posixpath
 import re
 import sys
+import tomllib
 from bisect import bisect_right
 
 sys.dont_write_bytecode = True
@@ -1110,18 +1111,18 @@ def _matches_ll_line(constraint: object, target: dict) -> bool:
     return match['lower'] == line and match['upper'] == f'{major}.{int(minor) + 1}.0'
 
 
-def check_matrix_and_tooth() -> list[str]:
+def check_matrix_and_lip() -> list[str]:
     errors: list[str] = []
     matrix_path = ROOT / "targets" / "matrix.json"
-    tooth_path = ROOT / "tooth.json"
+    lip_path = ROOT / "lip.toml"
 
     if not matrix_path.is_file():
         return ["[matrix] targets/matrix.json is missing"]
-    if not tooth_path.is_file():
-        return ["[tooth] tooth.json is missing"]
+    if not lip_path.is_file():
+        return ["[lip] lip.toml is missing"]
 
     matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-    tooth = json.loads(tooth_path.read_text(encoding="utf-8"))
+    lip = tomllib.loads(lip_path.read_text(encoding="utf-8"))
 
     version = matrix.get("version")
     android_path = ROOT / 'android/manifest.json'
@@ -1131,8 +1132,13 @@ def check_matrix_and_tooth() -> list[str]:
         android_version = json.loads(android_path.read_text(encoding='utf-8')).get('version')
         if not isinstance(version, str) or not version.strip() or version != android_version:
             errors.append(f'[matrix] version {version!r} must match android/manifest.json version {android_version!r}')
-    if tooth.get("version") != version:
-        errors.append(f"[tooth] version '{tooth.get('version')}' does not match targets/matrix.json '{version}'")
+    if lip.get("format") != 4:
+        errors.append(f"[lip] format {lip.get('format')!r} must be 4")
+    lip_id = lip.get("id")
+    if not isinstance(lip_id, str) or not lip_id.strip():
+        errors.append(f"[lip] id {lip_id!r} must be a non-empty string")
+    if lip.get("version") != version:
+        errors.append(f"[lip] version '{lip.get('version')}' does not match targets/matrix.json '{version}'")
 
     targets = matrix.get("targets", [])
     seen_ids: dict[str, dict] = {}
@@ -1164,6 +1170,7 @@ def check_matrix_and_tooth() -> list[str]:
         elif packaging == "levilamina":
             ll_ver = target.get("levilamina", "")
             tooth_dep = target.get("tooth_ll_dep", "")
+            tooth_pkg = target.get("tooth_ll_pkg", "")
             for key, value in (('levilamina', ll_ver), ('tooth_ll_dep', tooth_dep)):
                 if not _matches_ll_line(value, target):
                     errors.append(
@@ -1174,6 +1181,11 @@ def check_matrix_and_tooth() -> list[str]:
                 errors.append(
                     f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
                 )
+            if tooth_pkg not in ("github.com/LiteLDev/LeviLamina#client", "github.com/LiteLDev/LeviLamina"):
+                errors.append(
+                    f"[matrix] target '{tid}' tooth_ll_pkg {tooth_pkg!r} must be "
+                    "'github.com/LiteLDev/LeviLamina#client' or 'github.com/LiteLDev/LeviLamina'"
+                )
         elif packaging == "preloader-universal":
             if target.get("os") != "android":
                 errors.append(f"[matrix] target '{tid}' packaging 'preloader-universal' is only valid for android")
@@ -1182,7 +1194,7 @@ def check_matrix_and_tooth() -> list[str]:
                 errors.append(
                     f"[matrix] target '{tid}' asset_name '{target.get('asset_name')}' != '{expected_asset}'"
                 )
-            for forbidden_key in ("levilamina", "tooth_label", "tooth_ll_dep"):
+            for forbidden_key in ("levilamina", "tooth_label", "tooth_ll_pkg", "tooth_ll_dep"):
                 if forbidden_key in target:
                     errors.append(
                         f"[matrix] target '{tid}' with packaging 'preloader-universal' must not define '{forbidden_key}'"
@@ -1210,31 +1222,74 @@ def check_matrix_and_tooth() -> list[str]:
     if not isinstance(default_android, str) or seen_ids.get(default_android, {}).get('os') != 'android':
         errors.append(f'[matrix] default_android_target {default_android!r} must identify an Android target')
 
-    tooth_variants = {v.get("label"): v for v in tooth.get("variants", [])}
+    lip_variants = lip.get("variants")
+    if not isinstance(lip_variants, dict):
+        errors.append("[lip] variants must be a table")
+        return errors
+
     for label, target in active_by_label.items():
-        variant = tooth_variants.get(label)
-        if not variant:
-            errors.append(f"[tooth] missing variant '{label}' required by active target '{target['id']}'")
+        entries = lip_variants.get(label)
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            errors.append(f"[lip] missing or invalid variant '{label}' required by active target '{target['id']}'")
             continue
+        variant = entries[0]
+        if variant.get("side") != "client":
+            errors.append(f"[lip] variant '{label}' side '{variant.get('side')}' != 'client'")
         if variant.get("platform") != target.get("platform"):
             errors.append(
-                f"[tooth] variant '{label}' platform '{variant.get('platform')}' != '{target.get('platform')}'"
+                f"[lip] variant '{label}' platform '{variant.get('platform')}' != '{target.get('platform')}'"
             )
-        deps = variant.get("dependencies", {})
-        dep_val = deps.get("github.com/LiteLDev/LeviLamina#client")
+        deps = variant.get("deps", {})
+        dep_pkg = target.get("tooth_ll_pkg", "")
+        dep_val = deps.get(dep_pkg)
         if dep_val != target.get("tooth_ll_dep"):
             errors.append(
-                f"[tooth] variant '{label}' LeviLamina dep '{dep_val}' != '{target.get('tooth_ll_dep')}'"
+                f"[lip] variant '{label}' dep '{dep_pkg}'='{dep_val}' != '{target.get('tooth_ll_dep')}'"
             )
         assets = variant.get("assets", [])
-        url = assets[0]["urls"][0] if assets and assets[0].get("urls") else ""
+        if not assets or not isinstance(assets[0], dict):
+            errors.append(f"[lip] variant '{label}' missing assets entry")
+            continue
+        asset = assets[0]
+        if asset.get("type") != "zip":
+            errors.append(f"[lip] variant '{label}' asset type '{asset.get('type')}' != 'zip'")
+        url = asset["urls"][0] if asset.get("urls") else ""
         expected_suffix = "/" + target.get("asset_name", "")
+        if "{{id}}" not in url or "{{version}}" not in url or "{{tooth}}" in url:
+            errors.append(f"[lip] variant '{label}' asset URL '{url}' must use {{{{id}}}} and {{{{version}}}}")
         if not url.endswith(expected_suffix):
-            errors.append(f"[tooth] variant '{label}' asset URL '{url}' does not end with '{expected_suffix}'")
+            errors.append(f"[lip] variant '{label}' asset URL '{url}' does not end with '{expected_suffix}'")
 
-    extra_labels = sorted(set(tooth_variants.keys()) - set(active_by_label.keys()))
+    android_entries = lip_variants.get("")
+    if not isinstance(android_entries, list) or len(android_entries) != 1 or not isinstance(android_entries[0], dict):
+        errors.append("[lip] missing or invalid default android-arm64 variant ''")
+    else:
+        android_variant = android_entries[0]
+        if android_variant.get("side") != "client":
+            errors.append(f"[lip] default variant '' side '{android_variant.get('side')}' != 'client'")
+        if android_variant.get("platform") != "android-arm64":
+            errors.append(
+                f"[lip] default variant '' platform '{android_variant.get('platform')}' != 'android-arm64'"
+            )
+        a_assets = android_variant.get("assets", [])
+        if not a_assets or not isinstance(a_assets[0], dict):
+            errors.append("[lip] default variant '' missing assets entry")
+        else:
+            a_asset = a_assets[0]
+            if a_asset.get("type") != "mcmod":
+                errors.append(f"[lip] default variant '' asset type '{a_asset.get('type')}' != 'mcmod'")
+            a_url = a_asset["urls"][0] if a_asset.get("urls") else ""
+            if "{{id}}" not in a_url or "{{version}}" not in a_url or "{{tooth}}" in a_url:
+                errors.append(f"[lip] default variant '' asset URL '{a_url}' must use {{{{id}}}} and {{{{version}}}}")
+            if not a_url.endswith("/Playback-client-android-arm64.mcmod"):
+                errors.append(
+                    f"[lip] default variant '' asset URL '{a_url}' does not end with "
+                    "'/Playback-client-android-arm64.mcmod'"
+                )
+
+    extra_labels = sorted(set(lip_variants.keys()) - set(active_by_label.keys()) - {""})
     if extra_labels:
-        errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
+        errors.append(f"[lip] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
     return errors
 
@@ -2277,7 +2332,7 @@ def main() -> int:
     errors.extend(check_no_ui_singletons())
     errors.extend(check_no_legacy_ui_god_classes())
     errors.extend(check_test_architecture(groups))
-    errors.extend(check_matrix_and_tooth())
+    errors.extend(check_matrix_and_lip())
     errors.extend(check_static_symbols())
 
     if errors:

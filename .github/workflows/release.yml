@@ -35,7 +35,7 @@ jobs:
         env:
           TAG: ${{ env.TAG }}
         run: |
-          import json, os, pathlib, re
+          import json, os, pathlib, re, tomllib
 
           tag = os.environ["TAG"]
           m = re.match(r"^v(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", tag)
@@ -44,12 +44,12 @@ jobs:
           version = m.group(1)
 
           matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
-          tooth = json.loads(pathlib.Path("tooth.json").read_text(encoding="utf-8"))
+          lip = tomllib.loads(pathlib.Path("lip.toml").read_text(encoding="utf-8"))
           android_manifest = json.loads(pathlib.Path("android/manifest.json").read_text(encoding="utf-8"))
           if matrix.get("version") != version:
               raise SystemExit(f"targets/matrix.json version {matrix.get('version')} != tag {version}")
-          if tooth.get("version") != version:
-              raise SystemExit(f"tooth.json version {tooth.get('version')} != tag {version}")
+          if lip.get("version") != version:
+              raise SystemExit(f"lip.toml version {lip.get('version')} != tag {version}")
           if android_manifest.get("version") != version:
               raise SystemExit(f"android/manifest.json version {android_manifest.get('version')} != tag {version}")
 
@@ -145,8 +145,8 @@ jobs:
 
       - shell: pwsh
         run: |
-          git diff --exit-code -- tooth.json
-          if ($LASTEXITCODE) { throw "tooth.json at the tag is out of sync with targets/matrix.json; run xmake f and commit it" }
+          git diff --exit-code -- lip.toml
+          if ($LASTEXITCODE) { throw "lip.toml at the tag is out of sync with targets/matrix.json; run xmake f and commit it" }
 
       - name: Run unit & integration tests
         run: |
@@ -319,6 +319,27 @@ jobs:
           if [ -n "${ANDROID_ASSET:-}" ]; then
             cp "artifacts/${PREFIX}android-arm64/${ANDROID_ASSET}" "release-assets/${ANDROID_ASSET}"
             cp "artifacts/${PREFIX}android-arm64/${ANDROID_ASSET}.sha256" release-assets/
+            python3 - "release-assets/${ANDROID_ASSET}" "release-assets/Playback-client-android-arm64.mcmod" <<'EOF'
+          import sys, zipfile
+          src_path, dst_path = sys.argv[1], sys.argv[2]
+          prefix = "Playback/"
+          with zipfile.ZipFile(src_path, "r") as src, zipfile.ZipFile(dst_path, "w", zipfile.ZIP_DEFLATED) as dst:
+              found_manifest = False
+              for info in src.infolist():
+                  if not info.filename.startswith(prefix):
+                      continue
+                  rel = info.filename[len(prefix):]
+                  if not rel or rel.endswith("/"):
+                      continue
+                  if rel == "manifest.json":
+                      found_manifest = True
+                  dst_info = zipfile.ZipInfo(rel, date_time=info.date_time)
+                  dst_info.compress_type = zipfile.ZIP_DEFLATED
+                  dst_info.external_attr = info.external_attr
+                  dst.writestr(dst_info, src.read(info.filename))
+              if not found_manifest:
+                  raise SystemExit(f"{src_path} missing {prefix}manifest.json")
+          EOF
           fi
           ls -la release-assets/
 
