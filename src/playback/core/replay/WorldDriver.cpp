@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
@@ -175,6 +176,8 @@ void WorldDriver::releaseSession() {
     if (mScreenPreviewState.active()) closeScreenPreview();
     resetScreenPreview();
     invalidateEntityVisibility();
+    mAppliedBlockOverridesRevision = 0;
+    mAppliedBlockOverridesGuard    = {};
     resetEnvironment();
     mRecordedWorldDefaultGameType = 0;
     mHost.worldPackets().setReplayDefaultGameType(mRecordedWorldDefaultGameType);
@@ -254,6 +257,8 @@ void WorldDriver::resetDimensionState() {
     discardQueuedDispatches();
     mStreamer.resetDimensionScopedState(0);
     invalidateEntityVisibility();
+    mAppliedBlockOverridesRevision = 0;
+    mAppliedBlockOverridesGuard    = {};
     setAudioListenerSample({});
 }
 
@@ -460,6 +465,8 @@ void WorldDriver::resetSeekState() {
     mSeekTargetTick = -1;
     mSeekIsExport = mSeekParticlesStale = false;
     mBulkSeekMode                       = false;
+    mAppliedBlockOverridesRevision      = 0;
+    mAppliedBlockOverridesGuard         = {};
     mChunks.setSeekBulkCatchUp(false);
 }
 
@@ -558,8 +565,16 @@ bool WorldDriver::shouldFreezeLevel() const noexcept {
 }
 
 void WorldDriver::syncLevelSimPause(bool freeze) {
-    auto mode = mSync.simulationMode();
-    if (mode.levelPaused == freeze) return;
+    auto       mode          = mSync.simulationMode();
+    bool const dimTransition = mSync.isDimensionTransitionPending();
+    auto const session       = mHost.clientSession().sessionState();
+    bool const allowLiveServer =
+        session.inWorld && session.playerAvailable && session.gameType >= 0 && session.gameType != 6;
+    bool const suppress = mode.joined && !dimTransition && !allowLiveServer;
+    if (mode.levelPaused == freeze && mode.dimensionTransitionPending == dimTransition
+        && mode.suppressServerSubTick == suppress) {
+        return;
+    }
     mode.levelPaused = freeze;
     mSync.setSimulationMode(mode);
 }
@@ -631,6 +646,8 @@ void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& 
     mTerrainGuard = activeGuard();
     resetNativeFollowPresentation();
     invalidateEntityVisibility();
+    mAppliedBlockOverridesRevision = 0;
+    mAppliedBlockOverridesGuard    = {};
     report(mHost.camera().clearParticles(activeGuard()));
     if (mModSessionActive) integration::ModDataRegistry::instance().resetReplayChannels();
     mEnvironment.restoreInitialDaylightCycle();
@@ -801,6 +818,92 @@ bool WorldDriver::applyPersistentChunk(std::string_view payload) {
     return false;
 }
 
+void WorldDriver::setBlockOverrides(model::BlockOverrideSet overrides) {
+    overrides.normalize();
+    bool const hasOverrides = !overrides.isDefault();
+    {
+        std::lock_guard lock(mBlockOverridesMutex);
+        if (mBlockOverrides != overrides) {
+            mBlockOverrides = overrides;
+            ++mBlockOverridesRevision;
+        }
+        mHasBlockOverrides.store(hasOverrides, std::memory_order_release);
+    }
+    mStreamer.setBlockOverrides(std::move(overrides));
+}
+
+bool WorldDriver::hasBlockOverrides() const noexcept { return mHasBlockOverrides.load(std::memory_order_acquire); }
+
+void WorldDriver::reapplyBlockOverrides(bool force) {
+    if (!hasJoinedReplayWorld() || shouldInterruptCurrentTick()) return;
+    if (!mHost.clientSession().capabilityBits().has(game::CapBit::PersistentBlocks)) return;
+
+    auto const guard = activeGuard();
+    if (!force && mAppliedBlockOverridesGuard == guard && mAppliedBlockOverridesRevision != 0) {
+        std::lock_guard lock(mBlockOverridesMutex);
+        if (mAppliedBlockOverridesRevision == mBlockOverridesRevision) return;
+    }
+
+    std::vector<model::BlockOverrideEntry> entriesSnapshot;
+    uint64_t                               revision = 0;
+    {
+        std::lock_guard lock(mBlockOverridesMutex);
+        revision = mBlockOverridesRevision;
+        if (!force && mAppliedBlockOverridesGuard == guard && mAppliedBlockOverridesRevision == revision) return;
+        entriesSnapshot = mBlockOverrides.entries;
+    }
+    if (entriesSnapshot.empty()) {
+        mAppliedBlockOverridesGuard    = guard;
+        mAppliedBlockOverridesRevision = revision;
+        return;
+    }
+
+    std::vector<format::PersistentBlockUpdateEntry> updates;
+    updates.reserve(entriesSnapshot.size());
+    for (auto const& entry : entriesSnapshot) {
+        if (entry.dim != guard.dimensionId) continue;
+        auto nbt = encodeCanonicalBlockNbt(entry.canonical);
+        if (nbt.empty()) continue;
+        updates.push_back(
+            format::PersistentBlockUpdateEntry{
+                .x        = entry.x,
+                .y        = entry.y,
+                .z        = entry.z,
+                .layer    = entry.layer,
+                .blockNbt = std::move(nbt),
+            }
+        );
+    }
+
+    mAppliedBlockOverridesGuard    = guard;
+    mAppliedBlockOverridesRevision = revision;
+    if (updates.empty()) return;
+
+    ScopedInternalBlockWriteGuard internalWriteGuard;
+    auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(guard, updates);
+    if (!game::isOk(status)) addDrops(mDroppedBlocks, updates.size());
+    report(status);
+}
+
+std::vector<format::PersistentBlockUpdateEntry> WorldDriver::filterPersistentBlockUpdates(
+    int32_t                                             dimensionId,
+    std::span<format::PersistentBlockUpdateEntry const> entries
+) const {
+    if (!mHasBlockOverrides.load(std::memory_order_acquire)) {
+        return {entries.begin(), entries.end()};
+    }
+    std::lock_guard lock(mBlockOverridesMutex);
+    std::vector<format::PersistentBlockUpdateEntry> kept;
+    kept.reserve(entries.size());
+    for (auto const& entry : entries) {
+        if (mBlockOverrides.find(dimensionId, entry.x, entry.y, entry.z, entry.layer) != nullptr) {
+            continue;
+        }
+        kept.push_back(entry);
+    }
+    return kept;
+}
+
 void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {
     if (!mCrossVersionMode || batch.entries.empty()) return;
     auto const guard = activeGuard();
@@ -808,6 +911,12 @@ void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates con
         || (batch.dimensionId >= 0 && batch.dimensionId != guard.dimensionId)
         || !mHost.clientSession().capabilityBits().has(game::CapBit::PersistentBlocks)) {
         addDrops(mDroppedBlocks, batch.entries.size());
+        return;
+    }
+    if (mHasBlockOverrides.load(std::memory_order_acquire)) {
+        auto filtered = filterPersistentBlockUpdates(guard.dimensionId, batch.entries);
+        if (filtered.empty()) return;
+        mPendingPersistentOps.push_back({guard, std::move(filtered)});
         return;
     }
     mPendingPersistentOps.push_back({guard, batch.entries});
@@ -830,22 +939,36 @@ void WorldDriver::applyPersistentItemUpdate(format::PersistentItemUpdateEntry co
 void WorldDriver::clearPendingPersistentOps() { mPendingPersistentOps.clear(); }
 
 void WorldDriver::flushPendingPersistentOps() {
-    if (mPendingPersistentOps.empty() || !hasJoinedReplayWorld() || shouldInterruptCurrentTick()
+    bool const hasOverrides = mHasBlockOverrides.load(std::memory_order_acquire);
+    if ((mPendingPersistentOps.empty() && !hasOverrides) || !hasJoinedReplayWorld() || shouldInterruptCurrentTick()
         || !mStreamer.isSettled() || !mChunks.isSettled())
         return;
     // Preserve the admission guard and ordering even if a provider call changes the current session.
     auto const ops = std::exchange(mPendingPersistentOps, {});
     for (auto const& op : ops) {
         if (auto const* blocks = std::get_if<std::vector<format::PersistentBlockUpdateEntry>>(&op.data)) {
-            auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, *blocks);
-            if (!game::isOk(status)) addDrops(mDroppedBlocks, blocks->size());
-            report(status);
+            if (!mHasBlockOverrides.load(std::memory_order_acquire)) {
+                ScopedInternalBlockWriteGuard internalWriteGuard;
+                auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, *blocks);
+                if (!game::isOk(status)) addDrops(mDroppedBlocks, blocks->size());
+                report(status);
+            } else {
+                auto const filtered = filterPersistentBlockUpdates(op.guard.dimensionId, *blocks);
+                if (filtered.empty()) continue;
+                ScopedInternalBlockWriteGuard internalWriteGuard;
+                auto const status = mHost.persistentWorld().applyPersistentBlockUpdates(op.guard, filtered);
+                if (!game::isOk(status)) addDrops(mDroppedBlocks, filtered.size());
+                report(status);
+            }
         } else {
             auto const& item   = std::get<format::PersistentItemUpdateEntry>(op.data);
             auto const  status = mHost.persistentWorld().applyPersistentItemUpdate(op.guard, item);
             if (!game::isOk(status)) addDrops(mDroppedItems, 1);
             report(status);
         }
+    }
+    if (mHasBlockOverrides.load(std::memory_order_acquire)) {
+        reapplyBlockOverrides(false);
     }
 }
 

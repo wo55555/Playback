@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/configuration/Config.h"
+#include "playback/core/model/BlockOverride.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -10,9 +11,11 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace playback::core::replay {
 class Replayer;
@@ -61,6 +64,8 @@ private:
     void               clearExportBatch();
     void               startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible);
     void               advanceExportBatchIfNeeded();
+    void               updateBlockOverrideListener(bool active);
+    void               drainPendingBlockOverrides();
     [[nodiscard]] bool isProjectDirty() const { return mRestoredUnsaved || !mCommandStack.isAtSavedState(); }
     [[nodiscard]] std::optional<state::editing::model::CameraKeyframe> captureCameraKeyframe() const;
     void                                                               refreshBrowser();
@@ -126,6 +131,11 @@ private:
     std::uint32_t               mExportBatchTotal{0};
     std::string                 mExportBatchLabel;
     std::optional<int>          mPreExportTick;
+
+    std::mutex                                   mPendingBlockOverridesMutex;
+    std::vector<core::model::BlockOverrideEntry> mPendingBlockOverrides;
+    bool                                         mBlockOverrideListenerActive{false};
+    std::optional<core::model::BlockOverrideSet> mPushedBlockOverrides;
 };
 
 } // namespace playback::state

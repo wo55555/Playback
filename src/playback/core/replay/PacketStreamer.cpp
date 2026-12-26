@@ -104,6 +104,10 @@ protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req
     return packetId == protocol::PacketIds::UpdateBlock || packetId == protocol::PacketIds::UpdateBlockSynced;
 }
 
+[[nodiscard]] bool isUpdateSubChunkBlocksPacket(uint16_t packetId) noexcept {
+    return packetId == protocol::PacketIds::UpdateSubChunkBlocks;
+}
+
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
 [[nodiscard]] float sanitizePitch(float value) noexcept {
@@ -989,10 +993,14 @@ bool PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
             if (streamIsStale()) {
                 break;
             }
-            bool const needsSubChunkCheck = !pkt.subChunkCoords.empty();
+            bool const needsSubChunkCheck     = !pkt.subChunkCoords.empty();
+            bool const isSingleBlockUpdate    = isUpdateBlockPacket(pkt.packetId);
+            bool const isSubChunkBlocksUpdate = isUpdateSubChunkBlocksPacket(pkt.packetId);
             bool const needsBlockOverrideCheck =
-                isUpdateBlockPacket(pkt.packetId) && mHasBlockOverrides.load(std::memory_order_acquire);
-            bool suppressBlock = false;
+                (isSingleBlockUpdate || isSubChunkBlocksUpdate) && mHasBlockOverrides.load(std::memory_order_acquire);
+            bool             suppressBlock = false;
+            std::string      rewrittenPayload;
+            std::string_view effectivePayload = pkt.payload;
             if (needsSubChunkCheck || needsBlockOverrideCheck) {
                 std::lock_guard lifetimeLock(streamerLifetimeMutex);
                 if (streamIsStale()) break;
@@ -1005,19 +1013,41 @@ bool PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 }
                 if (needsBlockOverrideCheck && mHasBlockOverrides.load(std::memory_order_acquire)) {
                     std::lock_guard rosterLock(mRosterMutex);
-                    suppressBlock = shouldSuppressRecordedBlockPacket(
-                        pkt.packetId,
-                        pkt.payload,
-                        guard.dimensionId,
-                        protocolVersion,
-                        mBlockOverrides
-                    );
+                    if (isSingleBlockUpdate) {
+                        suppressBlock = shouldSuppressRecordedBlockPacket(
+                            pkt.packetId,
+                            pkt.payload,
+                            guard.dimensionId,
+                            protocolVersion,
+                            mBlockOverrides
+                        );
+                    } else {
+                        auto const filtered = filterUpdateSubChunkBlocksPacket(
+                            pkt.packetId,
+                            pkt.payload,
+                            guard.dimensionId,
+                            protocolVersion,
+                            mBlockOverrides
+                        );
+                        if (filtered.suppressAll) {
+                            suppressBlock = true;
+                        } else if (filtered.changed) {
+                            rewrittenPayload.assign(
+                                reinterpret_cast<char const*>(filtered.rewrittenPayload.data()),
+                                filtered.rewrittenPayload.size()
+                            );
+                            effectivePayload = rewrittenPayload;
+                        }
+                    }
                 }
             }
             std::optional<EquipmentObservation> equipment;
             if (pkt.packetId == protocol::PacketIds::PlayerEquipment) equipment.emplace();
-            bool const accepted =
-                suppressBlock || game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload));
+            bool accepted = suppressBlock;
+            if (!accepted) {
+                ScopedInternalBlockWriteGuard internalWriteGuard;
+                accepted = game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, effectivePayload));
+            }
             std::optional<std::string> synthesizedArmor;
             bool                       shouldBreak = false;
             {

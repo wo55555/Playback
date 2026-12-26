@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/model/BlockOverride.h"
 #include "playback/core/model/CameraKeyframeMode.h"
 
 #include "playback/core/replay/CameraSubjectPolicy.h"
@@ -124,6 +125,9 @@ public:
     void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch);
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry);
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry);
+    void               setBlockOverrides(model::BlockOverrideSet overrides);
+    [[nodiscard]] bool hasBlockOverrides() const noexcept;
+    void               reapplyBlockOverrides(bool force = false);
     void               applyEntityMoves(std::span<format::EntityMoveSample const> moves);
     void               queueRecordedCamera(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view);
     void               commitEntityPoses(int64_t tick);
@@ -239,6 +243,10 @@ private:
     void                              discardQueuedDispatches();
     void                              clearPendingPersistentOps();
     void                              flushPendingPersistentOps();
+    [[nodiscard]] std::vector<format::PersistentBlockUpdateEntry> filterPersistentBlockUpdates(
+        int32_t                                             dimensionId,
+        std::span<format::PersistentBlockUpdateEntry const> entries
+    ) const;
     void                              resetSeekState();
     void                              finishSeekDrainIfSettled();
     [[nodiscard]] bool                shouldFreezeLevel() const noexcept;
@@ -291,6 +299,12 @@ private:
     float                                        mPlaybackSpeed{1.0f};
     std::mutex                                   mAudioListenerMutex;
     AudioListenerSample                          mAudioListenerSample{};
+    std::atomic<bool>                            mHasBlockOverrides{false};
+    mutable std::mutex                           mBlockOverridesMutex;
+    model::BlockOverrideSet                      mBlockOverrides;
+    uint64_t                                     mBlockOverridesRevision{0};
+    uint64_t                                     mAppliedBlockOverridesRevision{0};
+    game::WorldGuard                             mAppliedBlockOverridesGuard{};
     struct PersistentOp {
         game::WorldGuard                                                                                 guard;
         std::variant<std::vector<format::PersistentBlockUpdateEntry>, format::PersistentItemUpdateEntry> data;

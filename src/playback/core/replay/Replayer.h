@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/model/BlockOverride.h"
 #include "playback/core/model/CameraKeyframeMode.h"
 #include "playback/core/model/FreezeTrack.h"
 #include "playback/core/model/SceneVisibility.h"
@@ -184,6 +185,8 @@ public:
     void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration);
     void clearEntityVisibility();
     void invalidateEntityVisibility() noexcept;
+    void applyBlockOverrides(core::model::BlockOverrideSet overrides);
+    void invalidateBlockOverrides();
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept;

@@ -3851,6 +3851,405 @@ TEST(PacketStreamerTest, SuppressesOverriddenUpdateBlockPacket) {
     EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{passthroughPkt});
 }
 
+TEST(BlockOverridePolicyTest, ScopedInternalBlockWriteGuardNestsAndRestores) {
+    EXPECT_FALSE(isInternalBlockWrite());
+    {
+        ScopedInternalBlockWriteGuard outer;
+        EXPECT_TRUE(isInternalBlockWrite());
+        {
+            ScopedInternalBlockWriteGuard inner;
+            EXPECT_TRUE(isInternalBlockWrite());
+        }
+        EXPECT_TRUE(isInternalBlockWrite());
+    }
+    EXPECT_FALSE(isInternalBlockWrite());
+}
+
+TEST(BlockOverridePolicyTest, FilterUpdateSubChunkBlocksHandlesPartialFullWrongScopeAndMalformed) {
+    struct Entry {
+        int32_t  x;
+        int32_t  y;
+        int32_t  z;
+        uint32_t runtimeId;
+        uint32_t flags;
+        uint64_t actorId;
+        uint64_t transition;
+    };
+    auto encode = [](int32_t ox, int32_t oy, int32_t oz, std::vector<Entry> const& stdEntries,
+                     std::vector<Entry> const& extraEntries, bool signedY) {
+        ByteBuffer buf;
+        buf.writeVarInt(ox);
+        buf.writeVarInt(oy);
+        buf.writeVarInt(oz);
+        auto writeList = [&](std::vector<Entry> const& list) {
+            buf.writeUnsignedVarInt(static_cast<uint32_t>(list.size()));
+            for (auto const& e : list) {
+                buf.writeVarInt(e.x);
+                if (signedY) {
+                    buf.writeVarInt(e.y);
+                } else {
+                    buf.writeUnsignedVarInt(static_cast<uint32_t>(e.y));
+                }
+                buf.writeVarInt(e.z);
+                buf.writeUnsignedVarInt(e.runtimeId);
+                buf.writeUnsignedVarInt(e.flags);
+                buf.writeUnsignedVarInt64(e.actorId);
+                buf.writeUnsignedVarInt64(e.transition);
+            }
+        };
+        writeList(stdEntries);
+        writeList(extraEntries);
+        return std::string(buf.view());
+    };
+    auto asString = [](std::vector<uint8_t> const& bytes) {
+        return std::string(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+    };
+
+    Entry const stdDrop{1, -5, 2, 100u, 3u, 11u, 1u};
+    Entry const stdKeep{2, -5, 2, 200u, 1u, 22u, 2u};
+    Entry const extraDrop{1, -5, 2, 300u, 2u, 33u, 0u};
+    Entry const extraKeep{3, 64, 4, 400u, 3u, 44u, 1u};
+
+    auto const fullPayload     = encode(0, 0, 0, {stdDrop, stdKeep}, {extraKeep}, true);
+    auto const expectedPartial = encode(0, 0, 0, {stdKeep}, {extraKeep}, true);
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = 0, .x = 1, .y = -5, .z = 2, .layer = 0u, .canonical = "minecraft:air"});
+
+    // Partial drop preserves non-overridden entries verbatim (same dim & layer only).
+    auto const partial =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, fullPayload, 0, 944, overrides);
+    EXPECT_TRUE(partial.changed);
+    EXPECT_FALSE(partial.suppressAll);
+    EXPECT_EQ(asString(partial.rewrittenPayload), expectedPartial);
+
+    // Wrong dim is untouched.
+    auto const wrongDim =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, fullPayload, 1, 944, overrides);
+    EXPECT_FALSE(wrongDim.changed);
+    EXPECT_FALSE(wrongDim.suppressAll);
+
+    // Wrong layer is untouched.
+    auto const layer1Only = encode(0, 0, 0, {}, {extraDrop}, true);
+    auto const wrongLayer =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, layer1Only, 0, 944, overrides);
+    EXPECT_FALSE(wrongLayer.changed);
+    EXPECT_FALSE(wrongLayer.suppressAll);
+
+    // Full drop across both std and extra sets suppressAll = true.
+    overrides.set({.dim = 0, .x = 1, .y = -5, .z = 2, .layer = 1u, .canonical = "minecraft:air"});
+    auto const bothLayersPayload = encode(0, 0, 0, {stdDrop}, {extraDrop}, true);
+    auto const fullDrop =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bothLayersPayload, 0, 944, overrides);
+    EXPECT_TRUE(fullDrop.changed);
+    EXPECT_TRUE(fullDrop.suppressAll);
+    EXPECT_TRUE(fullDrop.rewrittenPayload.empty());
+
+    // Legacy protocol (<944) uses unsigned Y encoding.
+    Entry const legacyDrop{1, 200, 2, 100u, 3u, 0u, 0u};
+    model::BlockOverrideSet legacyOverrides;
+    legacyOverrides.set({.dim = 0, .x = 1, .y = 200, .z = 2, .layer = 0u, .canonical = "minecraft:stone"});
+    auto const legacyPayload = encode(0, 12, 0, {legacyDrop}, {}, false);
+    auto const legacyResult =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, legacyPayload, 0, 900, legacyOverrides);
+    EXPECT_TRUE(legacyResult.changed);
+    EXPECT_TRUE(legacyResult.suppressAll);
+
+    // SubChunkPacket (174) must stay completely untouched.
+    auto const subChunkRes =
+        filterUpdateSubChunkBlocksPacket(PacketIds::SubChunkPacket, bothLayersPayload, 0, 944, overrides);
+    EXPECT_FALSE(subChunkRes.changed);
+    EXPECT_FALSE(subChunkRes.suppressAll);
+
+    // Malformed payloads fail-open.
+    EXPECT_FALSE(filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, {}, 0, 944, overrides).changed);
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(
+            PacketIds::UpdateSubChunkBlocks,
+            std::string_view(bothLayersPayload).substr(0, bothLayersPayload.size() - 1),
+            0,
+            944,
+            overrides
+        )
+            .changed
+    );
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bothLayersPayload + "\x01", 0, 944, overrides)
+            .changed
+    );
+    ByteBuffer bogusCount;
+    bogusCount.writeVarInt(0);
+    bogusCount.writeVarInt(0);
+    bogusCount.writeVarInt(0);
+    bogusCount.writeUnsignedVarInt(4097u);
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bogusCount.view(), 0, 944, overrides).changed
+    );
+}
+
+TEST(PacketStreamerTest, FiltersAndSuppressesUpdateSubChunkBlocksPacket) {
+    ReplayTestContext gameTest;
+    PacketStreamer    streamer(gameTest.ctx);
+    auto const        guard   = game::client::sessionState(gameTest.ctx).guard;
+    auto const        proto   = game::system::protocolVersion(gameTest.ctx);
+    bool const        signedY = proto >= kSignedUpdateBlockYProtocolVersion;
+
+    auto encode = [signedY](int32_t x, int32_t y, int32_t z, uint32_t runtimeId, bool includeSecond) {
+        ByteBuffer buf;
+        buf.writeVarInt(0);
+        buf.writeVarInt(4);
+        buf.writeVarInt(0);
+        buf.writeUnsignedVarInt(includeSecond ? 2u : 1u);
+        auto writeEntry = [&](int32_t ex, int32_t ey, int32_t ez, uint32_t rid) {
+            buf.writeVarInt(ex);
+            if (signedY) buf.writeVarInt(ey);
+            else buf.writeUnsignedVarInt(static_cast<uint32_t>(ey));
+            buf.writeVarInt(ez);
+            buf.writeUnsignedVarInt(rid);
+            buf.writeUnsignedVarInt(3u);
+            buf.writeUnsignedVarInt64(0u);
+            buf.writeUnsignedVarInt64(0u);
+        };
+        writeEntry(x, y, z, runtimeId);
+        if (includeSecond) writeEntry(x + 1, y, z, runtimeId + 1u);
+        buf.writeUnsignedVarInt(0u); // extra
+        return std::string(buf.view());
+    };
+
+    auto const mixedPayload    = encode(3, 64, -7, 55u, true);
+    auto const expectedKept    = encode(4, 64, -7, 56u, false);
+    auto const suppressedOnly  = encode(3, 64, -7, 55u, false);
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 3, .y = 64, .z = -7, .layer = 0u, .canonical = "minecraft:air"});
+    streamer.setBlockOverrides(overrides);
+    streamer.beginExternalStream();
+    auto const t1 = streamer.enqueueTrackedPacket(PacketIds::UpdateSubChunkBlocks, suppressedOnly);
+    auto const t2 = streamer.enqueueTrackedPacket(PacketIds::UpdateSubChunkBlocks, mixedPayload);
+    ASSERT_TRUE(t1.has_value());
+    ASSERT_TRUE(t2.has_value());
+    streamer.pumpOnGameThread(guard, true);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t1));
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t2));
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateSubChunkBlocks), std::vector<std::string>{expectedKept});
+}
+
+TEST(WorldDriverTest, ApplyPersistentBlockUpdatesFiltersOverriddenEntries) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, true);
+    auto const guard = game::client::sessionState(gameTest.ctx).guard;
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = "minecraft:air"});
+    driver.setBlockOverrides(overrides);
+    EXPECT_TRUE(driver.hasBlockOverrides());
+
+    // Batch with overridden entry, different layer, and different coord.
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = guard.dimensionId,
+            .entries     = {
+                {1, 64, 2, 0u, "drop_layer0"},
+                {1, 64, 2, 1u, "keep_layer1"},
+                {2, 64, 2, 0u, "keep_other_coord"},
+            },
+        }
+    );
+    // Single-entry overload passes dimensionId == -1 and must still resolve against active guard dimension.
+    driver.applyPersistentBlockUpdate({1, 64, 2, 0u, "drop_single"});
+    // Enqueue before override is added, verify flush still filters it.
+    driver.applyPersistentBlockUpdate({5, 65, 6, 0u, "drop_at_flush"});
+    overrides.set({.dim = guard.dimensionId, .x = 5, .y = 65, .z = 6, .layer = 0u, .canonical = "minecraft:stone"});
+    driver.setBlockOverrides(overrides);
+
+    drainWorld(driver);
+    auto const blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 4u);
+    EXPECT_EQ(blocks[0].blockNbt, "keep_layer1");
+    EXPECT_EQ(blocks[1].blockNbt, "keep_other_coord");
+    EXPECT_EQ(blocks[2].x, 1);
+    EXPECT_EQ(blocks[2].y, 64);
+    EXPECT_EQ(blocks[2].z, 2);
+    EXPECT_EQ(blocks[2].layer, 0u);
+    EXPECT_EQ(blocks[2].blockNbt, encodeCanonicalBlockNbt("minecraft:air"));
+    EXPECT_EQ(blocks[3].x, 5);
+    EXPECT_EQ(blocks[3].y, 65);
+    EXPECT_EQ(blocks[3].z, 6);
+    EXPECT_EQ(blocks[3].layer, 0u);
+    EXPECT_EQ(blocks[3].blockNbt, encodeCanonicalBlockNbt("minecraft:stone"));
+}
+
+TEST(BlockOverridePolicyTest, EncodeCanonicalBlockNbtHandlesSimpleStatesAndInvalid) {
+    auto readU16Le = [](std::string_view& bytes) -> std::optional<uint16_t> {
+        if (bytes.size() < 2u) return std::nullopt;
+        auto const lo = static_cast<uint8_t>(bytes[0]);
+        auto const hi = static_cast<uint8_t>(bytes[1]);
+        bytes.remove_prefix(2u);
+        return static_cast<uint16_t>(lo | (hi << 8));
+    };
+    auto readI32Le = [](std::string_view& bytes) -> std::optional<int32_t> {
+        if (bytes.size() < 4u) return std::nullopt;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<std::size_t>(i)])) << (i * 8);
+        }
+        bytes.remove_prefix(4u);
+        return static_cast<int32_t>(v);
+    };
+    auto readStr = [&](std::string_view& bytes) -> std::optional<std::string_view> {
+        auto const len = readU16Le(bytes);
+        if (!len || bytes.size() < *len) return std::nullopt;
+        auto const s = bytes.substr(0, *len);
+        bytes.remove_prefix(*len);
+        return s;
+    };
+
+    // Simple block with empty states compound.
+    auto const airNbt = encodeCanonicalBlockNbt("minecraft:air");
+    ASSERT_FALSE(airNbt.empty());
+    std::string_view airCursor = airNbt;
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x0au);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{""});
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x08u);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"name"});
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"minecraft:air"});
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x0au);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"states"});
+    ASSERT_EQ(airCursor.size(), 2u);
+    EXPECT_EQ(static_cast<uint8_t>(airCursor[0]), 0x00u);
+    EXPECT_EQ(static_cast<uint8_t>(airCursor[1]), 0x00u);
+
+    // Block with int and bool states.
+    auto const stairNbt =
+        encodeCanonicalBlockNbt("minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]");
+    ASSERT_FALSE(stairNbt.empty());
+    std::string_view stairCursor = stairNbt;
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x0au);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{""});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x08u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"name"});
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"minecraft:oak_stairs"});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x0au);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"states"});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x03u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"facing_direction"});
+    EXPECT_EQ(readI32Le(stairCursor), std::optional<int32_t>{2});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x01u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"upside_down_bit"});
+    ASSERT_FALSE(stairCursor.empty());
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x01u);
+    stairCursor.remove_prefix(1u);
+    ASSERT_EQ(stairCursor.size(), 2u);
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor[0]), 0x00u);
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor[1]), 0x00u);
+
+    // Empty / invalid inputs return empty string.
+    EXPECT_TRUE(encodeCanonicalBlockNbt("").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("   ").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("[facing_direction=2]").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("minecraft:stone[").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("minecraft:stone[bad_pair]").empty());
+}
+
+TEST(BlockOverridePolicyTest, DecodeCanonicalBlockFromNbtRoundTripsAndRejectsMalformed) {
+    EXPECT_EQ(decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:air")), "minecraft:air");
+    EXPECT_EQ(decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:stone")), "minecraft:stone");
+    EXPECT_EQ(
+        decodeCanonicalBlockFromNbt(
+            encodeCanonicalBlockNbt("minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]")
+        ),
+        "minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]"
+    );
+    EXPECT_EQ(
+        decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:stone[b=1,a=2]")),
+        "minecraft:stone[a=2,b=1]"
+    );
+
+    auto const airNbt = encodeCanonicalBlockNbt("minecraft:air");
+    ASSERT_GT(airNbt.size(), 1u);
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt("").empty());
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt(std::string_view(airNbt).substr(0, airNbt.size() - 1u)).empty());
+
+    // CompoundTag with empty "states" and missing "name".
+    std::string const missingNameNbt = {
+        '\x0a', '\x00', '\x00',
+        '\x0a', '\x06', '\x00', 's', 't', 'a', 't', 'e', 's',
+        '\x00',
+        '\x00',
+    };
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt(missingNameNbt).empty());
+}
+
+TEST(BlockOverridePolicyTest, LocalBlockOverrideListenerSuppressesInternalWritesAndDeliversOutsideGuard) {
+    struct ScopedListenerReset {
+        ~ScopedListenerReset() { setLocalBlockOverrideListener({}); }
+    } resetGuard;
+
+    std::vector<model::BlockOverrideEntry> captured;
+    setLocalBlockOverrideListener([&captured](model::BlockOverrideEntry entry) {
+        captured.push_back(std::move(entry));
+    });
+
+    {
+        ScopedInternalBlockWriteGuard internal;
+        notifyLocalBlockOverride({.dim = 0, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = "minecraft:stone"});
+    }
+    EXPECT_TRUE(captured.empty());
+
+    notifyLocalBlockOverride({.dim = 0, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = ""});
+    EXPECT_TRUE(captured.empty());
+
+    notifyLocalBlockOverride({.dim = 0, .x = 3, .y = 65, .z = -4, .layer = 1u, .canonical = "minecraft:water"});
+    ASSERT_EQ(captured.size(), 1u);
+    EXPECT_EQ(captured[0].dim, 0);
+    EXPECT_EQ(captured[0].x, 3);
+    EXPECT_EQ(captured[0].y, 65);
+    EXPECT_EQ(captured[0].z, -4);
+    EXPECT_EQ(captured[0].layer, 1u);
+    EXPECT_EQ(captured[0].canonical, "minecraft:water");
+}
+
+TEST(WorldDriverTest, ReapplyBlockOverridesFiltersByDimAndWorksInSameVersionMode) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, false); // SameProtocol (mCrossVersionMode == false)
+    auto const guard = game::client::sessionState(gameTest.ctx).guard;
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 10, .y = 70, .z = -5, .layer = 0u, .canonical = "minecraft:air"});
+    overrides.set(
+        {.dim = guard.dimensionId + 1, .x = 11, .y = 70, .z = -5, .layer = 0u, .canonical = "minecraft:stone"}
+    );
+    overrides.set({.dim = guard.dimensionId, .x = 12, .y = 70, .z = -5, .layer = 0u, .canonical = ""});
+    driver.setBlockOverrides(overrides);
+
+    driver.reapplyBlockOverrides();
+    auto blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 1u);
+    EXPECT_EQ(blocks[0].x, 10);
+    EXPECT_EQ(blocks[0].y, 70);
+    EXPECT_EQ(blocks[0].z, -5);
+    EXPECT_EQ(blocks[0].layer, 0u);
+    EXPECT_EQ(blocks[0].blockNbt, encodeCanonicalBlockNbt("minecraft:air"));
+
+    // Same revision & guard without force must not re-apply.
+    driver.reapplyBlockOverrides(false);
+    EXPECT_EQ(fake::tracePersistentBlocks(gameTest.ctx).size(), 1u);
+
+    // Force re-applies immediately even when revision is unchanged.
+    driver.reapplyBlockOverrides(true);
+    EXPECT_EQ(fake::tracePersistentBlocks(gameTest.ctx).size(), 2u);
+}
+
 TEST(PacketStreamerTest, PumpOnGameThreadDrainsMultipleBatchesUnderDeadlineAndHonorsExpiry) {
     ReplayTestContext gameTest;
     PacketStreamer    streamer(gameTest.ctx);

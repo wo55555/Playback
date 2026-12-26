@@ -236,6 +236,8 @@ void EditorController::publishState(bool hudVisible) {
     if (!sessionActive && !mSession.hasPendingReload()) {
         mActiveReplayPath.clear();
         mSession.clearEntityVisibility();
+        mSession.invalidateBlockOverrides();
+        mPushedBlockOverrides.reset();
     } else if (sessionActive && mActiveReplayPath.empty()) {
         auto const replayFilePath = mSession.getReplayFilePath();
         if (!replayFilePath.empty()) {
@@ -243,6 +245,7 @@ void EditorController::publishState(bool hudVisible) {
         }
     }
     ensureProject(state.totalTicks, mActiveReplayPath);
+    drainPendingBlockOverrides();
     if (!mActiveReplayPath.empty() && state.totalTicks == 0) state.totalTicks = mProject.totalTicks;
     mProject.currentTick                        = state.currentTick;
     mProject.playing                            = !state.paused;
@@ -275,9 +278,20 @@ void EditorController::publishState(bool hudVisible) {
         );
         mSession.enforceReplayWorldTime();
         mSession.applyEntityVisibility(mProject.visibility, mSession.entityBindingRevision());
+        if (mProject.blockOverrides.isDefault()) {
+            if (mPushedBlockOverrides.has_value()) {
+                mSession.invalidateBlockOverrides();
+                mPushedBlockOverrides.reset();
+            }
+        } else if (mPushedBlockOverrides != mProject.blockOverrides) {
+            mSession.applyBlockOverrides(mProject.blockOverrides);
+            mPushedBlockOverrides = mProject.blockOverrides;
+        }
     } else {
         // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
         mSession.invalidateEntityVisibility();
+        mSession.invalidateBlockOverrides();
+        mPushedBlockOverrides.reset();
     }
     state.project        = std::make_shared<state::editing::model::EditorStateExt>(mProject);
     state.cameraTimeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);

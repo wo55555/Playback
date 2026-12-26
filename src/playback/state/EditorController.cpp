@@ -3,6 +3,7 @@
 
 #include "playback/configuration/PreferencesStore.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/Replayer.h"
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -104,7 +106,51 @@ EditorController::EditorController(
   mExport(exportSession),
   mBrowserSnapshot(std::make_shared<ReplayBrowserSnapshot>()) {}
 
-EditorController::~EditorController() = default;
+EditorController::~EditorController() { updateBlockOverrideListener(false); }
+
+void EditorController::updateBlockOverrideListener(bool active) {
+    if (active == mBlockOverrideListenerActive) return;
+    mBlockOverrideListenerActive = active;
+    if (active) {
+        core::replay::setLocalBlockOverrideListener([this](core::model::BlockOverrideEntry const& entry) {
+            std::lock_guard lock(mPendingBlockOverridesMutex);
+            mPendingBlockOverrides.push_back(entry);
+        });
+    } else {
+        core::replay::setLocalBlockOverrideListener({});
+        std::lock_guard lock(mPendingBlockOverridesMutex);
+        mPendingBlockOverrides.clear();
+    }
+}
+
+void EditorController::drainPendingBlockOverrides() {
+    std::vector<core::model::BlockOverrideEntry> pending;
+    {
+        std::lock_guard lock(mPendingBlockOverridesMutex);
+        if (mPendingBlockOverrides.empty()) return;
+        pending.swap(mPendingBlockOverrides);
+    }
+    if (!mSession.isActive() || mExport.isExportActive()) return;
+
+    bool changed = false;
+    for (auto& entry : pending) {
+        auto const* existing = mProject.blockOverrides.find(entry.dim, entry.x, entry.y, entry.z, entry.layer);
+        if (!existing || *existing != entry) {
+            mProject.blockOverrides.set(std::move(entry));
+            changed = true;
+        }
+    }
+    if (!changed) return;
+
+    mRestoredUnsaved = true;
+    state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
+    if (mSession.hasJoinedReplayWorld()) {
+        mSession.applyBlockOverrides(mProject.blockOverrides);
+        mPushedBlockOverrides = mProject.blockOverrides;
+    } else {
+        mPushedBlockOverrides.reset();
+    }
+}
 
 void EditorController::openBrowser() { mContext.submit({EditorActionType::OpenReplayBrowser}); }
 
@@ -118,6 +164,7 @@ void EditorController::toggleBrowser() {
 }
 
 void EditorController::reset() {
+    updateBlockOverrideListener(false);
     flushProjectOnClose();
     clearExportBatch();
     mExport.resetExport();
@@ -136,6 +183,8 @@ void EditorController::reset() {
     }
     mSession.setPreviewFreezeTrack({});
     mSession.clearEntityVisibility();
+    mSession.invalidateBlockOverrides();
+    mPushedBlockOverrides.reset();
     mSession.setPreviewClipMuted(false);
     mSession.stopExternalAudioPreview();
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
@@ -220,6 +269,7 @@ void EditorController::tick(bool hudVisible) {
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
             mResumePlaybackAfterSeek = false;
             mPendingReopenBrowser    = false;
+            mPushedBlockOverrides.reset();
             flushProjectOnClose();
             (void)session.requestReloadCurrentReplay(session.getCurrentTick());
             continue;
@@ -344,6 +394,7 @@ void EditorController::tick(bool hudVisible) {
                         mContext.publish(std::move(state));
                     }
                     mActiveReplayPath = replayPreferenceKey(replay->path);
+                    mPushedBlockOverrides.reset();
                     mBrowserVisible   = false;
                     mBrowserError.clear();
                 }
@@ -572,6 +623,7 @@ void EditorController::tick(bool hudVisible) {
         mResumePlaybackAfterSeek = false;
         (void)session.setPaused(false);
     }
+    updateBlockOverrideListener(session.isActive() && !mExport.isExportActive());
     publishState(hudVisible);
     if (session.isActive() && !mExport.isExportActive()) {
         int const         currentTick = std::max(0, session.getCurrentTick());

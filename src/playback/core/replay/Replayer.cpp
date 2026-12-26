@@ -1935,6 +1935,13 @@ void Replayer::clearEntityVisibility() { mDriver.clearEntityVisibility(); }
 
 void Replayer::invalidateEntityVisibility() noexcept { mDriver.invalidateEntityVisibility(); }
 
+void Replayer::applyBlockOverrides(core::model::BlockOverrideSet overrides) {
+    mDriver.setBlockOverrides(std::move(overrides));
+    mDriver.reapplyBlockOverrides(true);
+}
+
+void Replayer::invalidateBlockOverrides() { mDriver.setBlockOverrides({}); }
+
 ServerResourcePackStatus Replayer::serverResourcePackStatus() const noexcept {
     std::lock_guard lock(mMutex);
     if (!mReplayHasServerResourcePacks) return ServerResourcePackStatus::None;
