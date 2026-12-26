@@ -11,6 +11,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 #include "playback/core/ui/HostTypes.h"
 #include "playback/utils/Log.h"
@@ -1048,8 +1049,10 @@ void updateReplayMouseOwnership(ClientInstance& client) {
             gLastInWorldNoMenu    = true;
             gCachedClientMenuOpen = false;
         } else if (gLastInWorldNoMenu) {
-            gLastInWorldNoMenu    = false;
-            gCachedClientMenuOpen = !core::replay::isReplayPoppableScreen(client.getTopScreenName());
+            gLastInWorldNoMenu       = false;
+            bool const replayPreview = game::client::sessionState(game::activeContext()).replayPreview;
+            gCachedClientMenuOpen =
+                !(replayPreview && core::replay::isReplayPoppableScreen(client.getTopScreenName()));
         }
         clientMenuOpen = gCachedClientMenuOpen;
     } else {

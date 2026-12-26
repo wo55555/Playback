@@ -633,8 +633,9 @@ bool WorldDriver::closeScreenPreview() {
             notePreviewSkip(mScreenPreviewState, mHost.system(), active->packetId, active->openTick, "skip:closeFailed");
         }
     }
-    bool const poppable = top.screenOpen && isReplayPoppableScreen(top.screenName);
-    if (poppable) {
+    bool const previewActive = active.has_value() || top.replayPreview;
+    bool const poppable      = top.screenOpen && isReplayPoppableScreen(top.screenName);
+    if (previewActive && poppable) {
         // The close packet may already have exposed a different screen.
         std::string_view const expected[]{top.screenName};
         (void)mHost.clientSession().popTopScreenIfExpected(expected);
