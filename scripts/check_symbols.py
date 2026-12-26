@@ -252,6 +252,20 @@ def _validate_arrays(filename: str, cleaned: str, platform: str,
         if (len(re.findall(r'\bfields\b', code)) != 1
                 or not re.search(r'\bprofile\s*\.\s*fields\s*=\s*\{\s*\}\s*;', code)):
             errors.append(f"[check_symbols] {filename}: require exactly one profile.fields = {{}};")
+        base_call = re.search(r'\bmakeAndroidArm64ProfileBase\s*\(([^)]*)\)', code)
+        if not base_call:
+            errors.append(f"[check_symbols] {filename}: missing makeAndroidArm64ProfileBase(...) call")
+        else:
+            args = [arg.strip() for arg in base_call[1].split(',')]
+            proto_raw = args[3] if len(args) >= 4 else "0"
+            proto_override = re.search(r'\bprofile\s*\.\s*networkProtocolVersion\s*=\s*([^;]+);', code)
+            if proto_override:
+                proto_raw = proto_override[1].strip()
+            proto = UINT_RE.fullmatch(proto_raw)
+            if not proto or int(proto[1], 0) <= 0:
+                errors.append(
+                    f"[check_symbols] {filename}: networkProtocolVersion must be > 0 (got {proto_raw!r})"
+                )
         baseline = ANDROID_BASELINE_RE.search(cleaned)
         if not baseline or len(re.findall(r'\bkOfflineBaselineFields\b', code)) != 1:
             errors.append(f"[check_symbols] {filename}: require one offline_baseline::kOfflineBaselineFields definition only")

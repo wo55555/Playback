@@ -208,13 +208,15 @@ def main():
         run(args, report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         report["failures"].append(str(exc))
-    print("Version    | Resolved/Total | Errors | False Predicates | Status")
+    print("Version    | Resolved/Total | Errors | ReqFail | AllFalsePreds | Status")
     for row in report["results"]:
         data = row.get("summary", {})
         counts = f"{data.get('resolved', '-')}/{data.get('total', '-')}"
+        req_fail = len(row["false_required_preds"]) if "false_required_preds" in row else "-"
         false = len(data["falsePredicates"]) if data else "-"
-        print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {false:16} | {row['status']}")
+        print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {req_fail:7} | {false:13} | {row['status']}")
         report["failures"].extend(f"{row['version']}: {msg}" for msg in row["failures"])
+    print("Note: Resolved/Total counts mutually-exclusive version-specific/inlined anchors; Status == PASS and ReqFail == 0 is the gate.")
     for failure in report["failures"]:
         print(f"FAIL: {failure}", file=sys.stderr)
     report["status"] = "FAIL" if report["failures"] else "PASS"
