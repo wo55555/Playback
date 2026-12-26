@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed missing player armor and elytra during replay by snapshotting armor slots on Android, synthesizing armor equipment packets from recorded armor inventory updates, and accepting empty `1.26.6x` equipment payloads.
 - Fixed Android actor walk, posture, riding, and sleeping animations during replay, and clamped particle frame timing to prevent catch-up speed bursts.
 - Fixed the native survival HUD (health, hunger, and hotbar) staying hidden on Android during first-person replay follow.
+- Fixed switching out of Spectator mode on Windows and Android leaving preview cameras parked or paused, client level simulation paused (`Level::setSimPaused`), and local-server movement packet filtering (`MovePlayer` / `CorrectPlayerMovePredictionPacket`) active, while resyncing the free-camera pose when returning to Spectator and treating uninitialized Android `gameType` values as unknown (`-1`).
+- Fixed persistent block override batches aborting on individual failures or unloaded chunks by deferring and retrying unloaded chunks with cooldown, copying missing runtime block NBT `version` tags on Windows, and logging applied override counts.
+- Fixed incomplete D3D11 offline export capture passes (`OfflineRenderSubmitD3D11Hook` and `ImGuiRenderer`) and resumed deferred `WM_CLOSE` delivery on hidden Windows host windows.
 
 ## [0.5.0] - 2026-12-25
 
