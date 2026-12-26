@@ -262,6 +262,7 @@
       "src/playback/platform/windows/drivers/WorldTerrainDriver.cpp",
       "src/playback/platform/windows/game/compat/McSdkCompat.cpp",
       "src/playback/platform/windows/game/sym/GameSymbols.cpp",
+      "src/playback/platform/windows/hooks/BlockOverrideHooks.cpp",
       "src/playback/platform/windows/hooks/CameraRenderHooks.cpp",
       "src/playback/platform/windows/hooks/EditorInput.cpp",
       "src/playback/platform/windows/hooks/ExportEcoMode.cpp",
@@ -352,6 +353,7 @@
       "src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp",
       "src/playback/platform/android/renderer/AndroidHudOverlay.cpp",
       "src/playback/platform/android/runtime/AndroidActivityLifecycleHook.cpp",
+      "src/playback/platform/android/runtime/AndroidBlockOverrideHooks.cpp",
       "src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp",
       "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     ]

@@ -10,7 +10,9 @@
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/EncoderDetection.h"
+#include "playback/platform/windows/WindowsFfmpegRuntime.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
+#include "playback/platform/windows/hooks/BlockOverrideHooks.h"
 #include "playback/platform/windows/hooks/GuiScaleHooks.h"
 #include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
@@ -76,6 +78,7 @@ public:
             log::error(mContext, "Unable to read Playback configuration");
             return false;
         }
+        preloadBundledFfmpegDlls(mod.getModDir());
         auto result = i18n::loadDirectory(mod.getModDir() / "lang", mConfig.locale);
         if (!result.ok) log::warn(mContext, "Playback translations: {}", result.error);
         i18n::setActiveLocale(mConfig.locale);
@@ -167,11 +170,13 @@ private:
         if (!exporting::hookOfflineRenderClock(true)) log::warn(mContext, "Offline render clock unavailable");
         if (!audio::hooks::install()) log::warn(mContext, "FMOD capture unavailable");
         if (!audio::hookMemorySounds(true)) log::warn(mContext, "Memory sound capture unavailable");
+        if (!hooks::hookBlockOverrideCapture(true)) log::warn(mContext, "Block override capture unavailable");
         return true;
     }
 
     bool removeHooks() {
-        bool ok = audio::hookMemorySounds(false);
+        bool ok = hooks::hookBlockOverrideCapture(false);
+        ok &= audio::hookMemorySounds(false);
         ok &= tryUnhookWindowsAudioHooks();
         ok &= exporting::hookOfflineRenderClock(false);
         ok &= visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);

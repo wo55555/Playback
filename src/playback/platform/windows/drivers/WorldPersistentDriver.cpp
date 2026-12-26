@@ -29,6 +29,7 @@
 #include "mc/world/level/BlockPos.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/utils/Log.h"
 
 namespace playback::game::world {
 using namespace native;
@@ -222,10 +223,25 @@ Status applyPersistentBlockUpdates(
         auto tag = CompoundTag::fromBinaryNbt(e.blockNbt, true);
         if (!tag || e.layer > 1) return invalid(__func__);
         auto [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
-        if (state != BlockSerializationUtils::NBTState::Success || !block) return failed(__func__);
-        BlockPos pos{e.x, e.y, e.z};
-        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change)))
+        if (state != BlockSerializationUtils::NBTState::Success || !block) {
+            log::warn(
+                c,
+                "Persistent block update NBT decode failed: state={}, pos=({}, {}, {}), layer={}",
+                static_cast<int>(state),
+                e.x,
+                e.y,
+                e.z,
+                e.layer
+            );
             return failed(__func__);
+        }
+        BlockPos    pos{e.x, e.y, e.z};
+        auto const& existing = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
+        if (existing == *block) continue;
+        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
+            log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
+            return failed(__func__);
+        }
     }
     return okStatus();
 } catch (...) {
