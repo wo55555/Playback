@@ -9,5 +9,6 @@ void               requestFilePick(core::ui::FilePickRequest request, core::ui::
 [[nodiscard]] bool revealPath(std::filesystem::path const& path);
 [[nodiscard]] core::ui::UiFontPaths uiFontPaths();
 [[nodiscard]] bool                  requestDeferredWindowClose();
+[[nodiscard]] bool                  requestDeferredWindowClose(void* window);
 
 } // namespace playback::ui

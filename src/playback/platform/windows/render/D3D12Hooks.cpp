@@ -243,7 +243,9 @@ LL_TYPE_INSTANCE_HOOK(
                            && classifySubmission(render) == exporting::SceneSubmissionKind::Scene;
     origin(render, clearQuad, textVideoMemBlitter);
     useSubmittedCameraProjection();
-    (void)exporting::finishOfflineRenderSceneSubmission(entry, carriesScene);
+    if (exporting::finishOfflineRenderSceneSubmission(entry, carriesScene)) {
+        (void)gImGuiRenderer.captureSubmittedScene();
+    }
 }
 
 LL_TYPE_INSTANCE_HOOK(

@@ -38,7 +38,7 @@ void advanceWindowClose() {
     }
 
     gCloseReady.store(true, std::memory_order_release);
-    if (!ui::requestDeferredWindowClose()) {
+    if (!ui::requestDeferredWindowClose(window)) {
         gCloseReady.store(false, std::memory_order_release);
         gCloseWindow.store(nullptr, std::memory_order_release);
         playback::log::error(game::activeContext(), "Unable to resume closing the window after replay cleanup");
