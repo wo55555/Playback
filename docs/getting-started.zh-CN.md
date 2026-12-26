@@ -73,7 +73,7 @@ Playback 同时支持 **Windows x64**（LeviLamina 客户端模组）与 **Andro
 
 ## Windows 下使用 Lip 命令行安装
 
-多变体 `tooth.json` 提供 `#client_mc26_10` 至 `#client_mc26_60` 五个变体标签。请在目标 LeviLamina 实例的根目录中执行对应命令：
+多变体 `lip.toml`（format 4）提供 `#client_mc26_10` 至 `#client_mc26_60` 五个 Windows 变体标签（其中 `26.60` 依赖不带 `#client` 的裸 `LeviLamina`）以及默认的 `android-arm64` `mcmod` 变体。请在目标 LeviLamina 实例的根目录中执行对应命令：
 
 ```powershell
 # Minecraft / LeviLamina 26.10
@@ -104,7 +104,7 @@ lip install github.com/wo55555/Playback@0.5.0#client_mc26_60
 Playback 发布了单一通用 Android ARM64 安装包 `playback-android-0.5.0-arm64-v8a.levipack`，作为 **LeviLauncher / PreLoader** 的 `preload-native` 原生模组运行，并通过运行时符号解析兼容 Android Minecraft 基岩版 `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`）。
 
 1. 在 **LeviLauncher** 中准备一个已启用 **PreLoader** 的 Minecraft 基岩版 `arm64-v8a`（`1.26.1x`–`1.26.6x`）实例。
-2. 从 [Releases](https://github.com/wo55555/Playback/releases) 下载 `playback-android-0.5.0-arm64-v8a.levipack`，并在 LeviLauncher 中作为原生模组包导入。
+2. 从 [Releases](https://github.com/wo55555/Playback/releases) 下载 `playback-android-0.5.0-arm64-v8a.levipack`，并在 LeviLauncher 中作为原生模组包导入（也可通过 `lip.toml` 安装默认的 `android-arm64` `mcmod` 变体 `Playback-client-android-arm64.mcmod`）。
 3. 启动游戏后，Playback 提供以下触控工作流：
    - **悬浮启动胶囊** — 可折叠、可拖拽的悬浮胶囊界面，可在未打开菜单时一键开始、暂停或停止录制，并快速打开回放浏览器。
    - **原生回放浏览器** — 直接在主菜单或悬浮胶囊中浏览、导入、重命名、删除并打开 `.playback` 回放文件。

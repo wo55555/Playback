@@ -73,7 +73,7 @@ Launch or restart the game. The bundled button resource pack loads automatically
 
 ## Windows Installation with the Lip CLI
 
-`tooth.json` provides per-target variants (`#client_mc26_10` through `#client_mc26_60`). Run the matching command from the root directory of the target LeviLamina instance:
+`lip.toml` (format 4) provides per-target Windows variants (`#client_mc26_10` through `#client_mc26_60`, where `26.60` depends on bare `LeviLamina` without `#client`) plus the default `android-arm64` `mcmod` variant. Run the matching command from the root directory of the target LeviLamina instance:
 
 ```powershell
 # Minecraft / LeviLamina 26.10
@@ -93,7 +93,7 @@ lip install github.com/wo55555/Playback@0.5.0#client_mc26_60
 ```
 
 > [!NOTE]
-> The matching `#client_mc26_<ver>` variant suffix is required for multi-variant `tooth.json` installs. Always specify and verify the matching target; Lip does not select a variant automatically from the installed LeviLamina version.
+> The matching `#client_mc26_<ver>` variant suffix is required for multi-variant `lip.toml` installs. Always specify and verify the matching target; Lip does not select a variant automatically from the installed LeviLamina version.
 
 ## Windows Manual Installation
 
@@ -104,7 +104,7 @@ Download `Playback-mc<ver>-windows-x64.zip` (for example `Playback-mc26.20-windo
 Playback publishes a single universal Android ARM64 package, `playback-android-0.5.0-arm64-v8a.levipack`, built as a `preload-native` mod for **LeviLauncher / PreLoader**. It resolves runtime symbols dynamically across Minecraft Bedrock Android `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`).
 
 1. Set up a Minecraft Bedrock `arm64-v8a` (`1.26.1x`–`1.26.6x`) instance in **LeviLauncher** with **PreLoader** enabled.
-2. Download `playback-android-0.5.0-arm64-v8a.levipack` from [Releases](https://github.com/wo55555/Playback/releases) and import it into LeviLauncher as a native mod package.
+2. Download `playback-android-0.5.0-arm64-v8a.levipack` from [Releases](https://github.com/wo55555/Playback/releases) and import it into LeviLauncher as a native mod package (or install the default `android-arm64` `mcmod` variant, `Playback-client-android-arm64.mcmod`, via `lip.toml`).
 3. Launch Minecraft. Once loaded, Playback provides:
    - **Floating launcher pill** — A collapsible, draggable pill overlay to start, pause, or stop recording and jump to the replay browser when not in a menu.
    - **Native Replay Browser** — Browse, import, rename, delete, and launch `.playback` archives directly from the main menu or pill.

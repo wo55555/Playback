@@ -108,13 +108,13 @@ python3 scripts/verify_levipack.py build-android/playback-android-0.5.0-arm64-v8
 发布统一版本前，请同步核对以下文件与检查项：
 
 - `targets/matrix.json` 中的 `version`。
-- `tooth.json` 中的 `version` 及各目标 `variants`（`client_mc26_10`–`client_mc26_60`）。
+- `lip.toml` 中的 `version` 及各 `variants`（Windows 的 `client_mc26_10`–`client_mc26_60` 与默认的 `android-arm64` `mcmod` 变体）。
 - `android/manifest.json` 中的 `version`。
 - `CHANGELOG.md` 顶部的当前版本条目和比较链接。
 - 运行 `python3 scripts/check_arch.py` 与 `git diff --check`。
 - 同步中英文文档中的发行徽章、兼容性表、安装命令与兼容性说明（`README.md`、`README_ZH.md`、`docs/getting-started.md`、`docs/getting-started.zh-CN.md`、`docs/building.md`、`docs/building.zh-CN.md`）。
 - 仅当资源包本身发生语义变化时，才更新 `resources/manifest.json` 中 header 与 module 的版本数组。
 
-Tooth `format_version`、资源包 `format_version`等外部 schema 字段不是 Playback 发行版本，不应随版本号一起修改。
+`lip.toml` `format`（`4`）、资源包 `format_version` 等外部 schema 字段不是 Playback 发行版本，不应随版本号一起修改。
 
 提交修改前，请遵循 [CONTRIBUTING.md](../CONTRIBUTING.md) 中的格式化和验证要求。
