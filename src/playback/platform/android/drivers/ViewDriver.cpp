@@ -145,15 +145,18 @@ void* subjectPlayer(void* level, ObserverState const& o, Anchors const& a) {
     return matches(subject, a.vtableRemotePlayer) || matches(subject, a.vtablePlayer) ? subject : nullptr;
 }
 
-void* playerField(void* player, uintptr_t getter, int32_t offset) {
+void* playerField(void* player, uintptr_t getter, int32_t offset, Anchors const& a) {
+    if (offset < 0) return nullptr;
     auto ptr = readField<void*>(player, offset);
-    if (!isSanePtr(ptr) || reinterpret_cast<void* (*)(void*)>(mc::stripTag(getter))(player) != ptr) return nullptr;
+    if (!isSanePtr(ptr)) return nullptr;
+    if (isCodePtrInImage(getter, a) && reinterpret_cast<void* (*)(void*)>(mc::stripTag(getter))(player) != ptr)
+        return nullptr;
     return ptr;
 }
 
 // Player owns the SerializedSkinRef; its implementation has a libc++ shared control block.
 bool retainSkin(void* player, Anchors const& a, ScopedMcSharedPtr& saved) {
-    auto ref = playerField(player, a.playerGetSkinVa, a.playerSkinOff);
+    auto ref = playerField(player, a.playerGetSkinVa, a.playerSkinOff, a);
     if (!ref) return false;
     auto ptr     = readField<void*>(ref, 0);
     auto control = readField<void*>(ref, sizeof(void*));
@@ -182,7 +185,7 @@ struct InventoryView {
     bool resolve(void* p, Anchors const& a) {
         if (!isSanePtr(p)) return false;
         player   = p;
-        supplies = playerField(p, a.playerGetSuppliesVa, a.playerSuppliesOff);
+        supplies = playerField(p, a.playerGetSuppliesVa, a.playerSuppliesOff, a);
         if (!supplies) return false;
         container = readField<void*>(supplies, a.playerInventoryContainerOff);
         if (!matches(container, a.vtableInventory)) return false;
@@ -1705,7 +1708,7 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
     if (skin) saved.skin = std::move(skin);
     saved.player = subject ? player : nullptr;
     if (o.mirrorSkin) {
-        auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff);
+        auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff, a);
         if (!current) return "skin: observer reference";
         if (readField<void*>(current, 0) != targetSkin.sp.ptr) applySkin(player, a, targetSkin);
     } else if (saved.skin) {
@@ -2099,7 +2102,8 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         if (mirror && !observerBindingsReady(a)) {
             if (a.playerSetGameTypeSlot < 0 || !isCodePtrInImage(a.playerGetGameTypeVa, a))
                 return unavailable("observerSkinHud", "mode: bindings");
-            if (!isCodePtrInImage(a.playerGetSkinVa, a) || !isCodePtrInImage(a.playerUpdateSkinVa, a))
+            if ((!isCodePtrInImage(a.playerGetSkinVa, a) && a.playerSkinOff < 0)
+                || !isCodePtrInImage(a.playerUpdateSkinVa, a))
                 return unavailable("observerSkinHud", "skin: bindings");
             if (!a.hasItemInUseComponentAnchors() || !isCodePtrInImage(a.actorSetCarriedItemVa, a))
                 return unavailable("firstPersonHands", "hand: bindings");

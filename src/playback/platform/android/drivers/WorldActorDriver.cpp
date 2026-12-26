@@ -384,8 +384,8 @@ struct PlayerInventory {
     bool readSelection(Runtime& rt, void* player) {
         auto const& a = rt.anchors();
         return rt.isOnGameThread() && snapshotField(player, a.playerSuppliesOff, supplies) && isSanePtr(supplies)
-            && isCodePtrInImage(a.playerGetSuppliesVa, a)
-            && reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.playerGetSuppliesVa))(player) == supplies
+            && (!isCodePtrInImage(a.playerGetSuppliesVa, a)
+                || reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.playerGetSuppliesVa))(player) == supplies)
             && snapshotField(supplies, a.playerInventorySelectedOff, selected);
     }
 

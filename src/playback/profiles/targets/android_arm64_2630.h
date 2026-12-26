@@ -39,7 +39,7 @@ inline constexpr FieldBinding kOfflineBaselineFields[] = {
 } // namespace offline_baseline
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.30", "26.30", 2630, 0);
+    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.30", "26.30", 2630, 1001);
 
     profile.fingerprint.expectedBuildLabel = "android-arm64-26.3x";
     profile.fingerprint.elfBuildIdHex      = {};

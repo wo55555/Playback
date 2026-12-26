@@ -273,8 +273,10 @@ bool observerBindingsReady(AndroidGameAnchors const& a) noexcept {
         && a.levelGetRuntimeEntitySlot >= 0 && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)
         && isValidVtable(a.vtableLocalPlayer, a) && isValidVtable(a.vtableRemotePlayer, a)
         && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.levelFetchEntityVa, a)
-        && isCodePtrInImage(a.playerGetSkinVa, a) && isCodePtrInImage(a.playerUpdateSkinVa, a)
-        && isCodePtrInImage(a.playerGetSuppliesVa, a) && isCodePtrInImage(a.playerInventorySelectSlotVa, a)
+        && (isCodePtrInImage(a.playerGetSkinVa, a) || a.playerSkinOff >= 0)
+        && isCodePtrInImage(a.playerUpdateSkinVa, a)
+        && (isCodePtrInImage(a.playerGetSuppliesVa, a) || a.playerSuppliesOff >= 0)
+        && isCodePtrInImage(a.playerInventorySelectSlotVa, a)
         && isCodePtrInImage(a.playerGetGameTypeVa, a) && isCodePtrInImage(a.itemStackBaseSaveVa, a)
         && hasPersistentNbtHooks(a) && isCodePtrInImage(a.itemStackFromTagVa, a)
         && isCodePtrInImage(a.itemStackDtorVa, a) && a.actorSetCarriedItemSlot >= 0

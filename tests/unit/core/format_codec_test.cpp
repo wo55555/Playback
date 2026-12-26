@@ -1997,7 +1997,7 @@ TEST(TargetProfileTest, ResolvesNetworkProtocolVersionForGameVersion) {
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.66"), 2225);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.6x"), 2225);
 
-    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.30", 777), 777);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.30", 777), 1001);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.7x", 777), 777);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("", 777), 777);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("unknown", 777), 777);

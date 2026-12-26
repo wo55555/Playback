@@ -917,11 +917,19 @@ AndroidGameRuntime::HookOwner::sampleSubjectScreenEffect(void* subject, AndroidG
     core::replay::ScreenEffectSample sample{};
     sample.tick = tick;
     sample.valid = true;
-    sample.nauseaPresent = hasEffect && hasEffect(subject, nausea);
+    auto const getEffect = isCodePtrInImage(a.actorGetEffectVa, a)
+                             ? reinterpret_cast<void const* (*)(void*, int)>(mc::stripTag(a.actorGetEffectVa))
+                             : nullptr;
+    void const* effect = nullptr;
+    if (hasEffect) {
+        sample.nauseaPresent = hasEffect(subject, nausea);
+    } else if (getEffect) {
+        effect = getEffect(subject, nausea);
+        sample.nauseaPresent = isSanePtr(effect);
+    }
     sample.nauseaActive = sample.nauseaPresent;
-    if (sample.nauseaPresent && isCodePtrInImage(a.actorGetEffectVa, a) && a.mobEffectDurationOff >= 0) {
-        auto getEffect = reinterpret_cast<void const* (*)(void*, int)>(mc::stripTag(a.actorGetEffectVa));
-        auto const* effect = getEffect(subject, nausea);
+    if (sample.nauseaPresent && a.mobEffectDurationOff >= 0) {
+        if (!effect && getEffect) effect = getEffect(subject, nausea);
         int32_t duration{};
         if (isSanePtr(effect) && readProcessMemory(mc::stripTag(effect) + a.mobEffectDurationOff, sizeof(duration), &duration))
             sample.nauseaActive = core::replay::isNauseaEffectActive(true, duration);
