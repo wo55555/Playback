@@ -23,6 +23,9 @@ struct SessionState {
     std::int32_t gameType{}, localViewSampleRate{};
     std::string worldName, levelId, screenName;
 };
+[[nodiscard]] constexpr bool isNonSpectatorSession(SessionState const& s) noexcept {
+    return s.inWorld && s.playerAvailable && s.gameType >= 0 && s.gameType != 6;
+}
 struct TickSample {
     std::uint64_t tickIndex{};
     double deltaSeconds{};

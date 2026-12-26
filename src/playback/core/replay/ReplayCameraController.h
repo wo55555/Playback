@@ -22,6 +22,7 @@ struct CameraFrameInput {
     bool     isPaused{false};
     uint64_t seekFinishCount{0};
     bool     observerSyncPending{false};
+    bool     nonSpectator{false};
 };
 
 /// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator

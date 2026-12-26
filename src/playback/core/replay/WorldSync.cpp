@@ -77,13 +77,13 @@ void WorldSync::setPhase(Phase next) {
 void WorldSync::publishReplayIsolation() { setSimulationMode(mSimulation); }
 void WorldSync::setSimulationMode(game::SimulationMode mode) {
     bool const dimTransition = isDimensionTransitionPending();
-    auto const session       = mHost.clientSession().sessionState();
-    bool const allowLiveServer =
-        session.inWorld && session.playerAvailable && session.gameType >= 0 && session.gameType != 6;
+    auto const session         = mHost.clientSession().sessionState();
+    bool const allowLiveServer = game::isNonSpectatorSession(session);
     mode.joined                     = hasJoinedReplayWorld();
     mode.isolated                   = mode.joined || phase() == Phase::Launching;
     mode.dimensionTransitionPending = dimTransition;
     mode.suppressServerSubTick      = mode.joined && !dimTransition && !allowLiveServer;
+    if (allowLiveServer) mode.levelPaused = false;
     auto status                     = mHost.clientSession().setSimulationMode(mode);
     if (game::isOk(status)) mSimulation = mode;
     else report(status);

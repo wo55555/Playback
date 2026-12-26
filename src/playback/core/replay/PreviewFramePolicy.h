@@ -94,7 +94,7 @@ struct PreviewFrameInputs {
     LiveRenderClockState clock;
     PreviewFrameSource   source;
     std::optional<float> overridePartial;
-    bool                 simPaused{}, levelPaused{}, previewPaused{}, seekPending{}, parked{};
+    bool                 simPaused{}, levelPaused{}, previewPaused{}, seekPending{}, parked{}, nonSpectator{};
 };
 
 struct PreviewFrameState {
@@ -125,6 +125,12 @@ struct PreviewFrameSamples {
 resolvePreviewFrame(PreviewFrameState& state, PreviewFrameInputs const& frame, float nativePartial) noexcept {
     auto const& clock   = frame.clock;
     auto const& source  = frame.source;
+    if (frame.nonSpectator) {
+        state = {.source = source};
+        PreviewFrameSamples out;
+        out.worldPartial = std::isfinite(nativePartial) ? nativePartial : 0.0f;
+        return out;
+    }
     bool const  seeking = frame.seekPending || clock.seekPending;
     if (state.source != source || seeking || clock.playheadTick < 0) {
         state        = {};

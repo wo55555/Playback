@@ -1122,7 +1122,8 @@ void Replayer::clearCameraOverrideOwned(CameraClearContext context) {
 }
 
 void Replayer::evaluateCameraPresentationOwned() {
-    auto const world = mDriver.worldState();
+    auto const world               = mDriver.worldState();
+    bool const sessionNonSpectator = game::isNonSpectatorSession(mHost.clientSession().sessionState());
     if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {
         bool const waiting = mDriver.isWaitingForScreenClose();
         bool       clear   = false;
@@ -1130,7 +1131,20 @@ void Replayer::evaluateCameraPresentationOwned() {
             std::lock_guard lock(mMutex);
             mObserverRenderSnapshot                       = {};
             mObserverRenderSnapshot.waitingForScreenClose = waiting;
-            clear = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, {}).clearOverride;
+            clear = mCamera
+                        .evaluateFrame(
+                            false,
+                            false,
+                            std::nullopt,
+                            std::nullopt,
+                            {},
+                            {},
+                            {},
+                            {},
+                            std::nullopt,
+                            {.nonSpectator = sessionNonSpectator}
+                        )
+                        .clearOverride;
         }
         if (clear) {
             clearCameraOverrideOwned({.teardownOrReset = true});
@@ -1140,6 +1154,7 @@ void Replayer::evaluateCameraPresentationOwned() {
     }
     auto const             livePose     = capturedView(mDriver);
     bool                   exportActive = false;
+    bool                   nonSpectator = false;
     ObserverRenderSnapshot render;
     render.bindingRevision       = entityBindingRevision();
     render.waitingForScreenClose = mDriver.isWaitingForScreenClose();
@@ -1164,6 +1179,7 @@ void Replayer::evaluateCameraPresentationOwned() {
             if (entityTime) render.eyeAnchor = sampleEntityAnchorLocked(*entityTime, choice);
         };
         exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
+        nonSpectator = !exportActive && sessionNonSpectator;
         if (exportActive) {
             effectiveMode          = mExport.shotMode();
             render.evaluatedCamera = mExport.cameraViewpoint();
@@ -1178,52 +1194,60 @@ void Replayer::evaluateCameraPresentationOwned() {
             auto const generation = keyframe::previewPoseGeneration();
             ReplayCameraController::PreSampledPreview preSampledPreview{};
             std::string                               previewSubject;
-            if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
-                lock.unlock();
-                if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
-                    if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
-                        effectiveMode  = shot.mode;
-                        previewSubject = shot.subject;
-                        if (shot.isEvaluatorDriven()) {
-                            preSampledPreview.sampled = true;
-                            if (auto const eval = timeline->sample(*camSampleTime)) {
-                                preSampledPreview.state = eval->state;
+            auto                                      controlPose         = livePose;
+            bool                                      observerSyncPending = false;
+            bool                                      previewShot         = false;
+            bool                                      manualFollow        = false;
+            if (!nonSpectator) {
+                if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
+                    lock.unlock();
+                    if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
+                        if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
+                            effectiveMode  = shot.mode;
+                            previewSubject = shot.subject;
+                            if (shot.isEvaluatorDriven()) {
+                                preSampledPreview.sampled = true;
+                                if (auto const eval = timeline->sample(*camSampleTime)) {
+                                    preSampledPreview.state = eval->state;
+                                }
                             }
                         }
                     }
+                    lock.lock();
                 }
-                lock.lock();
-            }
 
-            auto controlPose = livePose;
-            bool observerSyncPending = false;
-            bool const previewShot = preSampledPreview.state.has_value() || effectiveMode != CameraMode::Interpolated;
-            if (mFullscreenNativeControl && mObserverRenderSnapshot.evaluatedCamera && mClock.isPaused() && previewShot) {
-                // The rendered camera still reflects our override. Only acknowledge a park
-                // from the player after both the local move and any server move have settled.
-                lock.unlock();
-                observerSyncPending = mDriver.observerPending();
-                controlPose         = mDriver.readLivePose();
-                lock.lock();
-                if (mPendingObserverPark || observerSyncPending) {
-                    controlPose.hasPosition = controlPose.hasRotation = false;
+                previewShot = preSampledPreview.state.has_value() || effectiveMode != CameraMode::Interpolated;
+                if (mFullscreenNativeControl && mObserverRenderSnapshot.evaluatedCamera && mClock.isPaused()
+                    && previewShot) {
+                    // The rendered camera still reflects our override. Only acknowledge a park
+                    // from the player after both the local move and any server move have settled.
+                    lock.unlock();
+                    observerSyncPending = mDriver.observerPending();
+                    controlPose         = mDriver.readLivePose();
+                    lock.lock();
+                    if (mPendingObserverPark || observerSyncPending) {
+                        controlPose.hasPosition = controlPose.hasRotation = false;
+                    }
                 }
-            }
-            bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
-            auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
-            if (manualFollow) {
-                auto const policy =
-                    playback::core::replay::evaluateFollowSubjectPolicy(manualFollow, mCamera.isFollowThirdPerson());
-                effectiveMode = policy.thirdPerson ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
-            } else if (!mCamera.wantsPreviewTimelineSample()) {
-                effectiveMode = CameraMode::Interpolated;
-            }
-            if (effectiveMode != CameraMode::Interpolated) {
-                resolveFollow(effectiveChoice);
-            }
+                manualFollow = mCamera.isFollowingRecordedPlayer();
+                auto const effectiveChoice =
+                    manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
+                if (manualFollow) {
+                    auto const policy = playback::core::replay::evaluateFollowSubjectPolicy(
+                        manualFollow,
+                        mCamera.isFollowThirdPerson()
+                    );
+                    effectiveMode = policy.thirdPerson ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
+                } else if (!mCamera.wantsPreviewTimelineSample()) {
+                    effectiveMode = CameraMode::Interpolated;
+                }
+                if (effectiveMode != CameraMode::Interpolated) {
+                    resolveFollow(effectiveChoice);
+                }
 
-            // Sampling and reading the observer release the lock. A seek can supersede this frame.
-            if (generation != keyframe::previewPoseGeneration()) return;
+                // Sampling and reading the observer release the lock. A seek can supersede this frame.
+                if (generation != keyframe::previewPoseGeneration()) return;
+            }
             bool const wasPreviewing = keyframe::wasPreviewCameraApplied();
             camOut = mCamera.evaluateFrame(
                 true,
@@ -1245,7 +1269,8 @@ void Replayer::evaluateCameraPresentationOwned() {
                 render.effectiveSubjectId,
                 {.isPaused            = mClock.isPaused(),
                  .seekFinishCount     = seekFinishCount(),
-                 .observerSyncPending = observerSyncPending}
+                 .observerSyncPending = observerSyncPending,
+                 .nonSpectator        = nonSpectator}
             );
             if (generation != keyframe::previewPoseGeneration()) {
                 if (camOut.clearOverride) {
@@ -1255,43 +1280,54 @@ void Replayer::evaluateCameraPresentationOwned() {
                 keyframe::setPreviewCameraApplied(false);
                 return;
             }
-            bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
-            auto const& parked = mObserverRenderSnapshot;
-            bool const atFirstPersonEye = pausedNative && effectiveMode == CameraMode::FirstPerson
-                && (camOut.applyOverride || (parked.followViewActive && !parked.thirdPerson
-                    && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
-            if (atFirstPersonEye) {
-                // Clearing the override hands input back to the user. Keep the eye position fixed
-                // for subsequent movement checks, including when only the view direction changes.
-                if (!camOut.applyOverride) render.evaluatedCamera = parked.evaluatedCamera;
-                if (!render.effectiveSubjectId && parked.followViewActive && !parked.thirdPerson) {
-                    render.effectiveSubjectId = parked.effectiveSubjectId;
-                    render.followingRecorder  = parked.followingRecorder;
-                }
-            } else if (pausedNative) {
+            if (nonSpectator) {
                 effectiveMode = CameraMode::Interpolated;
                 render.effectiveSubjectId.reset();
                 render.eyeAnchor.reset();
                 render.followingRecorder = false;
-            }
-            if (camOut.applyOverride) {
-                listener               = {camOut.x, camOut.y, camOut.z, true};
-                render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
-            }
-            if (!pausedNative) {
+                render.evaluatedCamera.reset();
+                render.parkPending = false;
                 mPendingObserverPark.reset();
-            } else if (previewShot && camOut.applyOverride
-                       && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
-                mPendingObserverPark = render.evaluatedCamera;
-            }
-            if (!camOut.clearOverride && mPendingObserverPark
-                && (effectiveMode == CameraMode::Interpolated || atFirstPersonEye)) {
-                render.parkPending     = true;
-                render.evaluatedCamera = mPendingObserverPark;
+            } else {
+                bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
+                auto const& parked = mObserverRenderSnapshot;
+                bool const atFirstPersonEye = pausedNative && effectiveMode == CameraMode::FirstPerson
+                    && (camOut.applyOverride || (parked.followViewActive && !parked.thirdPerson
+                        && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
+                if (atFirstPersonEye) {
+                    // Clearing the override hands input back to the user. Keep the eye position fixed
+                    // for subsequent movement checks, including when only the view direction changes.
+                    if (!camOut.applyOverride) render.evaluatedCamera = parked.evaluatedCamera;
+                    if (!render.effectiveSubjectId && parked.followViewActive && !parked.thirdPerson) {
+                        render.effectiveSubjectId = parked.effectiveSubjectId;
+                        render.followingRecorder  = parked.followingRecorder;
+                    }
+                } else if (pausedNative) {
+                    effectiveMode = CameraMode::Interpolated;
+                    render.effectiveSubjectId.reset();
+                    render.eyeAnchor.reset();
+                    render.followingRecorder = false;
+                }
+                if (camOut.applyOverride) {
+                    listener               = {camOut.x, camOut.y, camOut.z, true};
+                    render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
+                }
+                if (!pausedNative) {
+                    mPendingObserverPark.reset();
+                } else if (previewShot && camOut.applyOverride
+                           && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
+                    mPendingObserverPark = render.evaluatedCamera;
+                }
+                if (!camOut.clearOverride && mPendingObserverPark
+                    && (effectiveMode == CameraMode::Interpolated || atFirstPersonEye)) {
+                    render.parkPending     = true;
+                    render.evaluatedCamera = mPendingObserverPark;
+                }
             }
         }
-        render.followViewActive = effectiveMode != CameraMode::Interpolated;
-        render.thirdPerson      = playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
+        render.followViewActive = !nonSpectator && effectiveMode != CameraMode::Interpolated;
+        render.thirdPerson      = !nonSpectator
+                               && playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
         mObserverRenderSnapshot = render;
     }
     publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
@@ -1307,8 +1343,8 @@ void Replayer::evaluateCameraPresentationOwned() {
     // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
     if (camOut.setThirdPerson)
         mDriver.setThirdPerson(render.followViewActive ? render.thirdPerson : camOut.thirdPersonValue);
-    if (!camOut.clearOverride && !render.waitingForScreenClose && (render.parkPending || camOut.applyOverride)
-        && render.evaluatedCamera) {
+    if (!nonSpectator && !camOut.clearOverride && !render.waitingForScreenClose
+        && (render.parkPending || camOut.applyOverride) && render.evaluatedCamera) {
         // The override can be committed even if the subsequent observer move fails.
         bool       overrideCommitted = false;
         bool const synced = mDriver.setObserverPose(*render.evaluatedCamera, render.parkPending, &overrideCommitted);

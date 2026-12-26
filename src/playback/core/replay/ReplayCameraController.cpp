@@ -475,6 +475,24 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         return out;
     }
 
+    if (in.nonSpectator) {
+        endFollow();
+        clearPausedPreview();
+        mWasPaused               = in.isPaused;
+        mPreviewTimelineApplied  = false;
+        keyframe::setPreviewCameraApplied(false);
+        mPendingNativeSyncFrames = 0;
+        mPendingNativeSyncPushed = false;
+        mAppliedThirdPerson.reset();
+        mFreePose.roll        = 0.0f;
+        mLastAppliedPose.roll = 0.0f;
+        if (livePose.valid) syncFreeCameraFromLivePose(livePose);
+        out.clearOverride         = mWasApplyingOverride || mPendingClearOverride.has_value();
+        out.preserveLiveUserInput = true;
+        confirmOverrideCleared();
+        return out;
+    }
+
     // A new pose must not supersede an unacknowledged clear when the world becomes ready again.
     if (mPendingClearOverride) {
         out.clearOverride         = true;
