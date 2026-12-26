@@ -1150,45 +1150,82 @@ bool isReplayNauseaDistortionActive() {
 
 namespace {
 
-game::HookGroup& handHooks() {
-    static game::HookGroup hooks = [] {
-        std::vector<game::HookSlot> slots{
-            game::makeHookSlot<HandGameTypeHook>("gameType"),
-            game::makeHookSlot<HandItemInHandHook>("itemInHand"),
-        };
+struct HandHookTable {
+    game::HookGroup group;
+    bool            allResolvable{false};
+};
+
+template <typename HookType, typename Identifier>
+void appendHandHook(
+    std::vector<game::HookSlot>& slots,
+    bool&                        resolvable,
+    char const*                  name,
+    Identifier                   identifier
+) {
+    slots.push_back(game::makeHookSlot<HookType>(name));
+    resolvable = resolvable && (ll::memory::resolveIdentifier(identifier) != nullptr);
+}
+
+template <typename HookType>
+void appendHandMemberHook(std::vector<game::HookSlot>& slots, bool& resolvable, char const* name) {
+    appendHandHook<HookType>(slots, resolvable, name, HookType::identifier());
+}
+
+HandHookTable& handHookTable() {
+    static HandHookTable table = [] {
+        std::vector<game::HookSlot> slots;
+        bool                        resolvable = true;
+        appendHandHook<HandGameTypeHook>(slots, resolvable, "gameType", &Player::getPlayerGameType);
+        appendHandHook<HandItemInHandHook>(slots, resolvable, "itemInHand", &InGamePlayScreen::$_renderItemInHand);
         if constexpr (kHasModernRenderFirstPerson<ItemInHandRenderer>) {
-            slots.push_back(game::makeHookSlot<HandRenderFirstPersonModernHook<>>("renderFirstPerson"));
+            appendHandMemberHook<HandRenderFirstPersonModernHook<>>(slots, resolvable, "renderFirstPerson");
             if constexpr (kHasRenderOffhandItem<ItemInHandRenderer>) {
-                slots.push_back(game::makeHookSlot<HandOffhandItemModernHook<>>("offhandItem"));
+                appendHandMemberHook<HandOffhandItemModernHook<>>(slots, resolvable, "offhandItem");
             }
         } else {
-            slots.push_back(game::makeHookSlot<HandShowHook<>>("showHand"));
-            slots.push_back(game::makeHookSlot<HandRenderFirstPersonLegacyHook<>>("renderFirstPerson"));
-            slots.push_back(game::makeHookSlot<HandHandsHook<>>("hands"));
-            slots.push_back(game::makeHookSlot<HandMainHandHook<>>("mainHand"));
-            slots.push_back(game::makeHookSlot<HandOffhandHook<>>("offhand"));
-            slots.push_back(game::makeHookSlot<HandShouldRenderOffhandHook<>>("shouldRenderOffhand"));
-            slots.push_back(game::makeHookSlot<HandMainhandItemHook<>>("mainhandItem"));
-            slots.push_back(game::makeHookSlot<HandOffhandItemLegacyHook<>>("offhandItem"));
+            appendHandMemberHook<HandShowHook<>>(slots, resolvable, "showHand");
+            appendHandMemberHook<HandRenderFirstPersonLegacyHook<>>(slots, resolvable, "renderFirstPerson");
+            appendHandMemberHook<HandHandsHook<>>(slots, resolvable, "hands");
+            appendHandMemberHook<HandMainHandHook<>>(slots, resolvable, "mainHand");
+            appendHandMemberHook<HandOffhandHook<>>(slots, resolvable, "offhand");
+            appendHandMemberHook<HandShouldRenderOffhandHook<>>(slots, resolvable, "shouldRenderOffhand");
+            appendHandMemberHook<HandMainhandItemHook<>>(slots, resolvable, "mainhandItem");
+            appendHandMemberHook<HandOffhandItemLegacyHook<>>(slots, resolvable, "offhandItem");
         }
-        slots.push_back(game::makeHookSlot<HandMiniMapHook>("miniMap"));
-        slots.push_back(game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"));
-        slots.push_back(game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"));
-        slots.push_back(game::makeHookSlot<CameraTargetHook>("cameraTarget"));
-        slots.push_back(game::makeHookSlot<BobViewHook>("bobView"));
-        slots.push_back(game::makeHookSlot<PortalDataHook>("portalData"));
-        slots.push_back(game::makeHookSlot<TransparentOverlayHook>("transparentOverlay"));
-        slots.push_back(game::makeHookSlot<OverlayOnFireHook>("onFire"));
-        slots.push_back(game::makeHookSlot<PlayerIsScopingHook>("isScoping"));
-        slots.push_back(game::makeHookSlot<SleepVignetteHook>("sleepVignette"));
-        slots.push_back(game::makeHookSlot<TogglePerspectiveHook>("togglePerspective"));
+        appendHandHook<HandMiniMapHook>(slots, resolvable, "miniMap", &ItemInHandRenderer::_renderMiniMapHand);
+        appendHandHook<OverlayRenderLevelPrepHook>(
+            slots, resolvable, "overlayRenderLevelPrep", &InGamePlayScreen::$_renderLevelPrep
+        );
+        appendHandHook<OverlayShouldRenderFirstPersonObjectsHook>(
+            slots, resolvable, "overlayShouldRenderFpObjects", &InGamePlayScreen::$_shouldRenderFirstPersonObjects
+        );
+        appendHandHook<CameraTargetHook>(slots, resolvable, "cameraTarget", &ClientInstance::$getCameraTargetActor);
+        appendHandHook<BobViewHook>(slots, resolvable, "bobView", &LevelRendererPlayer::bobView);
+        appendHandHook<PortalDataHook>(slots, resolvable, "portalData", &VanillaCameraAPI::$tryGetPortalData);
+        appendHandHook<TransparentOverlayHook>(
+            slots, resolvable, "transparentOverlay", &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects
+        );
+        appendHandHook<OverlayOnFireHook>(slots, resolvable, "onFire", &Actor::$isOnFire);
+        appendHandHook<PlayerIsScopingHook>(slots, resolvable, "isScoping", &Player::isScoping);
+        appendHandHook<SleepVignetteHook>(slots, resolvable, "sleepVignette", &HudVignetteRenderer::$render);
+        appendHandHook<TogglePerspectiveHook>(
+            slots, resolvable, "togglePerspective", &ClientInputCallbacks::handleTogglePerspectiveButtonPress
+        );
         if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
-            slots.push_back(game::makeHookSlot<OverlayEyeSampleHook>("eyeSample"));
+            appendHandHook<OverlayEyeSampleHook>(
+                slots,
+                resolvable,
+                "eyeSample",
+                static_cast<Vec3 (*)(Actor const&, float)>(&VanillaOffsetSystem::getCameraPosition)
+            );
         }
-        return game::HookGroup{std::move(slots)};
+        bool const nonEmpty = !slots.empty();
+        return HandHookTable{game::HookGroup{std::move(slots)}, resolvable && nonEmpty};
     }();
-    return hooks;
+    return table;
 }
+
+game::HookGroup& handHooks() { return handHookTable().group; }
 
 bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
     static std::mutex mutex;
@@ -1230,6 +1267,15 @@ bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
 }
 
 } // namespace
+
+bool canHookReplayFirstPersonHands() noexcept {
+    if (isReplayFirstPersonHandsInstalled()) return true;
+    try {
+        return handHookTable().allResolvable;
+    } catch (...) {
+        return false;
+    }
+}
 
 bool hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     return updateReplayFirstPersonHands(enable, static_cast<uint8_t>(owner));

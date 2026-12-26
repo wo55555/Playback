@@ -101,6 +101,23 @@ bool removeSubjectHideHooks() {
 
 } // namespace
 
+bool canHookReplaySubjectHide() noexcept {
+    if (isSubjectHideHooksInstalled()) return true;
+    try {
+        if (ll::memory::resolveIdentifier(static_cast<RenderBasic>(&ActorRenderDispatcher::render)) == nullptr) {
+            return false;
+        }
+        if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
+            if (ll::memory::resolveIdentifier(SubjectHideRenderPosRotHook<>::identifier()) == nullptr) {
+                return false;
+            }
+        }
+        return ll::memory::resolveIdentifier(static_cast<RenderCamera>(&ActorRenderDispatcher::render)) != nullptr;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool isSubjectHideHooksInstalled() noexcept { return gSubjectHideInstalled.load(std::memory_order_acquire); }
 
 bool hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
