@@ -646,12 +646,12 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
         ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive
         && ctx.state.capabilities.supportsCameraRoll && !overlayPassthrough && !ctx.uiMetrics.isTouch()
         && ctx.ui.activeModal == state::editor::EditorModal::None && !ctx.ui.tickInput.open && !popupOpen
-        && !io.WantTextInput && ImGui::IsWindowFocused();
+        && !io.WantTextInput;
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) && sRmbRoll.ownerId != 0 && sRmbRoll.ownerId != videoId) {
         sRmbRoll = {};
     }
     if (rmbRollEligible && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        sRmbRoll = {videoId, false, io.MousePos};
+        sRmbRoll = {videoId, false, io.MouseClickedPos[ImGuiMouseButton_Right]};
     }
     bool wasRollingWithRightMouse = false;
     if (sRmbRoll.ownerId == videoId) {
