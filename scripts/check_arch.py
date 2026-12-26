@@ -2146,6 +2146,20 @@ PLATFORM_MACHINE_DEFINITION = re.compile(
 RETIRED_REFERENCE = re.compile(r'\bplayback[/\\](?:ports|app)[/\\]|\bports\s*::')
 
 
+def _windows_ffmpeg_preload_ok(text: str) -> bool:
+    code = _contract_code(text)
+    preload = re.compile(r'\bpreloadBundledFfmpegDlls\s*\(')
+    if not re.search(r'\bstartEncoderDetection\s*\(', code):
+        return bool(preload.search(code))
+
+    load = r'load\s*\(\s*\)\s*(?:noexcept\s*)?(?:override\s*)?(?:try\s*)?'
+    boundary = re.compile(r'\b(?:enable|startEncoderDetection)\s*\(')
+    if not re.search(rf'\b{load}\{{', boundary.split(code, maxsplit=1)[0]):
+        return False
+    _, body = _render_body(code, load)
+    return bool(preload.search(boundary.split(body, maxsplit=1)[0]))
+
+
 def check_clean_u1() -> list[str]:
     errors: list[str] = []
     base = ROOT / 'src/playback'
@@ -2154,8 +2168,10 @@ def check_clean_u1() -> list[str]:
         if not path.is_file():
             errors.append(f'[mod-entry] missing src/playback/platform/{entry}')
             continue
-        with path.open(encoding='utf-8') as source:
-            count = sum(1 for _ in source)
+        text = path.read_text(encoding='utf-8')
+        count = len(text.splitlines())
+        if entry == 'windows/WindowsModEntry.cpp' and not _windows_ffmpeg_preload_ok(text):
+            errors.append(f'[mod-entry] {entry}: call preloadBundledFfmpegDlls() in load() before enable()/startEncoderDetection()')
         if count >= 300:
             errors.append(f'[mod-entry] {entry}: {count} physical lines; expected fewer than 300')
 

@@ -1257,6 +1257,91 @@ TEST(ReplayCameraControllerTest, UsesPreSampledPreviewAndReportsTimelineWant) {
     playback::keyframe::setPreviewCameraApplied(false);
 }
 
+TEST(ReplayCameraControllerTest, NonSpectatorReleasesOverrideAndResyncsLivePose) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(true);
+
+    auto const timeline = makeConstantPreviewTimeline();
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    playback::keyframe::CameraRenderState const anchor{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 75.0f};
+    LivePose const                              oldLive{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true};
+    auto const activeOut = cam.evaluateFrame(
+        true,
+        false,
+        ReplaySampleTime{20, 1},
+        anchor,
+        {},
+        oldLive,
+        {},
+        {},
+        42,
+        {.isPaused = true}
+    );
+    EXPECT_TRUE(activeOut.applyOverride);
+    EXPECT_TRUE(cam.hasActiveOverride());
+    EXPECT_TRUE(cam.isFollowingRecordedPlayer());
+
+    // Simulate an active roll and paused preview park while following before switching out of Spectator.
+    cam.parkPlayingPreviewAt({15.0f, 80.0f, 25.0f, 40.0f, -10.0f, 18.0f, 65.0f});
+    playback::keyframe::setPreviewCameraApplied(true);
+
+    LivePose const movedLive{55.0f, 64.0f, -40.0f, 125.0f, -15.0f, 72.0f, true};
+    auto const yieldOut = cam.evaluateFrame(
+        true,
+        false,
+        ReplaySampleTime{20, 1},
+        anchor,
+        {},
+        movedLive,
+        {},
+        {},
+        42,
+        {.isPaused = true, .nonSpectator = true}
+    );
+    EXPECT_FALSE(yieldOut.applyOverride);
+    EXPECT_TRUE(yieldOut.clearOverride);
+    EXPECT_TRUE(yieldOut.preserveLiveUserInput);
+    EXPECT_FALSE(cam.hasActiveOverride());
+    EXPECT_FALSE(cam.isFollowingRecordedPlayer());
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FALSE(playback::keyframe::wasPreviewCameraApplied());
+    auto const yieldedPose = cam.freeCamera();
+    EXPECT_NEAR(yieldedPose.x, 55.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.y, 64.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.z, -40.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.yaw, 125.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.pitch, -15.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.fov, 72.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(yieldedPose.roll, 0.0f);
+
+    // Returning to Spectator while paused must not snap back to the stale paused park pose.
+    auto const resumedOut = cam.evaluateFrame(
+        true,
+        false,
+        std::nullopt,
+        std::nullopt,
+        {},
+        movedLive,
+        {},
+        {},
+        std::nullopt,
+        {.isPaused = true, .nonSpectator = false}
+    );
+    EXPECT_FALSE(resumedOut.applyOverride);
+    EXPECT_FALSE(resumedOut.clearOverride);
+    auto const resumedPose = cam.freeCamera();
+    EXPECT_NEAR(resumedPose.x, 55.0f, 1e-3f);
+    EXPECT_NEAR(resumedPose.y, 64.0f, 1e-3f);
+    EXPECT_NEAR(resumedPose.z, -40.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(resumedPose.roll, 0.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
 // --- ReplayEntityRoster tests ---
 
 TEST(ReplayEntityRosterTest, TracksPlayersAndActorsFromSpawnPackets) {
@@ -6191,6 +6276,25 @@ makeCustomThirdPersonAndLookAtTimeline(Replayer const& engine, int& entitySample
     );
 }
 
+struct ScopedPreviewCameraTimeline {
+    std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline;
+
+    explicit ScopedPreviewCameraTimeline(std::shared_ptr<keyframe::CameraTimelineEvaluator> activeTimeline)
+        : timeline(std::move(activeTimeline)) {}
+    ScopedPreviewCameraTimeline(ScopedPreviewCameraTimeline const&)            = delete;
+    ScopedPreviewCameraTimeline& operator=(ScopedPreviewCameraTimeline const&) = delete;
+    ~ScopedPreviewCameraTimeline() { reset(); }
+
+    void reset() {
+        if (!timeline) {
+            return;
+        }
+        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+        keyframe::setPreviewCameraApplied(false);
+        timeline.reset();
+    }
+};
+
 TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDeadlock) {
     ReplaySession session;
     auto&         engine = session.engine;
@@ -6204,6 +6308,7 @@ TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDead
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    ScopedPreviewCameraTimeline previewTimeline(timeline);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     fake::clearTrace(ctx);
     // Each step publishes time before and after advancing, native follow state, and one camera pose.
@@ -6228,8 +6333,7 @@ TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDead
     EXPECT_NEAR(pose->position.x, 0.0f, 1e-3f);
     EXPECT_NEAR(pose->position.y, 75.0f, 1e-3f);
     EXPECT_NEAR(pose->position.z, 0.0f, 1e-3f);
-    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-    keyframe::setPreviewCameraApplied(false);
+    previewTimeline.reset();
     engine.requestStop();
 }
 
@@ -6246,6 +6350,7 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    ScopedPreviewCameraTimeline previewTimeline(timeline);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     driveTick(engine);
     ASSERT_TRUE(fake::activeCameraOverride(ctx));
@@ -6279,8 +6384,7 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     EXPECT_FLOAT_EQ(pose->position.z, -300.0f);
     engine.endExportTimeline();
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
-    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-    keyframe::setPreviewCameraApplied(false);
+    previewTimeline.reset();
     engine.requestStop();
 }
 

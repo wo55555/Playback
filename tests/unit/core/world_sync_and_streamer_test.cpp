@@ -281,6 +281,44 @@ TEST_F(WorldSyncTest, AllowsLiveServerInNonSpectatorModeWithoutDimensionTransiti
     expectMode(true, false);
 }
 
+TEST_F(WorldSyncTest, NonSpectatorAndDimensionTransitionMatrix) {
+    join();
+    ASSERT_EQ(sync.ensureDimension(1), Ensure::Pending);
+    for (bool transition : {true, false}) {
+        if (!transition) sync.resetDimensionTracking();
+        ASSERT_EQ(sync.isDimensionTransitionPending(), transition);
+        for (int gameType : {6, 1, 0, -1}) {
+            for (bool available : {false, true}) {
+                session.gameType        = gameType;
+                session.playerAvailable = available;
+                fake::setSessionState(ctx, session);
+                // A real dimension change needs server ticks even while the player is unavailable.
+                bool const live = available && (gameType == 1 || gameType == 0);
+                for (bool paused : {false, true}) {
+                    for (bool levelPaused : {false, true}) {
+                        for (bool exporting : {false, true}) {
+                            auto mode           = sync.simulationMode();
+                            mode.paused         = paused;
+                            mode.levelPaused    = levelPaused;
+                            mode.exportTimeline = exporting;
+                            sync.setSimulationMode(mode);
+
+                            auto const state = fake::replayState(ctx).simulation;
+                            EXPECT_TRUE(state.joined);
+                            EXPECT_TRUE(state.isolated);
+                            EXPECT_EQ(state.paused, paused);
+                            EXPECT_EQ(state.levelPaused, live ? false : levelPaused);
+                            EXPECT_EQ(state.exportTimeline, exporting);
+                            EXPECT_EQ(state.dimensionTransitionPending, transition);
+                            EXPECT_EQ(state.suppressServerSubTick, !transition && !live);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_F(WorldSyncTest, MapsPackStatusAndRollsBackPartialMount) {
     playback::testing::ScopedTempDir dir;
     auto const                       file = dir.path() / "replay.zip";

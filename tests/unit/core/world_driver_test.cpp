@@ -86,6 +86,7 @@ struct BasicWorldDriverTest : ::testing::Test {
         session.worldReady      = true;
         session.networkReady    = true;
         session.playerAvailable = true;
+        session.gameType        = 6;
         session.levelId         = request->levelId;
         session.worldName       = request->worldName;
         fake::setSessionState(ctx, session);
@@ -264,6 +265,31 @@ TEST_F(WorldDriverTest, DeliversConfigurationSnapshotAndTimelineInOrderAndContro
     ASSERT_TRUE(driver.beginClientTick());
     driver.endClientTick(false);
     EXPECT_FALSE(fake::replayState(ctx).simulation.levelPaused);
+}
+
+TEST_F(WorldDriverTest, NonSpectatorReleasesLevelPauseAndSubTickSuppressionWhilePaused) {
+    join();
+    driver.onPausedChanged(true);
+    driver.endClientTick(true);
+    auto state = fake::replayState(ctx).simulation;
+    EXPECT_TRUE(state.levelPaused);
+    EXPECT_TRUE(state.suppressServerSubTick);
+
+    auto session            = game::client::sessionState(ctx);
+    session.gameType        = 1;
+    session.playerAvailable = true;
+    fake::setSessionState(ctx, session);
+    driver.endClientTick(true);
+    state = fake::replayState(ctx).simulation;
+    EXPECT_FALSE(state.levelPaused);
+    EXPECT_FALSE(state.suppressServerSubTick);
+
+    session.gameType = 6;
+    fake::setSessionState(ctx, session);
+    driver.endClientTick(true);
+    state = fake::replayState(ctx).simulation;
+    EXPECT_TRUE(state.levelPaused);
+    EXPECT_TRUE(state.suppressServerSubTick);
 }
 
 TEST_F(WorldDriverTest, RecorderSlotRequiresAcceptedInventorySelectionAndSurvivesForwardSeek) {
@@ -476,6 +502,92 @@ TEST_F(WorldDriverTest, PersistentUpdatesWaitForTerrainAndFlushOnce) {
     EXPECT_EQ(items.front().slot, format::PersistentItemSlotKind::Offhand);
     EXPECT_EQ(items.front().itemNbt, "tool");
     EXPECT_TRUE(driver.isReplaySettled());
+}
+
+TEST_F(WorldDriverTest, ReapplyBlockOverridesRetriesDeferredWithoutDropping) {
+    join(Mode::Upgrade);
+    auto const dim = game::client::sessionState(ctx).guard.dimensionId;
+    model::BlockOverrideSet overrides;
+    overrides.set({dim, 1, 64, 2, 0u, "minecraft:air", std::nullopt});
+    overrides.set({dim, 33, 64, 2, 0u, "minecraft:stone", std::nullopt});
+    overrides.set({dim + 1, 5, 64, 2, 0u, "minecraft:dirt", std::nullopt});
+    driver.setBlockOverrides(overrides);
+
+    constexpr char primitive[] = "applyPersistentBlockUpdates";
+    auto attempts = [&] { return std::ranges::count(fake::traceSnapshot(ctx), primitive); };
+    auto drops    = [&] {
+        format::ReplayCompatibilityReport report{};
+        driver.mergeCompatibilityStats(report);
+        return report.droppedBlocks;
+    };
+    constexpr char appliedTag[]   = "Applied 2 persistent block override(s)";
+    constexpr char failedPrefix[] = "applyPersistentBlockUpdates:";
+    auto countLogs = [&](std::size_t start, char const* needle) {
+        auto const  logs  = fake::logMessages(ctx);
+        std::size_t count = 0;
+        for (std::size_t i = start; i < logs.size(); ++i) {
+            if (logs[i].find(needle) != std::string::npos) ++count;
+        }
+        return count;
+    };
+    auto const before = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Unavailable, "chunk unloaded");
+    driver.reapplyBlockOverrides();
+    ASSERT_EQ(attempts(), 1);
+    EXPECT_TRUE(fake::tracePersistentBlocks(ctx).empty());
+    EXPECT_EQ(drops(), 0u);
+    EXPECT_EQ(countLogs(before, appliedTag), 0u);
+    EXPECT_EQ(countLogs(before, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), before);
+    EXPECT_FALSE(driver.shouldInterruptCurrentTick());
+
+    // Each drain flushes persistent operations once. Retry the same revision after 30 skipped flushes.
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    }
+    EXPECT_EQ(attempts(), 1);
+    ASSERT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    ASSERT_EQ(attempts(), 2);
+    auto const blocks = fake::tracePersistentBlocks(ctx);
+    ASSERT_EQ(blocks.size(), 2u);
+    EXPECT_EQ(blocks[0].x, 1);
+    EXPECT_EQ(blocks[1].x, 33);
+    EXPECT_EQ(countLogs(before, appliedTag), 1u);
+    EXPECT_EQ(countLogs(before, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), before + 1);
+    for (int i = 0; i < 31; ++i) driver.reapplyBlockOverrides();
+    EXPECT_EQ(attempts(), 2);
+
+    overrides.set({dim, 33, 64, 2, 0u, "minecraft:dirt", std::nullopt});
+    driver.setBlockOverrides(overrides);
+    auto const beforeSecondUnavailable = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Unavailable, "chunk unloaded");
+    driver.reapplyBlockOverrides();
+    ASSERT_EQ(attempts(), 3);
+    EXPECT_EQ(drops(), 0u);
+    EXPECT_EQ(countLogs(beforeSecondUnavailable, appliedTag), 0u);
+    EXPECT_EQ(countLogs(beforeSecondUnavailable, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), beforeSecondUnavailable);
+    auto const beforeForcedOk = fake::logMessages(ctx).size();
+    driver.reapplyBlockOverrides(true);
+    ASSERT_EQ(fake::tracePersistentBlocks(ctx).size(), 4u);
+    EXPECT_EQ(countLogs(beforeForcedOk, appliedTag), 1u);
+    EXPECT_EQ(countLogs(beforeForcedOk, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), beforeForcedOk + 1);
+    driver.reapplyBlockOverrides();
+    EXPECT_EQ(attempts(), 4);
+
+    auto const beforeFailed = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Failed, "block write failed");
+    driver.reapplyBlockOverrides(true);
+    EXPECT_EQ(attempts(), 5);
+    EXPECT_EQ(drops(), 2u); // Only the two entries in the active dimension were submitted.
+    auto const logs = fake::logMessages(ctx);
+    EXPECT_EQ(countLogs(beforeFailed, appliedTag), 0u);
+    EXPECT_EQ(countLogs(beforeFailed, failedPrefix), 1u);
+    EXPECT_EQ(countLogs(before, appliedTag), 2u);
+    ASSERT_EQ(logs.size(), beforeFailed + 1);
+    EXPECT_NE(logs.back().find("applyPersistentBlockUpdates: block write failed"), std::string::npos);
 }
 
 TEST_F(WorldDriverTest, StaleSessionDropsQueuedUpdatesWithoutRetryingInReplacementWorld) {
@@ -1309,6 +1421,45 @@ TEST(PreviewFramePolicyTest, CameraViewRejectsNonFinitePositionsAndAnglesOnEithe
             EXPECT_FALSE(sameCameraView(valid, view));
         }
     }
+}
+
+TEST(PreviewFramePolicyTest, NonSpectatorClearsSamplesAndPassesNativePartial) {
+    PreviewFrameState state{};
+    state.source                   = {.generation = 1, .sessionId = 2, .hasTimeline = true};
+    state.worldPause.frozenPartial = 0.75f;
+    state.cameraPause.frozenPartial = 0.5f;
+    state.camera                   = {.tick = 10, .partial = 0.4f};
+    state.entity                   = {.tick = 10, .partial = 0.6f};
+    state.initialSubject           = {.tick = 0, .partial = 0.2f};
+    state.slowEntity               = true;
+
+    PreviewFrameInputs inputs{};
+    inputs.clock         = {.playheadTick = 10, .appliedTick = 10, .effectiveSpeed = 0.5f};
+    inputs.source        = {.generation = 1, .sessionId = 2, .following = true, .hasTimeline = true};
+    inputs.simPaused     = true;
+    inputs.levelPaused   = true;
+    inputs.previewPaused = true;
+    inputs.nonSpectator  = true;
+
+    auto const out = resolvePreviewFrame(state, inputs, 0.375f);
+    EXPECT_FLOAT_EQ(out.worldPartial, 0.375f);
+    EXPECT_FALSE(out.worldPaused);
+    EXPECT_FALSE(out.cameraPaused);
+    EXPECT_FALSE(out.cameraTime);
+    EXPECT_FALSE(out.entityTime);
+    EXPECT_FALSE(out.followTime);
+    EXPECT_EQ(state.source, inputs.source);
+    EXPECT_FALSE(state.worldPause.frozenPartial);
+    EXPECT_FALSE(state.cameraPause.frozenPartial);
+    EXPECT_EQ(state.camera.tick, -1);
+    EXPECT_EQ(state.entity.tick, -1);
+    EXPECT_EQ(state.initialSubject.tick, -1);
+    EXPECT_FALSE(state.slowEntity);
+
+    auto const nonFinite = resolvePreviewFrame(state, inputs, std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FLOAT_EQ(nonFinite.worldPartial, 0.0f);
+    EXPECT_FALSE(nonFinite.worldPaused);
+    EXPECT_FALSE(nonFinite.cameraPaused);
 }
 
 TEST_F(WorldDriverTest, EnteringPausedOverrideDoesNotInheritNativeDaylightFraction) {

@@ -18,6 +18,30 @@ WINDOWS = Path('src/playback/platform/windows/hooks/CameraRenderHooks.cpp')
 EDITOR = Path('src/playback/state/EditorContext.cpp')
 
 
+class WindowsFfmpegPreload(unittest.TestCase):
+    call = 'preloadBundledFfmpegDlls(mod.getModDir());'
+
+    def check_entry(self, load, enable='exporting::startEncoderDetection();'):
+        text = f'bool load() {{ {load}\n }}\nbool enable() try {{ {enable} }} catch (...) {{}}'
+        return check_arch._windows_ffmpeg_preload_ok(text)
+
+    def test_preload_in_load(self):
+        self.assertTrue(self.check_entry('if (ready) { init(); } ' + self.call))
+
+    def test_missing_preload(self):
+        self.assertFalse(self.check_entry(''))
+        self.assertFalse(self.check_entry('', ''))
+
+    def test_commented_preload(self):
+        self.assertFalse(self.check_entry('// ' + self.call))
+        self.assertFalse(self.check_entry('/* ' + self.call + ' */'))
+
+    def test_late_preload(self):
+        self.assertFalse(self.check_entry('', 'exporting::startEncoderDetection(); ' + self.call))
+        self.assertFalse(self.check_entry('exporting::startEncoderDetection(); ' + self.call))
+        self.assertFalse(self.check_entry('', self.call + ' exporting::startEncoderDetection();'))
+
+
 class RenderClockDiscipline(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -86,7 +110,7 @@ class RenderClockDiscipline(unittest.TestCase):
             (ENTITIES, 'sampler.sample(uid, *entityTime)', 'sampler.sample(uid, *other)'),
             (WINDOWS, 'renderEntityPoses(*samples.entityTime)', 'renderEntityPoses(*samples.cameraTime)'),
             (WINDOWS, 'createReplayEntityRenderScope(targets, time,', 'createReplayEntityRenderScope(targets, other,'),
-            (WINDOWS, 'samples.cameraTime, samples.entityTime,', 'samples.cameraTime, other.entityTime,'),
+            (WINDOWS, 'samples.entityTime,', 'other.entityTime,'),
             (WINDOWS, '*time, {}, entityTime)', '*time, {}, time)'),
         ):
             self.reject(rel, old, new, diagnostic)
