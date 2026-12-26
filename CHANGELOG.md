@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added free-camera roll and step rotation shortcuts: hold `Q`/`E` to roll continuously (`Alt` for fine speed), press `R` to reset roll, drag horizontally with the right mouse button in the viewport to roll (keeping short right-clicks for the entity menu), and press `Numpad 2`/`4`/`6`/`8` (`Alt` for `5°` steps) or `Alt+Arrows`/`Alt+WASD` to step yaw and pitch. Live roll persists across movement and is captured when adding keyframes, resetting on camera reset or when entering first-person follow.
+
+### Changed
+
+- Export settings now enable Hide HUD by default; it can still be turned off under Advanced in the Export modal.
+
+### Fixed
+
+- Fixed Android observer camera roll overrides being dropped when rendering free-camera views.
+- Fixed Android Mouse-to-Touch layout switches shifting Export and editor cards mid-click by deferring layout reflow until pointer activity finishes.
+- Fixed Android placed blocks disappearing during replay when block palette entries use hashed lookups, and skipped individual unresolved block updates instead of dropping the entire batch.
+- Fixed missing player armor and elytra during replay by snapshotting armor slots on Android, synthesizing armor equipment packets from recorded armor inventory updates, and accepting empty `1.26.6x` equipment payloads.
+- Fixed Android actor walk, posture, riding, and sleeping animations during replay, and clamped particle frame timing to prevent catch-up speed bursts.
+- Fixed the native survival HUD (health, hunger, and hotbar) staying hidden on Android during first-person replay follow.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added
