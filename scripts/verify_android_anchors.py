@@ -15,6 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINS = ROOT / "bins"
 # These fields are emitted at the top level of the verifier report.
 LAYOUTS = {"hasAllPacketLayouts", "hasRemapAllPacketLayouts"}
+# New anchor fields mapped to their AnchorReport JSON (section, key) location.
+NEW_ANCHOR_REPORT_FIELDS = {
+    "biomeGetTemperatureVa": ("rvas", "biomeGetTemperature"),
+    "blockSourceGetBiomeVa": ("rvas", "blockSourceGetBiome"),
+    "lrpCameraUnderLiquidOff": ("offsets", "lrpCameraUnderLiquidOff"),
+    "blockSourceGetDimensionIdSlot": ("slots", "blockSourceGetDimensionId"),
+    "blockSourceGetDimensionIdVa": ("rvas", "blockSourceGetDimensionId"),
+    "blockSourceDimensionOff": ("offsets", "blockSourceDimensionOff"),
+    "blockSourceGetLevelSlot": ("slots", "blockSourceGetLevel"),
+    "blockSourceGetLevelVa": ("rvas", "blockSourceGetLevel"),
+    "blockSourceLevelOff": ("offsets", "blockSourceLevelOff"),
+}
 
 
 def version_key(name):
@@ -106,6 +118,28 @@ def find_exe():
     return exe
 
 
+def _valid_anchor_value(section, value):
+    if section == "slots":
+        return type(value) is int and value >= 0
+    return isinstance(value, str) and bool(re.fullmatch(r"0x[0-9a-fA-F]+", value))
+
+
+def missing_new_anchors(data, missing):
+    bad = missing & set(NEW_ANCHOR_REPORT_FIELDS)
+    anchors = data.get("anchors")
+    if isinstance(anchors, dict):
+        present = any(
+            isinstance(anchors.get(section), dict) and key in anchors[section]
+            for section, key in NEW_ANCHOR_REPORT_FIELDS.values()
+        )
+        if present:
+            for field, (section, key) in NEW_ANCHOR_REPORT_FIELDS.items():
+                table = anchors.get(section)
+                if not isinstance(table, dict) or key not in table or not _valid_anchor_value(section, table[key]):
+                    bad.add(field)
+    return sorted(bad)
+
+
 def evaluate(data, version, policy):
     required, boundaries, _ = policy
     failures = []
@@ -126,11 +160,14 @@ def evaluate(data, version, policy):
     if names(data["missingRemapAllGroups"]):
         failures.append("missing remap groups: " + ", ".join(data["missingRemapAllGroups"]))
     resolved, total = data["resolved"], data["total"]
-    names(data["missing"])
+    missing = names(data["missing"])
     if type(total) is not int or type(resolved) is not int or not 0 <= resolved <= total or total <= 0:
         raise ValueError("invalid anchor counts")
-    if len(data["missing"]) != total - resolved:
+    if len(missing) != total - resolved:
         failures.append("missing anchors disagree with counts")
+    bad_new = missing_new_anchors(data, missing)
+    if bad_new:
+        failures.append("missing required anchors: " + ", ".join(bad_new))
     return failures, sorted(bad)
 
 
