@@ -669,6 +669,13 @@
                 "viewport": "最大化 / 还原视口",
                 "uiScale": "缩小 / 放大界面",
                 "uiScaleReset": "重置界面缩放",
+                "freeCamera": "自由视角",
+                "cameraRoll": "向左 / 向右横滚（长按）",
+                "cameraRollFine": "慢速微调横滚",
+                "cameraRollReset": "重置横滚为 0°",
+                "cameraRollDrag": "水平拖动横滚镜头",
+                "cameraRotateNumpad": "偏航 / 俯仰旋转 15°（Alt：5°）",
+                "cameraRotateFallback": "偏航 / 俯仰旋转 15°（便携键盘）",
                 "close": "关闭"
             },
             "timeline": {

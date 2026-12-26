@@ -633,11 +633,51 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
             );
         }
     }
+    struct RmbRollState {
+        ImGuiID ownerId{0};
+        bool    active{false};
+        ImVec2  pressPos{};
+    };
+    static thread_local RmbRollState sRmbRoll{};
+    ImGuiID const                    videoId   = ImGui::GetItemID();
+    ImGuiIO const&                   io        = ImGui::GetIO();
+    bool const                       popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const                       rmbRollEligible =
+        ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive
+        && ctx.state.capabilities.supportsCameraRoll && !overlayPassthrough && !ctx.uiMetrics.isTouch()
+        && ctx.ui.activeModal == state::editor::EditorModal::None && !ctx.ui.tickInput.open && !popupOpen
+        && !io.WantTextInput && ImGui::IsWindowFocused();
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) && sRmbRoll.ownerId != 0 && sRmbRoll.ownerId != videoId) {
+        sRmbRoll = {};
+    }
+    if (rmbRollEligible && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        sRmbRoll = {videoId, false, io.MousePos};
+    }
+    bool wasRollingWithRightMouse = false;
+    if (sRmbRoll.ownerId == videoId) {
+        if (!rmbRollEligible) {
+            sRmbRoll = {};
+        } else if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            float const dragX = io.MousePos.x - sRmbRoll.pressPos.x;
+            float const dragY = io.MousePos.y - sRmbRoll.pressPos.y;
+            if (!sRmbRoll.active && std::abs(dragX) >= 3.0f && std::abs(dragX) >= std::abs(dragY)) {
+                sRmbRoll.active = true;
+            }
+            if (sRmbRoll.active && io.MouseDelta.x != 0.0f) {
+                float const rollDegPerPx = io.KeyAlt ? 0.0625f : 0.25f;
+                ctx.dispatch(state::editor::actions::AdjustFreeCamera{.deltaRoll = io.MouseDelta.x * rollDegPerPx});
+            }
+        } else {
+            wasRollingWithRightMouse = sRmbRoll.active;
+            sRmbRoll                 = {};
+        }
+    }
     // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag or a touch
     // long-press picks whatever entity or block is under the pointer.
-    bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
-                               && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
-                               && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f;
+    ImVec2 const rmbDrag          = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right, 0.0f);
+    bool const   rightClickNoDrag = !wasRollingWithRightMouse && ImGui::IsItemHovered()
+                               && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
+                               && std::abs(rmbDrag.x) < 3.0f && std::abs(rmbDrag.y) < 3.0f;
     bool const longPressedVideo = core::ui::shouldTriggerViewportLongPress(
         ctx.gesture,
         ImGui::IsItemHovered() || ImGui::IsItemActive(),
