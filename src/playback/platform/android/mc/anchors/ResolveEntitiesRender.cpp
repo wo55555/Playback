@@ -7112,6 +7112,365 @@ void resolveBlockSourceDimensionAndLevel(ResolveContext& ctx) {
     }
 }
 
+void resolveBlockSourceGetAndExtraBlock(ResolveContext& ctx) {
+    auto const& img     = ctx.img;
+    auto&       out     = ctx.out;
+    auto const& bsSlots = ctx.getSlots("BlockSource");
+    if (bsSlots.empty()) return;
+
+    struct Cand {
+        int32_t  baseSlot  = -1;
+        uint64_t baseVa    = 0;
+        int32_t  extraSlot = -1;
+        uint64_t extraVa   = 0;
+    };
+    std::vector<Cand> cands;
+    for (size_t s = 0u; s < bsSlots.size(); ++s) {
+        uintptr_t const fn = bsSlots[s];
+        if (!img.isText(fn) || img.isPltStub(fn)) continue;
+        auto const [ins, cnt] = img.getInsns(fn, 9u);
+        if (!ins || cnt != 9u) continue;
+        // cmp w2, #1; b.eq -> vt[extra]; cbnz w2 -> air; vt[base] dispatch; vt[extra] dispatch
+        auto const cmp = decCmpWImm(ins[0], 1u);
+        if (!cmp || *cmp != 2u) continue;
+        if ((ins[1] & 0xFF00001Fu) != 0x54000000u) continue;
+        int64_t const eqOff = signExt((ins[1] >> 5) & 0x7FFFFu, 19);
+        if (eqOff != 5) continue;
+        if (!isCbnzW(ins[2], 2u)) continue;
+        int64_t const nzOff = signExt((ins[2] >> 5) & 0x7FFFFu, 19);
+        if (nzOff < 7) continue;
+
+        auto const lvBase = decLdrXUimm(ins[3]);
+        auto const lfBase = decLdrXUimm(ins[4]);
+        auto const brBase = decBrBlr(ins[5]);
+        auto const lvExt  = decLdrXUimm(ins[6]);
+        auto const lfExt  = decLdrXUimm(ins[7]);
+        auto const brExt  = decBrBlr(ins[8]);
+        if (!lvBase || !lfBase || !brBase || brBase->isBlr) continue;
+        if (!lvExt || !lfExt || !brExt || brExt->isBlr) continue;
+        if (lvBase->rn != 0u || lvBase->off != 0 || lvBase->rt >= 31u) continue;
+        if (lfBase->rn != lvBase->rt || lfBase->off < 0 || (lfBase->off % 8) != 0 || lfBase->rt >= 31u) continue;
+        if (brBase->rn != lfBase->rt) continue;
+        if (lvExt->rn != 0u || lvExt->off != 0 || lvExt->rt >= 31u) continue;
+        if (lfExt->rn != lvExt->rt || lfExt->off < 0 || (lfExt->off % 8) != 0 || lfExt->rt >= 31u) continue;
+        if (brExt->rn != lfExt->rt) continue;
+
+        int32_t const baseSlot  = lfBase->off / 8;
+        int32_t const extraSlot = lfExt->off / 8;
+        if (baseSlot == extraSlot) continue;
+        if (static_cast<size_t>(baseSlot) >= bsSlots.size() || static_cast<size_t>(extraSlot) >= bsSlots.size()) {
+            continue;
+        }
+        uintptr_t const baseVa  = bsSlots[static_cast<size_t>(baseSlot)];
+        uintptr_t const extraVa = bsSlots[static_cast<size_t>(extraSlot)];
+        if (!img.isText(baseVa) || img.isPltStub(baseVa) || !img.isText(extraVa) || img.isPltStub(extraVa)) continue;
+        cands.push_back({baseSlot, static_cast<uint64_t>(baseVa), extraSlot, static_cast<uint64_t>(extraVa)});
+    }
+    if (cands.size() == 1u) {
+        out.blockSourceGetBlockSlot      = cands[0].baseSlot;
+        out.blockSourceGetBlockVa        = cands[0].baseVa;
+        out.blockSourceGetExtraBlockSlot = cands[0].extraSlot;
+        out.blockSourceGetExtraBlockVa   = cands[0].extraVa;
+    } else {
+        out.notes.push_back(
+            "BlockSource::getBlock/getExtraBlock: expected 1 candidate, got " + std::to_string(cands.size())
+        );
+    }
+}
+
+void resolveLevelId(ResolveContext& ctx) {
+    auto const& img      = ctx.img;
+    auto&       out      = ctx.out;
+    auto const& lvSlots  = ctx.getSlots("Level");
+    auto const& slvSlots = ctx.getSlots("ServerLevel");
+    if (lvSlots.size() < 2u) return;
+
+    struct Cand {
+        int32_t  slot = -1;
+        uint64_t fn   = 0;
+        int32_t  off  = -1;
+    };
+    std::vector<Cand> cands;
+    for (size_t s = 0u; s + 1u < lvSlots.size(); ++s) {
+        uintptr_t const fn  = lvSlots[s];
+        uintptr_t const fn1 = lvSlots[s + 1u];
+        if (!img.isText(fn) || img.isPltStub(fn) || !img.isText(fn1) || img.isPltStub(fn1)) continue;
+        if (!slvSlots.empty() && (s >= slvSlots.size() || slvSlots[s] != fn)) continue;
+
+        auto const [ins, cnt]   = img.getInsns(fn, 10u);
+        auto const [ins1, cnt1] = img.getInsns(fn1, 2u);
+        if (!ins || cnt < 8u || !ins1 || cnt1 != 2u) continue;
+
+        // libc++ SSO string copy into sret x8:
+        // ldrb wTag,[x0,#off]; tbnz wTag,#0,long; add xPtr,x0,#off; ... str q0,[x8]; ... ret
+        auto const ldTag = decLdrbUimm(ins[0]);
+        if (!ldTag || ldTag->rn != 0u || ldTag->off <= 0 || ldTag->off > 0x800 || ldTag->rt >= 31u) continue;
+        auto const tbnz = decTbzBit0W(ins[1], fn + 4u, true);
+        if (!tbnz || tbnz->reg != ldTag->rt || tbnz->target <= fn + 4u || tbnz->target >= fn + cnt * 4u) continue;
+        auto const addPtr = decAddXUimm(ins[2]);
+        if (!addPtr || addPtr->rn != 0u || addPtr->imm != ldTag->off || addPtr->rd >= 31u) continue;
+
+        bool sawStrQ = false;
+        bool sawRet  = false;
+        for (size_t i = 3u; i < cnt; ++i) {
+            if (auto const sq = decStrQUimm(ins[i]); sq && sq->rt == 0u && sq->rn == 8u && sq->off == 0) {
+                sawStrQ = true;
+            }
+            if (ins[i] == kInsnRet) {
+                sawRet = true;
+                break;
+            }
+        }
+        if (!sawStrQ || !sawRet) continue;
+
+        // Adjacent slot [s+1] (setLevelId): add x0, x0, #off; (cmp x0, x1 | b <helper>)
+        auto const addDst = decAddXUimm(ins1[0]);
+        if (!addDst || addDst->rd != 0u || addDst->rn != 0u || addDst->imm != ldTag->off) continue;
+        bool const isCmp = (ins1[1] == 0xEB01001Fu);
+        auto const br    = decBBl(ins1[1], fn1 + 4u);
+        bool const isB   = (br && !br->isBl && img.isText(br->target));
+        if (!isCmp && !isB) continue;
+
+        cands.push_back({static_cast<int32_t>(s), static_cast<uint64_t>(fn), ldTag->off});
+    }
+    if (cands.size() == 1u) {
+        out.levelGetLevelIdSlot = cands[0].slot;
+        out.levelGetLevelIdVa   = cands[0].fn;
+        out.levelIdOff          = cands[0].off;
+    } else {
+        out.notes.push_back("Level::getLevelId: expected 1 candidate, got " + std::to_string(cands.size()));
+    }
+}
+
+std::optional<int32_t> decodeBiomeLookupVecOff(RuntimeImage const& img, uintptr_t fn) {
+    if (!img.isText(fn) || img.isPltStub(fn)) return std::nullopt;
+    auto const [ins, cnt] = img.getInsns(fn, 10u);
+    if (!ins || cnt < 8u) return std::nullopt;
+    auto const ld0 = decLdrXUimm(ins[0]);
+    auto const ld1 = decLdrXUimm(ins[1]);
+    if (!ld0 || !ld1 || ld0->rn != 0u || ld1->rn != 0u) return std::nullopt;
+    if (ld0->off < 0x100 || ld1->off != ld0->off + 8 || ld0->rt == ld1->rt) return std::nullopt;
+    bool sawSubs  = false;
+    bool sawAsr3  = false;
+    bool sawAnd16 = false;
+    for (size_t i = 2u; i < cnt; ++i) {
+        uint32_t const w = ins[i];
+        if ((w & 0xFFE00000u) == 0xEB000000u) sawSubs = true;
+        if ((w & 0xFFFFFC00u) == 0x9343FC00u) sawAsr3 = true;
+        if ((w & 0xFFFFFC00u) == 0x12003C00u && ((w >> 5) & 0x1Fu) == 1u) sawAnd16 = true;
+    }
+    if (!sawSubs || !sawAsr3 || !sawAnd16) return std::nullopt;
+    return ld0->off;
+}
+
+int32_t traceX0VcallSlot(uint32_t const* code, size_t blIdx) {
+    uint8_t      tracked = 0u;
+    size_t const stop    = (blIdx > 24u) ? (blIdx - 24u) : 0u;
+    for (size_t k = blIdx; k-- > stop;) {
+        uint32_t const wk = code[k];
+        if (wk == kInsnRet) break;
+        if (auto const mv = decMovXReg(wk); mv && mv->dst == tracked) {
+            tracked = mv->src;
+            continue;
+        }
+        if (tracked == 0u) {
+            if (auto const br = decBrBlr(wk); br && br->isBlr) {
+                size_t const ldStop = (k > 6u) ? (k - 6u) : 0u;
+                for (size_t m = k; m-- > ldStop;) {
+                    if (auto const ld = decLdrXUimm(code[m]);
+                        ld && ld->rt == br->rn && ld->off >= 0 && (ld->off % 8) == 0) {
+                        return ld->off / 8;
+                    }
+                    if (overwritesReg(code[m], br->rn)) break;
+                }
+                return -1;
+            }
+        }
+        if (overwritesReg(wk, tracked)) return -1;
+    }
+    return -1;
+}
+
+bool isLevelBiomeRegistryGetter(ResolveContext const& ctx, int32_t slot) {
+    auto const& img      = ctx.img;
+    auto const& lvSlots  = ctx.getSlots("Level");
+    auto const& slvSlots = ctx.getSlots("ServerLevel");
+    if (slot < 0 || static_cast<size_t>(slot) >= lvSlots.size()) return false;
+    uintptr_t const fn = lvSlots[static_cast<size_t>(slot)];
+    if (!img.isText(fn) || img.isPltStub(fn)) return false;
+    if (!slvSlots.empty() && (static_cast<size_t>(slot) >= slvSlots.size() || slvSlots[static_cast<size_t>(slot)] != fn)) {
+        return false;
+    }
+    auto const [ins, cnt] = img.getInsns(fn, 3u);
+    if (!ins || cnt < 2u) return false;
+    // Form 1 (26.10-26.33): ldr xA,[x0,#imm]; ldr x0,[xA,#0]; ret
+    if (cnt >= 3u && ins[2] == kInsnRet) {
+        auto const l0 = decLdrXUimm(ins[0]);
+        auto const l1 = decLdrXUimm(ins[1]);
+        if (l0 && l1 && l0->rn == 0u && l0->off > 0 && l0->rt < 31u && l1->rt == 0u && l1->rn == l0->rt
+            && l1->off == 0) {
+            return true;
+        }
+    }
+    // Form 2 (26.40-26.66): ldr x0,[x0,#imm]; b <NonOwnerPtr::get>
+    auto const l0 = decLdrXUimm(ins[0]);
+    auto const br = decBBl(ins[1], fn + 4u);
+    return l0 && l0->rt == 0u && l0->rn == 0u && l0->off > 0 && br && !br->isBl && img.isText(br->target);
+}
+
+void resolveBiomeRegistryAnchors(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+    if (out.lrpTickRainVa == 0u || out.blockSourceGetBiomeVa == 0u) return;
+
+    auto const [trSz, trCode, trCnt] = img.getFuncInsns(out.lrpTickRainVa, 64u);
+    (void)trSz;
+    if (!trCode || trCnt == 0u) return;
+    uintptr_t calcRainVa = 0u;
+    for (size_t i = 0u; i < trCnt; ++i) {
+        auto const br = decBBl(trCode[i], out.lrpTickRainVa + i * 4u);
+        if (!br || !br->isBl) continue;
+        uintptr_t const tgt = img.resolveVeneer(br->target);
+        if (img.isText(tgt) && !img.isPltStub(tgt)) {
+            calcRainVa = tgt;
+            break;
+        }
+    }
+    if (calcRainVa == 0u) return;
+
+    auto const directVecOff = decodeBiomeLookupVecOff(img, out.blockSourceGetBiomeVa);
+
+    std::set<std::tuple<int32_t, uint64_t, int32_t>> lookupCands;
+    std::set<int32_t>                                rainOffCands;
+
+    auto scanRainFn = [&](uintptr_t fn) {
+        if (!img.isText(fn) || img.isPltStub(fn)) return;
+        auto const [sz, code, cnt] = img.getFuncInsns(fn, 2048u);
+        (void)sz;
+        if (!code || cnt < 4u) return;
+        for (size_t i = 0u; i < cnt; ++i) {
+            auto const br = decBBl(code[i], fn + i * 4u);
+            if (!br || !br->isBl) continue;
+            if (img.resolveVeneer(br->target) != out.blockSourceGetBiomeVa) continue;
+            size_t const ldEnd = std::min(cnt, i + 4u);
+            for (size_t j = i + 1u; j < ldEnd; ++j) {
+                auto const ld = decLdrbUimm(code[j]);
+                if (!ld || ld->rn != 0u || ld->off < 0x10 || ld->off > 0x200 || ld->rt >= 31u) continue;
+                size_t const cbzEnd = std::min(cnt, j + 5u);
+                bool         sawCbz = false;
+                for (size_t k = j + 1u; k < cbzEnd; ++k) {
+                    if (isCbzW(code[k], ld->rt)) {
+                        sawCbz = true;
+                        break;
+                    }
+                }
+                if (sawCbz) {
+                    rainOffCands.insert(ld->off);
+                    if (directVecOff) {
+                        int32_t const slot = traceX0VcallSlot(code, i);
+                        if (isLevelBiomeRegistryGetter(ctx, slot)) {
+                            lookupCands.emplace(slot, static_cast<uint64_t>(out.blockSourceGetBiomeVa), *directVecOff);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    auto const [crSz, crCode, crCnt] = img.getFuncInsns(calcRainVa, 512u);
+    (void)crSz;
+    if (crCode && crCnt > 0u) {
+        uintptr_t doRainVa = 0u;
+        for (size_t i = 0u; i < crCnt && i < 64u; ++i) {
+            auto const br = decBBl(crCode[i], calcRainVa + i * 4u);
+            if (!br || !br->isBl) continue;
+            uintptr_t const tgt = img.resolveVeneer(br->target);
+            if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                doRainVa = tgt;
+                break;
+            }
+        }
+        if (doRainVa != 0u) scanRainFn(doRainVa);
+        if (rainOffCands.empty() || (directVecOff && lookupCands.empty())) scanRainFn(calcRainVa);
+        if (rainOffCands.empty() || (directVecOff && lookupCands.empty())) {
+            for (size_t i = 0u; i + 2u < crCnt; ++i) {
+                auto const ld = decLdrbUimm(crCode[i]);
+                if (!ld || ld->rn != 0u || ld->off != 0x40 || ld->rt >= 31u) continue;
+                bool sawCbz = false;
+                for (size_t j = i + 1u; j < std::min(crCnt, i + 5u); ++j) {
+                    if (isCbzW(crCode[j], ld->rt)) {
+                        sawCbz = true;
+                        break;
+                    }
+                }
+                if (!sawCbz) continue;
+                for (size_t j = i + 1u; j < std::min(crCnt, i + 16u); ++j) {
+                    auto const br = decBBl(crCode[j], calcRainVa + j * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) scanRainFn(tgt);
+                }
+            }
+        }
+    }
+
+    // Fallback path: prefer direct calls/tail-calls from BlockSource::getBiome over 1-hop
+    // callees (e.g. LevelChunk::getBiome), which can target a separate identical copy of
+    // BiomeRegistry::lookupById (const vs non-const overload).
+    if (!directVecOff && lookupCands.empty()) {
+        auto const [gbSz, gbCode, gbCnt] = img.getFuncInsns(out.blockSourceGetBiomeVa, 96u);
+        (void)gbSz;
+        std::set<std::tuple<int32_t, uint64_t, int32_t>> directCands;
+        std::set<std::tuple<int32_t, uint64_t, int32_t>> indirectCands;
+        std::set<uintptr_t>                              visited;
+        for (size_t i = 0u; gbCode && i < gbCnt; ++i) {
+            auto const br = decBBl(gbCode[i], out.blockSourceGetBiomeVa + i * 4u);
+            if (!br) continue;
+            uintptr_t const inner = img.resolveVeneer(br->target);
+            if (!img.isText(inner) || img.isPltStub(inner) || !visited.insert(inner).second) continue;
+            if (auto const vecOff = decodeBiomeLookupVecOff(img, inner)) {
+                int32_t const slot = traceX0VcallSlot(gbCode, i);
+                if (isLevelBiomeRegistryGetter(ctx, slot)) {
+                    directCands.emplace(slot, static_cast<uint64_t>(inner), *vecOff);
+                }
+                continue;
+            }
+            auto const [inSz, inCode, inCnt] = img.getFuncInsns(inner, 128u);
+            (void)inSz;
+            for (size_t j = 0u; inCode && j < inCnt; ++j) {
+                auto const br2 = decBBl(inCode[j], inner + j * 4u);
+                if (!br2 || !br2->isBl) continue;
+                uintptr_t const tgt    = img.resolveVeneer(br2->target);
+                auto const      vecOff = decodeBiomeLookupVecOff(img, tgt);
+                if (!vecOff) continue;
+                int32_t const slot = traceX0VcallSlot(inCode, j);
+                if (isLevelBiomeRegistryGetter(ctx, slot)) {
+                    indirectCands.emplace(slot, static_cast<uint64_t>(tgt), *vecOff);
+                }
+            }
+        }
+        lookupCands = !directCands.empty() ? std::move(directCands) : std::move(indirectCands);
+    }
+
+    if (lookupCands.size() == 1u) {
+        auto const [slot, lookupVa, vecOff] = *lookupCands.begin();
+        out.levelGetBiomeRegistrySlot       = slot;
+        out.biomeRegistryLookupByIdVa       = lookupVa;
+        out.biomeRegistryVecOff             = vecOff;
+    } else {
+        out.notes.push_back(
+            "BiomeRegistry::lookupById: expected 1 unique (slot,lookup,vecOff) tuple, got "
+            + std::to_string(lookupCands.size())
+        );
+    }
+    if (rainOffCands.size() == 1u) {
+        out.biomeRainOff = *rainOffCands.begin();
+    } else {
+        out.notes.push_back("Biome::mRain: expected 1 candidate, got " + std::to_string(rainOffCands.size()));
+    }
+}
+
 } // namespace
 
 void resolveEntityRenderAnchors(ResolveContext& ctx) {
@@ -7597,6 +7956,9 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
     resolveWeatherBiomeTemperature(ctx);
     resolveLrpCameraUnderLiquid(ctx);
     resolveBlockSourceDimensionAndLevel(ctx);
+    resolveBlockSourceGetAndExtraBlock(ctx);
+    resolveLevelId(ctx);
+    resolveBiomeRegistryAnchors(ctx);
 }
 
 } // namespace playback::platform::android::anchors_detail

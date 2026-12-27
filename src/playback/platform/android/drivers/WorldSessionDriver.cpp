@@ -345,7 +345,10 @@ Status AndroidWorldSessionDriver::prepareReplayLaunchConfig(LaunchConfigPayloads
         payloads.resourcePackStack,
         payloads.enableServerResourcePacks
     );
-    if (!payloads.itemRegistry.empty() || !payloads.resourcePacksInfo.empty()) {
+    if (payloads.enableServerResourcePacks && payloads.resourcePacksInfo.empty() != payloads.resourcePackStack.empty()) {
+        log::warn(mContext, "AndroidWorldSessionDriver: incomplete replay resource pack pair; using original handshake");
+    }
+    if (!payloads.itemRegistry.empty() || !payloads.resourcePacksInfo.empty() || !payloads.resourcePackStack.empty()) {
         log::info(
             mContext,
             "AndroidWorldSessionDriver: staged replay launch config itemRegistry={}B resourcePacksInfo={}B "

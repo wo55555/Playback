@@ -90,34 +90,41 @@ struct CompoundVersionScan {
     return out;
 }
 
-[[nodiscard]] std::optional<int32_t> readRuntimeBlockVersion(
+[[nodiscard]] std::optional<int32_t> readBlockVersion(
+    AndroidGameRuntime& rt, AndroidGameAnchors const& a, void const* block
+) noexcept {
+    try {
+        auto const scan = scanCompoundVersion(game::world::internal::saveCompound(
+            rt, static_cast<uint8_t const*>(block) + a.blockSerializationIdOff
+        ));
+        return scan.valid ? scan.intVersion : std::nullopt;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] std::optional<int32_t> readPaletteBlockVersion(
     AndroidGameRuntime&       rt,
     void*                     clientInstance,
     AndroidGameAnchors const& a
 ) noexcept {
-    if (a.levelBlockPaletteOff < 0 || a.blockSerializationIdOff < 0 || !isValidVtable(a.vtableCompoundTag, a)
-        || (!isCodePtrInImage(a.compoundTagWriteVa, a) && !isCodePtrInImage(a.nbtIoWriteVa, a))
-        || !rt.isPacketCodecReady() || rt.mcDeleteFn() == nullptr || !isValidVtable(a.vtableBinaryStream, a)
-        || !isValidVtable(a.vtableVarIntDataOutput, a) || !isSanePtr(clientInstance)
-        || !isCodePtrInImage(a.ciGetLevelVa, a)) {
+    if (a.levelBlockPaletteOff < 0 || !isSanePtr(clientInstance) || !isCodePtrInImage(a.ciGetLevelVa, a)) {
         return std::nullopt;
     }
     try {
         void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(clientInstance);
         if (!isSanePtr(level)) return std::nullopt;
-        auto const sampleVersion = [](std::string_view nbt) -> std::optional<int32_t> {
-            auto const scan = scanCompoundVersion(nbt);
-            return scan.valid ? scan.intVersion : std::nullopt;
-        };
         try {
-            if (auto version = sampleVersion(game::world::internal::saveBlock(rt, level, 0u))) return version;
+            auto const scan = scanCompoundVersion(game::world::internal::saveBlock(rt, level, 0u));
+            if (scan.valid && scan.intVersion) return scan.intVersion;
         } catch (...) {
             // A malformed sample does not invalidate the rest of the palette.
         }
         if (a.blockPaletteSeqVecOff >= 0) {
             void* const palette = readField<void*>(level, a.levelBlockPaletteOff);
             if (!isSanePtr(palette)) return std::nullopt;
-            auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+            auto const* const entries = readField<void const* const*>(palette, a.blockPaletteSeqVecOff);
+            auto const begin = mc::stripTag(entries);
             auto const end   = mc::stripTag(
                 readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t)))
             );
@@ -126,18 +133,9 @@ struct CompoundVersionScan {
             }
             auto const count = (end - begin) / sizeof(void*);
             if (count > (size_t{1} << 20)) return std::nullopt; // Same sanity limit as saveBlock.
-            auto const* const entries = reinterpret_cast<void const* const*>(begin);
             for (size_t i = 0; i < count; ++i) {
                 if (!isSanePtr(entries[i])) continue;
-                try {
-                    auto const sampleNbt = game::world::internal::saveCompound(
-                        rt,
-                        static_cast<uint8_t const*>(entries[i]) + a.blockSerializationIdOff
-                    );
-                    if (auto version = sampleVersion(sampleNbt)) return version;
-                } catch (...) {
-                    continue;
-                }
+                if (auto version = readBlockVersion(rt, a, entries[i])) return version;
             }
         }
         return std::nullopt;
@@ -339,6 +337,9 @@ bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
     return hasChunkSourceBinding() && hasDimensionProfileBinding() && a.hasPersistentBlockHooks() && hasPersistentNbtHooks(a)
         && isValidVtable(a.vtableBlockSource, a) && isCodePtrInImage(a.ciGetLocalPlayerVa, a)
         && isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a) && isCodePtrInImage(a.tryGetBlockFromNbtVa, a)
+        && isCodePtrInImage(a.blockSourceGetBlockVa, a) && isCodePtrInImage(a.blockSourceGetExtraBlockVa, a)
+        && (isCodePtrInImage(a.compoundTagWriteVa, a) || isCodePtrInImage(a.nbtIoWriteVa, a))
+        && isValidVtable(a.vtableBinaryStream, a) && isValidVtable(a.vtableVarIntDataOutput, a)
         && isCodePtrInImage(a.blockSourceSetBlockVa, a) && isCodePtrInImage(a.blockSourceSetExtraBlockVa, a);
 }
 
@@ -356,6 +357,7 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
         int32_t x, y, z;
     };
     using TryGetBlock       = McTryGetBlockResult (*)(void const*, void*);
+    using GetBlock          = void const* (*)(void const*, BlockPos const*);
     using SetBlock          = bool (*)(void*, BlockPos const*, void const*, int, void*, void const*);
     using SetExtraBlock     = bool (*)(void*, BlockPos const*, void const*, int);
     auto const& a           = mDetourAnchors;
@@ -366,7 +368,13 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     auto const setExtraBlock = reinterpret_cast<SetExtraBlock>(
         resolveInstanceVtableFn(source, a.blockSourceSetExtraBlockSlot, a.blockSourceSetExtraBlockVa, a)
     );
-    if (!setBlock || !setExtraBlock) return {0, 0, 0, batch.entries};
+    auto const getBlock = reinterpret_cast<GetBlock>(
+        resolveInstanceVtableFn(source, a.blockSourceGetBlockSlot, a.blockSourceGetBlockVa, a)
+    );
+    auto const getExtraBlock = reinterpret_cast<GetBlock>(
+        resolveInstanceVtableFn(source, a.blockSourceGetExtraBlockSlot, a.blockSourceGetExtraBlockVa, a)
+    );
+    if (!getBlock || !getExtraBlock || !setBlock || !setExtraBlock) return {0, 0, 0, batch.entries};
 
     void* const chunkSource = resolveDimensionChunkSource(mClientInstance.load(), a, dimension, nullptr, nullptr);
     if (!isSanePtr(chunkSource)) return {0, 0, 0, batch.entries};
@@ -396,9 +404,6 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     static PersistentBlockWarnThrottle setBlockThrottle;
     static PersistentBlockWarnThrottle summaryThrottle;
 
-    // Missing AndroidGameAnchors: blockSourceGetBlock{Slot,Va} and blockSourceGetExtraBlock{Slot,Va}.
-    // Once Wave B adds those anchors, resolve existing Block const* per layer for both exact
-    // version backfill (Par-P1-09) and pre-write idempotent skip (Par-P2-02).
     auto const applyEntry = [&](core::format::PersistentBlockUpdateEntry const& entry) -> ApplyBlockStatus {
         if (entry.layer > 1) {
             ++invalidLayerFailed;
@@ -418,13 +423,19 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             ++nbtDecodeFailed;
             return ApplyBlockStatus::Failed;
         }
+        BlockPos const pos{entry.x, entry.y, entry.z};
+        auto const* existing = (entry.layer == 0 ? getBlock : getExtraBlock)(source, &pos);
+        if (!isSanePtr(existing)) return ApplyBlockStatus::Deferred;
         if (!versionScan.hasVersionKey) {
-            if (!versionLookedUp) {
+            if (!isPacketCodecReady() || !mcDeleteFn()) return ApplyBlockStatus::Deferred;
+            auto version = readBlockVersion(*this, a, existing);
+            if (!version && !versionLookedUp) {
                 versionLookedUp     = true;
-                runtimeBlockVersion = readRuntimeBlockVersion(*this, mClientInstance.load(), a);
+                runtimeBlockVersion = readPaletteBlockVersion(*this, mClientInstance.load(), a);
             }
-            if (!runtimeBlockVersion) return ApplyBlockStatus::Deferred;
-            patchedNbt = patchCompoundVersion(nbtView, versionScan, *runtimeBlockVersion);
+            if (!version) version = runtimeBlockVersion;
+            if (!version) return ApplyBlockStatus::Deferred;
+            patchedNbt = patchCompoundVersion(nbtView, versionScan, *version);
             if (patchedNbt.empty()) return ApplyBlockStatus::Failed;
             nbtView = patchedNbt;
         }
@@ -448,9 +459,8 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             );
             return ApplyBlockStatus::Failed;
         }
-        BlockPos const pos{entry.x, entry.y, entry.z};
-        // Par-P2-02: compare against getBlock/getExtraBlock and return ApplyBlockStatus::Idempotent
-        // when blockSourceGetBlock{Slot,Va} / blockSourceGetExtraBlock{Slot,Va} are resolved.
+        // Both getters and the NBT decoder return canonical palette blocks.
+        if (mc::stripTag(existing) == mc::stripTag(result.block)) return ApplyBlockStatus::Idempotent;
         bool const written = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
                                               : setExtraBlock(source, &pos, result.block, 3);
         if (!written) {

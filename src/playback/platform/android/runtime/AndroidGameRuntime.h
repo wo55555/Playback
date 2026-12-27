@@ -45,6 +45,10 @@ struct Context;
 
 namespace playback::platform::android {
 
+namespace detail {
+struct ScopedMcSharedPtr;
+}
+
 // Player state vectors use eye height; teleport requests and observer samples use feet.
 [[nodiscard]] constexpr float playerFeetToEyeY(float feetY) noexcept { return feetY + core::camera::kPlayerEyeHeight; }
 [[nodiscard]] constexpr float playerEyeToFeetY(float eyeY) noexcept { return eyeY - core::camera::kPlayerEyeHeight; }
@@ -403,27 +407,34 @@ public:
         std::string resourcePackStack,
         bool        enableServerResourcePacks
     ) {
+        std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
         std::lock_guard lock(mReplayLaunchMutex);
+        auto packs = enableServerResourcePacks && !resourcePacksInfo.empty() && !resourcePackStack.empty()
+            ? std::make_shared<ReplayPackSnapshot const>(ReplayPackSnapshot{
+                  mReplayLaunchGeneration + 1, std::move(resourcePacksInfo), std::move(resourcePackStack)
+              })
+            : nullptr;
         ++mReplayLaunchGeneration;
         mReplayLaunchActive              = true;
         mReplayEnableServerResourcePacks = enableServerResourcePacks;
         mReplayStartGameBytes            = std::move(startGame);
         mReplayItemRegistryBytes         = std::move(itemRegistry);
-        mReplayResourcePacksInfoBytes    = std::move(resourcePacksInfo);
-        mReplayResourcePackStackBytes    = std::move(resourcePackStack);
+        mReplayPacks                     = std::move(packs);
+        retiredStack                     = std::move(mPendingReplayStack);
         mHasRecordedItemRegistry.store(!mReplayItemRegistryBytes.empty(), std::memory_order_release);
         mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
     }
 
     void clearReplayLaunchConfig() {
+        std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
         std::lock_guard lock(mReplayLaunchMutex);
         ++mReplayLaunchGeneration;
         mReplayLaunchActive              = false;
         mReplayEnableServerResourcePacks = false;
         mReplayStartGameBytes.clear();
         mReplayItemRegistryBytes.clear();
-        mReplayResourcePacksInfoBytes.clear();
-        mReplayResourcePackStackBytes.clear();
+        mReplayPacks.reset();
+        retiredStack = std::move(mPendingReplayStack);
         mHasRecordedItemRegistry.store(false, std::memory_order_release);
         mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
         mLoggedStartGameAnchorWarning.store(false, std::memory_order_release);
@@ -1218,8 +1229,13 @@ private:
     bool               mReplayEnableServerResourcePacks{false};
     std::string        mReplayStartGameBytes;
     std::string        mReplayItemRegistryBytes;
-    std::string        mReplayResourcePacksInfoBytes;
-    std::string        mReplayResourcePackStackBytes;
+    struct ReplayPackSnapshot {
+        uint64_t    generation;
+        std::string info;
+        std::string stack;
+    };
+    std::shared_ptr<ReplayPackSnapshot const>  mReplayPacks;
+    std::shared_ptr<detail::ScopedMcSharedPtr> mPendingReplayStack;
     std::atomic<bool>  mHasRecordedItemRegistry{false};
     std::atomic<bool>  mLoggedItemRegistrySubWarning{false};
     std::atomic<bool>  mLoggedStartGameAnchorWarning{false};

@@ -233,6 +233,10 @@ struct AndroidGameAnchors {
     int            blockSourceGetLevelSlot{-1};
     std::uintptr_t blockSourceGetLevelVa{0};
     std::ptrdiff_t blockSourceLevelOff{-1};
+    int32_t        blockSourceGetBlockSlot      = -1;
+    uint64_t       blockSourceGetBlockVa        = 0;
+    int32_t        blockSourceGetExtraBlockSlot = -1;
+    uint64_t       blockSourceGetExtraBlockVa   = 0;
     uintptr_t hitResultWeakRefReleaseVa      = 0;
 
     // Persistent block and item NBT extraction
@@ -272,6 +276,9 @@ struct AndroidGameAnchors {
     int       levelGetActiveUsersSlot      = -1;
     uintptr_t levelGetActiveUsersVa        = 0;
     int32_t   levelGameplayUserMgrOff      = -1;
+    int32_t   levelGetLevelIdSlot          = -1;
+    uint64_t  levelGetLevelIdVa            = 0;
+    int32_t   levelIdOff                   = -1;
     uintptr_t itemStackBaseLoadVa          = 0;
     uintptr_t itemStackFromTagVa           = 0;
     uintptr_t itemStackDtorVa              = 0; // D1: caller owns the sret storage.
@@ -370,6 +377,10 @@ struct AndroidGameAnchors {
     int32_t weatherFogLevelOff        = -1;
     std::uintptr_t blockSourceGetBiomeVa{0};
     std::uintptr_t biomeGetTemperatureVa{0};
+    int32_t        levelGetBiomeRegistrySlot = -1;
+    uint64_t       biomeRegistryLookupByIdVa = 0;
+    int32_t        biomeRegistryVecOff       = -1;
+    int32_t        biomeRainOff              = -1;
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes

@@ -101,11 +101,12 @@ bool AndroidGameRuntime::isPauseUiMissingAfterOpen() const noexcept {
 
 namespace {
 bool isBiomeTemperatureHooked() noexcept;
+bool isRainBiomeHooked() noexcept;
 }
 
 bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
     return mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire)
-        && mLrpTickRainHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked();
+        && mLrpTickRainHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked() && isRainBiomeHooked();
 }
 
 void AndroidGameRuntime::setSimPaused(bool paused) {
@@ -512,6 +513,35 @@ void setCameraUnderLiquid(bool underLiquid) noexcept {
     sCameraUnderLiquid.store(underLiquid, std::memory_order_release);
 }
 
+Biome const* findRainCapableBiome(void* level, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(level) || !isRainBiomeHooked()) return nullptr;
+    auto const getRegistry = reinterpret_cast<CiPtrFn>(
+        resolveInstanceVtableFn(level, a.levelGetBiomeRegistrySlot, 0, a)
+    );
+    if (!getRegistry) return nullptr;
+    auto const* registry = getRegistry(level);
+    if (!isSanePtr(registry)) return nullptr;
+    auto const begin = mc::stripTag(readField<uintptr_t>(registry, a.biomeRegistryVecOff));
+    auto const end = mc::stripTag(readField<uintptr_t>(registry, a.biomeRegistryVecOff + sizeof(void*)));
+    if (!isSaneAddr(begin) || !isSaneAddr(end) || end <= begin || (end - begin) % sizeof(void*)) return nullptr;
+    auto const count = (end - begin) / sizeof(void*);
+    if (count > 65536u) return nullptr; // lookupById indexes the vector with a 16-bit ID.
+    using Lookup = Biome const* (*)(void const*, uint16_t);
+    auto const lookup = reinterpret_cast<Lookup>(mc::stripTag(a.biomeRegistryLookupByIdVa));
+    auto const candidate = [&](size_t id) -> Biome const* {
+        if (id >= count) return nullptr;
+        auto const* biome = lookup(registry, static_cast<uint16_t>(id));
+        return isSanePtr(biome) && readField<uint8_t>(biome, a.biomeRainOff) ? biome : nullptr;
+    };
+    // Prefer the vanilla plains and forest IDs; custom registries may leave holes.
+    if (auto* plains = candidate(1)) return plains;
+    if (auto* forest = candidate(4)) return forest;
+    for (size_t i = 0; i < count; ++i) {
+        if (auto* biome = candidate(i)) return biome;
+    }
+    return nullptr;
+}
+
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 using BiomeGetTemperatureFn = float (*)(void const* biome, void const* blockSource, void const* pos);
 
@@ -520,11 +550,27 @@ struct EnvHookState {
     detail::HookHandle biomeGetTemperatureHook{};
     void*              origBiomeGetTemperature{nullptr};
     std::atomic<bool>  biomeGetTemperatureHooked{false};
+    detail::HookHandle rainBiomeHook{};
+    void*              origRainBiome{nullptr};
+    std::atomic<bool>  rainBiomeHooked{false};
 };
 
 EnvHookState& envHookState() noexcept {
     static EnvHookState state;
     return state;
+}
+
+// Older tickRain calls lookupById directly; newer versions pass a BlockPos reference to getBiome.
+template <typename Arg>
+Biome const* rainBiomeDetour(void const* self, Arg arg) {
+    auto orig = reinterpret_cast<decltype(&rainBiomeDetour<Arg>)>(loadOrigPtr(envHookState().origRainBiome));
+    auto const* biome = orig ? orig(self, arg) : nullptr;
+    if (!visuals::isInTickRain()) return biome;
+    auto const* fallback = visuals::rainFallbackBiome();
+    auto& rt = AndroidGameRuntime::instance();
+    if (!fallback || rt.isStopping() || !visuals::isReplayWorldEnvActive() || !isSanePtr(biome)) return biome;
+    auto const off = rt.anchors().biomeRainOff;
+    return off >= 0 && !readField<uint8_t>(biome, off) ? fallback : biome;
 }
 
 float biomeGetTemperatureDetour(void const* biome, void const* blockSource, void const* pos) {
@@ -542,6 +588,14 @@ float biomeGetTemperatureDetour(void const* biome, void const* blockSource, void
 bool isBiomeTemperatureHooked() noexcept {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     return envHookState().biomeGetTemperatureHooked.load(std::memory_order_acquire);
+#else
+    return false;
+#endif
+}
+
+bool isRainBiomeHooked() noexcept {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    return envHookState().rainBiomeHooked.load(std::memory_order_acquire);
 #else
     return false;
 #endif
@@ -636,7 +690,10 @@ void AndroidGameRuntime::onLrpTickRain(void* lrp) {
     if (mode == Mode::Clear || mode == Mode::Overcast || !orig) return;
     if (mode == Mode::Recorded) orig(lrp);
     else {
-        visuals::RainBiomeScope scope{nullptr};
+        bool const forced = mode == Mode::Rain || mode == Mode::Snow || mode == Mode::Thunder;
+        auto const* fallback = forced && game::currentGuard(ctx) == guard
+            ? findRainCapableBiome(mClientLevel.load(std::memory_order_acquire), a) : nullptr;
+        visuals::RainBiomeScope scope{fallback};
         orig(lrp);
     }
     if (!weather || resolve() != weather) return;
@@ -924,6 +981,8 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         resetWorldEnvFrameCaches();
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         auto& envHooks = envHookState();
+        envHooks.rainBiomeHooked.store(false, std::memory_order_release);
+        envHooks.rainBiomeHook.reset();
         envHooks.biomeGetTemperatureHook.reset();
         envHooks.biomeGetTemperatureHooked.store(false, std::memory_order_release);
 #endif
@@ -933,7 +992,7 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
     if (mStopping.load(std::memory_order_acquire)) {
         return false;
     }
-    if (mSolidSkyHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked()) {
+    if (mSolidSkyHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked() && isRainBiomeHooked()) {
         return true;
     }
 
@@ -964,6 +1023,28 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         if (!installed) {
             playback::log::warn(game::activeContext(),
                 "AndroidGameRuntime: Biome::getTemperature hook unavailable; full weather override disabled");
+        }
+    }
+
+    if (!isRainBiomeHooked()) {
+        auto& envHooks = envHookState();
+        auto const& a = anchorsCopy;
+        bool const direct = mc::stripTag(a.blockSourceGetBiomeVa) == mc::stripTag(a.biomeRegistryLookupByIdVa);
+        bool const installed = a.levelGetBiomeRegistrySlot >= 0 && a.levelGetBiomeRegistrySlot < a.levelSlotCount
+            && a.biomeRegistryVecOff >= 0 && a.biomeRainOff >= 0 && isCodePtrInImage(a.biomeRegistryLookupByIdVa, a)
+            && isCodePtrInImage(a.blockSourceGetBiomeVa, a) && installDetour(
+                a.blockSourceGetBiomeVa,
+                a,
+                direct ? hookEntry<&rainBiomeDetour<uint16_t>>() : hookEntry<&rainBiomeDetour<void const*>>(),
+                envHooks.origRainBiome,
+                envHooks.rainBiomeHook,
+                envHooks.rainBiomeHooked,
+                direct ? "BiomeRegistry::lookupById" : "BlockSource::getBiome"
+            );
+        envHooks.rainBiomeHooked.store(installed, std::memory_order_release);
+        if (!installed) {
+            playback::log::warn(game::activeContext(),
+                "AndroidGameRuntime: rain biome hook unavailable; full weather override disabled");
         }
     }
 

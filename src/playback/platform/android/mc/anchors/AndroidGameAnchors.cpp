@@ -189,7 +189,11 @@ bool AndroidGameAnchors::hasPersistentBlockHooks() const noexcept {
         && levelChunkLoadStateOff >= 0 && levelChunkStateLoadedVal != 0 && dimensionHeightRangeOff >= 0
         && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
         && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa
-        && tryGetBlockFromNbtVa && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
+        && blockSerializationIdOff >= 0 && vtableBinaryStream && vtableVarIntDataOutput
+        && (compoundTagWriteVa || nbtIoWriteVa) && tryGetBlockFromNbtVa
+        && blockSourceGetBlockSlot >= 0 && blockSourceGetBlockVa
+        && blockSourceGetExtraBlockSlot >= 0 && blockSourceGetExtraBlockVa
+        && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
         && blockSourceSetExtraBlockSlot >= 0 && blockSourceSetExtraBlockVa;
 }
 

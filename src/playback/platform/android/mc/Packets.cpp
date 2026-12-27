@@ -502,6 +502,48 @@ bool hasLiveRegistryScope(AndroidGameAnchors const& a) noexcept {
     return live;
 }
 
+// The native target ID starts the serialized abilities section after variable-length item and metadata fields.
+// Require a complete AddPlayer suffix so an ID repeated in metadata cannot supply arbitrary flags.
+std::optional<int32_t> addPlayerAbilityGameType(std::string_view payload, int64_t targetId) {
+    using core::protocol::readVarUInt;
+    std::string_view const target{reinterpret_cast<char const*>(&targetId), sizeof(targetId)};
+    constexpr size_t layerBytes = 2 + 2 * sizeof(uint32_t) + 3 * sizeof(float);
+    auto prefix = payload;
+    while (!prefix.empty()) {
+        auto const pos = prefix.rfind(target);
+        if (pos == std::string_view::npos) break;
+        prefix = prefix.substr(0, pos + target.size() - 1); // Repeated zero bytes can overlap the target.
+        auto tail = payload.substr(pos + target.size());
+        if (tail.size() < 3) continue;
+        tail.remove_prefix(2); // Player and command permissions
+        auto const count = readVarUInt(tail).value_or(0);
+        if (!count || count > 6 || count > tail.size() / layerBytes) continue;
+        uint32_t active = 0;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t mask, values;
+            std::memcpy(&mask, tail.data() + 2, sizeof(mask));
+            std::memcpy(&values, tail.data() + 6, sizeof(values));
+            active |= mask & values;
+            tail.remove_prefix(layerBytes);
+        }
+        auto links = readVarUInt(tail);
+        if (!links || *links > tail.size() / 9) continue;
+        while (*links && readVarUInt(tail) && readVarUInt(tail) && tail.size() >= 7) {
+            tail.remove_prefix(7); // Type, immediate, rider initiated, angular velocity
+            --*links;
+        }
+        if (*links || tail.empty() || tail.front() != 0) continue; // No PassengerOfBlockArguments
+        tail.remove_prefix(1);
+        auto const deviceLength = readVarUInt(tail);
+        if (!deviceLength || tail.size() < 4 || *deviceLength != tail.size() - 4) continue;
+        // Float speed settings alone do not imply Adventure. Windows requires an enabled boolean.
+        constexpr uint32_t speedFlags = (1u << 13) | (1u << 14) | (1u << 19);
+        if (!(active & ~speedFlags)) return std::nullopt;
+        return core::protocol::inferGameTypeFromAbilityFlags(active, active);
+    }
+    return std::nullopt;
+}
+
 bool matchesReplayLaunch(std::mutex& dimensionMutex, std::string const& observedLevelId) {
     auto& progress = *game::activeContext().progress;
     std::scoped_lock lock(dimensionMutex, progress.mutex);
@@ -722,6 +764,10 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         int32_t gt;
         std::memcpy(&gt, field, sizeof(gt));
         if (!core::protocol::isExplicitPlayerGameType(gt)) {
+            if (a.packets.addPlayerTargetUniqueIdOff >= 0) {
+                auto const targetId = readField<int64_t>(packetBase, a.packets.addPlayerTargetUniqueIdOff);
+                gt = addPlayerAbilityGameType(payload, targetId).value_or(gt);
+            }
             gt = core::protocol::resolvePlayerGameType(gt, replayDefaultGameType());
             std::memcpy(field, &gt, sizeof(gt));
         }
@@ -1147,6 +1193,67 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                 std::lock_guard lock(mDimensionMutex);
                 mObservedLevelId   = std::move(truncatedLevelId);
                 mObservedWorldName = std::move(truncatedWorldName);
+            }
+
+            // The pack handshake precedes StartGame, so there is no observed replay level ID yet.
+            bool const infoPacket = packetId == core::protocol::PacketIds::ResourcePacksInfo;
+            if (isolating && !mReplayWorldJoined.load(std::memory_order_acquire)
+                && (infoPacket || packetId == core::protocol::PacketIds::ResourcePackStack)) {
+                std::shared_ptr<ReplayPackSnapshot const> packs;
+                std::shared_ptr<ScopedMcSharedPtr> stack;
+                {
+                    std::lock_guard lock(mReplayLaunchMutex);
+                    if (mReplayLaunchActive && mReplayEnableServerResourcePacks && mReplayPacks
+                        && mReplayPacks->generation == mReplayLaunchGeneration) {
+                        packs = mReplayPacks;
+                        stack = std::move(mPendingReplayStack);
+                    }
+                }
+                if (packs && self->origHandleFn && isSanePtr(self->origHandler)) {
+                    ScopedMcSharedPtr info{RawSharedPtr{}};
+                    if (infoPacket) {
+                        // Decode both before advertising any packs. A new info invalidates any previous stack.
+                        stack.reset();
+                        auto decode = [&](uint16_t id, std::string_view bytes, ScopedMcSharedPtr& out) {
+                            out.sp = createNativePacket(id);
+                            return isSanePtr(out.sp.ptr) && readNativePacket(out.sp.ptr, bytes);
+                        };
+                        std::string_view failure;
+                        try {
+                            stack = std::make_shared<ScopedMcSharedPtr>(RawSharedPtr{});
+                            if (!isPacketCodecReady()) failure = "packet codec unavailable";
+                            else if (!decode(packetId, packs->info, info)) failure = "ResourcePacksInfo decode failed";
+                            else if (!decode(core::protocol::PacketIds::ResourcePackStack, packs->stack, *stack))
+                                failure = "ResourcePackStack decode failed";
+                        } catch (...) {
+                            failure = "resource pack pair decode threw";
+                        }
+                        if (!failure.empty()) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: {}; forwarding original pack handshake (generation {})",
+                                failure,
+                                packs->generation
+                            );
+                            stack.reset();
+                        }
+                    }
+                    if (stack) {
+                        bool current;
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            current = mReplayPacks == packs && mReplayIsolationActive.load(std::memory_order_acquire)
+                                && !mReplayWorldJoined.load(std::memory_order_acquire);
+                            if (current && infoPacket) mPendingReplayStack = stack;
+                        }
+                        if (current) {
+                            auto& replacement = infoPacket ? info.sp : stack->sp;
+                            ScopedAtomicPtr injectingGuard(mInjectingPacket, replacement.ptr);
+                            self->origHandleFn(self->origHandler, netId, callback, &replacement);
+                            return;
+                        }
+                    }
+                }
             }
 
             if (isolating && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {

@@ -751,6 +751,26 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
     };
     std::optional<PendingDimensionTeleport> pending;
     auto const bindLevel = [&] {
+        auto const& a = mDetourAnchors;
+        if (a.levelGetLevelIdSlot >= 0 || a.levelGetLevelIdVa || a.levelIdOff >= 0) {
+            // The verified getter copies the inline libc++ string into x8 sret storage.
+            // Borrow the field on the server thread only after validating the live getter.
+            if (a.levelIdOff < 0 || a.levelGetLevelIdSlot < 0 || a.levelGetLevelIdSlot >= a.levelSlotCount
+                || !isCodePtrInImage(a.levelGetLevelIdVa, a)
+                || resolveInstanceVtableFn(serverLevel, a.levelGetLevelIdSlot, 0, a) != mc::stripTag(a.levelGetLevelIdVa))
+                return false;
+            auto const id = viewMcLibcxxString(static_cast<uint8_t const*>(serverLevel) + a.levelIdOff);
+            std::scoped_lock lock(mDimensionMutex, progress.mutex);
+            if (!matchesLaunch() || id.empty() || id != progress.launch.levelId) return false;
+            if (!mServerLevel) {
+                resetObserverPulse();
+                mServerLevel = serverLevel;
+                mServerLevelAtomic.store(serverLevel, std::memory_order_release);
+            }
+            pending.swap(mPendingDimensionTeleport);
+            return true;
+        }
+        // Only profiles without level identity anchors may bind by player identity.
         std::array<uint64_t, 2> uuid{};
         uint64_t runtimeId{};
         {
@@ -766,7 +786,6 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
         }
         // StartGame identifies the client world. Bind its server only when both player lookups agree.
         if ((!uuid[0] && !uuid[1]) || !runtimeId) return false;
-        auto const& a = mDetourAnchors;
         using ByUuid = void* (*)(void*, uint64_t const*);
         using ByRuntimeId = void* (*)(void*, uint64_t, bool);
         auto const byUuid = reinterpret_cast<ByUuid>(
