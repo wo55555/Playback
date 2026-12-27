@@ -758,6 +758,34 @@ struct AndroidGameAnchors {
     int32_t   startGamePayloadOff              = -1;
     int32_t   startGameBlockPropertiesOff      = -1;
     uintptr_t digestServerBlockPropertiesVa    = 0;
+    // Custom block definition registration (Dev-P1-02 / Wave CB-1)
+    int32_t   blockPropertyStride              = -1;
+    int32_t   blockPropertyTagOff              = -1;
+    int32_t   levelInitBlockDefsSlot           = -1;
+    uintptr_t levelInitBlockDefsVa             = 0;
+    int32_t   levelInitFromDefsSlot            = -1;
+    uintptr_t levelInitFromDefsVa              = 0;
+    int32_t   bdgBlockDefsListHeadOff          = -1;
+    int32_t   blockDefNameOff                  = -1;
+    uintptr_t bdgRegisterDataDrivenOneVa       = 0;
+    uintptr_t bdgInitFromDefOneVa              = 0;
+    uintptr_t btrSingletonVa                   = 0;
+    uintptr_t btrForEachBlockTypeVa            = 0;
+    uintptr_t btrLookupByNameVa                = 0;
+    bool      btrLookupReturnsSret             = false;
+    uintptr_t btrFinalizeStorageVa             = 0;
+    uintptr_t blockTypeCreatePermsVa           = 0;
+    int32_t   blockTypeNameOff                 = -1;
+    int32_t   blockTypePermsOff                = -1;
+    uintptr_t levelGetBlockPaletteVa           = 0;
+    int32_t   blockPaletteFromRuntimeIdOff     = -1;
+    uintptr_t blockPaletteInitFromDefsVa       = 0;
+    uintptr_t blockPaletteCacheCompDataVa      = 0;
+    uintptr_t blockCacheCompDataVa             = 0;
+    int32_t   ciGetGeometryGroupSlot           = -1;
+    int32_t   ciGetResourcePackMgrSlot         = -1;
+    int32_t   rpmLoadSlot                      = -1;
+    uintptr_t geometryLoadModelPackSyncVa      = 0;
     uintptr_t itemRegistryPacketWriteVa        = 0;
     uintptr_t itemRegistryPacketBuildVa        = 0;
     uintptr_t itemDataFromRegistryVa           = 0;
@@ -893,6 +921,15 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasRegistryAnchors() const noexcept {
         return startGameBlockPropertiesOff >= 0 && digestServerBlockPropertiesVa != 0
             && cnhHandleItemRegistryPacketVa != 0 && itemRegistryApplyVa != 0;
+    }
+    [[nodiscard]] bool hasCustomBlockRegistrationAnchors() const noexcept {
+        return blockPropertyStride > 0 && blockPropertyTagOff >= 0 && levelInitBlockDefsSlot >= 0
+            && levelInitBlockDefsVa != 0 && levelInitFromDefsSlot >= 0 && levelInitFromDefsVa != 0
+            && bdgBlockDefsListHeadOff >= 0 && blockDefNameOff >= 0 && bdgRegisterDataDrivenOneVa != 0
+            && bdgInitFromDefOneVa != 0 && btrSingletonVa != 0 && btrForEachBlockTypeVa != 0
+            && btrLookupByNameVa != 0 && btrFinalizeStorageVa != 0 && blockTypeCreatePermsVa != 0
+            && blockTypeNameOff >= 0 && blockTypePermsOff >= 0 && levelGetBlockPaletteSlot >= 0
+            && levelGetBlockPaletteVa != 0 && blockPaletteFromRuntimeIdOff >= 0;
     }
     [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
         return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;

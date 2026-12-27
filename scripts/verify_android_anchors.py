@@ -38,6 +38,38 @@ NEW_ANCHOR_REPORT_FIELDS = {
     "biomeRegistryVecOff": ("offsets", "biomeRegistryVecOff"),
     "biomeRainOff": ("offsets", "biomeRainOff"),
 }
+CUSTOM_BLOCK_CORE_FIELDS = {
+    "blockPropertyStride": ("offsets", "blockPropertyStride"),
+    "blockPropertyTagOff": ("offsets", "blockPropertyTagOff"),
+    "levelInitBlockDefsSlot": ("slots", "levelInitBlockDefsSlot"),
+    "levelInitBlockDefsVa": ("rvas", "levelInitBlockDefs"),
+    "levelInitFromDefsSlot": ("slots", "levelInitFromDefsSlot"),
+    "levelInitFromDefsVa": ("rvas", "levelInitFromDefs"),
+    "bdgBlockDefsListHeadOff": ("offsets", "bdgBlockDefsListHeadOff"),
+    "blockDefNameOff": ("offsets", "blockDefNameOff"),
+    "bdgRegisterDataDrivenOneVa": ("rvas", "bdgRegisterDataDrivenOne"),
+    "bdgInitFromDefOneVa": ("rvas", "bdgInitFromDefOne"),
+    "btrSingletonVa": ("rvas", "btrSingleton"),
+    "btrForEachBlockTypeVa": ("rvas", "btrForEachBlockType"),
+    "btrLookupByNameVa": ("rvas", "btrLookupByName"),
+    "btrLookupReturnsSret": ("top", "btrLookupReturnsSret"),
+    "btrFinalizeStorageVa": ("rvas", "btrFinalizeStorage"),
+    "blockTypeCreatePermsVa": ("rvas", "blockTypeCreatePerms"),
+    "blockTypeNameOff": ("offsets", "blockTypeNameOff"),
+    "blockTypePermsOff": ("offsets", "blockTypePermsOff"),
+    "levelGetBlockPaletteSlot": ("slots", "levelGetBlockPaletteSlot"),
+    "levelGetBlockPaletteVa": ("rvas", "levelGetBlockPalette"),
+    "blockPaletteFromRuntimeIdOff": ("offsets", "blockPaletteFromRuntimeIdOff"),
+}
+CUSTOM_BLOCK_OPTIONAL_FIELDS = {
+    "blockPaletteInitFromDefsVa": ("rvas", "blockPaletteInitFromDefs"),
+    "blockPaletteCacheCompDataVa": ("rvas", "blockPaletteCacheCompData"),
+    "blockCacheCompDataVa": ("rvas", "blockCacheCompData"),
+    "ciGetGeometryGroupSlot": ("slots", "ciGetGeometryGroupSlot"),
+    "ciGetResourcePackMgrSlot": ("slots", "ciGetResourcePackMgrSlot"),
+    "rpmLoadSlot": ("slots", "rpmLoadSlot"),
+    "geometryLoadModelPackSyncVa": ("rvas", "geometryLoadModelPackSync"),
+}
 
 
 def version_key(name):
@@ -130,6 +162,8 @@ def find_exe():
 
 
 def _valid_anchor_value(section, value):
+    if section == "top":
+        return type(value) is bool
     if section == "slots":
         return type(value) is int and value >= 0
     if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
@@ -137,20 +171,29 @@ def _valid_anchor_value(section, value):
     return section != "rvas" or int(value, 16) != 0
 
 
-def missing_new_anchors(data, missing, strict=False):
-    bad = missing & set(NEW_ANCHOR_REPORT_FIELDS)
+def _missing_fields(data, missing, field_map, strict=False):
+    bad = missing & set(field_map)
     anchors = data.get("anchors")
     if not isinstance(anchors, dict):
         anchors = {}
     if strict or any(
-        isinstance(anchors.get(section), dict) and key in anchors[section]
-        for section, key in NEW_ANCHOR_REPORT_FIELDS.values()
+        (key in anchors if section == "top" else isinstance(anchors.get(section), dict) and key in anchors[section])
+        for section, key in field_map.values()
     ):
-        for field, (section, key) in NEW_ANCHOR_REPORT_FIELDS.items():
-            table = anchors.get(section)
+        for field, (section, key) in field_map.items():
+            table = anchors if section == "top" else anchors.get(section)
             if not isinstance(table, dict) or not _valid_anchor_value(section, table.get(key)):
                 bad.add(field)
     return sorted(bad)
+
+
+def missing_new_anchors(data, missing, strict=False):
+    required_map = {**NEW_ANCHOR_REPORT_FIELDS, **CUSTOM_BLOCK_CORE_FIELDS}
+    return _missing_fields(data, missing, required_map, strict)
+
+
+def missing_optional_anchors(data, missing):
+    return _missing_fields(data, missing, CUSTOM_BLOCK_OPTIONAL_FIELDS, strict=True)
 
 
 def evaluate(data, version, policy, strict=False):
@@ -181,7 +224,8 @@ def evaluate(data, version, policy, strict=False):
     bad_new = missing_new_anchors(data, missing, strict)
     if bad_new:
         failures.append("missing required anchors: " + ", ".join(bad_new))
-    return failures, sorted(bad), bad_new
+    opt_missing = missing_optional_anchors(data, missing) if strict or isinstance(data.get("anchors"), dict) else []
+    return failures, sorted(bad), bad_new, opt_missing
 
 
 def verify(exe, binary, policy, strict=False):
@@ -199,9 +243,9 @@ def verify(exe, binary, policy, strict=False):
         data = load_json_strict(result.stdout.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
-        failures, bad, bad_new = evaluate(data, version_key(version), policy, strict)
+        failures, bad, bad_new, opt_missing = evaluate(data, version_key(version), policy, strict)
         row.update(summary=data, errors=len(data["errors"]), missing_required=len(bad) + len(bad_new),
-                   false_required_preds=bad)
+                   false_required_preds=bad, optional_missing=opt_missing)
         row["failures"].extend(failures)
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
         row["failures"].append(f"invalid verifier result: {exc}")
@@ -270,6 +314,8 @@ def main():
         req_fail = row.get("missing_required", "-")
         false = len(data["falsePredicates"]) if data else "-"
         print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {req_fail:7} | {false:13} | {row['status']}")
+        if row.get("optional_missing"):
+            print(f"  optional_missing ({row['version']}): {', '.join(row['optional_missing'])}")
         report["failures"].extend(f"{row['version']}: {msg}" for msg in row["failures"])
     print("Note: Resolved/Total counts mutually-exclusive version-specific/inlined anchors; Status == PASS and ReqFail == 0 is the gate.")
     for failure in report["failures"]:

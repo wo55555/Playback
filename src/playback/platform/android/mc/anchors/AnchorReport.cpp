@@ -698,6 +698,20 @@ namespace {
     X(renderChunkCoordinatorSetDirtyVa)                                                                                \
     X(levelGetBlockDefinitionsVa)                                                                                      \
     X(digestServerBlockPropertiesVa)                                                                                   \
+    X(levelInitBlockDefsVa)                                                                                            \
+    X(levelInitFromDefsVa)                                                                                             \
+    X(bdgRegisterDataDrivenOneVa)                                                                                      \
+    X(bdgInitFromDefOneVa)                                                                                             \
+    X(btrSingletonVa)                                                                                                  \
+    X(btrForEachBlockTypeVa)                                                                                           \
+    X(btrLookupByNameVa)                                                                                               \
+    X(btrFinalizeStorageVa)                                                                                            \
+    X(blockTypeCreatePermsVa)                                                                                          \
+    X(levelGetBlockPaletteVa)                                                                                          \
+    X(blockPaletteInitFromDefsVa)                                                                                      \
+    X(blockPaletteCacheCompDataVa)                                                                                     \
+    X(blockCacheCompDataVa)                                                                                            \
+    X(geometryLoadModelPackSyncVa)                                                                                     \
     X(itemRegistryPacketWriteVa)                                                                                       \
     X(itemRegistryPacketBuildVa)                                                                                       \
     X(itemDataFromRegistryVa)                                                                                          \
@@ -767,6 +781,11 @@ namespace {
 
 #define PLAYBACK_WORLD_FULL_SLOTS(X)                                                                                   \
     X(levelGetBlockPaletteSlot)                                                                                        \
+    X(levelInitBlockDefsSlot)                                                                                          \
+    X(levelInitFromDefsSlot)                                                                                           \
+    X(ciGetGeometryGroupSlot)                                                                                          \
+    X(ciGetResourcePackMgrSlot)                                                                                        \
+    X(rpmLoadSlot)                                                                                                     \
     X(compoundTagWriteSlot)                                                                                            \
     X(inventoryGetItemSlot)                                                                                            \
     X(inventorySetItemSlot)                                                                                            \
@@ -787,6 +806,13 @@ namespace {
     X(levelBlockDefinitionsOff)                                                                                        \
     X(startGamePayloadOff)                                                                                             \
     X(startGameBlockPropertiesOff)                                                                                     \
+    X(blockPropertyStride)                                                                                             \
+    X(blockPropertyTagOff)                                                                                             \
+    X(bdgBlockDefsListHeadOff)                                                                                         \
+    X(blockDefNameOff)                                                                                                 \
+    X(blockTypeNameOff)                                                                                                \
+    X(blockTypePermsOff)                                                                                               \
+    X(blockPaletteFromRuntimeIdOff)                                                                                    \
     X(itemRegistryPacketItemsOff)                                                                                      \
     X(dimensionManagerDefGroupOff)                                                                                     \
     X(cnhDimensionDefGroupOff)                                                                                         \
@@ -830,6 +856,7 @@ namespace {
     X(hasChunkDirtyAnchors)                                                                                            \
     X(hasSubChunkRequestAnchors)                                                                                       \
     X(hasRegistryAnchors)                                                                                              \
+    X(hasCustomBlockRegistrationAnchors)                                                                               \
     X(hasDimensionProfileAnchors)                                                                                      \
     X(hasChunkSerializationAnchors)                                                                                    \
     X(hasDimensionManagerAnchors)                                                                                      \
@@ -996,6 +1023,7 @@ std::string AndroidGameAnchors::toJson() const {
        << ",\n";
     os << "  \"playerStartUsingItemHasSource\": " << (playerStartUsingItemHasSource ? "true" : "false") << ",\n";
     os << "  \"suppliesGateSkipIfNonZero\": " << (suppliesGateSkipIfNonZero ? "true" : "false") << ",\n";
+    os << "  \"btrLookupReturnsSret\": " << (btrLookupReturnsSret ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
