@@ -7,6 +7,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/exporting/ExportActivity.h"
@@ -383,6 +384,8 @@ struct SavedComponent {
     }
 };
 
+Vec3Data nativePosition(core::replay::EntityRenderPosition pos) { return {pos.x, pos.y, pos.z}; }
+
 struct ActorMotion {
     SavedComponent<StateVectorData>          state;
     SavedComponent<Vec3Data>                 renderPosition;
@@ -415,54 +418,74 @@ struct ActorMotion {
         return valid;
     }
 
-    void pin(
-        Vec3Data pos,
-        Vec3Data previous,
-        Vec2Data rot,
-        float    headYaw,
-        float    bodyYaw,
-        bool     snap    = false,
-        bool     skipPos = false
-    ) const {
-        if (!skipPos) {
-            *state.address = {pos, previous, {pos.x - previous.x, pos.y - previous.y, pos.z - previous.z}};
+    core::replay::ActorPoseSnapshot snapshot() const {
+        auto const& pos   = state.value.pos;
+        auto const& delta = state.value.posDelta;
+        return {{pos.x, pos.y, pos.z}, {delta.x, delta.y, delta.z}, {rotation.value.pitch, rotation.value.yaw},
+                head.value.cur, body.value.cur};
+    }
+
+    void applyPose(core::replay::ActorPoseWrite const& plan) const {
+        if (plan.writePos) {
+            auto const pos = nativePosition(plan.pos);
+            *state.address = {pos, nativePosition(plan.posPrev), nativePosition(plan.posDelta)};
             if (renderPosition.address) *renderPosition.address = pos;
         }
-        *rotation.address = {
-            rot.x,
-            rot.y,
-            snap ? rot.x : rotation.value.pitch,
-            snap ? rot.y : rotation.value.yaw,
-        };
-        if (renderRotation.address) *renderRotation.address = rot;
-        if (head.address) *head.address = {headYaw, snap ? headYaw : head.value.cur};
-        if (body.address) *body.address = {bodyYaw, snap ? bodyYaw : body.value.cur};
+        *rotation.address = {plan.rot.pitch, plan.rot.yaw, plan.rotPrev.pitch, plan.rotPrev.yaw};
+        if (renderRotation.address) *renderRotation.address = {plan.rot.pitch, plan.rot.yaw};
+        if (head.address) *head.address = {plan.head, plan.headO};
+        if (body.address) *body.address = {plan.body, plan.bodyO};
     }
 
-    void pinRenderPose(Vec3Data pos, Vec2Data rot, float headYaw, float bodyYaw) const {
-        // The sampled pose already includes the frame fraction. Keep the tick velocity for animation queries.
-        *state.address = {pos, pos, state.value.posDelta};
-        if (renderPosition.address) *renderPosition.address = pos;
-        *rotation.address = {rot.x, rot.y, rot.x, rot.y};
-        if (renderRotation.address) *renderRotation.address = rot;
-        if (head.address) *head.address = {headYaw, headYaw};
-        if (body.address) *body.address = {bodyYaw, bodyYaw};
+    void applyInterp(core::replay::InterpWrite const& plan) const {
+        auto* m = movement.address;
+        if (!m) return;
+        if (plan.writePos) {
+            *m = {};
+            m->pos = nativePosition(plan.pos);
+        }
+        m->rot     = {plan.rot.pitch, plan.rot.yaw};
+        m->headYaw = plan.headYaw;
+        if (plan.clearPosSteps) m->posSteps = 0;
+        if (plan.clearRotAndHeadSteps) m->rotSteps = m->headYawSteps = 0;
+        if (plan.clearActive) m->isActive = 0;
     }
 
-    void freezeRender() const {
-        pinRenderPose(state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur);
+    void applyRenderPose(core::replay::RenderPoseWritePlan const& plan) const {
+        applyPose(plan);
+        applyInterp(plan.interp);
     }
 
-    void freeze() const {
-        freezeRender();
-        state.address->posDelta = {};
+    void applyRenderFreeze(core::replay::RenderFreezeWritePlan const& plan) const {
+        applyPose(plan);
+        if (auto* m = movement.address; m && plan.clearInterpStepsOnly) {
+            m->posSteps = m->rotSteps = m->headYawSteps = 0;
+            m->isActive = 0;
+        }
     }
 
-    void stop(AndroidGameAnchors const& a, MovementInterpolatorData target) const {
+    void stopInterpolator(AndroidGameAnchors const& a) const {
         if (!movement.address) return;
         if (isCodePtrInImage(a.movementInterpolatorStopVa, a))
             reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(movement.address);
-        *movement.address = target;
+    }
+
+    void applyTickMove(AndroidGameAnchors const& a, core::replay::TickMoveWritePlan const& plan) const {
+        applyPose(plan);
+        if (plan.interp.clearActive) stopInterpolator(a);
+        applyInterp(plan.interp);
+    }
+
+    void applyReset(AndroidGameAnchors const& a, core::replay::ResetWritePlan const& plan) const {
+        applyPose(plan.render);
+        if (plan.zeroPosDelta) state.address->posDelta = {};
+        stopInterpolator(a);
+        applyInterp({true, true, plan.interpPos, plan.interpRot, plan.interpHeadYaw, true, true});
+    }
+
+    void applyWalkAnim(core::replay::WalkAnimWritePlan const& plan) const {
+        if (auto* anim = walkAnim.address)
+            core::replay::applyWalkAnimPlan(anim->walkAnimSpeedO, anim->walkAnimSpeed, anim->walkAnimPos, plan);
     }
 
     void restore() const {
@@ -694,27 +717,13 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         if (!motion.capture(addr, t)) return true;
         mSaved->actors.push_back(motion);
         // Render-only writes must not trigger simulation callbacks.
-        if (pose) {
-            Vec3Data const pos{pose->position.x, pose->position.y, pose->position.z};
-            Vec2Data const rot{pose->pitch, pose->yaw};
-            motion.pinRenderPose(pos, rot, pose->headYaw, pose->bodyYaw);
-            if (motion.movement.address) *motion.movement.address = {pos, rot, pose->headYaw, 0, 0, 0, 0, {}};
-        } else if (paused) {
-            motion.freezeRender();
-            if (auto* m = motion.movement.address) {
-                m->posSteps = m->rotSteps = m->headYawSteps = 0;
-                m->isActive = 0;
-            }
-        }
-        if (auto* anim = motion.walkAnim.address) {
-            if (walk) {
-                anim->walkAnimSpeedO = walk->speed;
-                anim->walkAnimSpeed  = walk->speed;
-                anim->walkAnimPos    = walk->pos;
-            } else if (paused) {
-                anim->walkAnimSpeedO = motion.walkAnim.value.walkAnimSpeed;
-            }
-        }
+        auto const snap = motion.snapshot();
+        if (pose) motion.applyRenderPose(core::replay::makeRenderPosePlan(true, *pose, snap.posDelta));
+        else if (paused) motion.applyRenderFreeze(core::replay::makeRenderFreezePlan(snap));
+        auto const plan = core::replay::makeWalkAnimPlan(
+            pose.has_value(), walk, motion.walkAnim.value.walkAnimSpeed, paused
+        );
+        if (plan) motion.applyWalkAnim(*plan);
         return true;
     };
     visitActorTransforms(clientLevel(ci, a), a, rt.mcDeleteFn(), rt.readLocalDimensionId(), visit);
@@ -793,7 +802,8 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     Vec2Data const rot{sample.pitch, sample.yaw};
     ActorMotion motion;
     if (!motion.capture(mc::stripTag(actor), t)) return false;
-    auto const previous = motion.state.value.pos;
+    auto const prevSnap = motion.snapshot();
+    auto const previous = prevSnap.pos;
     if (!validMotion(Vec3Data{pos.x - previous.x, pos.y - previous.y, pos.z - previous.z})) return false;
     bool const riding   = mc::isActorRiding(actor, a);
     bool const sleeping = mc::isActorSleeping(actor, a);
@@ -804,15 +814,11 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     }
     if (isCodePtrInImage(a.actorSetRotVa, a))
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
-    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw, !skipPos, skipPos);
-    if (!skipPos) {
-        motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
-    } else if (auto* m = motion.movement.address) {
-        m->rot          = rot;
-        m->headYaw      = sample.headYaw;
-        m->rotSteps     = 0;
-        m->headYawSteps = 0;
-    }
+    using core::replay::RotationPrevPolicy;
+    motion.applyTickMove(a, core::replay::makeTickMovePlan(
+        !skipPos, {pos.x, pos.y, pos.z}, previous, {rot.x, rot.y}, sample.headYaw, sample.bodyYaw, prevSnap,
+        skipPos ? RotationPrevPolicy::KeepPrevious : RotationPrevPolicy::SnapToCurrent
+    ));
     setOnGroundFlag(actorContext(actor), sample.onGround);
     return true;
 }
@@ -830,8 +836,7 @@ bool AndroidGameRuntime::resetEntityInterpolationOnGameThread(uint64_t runtimeId
     if (!liveTransform(actor, a, readLocalDimensionId(), t)) return false;
     ActorMotion motion;
     if (!motion.capture(mc::stripTag(actor), t)) return false;
-    motion.freeze();
-    motion.stop(a, {t.state->pos, {t.rotation->pitch, t.rotation->yaw}, motion.movement.value.headYaw, 0, 0, 0, 0, {}});
+    motion.applyReset(a, core::replay::makeResetPlan(motion.snapshot(), motion.movement.value.headYaw));
     return true;
 }
 

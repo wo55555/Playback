@@ -3,6 +3,7 @@
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/world/actor/player/LayeredAbilities.h"
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
@@ -172,32 +173,41 @@ void pinMotion(
     bool          riding
 ) {
     auto& context = actor.getEntityContext();
-    actor.setYHeadRotations(head, head);
+    // Snapping all rotations requires no reads from the previous components.
+    core::replay::ActorPoseSnapshot const prevSnap{};
+    auto const plan = core::replay::makeTickMovePlan(
+        !riding, {pos.x, pos.y, pos.z}, {prev.x, prev.y, prev.z}, {rot.x, rot.y}, head, body, prevSnap,
+        core::replay::RotationPrevPolicy::SnapToCurrent
+    );
+    auto const position = [](core::replay::EntityRenderPosition p) { return ::Vec3{p.x, p.y, p.z}; };
+    Vec2 const rotationValue{plan.rot.pitch, plan.rot.yaw};
+    actor.setYHeadRotations(plan.head, plan.headO);
     if (auto yaw = context.tryGetComponent<MobBodyRotationComponent>()) {
-        yaw->mYBodyRot  = body;
-        yaw->mYBodyRotO = body;
+        yaw->mYBodyRot  = plan.body;
+        yaw->mYBodyRotO = plan.bodyO;
     }
-    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rot;
-    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rot;
-    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rot;
+    actor.mBuiltInComponents->mActorRotationComponent->mRot = rotationValue;
+    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = Vec2{plan.rotPrev.pitch, plan.rotPrev.yaw};
+    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rotationValue;
     // The vehicle owns the passenger's position, including the seat offset.
-    if (!riding) {
+    if (plan.writePos) {
         auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
-        state.mPos      = pos;
-        state.mPosPrev  = prev;
-        state.mPosDelta = pos - prev;
-        if (auto position = context.tryGetComponent<RenderPositionComponent>()) position->mValue = pos;
-        visuals::syncReplayEntityBoundingBox(actor, {pos.x, pos.y, pos.z});
+        state.mPos      = position(plan.pos);
+        state.mPosPrev  = position(plan.posPrev);
+        state.mPosDelta = position(plan.posDelta);
+        if (auto render = context.tryGetComponent<RenderPositionComponent>()) render->mValue = position(plan.pos);
     }
+    if (plan.syncAabb) visuals::syncReplayEntityBoundingBox(actor, {plan.pos.x, plan.pos.y, plan.pos.z});
     if (auto interp = context.tryGetComponent<MovementInterpolatorComponent>()) {
-        if (!riding) {
-            *interp->mPos          = pos;
-            interp->mPositionSteps = 0;
+        auto const& write = plan.interp;
+        if (write.writePos) *interp->mPos = position(write.pos);
+        if (write.clearPosSteps) interp->mPositionSteps = 0;
+        *interp->mRot    = Vec2{write.rot.pitch, write.rot.yaw};
+        interp->mHeadYaw = write.headYaw;
+        if (write.clearRotAndHeadSteps) {
+            interp->mRotationSteps = 0;
+            interp->mHeadYawSteps  = 0;
         }
-        *interp->mRot          = rot;
-        interp->mHeadYaw       = head;
-        interp->mRotationSteps = 0;
-        interp->mHeadYawSteps  = 0;
     }
 }
 

@@ -1,5 +1,7 @@
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
+#include "playback/core/replay/ActorPoseWritePlan.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
@@ -427,21 +429,6 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                 target.actor->mUpdateBonesAndEffects = true;
                 target.actor->mUpdateEffects         = true;
             }
-            if (auto const sampledWalk = poseHistory.sampleWalkAnimation(target.key, sample)) {
-                if (auto* walkAnim = game::compat::walkAnimationComponent(*target.actor)) {
-                    state->walkAnimations.emplace_back(
-                        ScopedReplayEntityPose::State::WalkAnimationState{
-                            walkAnim,
-                            static_cast<float>(walkAnim->mWalkAnimSpeedO),
-                            static_cast<float>(walkAnim->mWalkAnimSpeed),
-                            static_cast<float>(walkAnim->mWalkAnimPos),
-                        }
-                    );
-                    walkAnim->mWalkAnimSpeedO = sampledWalk->speed;
-                    walkAnim->mWalkAnimSpeed  = sampledWalk->speed;
-                    walkAnim->mWalkAnimPos    = sampledWalk->pos;
-                }
-            }
 
             if (game::compat::isActorRiding(*target.actor)) ridingTargets.push_back(&target);
             else nonRidingTargets.push_back(&target);
@@ -466,7 +453,7 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                     sampledOpt = sampler.sample(target.actor->getOrCreateUniqueID().rawID, sample);
                 }
                 if (!sampledOpt) return false;
-                auto const& sampled = *sampledOpt;
+                auto sampled = *sampledOpt;
 
                 auto& context              = target.actor->getEntityContext();
                 auto* renderPosition       = context.tryGetComponent<RenderPositionComponent>().as_ptr();
@@ -478,6 +465,23 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                 auto* headRotation         = context.tryGetComponent<ActorHeadRotationComponent>().as_ptr();
                 auto* bodyRotation         = context.tryGetComponent<MobBodyRotationComponent>().as_ptr();
                 if (!stateVector || !renderPosition || !actorRotation) return false;
+
+                auto const walk = poseHistory.sampleWalkAnimation(target.key, sample);
+                if (auto const anim = core::replay::makeWalkAnimPlan(
+                        core::replay::EntityRenderPoseStore::isFinitePose(sampled), walk, 0.0f, false
+                    )) {
+                    if (auto* component = game::compat::walkAnimationComponent(*target.actor)) {
+                        state->walkAnimations.emplace_back(ScopedReplayEntityPose::State::WalkAnimationState{
+                            component,
+                            static_cast<float>(component->mWalkAnimSpeedO),
+                            static_cast<float>(component->mWalkAnimSpeed),
+                            static_cast<float>(component->mWalkAnimPos),
+                        });
+                        core::replay::applyWalkAnimPlan(
+                            component->mWalkAnimSpeedO, component->mWalkAnimSpeed, component->mWalkAnimPos, *anim
+                        );
+                    }
+                }
 
                 Vec3 const  origStatePos    = stateVector->mPos.get();
                 float const origYaw         = static_cast<float>(actorRotation->mRot.get().y);
@@ -519,14 +523,16 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                 );
 
                 auto& applied = state->actors.back();
-                if (positioned) {
-                    applied.stateVector->mPos     = applied.exportPosition;
-                    applied.stateVector->mPosPrev = applied.stateVector->mPos;
-                    // The hidden subject keeps its per-tick movement for first-person hand bob; visible actors need
-                    // their per-tick velocity for gliding posture and Molang locomotion queries.
-                    applied.stateVector->mPosDelta =
-                        isHiddenSubject ? applied.statePositionDelta
-                                        : computeSampledDelta(poseHistory, target.key, applied.statePositionDelta);
+                // Preserve first-person hand bob; visible actors need sampled velocity for gliding and locomotion.
+                auto const delta = positioned && !isHiddenSubject
+                    ? computeSampledDelta(poseHistory, target.key, applied.statePositionDelta)
+                    : applied.statePositionDelta;
+                sampled.position = {exportPos.x, exportPos.y, exportPos.z};
+                auto const plan = core::replay::makeRenderPosePlan(positioned, sampled, {delta.x, delta.y, delta.z});
+                if (plan.writePos) {
+                    applied.stateVector->mPos = Vec3{plan.pos.x, plan.pos.y, plan.pos.z};
+                    applied.stateVector->mPosPrev = Vec3{plan.posPrev.x, plan.posPrev.y, plan.posPrev.z};
+                    applied.stateVector->mPosDelta = Vec3{plan.posDelta.x, plan.posDelta.y, plan.posDelta.z};
                     applied.renderPosition->mValue = applied.exportPosition;
                     vehicleDeltas.emplace(
                         target.actor,
@@ -534,32 +540,36 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                     );
                 }
                 if (applied.movementInterpolator) {
-                    if (positioned) *applied.movementInterpolator->mPos = applied.exportPosition;
-                    *applied.movementInterpolator->mRot          = Vec2{sampled.pitch, sampled.yaw};
-                    applied.movementInterpolator->mHeadYaw       = sampled.headYaw;
+                    auto const& write = plan.interp;
+                    if (write.writePos) *applied.movementInterpolator->mPos = applied.exportPosition;
+                    *applied.movementInterpolator->mRot = Vec2{write.rot.pitch, write.rot.yaw};
+                    applied.movementInterpolator->mHeadYaw = write.headYaw;
+                    // Windows also suspends position interpolation for passengers without a locked seat.
                     applied.movementInterpolator->mPositionSteps = 0;
-                    applied.movementInterpolator->mRotationSteps = 0;
-                    applied.movementInterpolator->mHeadYawSteps  = 0;
+                    if (write.clearRotAndHeadSteps) {
+                        applied.movementInterpolator->mRotationSteps = 0;
+                        applied.movementInterpolator->mHeadYawSteps  = 0;
+                    }
                 }
                 // Replay positions are written straight into the state, so the bounding box the game moves along with
                 // them stays wherever the entity was spawned or last teleported. The fire overlay, culling and the
                 // viewport's entity picking read it, so it follows the drawn pose and restores when the scope ends.
                 if (applied.aabbShape) {
-                    Vec3 const position = positioned ? applied.exportPosition : Vec3{stateVector->mPos};
+                    Vec3 const position = plan.syncAabb ? applied.exportPosition : Vec3{stateVector->mPos};
                     syncReplayEntityBoundingBox(*target.actor, {position.x, position.y, position.z});
                 }
                 if (applied.renderRotation) {
-                    applied.renderRotation->mRot = Vec2{sampled.pitch, sampled.yaw};
+                    applied.renderRotation->mRot = Vec2{plan.rot.pitch, plan.rot.yaw};
                 }
-                applied.actorRotation->mRot     = Vec2{sampled.pitch, sampled.yaw};
-                applied.actorRotation->mRotPrev = Vec2{sampled.pitch, sampled.yaw};
+                applied.actorRotation->mRot     = Vec2{plan.rot.pitch, plan.rot.yaw};
+                applied.actorRotation->mRotPrev = Vec2{plan.rotPrev.pitch, plan.rotPrev.yaw};
                 if (applied.headRotation) {
-                    applied.headRotation->mYHeadRot  = sampled.headYaw;
-                    applied.headRotation->mYHeadRotO = sampled.headYaw;
+                    applied.headRotation->mYHeadRot  = plan.head;
+                    applied.headRotation->mYHeadRotO = plan.headO;
                 }
                 if (applied.bodyRotation) {
-                    applied.bodyRotation->mYBodyRot  = sampled.bodyYaw;
-                    applied.bodyRotation->mYBodyRotO = sampled.bodyYaw;
+                    applied.bodyRotation->mYBodyRot  = plan.body;
+                    applied.bodyRotation->mYBodyRotO = plan.bodyO;
                 }
                 return true;
             };
