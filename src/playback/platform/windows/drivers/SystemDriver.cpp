@@ -380,11 +380,25 @@ Status loadCachedResourcePacks(Context& c, ::ResourcePacksInfoPacket const& info
     {
         // Mark ownership before entering the SDK: a failed add can partially mutate the repository.
         std::lock_guard lock(c.replayLaunch.mutex);
-        c.replayLaunch.cachedPackKeys = std::move(identities);
+        c.replayLaunch.cachedPackKeys = identities;
     }
     try {
         repository.addCachedResourcePacks(&keys);
-        auto status = refreshMountedSources(c, static_cast<ResourcePackRepository&>(repository));
+        auto& repo  = static_cast<ResourcePackRepository&>(repository);
+        auto status = refreshMountedSources(c, repo);
+        // addCachedResourcePacks returns void. A clean miss is recoverable; SDK failures are not.
+        if (isOk(status) && c.mounted.empty()) {
+            bool found = false;
+            repo.forEachPack([&](ResourcePack const& pack) {
+                if (found) return;
+                auto const& manifest = compat::manifestOf(pack);
+                if (manifest.mPackType != PackType::Resources) return;
+                auto const& id = *manifest.mIdentity;
+                auto const key = core::io::packs::packKey(id.mId->asString(), id.mVersion->asString());
+                found = std::ranges::find(identities, key) != identities.end();
+            });
+            if (!found) status = native::error(ErrorCode::Rejected, "resourcePackCache", "No recorded packs in cache");
+        }
         if (isOk(status)) return status;
         auto rollback = removeCachedResourcePacks(c);
         return isOk(rollback) ? status : rollback;

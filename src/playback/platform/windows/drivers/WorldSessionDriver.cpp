@@ -79,16 +79,19 @@ Status prepareReplayLaunchConfig(Context& c, LaunchConfigPayloads const& payload
         if (!start) return invalid(__func__);
     }
     std::shared_ptr<ReplayPackPackets const> packs;
-    if (bytes.enableServerResourcePacks && !bytes.resourcePacksInfo.empty() && !bytes.resourcePackStack.empty()) {
+    if (bytes.enableServerResourcePacks && !bytes.resourcePacksInfo.empty()) {
         auto info = std::static_pointer_cast<::ResourcePacksInfoPacket>(
             decode(MinecraftPacketIds::ResourcePacksInfo, bytes.resourcePacksInfo)
         );
-        auto stack = std::static_pointer_cast<::ResourcePackStackPacket>(
-            decode(MinecraftPacketIds::ResourcePackStack, bytes.resourcePackStack)
-        );
-        if (!info || !stack) return invalid(__func__);
-        packs = std::make_shared<ReplayPackPackets const>(ReplayPackPackets{std::move(info), std::move(stack)});
-        auto loaded = loadCachedResourcePacks(c, *packs->info);
+        if (!info) return invalid(__func__);
+        if (!bytes.resourcePackStack.empty()) {
+            auto stack = std::static_pointer_cast<::ResourcePackStackPacket>(
+                decode(MinecraftPacketIds::ResourcePackStack, bytes.resourcePackStack)
+            );
+            if (!stack) return invalid(__func__);
+            packs = std::make_shared<ReplayPackPackets const>(ReplayPackPackets{info, std::move(stack)});
+        }
+        auto loaded = loadCachedResourcePacks(c, *info);
         if (!isOk(loaded)) {
             auto rollback = internal::clearReplayLaunchConfig(c);
             return isOk(rollback) ? loaded : rollback;

@@ -212,7 +212,9 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         if (c.worldsRoot.empty()) {
             auto const&     path = ci->getMinecraftGame_DEPRECATED().getFilePathManager()->mWorlds->value;
             std::lock_guard l(c.mutex);
-            c.worldsRoot = std::filesystem::u8path(path);
+            c.worldsRoot = std::filesystem::path(std::u8string_view(
+                reinterpret_cast<char8_t const*>(path.data()), path.size()
+            ));
         }
     }
     if (player) {
