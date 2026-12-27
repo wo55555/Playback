@@ -107,6 +107,8 @@ using namespace game::world::internal;
 
 class AndroidWorldSessionDriver final : public game::IWorldSessionCap {
     game::Context& mContext;
+    // Protected by progress->mutex; a queued callback can outlive cancellation and an ID retry.
+    std::shared_ptr<bool> mLaunchCancelled;
 
 public:
     explicit AndroidWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -119,6 +121,7 @@ public:
     Status prepareReplayLaunchConfig(LaunchConfigPayloads const&) override;
     Status clearReplayLaunchConfig() override;
     Status launchReplayWorld(LaunchWorldRequest const&) override;
+    Status cancelPendingReplayLaunch(std::string_view levelId) override;
     Result<LaunchStatus> launchStatus() override;
     Status leaveReplayWorld(WorldGuard) override;
     Status changeDimension(WorldGuard, DimensionChangeRequest const&) override;
@@ -387,6 +390,7 @@ Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& re
             std::lock_guard lock(progress->mutex);
             if (rt.isInWorld() || rt.isInServer() || progress->launch.progress == NativeProgress::Pending)
                 return failure(ErrorCode::Busy, "launchReplayWorld", "World active");
+            mLaunchCancelled = std::make_shared<bool>(false);
             progress->launch = {NativeProgress::Pending, request.levelId, {}};
         }
         core::replay::ReplayWorldSpec spec{
@@ -404,12 +408,26 @@ Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& re
         rt.launchReplayWorldAsync(
             request.levelId,
             std::move(spec),
-            [progress, id = request.levelId](bool ok, std::string error) {
+            [progress, id = request.levelId, cancelled = mLaunchCancelled](bool ok, std::string error) {
                 std::lock_guard lock(progress->mutex);
-                if (progress->launch.levelId == id)
+                if (!*cancelled && progress->launch.progress == NativeProgress::Pending && progress->launch.levelId == id)
                     progress->launch = {ok ? NativeProgress::Ready : NativeProgress::Failed, id, std::move(error)};
             }
         );
+        return okStatus();
+    });
+}
+Status AndroidWorldSessionDriver::cancelPendingReplayLaunch(std::string_view levelId) {
+    auto& c = mContext;
+    return onGameThread(c, "cancelPendingReplayLaunch", {}, [&](Runtime& rt) -> Status {
+        if (!core::replay::isReplayWorldId(levelId)) return invalid("cancelPendingReplayLaunch");
+        std::lock_guard lock(c.progress->mutex);
+        auto& launch = c.progress->launch;
+        if (launch.progress == NativeProgress::Pending && launch.levelId == levelId) {
+            rt.cancelPendingWorldLaunch();
+            if (mLaunchCancelled) *mLaunchCancelled = true;
+            launch.progress = NativeProgress::Idle;
+        }
         return okStatus();
     });
 }

@@ -105,8 +105,16 @@ struct CompoundVersionScan {
     try {
         void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(clientInstance);
         if (!isSanePtr(level)) return std::nullopt;
-        std::string sampleNbt = game::world::internal::saveBlock(rt, level, 0u);
-        if (sampleNbt.empty() && a.blockPaletteSeqVecOff >= 0) {
+        auto const sampleVersion = [](std::string_view nbt) -> std::optional<int32_t> {
+            auto const scan = scanCompoundVersion(nbt);
+            return scan.valid ? scan.intVersion : std::nullopt;
+        };
+        try {
+            if (auto version = sampleVersion(game::world::internal::saveBlock(rt, level, 0u))) return version;
+        } catch (...) {
+            // A malformed sample does not invalidate the rest of the palette.
+        }
+        if (a.blockPaletteSeqVecOff >= 0) {
             void* const palette = readField<void*>(level, a.levelBlockPaletteOff);
             if (!isSanePtr(palette)) return std::nullopt;
             auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
@@ -116,19 +124,23 @@ struct CompoundVersionScan {
             if (!isSaneAddr(begin) || !isSaneAddr(end) || end <= begin || (end - begin) % sizeof(void*) != 0) {
                 return std::nullopt;
             }
-            auto const        count   = std::min<size_t>((end - begin) / sizeof(void*), 64u);
+            auto const count = (end - begin) / sizeof(void*);
+            if (count > (size_t{1} << 20)) return std::nullopt; // Same sanity limit as saveBlock.
             auto const* const entries = reinterpret_cast<void const* const*>(begin);
             for (size_t i = 0; i < count; ++i) {
                 if (!isSanePtr(entries[i])) continue;
-                sampleNbt = game::world::internal::saveCompound(
-                    rt,
-                    static_cast<uint8_t const*>(entries[i]) + a.blockSerializationIdOff
-                );
-                if (!sampleNbt.empty()) break;
+                try {
+                    auto const sampleNbt = game::world::internal::saveCompound(
+                        rt,
+                        static_cast<uint8_t const*>(entries[i]) + a.blockSerializationIdOff
+                    );
+                    if (auto version = sampleVersion(sampleNbt)) return version;
+                } catch (...) {
+                    continue;
+                }
             }
         }
-        if (sampleNbt.empty()) return std::nullopt;
-        return scanCompoundVersion(sampleNbt).intVersion;
+        return std::nullopt;
     } catch (...) {
         return std::nullopt;
     }
@@ -324,7 +336,7 @@ void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
 
 bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
     auto const& a = mDetourAnchors;
-    return !mStopping.load() && a.hasPersistentBlockHooks() && hasPersistentNbtHooks(a)
+    return hasChunkSourceBinding() && hasDimensionProfileBinding() && a.hasPersistentBlockHooks() && hasPersistentNbtHooks(a)
         && isValidVtable(a.vtableBlockSource, a) && isCodePtrInImage(a.ciGetLocalPlayerVa, a)
         && isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a) && isCodePtrInImage(a.tryGetBlockFromNbtVa, a)
         && isCodePtrInImage(a.blockSourceSetBlockVa, a) && isCodePtrInImage(a.blockSourceSetExtraBlockVa, a);
@@ -333,11 +345,12 @@ bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
 PersistentBlockApplyResult
 AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
     auto const count = static_cast<uint32_t>(batch.entries.size());
-    if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, count, {}};
+    if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, 0, batch.entries};
     int32_t const dimension = readLocalDimensionId();
-    if (dimension >= 0 && dimension != batch.dimensionId) return {0, count, 0, {}};
+    if (dimension < 0) return {0, 0, 0, batch.entries};
+    if (dimension != batch.dimensionId) return {0, count, 0, {}};
     void* const source = localBlockSourceOnGameThread();
-    if (!isSanePtr(source)) return {0, 0, count, {}};
+    if (!isSanePtr(source)) return {0, 0, 0, batch.entries};
 
     struct BlockPos {
         int32_t x, y, z;
@@ -353,12 +366,13 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     auto const setExtraBlock = reinterpret_cast<SetExtraBlock>(
         resolveInstanceVtableFn(source, a.blockSourceSetExtraBlockSlot, a.blockSourceSetExtraBlockVa, a)
     );
-    if (!setBlock || !setExtraBlock) return {0, 0, count, {}};
+    if (!setBlock || !setExtraBlock) return {0, 0, 0, batch.entries};
 
-    void* const chunkSource = hasChunkSourceBinding() && dimension >= 0
-                                ? resolveDimensionChunkSource(mClientInstance.load(), a, dimension, nullptr, nullptr)
-                                : nullptr;
-    if (hasChunkSourceBinding() && dimension >= 0 && !isSanePtr(chunkSource)) return {0, 0, 0, batch.entries};
+    void* const chunkSource = resolveDimensionChunkSource(mClientInstance.load(), a, dimension, nullptr, nullptr);
+    if (!isSanePtr(chunkSource)) return {0, 0, 0, batch.entries};
+    bool degraded = false;
+    auto const [minY, maxY] = readDimensionHeightRange(dimension, &degraded);
+    if (degraded || maxY <= minY) return {0, 0, 0, batch.entries};
 
     // W4.9: structure change context, shared by all primary-layer writes in this batch.
     alignas(abi::ChangeContext::Alignment) uint8_t changeCtx[abi::ChangeContext::Size]{};
@@ -390,27 +404,29 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             ++invalidLayerFailed;
             return ApplyBlockStatus::Failed;
         }
-        if (chunkSource) {
-            auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
-            if (!isSanePtr(chunk.sp.ptr)) return ApplyBlockStatus::Deferred;
-            if (a.levelChunkLoadStateOff < 0 || a.levelChunkStateLoadedVal == 0
-                || __atomic_load_n(static_cast<uint8_t const*>(chunk.sp.ptr) + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
-                       != a.levelChunkStateLoadedVal) {
-                return ApplyBlockStatus::Deferred;
-            }
+        if (entry.y < minY || entry.y >= maxY) return ApplyBlockStatus::Failed;
+        auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
+        if (!isSanePtr(chunk.sp.ptr)
+            || __atomic_load_n(static_cast<uint8_t const*>(chunk.sp.ptr) + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                   != a.levelChunkStateLoadedVal) {
+            return ApplyBlockStatus::Deferred;
         }
         std::string_view nbtView = entry.blockNbt;
         std::string      patchedNbt;
         auto const       versionScan = scanCompoundVersion(nbtView);
-        if (versionScan.valid && !versionScan.hasVersionKey) {
+        if (!versionScan.valid || (versionScan.hasVersionKey && !versionScan.intVersion)) {
+            ++nbtDecodeFailed;
+            return ApplyBlockStatus::Failed;
+        }
+        if (!versionScan.hasVersionKey) {
             if (!versionLookedUp) {
                 versionLookedUp     = true;
                 runtimeBlockVersion = readRuntimeBlockVersion(*this, mClientInstance.load(), a);
             }
-            if (runtimeBlockVersion) {
-                patchedNbt = patchCompoundVersion(nbtView, versionScan, *runtimeBlockVersion);
-                if (!patchedNbt.empty()) nbtView = patchedNbt;
-            }
+            if (!runtimeBlockVersion) return ApplyBlockStatus::Deferred;
+            patchedNbt = patchCompoundVersion(nbtView, versionScan, *runtimeBlockVersion);
+            if (patchedNbt.empty()) return ApplyBlockStatus::Failed;
+            nbtView = patchedNbt;
         }
         auto const tag = readPersistentTag(a, nbtView);
         if (!tag) {

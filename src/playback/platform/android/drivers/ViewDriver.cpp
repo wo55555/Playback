@@ -646,10 +646,9 @@ struct NativeBaseline {
     std::optional<int>                 handMode;
     std::optional<McTagOwner>          handItem;
     int                                handSlot{};
-    void *                             player{}, *weather{};
+    void*                              player{};
     unsigned                           restoreAttempts{};
     std::optional<int>                 perspective;
-    float                              fog{};
     std::unique_ptr<ScopedMcSharedPtr> skin;
     std::unique_ptr<SavedHud>          hud;
 
@@ -685,11 +684,6 @@ struct NativeBaseline {
         }
         handItem.reset();
         return true;
-    }
-    void discardReplacedWeather(void* live) {
-        if (!weather || !live || weather == live) return;
-        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding fog baseline: weather receiver replaced");
-        weather = nullptr;
     }
 };
 NativeBaseline& nativeBaseline() {
@@ -1727,18 +1721,6 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
     return nullptr;
 }
 
-void applyFog(void* weather, bool disable, Anchors const& a) {
-    auto& saved = nativeBaseline();
-    if (disable) {
-        if (saved.weather != weather) saved.fog = readField<float>(weather, a.weatherFogLevelOff);
-        saved.weather = weather;
-        writeField(weather, a.weatherFogLevelOff, 0.f);
-    } else {
-        if (weather && saved.weather == weather) writeField(weather, a.weatherFogLevelOff, saved.fog);
-        saved.weather = nullptr;
-    }
-}
-
 bool finite(Vec3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
 bool unit(float f) { return f >= 0 && f <= 1; }
 bool positionValid(Vec3 p, float yaw, float pitch) {
@@ -1749,7 +1731,7 @@ bool  needsBaseline(EnvironmentState const& e) {
     return e.rainLevel || e.lightningLevel || e.lockWeather || e.stopDaylightCycle || e.timeOfDay
         || e.weatherMode != visuals::ReplayWeatherMode::Recorded;
 }
-void environmentVisuals(EnvironmentState const& e) {
+visuals::ReplayWeatherMode environmentWeatherMode(EnvironmentState const& e) {
     using WeatherMode = visuals::ReplayWeatherMode;
     auto mode = e.weatherMode;
     if (mode == WeatherMode::Recorded && e.lockWeather) {
@@ -1757,7 +1739,10 @@ void environmentVisuals(EnvironmentState const& e) {
              : e.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
                                                 : WeatherMode::Clear;
     }
-    visuals::setReplayWeatherOverride(mode);
+    return mode;
+}
+void environmentVisuals(EnvironmentState const& e) {
+    visuals::setReplayWeatherOverride(environmentWeatherMode(e));
     auto rgb     = e.solidSkyColor.value_or(Vec3{});
     auto channel = [](float f) { return uint32_t(f * 255 + .5f); };
     visuals::setReplaySolidSky(
@@ -1946,6 +1931,7 @@ void restorePresentationImpl(
         fence.done.notify_all();
     };
     if (!c.presentationGuard) {
+        resetWorldEnvFrameCaches();
         mergePendingMode();
         return finish();
     }
@@ -1958,7 +1944,7 @@ void restorePresentationImpl(
         auto const current = currentGuard(c);
         if (current.sessionId == guard.sessionId && current.dimensionId != guard.dimensionId) {
             // Only fog belongs to the outgoing dimension. Keep the original session baselines.
-            saved.weather = nullptr;
+            resetWorldEnvFrameCaches();
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
             presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
             {
@@ -1970,14 +1956,13 @@ void restorePresentationImpl(
     }
     presentationHooks.reset();
     bool pending = false;
-    if (sameSession && (saved.player || saved.weather)) {
+    if (sameSession && (saved.player || hasSavedWeatherFog(guard))) {
         auto level = presentationLevel(c, guard, a);
         if (saved.player && (!level || mirrorObserver(c, {}, a))) pending = true;
-        if (saved.weather) {
+        if (hasSavedWeatherFog(guard)) {
             auto weather = level ? liveWeather(level, guard.dimensionId, a) : nullptr;
-            saved.discardReplacedWeather(weather);
             if (!weather) pending = true;
-            else if (saved.weather) applyFog(weather, false, a);
+            else applyWeatherFog(guard, weather, a, false, visuals::ReplayWeatherMode::Recorded);
         }
     }
     mergePendingMode();
@@ -2018,8 +2003,9 @@ void restorePresentationImpl(
         deferRestoreLocked(c, mode);
         return;
     }
-    if (pending || saved.player || saved.weather || c.baseline)
+    if (pending || saved.player || hasSavedWeatherFog(guard) || c.baseline)
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding unresolved presentation baselines after teardown or retry limit");
+    resetWorldEnvFrameCaches();
     saved = {};
     {
         std::scoped_lock lock(c.mutex);
@@ -2107,7 +2093,9 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             if (!rt.isCameraRenderInstalled()) return unavailable("observerPose");
         }
         bool const mirror = o.mirrorHud || o.mirrorSkin;
-        if ((mirror || e.disableFog || nativeBaseline().weather || nativeBaseline().player)
+        auto const weatherMode = environmentWeatherMode(e);
+        bool const overrideFog = e.disableFog || weatherMode != visuals::ReplayWeatherMode::Recorded;
+        if ((mirror || overrideFog || hasSavedWeatherFog(g) || nativeBaseline().player)
             && g.sessionId != c.levelSession.load())
             return unavailable("applyPresentation", "Level changed");
         if (mirror && !o.subjectActorId && !o.followedRuntimeId) return invalid("observerSkinHud");
@@ -2141,7 +2129,9 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         }
         if (e.partialTickOverride && (!a.hasFrameAlphaAnchors() || !presentationHooks.frameReady()))
             return unavailable("partialTickOverride");
-        if (e.disableFog && !a.hasWeatherFogAnchors()) return unavailable("disableFog");
+        if (overrideFog && !a.hasWeatherFogAnchors()) return unavailable("weatherFog");
+        if (weatherMode != visuals::ReplayWeatherMode::Recorded && !rt.isWorldEnvHooked())
+            return unavailable("weatherMode", "Weather hooks unavailable");
         if (v.screenPreview && !rt.hasScreenPreviewHooks()) return unavailable("screenPreview");
         bool filter = !scene.isDefault() || !v.hiddenRuntimeIds.empty() || v.hideSubject;
         if (filter && !rt.isEntityRenderHooksInstalled()) return unavailable("entityVisibility");
@@ -2202,14 +2192,14 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         presentationHooks.active = true;
         if (presentationHooks.closing) return unavailable("applyPresentation", "Runtime shutting down");
         auto& saved = nativeBaseline();
-        auto weather = e.disableFog || saved.weather ? liveWeather(c.level.load(), g.dimensionId, a) : nullptr;
-        saved.discardReplacedWeather(weather);
-        if ((e.disableFog || saved.weather) && (!weather || !std::isfinite(readField<float>(weather, a.weatherFogLevelOff)))) {
-            if (!e.disableFog && saved.weather) {
+        bool const syncFog = overrideFog || hasSavedWeatherFog(g);
+        auto weather = syncFog ? liveWeather(c.level.load(), g.dimensionId, a) : nullptr;
+        if (syncFog && (!weather || !std::isfinite(readField<float>(weather, a.weatherFogLevelOff)))) {
+            if (!overrideFog && hasSavedWeatherFog(g)) {
                 std::lock_guard lock(restoreFence().mutex);
                 deferRestoreLocked(c, nativeFree ? camera.clearMode : ClearCameraMode::RestoreAndCancel);
             }
-            return unavailable("disableFog");
+            return unavailable("weatherFog");
         }
         Perspective perspective;
         bool const  wantsControlledPerspective = !nativeFree || camera.thirdPerson;
@@ -2252,7 +2242,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         }
         presentationHooks.mHideFirstPersonHands = !v.firstPersonHandsVisible;
         presentationHooks.pauseParticles        = v.pauseParticleAging;
-        applyFog(weather, e.disableFog, a);
+        applyWeatherFog(g, weather, a, e.disableFog, weatherMode);
         if (wantsControlledPerspective) {
             if (!saved.perspective) saved.perspective = perspective.original;
             bool allowFreeCamThirdPerson = false;

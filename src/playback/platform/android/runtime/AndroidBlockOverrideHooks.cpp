@@ -265,15 +265,19 @@ bool installBlockOverrideCaptureHooks() {
         state.setExtraBlockHooked,
         "BlockSource::setExtraBlock"
     );
-    if (okSet || okExtra) {
-        playback::log::info(
+    if (!okSet || !okExtra) {
+        bool const removed = uninstallBlockOverrideCaptureHooks();
+        playback::log::warn(
             game::activeContext(),
-            "AndroidBlockOverrideHooks: installed (setBlock={} setExtraBlock={})",
+            "AndroidBlockOverrideHooks: install failed (setBlock={} setExtraBlock={} rollback={})",
             okSet,
-            okExtra
+            okExtra,
+            removed
         );
+        return false;
     }
-    return okSet || okExtra;
+    playback::log::info(game::activeContext(), "AndroidBlockOverrideHooks: installed both BlockSource hooks");
+    return true;
 }
 
 bool uninstallBlockOverrideCaptureHooks() {

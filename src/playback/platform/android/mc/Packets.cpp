@@ -13,6 +13,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/core/replay/ReplayCommandDispatcher.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/utils/Utf8Truncate.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/platform/android/mc/Context.h"
@@ -492,6 +493,22 @@ bool isLiveItemRegistry(void* ptr, void* ctrl) noexcept {
 void releaseRegistryWeak(void* ctrl, uintptr_t releaseVa) noexcept {
     if (isSanePtr(ctrl)) reinterpret_cast<void (*)(void*)>(mc::stripTag(releaseVa))(ctrl);
 }
+
+bool hasLiveRegistryScope(AndroidGameAnchors const& a) noexcept {
+    if (!isCodePtrInImage(a.itemRegistryGetVa, a) || !isCodePtrInImage(a.weakPtrReleaseWeakVa, a)) return false;
+    auto const weak = reinterpret_cast<McWeakPtrSret (*)()>(mc::stripTag(a.itemRegistryGetVa))();
+    bool const live = isLiveItemRegistry(weak.ptr, weak.ctrl);
+    releaseRegistryWeak(weak.ctrl, a.weakPtrReleaseWeakVa);
+    return live;
+}
+
+bool matchesReplayLaunch(std::mutex& dimensionMutex, std::string const& observedLevelId) {
+    auto& progress = *game::activeContext().progress;
+    std::scoped_lock lock(dimensionMutex, progress.mutex);
+    auto const& launch = progress.launch;
+    return (launch.progress == game::NativeProgress::Pending || launch.progress == game::NativeProgress::Ready)
+        && core::replay::isReplayWorldId(observedLevelId) && observedLevelId == launch.levelId;
+}
 } // namespace
 
 void AndroidGameRuntime::captureItemRegistryOnGameThread() noexcept {
@@ -525,11 +542,11 @@ void AndroidGameRuntime::releaseCapturedItemRegistry() noexcept {
 }
 
 AndroidGameRuntime::ScopedCapturedItemRegistry::ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
-    if (runtime.isOnGameThread() && runtime.mInGameUpdate.load(std::memory_order_acquire)) return;
+    auto const& a = runtime.mDetourAnchors;
+    if (hasLiveRegistryScope(a)) return;
     std::lock_guard lock(runtime.mItemRegistryMutex);
     auto const&     weak = runtime.mCapturedItemRegistry;
     if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
-    auto const& a = runtime.mDetourAnchors;
     if (!isCodePtrInImage(a.scopedItemRegistryCtorVa, a) || !isCodePtrInImage(a.scopedItemRegistryDtorVa, a)) {
         return;
     }
@@ -546,6 +563,7 @@ bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) c
     ScopedCapturedItemRegistry registry(*this);
     auto const&                a = mDetourAnchors;
     if (mStopping.load(std::memory_order_acquire) || !isSaneAddr(a.vtableReadOnlyBinaryStream)) return false;
+    if (getPacketId(pkt, a) == core::protocol::PacketIds::ItemRegistryPacket && !hasLiveRegistryScope(a)) return false;
     auto const readFnVa = resolveInstanceVtableFn(pkt, a.packetReadSlot, 0, a);
     if (!readFnVa) return false;
     McReadOnlyBinaryStream robs{};
@@ -640,6 +658,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     robs.mHasOverflowed = false;
 
     ScopedCapturedItemRegistry registry(*this);
+    if (packetId == core::protocol::PacketIds::ItemRegistryPacket && !hasLiveRegistryScope(a)) return false;
     RawResult const res = reinterpret_cast<PacketReadFn>(mc::stripTag(readFnVa))(pkt, &robs);
     bool const readOk   = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
     if (packetId == core::protocol::PacketIds::FullChunkData
@@ -803,7 +822,8 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);
 
-        if (mReplayIsolationActive.load(std::memory_order_acquire) && isSanePtr(packet)) {
+        if (mReplayIsolationActive.load(std::memory_order_acquire) && isSanePtr(packet)
+            && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {
             int const rawPacketId = getPacketId(packet, mDetourAnchors);
             if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
@@ -1129,7 +1149,7 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                 mObservedWorldName = std::move(truncatedWorldName);
             }
 
-            if (isolating) {
+            if (isolating && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {
                 bool const customRuntime = packetId == core::protocol::PacketIds::CustomRuntimePacket;
                 bool const worldJoined   = mReplayWorldJoined.load(std::memory_order_acquire);
                 if (customRuntime && worldJoined && (!read.valid || read.bytes.empty()) && !read.oversized) {
@@ -1142,7 +1162,10 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                 bool nonSpectator = false;
                 if (packetId == core::protocol::PacketIds::MovePlayer
                     || packetId == core::protocol::PacketIds::CorrectPlayerMovePredictionPacket) {
-                    nonSpectator = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
+                    auto& ctx = game::activeContext();
+                    auto const session = game::client::sessionState(ctx);
+                    std::lock_guard lock(ctx.mutex);
+                    nonSpectator = game::isNonSpectatorInteractiveSession(session, ctx.simulation);
                 }
                 core::protocol::ReplayPacketIsolationContext context;
                 context.replayActive                  = isolating;
@@ -1166,56 +1189,47 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                         }
                     };
                     if (auto pending = claimPendingItemRegistry()) {
-                        auto hasItemRegistryScope = [&]() noexcept {
-                            if (isOnGameThread() && mInGameUpdate.load(std::memory_order_acquire)) return true;
-                            if (!a.hasItemRegistryScopeAnchors()) return false;
-                            std::lock_guard lock(mItemRegistryMutex);
-                            return isLiveItemRegistry(mCapturedItemRegistry.ptr, mCapturedItemRegistry.ctrl);
-                        };
+                        ScopedCapturedItemRegistry registry(*this);
+                        ScopedMcSharedPtr replacement{RawSharedPtr{}};
                         std::string validateError;
-                        if (!hasItemRegistryScope()) {
-                            restorePendingItemRegistry(std::move(*pending));
-                            warnOnce("ItemRegistry scope inactive");
-                        } else if (!isPacketCodecReady() || self->origHandleFn == nullptr
-                                   || !isSanePtr(self->origHandler)) {
-                            restorePendingItemRegistry(std::move(*pending));
-                            warnOnce("packet construction or handler unavailable");
-                        } else if (!core::protocol::validateItemRegistryPacket(pending->bytes, &validateError)) {
-                            warnOnce(
-                                validateError.empty() ? std::string_view("invalid recorded ItemRegistryPacket")
-                                                      : std::string_view(validateError)
-                            );
-                        } else {
-                            ScopedMcSharedPtr replacement(createNativePacket(core::protocol::PacketIds::ItemRegistryPacket));
-                            if (!isSanePtr(replacement.sp.ptr)) {
-                                restorePendingItemRegistry(std::move(*pending));
-                                warnOnce("createNativePacket failed");
-                            } else if (!readNativePacket(replacement.sp.ptr, pending->bytes)) {
-                                warnOnce("ItemRegistryPacket::read failed");
-                            } else {
-                                bool itemsValid = true;
-                                if (a.itemRegistryPacketItemsOff > 0) {
-                                    auto const itemsBegin =
-                                        readField<uintptr_t>(replacement.sp.ptr, a.itemRegistryPacketItemsOff);
-                                    auto const itemsEnd = readField<uintptr_t>(
-                                        replacement.sp.ptr, a.itemRegistryPacketItemsOff + sizeof(void*)
-                                    );
-                                    itemsValid = isSaneAddr(itemsBegin) && itemsEnd > itemsBegin;
-                                }
-                                if (!itemsValid) {
-                                    warnOnce("decoded ItemRegistryPacket items vector empty or invalid");
-                                } else {
-                                    log::info(
-                                        game::activeContext(),
-                                        "AndroidGameRuntime: replaced ItemRegistryPacket with recorded payload ({}B)",
-                                        pending->bytes.size()
-                                    );
-                                    ScopedAtomicPtr injectingGuard(mInjectingPacket, replacement.sp.ptr);
-                                    self->origHandleFn(self->origHandler, netId, callback, &replacement.sp);
-                                    return;
-                                }
+                        auto const decode = [&]() -> std::string_view {
+                            if (!hasLiveRegistryScope(a)) return "ItemRegistry scope inactive";
+                            if (!isPacketCodecReady() || !self->origHandleFn || !isSanePtr(self->origHandler))
+                                return "packet construction or handler unavailable";
+                            if (!core::protocol::validateItemRegistryPacket(pending->bytes, &validateError)) {
+                                if (validateError.empty()) return "invalid recorded ItemRegistryPacket";
+                                return validateError;
                             }
+                            replacement.sp = createNativePacket(core::protocol::PacketIds::ItemRegistryPacket);
+                            if (!isSanePtr(replacement.sp.ptr)) return "createNativePacket failed";
+                            if (!readNativePacket(replacement.sp.ptr, pending->bytes)) return "ItemRegistryPacket::read failed";
+                            if (a.itemRegistryPacketItemsOff > 0) {
+                                auto const begin = readField<uintptr_t>(replacement.sp.ptr, a.itemRegistryPacketItemsOff);
+                                auto const end = readField<uintptr_t>(
+                                    replacement.sp.ptr, a.itemRegistryPacketItemsOff + sizeof(void*)
+                                );
+                                if (!isSaneAddr(begin) || end <= begin) return "decoded items vector empty or invalid";
+                            }
+                            return {};
+                        };
+                        std::string_view error;
+                        try {
+                            error = decode();
+                        } catch (...) {
+                            error = "recorded ItemRegistryPacket decode threw";
                         }
+                        if (error.empty()) {
+                            log::info(
+                                game::activeContext(),
+                                "AndroidGameRuntime: replaced ItemRegistryPacket with recorded payload ({}B)",
+                                pending->bytes.size()
+                            );
+                            ScopedAtomicPtr injectingGuard(mInjectingPacket, replacement.sp.ptr);
+                            self->origHandleFn(self->origHandler, netId, callback, &replacement.sp);
+                            return;
+                        }
+                        restorePendingItemRegistry(std::move(*pending));
+                        warnOnce(error);
                     } else {
                         warnOnce("pending recorded payload already consumed");
                     }

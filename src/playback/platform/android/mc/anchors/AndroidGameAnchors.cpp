@@ -185,7 +185,9 @@ bool AndroidGameAnchors::hasBlockRaycastHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::hasPersistentBlockHooks() const noexcept {
-    return mcpeFound && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
+    return mcpeFound && ciGetLevelVa && clientLevelGetDimensionVa && hasChunkSourceAnchors()
+        && levelChunkLoadStateOff >= 0 && levelChunkStateLoadedVal != 0 && dimensionHeightRangeOff >= 0
+        && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
         && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa
         && tryGetBlockFromNbtVa && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
         && blockSourceSetExtraBlockSlot >= 0 && blockSourceSetExtraBlockVa;
@@ -213,7 +215,7 @@ bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
 bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
     return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0
         && (sceneClearPassNameArgIndex == 1 || sceneClearPassNameArgIndex == 3 || sceneClearPassNameArgIndex == 4)
-        && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
+        && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0 && lrpCameraUnderLiquidOff >= 0;
 }
 
 bool AndroidGameAnchors::hasParticleRenderHooks() const noexcept {

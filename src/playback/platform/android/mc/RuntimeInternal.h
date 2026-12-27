@@ -6,6 +6,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 #include "playback/utils/Log.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include <pl/memory/Hook.hpp>
@@ -89,6 +90,10 @@ void                     renderLevelAlphaDetour(void*, void*, void const*);
 float                    frameAlphaDetour(void*);
 bool                     observerBindingsReady(AndroidGameAnchors const&) noexcept;
 void*                    liveWeather(void* level, int32_t dimension, AndroidGameAnchors const&) noexcept;
+void resetWorldEnvFrameCaches() noexcept;
+bool hasSavedWeatherFog(game::WorldGuard guard) noexcept;
+void applyWeatherFog(game::WorldGuard guard, void* weather, AndroidGameAnchors const& a,
+                     bool disable, visuals::ReplayWeatherMode mode) noexcept;
 void*                    cachedActorRenderDispatcher(uint64_t session) noexcept;
 
 struct EnvApplyResult {
@@ -1141,6 +1146,11 @@ bool installDetour(
 } // namespace playback::platform::android::detail
 
 namespace playback::platform::android {
+
+// Env.cpp keeps the biome hook probe local to its translation unit.
+namespace {
+[[maybe_unused]] bool isBiomeTemperatureHooked() noexcept;
+}
 
 struct AndroidGameRuntime::PackOwnership {
     std::vector<detail::ReplayPackIdentity> identities;

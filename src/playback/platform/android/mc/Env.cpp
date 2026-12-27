@@ -99,9 +99,13 @@ bool AndroidGameRuntime::isPauseUiMissingAfterOpen() const noexcept {
         && !mPauseControlsBound.load(std::memory_order_acquire);
 }
 
+namespace {
+bool isBiomeTemperatureHooked() noexcept;
+}
+
 bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
     return mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire)
-        && mLrpTickRainHooked.load(std::memory_order_acquire);
+        && mLrpTickRainHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked();
 }
 
 void AndroidGameRuntime::setSimPaused(bool paused) {
@@ -496,22 +500,16 @@ namespace {
 // Sampled on the game thread from LevelRendererPlayer::mCameraUnderLiquid; read-acquire on render thread.
 std::atomic<bool> sCameraUnderLiquid{false};
 
-std::atomic<void*> sSavedFogWeather{nullptr};
-std::atomic<float> sSavedFogLevel{0.0f};
+struct SavedFog {
+    game::WorldGuard guard{};
+    void*            weather{};
+    float            level{};
+};
+std::mutex sFogMutex;
+SavedFog   sSavedFogWeather;
 
 void setCameraUnderLiquid(bool underLiquid) noexcept {
     sCameraUnderLiquid.store(underLiquid, std::memory_order_release);
-}
-
-void clearSavedWeatherFog() noexcept {
-    sSavedFogWeather.store(nullptr, std::memory_order_release);
-    sSavedFogLevel.store(0.0f, std::memory_order_relaxed);
-}
-
-bool isDisableFogActive() noexcept {
-    auto&            ctx = game::activeContext();
-    std::scoped_lock lock(ctx.mutex);
-    return ctx.presentationGuard.has_value() && ctx.presentation.environment.disableFog;
 }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -540,13 +538,72 @@ float biomeGetTemperatureDetour(void const* biome, void const* blockSource, void
     return orig ? orig(biome, blockSource, pos) : 0.0f;
 }
 #endif
+
+bool isBiomeTemperatureHooked() noexcept {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    return envHookState().biomeGetTemperatureHooked.load(std::memory_order_acquire);
+#else
+    return false;
+#endif
+}
 } // namespace
+
+namespace detail {
+void resetWorldEnvFrameCaches() noexcept {
+    std::lock_guard lock(sFogMutex);
+    sSavedFogWeather = {};
+    setCameraUnderLiquid(false);
+}
+
+bool hasSavedWeatherFog(game::WorldGuard guard) noexcept {
+    std::lock_guard lock(sFogMutex);
+    return sSavedFogWeather.weather && sSavedFogWeather.guard == guard;
+}
+
+// Both presentation writes and rain ticks borrow the same original fog until both overrides end.
+void applyWeatherFog(game::WorldGuard guard, void* weather, AndroidGameAnchors const& a,
+                     bool disable, visuals::ReplayWeatherMode mode) noexcept {
+    if (!weather || !a.hasWeatherFogAnchors()) return;
+    std::lock_guard lock(sFogMutex);
+    auto& saved = sSavedFogWeather;
+    if (saved.guard != guard || saved.weather != weather) saved = {};
+    if (!disable && mode == visuals::ReplayWeatherMode::Recorded) {
+        if (saved.weather) writeField(weather, a.weatherFogLevelOff, saved.level);
+        saved = {};
+        return;
+    }
+    if (!saved.weather) {
+        float const level = readField<float>(weather, a.weatherFogLevelOff);
+        if (!std::isfinite(level)) return;
+        saved = {guard, weather, level};
+    }
+    writeField(weather, a.weatherFogLevelOff, disable ? 0.f : visuals::targetFogLevelForMode(mode));
+}
+} // namespace detail
 
 void AndroidGameRuntime::onLrpTickRain(void* lrp) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
     AndroidGameAnchors const& a = mDetourAnchors;
-    if (!mStopping.load(std::memory_order_acquire) && a.lrpCameraUnderLiquidOff >= 0 && isSanePtr(lrp)) {
+    auto orig = reinterpret_cast<LrpTickRainFn>(loadOrigPtr(mOrigLrpTickRain));
+    if (isStopping() || !isInWorld()) {
+        resetWorldEnvFrameCaches();
+        if (orig) orig(lrp);
+        return;
+    }
+    if (!hasObservedLocalDimension()) {
+        setCameraUnderLiquid(false);
+        if (orig) orig(lrp);
+        return;
+    }
+    auto& ctx = game::activeContext();
+    auto const guard = game::currentGuard(ctx);
+    {
+        std::lock_guard lock(sFogMutex);
+        if (sSavedFogWeather.guard != guard) sSavedFogWeather = {};
+    }
+    setCameraUnderLiquid(false);
+    if (a.lrpCameraUnderLiquidOff >= 0 && isSanePtr(lrp)) {
         uint8_t underLiquid = 0;
         if (readProcessMemory(
                 mc::stripTag(lrp) + static_cast<uintptr_t>(a.lrpCameraUnderLiquidOff),
@@ -557,76 +614,34 @@ void AndroidGameRuntime::onLrpTickRain(void* lrp) {
         }
     }
 
-    auto orig = reinterpret_cast<LrpTickRainFn>(loadOrigPtr(mOrigLrpTickRain));
-    if (mStopping.load(std::memory_order_acquire)) {
-        clearSavedWeatherFog();
-        if (orig) orig(lrp);
-        return;
-    }
-
-    bool const active       = visuals::isReplayWorldEnvActive();
-    auto const mode         = active ? visuals::activeWeatherMode() : visuals::ReplayWeatherMode::Recorded;
-    bool const overrideOn   = active && mode != visuals::ReplayWeatherMode::Recorded;
-    bool const haveSavedFog = sSavedFogWeather.load(std::memory_order_acquire) != nullptr;
-    if (!overrideOn && !haveSavedFog) {
-        if (orig) orig(lrp);
-        return;
-    }
-
-    bool const disableFog = isDisableFogActive();
-    void*      weather    = nullptr;
-    if (a.hasWeatherFogAnchors() && isInWorld() && hasObservedLocalDimension()) {
-        weather = liveWeather(mClientLevel.load(std::memory_order_acquire), readLocalDimensionId(), a);
-    }
-
-    auto captureFogBaseline = [&]() noexcept {
-        if (disableFog || !weather) {
-            clearSavedWeatherFog();
-            return;
-        }
-        if (sSavedFogWeather.load(std::memory_order_acquire) != weather) {
-            float const currentFog = readField<float>(weather, a.weatherFogLevelOff);
-            if (std::isfinite(currentFog)) {
-                sSavedFogLevel.store(currentFog, std::memory_order_relaxed);
-                sSavedFogWeather.store(weather, std::memory_order_release);
-            }
-        }
+    using Mode = visuals::ReplayWeatherMode;
+    auto fogState = [&] {
+        std::lock_guard lock(ctx.mutex);
+        bool const current = ctx.presentationGuard == guard && visuals::isReplayWorldEnvActive();
+        return std::pair{current && ctx.presentation.environment.disableFog,
+                         current ? visuals::activeWeatherMode() : Mode::Recorded};
     };
-
-    auto syncFog = [&]() noexcept {
-        if (disableFog || !weather) {
-            clearSavedWeatherFog();
-            return;
-        }
-        captureFogBaseline();
-        writeField(weather, a.weatherFogLevelOff, visuals::targetFogLevelForMode(mode));
-    };
-
-    if (!overrideOn) {
-        void* const savedWeather = sSavedFogWeather.load(std::memory_order_acquire);
-        if (!disableFog && weather != nullptr && weather == savedWeather) {
-            float const savedFog = sSavedFogLevel.load(std::memory_order_relaxed);
-            if (std::isfinite(savedFog)) {
-                writeField(weather, a.weatherFogLevelOff, savedFog);
-            }
-        }
-        clearSavedWeatherFog();
+    auto const [disable, mode] = fogState();
+    if (!disable && mode == Mode::Recorded && !hasSavedWeatherFog(guard)) {
         if (orig) orig(lrp);
         return;
     }
-
-    if (mode == visuals::ReplayWeatherMode::Clear || mode == visuals::ReplayWeatherMode::Overcast) {
-        syncFog();
-        return;
-    }
-
-    // Save baseline before tickRain runs, then enforce target fog after (matching Win64).
-    captureFogBaseline();
-    if (orig) {
+    auto resolve = [&]() -> void* {
+        if (!a.hasWeatherFogAnchors() || isStopping() || !isInWorld() || !hasObservedLocalDimension()
+            || game::currentGuard(ctx) != guard) return nullptr;
+        return liveWeather(mClientLevel.load(std::memory_order_acquire), guard.dimensionId, a);
+    };
+    auto* weather = resolve();
+    applyWeatherFog(guard, weather, a, disable, mode);
+    if (mode == Mode::Clear || mode == Mode::Overcast || !orig) return;
+    if (mode == Mode::Recorded) orig(lrp);
+    else {
         visuals::RainBiomeScope scope{nullptr};
         orig(lrp);
     }
-    syncFog();
+    if (!weather || resolve() != weather) return;
+    auto const [postDisable, postMode] = fogState();
+    applyWeatherFog(guard, weather, a, postDisable, postMode);
 }
 
 void AndroidGameRuntime::onTheEndDimensionTick(void* dim) {
@@ -893,17 +908,12 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
     std::lock_guard lock(mSolidSkyMutex);
     auto            resetHooks = [this] {
         mSolidSkyHooked.store(false, std::memory_order_release);
-        setCameraUnderLiquid(false);
-        clearSavedWeatherFog();
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
             mHookOwner->lrcRenderCloudsHook.reset();
             mHookOwner->lrcRenderSkyHook.reset();
             mHookOwner->sceneClearPassCreateHook.reset();
         }
-        auto& envHooks = envHookState();
-        envHooks.biomeGetTemperatureHook.reset();
-        envHooks.biomeGetTemperatureHooked.store(false, std::memory_order_release);
 #endif
         mLrcRenderCloudsHooked.store(false, std::memory_order_release);
         mLrcRenderSkyHooked.store(false, std::memory_order_release);
@@ -911,13 +921,19 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
     };
     if (!enable) {
         resetHooks();
+        resetWorldEnvFrameCaches();
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        auto& envHooks = envHookState();
+        envHooks.biomeGetTemperatureHook.reset();
+        envHooks.biomeGetTemperatureHooked.store(false, std::memory_order_release);
+#endif
         return true;
     }
 
     if (mStopping.load(std::memory_order_acquire)) {
         return false;
     }
-    if (mSolidSkyHooked.load(std::memory_order_acquire)) {
+    if (mSolidSkyHooked.load(std::memory_order_acquire) && isBiomeTemperatureHooked()) {
         return true;
     }
 
@@ -933,21 +949,25 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         return false;
     }
 
-    if (anchorsCopy.biomeGetTemperatureVa != 0) {
+    if (!isBiomeTemperatureHooked()) {
         auto& envHooks = envHookState();
-        if (!envHooks.biomeGetTemperatureHooked.load(std::memory_order_acquire)) {
-            (void)installDetour(
-                anchorsCopy.biomeGetTemperatureVa,
-                anchorsCopy,
-                hookEntry<&biomeGetTemperatureDetour>(),
-                envHooks.origBiomeGetTemperature,
-                envHooks.biomeGetTemperatureHook,
-                envHooks.biomeGetTemperatureHooked,
-                "Biome::getTemperature"
-            );
+        bool const installed = anchorsCopy.biomeGetTemperatureVa != 0 && installDetour(
+            anchorsCopy.biomeGetTemperatureVa,
+            anchorsCopy,
+            hookEntry<&biomeGetTemperatureDetour>(),
+            envHooks.origBiomeGetTemperature,
+            envHooks.biomeGetTemperatureHook,
+            envHooks.biomeGetTemperatureHooked,
+            "Biome::getTemperature"
+        );
+        envHooks.biomeGetTemperatureHooked.store(installed, std::memory_order_release);
+        if (!installed) {
+            playback::log::warn(game::activeContext(),
+                "AndroidGameRuntime: Biome::getTemperature hook unavailable; full weather override disabled");
         }
     }
 
+    if (mSolidSkyHooked.load(std::memory_order_acquire)) return true;
     if (!anchorsCopy.hasSolidSkyHooks()) return false;
 
     if (installDetour(
