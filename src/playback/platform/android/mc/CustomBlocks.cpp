@@ -9,6 +9,8 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/utils/Log.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -20,6 +22,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <nlohmann/json.hpp>
+#endif
 
 namespace playback::platform::android {
 
@@ -52,6 +58,340 @@ struct RegisterOutcome {
     bool        retryable{false};
     std::string reason;
 };
+
+struct AddedBlock {
+    std::string name;
+    void*       def{nullptr};
+    void*       blockType{nullptr};
+};
+
+#if defined(__ANDROID__)
+using GeometryPaths  = std::unordered_set<std::string>;
+using LegacyTextures = std::unordered_map<std::string, std::string>;
+
+bool scanGeometryPayload(std::string_view& bytes, uint8_t type, uint32_t depth, GeometryPaths& paths) {
+    namespace nbt = core::replay::detail;
+    if (depth > 32u) return false;
+    switch (type) {
+    case 8: { // StringTag
+        std::string_view value;
+        if (!nbt::readNbtStringPayload(bytes, value)) return false;
+        constexpr std::string_view prefix = "geometry.";
+        constexpr std::string_view marker = ".block.";
+        if (!value.starts_with(prefix)) return true;
+        auto const pos = value.find(marker);
+        if (pos == value.npos || pos <= prefix.size() || pos + marker.size() == value.size()) return true;
+        if (value.find_first_of("/\\:\0", 0, 4) != value.npos) return true;
+        std::string path{"models/blocks/"};
+        path.append(value.substr(prefix.size(), pos - prefix.size()));
+        path += '/';
+        path.append(value.substr(pos + marker.size()));
+        std::replace(path.begin(), path.end(), '.', '_');
+        paths.emplace(path + ".geometry.json");
+        return true;
+    }
+    case 9: { // ListTag
+        uint8_t element = 0;
+        int32_t count   = 0;
+        if (!nbt::readLeU8(bytes, element) || !nbt::readLeI32(bytes, count) || count < 0
+            || static_cast<size_t>(count) > bytes.size()) return false;
+        for (int32_t i = 0; i < count; ++i) {
+            if (!scanGeometryPayload(bytes, element, depth + 1, paths)) return false;
+        }
+        return true;
+    }
+    case 10: // CompoundTag
+        while (true) {
+            uint8_t child = 0;
+            std::string_view key;
+            if (!nbt::readLeU8(bytes, child)) return false;
+            if (child == 0) return true;
+            if (!nbt::readNbtStringPayload(bytes, key) || !scanGeometryPayload(bytes, child, depth + 1, paths)) {
+                return false;
+            }
+        }
+    default:
+        return nbt::skipNbtPayload(bytes, type, depth);
+    }
+}
+
+void* resourcePackManager(void* ci, AndroidGameAnchors const& a) {
+    auto const fn = resolveInstanceVtableFn(ci, a.ciGetResourcePackMgrSlot, 0, a);
+    return fn ? reinterpret_cast<CiPtrFn>(fn)(ci) : nullptr;
+}
+
+// AAPCS64 returns this aggregate indirectly through x8. Keep the guard separate.
+struct NonOwnerGeomPtr {
+    void* ctrl;
+    void* sharedWeak;
+    void* ptr;
+};
+static_assert(sizeof(NonOwnerGeomPtr) == 24);
+
+struct GeometryGuard {
+    void*                     sharedWeak;
+    AndroidGameAnchors const* anchors;
+
+    ~GeometryGuard() noexcept {
+        if (!isSanePtr(sharedWeak)) return;
+        auto* const base = static_cast<uint8_t*>(sharedWeak);
+        auto* const vt   = readField<uintptr_t const*>(base, 0);
+        if (!anchors || !isSanePtr(vt)) return;
+        auto const onZeroShared = reinterpret_cast<BlockVoidFn>(mc::stripTag(vt[2]));
+        auto const onZeroWeak   = reinterpret_cast<BlockVoidFn>(mc::stripTag(vt[4]));
+        if (!isCodePtrInImage(reinterpret_cast<uintptr_t>(onZeroShared), *anchors)
+            || !isCodePtrInImage(reinterpret_cast<uintptr_t>(onZeroWeak), *anchors)) return;
+        if (__atomic_fetch_add(reinterpret_cast<int64_t*>(base + 8), -1, __ATOMIC_ACQ_REL) != 0) return;
+        onZeroShared(base);
+        if (__atomic_fetch_add(reinterpret_cast<int64_t*>(base + 16), -1, __ATOMIC_ACQ_REL) == 0) onZeroWeak(base);
+    }
+};
+
+struct alignas(8) McResourceLocation {
+    uint32_t    fileSystem{0};
+    uint32_t    pad{0};
+    std::string path;
+    uint64_t    pathHash{0};
+    uint64_t    fullHash{0};
+};
+static_assert(sizeof(McResourceLocation) == 0x30);
+
+void preloadRecordedBlockGeometry(
+    AndroidGameRuntime&       rt,
+    AndroidGameAnchors const& a,
+    uint8_t const*            propBegin,
+    size_t                    propCount,
+    std::atomic<void*> const& client,
+    bool&                     mutated
+) noexcept try {
+    if (!a.hasCustomBlockGeometryPreloadAnchors() || !isCodePtrInImage(a.geometryLoadModelPackSyncVa, a)
+        || a.blockPropertyTagOff < 0 || a.blockPropertyTagOff >= a.blockPropertyStride) {
+        log::info(game::activeContext(), "AndroidGameRuntime: custom block geometry preload anchors unavailable");
+        return;
+    }
+    GeometryPaths paths;
+    for (size_t i = 0; i < propCount; ++i) {
+        try {
+            auto const* entry = propBegin + i * static_cast<size_t>(a.blockPropertyStride);
+            auto const data = game::world::internal::saveCompound(rt, entry + a.blockPropertyTagOff);
+            std::string_view bytes = data;
+            std::string_view key;
+            uint8_t root = 0;
+            if (!core::replay::detail::readLeU8(bytes, root) || root != 10
+                || !core::replay::detail::readNbtStringPayload(bytes, key)) continue;
+            GeometryPaths found;
+            if (scanGeometryPayload(bytes, root, 0, found)) paths.merge(found);
+        } catch (...) {
+            // A malformed property must not prevent loading the other models.
+        }
+    }
+    if (paths.empty()) return;
+    void* const ci = client.load(std::memory_order_acquire);
+    if (!isSanePtr(ci)) return;
+    void* const rpm = resourcePackManager(ci, a);
+    if (!isSanePtr(rpm)) return;
+    using CiGetGeomFn = NonOwnerGeomPtr (*)(void*);
+    using RpmLoadFn   = bool (*)(void*, McResourceLocation const*, std::string*);
+    using GeomLoadFn  = void (*)(void*, std::string const*, std::string const*, void const*);
+    auto const getGeom = resolveInstanceVtableFn(ci, a.ciGetGeometryGroupSlot, 0, a);
+    if (!getGeom) return;
+    auto const geom = reinterpret_cast<CiGetGeomFn>(getGeom)(ci);
+    GeometryGuard guard{geom.sharedWeak, &a};
+    auto const rpmLoad = reinterpret_cast<RpmLoadFn>(resolveInstanceVtableFn(rpm, a.rpmLoadSlot, 0, a));
+    if (!isSanePtr(geom.ptr) || !rpmLoad) return;
+    auto const geomLoad = reinterpret_cast<GeomLoadFn>(mc::stripTag(a.geometryLoadModelPackSyncVa));
+    alignas(8) uint8_t zeroSemVer[0x20]{};
+    size_t submitted = 0;
+    for (auto const& path : paths) {
+        try {
+            McResourceLocation loc;
+            loc.path = path;
+            std::string content;
+            if (!rpmLoad(rpm, &loc, &content) || content.empty()) continue;
+            mutated = true;
+            geomLoad(geom.ptr, &loc.path, &content, zeroSemVer);
+            ++submitted;
+        } catch (...) {
+            // Optional resource; continue with the next path.
+        }
+    }
+    log::info(
+        game::activeContext(), "AndroidGameRuntime: submitted {}/{} custom block geometries", submitted, paths.size()
+    );
+} catch (...) {
+}
+
+template <typename Visit>
+bool visitNativeVector(void const* owner, int32_t offset, size_t stride, size_t cap, Visit visit) {
+    auto* const begin = readField<uint8_t*>(owner, offset);
+    auto* const end   = readField<uint8_t*>(owner, offset + 8);
+    if (!begin && !end) return true;
+    auto const first = mc::stripTag(begin);
+    auto const last  = mc::stripTag(end);
+    if (!isSaneAddr(first) || !isSaneAddr(last) || last < first || !stride) return false;
+    auto const span = last - first;
+    if (span % stride || span / stride > cap) return false;
+    for (size_t i = 0; i < span; i += stride) visit(begin + i);
+    return true;
+}
+
+void collectTextureAliases(std::string const& content, LegacyTextures& result) {
+    auto const root = nlohmann::ordered_json::parse(content, nullptr, false);
+    if (!root.is_object()) return;
+    for (auto const& [name, value] : root.items()) {
+        auto const texture = value.find("textures");
+        if (texture == value.end()) continue;
+        std::string alias;
+        if (texture->is_string()) {
+            alias = texture->get<std::string>();
+        } else if (texture->is_object()) {
+            for (auto face : {"north", "up", "south", "east", "west", "down"}) {
+                auto const candidate = texture->find(face);
+                if (candidate != texture->end() && candidate->is_string()) {
+                    alias = candidate->get<std::string>();
+                    break;
+                }
+            }
+        }
+        if (!alias.empty()) result.emplace(name, std::move(alias));
+    }
+}
+
+LegacyTextures legacyBlockTextures(void* ci, AndroidGameAnchors const& a) noexcept try {
+    LegacyTextures result;
+    if (!a.hasCustomBlockVisualSynthesisAnchors() || !isSanePtr(ci) || a.ciGetResourcePackMgrSlot < 0
+        || !isCodePtrInImage(a.packGetResourceVa, a)) return result;
+    void* const rpm = resourcePackManager(ci, a);
+    if (!isSanePtr(rpm)) return result;
+    auto* const stack = readField<uint8_t*>(rpm, a.rpmStackOff);
+    if (!isSanePtr(stack)) return result;
+    auto const stride = static_cast<size_t>(a.packInstanceStride);
+    if (a.packInstancePackOff + sizeof(void*) > stride || a.packInstanceSubpackIdxOff + sizeof(int32_t) > stride) {
+        return result;
+    }
+    auto const getResource = mc::stripTag(a.packGetResourceVa);
+    visitNativeVector(stack, 8, stride, 1024, [&](uint8_t* it) {
+        void* const pack = readField<void*>(it, a.packInstancePackOff);
+        if (!isSanePtr(pack)) return;
+        auto const subpackIdx = readField<int32_t>(it, a.packInstanceSubpackIdxOff);
+        try {
+            std::string content;
+            bool ok;
+            if (a.packGetResourceUsesStringView) {
+                using Fn = bool (*)(void const*, std::string_view const*, std::string*, int);
+                std::string_view sv{"blocks.json"};
+                ok = reinterpret_cast<Fn>(getResource)(pack, &sv, &content, subpackIdx);
+            } else {
+                using Fn = bool (*)(void const*, std::string const*, std::string*, int);
+                std::string path{"blocks.json"};
+                ok = reinterpret_cast<Fn>(getResource)(pack, &path, &content, subpackIdx);
+            }
+            if (ok && !content.empty()) collectTextureAliases(content, result);
+        } catch (...) {
+            // Continue searching lower-priority packs.
+        }
+    });
+    return result;
+} catch (...) {
+    return {};
+}
+
+struct MaterialGuard {
+    void*                     desc;
+    AndroidGameAnchors const& anchors;
+
+    ~MaterialGuard() noexcept {
+        if (auto const dtor = resolveInstanceVtableFn(desc, 0, 0, anchors)) {
+            reinterpret_cast<BlockVoidFn>(dtor)(desc); // D1: stack storage is owned by the caller.
+        }
+    }
+};
+
+void injectBlockVisualComponents(
+    AndroidGameAnchors const&      a,
+    std::vector<AddedBlock> const& added,
+    LegacyTextures const&          legacyTextures
+) {
+    if (!a.hasCustomBlockVisualSynthesisAnchors()) return;
+    bool injectionStarted = false;
+    auto injectOne = [&](void* desc, void* bt) {
+        auto const init = resolveInstanceVtableFn(desc, a.blockMatInstInitUsesCtx ? 3 : 4, 0, a);
+        if (!init) return false;
+        auto initStorage = [&](uint8_t* storage) {
+            auto const modifying   = storage[a.bcsAllowModifyingOff];
+            auto const replacement = storage[a.bcsAllowReplacementOff];
+            injectionStarted = true;
+            storage[a.bcsAllowModifyingOff]   = 1;
+            storage[a.bcsAllowReplacementOff] = 1;
+            try {
+                if (a.blockMatInstInitUsesCtx) {
+                    struct InitCtx {
+                        void* bcs;
+                        void* bt;
+                    } ctx{storage, bt};
+                    reinterpret_cast<void (*)(void*, InitCtx*)>(init)(desc, &ctx);
+                } else {
+                    reinterpret_cast<void (*)(void*, void*)>(init)(desc, storage);
+                }
+            } catch (...) {
+                storage[a.bcsAllowModifyingOff]   = modifying;
+                storage[a.bcsAllowReplacementOff] = replacement;
+                throw;
+            }
+        };
+        initStorage(static_cast<uint8_t*>(bt) + a.blockTypeComponentsOff);
+        return visitNativeVector(bt, a.blockTypePermsOff, 8, kMaxBlockPermutations, [&](uint8_t* it) {
+            auto* const perm = readField<uint8_t*>(it, 0);
+            if (isSanePtr(perm)) initStorage(perm + a.blockComponentsOff);
+        });
+    };
+
+    size_t modernCount = 0;
+    size_t legacyCount = 0;
+    for (auto const& [name, def, bt] : added) {
+        if (!isSanePtr(def) || !isSanePtr(bt)) continue;
+        injectionStarted = false;
+        try {
+            void* materialDesc = nullptr;
+            void* geometryDesc = nullptr;
+            auto inspect = [&](uint8_t* it) {
+                auto* const desc = readField<void*>(it, 0);
+                using NameFn = std::string const* (*)(void const*);
+                auto const getName = resolveInstanceVtableFn(desc, 2, 0, a);
+                if (!getName) return;
+                auto const* key = reinterpret_cast<NameFn>(getName)(desc);
+                if (!isSanePtr(key)) return;
+                if (*key == "minecraft:material_instances") materialDesc = desc;
+                if (*key == "minecraft:geometry") geometryDesc = desc;
+            };
+            if (!visitNativeVector(def, a.blockDefBaseComponentsOff, 0x10, 512, inspect)) continue;
+            if (materialDesc) {
+                if (geometryDesc) injectOne(geometryDesc, bt);
+                if (injectOne(materialDesc, bt)) ++modernCount;
+            } else if (auto const it = legacyTextures.find(name); it != legacyTextures.end()) {
+                if (!isCodePtrInImage(a.blockMatInstCtorVa, a)) continue;
+                using MatInstCtorFn = void (*)(
+                    void*, std::string const*, uint8_t, float, bool, uint8_t, bool, bool, bool, bool
+                );
+                alignas(16) uint8_t storage[0x80]{};
+                auto const ctor = reinterpret_cast<MatInstCtorFn>(mc::stripTag(a.blockMatInstCtorVa));
+                ctor(storage, &it->second, 5 /* opaque */, 1.0f, true, 0 /* no tint */, false, false, false, false);
+                MaterialGuard guard{storage, a};
+                if (injectOne(storage, bt)) ++legacyCount;
+            }
+        } catch (...) {
+            // Only failures before this block's first component write are optional.
+            if (injectionStarted) throw;
+        }
+    }
+    log::info(
+        game::activeContext(),
+        "AndroidGameRuntime: injected visual components (modern={}, legacy={})",
+        modernCount,
+        legacyCount
+    );
+}
+#endif
 
 [[nodiscard]] std::optional<int32_t> scanCompoundIntVersion(std::string_view binaryNbt) noexcept {
     constexpr uint8_t kTagEnd      = 0x00u;
@@ -393,6 +733,10 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
             }
             loggedUpdaterVer = *initialScan.updaterVersion;
 
+#if defined(__ANDROID__)
+            if (!ownsLevel()) return {false, true, "Replay Level changed before geometry preload"};
+            preloadRecordedBlockGeometry(*this, a, propBeginPtr, propCount, mClientInstance, mutated);
+#endif
             // 5. Digest recorded server block properties into the live BlockDefinitionGroup.
             auto const digestProps =
                 reinterpret_cast<DigestServerBlockPropsFn>(mc::stripTag(a.digestServerBlockPropertiesVa));
@@ -402,11 +746,6 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
             if (!ownsLevel()) return {false, false, "Replay Level changed during digest"};
 
             // 6. Deduplicate missing names and locate their BlockDefinition* in BDG::mBlockDefinitions.
-            struct AddedBlock {
-                std::string name;
-                void*       def{nullptr};
-                void*       blockType{nullptr};
-            };
             std::vector<AddedBlock> added;
             auto const              bdgDefs = collectBdgDefinitions(bdg, a);
             for (auto const& name : uniqueRequestedNames) {
@@ -450,10 +789,6 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
                     createPerms(item.blockType, *initialScan.updaterVersion);
                 }
 
-                // Note: Legacy blocks.json-only visual synthesis and preloadRecordedBlockGeometry
-                // (ClientInstance::getGeometryGroup / ResourcePackManager::load slots) are a separate
-                // follow-up enrichment; server-provided data-driven block components are initialized below.
-
                 // 10. Initialize each newly added block from its BlockDefinition against the live Level.
                 auto const initFromDef =
                     reinterpret_cast<BdgInitFromDefOneFn>(mc::stripTag(a.bdgInitFromDefOneVa));
@@ -461,6 +796,14 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
                     if (!ownsLevel()) return {false, false, "Replay Level changed before block initialization"};
                     initFromDef(bdg, item.def, level);
                 }
+#if defined(__ANDROID__)
+                if (a.hasCustomBlockVisualSynthesisAnchors()) {
+                    if (!ownsLevel()) return {false, false, "Replay Level changed before texture lookup"};
+                    auto const textures = legacyBlockTextures(mClientInstance.load(std::memory_order_acquire), a);
+                    if (!ownsLevel()) return {false, false, "Replay Level changed before visual injection"};
+                    injectBlockVisualComponents(a, added, textures);
+                }
+#endif
                 registeredCount = added.size();
             }
 
