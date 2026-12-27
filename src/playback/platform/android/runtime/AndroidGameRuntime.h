@@ -542,6 +542,14 @@ public:
     void                                                 grantPendingOfflineReplayTick();
     void                                                 endOfflineReplayTickGrant();
     void                                                 setExportThrottlingDisabled(bool disable);
+    void setInterruptionInputState(bool uiVisible, bool gameInputCaptured) noexcept;
+    void                                                 allowNextPauseMenu() noexcept;
+    void                                                 clearAllowNextPauseMenu() noexcept;
+    void                                                 requestNativePauseMenuOpen() noexcept;
+    void                                                 flushPendingNativePauseMenu(void* ci) noexcept;
+    void                                                 applyExportEcoMode(bool active) noexcept;
+    void                                                 recoverEcoModeAfterInterruptedExport() noexcept;
+    [[nodiscard]] bool                                   hasIdleGuardHooks() const noexcept;
 
     [[nodiscard]] bool configureExportRenderSize(uint32_t width, uint32_t height);
     void               restoreExportRenderSize();

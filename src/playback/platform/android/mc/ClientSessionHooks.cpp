@@ -666,6 +666,10 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (inGame || mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
         pollTopScreenName(ci);
     }
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
+        recoverEcoModeAfterInterruptedExport();
+        flushPendingNativePauseMenu(ci);
+    }
     updateLocalDimensionSnapshot(ci);
     processPendingCameraRay();
     processPendingBlockPick();

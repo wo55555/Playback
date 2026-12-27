@@ -4,7 +4,10 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/ui/InterruptionPolicy.h"
+#include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/exporting/ExportEcoModeController.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
@@ -753,6 +756,183 @@ float AndroidGameRuntime::HookOwner::lrpGetFovWithoutGameplayDetour(void* self) 
         loadOrigPtr(runtime.mHookOwner->origLrpGetFovWithoutGameplay)
     );
     return selectFov(runtime, orig ? orig(self) : core::camera::kDefaultCameraFov);
+}
+
+namespace {
+
+core::ui::InterruptionPolicy gInterruptionPolicy;
+
+void logEcoMode(exporting::EcoModeLogLevel level, std::string_view message) noexcept {
+    auto& ctx = game::activeContext();
+    switch (level) {
+    case exporting::EcoModeLogLevel::Debug:
+        playback::log::debug(ctx, message);
+        break;
+    case exporting::EcoModeLogLevel::Info:
+        playback::log::info(ctx, message);
+        break;
+    case exporting::EcoModeLogLevel::Warn:
+        playback::log::warn(ctx, message);
+        break;
+    }
+}
+
+exporting::ExportEcoModeController gEcoModeController{
+    exporting::EcoModeJournalCallbacks{
+        .write           = exporting::writeEcoModeJournal,
+        .clear           = exporting::clearEcoModeJournal,
+        .findInterrupted = exporting::findInterruptedEcoModeJournals,
+        .discard         = exporting::discardEcoModeJournals,
+    },
+    logEcoMode,
+};
+
+std::atomic_bool gInterruptionUiVisible{false};
+std::atomic_bool gInterruptionGameInputCaptured{false};
+
+[[nodiscard]] bool isExportActiveNow() noexcept {
+    return exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+}
+
+[[nodiscard]] core::ui::InterruptionContext currentInterruptionContext() noexcept {
+    bool const exportActive = isExportActiveNow();
+    if (exportActive) return {.exportActive = true};
+    return {
+        .exportActive      = false,
+        .uiVisible         = gInterruptionUiVisible.load(std::memory_order_acquire),
+        .gameInputCaptured = gInterruptionGameInputCaptured.load(std::memory_order_acquire),
+    };
+}
+
+[[nodiscard]] bool isIdleRouteString(void const* strAddr) noexcept {
+    uintptr_t const addr = mc::stripTag(strAddr);
+    if (!addr) return false;
+    std::array<uint8_t, 24> buf{};
+    if (!readProcessMemory(addr, buf.size(), buf.data())) return false;
+    constexpr std::string_view kIdleRoute = "/idle-route";
+    if ((buf[0] & 1u) == 0u) {
+        size_t const len = buf[0] >> 1u;
+        if (len != kIdleRoute.size()) return false;
+        return std::memcmp(buf.data() + 1u, kIdleRoute.data(), kIdleRoute.size()) == 0;
+    }
+    uint64_t  len     = 0;
+    uintptr_t dataPtr = 0;
+    std::memcpy(&len, buf.data() + 8u, sizeof(len));
+    std::memcpy(&dataPtr, buf.data() + 16u, sizeof(dataPtr));
+    if (len != kIdleRoute.size()) return false;
+    uintptr_t const dataAddr = mc::stripTag(dataPtr);
+    if (!dataAddr) return false;
+    std::array<char, kIdleRoute.size()> chars{};
+    if (!readProcessMemory(dataAddr, chars.size(), chars.data())) return false;
+    return std::memcmp(chars.data(), kIdleRoute.data(), kIdleRoute.size()) == 0;
+}
+
+[[nodiscard]] bool hasReadableValidVtable(void const* obj, AndroidGameAnchors const& a, uintptr_t& vptrOut) noexcept {
+    vptrOut = 0;
+    if (!isSanePtr(obj)) return false;
+    uintptr_t vptr = 0;
+    if (!readProcessMemory(mc::stripTag(obj), sizeof(vptr), &vptr)) return false;
+    if (!isValidVtable(vptr, a)) return false;
+    vptrOut = vptr;
+    return true;
+}
+
+[[nodiscard]] uintptr_t
+resolveInstanceVtableFnSafe(void const* obj, int slot, uintptr_t fallbackVa, AndroidGameAnchors const& a) noexcept {
+    uintptr_t vptr = 0;
+    if (!hasReadableValidVtable(obj, a, vptr)) return 0;
+    if (slot >= 0) {
+        uintptr_t const vptrAddr = mc::stripTag(vptr);
+        size_t const    offset   = static_cast<size_t>(slot) * sizeof(uintptr_t);
+        if (offset <= std::numeric_limits<uintptr_t>::max() - vptrAddr) {
+            uintptr_t fn = 0;
+            if (readProcessMemory(vptrAddr + offset, sizeof(fn), &fn) && isCodePtrInImage(fn, a)) {
+                return mc::stripTag(fn);
+            }
+        }
+    }
+    return isCodePtrInImage(fallbackVa, a) ? mc::stripTag(fallbackVa) : 0;
+}
+
+class AndroidEcoModePort final : public exporting::IEcoModeOptionPort {
+public:
+    AndroidEcoModePort(void* ci, AndroidGameAnchors const& anchors) noexcept : mCi(ci), mAnchors(anchors) {}
+
+    [[nodiscard]] exporting::EcoModeOptionState query() noexcept override {
+        void* const options = resolveOptions();
+        if (!options) return {};
+        auto const getFn = reinterpret_cast<OptionsGetEcoModeFn>(
+            resolveInstanceVtableFnSafe(options, mAnchors.optionsGetEcoModeSlot, mAnchors.optionsGetEcoModeVa, mAnchors)
+        );
+        if (!getFn) return {};
+        return {.available = true, .enabled = getFn(options)};
+    }
+
+    [[nodiscard]] bool set(bool enabled) noexcept override {
+        void* const options = resolveOptions();
+        if (!options) return false;
+        auto const setFn = reinterpret_cast<OptionsSetEcoModeFn>(
+            resolveInstanceVtableFnSafe(options, mAnchors.optionsSetEcoModeSlot, mAnchors.optionsSetEcoModeVa, mAnchors)
+        );
+        if (!setFn) return false;
+        setFn(options, enabled);
+        return true;
+    }
+
+private:
+    [[nodiscard]] void* resolveOptions() const noexcept {
+        if (!isSanePtr(mCi) || !mAnchors.hasEcoModeAnchors()) return nullptr;
+        auto const getOptionsFn = reinterpret_cast<CiPtrFn>(
+            resolveInstanceVtableFnSafe(mCi, mAnchors.ciGetOptionsSlot, mAnchors.ciGetOptionsVa, mAnchors)
+        );
+        if (!getOptionsFn) return nullptr;
+        void* const options     = getOptionsFn(mCi);
+        uintptr_t   optionsVptr = 0;
+        return hasReadableValidVtable(options, mAnchors, optionsVptr) ? options : nullptr;
+    }
+
+    void*                     mCi{nullptr};
+    AndroidGameAnchors const& mAnchors;
+};
+
+} // namespace
+
+bool AndroidGameRuntime::HookOwner::oreUiRouterPushRouteDetour(
+    void*       router,
+    void const* routeStr,
+    uint8_t     mode
+) {
+    auto&            runtime = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(runtime.mActiveDetours);
+    if (!runtime.isStopping() && gInterruptionPolicy.shouldSuppressIdleRoute(currentInterruptionContext())
+        && isIdleRouteString(routeStr)) {
+        return false;
+    }
+    auto const orig =
+        reinterpret_cast<OreUiRouterPushRouteFn>(loadOrigPtr(runtime.mHookOwner->origOreUiRouterPushRoute));
+    return orig ? orig(router, routeStr, mode) : false;
+}
+
+void AndroidGameRuntime::HookOwner::openPauseMenuDetour(void* unused, void* clientInstance) {
+    auto&            runtime = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(runtime.mActiveDetours);
+    if (!runtime.isStopping() && gInterruptionPolicy.shouldSuppressPauseMenu(currentInterruptionContext())) {
+        return;
+    }
+    auto const orig = reinterpret_cast<OpenPauseMenuInvokeFn>(loadOrigPtr(runtime.mHookOwner->origOpenPauseMenu));
+    if (orig) orig(unused, clientInstance);
+}
+
+int32_t AndroidGameRuntime::HookOwner::appPlatformGetFocusStateDetour(void* appPlatform) {
+    auto&            runtime = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(runtime.mActiveDetours);
+    if (!runtime.isStopping() && core::ui::InterruptionPolicy::shouldForceFocused(isExportActiveNow())
+        && runtime.mDetourAnchors.appFocusStateFocusedVal >= 0) {
+        return runtime.mDetourAnchors.appFocusStateFocusedVal;
+    }
+    auto const orig =
+        reinterpret_cast<AppPlatformGetFocusStateFn>(loadOrigPtr(runtime.mHookOwner->origAppPlatformGetFocusState));
+    return orig ? orig(appPlatform) : 0;
 }
 
 namespace {
@@ -1751,6 +1931,41 @@ bool AndroidGameRuntime::initialize() {
             "SoundSystemFMOD::playAt"
         );
     }
+    if (mDetourAnchors.hasIdleGuardAnchors()) {
+        if (installDetour(
+                mDetourAnchors.oreUiRouterPushRouteVa,
+                mDetourAnchors,
+                hookEntry<&HookOwner::oreUiRouterPushRouteDetour>(),
+                mHookOwner->origOreUiRouterPushRoute,
+                mHookOwner->oreUiRouterPushRouteHook,
+                mHookOwner->oreUiRouterPushRouteHooked,
+                "OreUI::Router::_pushRoute"
+            )) {
+            playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked OreUI::Router::_pushRoute");
+        }
+        if (installDetour(
+                mDetourAnchors.openPauseMenuVa,
+                mDetourAnchors,
+                hookEntry<&HookOwner::openPauseMenuDetour>(),
+                mHookOwner->origOpenPauseMenu,
+                mHookOwner->openPauseMenuHook,
+                mHookOwner->openPauseMenuHooked,
+                "openPauseMenu"
+            )) {
+            playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked openPauseMenu");
+        }
+        if (installDetour(
+                mDetourAnchors.appPlatformGetFocusStateVa,
+                mDetourAnchors,
+                hookEntry<&HookOwner::appPlatformGetFocusStateDetour>(),
+                mHookOwner->origAppPlatformGetFocusState,
+                mHookOwner->appPlatformGetFocusStateHook,
+                mHookOwner->appPlatformGetFocusStateHooked,
+                "AppPlatform::getFocusState"
+            )) {
+            playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked AppPlatform::getFocusState");
+        }
+    }
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
     mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
@@ -1907,6 +2122,9 @@ bool AndroidGameRuntime::shutdown() {
         mNameTagHooked.store(false, std::memory_order_release);
         mBgfxGlContextResizeHooked.store(false, std::memory_order_release);
         mBgfxResizeHooked.store(false, std::memory_order_release);
+        mHookOwner->oreUiRouterPushRouteHooked.store(false, std::memory_order_release);
+        mHookOwner->openPauseMenuHooked.store(false, std::memory_order_release);
+        mHookOwner->appPlatformGetFocusStateHooked.store(false, std::memory_order_release);
     }
     if (!mHookOwner->tryUnhook()) {
         playback::log::error(
@@ -1925,6 +2143,8 @@ bool AndroidGameRuntime::shutdown() {
 
     clearDimensionRuntime(true);
     releaseCapturedItemRegistry();
+    gInterruptionUiVisible.store(false, std::memory_order_release);
+    gInterruptionGameInputCaptured.store(false, std::memory_order_release);
     mInGameUpdate.store(false, std::memory_order_release);
     mLoggedItemRegistryCapture.store(false, std::memory_order_release);
     cancelAndroidGameAnchorsPrefetch();
@@ -2200,6 +2420,97 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.levelTicks                  = mLevelTicks.load(std::memory_order_relaxed);
     out.observedPackets             = mObservedPackets.load(std::memory_order_relaxed);
     return out;
+}
+
+void AndroidGameRuntime::setInterruptionInputState(bool uiVisible, bool gameInputCaptured) noexcept {
+    gInterruptionUiVisible.store(uiVisible, std::memory_order_release);
+    gInterruptionGameInputCaptured.store(gameInputCaptured, std::memory_order_release);
+}
+
+void AndroidGameRuntime::allowNextPauseMenu() noexcept {
+    gInterruptionPolicy.allowNextPauseMenu(isExportActiveNow());
+}
+
+void AndroidGameRuntime::clearAllowNextPauseMenu() noexcept {
+    gInterruptionPolicy.clearAllowNextPauseMenu();
+}
+
+void AndroidGameRuntime::requestNativePauseMenuOpen() noexcept {
+    gInterruptionPolicy.requestNativePauseMenuOpen(isExportActiveNow());
+}
+
+void AndroidGameRuntime::flushPendingNativePauseMenu(void* ci) noexcept {
+    bool const exportActive = isExportActiveNow();
+    if (!gInterruptionPolicy.takePendingNativePauseMenu(exportActive)) return;
+    if (!isSanePtr(ci) || mStopping.load(std::memory_order_acquire)) return;
+
+    bool const  hasLevel    = isSanePtr(mClientLevel.load(std::memory_order_acquire));
+    bool const  worldActive = mInWorld.load(std::memory_order_acquire);
+    std::string topScreen;
+    try {
+        topScreen = currentTopScreen();
+    } catch (...) {
+        return;
+    }
+    bool const loadingScreen = isDimensionTransitionScreenVisible() || topScreen == "progress_screen"
+                            || topScreen == "world_loading_progress_screen";
+    if (!core::ui::InterruptionPolicy::shouldOpenPendingPause(
+            exportActive, loadingScreen, hasLevel, worldActive, topScreen
+        )) {
+        return;
+    }
+
+    void* const rawInvoke = mHookOwner ? loadOrigPtr(mHookOwner->origOpenPauseMenu) : nullptr;
+    auto const  invokeFn  = reinterpret_cast<OpenPauseMenuInvokeFn>(
+        rawInvoke ? rawInvoke
+                  : (isCodePtrInImage(mDetourAnchors.openPauseMenuVa, mDetourAnchors)
+                         ? reinterpret_cast<void*>(mc::stripTag(mDetourAnchors.openPauseMenuVa))
+                         : nullptr)
+    );
+    if (!invokeFn) return;
+
+    struct AllowPauseGuard {
+        explicit AllowPauseGuard(AndroidGameRuntime& runtime) noexcept { runtime.allowNextPauseMenu(); }
+        ~AllowPauseGuard() noexcept { gInterruptionPolicy.clearAllowFlagOnly(); }
+    } guard(*this);
+
+    if (isExportActiveNow()) return;
+    try {
+        invokeFn(nullptr, ci);
+    } catch (...) {
+        try {
+            playback::log::warn(game::activeContext(), "AndroidGameRuntime: openPauseMenu invocation threw");
+        } catch (...) {}
+    }
+}
+
+void AndroidGameRuntime::applyExportEcoMode(bool active) noexcept {
+    if (!active && !gEcoModeController.isSuspended()) return;
+    if (mStopping.load(std::memory_order_acquire)) return;
+    if (!isOnGameThread()) {
+        try {
+            enqueueGameThreadCallback([this, active] { applyExportEcoMode(active); });
+        } catch (...) {}
+        return;
+    }
+    void* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (!isSanePtr(ci)) return;
+    AndroidEcoModePort port(ci, mDetourAnchors);
+    gEcoModeController.apply(active, port, true);
+}
+
+void AndroidGameRuntime::recoverEcoModeAfterInterruptedExport() noexcept {
+    if (gEcoModeController.isRecoveryChecked()) return;
+    void* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (!isSanePtr(ci) || mStopping.load(std::memory_order_acquire)) return;
+    AndroidEcoModePort port(ci, mDetourAnchors);
+    gEcoModeController.recoverInterrupted(port, true);
+}
+
+bool AndroidGameRuntime::hasIdleGuardHooks() const noexcept {
+    return mHookOwner && mHookOwner->oreUiRouterPushRouteHooked.load(std::memory_order_acquire)
+        && mHookOwner->openPauseMenuHooked.load(std::memory_order_acquire)
+        && mHookOwner->appPlatformGetFocusStateHooked.load(std::memory_order_acquire);
 }
 
 AndroidGameAnchors const& AndroidGameRuntime::anchors() const noexcept { return mAnchors; }

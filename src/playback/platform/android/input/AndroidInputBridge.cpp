@@ -6,6 +6,9 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/EditorInputState.h"
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#endif
 #include "playback/utils/Log.h"
 
 #include "imgui.h"
@@ -1312,6 +1315,9 @@ void syncFrame() {}
 void setUiVisible(bool visible) {
     detail::storeUiVisible(visible);
     platform::android::AndroidInputBridge::instance().onUiVisibleChanged(visible);
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(
+        isUiVisible(), isGameInputCaptured()
+    );
 }
 
 void setGameInputCaptured(bool captured) {
@@ -1319,6 +1325,9 @@ void setGameInputCaptured(bool captured) {
     if (captured && changed) {
         platform::android::AndroidInputBridge::instance().onGameInputCapturedChanged(true);
     }
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(
+        isUiVisible(), isGameInputCaptured()
+    );
 }
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
@@ -1330,6 +1339,7 @@ void releaseKeysForFocusLoss() { platform::android::AndroidInputBridge::instance
 void resetInputState() {
     detail::resetVisibilityAtomics();
     platform::android::AndroidInputBridge::instance().releaseAllForPause();
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(false, false);
 }
 
 } // namespace playback::editor::input

@@ -124,6 +124,11 @@ using ServerLevelSubTickFn     = void (*)(void* serverLevel);
 using LoopbackSendFn           = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn    = void (*)(void* options, int perspective);
 using OptionsGetBoolFn         = bool (*)(void* options);
+using OptionsGetEcoModeFn      = bool (*)(void* options);
+using OptionsSetEcoModeFn      = void (*)(void* options, bool enabled);
+using OreUiRouterPushRouteFn   = bool (*)(void* router, void const* routeStr, uint8_t mode);
+using OpenPauseMenuInvokeFn    = void (*)(void* unused, void* clientInstance);
+using AppPlatformGetFocusStateFn = int32_t (*)(void* appPlatform);
 using LrcCameraPosUpdaterFn    = void (*)(void* lrc, void* camState);
 using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEffects);
 using LrpGetFovWithoutGameplayFn = float (*)(void* self);
@@ -1225,11 +1230,26 @@ struct AndroidGameRuntime::HookOwner {
 
     void*             origLrpGetFovWithoutGameplay{};
     std::atomic<bool> lrpGetFovWithoutGameplayHooked{false};
+
+    static bool    oreUiRouterPushRouteDetour(void* router, void const* routeStr, uint8_t mode);
+    static void    openPauseMenuDetour(void* unused, void* clientInstance);
+    static int32_t appPlatformGetFocusStateDetour(void* appPlatform);
+    static_assert(std::is_same_v<decltype(&oreUiRouterPushRouteDetour), detail::OreUiRouterPushRouteFn>);
+    static_assert(std::is_same_v<decltype(&openPauseMenuDetour), detail::OpenPauseMenuInvokeFn>);
+    static_assert(std::is_same_v<decltype(&appPlatformGetFocusStateDetour), detail::AppPlatformGetFocusStateFn>);
+
+    void*             origOreUiRouterPushRoute{};
+    void*             origOpenPauseMenu{};
+    void*             origAppPlatformGetFocusState{};
+    std::atomic<bool> oreUiRouterPushRouteHooked{false};
+    std::atomic<bool> openPauseMenuHooked{false};
+    std::atomic<bool> appPlatformGetFocusStateHooked{false};
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
     detail::HookHandle hscShowSurvivalUiHook, actorIsSpectatorHook;
     detail::HookHandle hudTouchControlsVisibleHook;
+    detail::HookHandle oreUiRouterPushRouteHook, openPauseMenuHook, appPlatformGetFocusStateHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;

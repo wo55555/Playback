@@ -249,7 +249,6 @@ Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettin
         if (!settings.capacity || !settings.sampleCount || bool(settings.width) != bool(settings.height)
             || (!settings.width && settings.sampleCount != 1) || renderWidth > 16384 || renderHeight > 16384)
             return invalid("beginOfflineRender");
-        // ecoMode is a desktop scheduling hint; Android accepts it without changing policy.
         if (&c != &activeContext() || !isOk(surfaceMetrics())) return unavailable("beginOfflineRender");
         {
             std::lock_guard lock(c.mutex);
@@ -265,6 +264,7 @@ Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettin
         }
         rt.beginOfflineRenderTime();
         rt.setExportThrottlingDisabled(settings.disableThrottling);
+        rt.applyExportEcoMode(settings.ecoMode);
         std::lock_guard lock(c.mutex);
         c.offline      = settings;
         c.renderGuard  = g;
@@ -341,6 +341,11 @@ Status AndroidRenderDriver::endOfflineRender() {
     rt.endOfflineRenderTime();
     rt.restoreExportRenderSize();
     rt.setExportThrottlingDisabled(false);
+    if (rt.isOnGameThread()) {
+        rt.applyExportEcoMode(false);
+    } else {
+        rt.enqueueGameThreadCallback([] { runtime().applyExportEcoMode(false); });
+    }
     if (restore) rt.setExportClockHooksEnabled(false);
     if (step) {
         RenderReceipt r;
