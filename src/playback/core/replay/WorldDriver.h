@@ -243,7 +243,8 @@ private:
     void                              discardQueuedDispatches();
     void                              clearPendingPersistentOps();
     void                              flushPendingPersistentOps();
-    void applyBlockBatch(
+    // Returns false on terminal losses; remaining entries still need retrying.
+    bool applyBlockBatch(
         game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
     );
     [[nodiscard]] std::vector<format::PersistentBlockUpdateEntry> filterPersistentBlockUpdates(
@@ -312,6 +313,8 @@ private:
         mBlockOverridesRetryRevision   = 0;
         mBlockOverridesRetryGuard      = {};
         mBlockOverridesRetries         = 0;
+        mBlockOverridesFailed          = false;
+        mBlockOverridesExhausted       = false;
         mDeferredOverrides.clear();
     }
 
@@ -322,6 +325,7 @@ private:
     uint64_t                                     mBlockOverridesRetryRevision{0};
     game::WorldGuard                             mBlockOverridesRetryGuard{};
     uint32_t                                     mBlockOverridesRetries{};
+    bool                                         mBlockOverridesFailed{}, mBlockOverridesExhausted{};
     std::vector<format::PersistentBlockUpdateEntry> mDeferredOverrides;
     struct PersistentOp {
         game::WorldGuard                                                                                 guard;

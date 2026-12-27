@@ -100,7 +100,8 @@ private:
     void                    finishCleanup(bool deferred, TickOutcome& outcome);
     void                    requestOrphanSweep();
     void                    releasePacks();
-    void                    clearLaunchConfig() const;
+    bool                    clearLaunchConfig(bool required = false);
+    void                    cancelPendingLaunch();
     void                    cancelTransition(bool superseded);
     void                    failTransition(std::string_view reason);
     void                    clearDispatch();
@@ -117,7 +118,8 @@ private:
     std::atomic<Phase>                mPhase{Phase::Idle};
     bool                              mLeavingExisting{};
     bool                              mSessionFailed{};
-    bool                              mIdentityWarningLogged{};
+    bool                              mLaunchConfigRequired{};
+    std::string                       mCancelledLevelId;
     bool                              mOrphanSweepDone{};
     int                               mOrphanSweepAttempts{};
     std::optional<TimePoint>          mOrphanSweepRetryAt;

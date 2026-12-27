@@ -175,16 +175,19 @@ struct SpawnAndCameraSeed {
     context.snapshotContexts      = dispatch.snapshotContexts();
 
     std::vector<format::ReplayPacketEvent> packets;
-    if (dispatch.loadInitialSnapshotPackets(packets)) {
-        for (auto const& packet : packets) {
-            if (spec && packet.packetId == protocol::PacketIds::StartGame) {
-                protocol::StartGameEnvironmentValues env{};
-                if (protocol::parseStartGameEnvironment(packet.payload, env)) {
-                    spec->randomSeed = env.randomSeed;
-                }
+    std::string snapshotError;
+    if (!dispatch.loadInitialSnapshotPackets(packets, &snapshotError)) {
+        log::error(gameContext, "Replayer: cannot read initial snapshot in {}: {}", util::pathToUtf8(filePath), snapshotError);
+        return std::nullopt;
+    }
+    for (auto const& packet : packets) {
+        if (spec && packet.packetId == protocol::PacketIds::StartGame) {
+            protocol::StartGameEnvironmentValues env{};
+            if (protocol::parseStartGameEnvironment(packet.payload, env)) {
+                spec->randomSeed = env.randomSeed;
             }
-            if (packet.isConfiguration) context.initialConfigPackets.push_back({packet.packetId, packet.payload});
         }
+        if (packet.isConfiguration) context.initialConfigPackets.push_back({packet.packetId, packet.payload});
     }
     context.hasServerResourcePacks = hasEmbeddedPacks || snapshotDeclaresServerResourcePacks(packets);
     // Preserve the declaration so WorldSync can try local packs or report Skipped on launch and reload.
@@ -1085,13 +1088,27 @@ void Replayer::onClientUpdate(game::ClientUpdateSample const&) {
     // A seek starts a new settlement window. Discard excess stall time rather than carrying it forward.
     bool const reset = mLifecycleResetRequested.exchange(false, std::memory_order_relaxed);
     mDriver.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
-    if (auto reload = mDriver.sync().takePendingReload()) {
-        if (startOwned(reload->filePath)) {
-            std::lock_guard lock(mMutex);
-            int const       restore = std::clamp(reload->restoreTick, 0, std::max(0, mClock.totalTicks()));
-            queueArchiveSeekLocked(restore, true, false);
-        } else {
-            log::error(mHost.context(), "Failed to restart replay after world cleanup");
+    if (mDriver.sync().hasPendingReload()) {
+        auto const session = mHost.clientSession().sessionState();
+        PendingReloadInputs const menu{
+            .showingBlockingScreen = session.loadingScreenVisible,
+            .onStartMenu           = session.onStartMenu,
+            .startMenuOnStack      = session.startMenuOnStack,
+            .scheduledPopCount     = session.scheduledPopCount,
+            .screenModelReady      = session.screenModelReady,
+        };
+        PendingReloadAction action{};
+        if (auto reload = mDriver.sync().takePendingReload(menu, &action)) {
+            if (startOwned(reload->filePath)) {
+                std::lock_guard lock(mMutex);
+                int const       restore = std::clamp(reload->restoreTick, 0, std::max(0, mClock.totalTicks()));
+                queueArchiveSeekLocked(restore, true, false);
+            } else {
+                log::error(mHost.context(), "Failed to restart replay after world cleanup");
+            }
+        } else if (action == PendingReloadAction::PopToStartMenu && game::isReturnToStartPoppableScreen(session.screenName)) {
+            std::string_view const expected[]{session.screenName};
+            (void)mHost.clientSession().popTopScreenIfExpected(expected);
         }
     }
     (void)checkWorldLifecycleOwned(mDriver.worldState());

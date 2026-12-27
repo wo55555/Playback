@@ -108,7 +108,7 @@ namespace playback::core::utils {
 
     std::string truncated = truncateUtf8Bytes(trimSpaces(normalized), maxBytes);
     auto const  trimmed   = trimSpaces(truncated);
-    if (trimmed.empty() || trimmed == "." || trimmed == "..") return std::string(kFallback);
+    if (trimmed.empty() || trimmed == "." || trimmed == "..") return truncateUtf8Bytes(kFallback, maxBytes);
     return std::string(trimmed);
 }
 

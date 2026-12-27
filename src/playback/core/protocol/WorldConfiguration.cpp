@@ -33,13 +33,13 @@ std::vector<DimensionProfile> WorldConfigurationStore::customRegistrationPlan() 
 }
 
 std::vector<DimensionProfile> WorldConfigurationStore::dimensionDefinitionPlan() const {
+    constexpr std::string_view vanillaNames[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
     std::vector<DimensionProfile> plan;
     for (auto const& p : mProfiles) {
-        if (p.dimensionId >= 3) {
-            plan.push_back(p);
-        } else if (p.dimensionId >= 0 && (!isDefaultVanillaBounds(p.dimensionId, p.bounds) || !p.name.empty())) {
-            plan.push_back(p);
-        }
+        if (p.dimensionId < 0) continue;
+        if (isDefaultVanillaBounds(p.dimensionId, p.bounds)
+            && (p.name.empty() || p.name == vanillaNames[p.dimensionId])) continue;
+        plan.push_back(p);
     }
     std::ranges::sort(plan, {}, &DimensionProfile::dimensionId);
     return plan;

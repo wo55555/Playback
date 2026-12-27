@@ -140,7 +140,6 @@ bool WorldSync::hasJoinedReplayWorld() const noexcept { return phase() == Phase:
 void WorldSync::setPhase(Phase next) {
     mElapsed               = 0.0f;
     mSettled               = 0.0f;
-    mIdentityWarningLogged = false;
     mDeleteDispatched      = false;
     mPhase                 = next;
     publishReplayIsolation();
@@ -350,11 +349,22 @@ void WorldSync::releasePacks() {
     else mPackStatus = PackStatus::None;
 }
 
-void WorldSync::clearLaunchConfig() const {
+bool WorldSync::clearLaunchConfig(bool required) {
     auto const status = mHost.worldSession().clearReplayLaunchConfig();
-    if (auto const* error = game::errorOf(status); error && error->code != game::ErrorCode::Unavailable) {
+    if (auto const* error = game::errorOf(status)) {
+        if (!required && !mLaunchConfigRequired && error->code == game::ErrorCode::Unavailable) return true;
         report(status);
+        return false;
     }
+    mLaunchConfigRequired = false;
+    return true;
+}
+
+void WorldSync::cancelPendingLaunch() {
+    mCancelledLevelId = mLaunch.levelId;
+    mAwaitLaunch      = false;
+    report(mHost.worldSession().cancelPendingReplayLaunch(mCancelledLevelId));
+    requestOrphanSweep();
 }
 
 void WorldSync::requestOrphanSweep() {
@@ -442,7 +452,8 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
         mDeleteId = std::move(mLaunch.levelId);
         clearLaunchConfig();
     }
-    mLaunch          = std::move(launch);
+    mLaunch           = std::move(launch);
+    mLaunch.worldName = checked->levelName;
     mPreviousGuard   = session.guard;
     mLeavingExisting = !outsideWorld(session);
     mSessionFailed   = false;
@@ -475,7 +486,6 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         if (!game::isOk(result)) requestOrphanSweep();
         mDeleteId.clear();
     }
-    clearLaunchConfig();
     auto const path = mLaunch.enableServerResourcePacks ? mArchivePath : std::filesystem::path{};
     if (!reloadReplayResourcePacks(path, error)) {
         mSessionFailed = true;
@@ -491,16 +501,25 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         .resourcePackStack         = mResourcePackStack,
         .enableServerResourcePacks = mLaunch.enableServerResourcePacks,
     };
+    bool const required = !payloads.itemRegistry.empty()
+        || (payloads.enableServerResourcePacks
+            && (!payloads.resourcePacksInfo.empty() || !payloads.resourcePackStack.empty()));
+    if (!clearLaunchConfig(required)) {
+        mSessionFailed = true;
+        releasePacks();
+        setPhase(Phase::Failed);
+        return reject(error, "failed to clear replay launch config");
+    }
+    mLaunchConfigRequired = required;
     auto const configStatus = mHost.worldSession().prepareReplayLaunchConfig(payloads);
-    if (auto const* failure = game::errorOf(configStatus)) {
+    if (auto const* failure = game::errorOf(configStatus);
+        failure && (required || failure->code != game::ErrorCode::Unavailable)) {
         report(configStatus);
-        if (failure->code != game::ErrorCode::Unavailable) {
-            clearLaunchConfig();
-            mSessionFailed = true;
-            releasePacks();
-            setPhase(Phase::Failed);
-            return reject(error, failure->reason.empty() ? "replay launch config failed" : failure->reason);
-        }
+        clearLaunchConfig();
+        mSessionFailed = true;
+        releasePacks();
+        setPhase(Phase::Failed);
+        return reject(error, failure->reason.empty() ? "replay launch config failed" : failure->reason);
     }
     auto const result = mHost.worldSession().launchReplayWorld(mLaunch);
     if (auto const* failure = game::errorOf(result)) {
@@ -587,6 +606,17 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
 WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
     TickOutcome outcome;
     float const dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, kMaxTickDtSec) : 0.0f;
+    // Native entry can race cancellation even after cleanup has returned to Idle.
+    auto leaveLateArrival = [this](game::SessionState const& late) {
+        if (!late.inWorld || late.inServer || !late.guard.sessionId || late.levelId != mCancelledLevelId) return;
+        auto const status = mHost.worldSession().leaveReplayWorld(late.guard);
+        if (game::isOk(status)) mCancelledLevelId.clear();
+        else report(status);
+        requestOrphanSweep();
+    };
+    if (!mCancelledLevelId.empty() && phase() == Phase::Idle) {
+        leaveLateArrival(mHost.clientSession().sessionState());
+    }
     if (phase() == Phase::Idle) {
         if (!mOrphanSweepDone) sweepOrphanWorldsIfIdle();
         if (mReload && mCleanupFinishedAt
@@ -597,7 +627,8 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         return outcome;
     }
     if (phase() == Phase::Failed) return outcome;
-    auto const session  = mHost.clientSession().sessionState();
+    auto session = mHost.clientSession().sessionState();
+    if (!mCancelledLevelId.empty()) leaveLateArrival(session);
     float const previousElapsed = mElapsed;
     mElapsed += dt;
     if (phase() == Phase::Launching && mLeavingExisting) {
@@ -608,6 +639,13 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
             failLaunch("timed out leaving existing world", outcome);
         }
     } else if (phase() == Phase::Launching) {
+        if (session.inWorld && !session.levelId.empty() && !matchesLaunch(session)) {
+            mReload.reset();
+            failLaunch("Replay cancelled: entered another world: " + session.levelId, outcome);
+            if (mAwaitLaunch) cancelPendingLaunch();
+            finishCleanup(false, outcome);
+            return outcome;
+        }
         auto launch = mHost.worldSession().launchStatus();
         if (auto failure = game::errorOf(launch)) {
             if (failure->code != game::ErrorCode::Busy || mElapsed >= kLaunchTimeoutSec)
@@ -618,10 +656,6 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         bool const  current = status.levelId == mLaunch.levelId;
 
         bool const matches = current && matchesLaunch(session);
-        if (session.inWorld && !matches && !mIdentityWarningLogged) {
-            mIdentityWarningLogged = true;
-            log::warn(mHost.context(), "Ignoring unrelated world: " + session.levelId);
-        }
         if (current && status.progress == game::NativeProgress::Failed) {
             mAwaitLaunch = false;
             failLaunch(status.error.empty() ? "unknown error" : status.error, outcome);
@@ -635,9 +669,19 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         if (mSettled >= kLaunchSettleSec) {
             mAwaitLaunch = false;
             mJoinedGuard = session.guard;
+            bool warnedVanillaHeight = false;
             for (auto const& profile : mConfig.dimensionDefinitionPlan()) {
+                if (profile.dimensionId < protocol::kFirstCustomDimensionId) {
+                    auto const defaults = protocol::WorldConfigurationStore{}.resolveHeightBounds(profile.dimensionId);
+                    if (!warnedVanillaHeight && !defaults.degraded
+                        && (profile.bounds.minY != defaults.minY || profile.bounds.maxY != defaults.maxY)) {
+                        log::warn(mHost.context(), "Replay cannot override vanilla dimension heights; using native bounds");
+                        warnedVanillaHeight = true;
+                    }
+                    continue;
+                }
                 auto result = mHost.worldSession().installDimensionDefinition(session.guard, profile);
-                if (game::isOk(result) && profile.dimensionId >= protocol::kFirstCustomDimensionId)
+                if (game::isOk(result))
                     result = mHost.worldSession().registerDimension(session.guard, profile);
                 if (auto failure = game::errorOf(result)) {
                     failLaunch(failure->reason, outcome);
@@ -675,8 +719,9 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
                 report(status);
             } else if (mElapsed >= timeout) {
                 log::warn(mHost.context(), "Timed out waiting for cancelled replay launch: " + mLaunch.levelId);
-                mAwaitLaunch = false;
-                requestOrphanSweep();
+                cancelPendingLaunch();
+                session = mHost.clientSession().sessionState();
+                leaveLateArrival(session);
             } else {
                 auto result = mHost.worldSession().launchStatus();
                 auto status = std::get_if<game::LaunchStatus>(&result);
@@ -744,7 +789,12 @@ WorldSync::takePendingReload(std::optional<PendingReloadInputs> menu, PendingRel
     auto const time = now();
     if (!mCleanupFinishedAt) mCleanupFinishedAt = time;
     auto const session = mHost.clientSession().sessionState();
-    auto inputs = menu.value_or(PendingReloadInputs{.onStartMenu = true, .screenModelReady = session.clientAvailable});
+    auto inputs = menu.value_or(PendingReloadInputs{
+        .onStartMenu       = session.onStartMenu,
+        .startMenuOnStack  = session.startMenuOnStack,
+        .scheduledPopCount = session.scheduledPopCount,
+        .screenModelReady  = session.screenModelReady,
+    });
     inputs.showingBlockingScreen = inputs.showingBlockingScreen || session.loadingScreenVisible || !canDelete(session);
     inputs.popRateLimited =
         inputs.popRateLimited || (mLastPopAt && time - *mLastPopAt < milliseconds(kPendingReloadPopCooldownMs));

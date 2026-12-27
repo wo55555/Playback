@@ -31,6 +31,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <utility>
 
 namespace playback::core::replay {
@@ -851,28 +853,29 @@ void WorldDriver::setBlockOverrides(model::BlockOverrideSet overrides) {
 bool WorldDriver::hasBlockOverrides() const noexcept { return mHasBlockOverrides.load(std::memory_order_acquire); }
 
 // Leave only retryable entries in the batch. Count each terminal failure once.
-void WorldDriver::applyBlockBatch(
+bool WorldDriver::applyBlockBatch(
     game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
 ) {
     ScopedInternalBlockWriteGuard internalWriteGuard;
+    bool successful = true;
     auto result = mHost.persistentWorld().applyPersistentBlockUpdates(guard, updates);
     if (auto const* error = game::errorOf(result)) {
         if (error->code != game::ErrorCode::Unavailable && error->code != game::ErrorCode::Busy) {
             report(*error);
             addDrops(mDroppedBlocks, updates.size());
             updates.clear();
-            return;
+            return false;
         }
     } else {
         auto& outcome = std::get<game::PersistentBlockApplyOutcome>(result);
+        successful = !outcome.failed && outcome.applied + outcome.deferred.size() == updates.size();
         if (outcome.failed) {
             addDrops(mDroppedBlocks, outcome.failed);
             log::warn(mHost.context(), "Failed to apply {} persistent block update(s)", outcome.failed);
         }
         updates = std::move(outcome.deferred);
     }
-    if (updates.empty()) return;
-    if (retries >= limit) {
+    if (!updates.empty() && retries >= limit) {
         log::warn(
             mHost.context(),
             "Dropping {} deferred block update(s) in dimension {} after {} retries",
@@ -882,7 +885,9 @@ void WorldDriver::applyBlockBatch(
         );
         addDrops(mDroppedBlocks, updates.size());
         updates.clear();
+        return false;
     }
+    return successful;
 }
 
 void WorldDriver::reapplyBlockOverrides(bool force) {
@@ -899,6 +904,8 @@ void WorldDriver::reapplyBlockOverrides(bool force) {
         if (force || mBlockOverridesRetryGuard != guard || mBlockOverridesRetryRevision != revision) {
             resetAppliedBlockOverrides();
             entriesSnapshot = mBlockOverrides.entries;
+        } else if (mBlockOverridesExhausted) {
+            return;
         } else if (mBlockOverridesRetryCooldown > 0) {
             --mBlockOverridesRetryCooldown;
             return;
@@ -910,7 +917,11 @@ void WorldDriver::reapplyBlockOverrides(bool force) {
     for (auto const& entry : entriesSnapshot) {
         if (entry.dim != guard.dimensionId) continue;
         auto nbt = encodeCanonicalBlockNbt(entry.canonical);
-        if (nbt.empty()) continue;
+        if (nbt.empty()) {
+            mBlockOverridesFailed = true;
+            addDrops(mDroppedBlocks, 1);
+            continue;
+        }
         updates.push_back(
             format::PersistentBlockUpdateEntry{
                 .x        = entry.x,
@@ -925,10 +936,18 @@ void WorldDriver::reapplyBlockOverrides(bool force) {
     constexpr uint32_t kBlockOverridesRetryInterval = 30u;
     constexpr uint32_t kMaxOverrideRetries          = 4u;
     auto const         submittedCount               = updates.size();
-    auto const         dropsBefore                  = mDroppedBlocks;
-    if (!updates.empty()) applyBlockBatch(guard, updates, mBlockOverridesRetries, kMaxOverrideRetries);
+    if (!updates.empty() && !applyBlockBatch(guard, updates, mBlockOverridesRetries, kMaxOverrideRetries))
+        mBlockOverridesFailed = true;
+    mBlockOverridesRetryRevision = revision;
+    mBlockOverridesRetryGuard    = guard;
     if (updates.empty()) {
-        if (submittedCount > 0 && mDroppedBlocks == dropsBefore) {
+        if (mBlockOverridesFailed) {
+            mBlockOverridesExhausted = true;
+            log::warn(mHost.context(), "Persistent block override revision {} exhausted in dimension {} after {} retries",
+                      revision, guard.dimensionId, mBlockOverridesRetries);
+            return;
+        }
+        if (submittedCount > 0) {
             log::info(mHost.context(), "Applied {} persistent block override(s)", submittedCount);
         }
         resetAppliedBlockOverrides();
@@ -939,8 +958,6 @@ void WorldDriver::reapplyBlockOverrides(bool force) {
     mDeferredOverrides = std::move(updates);
     ++mBlockOverridesRetries;
     mBlockOverridesRetryCooldown = kBlockOverridesRetryInterval;
-    mBlockOverridesRetryRevision = revision;
-    mBlockOverridesRetryGuard    = guard;
 }
 
 std::vector<format::PersistentBlockUpdateEntry> WorldDriver::filterPersistentBlockUpdates(
@@ -1005,13 +1022,43 @@ void WorldDriver::flushPendingPersistentOps() {
     // Bound retries by flushes because the replay clock can be frozen during seek/export.
     constexpr uint32_t kMaxBlockRetries = 120u;
     auto ops = std::exchange(mPendingPersistentOps, {});
+    // A later batch supersedes a retry even when both first ran in this flush.
+    using Blocks = std::vector<format::PersistentBlockUpdateEntry>;
+    auto key = [](game::WorldGuard g, auto const& b) {
+        return std::tuple{g.generation, g.sessionId, g.dimensionId, b.x, b.y, b.z, b.layer};
+    };
+    using Key = decltype(key(game::WorldGuard{}, format::PersistentBlockUpdateEntry{}));
+    std::map<Key, Blocks const*> latest;
+    // Build the index only on a retry. A provider can enqueue a fresh batch before its older retry returns.
+    auto indexBatches = [&] {
+        if (ops.size() < 2 || !latest.empty()) return;
+        for (bool retry : {true, false}) {
+            for (auto const& op : ops) {
+                if ((op.retries != 0) != retry) continue;
+                if (auto const* blocks = std::get_if<Blocks>(&op.data)) {
+                    for (auto const& b : *blocks) latest[key(op.guard, b)] = blocks;
+                }
+            }
+        }
+    };
+    if (std::ranges::any_of(ops, [](auto const& op) { return op.retries != 0; })) indexBatches();
     for (auto& op : ops) {
-        if (auto* blocks = std::get_if<std::vector<format::PersistentBlockUpdateEntry>>(&op.data)) {
+        if (auto* blocks = std::get_if<Blocks>(&op.data)) {
+            auto superseded = [&](auto const& b) {
+                auto it = latest.find(key(op.guard, b));
+                return it != latest.end() && it->second != blocks;
+            };
+            if (op.retries) std::erase_if(*blocks, superseded);
+            if (blocks->empty()) continue;
             if (mHasBlockOverrides.load(std::memory_order_acquire)) {
                 *blocks = filterPersistentBlockUpdates(op.guard.dimensionId, *blocks);
                 if (blocks->empty()) continue;
             }
             applyBlockBatch(op.guard, *blocks, op.retries, kMaxBlockRetries);
+            if (!op.retries && !blocks->empty()) {
+                indexBatches();
+                std::erase_if(*blocks, superseded);
+            }
             if (!blocks->empty() && op.guard == activeGuard()) {
                 ++op.retries;
                 mPendingPersistentOps.push_back(std::move(op));

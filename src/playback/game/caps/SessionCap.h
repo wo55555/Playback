@@ -22,6 +22,8 @@ struct SessionState {
     std::optional<UuidBytes> localPlayerUuid;
     std::int32_t gameType{-1}, localViewSampleRate{};
     std::string worldName, levelId, screenName;
+    bool onStartMenu{}, startMenuOnStack{}, screenModelReady{};
+    std::int32_t scheduledPopCount{};
 };
 [[nodiscard]] constexpr bool isNonSpectatorSession(SessionState const& s) noexcept {
     return s.inWorld && s.playerAvailable && s.gameType >= 0 && s.gameType != 6;
@@ -50,6 +52,9 @@ hasSessionStateChanged(SessionState const& a, SessionState const& b) noexcept {
     return a.guard != b.guard || a.networkReady != b.networkReady || a.inWorld != b.inWorld
         || a.inServer != b.inServer || a.playerAvailable != b.playerAvailable || a.worldReady != b.worldReady
         || a.screenOpen != b.screenOpen || a.screenName != b.screenName
+        || a.onStartMenu != b.onStartMenu || a.startMenuOnStack != b.startMenuOnStack
+        || a.screenModelReady != b.screenModelReady || a.scheduledPopCount != b.scheduledPopCount
+        || a.loadingScreenVisible != b.loadingScreenVisible
         || a.waitingForDimensionAck != b.waitingForDimensionAck || a.leaveDone != b.leaveDone
         || a.localRuntimeId != b.localRuntimeId || a.gameType != b.gameType
         || a.replayPreview != b.replayPreview || a.levelId != b.levelId || a.worldName != b.worldName;
@@ -91,6 +96,8 @@ public:
     [[nodiscard]] virtual Status prepareReplayLaunchConfig(LaunchConfigPayloads const&) = 0;
     [[nodiscard]] virtual Status clearReplayLaunchConfig() = 0;
     [[nodiscard]] virtual Status launchReplayWorld(LaunchWorldRequest const&) = 0;
+    // Cancel only this launch; retain its identity for guarded leave if native entry races cancellation.
+    [[nodiscard]] virtual Status cancelPendingReplayLaunch(std::string_view levelId) = 0;
     [[nodiscard]] virtual Result<LaunchStatus> launchStatus() = 0;
     [[nodiscard]] virtual Status leaveReplayWorld(WorldGuard) = 0;
     [[nodiscard]] virtual Status changeDimension(WorldGuard, DimensionChangeRequest const&) = 0;
@@ -123,6 +130,9 @@ namespace world {
     return worldSessionCap(ctx).clearReplayLaunchConfig();
 }
 [[nodiscard]] inline Status launchReplayWorld(Context& ctx, LaunchWorldRequest const& request) { return worldSessionCap(ctx).launchReplayWorld(request); }
+[[nodiscard]] inline Status cancelPendingReplayLaunch(Context& ctx, std::string_view levelId) {
+    return worldSessionCap(ctx).cancelPendingReplayLaunch(levelId);
+}
 [[nodiscard]] inline Result<LaunchStatus> launchStatus(Context& ctx) { return worldSessionCap(ctx).launchStatus(); }
 [[nodiscard]] inline Status leaveReplayWorld(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).leaveReplayWorld(guard); }
 [[nodiscard]] inline Status changeDimension(Context& ctx, WorldGuard guard, DimensionChangeRequest const& request) { return worldSessionCap(ctx).changeDimension(guard, request); }

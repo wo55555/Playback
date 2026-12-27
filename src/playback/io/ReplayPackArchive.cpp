@@ -420,9 +420,15 @@ void pruneCache(std::filesystem::path const& sharedTempDir, std::filesystem::pat
     }
 }
 
-nlohmann::json readIndexFile(std::filesystem::path const& root) {
-    auto index = readJsonFile(root / "index.json");
-    if (index && parseIndex(*index)) return *index;
+std::optional<nlohmann::json> readIndexFile(std::filesystem::path const& path) {
+    if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found) return std::nullopt;
+    auto index = readJsonFile(path);
+    if (!index || !parseIndex(*index)) throw std::runtime_error("resource_packs/index.json is malformed or unreadable");
+    return index;
+}
+
+nlohmann::json indexForEmbedding(std::filesystem::path const& root) {
+    if (auto index = readIndexFile(root / "index.json")) return std::move(*index);
     return {
         {"formatVersion", IndexFormat            },
         {"packs",         nlohmann::json::array()}
@@ -694,7 +700,7 @@ EmbedJobResult embedServerPacks(
             return result;
         }
 
-        auto index = readIndexFile(root);
+        auto index = indexForEmbedding(root);
         for (auto const& pack : snapshot.announced) {
             if (isStopRequested(stopRequested)) break;
             if (pack.directory.empty()) continue;
@@ -764,7 +770,7 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
         if (!server || !server->contains("packs") || !(*server)["packs"].is_array()) return 0;
 
         auto                            root  = recordDir / "resource_packs";
-        auto                            index = readIndexFile(root);
+        auto                            index = indexForEmbedding(root);
         std::unordered_set<std::string> present;
         for (auto const& pack : index["packs"]) {
             if (!packOnDisk(root, pack.at("folder").get<std::string>())) continue;
@@ -834,14 +840,13 @@ writeReplayResourcePacks(playback::io::ArchiveEntryWriter& writer, std::filesyst
     PackExportStats stats;
     auto const      root      = recordDir / "resource_packs";
     auto const      indexPath = root / "index.json";
-    if (!std::filesystem::exists(indexPath)) {
+    auto const      index     = readIndexFile(indexPath);
+    if (!index) {
         if (std::filesystem::exists(root) && !std::filesystem::is_empty(root)) {
             throw std::runtime_error("Missing resource_packs/index.json for staged packs");
         }
         return stats;
     }
-    auto const index = readJsonFile(indexPath);
-    if (!index || !parseIndex(*index)) throw std::runtime_error("resource_packs/index.json is malformed or unreadable");
     if (!storePackFile(writer, IndexEntry, indexPath, static_cast<size_t>(std::filesystem::file_size(indexPath)))) {
         throw std::runtime_error("Unable to export resource pack index");
     }
@@ -943,10 +948,13 @@ std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem
         return std::nullopt;
     };
     std::unique_ptr<zip_t, decltype(&zip_close)> archive(zip_open(path.c_str(), ZIP_RDONLY, &zipError), &zip_close);
-    if (!archive) return skip(std::format("zipOpen({})", zipError));
+    if (!archive) throw std::runtime_error(std::format("Unable to open replay archive (zip error {})", zipError));
 
     auto const indexPosition = zip_name_locate(archive.get(), IndexEntry.data(), 0);
-    if (indexPosition < 0) return skip("noIndex");
+    if (indexPosition < 0) {
+        if (zip_error_code_zip(zip_get_error(archive.get())) == ZIP_ER_NOENT) return skip("noIndex");
+        throw std::runtime_error(std::format("Unable to locate resource_packs/index.json: {}", zip_strerror(archive.get())));
+    }
     zip_stat_t indexStat{};
     zip_stat_init(&indexStat);
     if (zip_stat_index(archive.get(), static_cast<zip_uint64_t>(indexPosition), 0, &indexStat) != 0
