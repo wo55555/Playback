@@ -1903,7 +1903,7 @@ TEST_F(PersistentOutcomeTest, FlushRequeuesDeferredPreservingGuardAndOrderCounts
     };
 
     // Flush 1: batch 1 fails 1 and defers {7, 1}; batch 2 defers {10}.
-    driver.drainPendingInjection(std::nullopt, false);
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
     ASSERT_EQ(platform.calls.size(), 2u);
     EXPECT_EQ(platform.calls[0].guard, guard);
     EXPECT_EQ(platform.calls[1].guard, guard);
@@ -1911,7 +1911,7 @@ TEST_F(PersistentOutcomeTest, FlushRequeuesDeferredPreservingGuardAndOrderCounts
     EXPECT_FALSE(driver.isReplaySettled());
 
     // Flush 2: preserves guard, batch order, and deferred element order; batch 2 succeeds.
-    driver.drainPendingInjection(std::nullopt, false);
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
     ASSERT_EQ(platform.calls.size(), 4u);
     EXPECT_EQ(platform.calls[2].guard, guard);
     ASSERT_EQ(platform.calls[2].updates.size(), 2u);
@@ -1925,13 +1925,13 @@ TEST_F(PersistentOutcomeTest, FlushRequeuesDeferredPreservingGuardAndOrderCounts
 
     // Flushes 3..120 keep deferring without inflating droppedBlocks or settling.
     for (int flush = 3; flush <= 120; ++flush) {
-        driver.drainPendingInjection(std::nullopt, false);
+        static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
         EXPECT_EQ(drops(), 1u);
         EXPECT_FALSE(driver.isReplaySettled());
     }
 
     // Flush 121 hits kMaxBlockRetries (120), drops the 2 remaining entries, and settles.
-    driver.drainPendingInjection(std::nullopt, false);
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
     EXPECT_EQ(drops(), 3u);
     EXPECT_TRUE(driver.isReplaySettled());
     auto const finalCallCount = platform.calls.size();

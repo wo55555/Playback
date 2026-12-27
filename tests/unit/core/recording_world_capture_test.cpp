@@ -574,6 +574,50 @@ TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPa
     EXPECT_EQ(local->name,"rotated");
 }
 
+TEST_F(WorldCaptureTest, InheritedModePrefersWorldDefaultOverStartGamePlayerMode) {
+    start();
+    auto checkMode = [&](int32_t sessionMode, int32_t worldMode, int32_t expected) {
+        session.gameType = sessionMode;
+        fake::setSessionState(ctx, session);
+        format::ByteBuffer packet;
+        packet.writeVarInt64(inputs.localActor->uniqueId);
+        packet.writeUnsignedVarInt64(inputs.localActor->runtimeId);
+        packet.writeVarInt(1); // Player joined in Creative.
+        for (int i = 0; i < 5; ++i) packet.writeFloat(0.f);
+        packet.writeUnsignedInt64(7);
+        packet.writeByte(0);
+        packet.writeByte(0);
+        packet.writeString("minecraft:plains");
+        packet.writeVarInt(0); // Dimension.
+        packet.writeVarInt(1); // Generator.
+        packet.writeVarInt(worldMode);
+        packet.writeBool(false);
+        for (int i = 0; i < 4; ++i) packet.writeVarInt(0); // Difficulty and spawn.
+        packet.writeBool(false);
+        packet.writeVarInt(0);
+        for (int i = 0; i < 3; ++i) packet.writeBool(false);
+        packet.writeVarInt(-1);
+        packet.writeUnsignedVarInt(0);
+        packet.writeBool(false);
+        packet.writeString("");
+        packet.writeFloat(0.f);
+        packet.writeFloat(0.f);
+        packet.writeUnsignedVarInt(0); // No game rules.
+        capture.onPassiveObservedPacket(ids::StartGame, packet.mBuffer);
+        ASSERT_TRUE(capture.beginRotationSnapshot(&error)) << error;
+        auto const bundle = capture.stepRotationSnapshot(true);
+        ASSERT_EQ(bundle.status, Status::Ready) << bundle.error;
+        auto const mode = std::ranges::find(
+            bundle.entityPackets, ids::UpdatePlayerGameType, &format::SerializedPacket::packetId
+        );
+        ASSERT_NE(mode, bundle.entityPackets.end());
+        EXPECT_EQ(protocol::extractUpdatePlayerGameType(mode->payload), expected);
+    };
+    checkMode(5, 2, 2); // Inherit Adventure.
+    checkMode(5, 5, 1); // Unknown world mode falls back to Creative.
+    checkMode(6, 0, 6); // Explicit Spectator overrides Survival.
+}
+
 TEST_F(WorldCaptureTest, MinimalLocalSpawnUsesMatchingPlayerListNameBeforeDefault) {
     start();
     auto expectSpawnName = [&](char const* displayName, char const* expected) {

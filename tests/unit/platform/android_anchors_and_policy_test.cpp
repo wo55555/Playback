@@ -231,7 +231,15 @@ constexpr Requirement blocks[] = {
     VA(vtableCompoundTag),
     VA(compoundTagDeletingDtorVa),
     VA(nbtIoReadVa),
+    SLOT(blockSerializationIdOff),
+    VA(vtableBinaryStream),
+    VA(vtableVarIntDataOutput),
+    VA(compoundTagWriteVa),
     VA(tryGetBlockFromNbtVa),
+    SLOT(blockSourceGetBlockSlot),
+    VA(blockSourceGetBlockVa),
+    SLOT(blockSourceGetExtraBlockSlot),
+    VA(blockSourceGetExtraBlockVa),
     SLOT(blockSourceSetBlockSlot),
     VA(blockSourceSetBlockVa),
     SLOT(blockSourceSetExtraBlockSlot),
@@ -333,6 +341,10 @@ TEST(AndroidAnchorsTest, RenderingPacksAndAudioRequireEachIndependentField) {
 TEST(AndroidAnchorsTest, WorldOperationsRequireEachIndependentField) {
     checkEachRequired(raycast, &Anchors::hasBlockRaycastHooks);
     checkEachRequired(blocks, &Anchors::hasPersistentBlockHooks);
+    auto block               = resolved(blocks);
+    block.compoundTagWriteVa = 0;
+    block.nbtIoWriteVa       = 0x1234;
+    EXPECT_TRUE(block.hasPersistentBlockHooks());
     checkEachRequired(serialization, &Anchors::hasChunkSerializationAnchors);
     checkEachRequired(dimensions, &Anchors::hasDimensionManagerAnchors);
 }
@@ -490,7 +502,6 @@ Anchors policyAnchors() {
     add(blocks);
     add(raycast);
     add(serialization);
-    a.vtableBinaryStream = 1;
     a.levelChunkSerializeSubChunkBlockEntitiesVa = 1;
     a.startGameBlockPropertiesOff = 0;
     a.digestServerBlockPropertiesVa = 1;
@@ -612,6 +623,18 @@ TEST(AndroidAnchorPolicyTest, SingleAnchorLossAffectsOnlyConsumersAndTheirAggreg
     drop(&Anchors::rprRefreshPacksVa, {&S::resourcePacks, &S::packEmbedding});
     drop(&Anchors::blockSourceClipVa, {&S::blockRaycast});
     drop(&Anchors::nbtIoReadVa, {&S::persistentBlocks});
+    drop(&Anchors::blockSerializationIdOff, {&S::persistentBlocks});
+    drop(&Anchors::compoundTagWriteVa, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetBlockSlot, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetBlockVa, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetExtraBlockSlot, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetExtraBlockVa, {&S::persistentBlocks});
+    drop(&Anchors::vtableBinaryStream, {&S::persistentBlocks, &S::persistentChunks});
+    drop(
+        &Anchors::vtableVarIntDataOutput,
+        {&S::persistentBlocks, &S::persistentChunks, &S::worldSnapshot},
+        "VarIntDataOutput vtable unresolved"
+    );
     drop(&Anchors::levelChunkLoadStateOff, {&S::persistentBlocks});
     drop(&Anchors::levelChunkStateLoadedVal, {&S::persistentBlocks});
     std::initializer_list<Field> const shared = {&S::persistentBlocks, &S::worldSnapshot};
