@@ -1259,6 +1259,39 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
             if (isolating && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {
                 bool const customRuntime = packetId == core::protocol::PacketIds::CustomRuntimePacket;
                 bool const worldJoined   = mReplayWorldJoined.load(std::memory_order_acquire);
+                if (!worldJoined) {
+                    if (packetId == core::protocol::PacketIds::StartGame) {
+                        // Nested packets must not take the late-isolation path during native setup.
+                        uint64_t generation;
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            generation = mReplayLaunchGeneration;
+                            mStartGameDispatchBlocked = true;
+                        }
+                        if (!self->origHandleFn || !isSanePtr(self->origHandler)) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: cannot forward StartGame: invalid original handler"
+                            );
+                            return;
+                        }
+                        self->origHandleFn(self->origHandler, netId, callback, pktSp);
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            if (generation != mReplayLaunchGeneration) return;
+                            mStartGameDispatchBlocked = false;
+                        }
+                        beginRecordedCustomBlocks();
+                        applyRecordedCustomBlocks(nullptr);
+                        return;
+                    }
+                    if (!hasPendingCustomBlocks() && hasRecordedStartGame()) {
+                        beginRecordedCustomBlocks();
+                    }
+                    if (hasPendingCustomBlocks()) {
+                        applyRecordedCustomBlocks(nullptr);
+                    }
+                }
                 if (customRuntime && worldJoined && (!read.valid || read.bytes.empty()) && !read.oversized) {
                     read.bytes =
                         serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &read.oversized);

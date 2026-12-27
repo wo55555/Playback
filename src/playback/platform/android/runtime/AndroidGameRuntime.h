@@ -408,32 +408,42 @@ public:
         bool        enableServerResourcePacks
     ) {
         std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
+        std::lock_guard registryLock(mRegistryMutex);
         std::lock_guard lock(mReplayLaunchMutex);
         auto packs = enableServerResourcePacks && !resourcePacksInfo.empty() && !resourcePackStack.empty()
             ? std::make_shared<ReplayPackSnapshot const>(ReplayPackSnapshot{
                   mReplayLaunchGeneration + 1, std::move(resourcePacksInfo), std::move(resourcePackStack)
               })
             : nullptr;
+        auto startGameSnap = !startGame.empty()
+            ? std::make_shared<ReplayStartGameSnapshot const>(
+                  ReplayStartGameSnapshot{mReplayLaunchGeneration + 1, std::move(startGame)}
+              )
+            : nullptr;
         ++mReplayLaunchGeneration;
         mReplayLaunchActive              = true;
         mReplayEnableServerResourcePacks = enableServerResourcePacks;
-        mReplayStartGameBytes            = std::move(startGame);
+        mReplayStartGame                 = std::move(startGameSnap);
         mReplayItemRegistryBytes         = std::move(itemRegistry);
         mReplayPacks                     = std::move(packs);
+        resetCustomBlockState();
         retiredStack                     = std::move(mPendingReplayStack);
         mHasRecordedItemRegistry.store(!mReplayItemRegistryBytes.empty(), std::memory_order_release);
         mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
+        mLoggedStartGameAnchorWarning.store(false, std::memory_order_release);
     }
 
     void clearReplayLaunchConfig() {
         std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
+        std::lock_guard registryLock(mRegistryMutex);
         std::lock_guard lock(mReplayLaunchMutex);
         ++mReplayLaunchGeneration;
         mReplayLaunchActive              = false;
         mReplayEnableServerResourcePacks = false;
-        mReplayStartGameBytes.clear();
+        mReplayStartGame.reset();
         mReplayItemRegistryBytes.clear();
         mReplayPacks.reset();
+        resetCustomBlockState();
         retiredStack = std::move(mPendingReplayStack);
         mHasRecordedItemRegistry.store(false, std::memory_order_release);
         mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
@@ -460,6 +470,16 @@ public:
 
     [[nodiscard]] bool takeStartGameAnchorWarningOnce() noexcept {
         return !mLoggedStartGameAnchorWarning.exchange(true, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] bool hasRecordedStartGame() const noexcept {
+        std::lock_guard lock(mReplayLaunchMutex);
+        return mReplayLaunchActive && mReplayStartGame && !mStartGameDispatchBlocked;
+    }
+    void               beginRecordedCustomBlocks() noexcept;
+    void               applyRecordedCustomBlocks(void* level = nullptr) noexcept;
+    [[nodiscard]] bool hasPendingCustomBlocks() const noexcept {
+        return mHasPendingCustomBlocks.load(std::memory_order_acquire);
     }
 
     using LaunchWorldCallback = std::function<void(bool, std::string)>;
@@ -1223,12 +1243,29 @@ private:
     std::filesystem::path          mActivePackMountDir;
     std::filesystem::path          mActivePackSharedTempDir;
 
+    // Always acquire registry before launch when both are needed. Native calls can reenter
+    // on this thread; never hold the launch mutex across them.
+    std::recursive_mutex mRegistryMutex;
+    enum class BlockPhase { Idle, Pending, Applying, Applied, Failed };
+    BlockPhase mBlockPhase{BlockPhase::Idle};
+    bool       mStartGameDispatchBlocked{false}; // protected by mReplayLaunchMutex
+
+    void resetCustomBlockState() noexcept { // both locks held
+        mBlockPhase               = BlockPhase::Idle;
+        mStartGameDispatchBlocked = false;
+        mHasPendingCustomBlocks.store(false, std::memory_order_release);
+    }
+
     mutable std::mutex mReplayLaunchMutex;
     uint64_t           mReplayLaunchGeneration{0};
     bool               mReplayLaunchActive{false};
     bool               mReplayEnableServerResourcePacks{false};
-    std::string        mReplayStartGameBytes;
-    std::string        mReplayItemRegistryBytes;
+    struct ReplayStartGameSnapshot {
+        uint64_t    generation{};
+        std::string bytes;
+    };
+    std::shared_ptr<ReplayStartGameSnapshot const> mReplayStartGame;
+    std::string                                    mReplayItemRegistryBytes;
     struct ReplayPackSnapshot {
         uint64_t    generation;
         std::string info;
@@ -1236,9 +1273,10 @@ private:
     };
     std::shared_ptr<ReplayPackSnapshot const>  mReplayPacks;
     std::shared_ptr<detail::ScopedMcSharedPtr> mPendingReplayStack;
-    std::atomic<bool>  mHasRecordedItemRegistry{false};
-    std::atomic<bool>  mLoggedItemRegistrySubWarning{false};
-    std::atomic<bool>  mLoggedStartGameAnchorWarning{false};
+    std::atomic<bool>                          mHasRecordedItemRegistry{false};
+    std::atomic<bool>                          mHasPendingCustomBlocks{false};
+    std::atomic<bool>                          mLoggedItemRegistrySubWarning{false};
+    std::atomic<bool>                          mLoggedStartGameAnchorWarning{false};
 };
 
 } // namespace playback::platform::android

@@ -359,13 +359,21 @@ Status AndroidWorldSessionDriver::prepareReplayLaunchConfig(LaunchConfigPayloads
             payloads.enableServerResourcePacks
         );
     }
-    if (!payloads.startGame.empty() && rt.takeStartGameAnchorWarningOnce()) {
-        log::warn(
-            mContext,
-            "AndroidWorldSessionDriver: StartGame payload staged ({}B), but Android custom block definition "
-            "registration is pending native anchors",
-            payloads.startGame.size()
-        );
+    if (!payloads.startGame.empty()) {
+        if (rt.anchors().hasCustomBlockRegistrationAnchors()) {
+            log::info(
+                mContext,
+                "AndroidWorldSessionDriver: StartGame custom block registration armed ({}B)",
+                payloads.startGame.size()
+            );
+        } else if (rt.takeStartGameAnchorWarningOnce()) {
+            log::warn(
+                mContext,
+                "AndroidWorldSessionDriver: StartGame payload staged ({}B), but Android custom block definition "
+                "registration is pending native anchors",
+                payloads.startGame.size()
+            );
+        }
     }
     return okStatus();
 }
