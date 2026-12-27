@@ -30,7 +30,7 @@ class AndroidWorldActorDriver final : public game::IActorAccessCap {
     game::Context& mContext;
     core::replay::ItemUseTickTracker mItemUse;
     WorldGuard mUseGuard{};
-    std::weak_ptr<core::replay::EntityRenderPoseStore const> mUseStore;
+    std::weak_ptr<core::replay::EntityRenderPoseStore> mUseStore;
     int64_t mUseTick{-1};
     struct Track {
         uint64_t runtimeId{}, registry{};
@@ -1059,13 +1059,16 @@ Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format
         ProbeResult key{};
         bool player{};
         auto* actor = replayActor(rt, g, move.actorUniqueId, rid, key, player);
+        auto const store = mUseStore.lock();
         if (!actor) {
+            if (store) store->removeWalkAnimation(move.actorUniqueId);
             mTracks.erase(move.actorUniqueId);
             mItemUse.endUse(move.actorUniqueId);
             return okStatus();
         }
         auto& track = mTracks[move.actorUniqueId];
         if (track.runtimeId != rid || track.registry != key.registry || track.entity != key.entityId) {
+            if (store) store->removeWalkAnimation(move.actorUniqueId);
             mItemUse.endUse(move.actorUniqueId);
             track = {rid, key.registry, key.entityId};
         }
@@ -1079,9 +1082,14 @@ Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format
         float const dz = hasPrevPos ? (move.z - prevZ) : 0.0f;
         std::optional<float> walkDistDelta;
         if (!riding && hasPrevPos) walkDistDelta = std::hypot(dx, dz);
+        auto const previousSpeed = track.walk.speedNew;
+        auto const previousPos   = track.walk.pos;
         core::replay::stepWalkAnimation(track.walk, dx, dz, riding, static_cast<int>(mUseTick));
         track.walking = true;
         mc::applyWalkAnimation(actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, walkDistDelta);
+        if (store) {
+            store->queueWalkAnimation(move.actorUniqueId, previousSpeed, track.walk.speedNew, previousPos, track.walk.pos);
+        }
         return okStatus();
     });
 }
@@ -1090,6 +1098,7 @@ Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint
     return onGameThread(c, "resetEntityInterpolation", g, [&](Runtime& rt) {
         std::erase_if(mTracks, [&](auto const& entry) {
             if (entry.second.runtimeId != id) return false;
+            if (auto store = mUseStore.lock()) store->removeWalkAnimation(entry.first);
             mItemUse.endUse(entry.first);
             return true;
         });
@@ -1253,15 +1262,20 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
 }
 
 bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::optional<bool> bulk, bool hold) {
-    std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    std::shared_ptr<core::replay::EntityRenderPoseStore> store;
     std::optional<int64_t> subjectId;
     {
         std::lock_guard lock(mContext.mutex);
-        store = mContext.entityPoseSampler.store;
+        // WorldDriver owns a mutable store; this driver publishes the walk intervals for its actors.
+        store = std::const_pointer_cast<core::replay::EntityRenderPoseStore>(mContext.entityPoseSampler.store);
         subjectId = (mContext.presentationGuard == g) ? mContext.presentation.observer.subjectActorId : std::nullopt;
     }
     auto const tick = store ? store->lastCommittedTick() : -1;
-    if (mUseGuard != g || mUseStore.lock() != store || tick < mUseTick) {
+    auto const previousStore = mUseStore.lock();
+    if (mUseGuard != g || previousStore != store || tick < mUseTick) {
+        if (previousStore) {
+            for (auto const& entry : mTracks) previousStore->removeWalkAnimation(entry.first);
+        }
         mTracks.clear();
         mItemUse.beginTick(false);
         mUseGuard = g;
@@ -1288,6 +1302,7 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
         bool player{};
         auto* actor = replayActor(rt, g, id, rid, key, player);
         if (!actor || rid != track.runtimeId || key.registry != track.registry || key.entityId != track.entity) {
+            if (store) store->removeWalkAnimation(id);
             mItemUse.endUse(id);
             it = mTracks.erase(it);
             continue;
@@ -1299,12 +1314,17 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
             bool const snap = bulk.value_or(false);
             if (moved) track.walk.lastTick = static_cast<int>(tick);
             if (track.walking && !snap) {
+                auto const previousSpeed = track.walk.speedNew;
+                auto const previousPos   = track.walk.pos;
                 auto const result = core::replay::decayIdleWalkAnimation(track.walk, static_cast<int>(tick));
                 if (result != core::replay::WalkIdleResult::Skipped) {
                     mc::decayWalkDistPrev(actor, a);
                     mc::applyWalkAnimation(
                         actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, std::nullopt
                     );
+                    if (store) {
+                        store->queueWalkAnimation(id, previousSpeed, track.walk.speedNew, previousPos, track.walk.pos);
+                    }
                     track.walking = result != core::replay::WalkIdleResult::Settled;
                 }
             }
@@ -1323,7 +1343,11 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
         auto* actor = replayActor(rt, g, *subjectId, rid, key, player);
         if (actor && player) syncUse(rt, actor, *subjectId, hold);
     }
-    if (changed) mUseTick = tick;
+    if (changed) {
+        // Idle decay runs after WorldDriver commits the movement samples for this tick.
+        if (store) store->commitTick(tick);
+        mUseTick = tick;
+    }
     return ready;
 }
 

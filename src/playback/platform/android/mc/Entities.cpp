@@ -390,6 +390,7 @@ struct ActorMotion {
     SavedComponent<Vec2Data>                 renderRotation;
     SavedComponent<HeadBodyRotData>          head, body;
     SavedComponent<MovementInterpolatorData> movement;
+    SavedComponent<MobWalkAnimationData>     walkAnim;
 
     bool capture(uintptr_t actor, ActorTransform const& t) {
         state.address    = t.state;
@@ -409,6 +410,8 @@ struct ActorMotion {
         probe(head, kActorHeadRotationComponentId);
         probe(body, kMobBodyRotationComponentId);
         probe(movement, kMovementInterpolatorComponentId);
+        bool walkValid = true;
+        walkAnim.address = probeEntityComponentAddress(actor, kMobWalkAnimationComponentId, walkAnim.value, walkValid);
         return valid;
     }
 
@@ -436,8 +439,23 @@ struct ActorMotion {
         if (body.address) *body.address = {bodyYaw, snap ? bodyYaw : body.value.cur};
     }
 
+    void pinRenderPose(Vec3Data pos, Vec2Data rot, float headYaw, float bodyYaw) const {
+        // The sampled pose already includes the frame fraction. Keep the tick velocity for animation queries.
+        *state.address = {pos, pos, state.value.posDelta};
+        if (renderPosition.address) *renderPosition.address = pos;
+        *rotation.address = {rot.x, rot.y, rot.x, rot.y};
+        if (renderRotation.address) *renderRotation.address = rot;
+        if (head.address) *head.address = {headYaw, headYaw};
+        if (body.address) *body.address = {bodyYaw, bodyYaw};
+    }
+
+    void freezeRender() const {
+        pinRenderPose(state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur);
+    }
+
     void freeze() const {
-        pin(state.value.pos, state.value.pos, {rotation.value.pitch, rotation.value.yaw}, head.value.cur, body.value.cur, true);
+        freezeRender();
+        state.address->posDelta = {};
     }
 
     void stop(AndroidGameAnchors const& a, MovementInterpolatorData target) const {
@@ -448,6 +466,7 @@ struct ActorMotion {
     }
 
     void restore() const {
+        walkAnim.restore();
         movement.restore();
         body.restore();
         head.restore();
@@ -659,13 +678,17 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         if (mc::isActorRiding(actor, a) || mc::isActorSleeping(actor, a)) return true;
         int64_t uid{};
         std::optional<core::replay::EntityRenderPose> pose;
+        std::optional<core::replay::EntityWalkAnimationSample> walk;
         if (readComponent(addr, kActorUniqueIdComponentId, uid) && uid && uid != -1) {
             if (!seen.insert(uid).second) return true;
-            if (entityTime && sampler) pose = sampler.sample(uid, *entityTime);
+            if (entityTime && sampler) {
+                pose = sampler.sample(uid, *entityTime);
+                if (pose && !core::replay::EntityRenderPoseStore::isFinitePose(*pose)) pose.reset();
+                if (pose) walk = sampler.sampleWalkAnimation(uid, *entityTime);
+            }
         } else if (!paused || !unidentified.insert(addr).second) {
             return true;
         }
-        if (pose && !core::replay::EntityRenderPoseStore::isFinitePose(*pose)) pose.reset();
         if (!pose && !paused) return true;
         ActorMotion motion;
         if (!motion.capture(addr, t)) return true;
@@ -673,13 +696,23 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         // Render-only writes must not trigger simulation callbacks.
         if (pose) {
             Vec3Data const pos{pose->position.x, pose->position.y, pose->position.z};
-            motion.pin(pos, motion.state.value.posPrev, {pose->pitch, pose->yaw}, pose->headYaw, pose->bodyYaw);
-            if (motion.movement.address) *motion.movement.address = {};
-        } else {
-            motion.freeze();
+            Vec2Data const rot{pose->pitch, pose->yaw};
+            motion.pinRenderPose(pos, rot, pose->headYaw, pose->bodyYaw);
+            if (motion.movement.address) *motion.movement.address = {pos, rot, pose->headYaw, 0, 0, 0, 0, {}};
+        } else if (paused) {
+            motion.freezeRender();
             if (auto* m = motion.movement.address) {
                 m->posSteps = m->rotSteps = m->headYawSteps = 0;
                 m->isActive = 0;
+            }
+        }
+        if (auto* anim = motion.walkAnim.address) {
+            if (walk) {
+                anim->walkAnimSpeedO = walk->speed;
+                anim->walkAnimSpeed  = walk->speed;
+                anim->walkAnimPos    = walk->pos;
+            } else if (paused) {
+                anim->walkAnimSpeedO = motion.walkAnim.value.walkAnimSpeed;
             }
         }
         return true;
@@ -771,7 +804,7 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     }
     if (isCodePtrInImage(a.actorSetRotVa, a))
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
-    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw, false, skipPos);
+    motion.pin(pos, previous, rot, sample.headYaw, sample.bodyYaw, !skipPos, skipPos);
     if (!skipPos) {
         motion.stop(a, {pos, rot, sample.headYaw, 0, 0, 0, 0, {}});
     } else if (auto* m = motion.movement.address) {
