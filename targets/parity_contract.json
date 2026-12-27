@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "game_domains": {
     "audio": {
       "cap_headers": ["src/playback/game/caps/RenderAudioCap.h"],
@@ -162,7 +162,9 @@
       "hasSubChunkDirectHooks",
       "hasPersistentNbtExtractAnchors",
       "hasFirstPersonHandsAnchors",
-      "hasObserverSkinHudAnchors"
+      "hasObserverSkinHudAnchors",
+      "hasIdleGuardAnchors",
+      "hasEcoModeAnchors"
     ],
     "version_boundaries": [
       {
@@ -170,9 +172,190 @@
         "required_from": "1.26.20",
         "reason": "DimensionManager::mDimensionFactory and _registerCustomDimensionWithFactory do not exist in 1.26.10-1.26.13"
       }
+    ],
+    "internal_predicates": [
+      "hasCoreCameraHooks",
+      "hasPacketHooks",
+      "hasPacketReplayHooks",
+      "hasWorldLaunchHooks",
+      "hasWorldTimeHooks",
+      "hasLevelSimPauseHooks",
+      "hasDimensionTeleportHooks",
+      "hasDimensionAckHooks",
+      "hasDimensionTransitionScreenHooks",
+      "hasSeekFreezeHooks",
+      "hasPersistentItemHooks",
+      "hasActorEnumerationAnchors",
+      "hasRegistryAnchors",
+      "hasCustomBlockRegistrationAnchors",
+      "hasCustomBlockGeometryPreloadAnchors",
+      "hasCustomBlockVisualSynthesisAnchors",
+      "hasCameraRollAnchors",
+      "hasItemInUseComponentAnchors",
+      "hasAnimCompInvalidateAnchors",
+      "hasPlayerUseSyncAnchors",
+      "hasItemRegistryScopeAnchors"
     ]
   },
   "min_public_game_functions": 81,
+  "required_behaviors": {
+    "render_pose_scope": {
+      "shared_header": "src/playback/core/replay/ActorPoseWritePlan.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/visuals/ReplayEntityInterpolator.cpp",
+        "tokens": ["makeRenderPosePlan", "makeWalkAnimPlan"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Entities.cpp",
+        "tokens": ["makeRenderPosePlan", "makeRenderFreezePlan", "makeWalkAnimPlan"]
+      },
+      "unit_test": "tests/unit/core/actor_pose_write_plan_test.cpp"
+    },
+    "tick_move": {
+      "shared_header": "src/playback/core/replay/ActorPoseWritePlan.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/drivers/WorldActorDriver.cpp",
+        "tokens": ["makeTickMovePlan"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Entities.cpp",
+        "tokens": ["makeTickMovePlan"]
+      },
+      "unit_test": "tests/unit/core/actor_pose_write_plan_test.cpp"
+    },
+    "simulation_reset": {
+      "shared_header": "src/playback/core/replay/ActorPoseWritePlan.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/drivers/ViewDriver.cpp",
+        "tokens": ["setObserverFeet", "mPosDelta", "mPosPrev"],
+        "optional": true,
+        "rationale": "Windows currently resets observer motion manually in WindowsViewDriver::setObserverFeet rather than calling makeResetPlan."
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Entities.cpp",
+        "tokens": ["makeResetPlan"]
+      },
+      "unit_test": "tests/unit/core/actor_pose_write_plan_test.cpp"
+    },
+    "walk_history": {
+      "shared_header": "src/playback/core/replay/EntityRenderPoseStore.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/drivers/WorldActorDriver.cpp",
+        "tokens": [
+          "stepWalkAnimation",
+          "decayIdleWalkAnimation",
+          "queueReplayEntityWalkAnimation",
+          "removeReplayEntityWalkAnimation"
+        ]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/drivers/WorldActorDriver.cpp",
+        "tokens": [
+          "stepWalkAnimation",
+          "decayIdleWalkAnimation",
+          "queueWalkAnimation",
+          "removeWalkAnimation"
+        ]
+      },
+      "unit_test": "tests/unit/core/entity_pose_interpolation_test.cpp"
+    },
+    "idle_route": {
+      "shared_header": "src/playback/core/ui/InterruptionPolicy.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/hooks/IdleDetectionHooks.cpp",
+        "tokens": ["gInterruptionPolicy", "shouldSuppressIdleRoute"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Client.cpp",
+        "tokens": ["gInterruptionPolicy", "shouldSuppressIdleRoute", "hasIdleGuardAnchors"]
+      },
+      "unit_test": "tests/unit/core/interruption_and_ecomode_test.cpp"
+    },
+    "auto_pause": {
+      "shared_header": "src/playback/core/ui/InterruptionPolicy.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/hooks/IdleDetectionHooks.cpp",
+        "tokens": ["gInterruptionPolicy", "shouldSuppressPauseMenu"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Client.cpp",
+        "tokens": ["gInterruptionPolicy", "shouldSuppressPauseMenu", "hasIdleGuardAnchors"]
+      },
+      "unit_test": "tests/unit/core/interruption_and_ecomode_test.cpp"
+    },
+    "focus_override": {
+      "shared_header": "src/playback/core/ui/InterruptionPolicy.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/hooks/IdleDetectionHooks.cpp",
+        "tokens": ["InterruptionPolicy::shouldForceFocused"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Client.cpp",
+        "tokens": ["InterruptionPolicy::shouldForceFocused", "hasIdleGuardAnchors"]
+      },
+      "unit_test": "tests/unit/core/interruption_and_ecomode_test.cpp"
+    },
+    "eco_mode_recovery": {
+      "shared_header": "src/playback/exporting/ExportEcoModeController.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/hooks/ExportEcoMode.cpp",
+        "tokens": ["gEcoModeController", "apply", "recoverInterrupted"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/Client.cpp",
+        "tokens": ["gEcoModeController", "apply", "recoverInterrupted", "hasEcoModeAnchors"]
+      },
+      "unit_test": "tests/unit/core/interruption_and_ecomode_test.cpp"
+    }
+  },
+  "windows_hook_mapping": {
+    "BlockOverrideHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["block_override"],
+      "android_equivalent": "src/playback/platform/android/runtime/AndroidBlockOverrideHooks.h"
+    },
+    "CameraRenderHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["render_pose_scope"],
+      "android_equivalent": "src/playback/platform/android/mc/ClientRenderClock.cpp"
+    },
+    "EditorInput.cpp": {
+      "kind": "platform_optional",
+      "optional_feature": "desktop",
+      "rationale": "Windows desktop keyboard routing via KeyInputRouter and Win32 window messages; Android routes touch and overlay input."
+    },
+    "ExportEcoMode.cpp": {
+      "kind": "parity",
+      "behaviors": ["eco_mode_recovery"],
+      "android_equivalent": "src/playback/platform/android/mc/Client.cpp"
+    },
+    "GuiScaleHooks.cpp": {
+      "kind": "platform_optional",
+      "optional_feature": "desktop",
+      "rationale": "Windows desktop GUI scale override hook; Android uses overlay viewport sizing."
+    },
+    "IdleDetectionHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["idle_route", "auto_pause", "focus_override"],
+      "android_equivalent": "src/playback/platform/android/mc/Client.cpp"
+    },
+    "OfflineRenderClockHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["export_frame_control"],
+      "android_equivalent": "src/playback/platform/android/mc/ClientRenderClock.cpp"
+    },
+    "OfflineRenderTimeHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["offline_render_time"],
+      "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
+    },
+    "SeekFreezeHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["seek_freeze"],
+      "android_equivalent": "src/playback/platform/android/mc/ClientRenderClock.cpp"
+    }
+  },
+  "parity_waivers": [],
   "platform_optional_features": {
     "desktop": {
       "platforms": ["windows"],

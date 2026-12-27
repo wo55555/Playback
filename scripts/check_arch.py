@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
 import posixpath
@@ -312,6 +313,25 @@ ANDROID_STUB_MARKER = re.compile(
     r'\b(?-i:STUB|PLACEHOLDER)\b|\b(?:stub|placeholder)\s*:',
     re.IGNORECASE | re.MULTILINE,
 )
+ANDROID_SOFT_SKIP_MARKER = re.compile(
+    r'desktop\b.{0,24}\bhint|accepts?\s+it\s+without|without\s+changing\s+policy|'
+    r'no-op\s+on\s+android|ignored\s+on\s+android',
+    re.IGNORECASE,
+)
+PARITY_WAIVER_TAG_RE = re.compile(r'PARITY-WAIVER:([A-Za-z0-9._-]+)')
+PARITY_WAIVER_KEYS = frozenset({'id', 'behavior', 'platform', 'rationale', 'owner', 'expires'})
+REQUIRED_BEHAVIORS = frozenset({
+    'render_pose_scope',
+    'tick_move',
+    'simulation_reset',
+    'walk_history',
+    'idle_route',
+    'auto_pause',
+    'focus_override',
+    'eco_mode_recovery',
+})
+ANDROID_ANCHOR_PREDICATE_RE = re.compile(r'\bbool\s+(has\w+(?:Anchors|Hooks))\s*\(\s*\)\s*const\b')
+POSE_SNAP_DEFAULT_RE = re.compile(r'\bbool\s+snap\s*=\s*false\b')
 
 
 def _strip_disabled_blocks(text: str) -> str:
@@ -431,7 +451,12 @@ def _contract_strings(value, label: str) -> set[str]:
 
 
 def _check_anchor_policy(policy: dict) -> set[str]:
-    _contract_object(policy, 'android_anchor_policy', {'supported_version_lines', 'required_all_versions', 'version_boundaries'})
+    _contract_object(policy, 'android_anchor_policy', {
+        'supported_version_lines',
+        'required_all_versions',
+        'version_boundaries',
+        'internal_predicates',
+    })
     lines = _contract_strings(policy['supported_version_lines'], 'supported_version_lines')
     matrix = json.loads((ROOT / 'targets/matrix.json').read_text(encoding='utf-8'))
     # Experimental Android packages are shipped and must be covered too.
@@ -455,15 +480,150 @@ def _check_anchor_policy(policy: dict) -> set[str]:
         if name in required or name in conditional or entry['required_from'] not in lines:
             raise ValueError(f'duplicate predicate or unsupported version boundary: {entry}')
         conditional.add(name)
+    raw_internal = policy['internal_predicates']
+    if (not isinstance(raw_internal, list)
+            or not all(isinstance(v, str) and v.strip() for v in raw_internal)
+            or len(set(raw_internal)) != len(raw_internal)):
+        raise ValueError('internal_predicates requires a list of unique non-empty strings')
+    internal = set(raw_internal)
+    overlap = (internal & required) | (internal & conditional)
+    if overlap:
+        raise ValueError(f'internal_predicates overlaps required/boundary predicates: {sorted(overlap)}')
     runtime = ROOT / 'src/playback/platform/android/runtime'
     known = set()
     for header in ('AndroidGameAnchors.h', 'AndroidPacketAnchors.h'):
         source = strip_cpp_comments((runtime / header).read_text(encoding='utf-8'))
         known.update(re.findall(r'\bbool\s+(has\w+)\s*\(\s*\)\s*const\b', source))
-    unknown = (required | conditional) - known
+    unknown = (required | conditional | internal) - known
     if unknown:
         raise ValueError(f'unknown Android anchor predicates: {sorted(unknown)}')
     return conditional
+
+
+def _parse_parity_waivers(raw: object) -> dict[str, dict]:
+    if not isinstance(raw, list):
+        raise ValueError('parity_waivers must be a list')
+    waivers: dict[str, dict] = {}
+    for entry in raw:
+        _contract_object(entry, 'parity waiver', set(PARITY_WAIVER_KEYS))
+        for field in PARITY_WAIVER_KEYS:
+            if not isinstance(entry[field], str) or not entry[field].strip():
+                raise ValueError(f'parity waiver field {field!r} must be a non-empty string')
+        wid = entry['id']
+        if wid in waivers:
+            raise ValueError(f'duplicate parity waiver id: {wid}')
+        if entry['platform'] not in ('windows', 'android'):
+            raise ValueError(f'invalid parity waiver platform for {wid}: {entry["platform"]!r}')
+        try:
+            datetime.date.fromisoformat(entry['expires'])
+        except ValueError as exc:
+            raise ValueError(f'invalid ISO expiry date for parity waiver {wid}: {entry["expires"]!r}') from exc
+        waivers[wid] = entry
+    return waivers
+
+
+def _check_required_behaviors(behaviors: object, registered_unit_tests: set[str]) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(behaviors, dict) or set(behaviors) != REQUIRED_BEHAVIORS:
+        raise ValueError(f'required_behaviors requires keys {sorted(REQUIRED_BEHAVIORS)}')
+    for name, entry in sorted(behaviors.items()):
+        _contract_object(entry, f'required_behaviors.{name}',
+                         {'shared_header', 'windows_binding', 'android_binding', 'unit_test'})
+        shared_rel = entry['shared_header']
+        if not isinstance(shared_rel, str) or not (ROOT / shared_rel).is_file():
+            errors.append(f'[parity-contract] required_behaviors.{name}: missing shared_header {shared_rel!r}')
+        unit_rel = entry['unit_test']
+        if not isinstance(unit_rel, str) or unit_rel not in registered_unit_tests or not (ROOT / unit_rel).is_file():
+            errors.append(f'[parity-contract] required_behaviors.{name}: unit_test not registered in tests.unit: {unit_rel!r}')
+        for platform in ('windows', 'android'):
+            label = f'required_behaviors.{name}.{platform}_binding'
+            binding = entry[f'{platform}_binding']
+            if not isinstance(binding, dict):
+                raise ValueError(f'{label} must be an object')
+            allowed = {'file', 'tokens'} | ({'optional', 'rationale'} if name == 'simulation_reset' else set())
+            extra = set(binding) - allowed
+            if extra or 'file' not in binding or 'tokens' not in binding:
+                raise ValueError(f'{label} requires file and tokens (allowed: {sorted(allowed)})')
+            is_optional = bool(binding.get('optional', False))
+            if is_optional and (not isinstance(binding.get('rationale'), str) or not binding['rationale'].strip()):
+                raise ValueError(f'{label}: optional binding requires a non-empty rationale')
+            rel = binding['file']
+            path = ROOT / rel if isinstance(rel, str) else None
+            if not isinstance(rel, str) or path is None or not path.is_file():
+                if not is_optional:
+                    errors.append(f'[parity-contract] {label}: missing file {rel!r}')
+                continue
+            tokens = _contract_strings(binding['tokens'], f'{label}.tokens')
+            code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+            for token in sorted(tokens):
+                if token not in code:
+                    errors.append(f'[parity-contract] {label}: missing token {token!r} in {rel}')
+    return errors
+
+
+def _check_windows_hook_mapping(mapping: object, optional_features: dict) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(mapping, dict):
+        raise ValueError('windows_hook_mapping must be an object')
+    hooks_dir = ROOT / 'src/playback/platform/windows/hooks'
+    actual = {p.name for p in hooks_dir.glob('*.cpp') if p.is_file()}
+    mapped = set(mapping)
+    for missing in sorted(actual - mapped):
+        errors.append(f'[parity-contract] windows_hook_mapping: missing mapping for {missing}')
+    for stale in sorted(mapped - actual):
+        errors.append(f'[parity-contract] windows_hook_mapping: stale mapping for {stale}')
+    for hook_name, entry in sorted(mapping.items()):
+        if not isinstance(entry, dict) or entry.get('kind') not in ('parity', 'platform_optional'):
+            raise ValueError(f'windows_hook_mapping.{hook_name}: kind must be "parity" or "platform_optional"')
+        if entry['kind'] == 'parity':
+            _contract_object(entry, f'windows_hook_mapping.{hook_name}', {'kind', 'behaviors', 'android_equivalent'})
+            _contract_strings(entry['behaviors'], f'windows_hook_mapping.{hook_name}.behaviors')
+            eq = entry['android_equivalent']
+            if not isinstance(eq, str) or not (ROOT / eq).is_file():
+                errors.append(f'[parity-contract] windows_hook_mapping.{hook_name}: missing android_equivalent {eq!r}')
+        else:
+            _contract_object(entry, f'windows_hook_mapping.{hook_name}', {'kind', 'optional_feature', 'rationale'})
+            if entry['optional_feature'] not in optional_features:
+                errors.append(
+                    f'[parity-contract] windows_hook_mapping.{hook_name}: unknown optional_feature '
+                    f'{entry["optional_feature"]!r}'
+                )
+            if not isinstance(entry['rationale'], str) or not entry['rationale'].strip():
+                raise ValueError(f'windows_hook_mapping.{hook_name}.rationale must be a non-empty string')
+    return errors
+
+
+def _check_android_soft_skip_markers(
+    waivers: dict[str, dict],
+    today: datetime.date | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    check_date = today or datetime.date.today()
+    for path in _platform_game_files('android'):
+        text = path.read_text(encoding='utf-8-sig')
+        lines = text.splitlines()
+        for marker in ANDROID_SOFT_SKIP_MARKER.finditer(text):
+            line_no = text.count('\n', 0, marker.start()) + 1
+            window = '\n'.join(lines[max(0, line_no - 3):min(len(lines), line_no + 2)])
+            tags = PARITY_WAIVER_TAG_RE.findall(window)
+            valid = False
+            reason = 'missing PARITY-WAIVER:<ID>'
+            for wid in tags:
+                waiver = waivers.get(wid)
+                if waiver is None:
+                    reason = f'unknown PARITY-WAIVER:{wid}'
+                    continue
+                if datetime.date.fromisoformat(waiver['expires']) < check_date:
+                    reason = f'expired PARITY-WAIVER:{wid} (expired {waiver["expires"]})'
+                    continue
+                valid = True
+                break
+            if not valid:
+                errors.append(
+                    f'[parity-contract] {path.relative_to(ROOT)}:{line_no}: '
+                    f'soft-skip marker {marker[0].strip()!r} ({reason})'
+                )
+    return errors
 
 
 def _platform_game_files(platform: str) -> list[pathlib.Path]:
@@ -756,7 +916,7 @@ _INDEPENDENT_SAMPLE = re.compile(
 
 def _resamples_in_helper(body: str) -> bool:
     return bool(_UI_CLOCK.search(body) or _INDEPENDENT_SAMPLE.search(body)
-                or re.search(r'\b(?:snapshot|liveRenderClock|resolvePreviewFrame)\(', body))
+                or re.search(r'(?<!\.)(?<!->)\b(?:snapshot|liveRenderClock|resolvePreviewFrame)\(', body))
 
 
 def _follow_consumes_samples(code: str) -> bool:
@@ -975,13 +1135,18 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                               object_pairs_hook=_unique_contract_keys)
         _contract_object(contract, 'contract', {'schema_version', 'game_domains', 'capabilities',
                                                  'android_anchor_policy', 'real_backend_tests',
-                                                 'min_public_game_functions', 'platform_optional_features'})
+                                                 'min_public_game_functions', 'platform_optional_features',
+                                                 'required_behaviors', 'windows_hook_mapping',
+                                                 'parity_waivers'})
         minimum = contract['min_public_game_functions']
         if type(minimum) is not int or minimum < 1:
             raise ValueError('min_public_game_functions must be a positive integer')
-        if type(contract['schema_version']) is not int or contract['schema_version'] != 1:
-            raise ValueError('expected schema_version 1')
+        if type(contract['schema_version']) is not int or contract['schema_version'] != 2:
+            raise ValueError('expected schema_version 2')
         conditional = _check_anchor_policy(contract['android_anchor_policy'])
+        waivers = _parse_parity_waivers(contract['parity_waivers'])
+        registered_unit_tests = {p for p in groups.get('tests.unit', []) if isinstance(p, str)}
+        errors.extend(_check_required_behaviors(contract['required_behaviors'], registered_unit_tests))
         platforms = ('windows', 'android')
         domains = _contract_object(contract['game_domains'], 'game_domains', GAME_DOMAINS)
         caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
@@ -1094,11 +1259,14 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 if not isinstance(feat[field], str) or not feat[field].strip():
                     raise ValueError(f'platform_optional_features.{feat_name}.{field} must be a non-empty string')
 
+        errors.extend(_check_windows_hook_mapping(contract['windows_hook_mapping'], optional_features))
+
         for path in _platform_game_files('android'):
             text = path.read_text(encoding='utf-8-sig')
             for marker in ANDROID_STUB_MARKER.finditer(text):
                 line = text.count('\n', 0, marker.start()) + 1
                 errors.append(f'[parity-contract] {path.relative_to(ROOT)}:{line}: stub marker {marker[0].strip()!r}')
+        errors.extend(_check_android_soft_skip_markers(waivers))
 
         capabilities = _contract_object(contract['capabilities'], 'capabilities', PARITY_CAPABILITIES)
         for name, capability in capabilities.items():
@@ -2378,6 +2546,123 @@ def check_no_retired_legacy_modules() -> list[str]:
     return errors
 
 
+def _parse_struct_fields(source: str, struct_name: str) -> list[str]:
+    match = re.search(rf'\bstruct\s+{re.escape(struct_name)}\s*\{{', source)
+    if not match:
+        return []
+    idx = match.end()
+    depth = 1
+    while idx < len(source) and depth > 0:
+        if source[idx] == '{':
+            depth += 1
+        elif source[idx] == '}':
+            depth -= 1
+        idx += 1
+    if depth != 0:
+        return []
+    body = source[match.end():idx - 1]
+    fields: list[str] = []
+    for stmt in body.split(';'):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        parts: list[str] = []
+        nested = 0
+        start = 0
+        for pos, ch in enumerate(stmt):
+            if ch in '{(<':
+                nested += 1
+            elif ch in '})>':
+                nested -= 1
+            elif ch == ',' and nested == 0:
+                parts.append(stmt[start:pos])
+                start = pos + 1
+        parts.append(stmt[start:])
+        for part in parts:
+            cleaned = re.sub(r'\{[^{}]*\}', '', part)
+            cleaned = cleaned.split('=')[0].strip()
+            cleaned = re.sub(r'\[[^\]]*\]', '', cleaned)
+            idents = re.findall(r'[A-Za-z_]\w*', cleaned)
+            if idents:
+                fields.append(idents[-1])
+    return fields
+
+
+def check_offline_render_settings_parity() -> list[str]:
+    errors: list[str] = []
+    cap_rel = 'src/playback/game/caps/RenderAudioCap.h'
+    cap_path = ROOT / cap_rel
+    if not cap_path.is_file():
+        return [f'[offline-render-settings] missing {cap_rel}']
+    cap_code = strip_cpp_comments(cap_path.read_text(encoding='utf-8-sig'))
+    fields = _parse_struct_fields(cap_code, 'OfflineRenderSettings')
+    if not fields:
+        return [f'[offline-render-settings] could not parse struct OfflineRenderSettings in {cap_rel}']
+    for platform in ('windows', 'android'):
+        rel = f'src/playback/platform/{platform}/drivers/RenderDriver.cpp'
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[offline-render-settings] missing {rel}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        for field in fields:
+            if not re.search(rf'\b{re.escape(field)}\b', code):
+                errors.append(f'[offline-render-settings] {rel}: missing field {field!r}')
+    return errors
+
+
+def check_android_anchor_predicate_closure() -> list[str]:
+    errors: list[str] = []
+    contract_path = ROOT / 'targets/parity_contract.json'
+    if not contract_path.is_file():
+        return ['[android-anchor-closure] missing targets/parity_contract.json']
+    try:
+        contract = json.loads(contract_path.read_text(encoding='utf-8'), object_pairs_hook=_unique_contract_keys)
+        policy = contract['android_anchor_policy']
+        listed = (
+            set(policy.get('required_all_versions', []))
+            | {e['predicate'] for e in policy.get('version_boundaries', []) if isinstance(e, dict) and 'predicate' in e}
+            | set(policy.get('internal_predicates', []))
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f'[android-anchor-closure] invalid targets/parity_contract.json: {exc}']
+    runtime = ROOT / 'src/playback/platform/android/runtime'
+    declared: set[str] = set()
+    for header in ('AndroidGameAnchors.h', 'AndroidPacketAnchors.h'):
+        path = runtime / header
+        if not path.is_file():
+            errors.append(f'[android-anchor-closure] missing src/playback/platform/android/runtime/{header}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        declared.update(ANDROID_ANCHOR_PREDICATE_RE.findall(code))
+    for missing in sorted(declared - listed):
+        errors.append(
+            f'[android-anchor-closure] predicate {missing!r} is unlisted in '
+            f'required_all_versions, version_boundaries, or internal_predicates'
+        )
+    return errors
+
+
+def check_pose_write_discipline() -> list[str]:
+    errors: list[str] = []
+    targets = (
+        'src/playback/platform/android/mc/Entities.cpp',
+        'src/playback/platform/windows/visuals/ReplayEntityInterpolator.cpp',
+    )
+    for rel in targets:
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[pose-write] missing {rel}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        for match in POSE_SNAP_DEFAULT_RE.finditer(code):
+            line_no = code.count('\n', 0, match.start()) + 1
+            errors.append(
+                f'[pose-write] {rel}:{line_no}: bare default parameter {match.group(0)!r} is forbidden'
+            )
+    return errors
+
+
 def main() -> int:
     groups, errors = _load_source_manifest()
     errors.extend(check_source_manifest_and_build_parity(groups))
@@ -2386,6 +2671,9 @@ def main() -> int:
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
     errors.extend(check_parity_contract(groups))
+    errors.extend(check_offline_render_settings_parity())
+    errors.extend(check_android_anchor_predicate_closure())
+    errors.extend(check_pose_write_discipline())
     errors.extend(check_render_clock_discipline())
     errors.extend(check_replay_session_contract())
     check_no_game_defs_in_mc(errors)

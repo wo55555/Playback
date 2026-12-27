@@ -1,3 +1,5 @@
+import datetime
+import json
 from pathlib import Path
 import re
 import sys
@@ -198,6 +200,158 @@ class RenderClockDiscipline(unittest.TestCase):
         self.reject(ANDROID, 'mProjectionQueue.clearLatest();', '', diagnostic)
         self.reject(ANDROID, 'if (captureProjection) enqueueCurrentCameraProjection();',
                     'if (captureProjection && published) enqueueCurrentCameraProjection();', diagnostic)
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+
+
+class ParityContractChecks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        root_patch = patch.object(check_arch, 'ROOT', self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+    def test_android_soft_skip_markers(self):
+        rel = 'src/playback/platform/android/drivers/RenderDriver.cpp'
+        waivers = {
+            'W1': {
+                'id': 'W1',
+                'behavior': 'eco_mode_recovery',
+                'platform': 'android',
+                'rationale': 'temporary',
+                'owner': 'team',
+                'expires': '2026-12-31',
+            },
+        }
+        today = datetime.date(2026, 6, 1)
+
+        _write_files(self.root, {rel: '// ecoMode is a desktop scheduling hint\nvoid apply() {}\n'})
+        errors = check_arch._check_android_soft_skip_markers(waivers, today=today)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('missing PARITY-WAIVER:<ID>', errors[0])
+
+        _write_files(self.root, {rel: '// PARITY-WAIVER:W1\n// ecoMode is a desktop scheduling hint\nvoid apply() {}\n'})
+        self.assertEqual(check_arch._check_android_soft_skip_markers(waivers, today=today), [])
+
+        expired = check_arch._check_android_soft_skip_markers(waivers, today=datetime.date(2027, 1, 1))
+        self.assertEqual(len(expired), 1)
+        self.assertIn('expired PARITY-WAIVER:W1', expired[0])
+
+    def test_offline_render_settings_parity(self):
+        cap = 'src/playback/game/caps/RenderAudioCap.h'
+        win = 'src/playback/platform/windows/drivers/RenderDriver.cpp'
+        and_ = 'src/playback/platform/android/drivers/RenderDriver.cpp'
+        files = {
+            cap: 'struct OfflineRenderSettings {\n    bool ecoMode = false;\n    int quality = 0;\n};\n',
+            win: 'void apply(OfflineRenderSettings const& s) { (void)s.ecoMode; (void)s.quality; }\n',
+            and_: 'void apply(OfflineRenderSettings const& s) { (void)s.ecoMode; (void)s.quality; }\n',
+        }
+        _write_files(self.root, files)
+        self.assertEqual(check_arch.check_offline_render_settings_parity(), [])
+
+        _write_files(self.root, {and_: 'void apply(OfflineRenderSettings const& s) { (void)s.quality; /* ecoMode */ }\n'})
+        errors = check_arch.check_offline_render_settings_parity()
+        self.assertEqual(errors, [f"[offline-render-settings] {and_}: missing field 'ecoMode'"])
+
+    def test_android_anchor_predicate_closure(self):
+        contract = 'targets/parity_contract.json'
+        game_h = 'src/playback/platform/android/runtime/AndroidGameAnchors.h'
+        pkt_h = 'src/playback/platform/android/runtime/AndroidPacketAnchors.h'
+        payload = {
+            'android_anchor_policy': {
+                'required_all_versions': ['hasCoreAnchors'],
+                'version_boundaries': [],
+                'internal_predicates': [],
+            },
+        }
+        _write_files(self.root, {
+            contract: json.dumps(payload),
+            game_h: 'struct A { bool hasCoreAnchors() const noexcept { return true; } };\n',
+            pkt_h: 'struct P {};\n',
+        })
+        self.assertEqual(check_arch.check_android_anchor_predicate_closure(), [])
+
+        _write_files(self.root, {
+            game_h: (
+                'struct A {\n'
+                '    bool hasCoreAnchors() const noexcept { return true; }\n'
+                '    bool hasFooAnchors() const noexcept { return true; }\n'
+                '};\n'
+            ),
+        })
+        errors = check_arch.check_android_anchor_predicate_closure()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("predicate 'hasFooAnchors' is unlisted", errors[0])
+
+    def test_pose_write_discipline(self):
+        android = 'src/playback/platform/android/mc/Entities.cpp'
+        windows = 'src/playback/platform/windows/visuals/ReplayEntityInterpolator.cpp'
+        _write_files(self.root, {
+            android: 'void writePose(bool snap) { (void)snap; } // bool snap = false\n',
+            windows: 'void writePose(bool snap) { (void)snap; }\n',
+        })
+        self.assertEqual(check_arch.check_pose_write_discipline(), [])
+
+        _write_files(self.root, {android: 'void writePose(bool snap = false) { (void)snap; }\n'})
+        errors = check_arch.check_pose_write_discipline()
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f'[pose-write] {android}:1:', errors[0])
+
+    def test_required_behaviors_tokens(self):
+        shared = 'src/playback/game/Shared.h'
+        unit = 'tests/unit/test_behavior.cpp'
+        win = 'src/playback/platform/windows/WinBinding.cpp'
+        and_ = 'src/playback/platform/android/AndBinding.cpp'
+        _write_files(self.root, {
+            shared: '// shared\n',
+            unit: '// unit\n',
+            win: 'void f() { baseToken(); reqToken(); }\n',
+            and_: 'void f() { baseToken(); reqToken(); }\n',
+        })
+        behaviors = {
+            name: {
+                'shared_header': shared,
+                'windows_binding': {'file': win, 'tokens': ['reqToken' if name == 'render_pose_scope' else 'baseToken']},
+                'android_binding': {'file': and_, 'tokens': ['reqToken' if name == 'render_pose_scope' else 'baseToken']},
+                'unit_test': unit,
+            }
+            for name in check_arch.REQUIRED_BEHAVIORS
+        }
+        self.assertEqual(check_arch._check_required_behaviors(behaviors, {unit}), [])
+
+        _write_files(self.root, {and_: 'void f() { baseToken(); /* reqToken(); */ }\n'})
+        errors = check_arch._check_required_behaviors(behaviors, {unit})
+        self.assertEqual(
+            errors,
+            [f"[parity-contract] required_behaviors.render_pose_scope.android_binding: missing token 'reqToken' in {and_}"],
+        )
+
+    def test_windows_hook_mapping(self):
+        hooks = 'src/playback/platform/windows/hooks'
+        eq = 'src/playback/platform/android/mc/Camera.cpp'
+        _write_files(self.root, {
+            f'{hooks}/CameraRenderHooks.cpp': '// hook\n',
+            eq: '// eq\n',
+        })
+        mapping = {
+            'CameraRenderHooks.cpp': {
+                'kind': 'parity',
+                'behaviors': ['render_pose_scope'],
+                'android_equivalent': eq,
+            },
+        }
+        self.assertEqual(check_arch._check_windows_hook_mapping(mapping, {}), [])
+
+        _write_files(self.root, {f'{hooks}/UnmappedHook.cpp': '// extra\n'})
+        errors = check_arch._check_windows_hook_mapping(mapping, {})
+        self.assertEqual(errors, ['[parity-contract] windows_hook_mapping: missing mapping for UnmappedHook.cpp'])
 
 
 if __name__ == '__main__':
