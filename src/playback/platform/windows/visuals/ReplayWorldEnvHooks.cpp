@@ -5,6 +5,7 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/visuals/RenderChunkEvictionHooks.h"
 #include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
@@ -32,10 +33,12 @@
 #include "mc/world/level/dimension/Dimension.h"
 
 #include <algorithm>
+#include <atomic>
 #include <concepts>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -159,6 +162,60 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(time, a);
 }
 
+bool fogDisabled() noexcept {
+    auto const presentation = game::activeContext().presentation.load();
+    return presentation && presentation->environment.disableFog;
+}
+
+// Tick hooks may see several dimensions. Only restore through the live receiver, never a cached pointer.
+void syncWeatherFog(::Weather& weather, ReplayWeatherMode mode, bool pinLevels = false) {
+    static std::atomic<bool> pendingRestore{};
+    if (mode == ReplayWeatherMode::Recorded && !isReplayWorldEnvActive() && !pendingRestore.load()) return;
+    static game::WorldGuard guard{};
+    static std::unordered_map<::Weather*, float> saved;
+    auto& ctx = game::activeContext();
+    std::lock_guard lock(ctx.mutex);
+    if (ctx.session.guard != guard) {
+        saved.clear();
+        pendingRestore = false;
+        guard = ctx.session.guard;
+    }
+    bool const disable = fogDisabled();
+    if (mode == ReplayWeatherMode::Recorded) {
+        if (disable) weather.mFogLevel = 0.f;
+        else if (auto it = saved.find(&weather); it != saved.end()) {
+            weather.mFogLevel = it->second;
+            saved.erase(it);
+            pendingRestore = !saved.empty();
+        }
+        return;
+    }
+    // ViewDriver owns the baseline when disableFog was enabled first and already wrote zero.
+    if (!disable) {
+        saved.try_emplace(&weather, static_cast<float>(weather.mFogLevel));
+        pendingRestore = true;
+        if (pinLevels) {
+            pinWeatherLevels(weather, mode);
+            return;
+        }
+    }
+    if (pinLevels) {
+        if (auto const levels = core::replay::resolveWeatherOverride(mode)) {
+            weather.mRainLevel = levels->rain;
+            weather.mOldRainLevel = levels->rain;
+            weather.mTargetRainLevel = levels->rain;
+            weather.mLightningLevel = levels->lightning;
+            weather.mOldLightningLevel = levels->lightning;
+            weather.mTargetLightningLevel = levels->lightning;
+        }
+    }
+    weather.mFogLevel = disable ? 0.f : targetFogLevelForMode(mode);
+}
+
+void syncDimensionFog(::Dimension* dim, ReplayWeatherMode mode) {
+    if (dim && dim->mHasWeather && dim->mWeather.get()) syncWeatherFog(*dim->mWeather.get(), mode);
+}
+
 // Keeps overridden Weather rain, lightning, and fog levels pinned across vanilla Weather::tick updates (26.40+).
 template <typename T = ::Weather>
 struct WeatherTickHook : game::MemberHookBase<WeatherTickHook<T>, T, ll::memory::HookPriority::Normal, void()> {
@@ -167,10 +224,8 @@ struct WeatherTickHook : game::MemberHookBase<WeatherTickHook<T>, T, ll::memory:
     void detour() {
         auto lease = envHooks().tryEnter();
         this->origin();
-        if (!lease || !isReplayWorldEnvActive()) return;
-        auto const mode = activeWeatherMode();
-        if (mode == ReplayWeatherMode::Recorded) return;
-        pinWeatherLevels(*this, mode);
+        if (!lease) return;
+        syncWeatherFog(*this, isReplayWorldEnvActive() ? activeWeatherMode() : ReplayWeatherMode::Recorded, true);
     }
 };
 
@@ -182,11 +237,10 @@ struct DimensionTickHook : game::MemberHookBase<DimensionTickHook<T>, T, ll::mem
     void detour() {
         auto lease = envHooks().tryEnter();
         this->origin();
-        if (!lease || !isReplayWorldEnvActive()) return;
-        auto const mode = activeWeatherMode();
-        if (mode == ReplayWeatherMode::Recorded) return;
+        if (!lease) return;
+        auto const mode = isReplayWorldEnvActive() ? activeWeatherMode() : ReplayWeatherMode::Recorded;
         if (!this->mHasWeather || this->mWeather.get() == nullptr) return;
-        pinWeatherLevels(*this->mWeather.get(), mode);
+        syncWeatherFog(*this->mWeather.get(), mode, true);
     }
 };
 
@@ -396,26 +450,17 @@ LL_TYPE_INSTANCE_HOOK(
     void
 ) {
     auto lease = envHooks().tryEnter();
-    if (!lease || !isReplayWorldEnvActive()) {
+    if (!lease) {
         origin();
         return;
     }
-    auto const mode = activeWeatherMode();
+    auto const mode = isReplayWorldEnvActive() ? activeWeatherMode() : ReplayWeatherMode::Recorded;
+    syncDimensionFog(this->mDimension, mode);
     if (mode == ReplayWeatherMode::Recorded) {
         origin();
         return;
     }
-
-    auto syncWeatherFog = [this, mode]() noexcept {
-        if (auto* dim = this->mDimension; dim && dim->mHasWeather && dim->mWeather.get() != nullptr) {
-            dim->mWeather.get()->mFogLevel = targetFogLevelForMode(mode);
-        }
-    };
-
-    if (mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast) {
-        syncWeatherFog();
-        return;
-    }
+    if (mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast) return;
 
     Biome const* fallback = nullptr;
     if (auto* dim = this->mDimension; dim && dim->mHasWeather) {
@@ -425,11 +470,11 @@ LL_TYPE_INSTANCE_HOOK(
         RainBiomeScope scope{fallback};
         origin();
     }
-    syncWeatherFog();
+    syncDimensionFog(this->mDimension, isReplayWorldEnvActive() ? activeWeatherMode() : ReplayWeatherMode::Recorded);
 }
 
 void applyReplayViewWeather(::ViewRenderObject& view, ReplayWeatherMode mode) {
-    view.mSkyState->mFogLevel = targetFogLevelForMode(mode);
+    view.mSkyState->mFogLevel = fogDisabled() ? 0.f : targetFogLevelForMode(mode);
     switch (mode) {
     case ReplayWeatherMode::Clear:
     case ReplayWeatherMode::Overcast:
@@ -761,15 +806,8 @@ LL_TYPE_INSTANCE_HOOK(
     auto lease = envHooks().tryEnter();
     if (!lease) return origin(renderObject, screenContext, clientSubId);
     bool const        active = isReplayWorldEnvActive();
-    ReplayWeatherMode mode   = ReplayWeatherMode::Recorded;
-    if (active) {
-        mode = activeWeatherMode();
-        if (mode != ReplayWeatherMode::Recorded) {
-            if (auto* dim = this->mDimension; dim && dim->mHasWeather && dim->mWeather.get() != nullptr) {
-                dim->mWeather.get()->mFogLevel = targetFogLevelForMode(mode);
-            }
-        }
-    }
+    auto const mode = active ? activeWeatherMode() : ReplayWeatherMode::Recorded;
+    syncDimensionFog(this->mDimension, mode);
     auto* view = origin(renderObject, screenContext, clientSubId);
     if (view != nullptr) {
         if (active && mode != ReplayWeatherMode::Recorded) {
@@ -792,15 +830,8 @@ LL_TYPE_INSTANCE_HOOK(
     auto lease = envHooks().tryEnter();
     if (!lease) return origin(screenContext, clientSubId);
     bool const        active = isReplayWorldEnvActive();
-    ReplayWeatherMode mode   = ReplayWeatherMode::Recorded;
-    if (active) {
-        mode = activeWeatherMode();
-        if (mode != ReplayWeatherMode::Recorded) {
-            if (auto* dim = this->mDimension; dim && dim->mHasWeather && dim->mWeather.get() != nullptr) {
-                dim->mWeather.get()->mFogLevel = targetFogLevelForMode(mode);
-            }
-        }
-    }
+    auto const mode = active ? activeWeatherMode() : ReplayWeatherMode::Recorded;
+    syncDimensionFog(this->mDimension, mode);
     auto view = origin(screenContext, clientSubId);
     if (active && mode != ReplayWeatherMode::Recorded) {
         applyReplayViewWeather(view, mode);

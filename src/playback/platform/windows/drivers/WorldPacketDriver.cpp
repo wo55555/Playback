@@ -8,9 +8,7 @@
 #include "mc/network/packet/ItemData.h"
 #include "mc/network/packet/ItemRegistryPacket.h"
 #include "mc/network/packet/StartGamePacket.h"
-#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
-#include "mc/world/level/block/definition/ServerBlockProperty.h"
-#endif
+#include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "mc/resources/MinEngineVersion.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/world/item/registry/ItemRegistryManager.h"
@@ -53,6 +51,7 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -200,15 +199,19 @@ std::unordered_map<std::string, std::string> legacyBlockTextures() {
     });
     return result;
 }
-} // namespace
 
-Status applyRecordedCustomBlocks(Context& c, Level& level) try {
-    auto& launch = c.replayLaunch;
-    std::lock_guard lock(launch.mutex);
-    if (!launch.active || launch.customBlocksApplied || !launch.startGame) return okStatus();
-    // Registration mutates native storage in stages; a second hook must never repeat a partial registration.
-    launch.customBlocksApplied = true;
-    auto const& properties = *launch.startGame->mBlockProperties;
+enum class BlockPhase { Pending, Applying, Applied, Failed };
+struct BlockRegistration {
+    uint64_t context{}, generation{};
+    std::string levelId;
+    BlockPhase phase{BlockPhase::Pending};
+};
+// Serialize the two registration entry points. A native callback may reenter on this thread.
+std::recursive_mutex gRegistryMutex;
+BlockRegistration gBlocks;
+
+Status registerBlocks(Level& level, StartGamePacket const& start, bool& mutated) try {
+    auto const& properties = *start.mBlockProperties;
     if (properties.empty()) return okStatus();
     level.initializeBlockDefinitionGroup();
     auto* definitions = level.getBlockDefinitions();
@@ -246,9 +249,11 @@ Status applyRecordedCustomBlocks(Context& c, Level& level) try {
         names.push_back(name);
         if (registry.lookupByName(HashedString{name}, false)) continue;
         auto const* definition = definitions->tryGetBlockDefinition(name);
-        if (!definition) continue;
+        if (!definition) return error(ErrorCode::Failed, __func__, "Missing recorded block definition: " + name);
+        // The native call can fail after modifying the registry. Never retry past this point.
+        mutated = true;
         auto type = definitions->registerDataDrivenBlock(definition->mDescription);
-        if (!type) continue;
+        if (!type) return error(ErrorCode::Failed, __func__, "Could not register recorded block: " + name);
         type->createBlockPermutations(*updaterVersion);
         definitions->initBlockTypeFromDefinition(*type, *definition);
         added.push_back(definition);
@@ -259,7 +264,7 @@ Status applyRecordedCustomBlocks(Context& c, Level& level) try {
     for (auto const& name : names) {
         auto const* definition = definitions->tryGetBlockDefinition(name);
         auto type = registry.lookupByName(HashedString{name}, false);
-        if (!definition || !type) continue;
+        if (!definition || !type) return error(ErrorCode::Failed, __func__, "Missing registered block: " + name);
         auto const legacy = textures.find(name);
         visuals.push_back({
             const_cast<BlockType*>(&*type),
@@ -268,14 +273,56 @@ Status applyRecordedCustomBlocks(Context& c, Level& level) try {
             legacy == textures.end() ? nullptr : &legacy->second
         });
     }
+    mutated = true;
     (void)compat::injectBlockVisualComponents(visuals);
     for (auto const* definition : added) definitions->initializeBlockFromDefinition(*definition, level);
     compat::setupDirectAccessBlocksIfSupported(registry);
     registry.finalizeBlockComponentStorage();
     compat::rebuildBlockPaletteFromDefinitions(level, registry, names);
     return okStatus();
+} catch (std::exception const& e) {
+    return error(ErrorCode::Failed, __func__, e.what());
 } catch (...) {
     return failed(__func__);
+}
+} // namespace
+
+void beginRecordedCustomBlocks(Context& c) {
+    std::lock_guard registryLock(gRegistryMutex);
+    auto& launch = c.replayLaunch;
+    std::lock_guard lock(launch.mutex);
+    if (!launch.active || !launch.startGame || launch.customBlocksApplied) return;
+    if (gBlocks.context == c.generation && gBlocks.generation == launch.generation) return;
+    gBlocks = {c.generation, launch.generation, c.launch.levelId};
+}
+
+Status applyRecordedCustomBlocks(Context& c, Level& level) {
+    std::lock_guard registryLock(gRegistryMutex);
+    if (gBlocks.context != c.generation || gBlocks.phase != BlockPhase::Pending
+        || gBlocks.levelId != level.getLevelId()) return okStatus();
+    auto& launch = c.replayLaunch;
+    auto const generation = gBlocks.generation;
+    std::shared_ptr<StartGamePacket const> start;
+    {
+        std::lock_guard lock(launch.mutex);
+        if (!launch.active || launch.generation != generation || !launch.startGame || launch.customBlocksApplied)
+            return okStatus();
+        start = launch.startGame;
+        gBlocks.phase = BlockPhase::Applying;
+    }
+    bool mutated = false;
+    auto status = registerBlocks(level, *start, mutated);
+    if (gBlocks.context != c.generation || gBlocks.generation != generation) return stale(__func__);
+    if (auto* e = errorOf(status)) {
+        gBlocks.phase = mutated ? BlockPhase::Failed : BlockPhase::Pending;
+        return error(e->code, __func__, std::string(mutated ? "Failed after mutation; retry disabled: "
+                                                           : "Pending; may retry before rendering: ") + e->reason);
+    }
+    gBlocks.phase = BlockPhase::Applied;
+    std::lock_guard lock(launch.mutex);
+    if (!launch.active || launch.generation != generation) return stale(__func__);
+    launch.customBlocksApplied = true;
+    return okStatus();
 }
 
 Status dispatch(Context& c, std::shared_ptr<::Packet> packet) {

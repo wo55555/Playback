@@ -2,6 +2,9 @@
 
 #include "mc/world/actor/player/SerializedSkinRef.h"
 #include "mc/world/item/ItemStack.h"
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+#include "mc/world/level/block/definition/ServerBlockProperty.h"
+#endif
 
 #include <cstddef>
 #include <functional>

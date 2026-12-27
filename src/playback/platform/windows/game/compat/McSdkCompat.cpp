@@ -157,6 +157,10 @@
 #include <variant>
 #include <vector>
 
+namespace playback::platform::windows::mc {
+core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet const&, game::SimulationMode const&);
+}
+
 namespace playback::game::compat {
 
 namespace {
@@ -555,12 +559,8 @@ struct PlaybackCorrectPlayerMovePredictionHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
-        core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive = platform::windows::mc::isolate(&packet);
-        if (context.replayActive) {
-            bool const nonSpectator       = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
-            context.filterMovementPackets = !nonSpectator;
-        }
+        auto const mode = platform::windows::mc::simulationMode();
+        auto const context = platform::windows::mc::replayIsolationContext(packet, mode);
         if (core::protocol::decideReplayPacketIsolation(
                 context,
                 static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
@@ -588,15 +588,7 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
 
     void detour(NetworkIdentifier const& source, MovePlayerPacket const& packet) {
         auto const mode = platform::windows::mc::simulationMode();
-        core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive               = mode.isolated;
-        context.worldJoined                = mode.joined;
-        context.dimensionTransitionPending = mode.joined && mode.dimensionTransitionPending;
-        context.injected                   = game::Context::syntheticPacket == &packet;
-        if (context.replayActive && !context.injected) {
-            bool const nonSpectator       = game::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
-            context.filterMovementPackets = !nonSpectator;
-        }
+        auto const context = platform::windows::mc::replayIsolationContext(packet, mode);
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {
             return;

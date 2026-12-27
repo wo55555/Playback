@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/mc/Context.h"
 
 #include "ll/api/memory/Hook.h"
@@ -40,13 +41,15 @@ void captureBlockChange(BlockSource& source, BlockPos const& pos, Block const& b
     try {
         if (!gInstalled.load(std::memory_order_acquire)) return;
         auto const mode = mc::simulationMode();
-        if (!mode.joined || mode.exportTimeline) return;
+        if (!mode.isolated || !mode.joined || mode.dimensionTransitionPending || mode.exportTimeline
+            || exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive()) return;
 
         auto& c = game::activeContext();
-        if (!c.onOwner()) return;
+        if (!c.onOwner() || c.offline) return;
 
         auto const session = game::client::sessionState(c);
-        if (!session.inWorld || session.gameType < 0 || session.gameType == 6 || session.levelId.empty()
+        if (session.waitingForDimensionAck || session.loadingScreenVisible || !game::isNonSpectatorInteractiveSession(session, mode)
+            || session.levelId != c.launch.levelId
             || !core::replay::isReplayWorldId(session.levelId)) {
             return;
         }

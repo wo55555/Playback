@@ -389,19 +389,30 @@ Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     c.launch.error    = "Native launch failed";
     return failed(__func__);
 }
+Status cancelPendingReplayLaunch(Context& c, std::string_view levelId, std::string& cancelledLevelId) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    if (!core::replay::isReplayWorldId(levelId)) return invalid(__func__);
+    if (c.launch.progress == NativeProgress::Pending && c.launch.levelId == levelId) {
+        cancelledLevelId = c.launch.levelId;
+        c.launch.progress = NativeProgress::Idle;
+    }
+    return okStatus();
+}
 Result<LaunchStatus> launchStatus(Context& c) {
     if (!c.onOwner()) return wrongThread(__func__);
     auto s = client::sessionState(c);
-    if (s.worldReady && s.levelId == c.launch.levelId && !s.levelId.empty()) c.launch.progress = NativeProgress::Ready;
+    if (c.launch.progress == NativeProgress::Pending && s.worldReady && s.levelId == c.launch.levelId && !s.levelId.empty())
+        c.launch.progress = NativeProgress::Ready;
     return c.launch;
 }
-Status leaveReplayWorld(Context& c, WorldGuard g) {
+Status leaveReplayWorld(Context& c, WorldGuard g, std::string& cancelledLevelId) {
     WORLD_GUARD();
     auto id = local()->getLevel().getLevelId();
-    if (id != c.launch.levelId || !core::replay::isReplayWorldId(id)) return invalid(__func__);
+    if ((id != c.launch.levelId && id != cancelledLevelId) || !core::replay::isReplayWorldId(id)) return invalid(__func__);
     restorePresentation(c);
     c.replayReturnToStartDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     clientInstance()->requestLeaveGameAsync();
+    if (id == cancelledLevelId) cancelledLevelId.clear();
     return okStatus();
 }
 bool isTransientDeleteError(std::error_code const& ec) noexcept {
@@ -539,6 +550,8 @@ bool dimensionBindings() {
 namespace playback::platform::windows::drivers {
 class WindowsWorldSessionDriver final : public game::IWorldSessionCap {
     game::Context& mContext;
+    // A sweep or a subsequent launch can replace Context::launch before native entry finishes.
+    std::string mCancelledLevelId;
 
 public:
     explicit WindowsWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -567,11 +580,14 @@ public:
     game::Status launchReplayWorld(game::LaunchWorldRequest const& request) override {
         return game::world::session::launchReplayWorld(mContext, request);
     }
+    game::Status cancelPendingReplayLaunch(std::string_view levelId) override {
+        return game::world::session::cancelPendingReplayLaunch(mContext, levelId, mCancelledLevelId);
+    }
     game::Result<game::LaunchStatus> launchStatus() override {
         return game::world::session::launchStatus(mContext);
     }
     game::Status leaveReplayWorld(game::WorldGuard guard) override {
-        return game::world::session::leaveReplayWorld(mContext, guard);
+        return game::world::session::leaveReplayWorld(mContext, guard, mCancelledLevelId);
     }
     game::Status changeDimension(game::WorldGuard guard, game::DimensionChangeRequest const& request) override {
         return game::world::session::changeDimension(mContext, guard, request);

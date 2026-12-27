@@ -3,6 +3,7 @@
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/platform/windows/drivers/WorldInternal.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
@@ -28,6 +29,8 @@
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ItemData.h"
 #include "mc/network/packet/ItemRegistryPacket.h"
+#include "mc/network/packet/LevelChunkPacket.h"
+#include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/ResourcePackStackPacket.h"
 #include "mc/network/packet/ResourcePacksInfoPacket.h"
 #include "mc/network/packet/StartGamePacket.h"
@@ -51,6 +54,49 @@
 #include <string>
 #include <thread>
 #include <utility>
+
+namespace playback::game::world::internal {
+void beginRecordedCustomBlocks(Context&);
+}
+
+namespace playback::platform::windows::mc {
+// Launch and transition metadata belong to the client thread. During the pack handshake only the
+// integrated server may have published its level; once joined, require the live client level.
+bool matchesReplayWorld(game::Context& c, bool joined) {
+    if (!c.onOwner() || !core::replay::isReplayWorldId(c.launch.levelId)
+        || (c.launch.progress != game::NativeProgress::Pending && c.launch.progress != game::NativeProgress::Ready))
+        return false;
+    if (auto level = game::clientLevel()) return level->getLevelId() == c.launch.levelId;
+    if (joined) return false;
+    auto server = game::serverLevel();
+    return server && server->getLevelId() == c.launch.levelId;
+}
+
+core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet const& packet, game::SimulationMode const& mode) {
+    core::protocol::ReplayPacketIsolationContext result;
+    auto& c = game::activeContext();
+    result.injected = &packet == game::Context::syntheticPacket;
+    if (!mode.isolated || result.injected || !matchesReplayWorld(c, mode.joined)) return result;
+    auto const session = game::client::sessionState(c);
+    result.replayActive = true;
+    result.worldJoined = mode.joined;
+    result.filterMovementPackets = !game::isNonSpectatorInteractiveSession(session, mode);
+    result.dimensionTransitionPending = session.waitingForDimensionAck;
+    result.dropLocalServerWorldPackets = true;
+    auto const id = static_cast<uint32_t>(packet.getId());
+    if (id == core::protocol::PacketIds::FullChunkData || id == core::protocol::PacketIds::SubChunkPacket) {
+        auto const& transition = c.transition;
+        auto const dimension = id == core::protocol::PacketIds::FullChunkData
+            ? static_cast<DimensionType const&>(static_cast<LevelChunkPacket const&>(packet).mDimensionId)
+            : static_cast<DimensionType const&>(static_cast<SubChunkPacket const&>(packet).mDimensionType);
+        result.dimensionTransitionPending = (mode.dimensionTransitionPending || session.waitingForDimensionAck)
+            && (transition.progress == game::NativeProgress::Pending || transition.progress == game::NativeProgress::Ready)
+            && (transition.sessionId == session.guard.sessionId || c.transitionTargetSession == session.guard.sessionId)
+            && transition.targetDimensionId == game::compat::dimensionIdValue(dimension);
+    }
+    return result;
+}
+} // namespace playback::platform::windows::mc
 
 namespace playback::platform::windows::recording {
 
@@ -92,26 +138,18 @@ NetworkHookState& networkHookState() {
 
 bool nativeReplayJoin(void const* packet) {
     auto const mode = mc::simulationMode();
-    return mode.isolated && !mode.joined && packet != game::Context::syntheticPacket;
+    return mode.isolated && !mode.joined && packet != game::Context::syntheticPacket
+        && mc::matchesReplayWorld(game::activeContext(), false);
 }
 
-// StartGame can publish the client level late. Only its own launch may retry at material bake time.
-using LaunchId = std::pair<uint64_t, uint64_t>;
-std::recursive_mutex    gBlockJoinMutex;
-std::optional<LaunchId> gStartedLaunch;
-
-std::optional<LaunchId> pendingBlockLaunch(game::Context& c) {
-    auto& launch = c.replayLaunch;
-    std::lock_guard lock(launch.mutex);
-    if (!launch.active || launch.customBlocksApplied) return std::nullopt;
-    return LaunchId{c.generation, launch.generation};
-}
+// Each launch publishes a fresh immutable pair. Keep only its identity between owner-thread callbacks.
+std::weak_ptr<game::ReplayPackPackets const> gHandshakePacks;
 
 void applyStartedBlocks(game::Context& c) {
-    if (!gStartedLaunch || gStartedLaunch != pendingBlockLaunch(c)) return;
     if (auto level = game::clientLevel()) {
-        gStartedLaunch.reset();
-        (void)internal::applyRecordedCustomBlocks(c, *level);
+        auto status = internal::applyRecordedCustomBlocks(c, *level);
+        if (auto* e = game::errorOf(status))
+            log::error(c, "Replay custom block registration: {}", e->reason);
     }
 }
 
@@ -128,6 +166,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     if (nativeReplayJoin(&packet)) {
         auto packs = internal::activeReplayPackPackets(game::activeContext());
+        gHandshakePacks = packs;
         if (packs && packs->info && packs->stack) return origin(source, *packs->info);
     }
     origin(source, packet);
@@ -144,7 +183,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     if (nativeReplayJoin(&packet)) {
         auto packs = internal::activeReplayPackPackets(game::activeContext());
-        if (packs && packs->info && packs->stack) return origin(source, *packs->stack);
+        if (packs && packs == gHandshakePacks.lock() && packs->info && packs->stack) return origin(source, *packs->stack);
     }
     origin(source, packet);
 }
@@ -161,10 +200,8 @@ LL_TYPE_INSTANCE_HOOK(
     auto& c = game::activeContext();
     if (c.onOwner()) c.networkHandler = this;
     if (nativeReplayJoin(&packet)) {
-        std::lock_guard lock(gBlockJoinMutex);
-        auto const launch = pendingBlockLaunch(c);
+        internal::beginRecordedCustomBlocks(c);
         origin(source, packet);
-        gStartedLaunch = launch;
         applyStartedBlocks(c);
     } else {
         origin(source, packet);
@@ -182,7 +219,6 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto const mode = mc::simulationMode();
     if (!mode.isolated || mode.joined || game::Context::syntheticPacket) return origin(finalizer);
-    std::lock_guard lock(gBlockJoinMutex);
     applyStartedBlocks(game::activeContext());
     origin(finalizer);
 }
@@ -353,16 +389,10 @@ void dispatchPacket(
             ensureCustomPayload();
         }
         auto&      ctx          = game::activeContext();
-        auto const session      = game::client::sessionState(ctx);
-        bool const nonSpectator = game::isNonSpectatorSession(session);
-        core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive               = true;
-        context.worldJoined                = worldJoined;
-        context.dimensionTransitionPending = session.waitingForDimensionAck;
-        context.injected                   = injected;
+        auto context = mc::replayIsolationContext(*packet, mode);
+        if (!context.replayActive) return original(dispatcher, source, callback, packet);
         context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
-        context.filterMovementPackets       = !nonSpectator && game::compat::shouldFilterMovePacketsInDispatcher();
-        context.dropLocalServerWorldPackets = true;
+        context.filterMovementPackets &= game::compat::shouldFilterMovePacketsInDispatcher();
         context.recordedItemRegistryAvailable = internal::hasRecordedItemRegistry(ctx);
         if (!gDispatcherCallbacksEnabled.load()) {
             original(dispatcher, source, callback, packet);

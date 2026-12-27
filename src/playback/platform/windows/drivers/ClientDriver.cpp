@@ -95,7 +95,7 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.packetCapture              = leaf(compat::packetReadPatchesHealthy(), "client.packetCapture");
     a.packetCodec                = leaf(system::protocolVersion(c) > 0, "protocol.packetCodec");
     a.packetReplay               = leaf(c.networkHandler != nullptr, "world.applyPacket");
-    a.worldLaunch                = leaf(s.clientAvailable && !c.screenModel.expired(), "world.launchReplayWorld");
+    a.worldLaunch                = leaf(s.clientAvailable && s.screenModelReady, "world.launchReplayWorld");
     a.dimensionChange            = leaf(live && bool(serverLevel()), "world.changeDimension");
     a.readColumnState            = leaf(live && bool(local()->getDimension().mChunkSource), "world.readColumnState");
     a.serializeItemRegistry      = leaf(live, "world.serializeItemRegistry");
@@ -191,6 +191,8 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     s.guard.generation = c.generation;
     auto* player       = local();
     auto* level        = player ? &player->getLevel() : nullptr;
+    uint32_t topScene = 0;
+    s.screenModelReady = !c.screenModel.expired();
     if (ci) {
         s.clientAvailable = true;
         s.inServer        = ci->getMinecraftGame_DEPRECATED().isInServer();
@@ -200,6 +202,13 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.readyToRender = ci->isReadyToRender();
         s.screenName    = ci->getTopScreenName();
         s.screenOpen    = !ci->isInWorldAndNotShowingAnyMenuScreens();
+        topScene        = static_cast<uint32_t>(ci->getTopSceneType());
+        s.onStartMenu   = (topScene & static_cast<uint32_t>(::ui::SceneType::StartMenuScene)) != 0;
+        auto holder     = ci->getCurrentSceneStack();
+        if (ISceneStack* stack = holder.get()) {
+            s.startMenuOnStack  = stack->isOnSceneStack(::ui::SceneType::StartMenuScene);
+            s.scheduledPopCount = stack->getScheduledPopCount();
+        }
         if (c.worldsRoot.empty()) {
             auto const&     path = ci->getMinecraftGame_DEPRECATED().getFilePathManager()->mWorlds->value;
             std::lock_guard l(c.mutex);
@@ -245,8 +254,6 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
             lastReturnToStartPop.reset();
             lastReturnToStartDeadline.reset();
         } else if (ci && !s.inWorld && s.leaveDone && !s.loadingScreenVisible && s.screenName != "start_screen") {
-            auto const topScene   = static_cast<uint32_t>(ci->getTopSceneType());
-            bool const isStartBit = (topScene & static_cast<uint32_t>(::ui::SceneType::StartMenuScene)) != 0;
             bool const isPlayOrOreUi =
                 s.screenName == "play_screen" || s.screenName.starts_with("ui://")
                 || (topScene
@@ -254,13 +261,12 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
                        | static_cast<uint32_t>(::ui::SceneType::OreUi)))
                        != 0;
             bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
-            if (!isStartBit && isPlayOrOreUi && popReady) {
+            if (!s.onStartMenu && isPlayOrOreUi && popReady && s.startMenuOnStack && s.scheduledPopCount == 0) {
                 auto         holder = ci->getCurrentSceneStack();
                 ISceneStack* stack  = holder.get();
-                if (stack && stack->isOnSceneStack(::ui::SceneType::StartMenuScene)
-                    && stack->getScheduledPopCount() == 0
-                    && stack->popScreensBackTo(::ui::SceneType::StartMenuScene)) {
+                if (stack && stack->popScreensBackTo(::ui::SceneType::StartMenuScene)) {
                     lastReturnToStartPop = now;
+                    s.scheduledPopCount = stack->getScheduledPopCount();
                 }
             }
         }
@@ -287,10 +293,7 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         && level && !newConnection)
         c.transitionTargetSession = s.guard.sessionId;
     auto next           = probe(c, s);
-    bool sessionChanged = change || s.worldReady != old.worldReady || s.networkReady != old.networkReady
-                       || s.screenName != old.screenName || s.waitingForDimensionAck != old.waitingForDimensionAck
-                       || s.leaveDone != old.leaveDone || s.localRuntimeId != old.localRuntimeId
-                       || s.gameType != old.gameType;
+    bool sessionChanged = change || hasSessionStateChanged(old, s);
     bool announce, recordFormClose;
     {
         std::lock_guard l(c.mutex);
