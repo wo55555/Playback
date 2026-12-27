@@ -59,7 +59,7 @@
         "src/playback/platform/android/drivers/WorldTerrainDriver.cpp"
       ],
       "parity_status": "full_parity",
-      "platform_notes": "Full parity is required. Android calls ServerLevel::getLevelId() directly. Persistent updates backfill missing NBT versions from the existing block at the target position and layer (Par-P1-09) and skip identical writes with ApplyBlockStatus::Idempotent (Par-P2-02). Android core custom block definition registration from StartGamePacket is implemented (Dev-P1-02 core, 13/13 anchors verified; legacy blocks.json-only visual synthesis and geometry preloading remain follow-up enrichments, pending live verification). hasDimensionManagerAnchors remains OPEN on Android 1.26.10 and 1.26.13. Both hosts must enforce world guards and report snapshot failures."
+      "platform_notes": "Full parity is required. Android calls ServerLevel::getLevelId() directly. Persistent updates backfill missing NBT versions from the existing block at the target position and layer (Par-P1-09) and skip identical writes with ApplyBlockStatus::Idempotent (Par-P2-02). Android custom block definition registration from StartGamePacket and both visual enhancements (preloadRecordedBlockGeometry and legacy blocks.json visual component synthesis) are implemented (Dev-P1-02, 13/13 strict anchors verified, pending live verification; 26.10 synthetic full_block geometry fallback for geometry-less legacy cubes is only emitted if ever needed in live testing). hasDimensionManagerAnchors remains OPEN on Android 1.26.10 and 1.26.13. Both hosts must enforce world guards and report snapshot failures."
     }
   },
   "capabilities": {
