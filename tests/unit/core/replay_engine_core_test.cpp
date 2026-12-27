@@ -5139,9 +5139,13 @@ TEST(ReplayerTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
     session.start(8, 1);
     ASSERT_TRUE(engine.requestReloadCurrentReplay(3));
     ASSERT_TRUE(engine.hasPendingReload());
-    auto menu            = game::client::sessionState(ctx);
-    menu.clientAvailable = true;
-    menu.leaveDone       = true;
+    auto menu    = game::client::sessionState(ctx);
+    menu.inWorld = menu.worldReady = menu.networkReady = menu.playerAvailable = false;
+    menu.clientAvailable   = true;
+    menu.leaveDone         = true;
+    menu.onStartMenu       = true;
+    menu.screenModelReady  = true;
+    menu.scheduledPopCount = 0;
     fake::setSessionState(ctx, menu);
     finishWorldCleanup(engine);
     driveUpdate(engine);

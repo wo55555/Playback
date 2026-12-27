@@ -586,8 +586,10 @@ TEST_F(WorldDriverTest, ReapplyBlockOverridesRetriesDeferredWithoutDropping) {
     EXPECT_EQ(countLogs(beforeFailed, appliedTag), 0u);
     EXPECT_EQ(countLogs(beforeFailed, failedPrefix), 1u);
     EXPECT_EQ(countLogs(before, appliedTag), 2u);
-    ASSERT_EQ(logs.size(), beforeFailed + 1);
-    EXPECT_NE(logs.back().find("applyPersistentBlockUpdates: block write failed"), std::string::npos);
+    ASSERT_EQ(logs.size(), beforeFailed + 2);
+    EXPECT_NE(logs[beforeFailed].find("applyPersistentBlockUpdates: block write failed"), std::string::npos);
+    EXPECT_NE(logs.back().find("Persistent block override revision "), std::string::npos);
+    EXPECT_NE(logs.back().find(" exhausted in dimension " + std::to_string(dim) + " after 0 retries"), std::string::npos);
 }
 
 TEST_F(WorldDriverTest, StaleSessionDropsQueuedUpdatesWithoutRetryingInReplacementWorld) {

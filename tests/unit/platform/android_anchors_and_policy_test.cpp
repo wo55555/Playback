@@ -129,7 +129,8 @@ constexpr Requirement sky[] = {
     VA(sceneClearPassExecuteVa),
     REQUIRED(sceneClearPassNameArgIndex, 1),
     VA(lrcRenderSkyVa),
-    VA(lrcRenderCloudsVa)
+    VA(lrcRenderCloudsVa),
+    SLOT(lrpCameraUnderLiquidOff)
 };
 constexpr Requirement frame[] = {
     REQUIRED(mcpeFound, true),
@@ -215,6 +216,14 @@ constexpr Requirement raycast[] = {
 };
 constexpr Requirement blocks[] = {
     REQUIRED(mcpeFound, true),
+    VA(ciGetLevelVa),
+    VA(clientLevelGetDimensionVa),
+    SLOT(dimensionChunkSourceOff),
+    VA(networkChunkSourceGetExistingChunkVa),
+    SLOT(networkChunkSourceStorageOff),
+    SLOT(levelChunkLoadStateOff),
+    REQUIRED(levelChunkStateLoadedVal, 1),
+    SLOT(dimensionHeightRangeOff),
     VA(ciGetLocalPlayerVa),
     VA(actorGetDimensionBlockSourceVa),
     VA(vtableBlockSource),
@@ -482,11 +491,10 @@ Anchors policyAnchors() {
     add(raycast);
     add(serialization);
     a.vtableBinaryStream = 1;
-    a.ciGetLevelVa = a.clientLevelGetDimensionVa = a.levelChunkSerializeSubChunkBlockEntitiesVa = 1;
-    a.dimensionChunkSourceOff = a.networkChunkSourceStorageOff = a.startGameBlockPropertiesOff = 0;
-    a.networkChunkSourceGetExistingChunkVa = a.digestServerBlockPropertiesVa = 1;
+    a.levelChunkSerializeSubChunkBlockEntitiesVa = 1;
+    a.startGameBlockPropertiesOff = 0;
+    a.digestServerBlockPropertiesVa = 1;
     a.cnhHandleItemRegistryPacketVa = a.itemRegistryApplyVa = 1;
-    a.dimensionHeightRangeOff                               = 0;
     a.cnhHandleDimensionDataPacketVa = a.dimensionDefGroupLookupVa = a.levelGetRuntimeActorListVa = 1;
     a.levelRuntimeActorMgrOff = a.levelRuntimeActorListOff = a.actorIsAliveSlot = 0;
     a.actorRemovedOff = a.actorTryCreateAddActorPacketSlot = 0;
@@ -578,7 +586,7 @@ void expectOnlyUnavailable(Input const& p, std::initializer_list<Field> affected
         } else if (entry.primitive == "playMemorySound") {
             EXPECT_EQ(state.reason, "Memory audio not ready");
         } else if (entry.primitive == "captureLiveWorldSnapshot") {
-            EXPECT_EQ(state.reason, "subChunkSerialize unresolved");
+            EXPECT_EQ(state.reason, p.worldSnapshotPrereqError);
         } else {
             EXPECT_EQ(state.reason, "Required anchor unresolved for " + state.primitive);
         }
@@ -589,20 +597,31 @@ TEST(AndroidAnchorPolicyTest, SingleAnchorLossAffectsOnlyConsumersAndTheirAggreg
     using S          = game::CapabilitySnapshot;
     auto const ready = policyAnchors();
     expectOnlyUnavailable(probeInput(ready), {});
-    auto drop = [&](auto member, std::initializer_list<Field> affected) {
+    auto drop = [&](auto member, std::initializer_list<Field> affected, char const* snapshotError = nullptr) {
         auto a    = ready;
         a.*member = Anchors{}.*member;
+        if (snapshotError) EXPECT_STREQ(a.worldSnapshotAnchorError(), snapshotError);
         expectOnlyUnavailable(probeInput(a), affected);
     };
     drop(&Anchors::particleSystemEngineRenderVa, {&S::hideParticles});
     drop(&Anchors::sceneClearPassNameArgIndex, {&S::solidSky});
+    drop(&Anchors::lrpCameraUnderLiquidOff, {&S::solidSky});
     drop(&Anchors::gameRendererLowFreqUIRenderOff, {&S::exportClock, &S::offlineRender});
     drop(&Anchors::actorSpatialNetworkDataOff, {&S::subjectHidden});
     drop(&Anchors::subChunkStateOff, {&S::chunkInjection});
     drop(&Anchors::rprRefreshPacksVa, {&S::resourcePacks, &S::packEmbedding});
     drop(&Anchors::blockSourceClipVa, {&S::blockRaycast});
     drop(&Anchors::nbtIoReadVa, {&S::persistentBlocks});
-    drop(&Anchors::subChunkSerializeVa, {&S::persistentChunks, &S::worldSnapshot});
+    drop(&Anchors::levelChunkLoadStateOff, {&S::persistentBlocks});
+    drop(&Anchors::levelChunkStateLoadedVal, {&S::persistentBlocks});
+    std::initializer_list<Field> const shared = {&S::persistentBlocks, &S::worldSnapshot};
+    drop(&Anchors::ciGetLevelVa, shared, "ciGetLevel unresolved");
+    drop(&Anchors::clientLevelGetDimensionVa, shared, "clientLevelGetDimension unresolved");
+    drop(&Anchors::dimensionChunkSourceOff, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::networkChunkSourceGetExistingChunkVa, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::networkChunkSourceStorageOff, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::dimensionHeightRangeOff, shared, "Dimension profile anchors unresolved");
+    drop(&Anchors::subChunkSerializeVa, {&S::persistentChunks, &S::worldSnapshot}, "subChunkSerialize unresolved");
     drop(&Anchors::ssfStreamPauseVa, {&S::fmodCapture});
     drop(&Anchors::ssfSetOutputDeviceVa, {&S::fmodCapture});
     // The capture policy consumes full export readiness, independently of NRT-only slots.

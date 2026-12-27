@@ -156,6 +156,9 @@ struct WorldSessionSpy final : CountingCap<IWorldSessionCap> {
     }
     Status clearReplayLaunchConfig() override { return record().clearReplayLaunchConfig(); }
     Status launchReplayWorld(LaunchWorldRequest const& request) override { return record().launchReplayWorld(request); }
+    Status cancelPendingReplayLaunch(std::string_view levelId) override {
+        return record().cancelPendingReplayLaunch(levelId);
+    }
     Result<LaunchStatus> launchStatus() override { return record().launchStatus(); }
     Status leaveReplayWorld(WorldGuard guard) override { return record().leaveReplayWorld(guard); }
     Status changeDimension(WorldGuard guard, DimensionChangeRequest const& request) override {
@@ -1014,6 +1017,24 @@ TEST(CapabilitiesContractTest, WorldDriverFinishesActorTicksDuringPlaybackAndBul
     EXPECT_EQ(ticks[1], std::make_pair(guard, true));
     backend.advance();
     expectError(world::finishReplayActorTick(backend.ctx, guard, false));
+}
+
+TEST(CapabilitiesContractTest, StaleReplayLaunchCancellationPreservesNewerRequest) {
+    FakeBackend backend;
+    backend.enableAll(true);
+    RecordingSpyPlatformHost spy(backend.owner.host());
+    LaunchWorldRequest request{};
+    request.levelId = "newer";
+    request.usePersistentChunks = false;
+    ASSERT_TRUE(isOk(spy.worldSession().launchReplayWorld(request)));
+    ASSERT_TRUE(isOk(spy.worldSession().cancelPendingReplayLaunch("older")));
+    EXPECT_EQ(spy.calls.worldSessionCalls, 2);
+    auto const replay = backend.replay();
+    EXPECT_EQ(replay.cancelledLaunchIds, std::vector<std::string>{"older"});
+    ASSERT_TRUE(replay.launchRequest);
+    EXPECT_EQ(replay.launchRequest->levelId, request.levelId);
+    EXPECT_EQ(std::get<0>(world::launchStatus(backend.ctx)).progress, NativeProgress::Pending);
+    EXPECT_FALSE(client::sessionState(backend.ctx).leaveDone);
 }
 
 TEST(CapabilitiesContractTest, ReplayLaunchConfigPrepareAndClear) {

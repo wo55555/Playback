@@ -2762,10 +2762,11 @@ TEST(WorldConfigurationTest, DimensionDefinitionPlanIncludesModifiedVanillaWhile
     ASSERT_TRUE(store.applyRecordedDimensions(mixed, &error));
 
     auto const defPlan = store.dimensionDefinitionPlan();
-    ASSERT_EQ(defPlan.size(), 3u);
+    ASSERT_EQ(defPlan.size(), 2u);
     EXPECT_EQ(defPlan[0].dimensionId, 0);
-    EXPECT_EQ(defPlan[1].dimensionId, 1);
-    EXPECT_EQ(defPlan[2].dimensionId, kFirstCustomDimensionId);
+    EXPECT_EQ(defPlan[0].bounds.maxY, 384);
+    EXPECT_EQ(defPlan[1].dimensionId, kFirstCustomDimensionId);
+    EXPECT_EQ(defPlan[1].name, "test:sky");
 
     auto const customPlan = store.customRegistrationPlan();
     ASSERT_EQ(customPlan.size(), 1u);
@@ -2777,8 +2778,11 @@ TEST(WorldConfigurationTest, DimensionDefinitionPlanIncludesModifiedVanillaWhile
     }};
     ASSERT_TRUE(store.applyRecordedDimensions(modifiedEnd, &error));
     auto const defPlanWithEnd = store.dimensionDefinitionPlan();
-    ASSERT_EQ(defPlanWithEnd.size(), 4u);
-    EXPECT_EQ(defPlanWithEnd[2].dimensionId, 2);
+    ASSERT_EQ(defPlanWithEnd.size(), 3u);
+    EXPECT_EQ(defPlanWithEnd[0].dimensionId, 0);
+    EXPECT_EQ(defPlanWithEnd[1].dimensionId, 2);
+    EXPECT_EQ(defPlanWithEnd[1].bounds.maxY, 320);
+    EXPECT_EQ(defPlanWithEnd[2].dimensionId, kFirstCustomDimensionId);
     EXPECT_EQ(store.customRegistrationPlan().size(), 1u);
 }
 

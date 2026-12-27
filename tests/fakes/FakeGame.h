@@ -57,6 +57,7 @@ struct ReplayState {
     std::int32_t replayDefaultGameType{};
     SimulationMode simulation;
     std::optional<LaunchWorldRequest> launchRequest;
+    std::vector<std::string> cancelledLaunchIds;
     std::optional<LaunchConfigPayloads> launchConfig;
     bool launchConfigCleared{};
     std::size_t launchConfigClearCount{};

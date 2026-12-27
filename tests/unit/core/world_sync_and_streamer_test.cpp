@@ -130,12 +130,6 @@ TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedC
     EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
 
     ready();
-    auto unrelated    = session;
-    unrelated.levelId = "other";
-    fake::setSessionState(ctx, unrelated);
-    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
-    EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
-    fake::setSessionState(ctx, session);
     EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
     ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
     EXPECT_EQ(sync.phase(), Phase::Active);
@@ -161,6 +155,53 @@ TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedC
     EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
     EXPECT_EQ(sync.phase(), Phase::Idle);
     EXPECT_FALSE(sync.worldState().active);
+}
+
+TEST_F(WorldSyncTest, EnteringUnrelatedWorldImmediatelyCancelsLaunchAndReleasesIsolation) {
+    ASSERT_TRUE(sync.enterReplayWorld({}));
+    auto const id = fake::replayState(ctx).launchRequest->levelId;
+    ++session.guard.sessionId;
+    session.inWorld   = true;
+    session.leaveDone = false;
+    session.levelId   = "other";
+    fake::setSessionState(ctx, session);
+
+    auto const outcome = sync.tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.launchFailed);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_FALSE(outcome.justEnteredReplayWorld);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    expectIsolation(false, false, false);
+    EXPECT_EQ(fake::replayState(ctx).cancelledLaunchIds, std::vector<std::string>{id});
+    EXPECT_EQ(game::client::sessionState(ctx).levelId, "other");
+    EXPECT_FALSE(game::client::sessionState(ctx).leaveDone);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 0);
+    EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+}
+
+TEST_F(WorldSyncTest, UnavailableRequiredLaunchConfigAbortsBeforeNativeLaunch) {
+    format::ByteBuffer items;
+    items.writeUnsignedVarInt(1);
+    items.writeString("minecraft:stone");
+    items.writeByte(1);
+    items.writeByte(0);
+    items.writeBool(false);
+    items.writeVarInt(0);
+    items.writeByte(10); // Empty unnamed NBT compound.
+    items.writeString("");
+    items.writeByte(0);
+    ReplayArchiveContext archive;
+    archive.initialConfigPackets = {{ids::ItemRegistryPacket, std::string(items.view())}};
+    std::string error;
+    ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
+    fake::failNextCall(ctx, "prepareReplayLaunchConfig", game::ErrorCode::Unavailable, "registry unavailable");
+    ASSERT_FALSE(sync.enterReplayWorld({}, &error));
+    EXPECT_EQ(error, "registry unavailable");
+    EXPECT_EQ(sync.phase(), Phase::Failed);
+    EXPECT_TRUE(sync.worldState().failed);
+    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "launchReplayWorld"), 0);
+    expectIsolation(false, false, false);
 }
 
 TEST_F(WorldSyncTest, PropagatesLaunchFailureUntilReset) {
@@ -487,6 +528,56 @@ TEST_F(WorldSyncTest, OrphanSweepRetriesBusyAndTransientFailuresWithCooldown) {
     EXPECT_EQ(deleteAttempts(), 5);
 }
 
+TEST_F(WorldSyncTest, LaunchCancelTimeoutCancelsMatchingRequestAndRearmsOrphanSweep) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+    sync.tickWorldLifecycle(0.05f); // Finish the initial idle sweep before dispatch.
+    ASSERT_TRUE(sync.enterReplayWorld({}));
+    auto const id = fake::replayState(ctx).launchRequest->levelId;
+    sync.leaveReplayWorld();
+    for (int i = 0; i < 39; ++i) sync.tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(fake::replayState(ctx).cancelledLaunchIds.empty());
+    sync.tickWorldLifecycle(0.25f);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    EXPECT_EQ(fake::replayState(ctx).cancelledLaunchIds, std::vector<std::string>{id});
+    EXPECT_EQ(std::get<0>(game::world::launchStatus(ctx)).progress, Launch::Idle);
+    EXPECT_FALSE(fake::replayState(ctx).launchRequest);
+    ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{id});
+
+    // Native creation can finish after the initial deletion.
+    std::filesystem::create_directories(dir.path() / id);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, (std::vector<std::string>{id, id}));
+    EXPECT_EQ(fake::replayState(ctx).cancelledLaunchIds.size(), 1u);
+}
+
+TEST_F(WorldSyncTest, PendingReloadRequiresActualStartMenuReadyModelAndNoScheduledPops) {
+    ASSERT_TRUE(sync.schedulePendingReload("archive", 42));
+    PendingReloadAction action{};
+    auto expectWait = [&] {
+        fake::setSessionState(ctx, session);
+        EXPECT_FALSE(sync.takePendingReload({}, &action));
+        EXPECT_EQ(action, PendingReloadAction::Wait);
+        EXPECT_TRUE(sync.hasPendingReload());
+    };
+    session.onStartMenu      = false;
+    session.screenModelReady = true;
+    expectWait();
+    session.onStartMenu      = true;
+    session.screenModelReady = false;
+    expectWait();
+    session.screenModelReady  = true;
+    session.scheduledPopCount = 1;
+    expectWait();
+    session.scheduledPopCount = 0;
+    fake::setSessionState(ctx, session);
+    ASSERT_TRUE(sync.takePendingReload({}, &action));
+    EXPECT_EQ(action, PendingReloadAction::StartReplay);
+}
+
 TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {
     EXPECT_FALSE(sync.schedulePendingReload({}, 5));
     ASSERT_TRUE(sync.schedulePendingReload("archive", -2));
@@ -498,6 +589,9 @@ TEST_F(WorldSyncTest, PendingReloadWaitsForMenuConsumesOnceAndExpires) {
     EXPECT_FALSE(sync.takePendingReload(menu, &action));
     EXPECT_EQ(action, PendingReloadAction::Wait);
     EXPECT_TRUE(sync.hasPendingReload());
+    session.onStartMenu      = true;
+    session.screenModelReady = true;
+    fake::setSessionState(ctx, session);
     auto const reload = sync.takePendingReload({}, &action);
     ASSERT_TRUE(reload);
     EXPECT_EQ(action, PendingReloadAction::StartReplay);
@@ -713,14 +807,14 @@ TEST_F(WorldSyncTest, MissingPackIndexFallsBackWhileCorruptIndexFailsLaunch) {
     EXPECT_FALSE(request->enableServerResourcePacks);
 }
 
-TEST_F(WorldSyncTest, ModifiedVanillaDimensionsInstallWithoutCustomRegistration) {
+TEST_F(WorldSyncTest, ModifiedVanillaDimensionsKeepNativeBoundsAndWarnOncePerLaunch) {
     ReplayArchiveContext archive;
     archive.snapshotContexts = {
         {.dimensionId        = 0,
          .dimensionMinHeight = -128,
          .dimensionMaxHeight = 384,
          .dimensionName      = "minecraft:overworld_mod"},
-        {.dimensionId = 1, .dimensionName = "minecraft:nether_mod"},
+        {.dimensionId = 1, .dimensionMinHeight = 0, .dimensionMaxHeight = 256, .dimensionName = "minecraft:nether_mod"},
     };
     std::string error;
     ASSERT_TRUE(sync.onArchiveOpened(archive, &error)) << error;
@@ -728,21 +822,15 @@ TEST_F(WorldSyncTest, ModifiedVanillaDimensionsInstallWithoutCustomRegistration)
     join();
 
     auto const state = fake::replayState(ctx);
-    ASSERT_EQ(state.installed.size(), 2u);
-    EXPECT_EQ(state.installed[0].dimensionId, 0);
-    EXPECT_EQ(state.installed[0].name, "minecraft:overworld_mod");
-    EXPECT_EQ(state.installed[0].bounds.minY, -128);
-    EXPECT_EQ(state.installed[0].bounds.maxY, 384);
-    EXPECT_FALSE(state.installed[0].bounds.custom);
-    EXPECT_EQ(state.installed[1].dimensionId, 1);
-    EXPECT_EQ(state.installed[1].name, "minecraft:nether_mod");
-    EXPECT_EQ(state.installed[1].bounds.minY, 0);
-    EXPECT_EQ(state.installed[1].bounds.maxY, 128);
-    EXPECT_FALSE(state.installed[1].bounds.custom);
+    EXPECT_TRUE(state.installed.empty());
     EXPECT_TRUE(state.registered.empty());
+    auto const warnings = std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
+        return message.find("Replay cannot override vanilla dimension heights; using native bounds") != std::string::npos;
+    });
+    EXPECT_EQ(warnings, 1);
 
     auto const trace = fake::traceSnapshot(ctx);
-    EXPECT_EQ(std::ranges::count(trace, "installDimensionDefinition"), 2);
+    EXPECT_EQ(std::ranges::count(trace, "installDimensionDefinition"), 0);
     EXPECT_EQ(std::ranges::count(trace, "registerDimension"), 0);
 }
 

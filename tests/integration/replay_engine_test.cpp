@@ -483,8 +483,11 @@ TEST(ReplayerTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
     EXPECT_FALSE(replay.isActive());
     auto menu    = game::client::sessionState(world.ctx);
     menu.inWorld = menu.worldReady = menu.networkReady = menu.playerAvailable = false;
-    menu.leaveDone                                                            = true;
-    menu.clientAvailable                                                      = true;
+    menu.leaveDone         = true;
+    menu.clientAvailable   = true;
+    menu.onStartMenu       = true;
+    menu.screenModelReady  = true;
+    menu.scheduledPopCount = 0;
     fake::setSessionState(world.ctx, menu);
     replay.onSessionChanged(menu);
     testing::driveUpdate(replay);

@@ -444,6 +444,17 @@ public:
         c.session.leaveDone = false;
         return okStatus();
     }
+    Status cancelPendingReplayLaunch(std::string_view levelId) override {
+        Lock lock(c.mutex);
+        c.replay.cancelledLaunchIds.emplace_back(levelId);
+        if (auto e = c.check(__func__)) return *e;
+        if (levelId.empty() || c.launch.levelId != levelId || c.launch.progress != NativeProgress::Pending)
+            return okStatus();
+        c.launch = {};
+        if (c.replay.launchRequest && c.replay.launchRequest->levelId == levelId) c.replay.launchRequest.reset();
+        if (!c.session.inWorld && !c.session.inServer) c.session.leaveDone = true;
+        return okStatus();
+    }
     Result<LaunchStatus> launchStatus() override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__)) return *e;
