@@ -27,14 +27,14 @@
       "windows_impl": "src/playback/platform/windows/drivers/SystemDriver.cpp",
       "android_impl": "src/playback/platform/android/drivers/SystemDriver.cpp",
       "parity_status": "full_parity",
-      "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows."
+      "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows. Full parity is required. Android resource_pack_loading is OPEN (Dev-P1-04): replay stages ResourcePacksInfo and ResourcePackStack but does not complete the server resource pack handshake."
     },
     "view": {
       "cap_headers": ["src/playback/game/caps/CameraPresentationCap.h"],
       "windows_impl": "src/playback/platform/windows/drivers/ViewDriver.cpp",
       "android_impl": "src/playback/platform/android/drivers/ViewDriver.cpp",
       "parity_status": "full_parity",
-      "platform_notes": "Each host routes its own input events and restores presentation state when overrides end."
+      "platform_notes": "Each host routes its own input events and restores presentation state when overrides end. Android weather parity is OPEN: tickRain overrides biome temperature but supplies no rainable biome fallback for dry biomes."
     },
     "world": {
       "cap_headers": [
@@ -59,7 +59,7 @@
         "src/playback/platform/android/drivers/WorldTerrainDriver.cpp"
       ],
       "parity_status": "full_parity",
-      "platform_notes": "Android version boundaries apply to native entry points only. Both hosts must enforce world guards and report snapshot failures."
+      "platform_notes": "Full parity is required; Android world parity is OPEN. Dev-P1-02: replay stages StartGame but does not register custom block definitions. Persistent updates lack getBlock/getExtraBlock for the target layer: missing NBT versions use a runtime version instead of the existing block's version (Par-P1-09), and identical writes are not skipped (Par-P2-02). Both hosts must enforce world guards and report snapshot failures."
     }
   },
   "capabilities": {
@@ -70,7 +70,7 @@
     },
     "replay_isolation": {
       "windows_evidence": ["src/playback/platform/windows/drivers/ClientDriver.cpp", "src/playback/platform/windows/runtime/ClientTickHooks.cpp"],
-      "android_evidence": ["src/playback/platform/android/mc/Client.cpp", "src/playback/platform/android/mc/Packets.cpp"],
+      "android_evidence": ["src/playback/platform/android/mc/Client.cpp", "src/playback/platform/android/mc/ClientSessionHooks.cpp", "src/playback/platform/android/mc/Packets.cpp"],
       "status": "full_parity"
     },
     "live_world_snapshots": {

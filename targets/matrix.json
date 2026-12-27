@@ -2,6 +2,10 @@
   "version": "0.5.0",
   "default_pr_target": "win-x64-26.20",
   "default_android_target": "android-arm64-26.60",
+  "android_packaging": {
+    "local_build": {"asset_name_field": "asset_name", "type": "levipack"},
+    "lip_release": {"asset_name": "Playback-client-android-arm64.mcmod", "type": "mcmod"}
+  },
   "targets": [
     {
       "id": "win-x64-26.10",

@@ -121,26 +121,28 @@ def find_exe():
 def _valid_anchor_value(section, value):
     if section == "slots":
         return type(value) is int and value >= 0
-    return isinstance(value, str) and bool(re.fullmatch(r"0x[0-9a-fA-F]+", value))
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
+        return False
+    return section != "rvas" or int(value, 16) != 0
 
 
-def missing_new_anchors(data, missing):
+def missing_new_anchors(data, missing, strict=False):
     bad = missing & set(NEW_ANCHOR_REPORT_FIELDS)
     anchors = data.get("anchors")
-    if isinstance(anchors, dict):
-        present = any(
-            isinstance(anchors.get(section), dict) and key in anchors[section]
-            for section, key in NEW_ANCHOR_REPORT_FIELDS.values()
-        )
-        if present:
-            for field, (section, key) in NEW_ANCHOR_REPORT_FIELDS.items():
-                table = anchors.get(section)
-                if not isinstance(table, dict) or key not in table or not _valid_anchor_value(section, table[key]):
-                    bad.add(field)
+    if not isinstance(anchors, dict):
+        anchors = {}
+    if strict or any(
+        isinstance(anchors.get(section), dict) and key in anchors[section]
+        for section, key in NEW_ANCHOR_REPORT_FIELDS.values()
+    ):
+        for field, (section, key) in NEW_ANCHOR_REPORT_FIELDS.items():
+            table = anchors.get(section)
+            if not isinstance(table, dict) or not _valid_anchor_value(section, table.get(key)):
+                bad.add(field)
     return sorted(bad)
 
 
-def evaluate(data, version, policy):
+def evaluate(data, version, policy, strict=False):
     required, boundaries, _ = policy
     failures = []
     if data.get("mcpeFound") is not True:
@@ -165,25 +167,30 @@ def evaluate(data, version, policy):
         raise ValueError("invalid anchor counts")
     if len(missing) != total - resolved:
         failures.append("missing anchors disagree with counts")
-    bad_new = missing_new_anchors(data, missing)
+    bad_new = missing_new_anchors(data, missing, strict)
     if bad_new:
         failures.append("missing required anchors: " + ", ".join(bad_new))
-    return failures, sorted(bad)
+    return failures, sorted(bad), bad_new
 
 
-def verify(exe, binary, policy):
+def verify(exe, binary, policy, strict=False):
     version = binary.parent.name
     row = {"version": version, "binary": str(binary), "failures": []}
     try:
-        result = subprocess.run([exe, binary, "--summary-only", "--report-only"], capture_output=True, timeout=180)
+        # --summary-only omits the anchor tables needed for strict validation.
+        command = [exe, binary, "--report-only"]
+        if not strict:
+            command.append("--summary-only")
+        result = subprocess.run(command, capture_output=True, timeout=180)
         if result.returncode:
             detail = result.stderr.decode(errors="replace").strip()
             row["failures"].append(f"verifier exited {result.returncode}: {detail}".rstrip(": "))
         data = load_json_strict(result.stdout.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
-        failures, bad = evaluate(data, version_key(version), policy)
-        row.update(summary=data, errors=len(data["errors"]), missing_required=len(bad), false_required_preds=bad)
+        failures, bad, bad_new = evaluate(data, version_key(version), policy, strict)
+        row.update(summary=data, errors=len(data["errors"]), missing_required=len(bad) + len(bad_new),
+                   false_required_preds=bad)
         row["failures"].extend(failures)
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
         row["failures"].append(f"invalid verifier result: {exc}")
@@ -223,7 +230,7 @@ def run(args, report):
     report["exe"] = str(exe)
     # Each process holds an entire library and its resolver indexes in memory.
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        report["results"] = list(pool.map(lambda p: verify(exe, p, policy), binaries))
+        report["results"] = list(pool.map(lambda p: verify(exe, p, policy, args.strict), binaries))
 
 
 def main():
@@ -249,7 +256,7 @@ def main():
     for row in report["results"]:
         data = row.get("summary", {})
         counts = f"{data.get('resolved', '-')}/{data.get('total', '-')}"
-        req_fail = len(row["false_required_preds"]) if "false_required_preds" in row else "-"
+        req_fail = row.get("missing_required", "-")
         false = len(data["falsePredicates"]) if data else "-"
         print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {req_fail:7} | {false:13} | {row['status']}")
         report["failures"].extend(f"{row['version']}: {msg}" for msg in row["failures"])
