@@ -2568,7 +2568,7 @@ void resolveCustomBlockAnchors(ResolveContext& ctx) {
             }
             if (auto const ld = decLdrbPreOrUimm(ins[i]); ld && ld->rn != 31u && ld->off >= 0x30 && ld->off <= 0x80) {
                 // On 10.4–30.5 `ldrb w9, [x21, #0x50]!` reads the SSO byte of BlockDefinition::mName.
-                if (i + 1u < cnt && ((ins[i + 1u] & 0xFFFFFC00u) == 0xF81C83A0u || (ins[i + 1u] & 0xFFE00C00u) == 0x38400C00u
+                if (i + 1u < cnt && ((ins[i + 1u] & 0xFFFFFFE0u) == 0xF81C83A0u || (ins[i + 1u] & 0xFFE00C00u) == 0x38400C00u
                                      || (ins[i] & 0xFFE00C00u) == 0x38400C00u)) {
                     return ld->off;
                 }
