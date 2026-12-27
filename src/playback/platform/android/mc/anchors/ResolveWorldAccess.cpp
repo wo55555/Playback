@@ -3018,6 +3018,7 @@ void resolveCustomBlockAnchors(ResolveContext& ctx) {
             if (hits.size() == 1u) {
                 out.btrFinalizeStorageVa = hits.front().first;
                 blockTypeFinalizeVa      = hits.front().second;
+                out.blockTypeFinalizeVa  = blockTypeFinalizeVa;
             }
         }
     }
@@ -3120,6 +3121,875 @@ void resolveCustomBlockAnchors(ResolveContext& ctx) {
     }
     if (out.blockPaletteFromRuntimeIdOff < 0 && out.blockPaletteSeqVecOff >= 0) {
         out.blockPaletteFromRuntimeIdOff = out.blockPaletteSeqVecOff;
+    }
+
+    auto const eraseCallerSaved = [](auto& container) {
+        for (uint8_t r = 0u; r <= 18u; ++r) container.erase(r);
+    };
+    auto const eraseCallerSavedF = [](std::set<uint8_t>& container) {
+        for (uint8_t r = 0u; r <= 7u; ++r) container.erase(r);
+        for (uint8_t r = 16u; r < 32u; ++r) container.erase(r);
+    };
+    auto const decLdpXPost = [](uint32_t w) -> std::optional<std::pair<uint8_t, int32_t>> {
+        if ((w & 0xFFC00000u) != 0xA8C00000u) return std::nullopt;
+        int32_t const imm = static_cast<int32_t>(signExt((w >> 15) & 0x7Fu, 7) * 8);
+        return std::pair{static_cast<uint8_t>((w >> 5) & 31u), imm};
+    };
+    auto const decLdrXPost = [](uint32_t w) -> std::optional<MemOp> {
+        if ((w & 0xFFE00C00u) != 0xF8400400u) return std::nullopt;
+        return MemOp{
+            static_cast<uint8_t>(w & 31u),
+            static_cast<uint8_t>((w >> 5) & 31u),
+            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)),
+        };
+    };
+    auto const decLdrXPre = [](uint32_t w) -> std::optional<MemOp> {
+        if ((w & 0xFFE00C00u) != 0xF8400C00u) return std::nullopt;
+        return MemOp{
+            static_cast<uint8_t>(w & 31u),
+            static_cast<uint8_t>((w >> 5) & 31u),
+            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)),
+        };
+    };
+    auto const decLdrHUimm = [](uint32_t w) -> std::optional<MemOp> {
+        if ((w & 0xFFC00000u) != 0x79400000u) return std::nullopt;
+        return MemOp{
+            static_cast<uint8_t>(w & 31u),
+            static_cast<uint8_t>((w >> 5) & 31u),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 2u),
+        };
+    };
+    auto const isCondTestBr = [](uint32_t w) -> bool {
+        return ((w & 0x7E000000u) == 0x36000000u) || ((w & 0x7E000000u) == 0x34000000u);
+    };
+    auto const decAnd1OrUbfx = [](uint32_t w) -> std::optional<RegPair> {
+        if ((w & 0xFFFFFC00u) == 0x12000000u || (w & 0xFFFFFC00u) == 0x53000000u
+            || (w & 0xFFFFFC00u) == 0x53001C00u) {
+            return RegPair{static_cast<uint8_t>(w & 31u), static_cast<uint8_t>((w >> 5) & 31u)};
+        }
+        return std::nullopt;
+    };
+    auto const decFmovSS = [](uint32_t w) -> std::optional<RegPair> {
+        if ((w & 0xFFFFFC00u) == 0x1E204000u) {
+            return RegPair{static_cast<uint8_t>(w & 31u), static_cast<uint8_t>((w >> 5) & 31u)};
+        }
+        return std::nullopt;
+    };
+
+    // 9. blockDefBaseComponentsOff from bdgInitFromDefOneVa:
+    //    std::vector<std::shared_ptr<BlockComponentDescription>> (stride 0x10) on def (x1 / saved defReg).
+    if (out.bdgInitFromDefOneVa != 0) {
+        auto const [sz, ins, cnt] = img.getFuncInsns(out.bdgInitFromDefOneVa, 400u);
+        (void)sz;
+        if (ins && cnt > 8u) {
+            struct VecCand {
+                size_t  idx;
+                uint8_t beginReg;
+                uint8_t endReg;
+                int32_t off;
+                bool    fromDef;
+            };
+            std::set<uint8_t>                  defRegs{1u};
+            std::unordered_map<uint8_t, int32_t> defPlusOff;
+            std::vector<VecCand>               cands;
+            struct RecentLoad {
+                size_t  idx;
+                uint8_t rn;
+                uint8_t rt;
+                int32_t off;
+                bool    fromDef;
+            };
+            std::vector<RecentLoad> recentLoads;
+
+            for (size_t i = 0; i < cnt; ++i) {
+                uint32_t const w = ins[i];
+                if (auto const ldp = decLdpXSigned(w); ldp && ldp->rn != 31u && ldp->off >= 0x10 && ldp->off <= 0x200
+                    && (ldp->off % 8) == 0 && defRegs.count(ldp->rn)) {
+                    cands.push_back({i, ldp->rt1, ldp->rt2, ldp->off, true});
+                } else if (auto const ldp0 = decLdpXSigned(w); ldp0 && ldp0->off == 0 && defPlusOff.count(ldp0->rn)) {
+                    int32_t const baseOff = defPlusOff[ldp0->rn];
+                    if (baseOff >= 0x10 && baseOff <= 0x200 && (baseOff % 8) == 0) {
+                        cands.push_back({i, ldp0->rt1, ldp0->rt2, baseOff, true});
+                    }
+                } else if (auto const ld = decLdrXUimm(w);
+                           ld && ld->rn != 31u && ld->off >= 0x10 && ld->off <= 0x208 && (ld->off % 8) == 0
+                           && defRegs.count(ld->rn)) {
+                    for (auto it = recentLoads.rbegin(); it != recentLoads.rend(); ++it) {
+                        if (i - it->idx > 8u) break;
+                        if (it->rn != ld->rn) continue;
+                        if (ld->off == it->off + 8) {
+                            cands.push_back({i, it->rt, ld->rt, it->off, true});
+                            break;
+                        }
+                        if (it->off == ld->off + 8) {
+                            cands.push_back({i, ld->rt, it->rt, ld->off, true});
+                            break;
+                        }
+                    }
+                    recentLoads.push_back({i, ld->rn, ld->rt, ld->off, true});
+                }
+
+                if (decBrBlr(w) || arm64decode::isBl(w)) {
+                    eraseCallerSaved(defRegs);
+                    eraseCallerSaved(defPlusOff);
+                } else if (auto const mv = decMovXReg(w)) {
+                    if (defRegs.count(mv->src)) defRegs.insert(mv->dst);
+                    else defRegs.erase(mv->dst);
+                    if (defPlusOff.count(mv->src)) defPlusOff[mv->dst] = defPlusOff[mv->src];
+                    else defPlusOff.erase(mv->dst);
+                } else if (auto const ad = decAddXUimm(w)) {
+                    bool const rnIsDef = defRegs.count(ad->rn) != 0u;
+                    defRegs.erase(ad->rd);
+                    if (rnIsDef && ad->imm >= 0x10 && ad->imm <= 0x200 && (ad->imm % 8) == 0) {
+                        defPlusOff[ad->rd] = ad->imm;
+                    } else {
+                        defPlusOff.erase(ad->rd);
+                    }
+                } else if (auto const ldp = decLdpXSigned(w)) {
+                    defRegs.erase(ldp->rt1);
+                    defRegs.erase(ldp->rt2);
+                    defPlusOff.erase(ldp->rt1);
+                    defPlusOff.erase(ldp->rt2);
+                } else if (auto const ld = decLdrXUimm(w)) {
+                    defRegs.erase(ld->rt);
+                    defPlusOff.erase(ld->rt);
+                } else if (auto const ld = decLdrWUimm(w)) {
+                    defRegs.erase(ld->rt);
+                    defPlusOff.erase(ld->rt);
+                } else if (auto const sub = decSubXUimm(w)) {
+                    defRegs.erase(sub->rd);
+                    defPlusOff.erase(sub->rd);
+                } else if (auto const mz = decMovzW(w)) {
+                    defRegs.erase(mz->rd);
+                    defPlusOff.erase(mz->rd);
+                } else if (auto const ap = decAdrp(w, out.bdgInitFromDefOneVa + i * 4u)) {
+                    defRegs.erase(ap->rd);
+                    defPlusOff.erase(ap->rd);
+                }
+            }
+
+            int32_t bestOff      = -1;
+            int     bestScore    = -1;
+            size_t  bestIdx      = cnt;
+            for (auto const& c : cands) {
+                std::set<uint8_t> curRegs{c.beginReg};
+                bool              hasCmpWithEnd = false;
+                bool              hasShift4     = false;
+                int32_t           stride        = -1;
+                size_t const      scanEnd       = std::min(cnt, c.idx + 96u);
+                for (size_t k = c.idx + 1u; k < scanEnd; ++k) {
+                    uint32_t const w = ins[k];
+                    if (decCmpXReg(w, c.beginReg, c.endReg) || decCmpXReg(w, c.endReg, c.beginReg)) {
+                        hasCmpWithEnd = true;
+                    }
+                    for (uint8_t r : curRegs) {
+                        if (decCmpXReg(w, r, c.endReg) || decCmpXReg(w, c.endReg, r)) {
+                            hasCmpWithEnd = true;
+                            break;
+                        }
+                    }
+                    if ((w & 0xFFE0FC00u) == 0xCB000000u) { // sub xd, xn, xm
+                        auto const rn = static_cast<uint8_t>((w >> 5) & 31u);
+                        auto const rm = static_cast<uint8_t>((w >> 16) & 31u);
+                        auto const rd = static_cast<uint8_t>(w & 31u);
+                        if (rn == c.endReg && rm == c.beginReg) {
+                            hasCmpWithEnd = true;
+                            if (k + 1u < scanEnd
+                                && ((ins[k + 1u] & 0xFFFFFC00u) == 0xD344FC00u
+                                    || (ins[k + 1u] & 0xFFFFFC00u) == 0x9344FC00u)
+                                && ((ins[k + 1u] >> 5) & 31u) == rd) {
+                                hasShift4 = true;
+                            }
+                        }
+                    }
+                    if (auto const ldp = decLdpXPost(w); ldp && curRegs.count(ldp->first) && ldp->second >= 8
+                        && ldp->second <= 0x100) {
+                        stride = ldp->second;
+                        break;
+                    }
+                    if (auto const ld = decLdrXPost(w); ld && curRegs.count(ld->rn) && ld->off >= 8
+                        && ld->off <= 0x100) {
+                        stride = ld->off;
+                        break;
+                    }
+                    if (auto const ld = decLdrXPre(w); ld && curRegs.count(ld->rn) && ld->off >= 8
+                        && ld->off <= 0x100) {
+                        stride = ld->off;
+                        break;
+                    }
+                    if (auto const ad = decAddXUimm(w);
+                        ad && curRegs.count(ad->rn) && ad->imm >= 8 && ad->imm <= 0x100 && (ad->imm % 8) == 0) {
+                        if (ad->rd == ad->rn && ad->rd >= 19u && ad->rd <= 28u) {
+                            stride = ad->imm;
+                            break;
+                        }
+                        for (size_t m = k + 1u; m < scanEnd && m <= k + 6u; ++m) {
+                            if (decCmpXReg(ins[m], ad->rd, c.endReg) || decCmpXReg(ins[m], c.endReg, ad->rd)) {
+                                stride        = ad->imm;
+                                hasCmpWithEnd = true;
+                                break;
+                            }
+                        }
+                        if (stride >= 0) break;
+                    }
+                    if (decBrBlr(w) || arm64decode::isBl(w)) {
+                        eraseCallerSaved(curRegs);
+                    } else if (auto const mv = decMovXReg(w)) {
+                        if (mv->dst >= 19u && mv->dst <= 28u && curRegs.count(mv->src)) curRegs.insert(mv->dst);
+                        else curRegs.erase(mv->dst);
+                    } else if (auto const ldp = decLdpXSigned(w)) {
+                        curRegs.erase(ldp->rt1);
+                        curRegs.erase(ldp->rt2);
+                    } else if (auto const ld = decLdrXUimm(w)) {
+                        curRegs.erase(ld->rt);
+                    } else if (auto const ad = decAddXUimm(w)) {
+                        curRegs.erase(ad->rd);
+                    } else if (auto const sub = decSubXUimm(w)) {
+                        curRegs.erase(sub->rd);
+                    } else if (auto const mz = decMovzW(w)) {
+                        curRegs.erase(mz->rd);
+                    }
+                }
+                if (stride != 0x10 && !hasShift4) continue;
+                int const score = (c.fromDef ? 4 : 0) + (hasCmpWithEnd ? 2 : 0) + (stride == 0x10 ? 2 : 1);
+                if (score > bestScore || (score == bestScore && c.idx < bestIdx)) {
+                    bestScore = score;
+                    bestIdx   = c.idx;
+                    bestOff   = c.off;
+                }
+            }
+            if (bestOff >= 0) out.blockDefBaseComponentsOff = bestOff;
+        }
+    }
+
+    // 10. blockTypeComponentsOff, blockComponentsOff, bcsAllowModifyingOff from blockTypeFinalizeVa.
+    int32_t inlineBtClearOff  = -1;
+    int32_t inlineBlkClearOff = -1;
+    if (out.blockTypeFinalizeVa != 0) {
+        auto const matchClearFlagHelper = [&](uintptr_t fn) -> int32_t {
+            if (!img.isText(fn)) return -1;
+            auto const [hsz, hins, hcnt] = img.getFuncInsns(fn, 4u);
+            if (!hins || hsz != 8u || hcnt != 2u || hins[1] != kInsnRet) return -1;
+            auto const st = decStrbUimm(hins[0]);
+            if (st && st->rt == 31u && st->rn == 0u && st->off >= 0x10 && st->off <= 0x100) return st->off;
+            return -1;
+        };
+        auto const scanFinalizeFunc = [&](uintptr_t fn, bool isBlockType, bool allowRecurse) {
+            auto const [sz, ins, cnt] = img.getFuncInsns(fn, isBlockType ? 160u : 48u);
+            (void)sz;
+            if (!ins || cnt == 0u) return;
+            std::set<uint8_t>                    selfRegs{0u};
+            std::unordered_map<uint8_t, int32_t> selfPlusOff;
+            std::set<uint8_t>                    permCurRegs;
+            std::set<uint8_t>                              blkRegs;
+            std::unordered_map<uint8_t, int32_t>           blkPlusOff;
+            std::unordered_map<uintptr_t, std::pair<uint8_t, int32_t>> pendingStrbWzr;
+
+            auto const recordClear = [&](bool forBlk, int32_t compOff, int32_t flagOff) {
+                if (flagOff >= 0 && out.bcsAllowModifyingOff < 0) out.bcsAllowModifyingOff = flagOff;
+                if (compOff < 0 || compOff > 0x80 || (compOff % 8) != 0) return;
+                if (forBlk) {
+                    if (out.blockComponentsOff < 0) out.blockComponentsOff = compOff;
+                } else {
+                    if (out.blockTypeComponentsOff < 0) out.blockTypeComponentsOff = compOff;
+                }
+            };
+            auto const recordInlineClear = [&](bool forBlk, int32_t combinedOff) {
+                if (forBlk) {
+                    if (inlineBlkClearOff < 0 && combinedOff >= 0x10 && combinedOff <= 0x140) {
+                        inlineBlkClearOff = combinedOff;
+                    }
+                } else {
+                    if (inlineBtClearOff < 0 && combinedOff >= 0x20 && combinedOff <= 0x140) {
+                        inlineBtClearOff = combinedOff;
+                    }
+                }
+            };
+
+            for (size_t i = 0; i < cnt; ++i) {
+                uint32_t const w = ins[i];
+                if (auto const st = decStrbUimm(w); st && st->rt == 31u && st->off >= 0x10 && st->off <= 0x140) {
+                    if (blkPlusOff.count(st->rn)) {
+                        recordClear(true, blkPlusOff[st->rn], st->off);
+                    } else if (selfPlusOff.count(st->rn)) {
+                        recordClear(!isBlockType, selfPlusOff[st->rn], st->off);
+                    } else if (blkRegs.count(st->rn)) {
+                        recordInlineClear(true, st->off);
+                    } else if (selfRegs.count(st->rn)) {
+                        recordInlineClear(!isBlockType, st->off);
+                    } else if (isBlockType) {
+                        pendingStrbWzr[fn + i * 4u] = {st->rn, st->off};
+                    }
+                }
+                if (auto const br = decBBl(w, fn + i * 4u)) {
+                    if (isBlockType && !br->isBl && br->target <= fn + i * 4u) {
+                        if (auto const pit = pendingStrbWzr.find(br->target); pit != pendingStrbWzr.end()) {
+                            auto const [prn, poff] = pit->second;
+                            if (blkPlusOff.count(prn)) recordClear(true, blkPlusOff[prn], poff);
+                            else if (blkRegs.count(prn)) recordInlineClear(true, poff);
+                        }
+                    }
+                    uintptr_t const tgt     = img.resolveVeneer(br->target);
+                    int32_t const   flagOff = matchClearFlagHelper(tgt);
+                    if (flagOff >= 0) {
+                        if (blkPlusOff.count(0u)) {
+                            recordClear(true, blkPlusOff[0u], flagOff);
+                        } else if (selfPlusOff.count(0u)) {
+                            recordClear(!isBlockType, selfPlusOff[0u], flagOff);
+                        } else if (blkRegs.count(0u)) {
+                            recordClear(true, 0, flagOff);
+                        }
+                    } else if (allowRecurse && isBlockType && img.isText(tgt)) {
+                        if (blkRegs.count(0u) && out.blockComponentsOff < 0) {
+                            auto const [csz, cins, ccnt] = img.getFuncInsns(tgt, 96u);
+                            (void)csz;
+                            if (cins && ccnt > 0u) {
+                                std::set<uint8_t>                    pSelf{0u};
+                                std::unordered_map<uint8_t, int32_t> pPlus;
+                                for (size_t j = 0; j < ccnt; ++j) {
+                                    uint32_t const cw = cins[j];
+                                    if (auto const st = decStrbUimm(cw);
+                                        st && st->rt == 31u && st->off >= 0x10 && st->off <= 0x140) {
+                                        if (pPlus.count(st->rn)) {
+                                            recordClear(true, pPlus[st->rn], st->off);
+                                        } else if (pSelf.count(st->rn)) {
+                                            recordInlineClear(true, st->off);
+                                        }
+                                    }
+                                    if (auto const cbr = decBBl(cw, tgt + j * 4u)) {
+                                        int32_t const f2 = matchClearFlagHelper(img.resolveVeneer(cbr->target));
+                                        if (f2 >= 0 && pPlus.count(0u)) recordClear(true, pPlus[0u], f2);
+                                        if (cbr->isBl) {
+                                            eraseCallerSaved(pSelf);
+                                            eraseCallerSaved(pPlus);
+                                        }
+                                    } else if (auto const ad = decAddXUimm(cw)) {
+                                        if (pSelf.count(ad->rn) && ad->imm >= 0 && ad->imm <= 0x80
+                                            && (ad->imm % 8) == 0) {
+                                            pPlus[ad->rd] = ad->imm;
+                                        } else {
+                                            pPlus.erase(ad->rd);
+                                        }
+                                        pSelf.erase(ad->rd);
+                                    } else if (auto const mv = decMovXReg(cw)) {
+                                        if (pSelf.count(mv->src)) pSelf.insert(mv->dst);
+                                        else pSelf.erase(mv->dst);
+                                        if (pPlus.count(mv->src)) pPlus[mv->dst] = pPlus[mv->src];
+                                        else pPlus.erase(mv->dst);
+                                    } else if (auto const ld = decLdrXUimm(cw)) {
+                                        pSelf.erase(ld->rt);
+                                        pPlus.erase(ld->rt);
+                                    } else if (auto const ldp = decLdpXSigned(cw)) {
+                                        pSelf.erase(ldp->rt1);
+                                        pSelf.erase(ldp->rt2);
+                                        pPlus.erase(ldp->rt1);
+                                        pPlus.erase(ldp->rt2);
+                                    }
+                                }
+                            }
+                        } else if (selfRegs.count(0u) && out.blockTypeComponentsOff < 0 && inlineBtClearOff < 0) {
+                            auto const [csz, cins, ccnt] = img.getFuncInsns(tgt, 48u);
+                            (void)csz;
+                            if (cins && ccnt > 0u) {
+                                std::set<uint8_t>                    hSelf{0u};
+                                std::unordered_map<uint8_t, int32_t> hPlus;
+                                for (size_t j = 0; j < ccnt; ++j) {
+                                    uint32_t const cw = cins[j];
+                                    if (auto const cbr = decBBl(cw, tgt + j * 4u)) {
+                                        int32_t const f2 = matchClearFlagHelper(img.resolveVeneer(cbr->target));
+                                        if (f2 >= 0 && hPlus.count(0u)) {
+                                            recordClear(false, hPlus[0u], f2);
+                                            break;
+                                        }
+                                        if (cbr->isBl) {
+                                            eraseCallerSaved(hSelf);
+                                            eraseCallerSaved(hPlus);
+                                        }
+                                    } else if (auto const ad = decAddXUimm(cw)) {
+                                        if (hSelf.count(ad->rn) && ad->imm >= 0x08 && ad->imm <= 0x80
+                                            && (ad->imm % 8) == 0) {
+                                            hPlus[ad->rd] = ad->imm;
+                                        } else {
+                                            hPlus.erase(ad->rd);
+                                        }
+                                        hSelf.erase(ad->rd);
+                                    } else if (auto const mv = decMovXReg(cw)) {
+                                        if (hSelf.count(mv->src)) hSelf.insert(mv->dst);
+                                        else hSelf.erase(mv->dst);
+                                        if (hPlus.count(mv->src)) hPlus[mv->dst] = hPlus[mv->src];
+                                        else hPlus.erase(mv->dst);
+                                    } else if (auto const ld = decLdrXUimm(cw)) {
+                                        hSelf.erase(ld->rt);
+                                        hPlus.erase(ld->rt);
+                                    } else if (auto const ldp = decLdpXSigned(cw)) {
+                                        hSelf.erase(ldp->rt1);
+                                        hSelf.erase(ldp->rt2);
+                                        hPlus.erase(ldp->rt1);
+                                        hPlus.erase(ldp->rt2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (br->isBl) {
+                        eraseCallerSaved(selfRegs);
+                        eraseCallerSaved(selfPlusOff);
+                        eraseCallerSaved(permCurRegs);
+                        eraseCallerSaved(blkRegs);
+                        eraseCallerSaved(blkPlusOff);
+                    }
+                    continue;
+                }
+                if (decBrBlr(w)) {
+                    eraseCallerSaved(selfRegs);
+                    eraseCallerSaved(selfPlusOff);
+                    eraseCallerSaved(permCurRegs);
+                    eraseCallerSaved(blkRegs);
+                    eraseCallerSaved(blkPlusOff);
+                    continue;
+                }
+                if (isBlockType) {
+                    if (auto const ldp = decLdpXSigned(w); ldp && selfRegs.count(ldp->rn)) {
+                        bool const isPerms = out.blockTypePermsOff >= 0
+                            ? (ldp->off == out.blockTypePermsOff)
+                            : (ldp->off >= 0x180 && ldp->off <= 0x280);
+                        selfRegs.erase(ldp->rt1);
+                        selfRegs.erase(ldp->rt2);
+                        selfPlusOff.erase(ldp->rt1);
+                        selfPlusOff.erase(ldp->rt2);
+                        blkRegs.erase(ldp->rt1);
+                        blkRegs.erase(ldp->rt2);
+                        blkPlusOff.erase(ldp->rt1);
+                        blkPlusOff.erase(ldp->rt2);
+                        permCurRegs.erase(ldp->rt2);
+                        if (isPerms) permCurRegs.insert(ldp->rt1);
+                        else permCurRegs.erase(ldp->rt1);
+                        continue;
+                    }
+                    if (auto const ld = decLdrXUimm(w); ld && selfRegs.count(ld->rn)) {
+                        bool const isPerms = out.blockTypePermsOff >= 0
+                            ? (ld->off == out.blockTypePermsOff)
+                            : (ld->off >= 0x180 && ld->off <= 0x280);
+                        selfRegs.erase(ld->rt);
+                        selfPlusOff.erase(ld->rt);
+                        blkRegs.erase(ld->rt);
+                        blkPlusOff.erase(ld->rt);
+                        if (isPerms) permCurRegs.insert(ld->rt);
+                        else permCurRegs.erase(ld->rt);
+                        continue;
+                    }
+                    if (auto const pld = decLdrXPost8(w); pld && permCurRegs.count(pld->second)) {
+                        auto const rt = pld->first;
+                        selfRegs.erase(rt);
+                        selfPlusOff.erase(rt);
+                        blkPlusOff.erase(rt);
+                        blkRegs.insert(rt);
+                        continue;
+                    }
+                    if (auto const ld = decLdrXUimm(w); ld && ld->off == 0 && permCurRegs.count(ld->rn)) {
+                        selfRegs.erase(ld->rt);
+                        selfPlusOff.erase(ld->rt);
+                        blkPlusOff.erase(ld->rt);
+                        blkRegs.insert(ld->rt);
+                        continue;
+                    }
+                }
+                if (auto const ad = decAddXUimm(w)) {
+                    uint8_t const rd         = ad->rd;
+                    uint8_t const rn         = ad->rn;
+                    bool const    ok         = ad->imm >= 0 && ad->imm <= 0x80 && (ad->imm % 8) == 0;
+                    bool const    isPermStep = isBlockType && rd == rn && ad->imm == 8 && permCurRegs.count(rn);
+                    if (ok && blkRegs.count(rn)) {
+                        blkPlusOff[rd] = ad->imm;
+                        selfPlusOff.erase(rd);
+                    } else if (ok && selfRegs.count(rn)) {
+                        selfPlusOff[rd] = ad->imm;
+                        blkPlusOff.erase(rd);
+                    } else {
+                        blkPlusOff.erase(rd);
+                        selfPlusOff.erase(rd);
+                    }
+                    selfRegs.erase(rd);
+                    blkRegs.erase(rd);
+                    if (!isPermStep) permCurRegs.erase(rd);
+                } else if (auto const mv = decMovXReg(w)) {
+                    if (selfRegs.count(mv->src)) selfRegs.insert(mv->dst);
+                    else selfRegs.erase(mv->dst);
+                    if (selfPlusOff.count(mv->src)) selfPlusOff[mv->dst] = selfPlusOff[mv->src];
+                    else selfPlusOff.erase(mv->dst);
+                    if (permCurRegs.count(mv->src)) permCurRegs.insert(mv->dst);
+                    else permCurRegs.erase(mv->dst);
+                    if (blkRegs.count(mv->src)) blkRegs.insert(mv->dst);
+                    else blkRegs.erase(mv->dst);
+                    if (blkPlusOff.count(mv->src)) blkPlusOff[mv->dst] = blkPlusOff[mv->src];
+                    else blkPlusOff.erase(mv->dst);
+                } else if (auto const ldp = decLdpXSigned(w)) {
+                    for (uint8_t r : {ldp->rt1, ldp->rt2}) {
+                        selfRegs.erase(r);
+                        selfPlusOff.erase(r);
+                        permCurRegs.erase(r);
+                        blkRegs.erase(r);
+                        blkPlusOff.erase(r);
+                    }
+                } else if (auto const ld = decLdrXUimm(w)) {
+                    selfRegs.erase(ld->rt);
+                    selfPlusOff.erase(ld->rt);
+                    permCurRegs.erase(ld->rt);
+                    blkRegs.erase(ld->rt);
+                    blkPlusOff.erase(ld->rt);
+                } else if (auto const ld = decLdrWUimm(w)) {
+                    selfRegs.erase(ld->rt);
+                    selfPlusOff.erase(ld->rt);
+                    permCurRegs.erase(ld->rt);
+                    blkRegs.erase(ld->rt);
+                    blkPlusOff.erase(ld->rt);
+                } else if (auto const sub = decSubXUimm(w)) {
+                    selfRegs.erase(sub->rd);
+                    selfPlusOff.erase(sub->rd);
+                    permCurRegs.erase(sub->rd);
+                    blkRegs.erase(sub->rd);
+                    blkPlusOff.erase(sub->rd);
+                } else if (auto const mz = decMovzW(w)) {
+                    selfRegs.erase(mz->rd);
+                    selfPlusOff.erase(mz->rd);
+                    permCurRegs.erase(mz->rd);
+                    blkRegs.erase(mz->rd);
+                    blkPlusOff.erase(mz->rd);
+                }
+            }
+        };
+        scanFinalizeFunc(out.blockTypeFinalizeVa, true, true);
+    }
+
+    // 11. vtableBlockMatInstDesc, blockMatInstInitUsesCtx, bcsAllowReplacementOff (and backfill bcsAllowModifyingOff).
+    auto const matVts = img.resolvePrimaryVtable("33BlockMaterialInstancesDescription");
+    if (matVts.size() == 1u && matVts.front().slots.size() > 4u) {
+        auto const& matVt          = matVts.front();
+        out.vtableBlockMatInstDesc = matVt.vtable;
+
+        uintptr_t const slot3            = img.resolveVeneer(matVt.slots[3]);
+        auto const [s3sz, s3ins, s3cnt]  = img.getFuncInsns(slot3, 8u);
+        (void)s3sz;
+        if (s3ins && s3cnt >= 1u) {
+            if (s3ins[0] == kInsnRet) {
+                out.blockMatInstInitUsesCtx = false;
+            } else {
+                bool hasDerefX1 = false;
+                bool hasTailBr  = false;
+                for (size_t i = 0; i < s3cnt; ++i) {
+                    uint32_t const w = s3ins[i];
+                    if (w == kInsnRet) break;
+                    if (auto const ld = decLdrXUimm(w); ld && ld->rt == 1u && ld->rn == 1u && ld->off == 0) {
+                        hasDerefX1 = true;
+                    }
+                    if (auto const br = decBrBlr(w); br && !br->isBlr) hasTailBr = true;
+                    if (auto const b = decBBl(w, slot3 + i * 4u); b && !b->isBl) hasTailBr = true;
+                }
+                if (hasDerefX1 && hasTailBr) out.blockMatInstInitUsesCtx = true;
+            }
+        }
+
+        uintptr_t const slot4           = img.resolveVeneer(matVt.slots[4]);
+        auto const [s4sz, s4ins, s4cnt] = img.getFuncInsns(slot4, 160u);
+        (void)s4sz;
+        if (s4ins && s4cnt > 0u) {
+            std::set<uint8_t> bcsRegs{1u};
+            std::set<int32_t> allBoolOffs;
+            std::set<int32_t> testedBoolOffs;
+            std::set<int32_t> ldrhOffs;
+            for (size_t i = 0; i < s4cnt; ++i) {
+                uint32_t const w = s4ins[i];
+                if (auto const lb = decLdrbUimm(w);
+                    lb && bcsRegs.count(lb->rn) && lb->off >= 0x10 && lb->off <= 0x100) {
+                    allBoolOffs.insert(lb->off);
+                    for (size_t m = i + 1u; m < s4cnt && m <= i + 3u; ++m) {
+                        if (isCondTestBr(s4ins[m]) || decCmpWImm(s4ins[m], 0u) || decCmpWImm(s4ins[m], 1u)) {
+                            testedBoolOffs.insert(lb->off);
+                            break;
+                        }
+                    }
+                } else if (auto const lh = decLdrHUimm(w);
+                           lh && bcsRegs.count(lh->rn) && lh->off >= 0x10 && lh->off <= 0x100) {
+                    ldrhOffs.insert(lh->off);
+                }
+                if (decBrBlr(w) || arm64decode::isBl(w)) {
+                    eraseCallerSaved(bcsRegs);
+                } else if (auto const mv = decMovXReg(w)) {
+                    if (bcsRegs.count(mv->src)) bcsRegs.insert(mv->dst);
+                    else bcsRegs.erase(mv->dst);
+                } else if (auto const ldp = decLdpXSigned(w)) {
+                    bcsRegs.erase(ldp->rt1);
+                    bcsRegs.erase(ldp->rt2);
+                } else if (auto const ld = decLdrXUimm(w)) {
+                    bcsRegs.erase(ld->rt);
+                } else if (auto const ld = decLdrWUimm(w)) {
+                    bcsRegs.erase(ld->rt);
+                } else if (auto const ad = decAddXUimm(w)) {
+                    bcsRegs.erase(ad->rd);
+                } else if (auto const sub = decSubXUimm(w)) {
+                    bcsRegs.erase(sub->rd);
+                } else if (auto const mz = decMovzW(w)) {
+                    bcsRegs.erase(mz->rd);
+                }
+            }
+            if (out.bcsAllowModifyingOff >= 0) {
+                if (testedBoolOffs.count(out.bcsAllowModifyingOff + 1)
+                    || allBoolOffs.count(out.bcsAllowModifyingOff + 1)
+                    || ldrhOffs.count(out.bcsAllowModifyingOff)) {
+                    out.bcsAllowReplacementOff = out.bcsAllowModifyingOff + 1;
+                }
+            } else {
+                auto const findAdjPair = [](std::set<int32_t> const& offs) -> int32_t {
+                    for (int32_t off : offs) {
+                        if (offs.count(off + 1)) return off;
+                    }
+                    return -1;
+                };
+                int32_t modOff = findAdjPair(testedBoolOffs);
+                if (modOff < 0) modOff = findAdjPair(allBoolOffs);
+                if (modOff >= 0) {
+                    out.bcsAllowModifyingOff   = modOff;
+                    out.bcsAllowReplacementOff = modOff + 1;
+                }
+            }
+        }
+    }
+
+    // Resolve any inline clears recorded in blockTypeFinalizeVa now that bcsAllowModifyingOff may be known.
+    if (out.bcsAllowModifyingOff >= 0) {
+        if (out.blockTypeComponentsOff < 0 && inlineBtClearOff > out.bcsAllowModifyingOff) {
+            int32_t const diff = inlineBtClearOff - out.bcsAllowModifyingOff;
+            if (diff >= 0 && diff <= 0x80 && (diff % 8) == 0) out.blockTypeComponentsOff = diff;
+        }
+        if (out.blockComponentsOff < 0 && inlineBlkClearOff >= out.bcsAllowModifyingOff) {
+            int32_t const diff = inlineBlkClearOff - out.bcsAllowModifyingOff;
+            if (diff >= 0 && diff <= 0x80 && (diff % 8) == 0) out.blockComponentsOff = diff;
+        }
+    }
+
+    // 12. blockMatInstCtorVa: 9-arg single-texture ctor storing vtableBlockMatInstDesc,
+    //     float s0 (0x48), bool w2 (0x4c), bool w4 (0x4e), and "*".
+    if (out.vtableBlockMatInstDesc != 0) {
+        auto const matRefsMap = img.findAdrpAddXrefsBatch({out.vtableBlockMatInstDesc}, 16u);
+        auto const matIt      = matRefsMap.find(out.vtableBlockMatInstDesc);
+        std::set<uintptr_t> ctorCands;
+        if (matIt != matRefsMap.end()) {
+            for (uintptr_t pc : matIt->second) {
+                auto const [fs, fe] = img.funcBounds(pc);
+                if (fs == 0 || fe <= fs || !img.isText(fs)) continue;
+                size_t const fsz = static_cast<size_t>(fe - fs);
+                if (fsz >= 0x180u && fsz <= 0x420u) ctorCands.insert(fs);
+            }
+        }
+        uintptr_t bestFn    = 0;
+        int       bestScore = -1;
+        bool      bestTie   = false;
+        for (uintptr_t fn : ctorCands) {
+            auto const [fsz, ins, cnt] = img.getFuncInsns(fn, 280u);
+            if (!ins || cnt == 0u) continue;
+            std::set<uint8_t>                    thisRegs{0u};
+            std::set<uint8_t>                    s0Regs{0u};
+            std::set<uint8_t>                    w2Regs{2u};
+            std::set<uint8_t>                    w4Regs{4u};
+            std::set<int32_t>                    s0Stack;
+            std::set<int32_t>                    w2Stack;
+            std::set<int32_t>                    w4Stack;
+            std::unordered_map<uint8_t, uintptr_t> adrpPages;
+            std::set<uint8_t>                    vtRegs;
+            bool                                 storesVt = false;
+            bool                                 hasStar  = false;
+            int32_t                              s0Off    = -1;
+            int32_t                              w2Off    = -1;
+            int32_t                              w4Off    = -1;
+
+            auto const propagateW = [](std::set<uint8_t>& regs, uint8_t dst, uint8_t src) {
+                if (regs.count(src)) regs.insert(dst);
+                else regs.erase(dst);
+            };
+
+            for (size_t i = 0; i < cnt; ++i) {
+                uint32_t const  w  = ins[i];
+                uintptr_t const pc = fn + i * 4u;
+                if (auto const ap = decAdrp(w, pc)) {
+                    adrpPages[ap->rd] = ap->page;
+                    vtRegs.erase(ap->rd);
+                    thisRegs.erase(ap->rd);
+                    w2Regs.erase(ap->rd);
+                    w4Regs.erase(ap->rd);
+                    continue;
+                }
+                if (auto const adr = decAdrLocal(w, pc)) {
+                    if (adr->second == out.vtableBlockMatInstDesc) vtRegs.insert(adr->first);
+                    else vtRegs.erase(adr->first);
+                    if (!hasStar) {
+                        auto const str = img.readRodataCstr(adr->second, 4u);
+                        if (str && *str == "*") hasStar = true;
+                    }
+                    adrpPages.erase(adr->first);
+                    thisRegs.erase(adr->first);
+                    w2Regs.erase(adr->first);
+                    w4Regs.erase(adr->first);
+                    continue;
+                }
+                if (auto const st = decStrXUimm(w)) {
+                    if (st->off == 0 && vtRegs.count(st->rt) && thisRegs.count(st->rn)) storesVt = true;
+                    if (st->rn == 31u) {
+                        if (w2Regs.count(st->rt)) w2Stack.insert(st->off);
+                        else w2Stack.erase(st->off);
+                        if (w4Regs.count(st->rt)) w4Stack.insert(st->off);
+                        else w4Stack.erase(st->off);
+                    }
+                    continue;
+                }
+                if (auto const stp = decStpXSigned(w)) {
+                    if (stp->off == 0 && vtRegs.count(stp->rt1) && thisRegs.count(stp->rn)) storesVt = true;
+                    continue;
+                }
+                if (auto const ss = decStrSUimm(w)) {
+                    if (ss->rn == 31u) {
+                        if (s0Regs.count(ss->rt)) s0Stack.insert(ss->off);
+                        else s0Stack.erase(ss->off);
+                    }
+                    if (s0Regs.count(ss->rt) && ss->off >= 0x20 && ss->off <= 0x80) {
+                        if (s0Off < 0 || ss->off == 0x48) s0Off = ss->off;
+                    }
+                    continue;
+                }
+                if (auto const sb = decStrbUimm(w)) {
+                    if (sb->rn == 31u) {
+                        if (w2Regs.count(sb->rt)) w2Stack.insert(sb->off);
+                        else w2Stack.erase(sb->off);
+                        if (w4Regs.count(sb->rt)) w4Stack.insert(sb->off);
+                        else w4Stack.erase(sb->off);
+                    }
+                    if (sb->off >= 0x20 && sb->off <= 0x80) {
+                        if (w2Regs.count(sb->rt) && (w2Off < 0 || sb->off == 0x4c)) w2Off = sb->off;
+                        if (w4Regs.count(sb->rt) && (w4Off < 0 || sb->off == 0x4e)) w4Off = sb->off;
+                    }
+                    continue;
+                }
+                if (decBrBlr(w) || arm64decode::isBl(w)) {
+                    eraseCallerSaved(thisRegs);
+                    eraseCallerSaved(w2Regs);
+                    eraseCallerSaved(w4Regs);
+                    eraseCallerSaved(vtRegs);
+                    eraseCallerSaved(adrpPages);
+                    eraseCallerSavedF(s0Regs);
+                    continue;
+                }
+                if (auto const fm = decFmovSS(w)) {
+                    if (s0Regs.count(fm->src)) s0Regs.insert(fm->dst);
+                    else s0Regs.erase(fm->dst);
+                    continue;
+                }
+                if (auto const ls = decLdrSUimm(w)) {
+                    if (ls->rn == 31u && s0Stack.count(ls->off)) s0Regs.insert(ls->rt);
+                    else s0Regs.erase(ls->rt);
+                    continue;
+                }
+                if ((w & 0xFFE00000u) == 0x1E200000u) {
+                    s0Regs.erase(static_cast<uint8_t>(w & 31u));
+                    continue;
+                }
+                if (auto const ad = decAddXUimm(w)) {
+                    auto const pit = adrpPages.find(ad->rn);
+                    if (pit != adrpPages.end()) {
+                        uintptr_t const addr = pit->second + static_cast<uintptr_t>(ad->imm);
+                        if (addr == out.vtableBlockMatInstDesc) vtRegs.insert(ad->rd);
+                        else vtRegs.erase(ad->rd);
+                        if (!hasStar) {
+                            auto const str = img.readRodataCstr(addr, 4u);
+                            if (str && *str == "*") hasStar = true;
+                        }
+                    } else {
+                        vtRegs.erase(ad->rd);
+                    }
+                    adrpPages.erase(ad->rd);
+                    thisRegs.erase(ad->rd);
+                    w2Regs.erase(ad->rd);
+                    w4Regs.erase(ad->rd);
+                } else if (auto const mv = decMovXReg(w)) {
+                    propagateW(thisRegs, mv->dst, mv->src);
+                    propagateW(w2Regs, mv->dst, mv->src);
+                    propagateW(w4Regs, mv->dst, mv->src);
+                    propagateW(vtRegs, mv->dst, mv->src);
+                    adrpPages.erase(mv->dst);
+                } else if (auto const mw = decMovWReg(w)) {
+                    propagateW(w2Regs, mw->dst, mw->src);
+                    propagateW(w4Regs, mw->dst, mw->src);
+                    thisRegs.erase(mw->dst);
+                    vtRegs.erase(mw->dst);
+                    adrpPages.erase(mw->dst);
+                } else if (auto const m1 = decAnd1OrUbfx(w)) {
+                    propagateW(w2Regs, m1->dst, m1->src);
+                    propagateW(w4Regs, m1->dst, m1->src);
+                    thisRegs.erase(m1->dst);
+                    vtRegs.erase(m1->dst);
+                    adrpPages.erase(m1->dst);
+                } else if (auto const mz = decMovzW(w)) {
+                    if (mz->imm16 == 0x2au || mz->imm16 == 0x2a02u) hasStar = true;
+                    thisRegs.erase(mz->rd);
+                    w2Regs.erase(mz->rd);
+                    w4Regs.erase(mz->rd);
+                    vtRegs.erase(mz->rd);
+                    adrpPages.erase(mz->rd);
+                } else if (auto const lb = decLdrbUimm(w)) {
+                    if (lb->rn == 31u && w2Stack.count(lb->off)) w2Regs.insert(lb->rt);
+                    else w2Regs.erase(lb->rt);
+                    if (lb->rn == 31u && w4Stack.count(lb->off)) w4Regs.insert(lb->rt);
+                    else w4Regs.erase(lb->rt);
+                    thisRegs.erase(lb->rt);
+                    vtRegs.erase(lb->rt);
+                    adrpPages.erase(lb->rt);
+                } else if (auto const ld = decLdrXUimm(w)) {
+                    if (ld->rn == 31u && w2Stack.count(ld->off)) w2Regs.insert(ld->rt);
+                    else w2Regs.erase(ld->rt);
+                    if (ld->rn == 31u && w4Stack.count(ld->off)) w4Regs.insert(ld->rt);
+                    else w4Regs.erase(ld->rt);
+                    thisRegs.erase(ld->rt);
+                    vtRegs.erase(ld->rt);
+                    adrpPages.erase(ld->rt);
+                } else if (auto const ldp = decLdpXSigned(w)) {
+                    for (uint8_t r : {ldp->rt1, ldp->rt2}) {
+                        thisRegs.erase(r);
+                        w2Regs.erase(r);
+                        w4Regs.erase(r);
+                        vtRegs.erase(r);
+                        adrpPages.erase(r);
+                    }
+                } else if (auto const ld = decLdrWUimm(w)) {
+                    thisRegs.erase(ld->rt);
+                    w2Regs.erase(ld->rt);
+                    w4Regs.erase(ld->rt);
+                    vtRegs.erase(ld->rt);
+                    adrpPages.erase(ld->rt);
+                } else if (auto const sub = decSubXUimm(w)) {
+                    thisRegs.erase(sub->rd);
+                    w2Regs.erase(sub->rd);
+                    w4Regs.erase(sub->rd);
+                    vtRegs.erase(sub->rd);
+                    adrpPages.erase(sub->rd);
+                } else if (auto const cs = decCselW(w)) {
+                    thisRegs.erase(cs->rd);
+                    w2Regs.erase(cs->rd);
+                    w4Regs.erase(cs->rd);
+                    vtRegs.erase(cs->rd);
+                    adrpPages.erase(cs->rd);
+                }
+            }
+
+            if (!storesVt || s0Off < 0 || w2Off < 0 || w4Off < 0) continue;
+            int const score = ((s0Off == 0x48 && w2Off == 0x4c && w4Off == 0x4e) ? 4 : 0)
+                            + ((fsz >= 0x1c0u && fsz <= 0x3e0u) ? 2 : 0) + (hasStar ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                bestFn    = fn;
+                bestTie   = false;
+            } else if (score == bestScore) {
+                bestTie = true;
+            }
+        }
+        if (bestFn != 0 && !bestTie) out.blockMatInstCtorVa = bestFn;
     }
 }
 

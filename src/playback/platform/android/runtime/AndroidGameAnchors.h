@@ -786,6 +786,24 @@ struct AndroidGameAnchors {
     int32_t   ciGetResourcePackMgrSlot         = -1;
     int32_t   rpmLoadSlot                      = -1;
     uintptr_t geometryLoadModelPackSyncVa      = 0;
+    uintptr_t ciGetGeometryGroupVa             = 0;
+    uintptr_t ciGetResourcePackMgrVa           = 0;
+    uintptr_t rpmLoadVa                        = 0;
+    int32_t   rpmStackOff                      = -1;
+    int32_t   packInstanceStride               = -1;
+    int32_t   packInstancePackOff              = -1;
+    int32_t   packInstanceSubpackIdxOff        = -1;
+    uintptr_t packGetResourceVa                = 0;
+    bool      packGetResourceUsesStringView    = false;
+    int32_t   blockDefBaseComponentsOff        = -1;
+    int32_t   blockTypeComponentsOff           = -1;
+    int32_t   blockComponentsOff               = -1;
+    int32_t   bcsAllowModifyingOff             = -1;
+    int32_t   bcsAllowReplacementOff           = -1;
+    uintptr_t vtableBlockMatInstDesc           = 0;
+    uintptr_t blockMatInstCtorVa               = 0;
+    bool      blockMatInstInitUsesCtx          = false;
+    uintptr_t blockTypeFinalizeVa              = 0;
     uintptr_t itemRegistryPacketWriteVa        = 0;
     uintptr_t itemRegistryPacketBuildVa        = 0;
     uintptr_t itemDataFromRegistryVa           = 0;
@@ -930,6 +948,18 @@ struct AndroidGameAnchors {
             && btrLookupByNameVa != 0 && btrFinalizeStorageVa != 0 && blockTypeCreatePermsVa != 0
             && blockTypeNameOff >= 0 && blockTypePermsOff >= 0 && levelGetBlockPaletteSlot >= 0
             && levelGetBlockPaletteVa != 0 && blockPaletteFromRuntimeIdOff >= 0;
+    }
+    [[nodiscard]] bool hasCustomBlockGeometryPreloadAnchors() const noexcept {
+        return ciGetGeometryGroupSlot >= 0 && ciGetResourcePackMgrSlot >= 0 && rpmLoadSlot >= 0
+            && ciGetGeometryGroupVa != 0 && ciGetResourcePackMgrVa != 0 && rpmLoadVa != 0
+            && geometryLoadModelPackSyncVa != 0;
+    }
+    [[nodiscard]] bool hasCustomBlockVisualSynthesisAnchors() const noexcept {
+        return rpmStackOff >= 0 && packInstanceStride > 0 && packInstancePackOff >= 0
+            && packInstanceSubpackIdxOff >= 0 && packGetResourceVa != 0 && blockDefBaseComponentsOff >= 0
+            && blockTypeComponentsOff >= 0 && blockComponentsOff >= 0 && bcsAllowModifyingOff >= 0
+            && bcsAllowReplacementOff >= 0 && vtableBlockMatInstDesc != 0 && blockMatInstCtorVa != 0
+            && blockTypeFinalizeVa != 0;
     }
     [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
         return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;

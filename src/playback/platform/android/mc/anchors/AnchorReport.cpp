@@ -420,6 +420,7 @@ namespace {
     X(mgGetResourcePackRepoVa)                                                                                         \
     X(ciGetResourcePackRepoVa)                                                                                         \
     X(vtableResourcePackRepository)                                                                                    \
+    X(vtableBlockMatInstDesc)                                                                                          \
     X(rprRefreshPacksVa)                                                                                               \
     X(rprIsResourcePackLoadedVa)                                                                                       \
     X(rprAddWorldPackSourceVa)                                                                                         \
@@ -712,6 +713,12 @@ namespace {
     X(blockPaletteCacheCompDataVa)                                                                                     \
     X(blockCacheCompDataVa)                                                                                            \
     X(geometryLoadModelPackSyncVa)                                                                                     \
+    X(ciGetGeometryGroupVa)                                                                                            \
+    X(ciGetResourcePackMgrVa)                                                                                          \
+    X(rpmLoadVa)                                                                                                       \
+    X(packGetResourceVa)                                                                                               \
+    X(blockMatInstCtorVa)                                                                                              \
+    X(blockTypeFinalizeVa)                                                                                             \
     X(itemRegistryPacketWriteVa)                                                                                       \
     X(itemRegistryPacketBuildVa)                                                                                       \
     X(itemDataFromRegistryVa)                                                                                          \
@@ -813,6 +820,15 @@ namespace {
     X(blockTypeNameOff)                                                                                                \
     X(blockTypePermsOff)                                                                                               \
     X(blockPaletteFromRuntimeIdOff)                                                                                    \
+    X(rpmStackOff)                                                                                                     \
+    X(packInstanceStride)                                                                                              \
+    X(packInstancePackOff)                                                                                             \
+    X(packInstanceSubpackIdxOff)                                                                                       \
+    X(blockDefBaseComponentsOff)                                                                                       \
+    X(blockTypeComponentsOff)                                                                                          \
+    X(blockComponentsOff)                                                                                              \
+    X(bcsAllowModifyingOff)                                                                                            \
+    X(bcsAllowReplacementOff)                                                                                          \
     X(itemRegistryPacketItemsOff)                                                                                      \
     X(dimensionManagerDefGroupOff)                                                                                     \
     X(cnhDimensionDefGroupOff)                                                                                         \
@@ -857,6 +873,8 @@ namespace {
     X(hasSubChunkRequestAnchors)                                                                                       \
     X(hasRegistryAnchors)                                                                                              \
     X(hasCustomBlockRegistrationAnchors)                                                                               \
+    X(hasCustomBlockGeometryPreloadAnchors)                                                                            \
+    X(hasCustomBlockVisualSynthesisAnchors)                                                                            \
     X(hasDimensionProfileAnchors)                                                                                      \
     X(hasChunkSerializationAnchors)                                                                                    \
     X(hasDimensionManagerAnchors)                                                                                      \
@@ -1024,6 +1042,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"playerStartUsingItemHasSource\": " << (playerStartUsingItemHasSource ? "true" : "false") << ",\n";
     os << "  \"suppliesGateSkipIfNonZero\": " << (suppliesGateSkipIfNonZero ? "true" : "false") << ",\n";
     os << "  \"btrLookupReturnsSret\": " << (btrLookupReturnsSret ? "true" : "false") << ",\n";
+    os << "  \"packGetResourceUsesStringView\": " << (packGetResourceUsesStringView ? "true" : "false") << ",\n";
+    os << "  \"blockMatInstInitUsesCtx\": " << (blockMatInstInitUsesCtx ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -1070,7 +1090,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << ",\n";
     os << "    \"ParticleEngine\": " << formatRvaHex(vtableParticleEngine, loadBias) << ",\n";
     os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << ",\n";
-    os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << "\n";
+    os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << ",\n";
+    os << "    \"BlockMatInstDesc\": " << formatRvaHex(vtableBlockMatInstDesc, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     auto emitSlot = [&](std::string_view name, int32_t slot) {

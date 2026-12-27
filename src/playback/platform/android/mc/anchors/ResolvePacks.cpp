@@ -1,5 +1,6 @@
 #include "playback/platform/android/mc/anchors/ResolveInternal.h"
 
+#include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 #include "playback/platform/android/mc/anchors/PacketAnchors.h"
 
@@ -9,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -476,6 +478,1137 @@ struct RprSlotInfo {
     return false;
 }
 
+[[nodiscard]] size_t skipBtiNop(uint32_t const* ins, size_t count) noexcept {
+    size_t i = 0u;
+    while (i < count && (ins[i] == 0xD503245Fu || ins[i] == 0xD503201Fu)) {
+        ++i;
+    }
+    return i;
+}
+
+[[nodiscard]] std::optional<MemOp> decLdrswUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xB9800000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 4u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool isAtomicOrExclusiveInsn(uint32_t w) noexcept {
+    // 32/64-bit LDXR/LDAXR, STXR/STLXR, or LSE LDADD*/STADD*.
+    return (w & 0xBFFF7C00u) == 0x885F7C00u || (w & 0xBFE07C00u) == 0x88007C00u
+        || (w & 0xBF20FC00u) == 0xB8200000u;
+}
+
+[[nodiscard]] uint64_t stackSlotKey(bool isFp, int32_t disp) noexcept {
+    return (static_cast<uint64_t>(isFp ? 1u : 0u) << 32) | static_cast<uint32_t>(disp);
+}
+
+[[nodiscard]] uintptr_t decodeCiToMgTarget(
+    RuntimeImage const&           img,
+    uintptr_t                     ciFn,
+    int32_t                       ciMgOff,
+    std::vector<uintptr_t> const& mgSlots
+) {
+    if (!img.isText(ciFn) || img.isPltStub(ciFn)) return 0;
+    auto const [ins, cnt] = img.getInsns(ciFn, 12u);
+    if (!ins || cnt < 2u) return 0;
+
+    size_t const i0 = skipBtiNop(ins, cnt);
+    if (i0 + 1u >= cnt) return 0;
+
+    auto const d0 = decLdrXUimm(ins[i0]);
+    if (!d0 || d0->rn != 0u || (ciMgOff >= 0 && d0->off != ciMgOff)) return 0;
+
+    // Pattern B: ldr x0, [x0, #mgOff]; b target
+    if (d0->rt == 0u) {
+        if (auto const bt = decBBl(ins[i0 + 1u], ciFn + (i0 + 1u) * 4u); bt && !bt->isBl) {
+            uintptr_t const tgt = img.resolveCallTarget(bt->target);
+            if (img.isText(tgt) && !img.isPltStub(tgt)) return tgt;
+        }
+    }
+
+    // Pattern A: ldr xM, [x0, #mgOff]; [mov x0, xM]; ldr xV, [xM]; ldr xF, [xV, #voff]; br xF
+    size_t  k     = i0 + 1u;
+    uint8_t mgReg = d0->rt;
+    if (k < cnt) {
+        if (auto const mv = decMovXReg(ins[k]); mv && mv->dst == 0u && mv->src == mgReg) {
+            mgReg = 0u;
+            ++k;
+        }
+    }
+    if (k + 2u >= cnt || mgSlots.empty()) return 0;
+
+    auto const d1 = decLdrXUimm(ins[k]);
+    auto const d2 = decLdrXUimm(ins[k + 1u]);
+    auto const b3 = decBrBlr(ins[k + 2u]);
+    if (!d1 || !d2 || !b3 || b3->isBlr) return 0;
+    if (d1->rn != mgReg || d1->off != 0) return 0;
+    if (d2->rn != d1->rt || (d2->off % 8) != 0 || d2->off < 0) return 0;
+    if (b3->rn != d2->rt) return 0;
+
+    size_t const mgSlot = static_cast<size_t>(d2->off / 8);
+    if (mgSlot >= mgSlots.size()) return 0;
+    uintptr_t const mgFn = mgSlots[mgSlot];
+    if (!img.isText(mgFn) || img.isPltStub(mgFn)) return 0;
+    return mgFn;
+}
+
+[[nodiscard]] std::optional<int32_t> matchMgSimplePtrGetter(RuntimeImage const& img, uintptr_t mgFn) {
+    if (!img.isText(mgFn) || img.isPltStub(mgFn)) return std::nullopt;
+    auto const [ins, cnt] = img.getInsns(mgFn, 6u);
+    if (!ins || cnt < 2u) return std::nullopt;
+
+    size_t const i0 = skipBtiNop(ins, cnt);
+    if (i0 + 1u >= cnt || ins[i0 + 1u] != kInsnRet) return std::nullopt;
+
+    auto const d0 = decLdrXUimm(ins[i0]);
+    if (!d0 || d0->rt != 0u || d0->rn != 0u || d0->off <= 0 || (d0->off % 8) != 0) return std::nullopt;
+    return d0->off;
+}
+
+[[nodiscard]] bool matchMgGeometryGroupGetter(RuntimeImage const& img, uintptr_t mgFn) {
+    if (!img.isText(mgFn) || img.isPltStub(mgFn)) return false;
+    auto const [sz, ins, cnt] = img.getFuncInsns(mgFn, 128u);
+    if (!ins || cnt < 3u || sz > 0x200u) return false;
+
+    std::array<int32_t, 32> sretOff;
+    sretOff.fill(-1);
+    sretOff[8] = 0;
+
+    bool                   hasAtomic    = false;
+    bool                   sretBeyond24 = false;
+    uint32_t               storeMask    = 0u;
+    std::vector<uintptr_t> callees;
+
+    auto recordStore = [&](uint8_t rn, int32_t off, int32_t width) {
+        if (rn >= 31u || sretOff[rn] < 0) return;
+        int32_t const total = sretOff[rn] + off;
+        if (total < 0 || total + width > 24) {
+            sretBeyond24 = true;
+            return;
+        }
+        for (int32_t pos = total; pos < total + width; pos += 8) {
+            storeMask |= (1u << (pos / 8));
+        }
+    };
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = mgFn + i * 4u;
+
+        if (isAtomicOrExclusiveInsn(w)) hasAtomic = true;
+
+        if (auto const stp = decStpXSigned(w)) {
+            recordStore(stp->rn, stp->off, 16);
+            continue;
+        }
+        if (auto const stx = decStrXUimm(w)) {
+            recordStore(stx->rn, stx->off, 8);
+            continue;
+        }
+        if (auto const stq = decStrQUimm(w)) {
+            recordStore(stq->rn, stq->off, 16);
+            continue;
+        }
+        if (auto const sx = decSturX(w)) {
+            recordStore(sx->rn, sx->off, 8);
+            continue;
+        }
+        if (auto const sq = decSturQ(w)) {
+            recordStore(sq->rn, sq->off, 16);
+            continue;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31u) sretOff[mv->dst] = (mv->src < 31u) ? sretOff[mv->src] : -1;
+            continue;
+        }
+        if (auto const add = decAddXUimm(w)) {
+            if (add->rd < 31u) {
+                sretOff[add->rd] = (add->rn < 31u && sretOff[add->rn] >= 0) ? (sretOff[add->rn] + add->imm) : -1;
+            }
+            continue;
+        }
+        if (auto const br = decBBl(w, pc); br && br->isBl) {
+            uintptr_t const tgt = img.resolveCallTarget(br->target);
+            if (img.isText(tgt) && callees.size() < 4u
+                && std::find(callees.begin(), callees.end(), tgt) == callees.end()) {
+                callees.push_back(tgt);
+            }
+            for (unsigned r = 0u; r < 19u; ++r) sretOff[r] = -1;
+            continue;
+        }
+        if (auto const br = decBrBlr(w); br && br->isBlr) {
+            for (unsigned r = 0u; r < 19u; ++r) sretOff[r] = -1;
+            continue;
+        }
+        uint32_t const writes = overwrittenGpRegMask(w);
+        for (unsigned r = 0u; r < 31u; ++r) {
+            if (writes & (1u << r)) sretOff[r] = -1;
+        }
+    }
+
+    if (!hasAtomic && storeMask == 0b111u && !sretBeyond24) {
+        for (uintptr_t callee : callees) {
+            auto const [csz, cins, ccnt] = img.getFuncInsns(callee, 32u);
+            if (!cins || ccnt == 0u || csz > 0x80u) continue;
+            for (size_t i = 0u; i < ccnt; ++i) {
+                if (isAtomicOrExclusiveInsn(cins[i])) {
+                    hasAtomic = true;
+                    break;
+                }
+            }
+            if (hasAtomic) break;
+        }
+    }
+    return hasAtomic && storeMask == 0b111u && !sretBeyond24;
+}
+
+[[nodiscard]] bool looksLikeRpmLoad(RuntimeImage const& img, uintptr_t fn, int depth = 0) {
+    if (depth > 2 || !img.isText(fn) || img.isPltStub(fn)) return false;
+    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 192u);
+    if (!ins || cnt < 2u || sz <= 4u) return false;
+
+    uint32_t               thisRegs      = 1u << 0;
+    bool                   hasBoolReturn = false;
+    bool                   loadsFromThis = false;
+    bool                   returnsCallW0 = false;
+    bool                   sawCall       = false;
+    std::vector<uintptr_t> directCalls;
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+
+        if (auto const ld = decLdrXUimm(w)) {
+            if (ld->rn < 31u && (thisRegs & (1u << ld->rn)) && ld->off > 0 && (ld->off % 8) == 0) {
+                loadsFromThis = true;
+            }
+            if (ld->rt < 31u) thisRegs &= ~(1u << ld->rt);
+            continue;
+        }
+        if (decMovWWzr(w) == 0u || decMovWImm1(w) == 0u) hasBoolReturn = true;
+        if ((w & 0xFFFF0FFFu) == 0x1A9F07E0u) hasBoolReturn = true; // cset w0, cond
+        if ((w & 0xFFFFFC1Fu) == 0x12000000u) hasBoolReturn = true; // and w0, wN, #1
+        if (auto const ldb = decLdrbUimm(w); ldb && ldb->rt == 0u) hasBoolReturn = true;
+        if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                if (mv->src < 31u && (thisRegs & (1u << mv->src))) thisRegs |= (1u << mv->dst);
+                else thisRegs &= ~(1u << mv->dst);
+            }
+            continue;
+        }
+        if (auto const br = decBBl(w, pc)) {
+            uintptr_t const tgt = img.resolveCallTarget(br->target);
+            if (!br->isBl && (tgt < fn || tgt >= fn + sz) && img.isText(tgt) && !img.isPltStub(tgt)) {
+                if (directCalls.size() < 4u) directCalls.push_back(tgt);
+                if (cnt <= 24u && looksLikeRpmLoad(img, tgt, depth + 1)) return true;
+            } else if (br->isBl) {
+                sawCall = true;
+                if (img.isText(tgt) && !img.isPltStub(tgt) && directCalls.size() < 4u) directCalls.push_back(tgt);
+                if (i + 1u < cnt && ins[i + 1u] == kInsnRet) returnsCallW0 = true;
+                for (unsigned r = 0u; r < 19u; ++r) thisRegs &= ~(1u << r);
+            }
+            continue;
+        }
+        if (auto const br = decBrBlr(w); br && br->isBlr) {
+            for (unsigned r = 0u; r < 19u; ++r) thisRegs &= ~(1u << r);
+            continue;
+        }
+        if (w == kInsnRet && sawCall) returnsCallW0 = true;
+        thisRegs &= ~overwrittenGpRegMask(w);
+    }
+
+    if (loadsFromThis && (hasBoolReturn || returnsCallW0)) return true;
+    if (depth == 0 && cnt <= 24u) {
+        for (uintptr_t tgt : directCalls) {
+            if (looksLikeRpmLoad(img, tgt, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] uintptr_t extractVptrFromCtor(RuntimeImage const& img, uintptr_t fn, int depth = 0) {
+    if (depth > 2 || !img.isText(fn) || img.isPltStub(fn)) return 0;
+    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+    if (!ins || cnt < 2u) return 0;
+
+    std::array<uintptr_t, 32> pages{};
+    std::array<uintptr_t, 32> addrs{};
+    uint32_t                  thisRegs = 1u << 0;
+    uintptr_t                 foundVt  = 0;
+
+    auto validVt = [&](uintptr_t va) noexcept {
+        if (va < img.relroRange.start || va + 24u > img.relroRange.end) return false;
+        uintptr_t const slot2 = mc::stripTag(img.readRelroU64(va + 16u));
+        return img.isText(slot2) && !img.isPltStub(slot2);
+    };
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+
+        if (auto const ad = decAdrp(w, pc)) {
+            pages[ad->rd] = ad->page;
+            addrs[ad->rd] = 0;
+            thisRegs &= ~(1u << ad->rd);
+            continue;
+        }
+        if (auto const add = decAddXUimm(w)) {
+            if (add->rn < 31u && pages[add->rn] != 0 && add->rd < 31u) {
+                addrs[add->rd] = pages[add->rn] + static_cast<uintptr_t>(add->imm);
+            } else if (add->rd < 31u) {
+                addrs[add->rd] = 0;
+            }
+            if (add->rd < 31u) {
+                pages[add->rd] = 0;
+                thisRegs &= ~(1u << add->rd);
+            }
+            continue;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                if (mv->src < 31u && (thisRegs & (1u << mv->src))) thisRegs |= (1u << mv->dst);
+                else thisRegs &= ~(1u << mv->dst);
+                pages[mv->dst] = (mv->src < 31u) ? pages[mv->src] : 0;
+                addrs[mv->dst] = (mv->src < 31u) ? addrs[mv->src] : 0;
+            }
+            continue;
+        }
+        if (auto const st = decStrXUimm(w)) {
+            if (st->rn < 31u && (thisRegs & (1u << st->rn)) && st->off == 0 && st->rt < 31u
+                && validVt(addrs[st->rt])) {
+                foundVt = addrs[st->rt];
+            }
+            continue;
+        }
+        if (auto const br = decBBl(w, pc); br && br->isBl) {
+            if (thisRegs & 1u) {
+                uintptr_t const sub = extractVptrFromCtor(img, img.resolveCallTarget(br->target), depth + 1);
+                if (sub != 0) foundVt = sub;
+            }
+            for (unsigned r = 0u; r < 19u; ++r) {
+                pages[r] = 0;
+                addrs[r] = 0;
+                thisRegs &= ~(1u << r);
+            }
+            continue;
+        }
+        uint32_t const writes = overwrittenGpRegMask(w);
+        for (unsigned r = 0u; r < 31u; ++r) {
+            if (writes & (1u << r)) {
+                pages[r] = 0;
+                addrs[r] = 0;
+                thisRegs &= ~(1u << r);
+            }
+        }
+    }
+    return foundVt;
+}
+
+[[nodiscard]] std::pair<uintptr_t, uintptr_t>
+findRpmVtableFromMgInit(RuntimeImage const& img, ResolveContext& ctx, int32_t mgRpmOff) {
+    if (mgRpmOff < 0) return {0, 0};
+
+    auto scanFn = [&](uintptr_t fn) -> std::pair<uintptr_t, uintptr_t> {
+        if (!img.isText(fn) || img.isPltStub(fn)) return {0, 0};
+        auto const [sz, ins, cnt] = img.getFuncInsns(fn, 1024u);
+        if (!ins || cnt < 4u) return {0, 0};
+
+        std::array<uintptr_t, 32> pages{};
+        std::array<uintptr_t, 32> addrs{};
+        std::array<uintptr_t, 32> objVt{};
+        uint32_t                  mgRegs   = 1u << 0;
+        int                       x0SrcReg = -1;
+
+        auto checkVt = [&](uintptr_t vt) -> std::pair<uintptr_t, uintptr_t> {
+            if (vt < img.relroRange.start || vt + 24u > img.relroRange.end) return {0, 0};
+            uintptr_t const slot2 = mc::stripTag(img.readRelroU64(vt + 16u));
+            if (looksLikeRpmLoad(img, slot2)) return {vt, slot2};
+            return {0, 0};
+        };
+
+        for (size_t i = 0u; i < cnt; ++i) {
+            uint32_t const  w  = ins[i];
+            uintptr_t const pc = fn + i * 4u;
+
+            if (auto const ad = decAdrp(w, pc)) {
+                if (ad->rd == 0u) x0SrcReg = -1;
+                pages[ad->rd] = ad->page;
+                addrs[ad->rd] = 0;
+                objVt[ad->rd] = 0;
+                mgRegs &= ~(1u << ad->rd);
+                continue;
+            }
+            if (auto const add = decAddXUimm(w)) {
+                if (add->rd == 0u) x0SrcReg = -1;
+                if (add->rn < 31u && pages[add->rn] != 0 && add->rd < 31u) {
+                    addrs[add->rd] = pages[add->rn] + static_cast<uintptr_t>(add->imm);
+                } else if (add->rd < 31u) {
+                    addrs[add->rd] = 0;
+                }
+                if (add->rd < 31u) {
+                    pages[add->rd] = 0;
+                    objVt[add->rd] = 0;
+                    mgRegs &= ~(1u << add->rd);
+                }
+                continue;
+            }
+            if (auto const mv = decMovXReg(w)) {
+                if (mv->dst < 31u) {
+                    if (mv->dst == 0u) x0SrcReg = (mv->src >= 19u && mv->src < 31u) ? static_cast<int>(mv->src) : -1;
+                    if (mv->src < 31u && (mgRegs & (1u << mv->src))) mgRegs |= (1u << mv->dst);
+                    else mgRegs &= ~(1u << mv->dst);
+                    pages[mv->dst] = (mv->src < 31u) ? pages[mv->src] : 0;
+                    addrs[mv->dst] = (mv->src < 31u) ? addrs[mv->src] : 0;
+                    objVt[mv->dst] = (mv->src < 31u) ? objVt[mv->src] : 0;
+                }
+                continue;
+            }
+            if (auto const st = decStrXUimm(w)) {
+                if (st->rn < 31u && st->rt < 31u) {
+                    if (st->off == 0 && addrs[st->rt] != 0) {
+                        if (ctx.out.vtableMinecraftGame != 0 && addrs[st->rt] == ctx.out.vtableMinecraftGame) {
+                            mgRegs |= (1u << st->rn);
+                        } else if (addrs[st->rt] >= img.relroRange.start
+                                   && addrs[st->rt] + 24u <= img.relroRange.end) {
+                            objVt[st->rn] = addrs[st->rt];
+                        }
+                    } else if (st->off == mgRpmOff && (mgRegs & (1u << st->rn)) && objVt[st->rt] != 0) {
+                        if (auto const hit = checkVt(objVt[st->rt]); hit.first != 0) return hit;
+                    }
+                }
+                continue;
+            }
+            if (auto const br = decBBl(w, pc); br && br->isBl) {
+                uintptr_t const ctorVt = extractVptrFromCtor(img, img.resolveCallTarget(br->target));
+                // Preserve callee-saved objVt entries; attach ctorVt to x0 if the ctor initialized it.
+                for (unsigned r = 0u; r < 19u; ++r) {
+                    pages[r] = 0;
+                    addrs[r] = 0;
+                    if (r != 0u) objVt[r] = 0;
+                    mgRegs &= ~(1u << r);
+                }
+                objVt[0] = ctorVt;
+                if (ctorVt != 0 && x0SrcReg >= 19 && x0SrcReg < 31) objVt[static_cast<size_t>(x0SrcReg)] = ctorVt;
+                x0SrcReg = -1;
+                continue;
+            }
+            uint32_t const writes = overwrittenGpRegMask(w);
+            if (writes & 1u) x0SrcReg = -1;
+            for (unsigned r = 0u; r < 31u; ++r) {
+                if (writes & (1u << r)) {
+                    pages[r] = 0;
+                    addrs[r] = 0;
+                    objVt[r] = 0;
+                    mgRegs &= ~(1u << r);
+                }
+            }
+        }
+        return {0, 0};
+    };
+
+    std::set<uintptr_t> seen;
+    for (uintptr_t fn : ctx.getSlots("MinecraftGame")) {
+        if (seen.insert(fn).second) {
+            if (auto const hit = scanFn(fn); hit.first != 0) return hit;
+        }
+    }
+    if (ctx.out.vtableMinecraftGame != 0) {
+        auto const xrefs = img.findAdrpAddXrefsBatch({ctx.out.vtableMinecraftGame});
+        if (auto it = xrefs.find(ctx.out.vtableMinecraftGame); it != xrefs.end()) {
+            for (uintptr_t pc : it->second) {
+                uintptr_t const fn = img.funcBounds(pc).first;
+                if (fn != 0 && seen.insert(fn).second) {
+                    if (auto const hit = scanFn(fn); hit.first != 0) return hit;
+                }
+            }
+        }
+    }
+    return {0, 0};
+}
+
+struct RpmExtractResult {
+    int32_t   rpmStackOff                   = -1;
+    int32_t   packInstanceStride            = -1;
+    int32_t   packInstancePackOff           = -1;
+    int32_t   packInstanceSubpackIdxOff     = -1;
+    uintptr_t packGetResourceVa             = 0;
+    bool      packGetResourceUsesStringView = false;
+    bool      hasStringViewVerdict          = false;
+    bool      foundCall                     = false;
+};
+
+struct StackAddrInfo {
+    bool    valid = false;
+    bool    isFp  = false;
+    int32_t disp  = 0;
+};
+
+[[nodiscard]] std::optional<uintptr_t> decCondBranchTarget(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {
+        int64_t const imm = signExt((w >> 5) & 0x7FFFFu, 19);
+        return static_cast<uintptr_t>(static_cast<int64_t>(pc) + imm * 4);
+    }
+    if ((w & 0x7E000000u) == 0x36000000u) {
+        int64_t const imm = signExt((w >> 5) & 0x3FFFu, 14);
+        return static_cast<uintptr_t>(static_cast<int64_t>(pc) + imm * 4);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool isStackStringViewPair(
+    StackAddrInfo const&                         addr,
+    std::unordered_map<uint64_t, uint8_t> const& writeFlags
+) {
+    if (!addr.valid) return false;
+    auto it0 = writeFlags.find(stackSlotKey(addr.isFp, addr.disp));
+    if (it0 == writeFlags.end()) return false;
+    uint8_t const f0 = it0->second;
+    // bit 0: non-zero stp pair; bit 1: single non-zero str; bit 4: str q (16B)
+    if (f0 & 1u) return true;
+    if (f0 & 2u) {
+        if (auto it8 = writeFlags.find(stackSlotKey(addr.isFp, addr.disp + 8)); it8 != writeFlags.end()
+            && (it8->second & 2u)) {
+            return true;
+        }
+    }
+    if (f0 & 16u) {
+        auto it16 = writeFlags.find(stackSlotKey(addr.isFp, addr.disp + 16));
+        if (it16 == writeFlags.end() || !(it16->second & 2u)) return true;
+    }
+    return false;
+}
+
+void inspectPackInstanceGetResource(
+    RuntimeImage const& img,
+    uintptr_t           fn,
+    bool                hasCallerVerdict,
+    bool                callerUsesSv,
+    RpmExtractResult&   res
+) {
+    if (!img.isText(fn) || img.isPltStub(fn)) return;
+    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+    if (!ins || cnt < 2u || sz > 0x180u) return;
+
+    uint32_t                piRegs         = 1u << 0;
+    uint32_t                locRegs        = 1u << 1;
+    uint32_t                locDerivedRegs = 0u;
+    std::array<int32_t, 32> piPackOff;
+    std::array<int32_t, 32> piSubpackOff;
+    piPackOff.fill(-1);
+    piSubpackOff.fill(-1);
+
+    std::array<StackAddrInfo, 32>         stackAddr{};
+    stackAddr[31] = StackAddrInfo{true, false, 0};
+    stackAddr[29] = StackAddrInfo{true, true, 0};
+    std::unordered_map<uint64_t, uint8_t> writeFlags;
+
+    auto clearReg = [&](unsigned r) {
+        if (r >= 31u) return;
+        piRegs &= ~(1u << r);
+        locRegs &= ~(1u << r);
+        locDerivedRegs &= ~(1u << r);
+        piPackOff[r]    = -1;
+        piSubpackOff[r] = -1;
+        stackAddr[r]    = StackAddrInfo{};
+    };
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+
+        if (auto const stp = decStpXSigned(w)) {
+            if ((stp->rn == 31u || stackAddr[stp->rn].valid) && !(stp->rt1 == 31u && stp->rt2 == 31u)) {
+                auto const& base = stackAddr[stp->rn];
+                writeFlags[stackSlotKey(base.isFp, base.disp + stp->off)] |= 1u;
+            }
+            continue;
+        }
+        if (auto const stx = decStrXUimm(w)) {
+            if (stx->rn == 31u || stackAddr[stx->rn].valid) {
+                auto const& base = stackAddr[stx->rn];
+                if (stx->rt != 31u) writeFlags[stackSlotKey(base.isFp, base.disp + stx->off)] |= 2u;
+            }
+            continue;
+        }
+        if (auto const stq = decStrQUimm(w)) {
+            if (stq->rn == 31u || stackAddr[stq->rn].valid) {
+                auto const& base = stackAddr[stq->rn];
+                writeFlags[stackSlotKey(base.isFp, base.disp + stq->off)] |= 16u;
+            }
+            continue;
+        }
+        if (auto const br = decBBl(w, pc)) {
+            uintptr_t const tgt            = img.resolveCallTarget(br->target);
+            bool const      isExternalTail = !br->isBl && (tgt < fn || tgt >= fn + sz);
+            if ((br->isBl || isExternalTail) && img.isText(tgt) && !img.isPltStub(tgt) && piPackOff[0] >= 0
+                && (piSubpackOff[3] >= 0 || piSubpackOff[4] >= 0)) {
+                bool const svByValue          = (piSubpackOff[3] < 0 && piSubpackOff[4] >= 0);
+                res.packInstancePackOff       = piPackOff[0];
+                res.packInstanceSubpackIdxOff = svByValue ? piSubpackOff[4] : piSubpackOff[3];
+                res.packGetResourceVa         = tgt;
+                res.foundCall                 = true;
+                if (svByValue || isStackStringViewPair(stackAddr[1], writeFlags)) {
+                    res.packGetResourceUsesStringView = true;
+                    res.hasStringViewVerdict          = true;
+                } else if (hasCallerVerdict) {
+                    res.packGetResourceUsesStringView = callerUsesSv;
+                    res.hasStringViewVerdict          = true;
+                } else if ((locRegs & (1u << 1)) || (locDerivedRegs & (1u << 1))) {
+                    res.packGetResourceUsesStringView = false;
+                    res.hasStringViewVerdict          = true;
+                }
+                return;
+            }
+            if (br->isBl) {
+                for (unsigned r = 0u; r < 19u; ++r) clearReg(r);
+            }
+            continue;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                uint8_t const s    = mv->src;
+                bool const    isPi = s < 31u && (piRegs & (1u << s));
+                bool const    isLc = s < 31u && (locRegs & (1u << s));
+                bool const    isLd = s < 31u && (locDerivedRegs & (1u << s));
+                int32_t const pk   = s < 31u ? piPackOff[s] : -1;
+                int32_t const sp   = s < 31u ? piSubpackOff[s] : -1;
+                StackAddrInfo sa   = s < 31u ? stackAddr[s] : StackAddrInfo{};
+                clearReg(mv->dst);
+                if (isPi) piRegs |= (1u << mv->dst);
+                if (isLc) locRegs |= (1u << mv->dst);
+                if (isLd) locDerivedRegs |= (1u << mv->dst);
+                piPackOff[mv->dst]    = pk;
+                piSubpackOff[mv->dst] = sp;
+                stackAddr[mv->dst]    = sa;
+            }
+            continue;
+        }
+        if (auto const mv = decMovWReg(w)) {
+            if (mv->dst < 31u) {
+                int32_t const sp = mv->src < 31u ? piSubpackOff[mv->src] : -1;
+                clearReg(mv->dst);
+                piSubpackOff[mv->dst] = sp;
+            }
+            continue;
+        }
+        if (auto const add = decAddXUimm(w)) {
+            if (add->rd < 31u) {
+                bool const isLc = add->rn < 31u && ((locRegs & (1u << add->rn)) || (locDerivedRegs & (1u << add->rn)));
+                StackAddrInfo sa{};
+                if (add->rn == 31u || stackAddr[add->rn].valid) {
+                    sa = StackAddrInfo{true, stackAddr[add->rn].isFp, stackAddr[add->rn].disp + add->imm};
+                }
+                clearReg(add->rd);
+                if (isLc) locDerivedRegs |= (1u << add->rd);
+                stackAddr[add->rd] = sa;
+            }
+            continue;
+        }
+        if (auto const ldx = decLdrXUimm(w)) {
+            if (ldx->rt < 31u) {
+                int32_t const pk = (ldx->rn < 31u && (piRegs & (1u << ldx->rn)) && ldx->off >= 0x80 && ldx->off < 0x180
+                                    && (ldx->off % 8) == 0)
+                                     ? ldx->off
+                                     : -1;
+                clearReg(ldx->rt);
+                piPackOff[ldx->rt] = pk;
+            }
+            continue;
+        }
+        if (auto const ldw = decLdrWUimm(w) ? decLdrWUimm(w) : decLdrswUimm(w)) {
+            if (ldw->rt < 31u) {
+                int32_t const sp = (ldw->rn < 31u && (piRegs & (1u << ldw->rn)) && ldw->off >= 0x80 && ldw->off < 0x180
+                                    && (ldw->off % 4) == 0)
+                                     ? ldw->off
+                                     : -1;
+                clearReg(ldw->rt);
+                piSubpackOff[ldw->rt] = sp;
+            }
+            continue;
+        }
+        uint32_t const writes = overwrittenGpRegMask(w);
+        for (unsigned r = 0u; r < 31u; ++r) {
+            if (writes & (1u << r)) clearReg(r);
+        }
+    }
+}
+
+void extractPackLoopFromRpmLoad(
+    RuntimeImage const& img,
+    uintptr_t           fn,
+    bool                x0IsStack,
+    bool                x1IsLoc,
+    bool                x2IsOut,
+    int32_t             presetStackOff,
+    int                 depth,
+    RpmExtractResult&   res
+) {
+    if (depth > 2 || !img.isText(fn) || img.isPltStub(fn)) return;
+    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 512u);
+    if (!ins || cnt < 2u) return;
+
+    uint32_t                thisRegs       = x0IsStack ? 0u : (1u << 0);
+    uint32_t                stackRegs      = x0IsStack ? (1u << 0) : 0u;
+    uint32_t                locRegs        = x1IsLoc ? (1u << 1) : 0u;
+    uint32_t                locDerivedRegs = 0u;
+    uint32_t                outRegs        = x2IsOut ? (1u << 2) : 0u;
+    uint32_t                itRegs         = 0u;
+    uint32_t                endRegs        = 0u;
+    std::array<int32_t, 32> stackOffByReg;
+    std::array<int32_t, 32> piPackOff;
+    std::array<int32_t, 32> piSubpackOff;
+    stackOffByReg.fill(-1);
+    piPackOff.fill(-1);
+    piSubpackOff.fill(-1);
+    if (x0IsStack) stackOffByReg[0] = presetStackOff;
+
+    std::array<StackAddrInfo, 32>         stackAddr{};
+    stackAddr[31] = StackAddrInfo{true, false, 0};
+    stackAddr[29] = StackAddrInfo{true, true, 0};
+    std::unordered_map<uint64_t, uint8_t> writeFlags;
+    // bit 0: non-zero stp pair; bit 1: non-zero str x; bit 3: saved loc ptr; bit 4: str q (16B)
+
+    bool                   sawVecBeginLoad = false;
+    int32_t                pendingStackOff = -1;
+    std::vector<uintptr_t> followedTargets;
+
+    auto clearReg = [&](unsigned r) {
+        if (r >= 31u) return;
+        thisRegs &= ~(1u << r);
+        stackRegs &= ~(1u << r);
+        locRegs &= ~(1u << r);
+        locDerivedRegs &= ~(1u << r);
+        outRegs &= ~(1u << r);
+        itRegs &= ~(1u << r);
+        endRegs &= ~(1u << r);
+        stackOffByReg[r] = -1;
+        piPackOff[r]     = -1;
+        piSubpackOff[r]  = -1;
+        stackAddr[r]     = StackAddrInfo{};
+    };
+
+    auto evalCallerSv = [&]() -> std::pair<bool, bool> {
+        if (isStackStringViewPair(stackAddr[1], writeFlags)) return {true, true};
+        if ((locRegs & (1u << 1)) || (locDerivedRegs & (1u << 1))) return {true, false};
+        return {false, false};
+    };
+
+    struct LoopScanState {
+        uint32_t                              thisRegs        = 0u;
+        uint32_t                              stackRegs       = 0u;
+        uint32_t                              locRegs         = 0u;
+        uint32_t                              locDerivedRegs  = 0u;
+        uint32_t                              outRegs         = 0u;
+        uint32_t                              itRegs          = 0u;
+        uint32_t                              endRegs         = 0u;
+        std::array<int32_t, 32>               stackOffByReg{};
+        std::array<int32_t, 32>               piPackOff{};
+        std::array<int32_t, 32>               piSubpackOff{};
+        std::array<StackAddrInfo, 32>         stackAddr{};
+        std::unordered_map<uint64_t, uint8_t> writeFlags;
+        bool                                  sawVecBeginLoad = false;
+        int32_t                               pendingStackOff = -1;
+    };
+    auto captureState = [&]() {
+        return LoopScanState{
+            thisRegs,
+            stackRegs,
+            locRegs,
+            locDerivedRegs,
+            outRegs,
+            itRegs,
+            endRegs,
+            stackOffByReg,
+            piPackOff,
+            piSubpackOff,
+            stackAddr,
+            writeFlags,
+            sawVecBeginLoad,
+            pendingStackOff,
+        };
+    };
+    auto restoreState = [&](LoopScanState const& s) {
+        thisRegs        = s.thisRegs;
+        stackRegs       = s.stackRegs;
+        locRegs         = s.locRegs;
+        locDerivedRegs  = s.locDerivedRegs;
+        outRegs         = s.outRegs;
+        itRegs          = s.itRegs;
+        endRegs         = s.endRegs;
+        stackOffByReg   = s.stackOffByReg;
+        piPackOff       = s.piPackOff;
+        piSubpackOff    = s.piSubpackOff;
+        stackAddr       = s.stackAddr;
+        writeFlags      = s.writeFlags;
+        sawVecBeginLoad = s.sawVecBeginLoad;
+        pendingStackOff = s.pendingStackOff;
+    };
+    std::unordered_map<uintptr_t, LoopScanState> snaps;
+    bool                                         deadFallthrough = false;
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+
+        // Restore entry state when crossing an unconditional branch into a cold/join block.
+        if (deadFallthrough) {
+            if (auto it = snaps.find(pc); it != snaps.end()) {
+                restoreState(it->second);
+            }
+            deadFallthrough = false;
+        }
+        if (auto const cbt = decCondBranchTarget(w, pc)) {
+            if (*cbt > pc && *cbt < fn + sz && snaps.find(*cbt) == snaps.end()) {
+                snaps.emplace(*cbt, captureState());
+            }
+            continue;
+        }
+
+        if (auto const stp = decStpXSigned(w)) {
+            if ((stp->rn == 31u || stackAddr[stp->rn].valid) && !(stp->rt1 == 31u && stp->rt2 == 31u)) {
+                auto const& base = stackAddr[stp->rn];
+                writeFlags[stackSlotKey(base.isFp, base.disp + stp->off)] |= 1u;
+            }
+            continue;
+        }
+        if (auto const stx = decStrXUimm(w)) {
+            if (stx->rn == 31u || stackAddr[stx->rn].valid) {
+                auto const& base = stackAddr[stx->rn];
+                uint8_t     flag = (stx->rt != 31u) ? 2u : 0u;
+                if (stx->rt < 31u && (locRegs & (1u << stx->rt))) flag |= 8u;
+                if (flag != 0u) writeFlags[stackSlotKey(base.isFp, base.disp + stx->off)] |= flag;
+            }
+            continue;
+        }
+        if (auto const stq = decStrQUimm(w)) {
+            if (stq->rn == 31u || stackAddr[stq->rn].valid) {
+                auto const& base = stackAddr[stq->rn];
+                writeFlags[stackSlotKey(base.isFp, base.disp + stq->off)] |= 16u;
+            }
+            continue;
+        }
+        if (auto const ldp = decLdpXSigned(w)) {
+            bool const    fromStack = ldp->rn < 31u && (stackRegs & (1u << ldp->rn)) && ldp->off == 8;
+            int32_t const sOff      = fromStack ? stackOffByReg[ldp->rn] : -1;
+            clearReg(ldp->rt1);
+            clearReg(ldp->rt2);
+            if (fromStack) {
+                if (sOff >= 0 && res.rpmStackOff < 0) res.rpmStackOff = sOff;
+                if (ldp->rt1 < 31u) itRegs |= (1u << ldp->rt1);
+                if (ldp->rt2 < 31u) endRegs |= (1u << ldp->rt2);
+            }
+            continue;
+        }
+        if (auto const br = decBBl(w, pc)) {
+            uintptr_t const tgt            = img.resolveCallTarget(br->target);
+            bool const      isExternalTail = !br->isBl && (tgt < fn || tgt >= fn + sz);
+            if (br->isBl || isExternalTail) {
+                if (!res.foundCall && res.rpmStackOff >= 0 && (itRegs != 0u || piPackOff[0] >= 0)) {
+                    if (piPackOff[0] >= 0 && (piSubpackOff[3] >= 0 || piSubpackOff[4] >= 0)
+                        && piPackOff[0] != piSubpackOff[3]) {
+                        bool const svByValue          = (piSubpackOff[3] < 0 && piSubpackOff[4] >= 0);
+                        res.packInstancePackOff       = piPackOff[0];
+                        res.packInstanceSubpackIdxOff = svByValue ? piSubpackOff[4] : piSubpackOff[3];
+                        res.packGetResourceVa         = tgt;
+                        res.foundCall                 = true;
+                        if (svByValue) {
+                            res.packGetResourceUsesStringView = true;
+                            res.hasStringViewVerdict          = true;
+                        } else if (auto const [ok, sv] = evalCallerSv(); ok) {
+                            res.packGetResourceUsesStringView = sv;
+                            res.hasStringViewVerdict          = true;
+                        }
+                    } else if ((itRegs & (1u << 0)) && piPackOff[0] < 0) {
+                        auto const [ok, sv] = evalCallerSv();
+                        inspectPackInstanceGetResource(img, tgt, ok, sv, res);
+                    }
+                }
+                if (!res.foundCall && depth < 2 && img.isText(tgt) && !img.isPltStub(tgt)
+                    && followedTargets.size() < 4u
+                    && std::find(followedTargets.begin(), followedTargets.end(), tgt) == followedTargets.end()) {
+                    if ((stackRegs & 1u) && stackOffByReg[0] >= 0) {
+                        followedTargets.push_back(tgt);
+                        extractPackLoopFromRpmLoad(
+                            img,
+                            tgt,
+                            true,
+                            (locRegs & 2u) != 0u,
+                            (outRegs & 4u) != 0u,
+                            stackOffByReg[0],
+                            depth + 1,
+                            res
+                        );
+                    } else if ((thisRegs & 1u) && (isExternalTail || cnt <= 32u)) {
+                        followedTargets.push_back(tgt);
+                        extractPackLoopFromRpmLoad(
+                            img,
+                            tgt,
+                            false,
+                            (locRegs & 2u) != 0u,
+                            (outRegs & 4u) != 0u,
+                            -1,
+                            depth + 1,
+                            res
+                        );
+                    }
+                }
+                if (br->isBl) {
+                    for (unsigned r = 0u; r < 19u; ++r) clearReg(r);
+                }
+            }
+            if (!br->isBl) {
+                if (br->target > pc && br->target < fn + sz && snaps.find(br->target) == snaps.end()) {
+                    snaps.emplace(br->target, captureState());
+                }
+                deadFallthrough = true;
+            }
+            continue;
+        }
+        if (auto const br = decBrBlr(w); br && br->isBlr) {
+            for (unsigned r = 0u; r < 19u; ++r) clearReg(r);
+            continue;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                uint8_t const s     = mv->src;
+                bool const    isTh  = s < 31u && (thisRegs & (1u << s));
+                bool const    isSt  = s < 31u && (stackRegs & (1u << s));
+                bool const    isLc  = s < 31u && (locRegs & (1u << s));
+                bool const    isLd  = s < 31u && (locDerivedRegs & (1u << s));
+                bool const    isOu  = s < 31u && (outRegs & (1u << s));
+                bool const    isIt  = s < 31u && (itRegs & (1u << s));
+                bool const    isEnd = s < 31u && (endRegs & (1u << s));
+                int32_t const sOff  = s < 31u ? stackOffByReg[s] : -1;
+                int32_t const pk    = s < 31u ? piPackOff[s] : -1;
+                int32_t const sp    = s < 31u ? piSubpackOff[s] : -1;
+                StackAddrInfo sa    = s < 31u ? stackAddr[s] : StackAddrInfo{};
+                clearReg(mv->dst);
+                if (isTh) thisRegs |= (1u << mv->dst);
+                if (isSt) {
+                    stackRegs |= (1u << mv->dst);
+                    stackOffByReg[mv->dst] = sOff;
+                }
+                if (isLc) locRegs |= (1u << mv->dst);
+                if (isLd) locDerivedRegs |= (1u << mv->dst);
+                if (isOu) outRegs |= (1u << mv->dst);
+                if (isIt) itRegs |= (1u << mv->dst);
+                if (isEnd) endRegs |= (1u << mv->dst);
+                piPackOff[mv->dst]    = pk;
+                piSubpackOff[mv->dst] = sp;
+                stackAddr[mv->dst]    = sa;
+            }
+            continue;
+        }
+        if (auto const mv = decMovWReg(w)) {
+            if (mv->dst < 31u) {
+                int32_t const sp = mv->src < 31u ? piSubpackOff[mv->src] : -1;
+                clearReg(mv->dst);
+                piSubpackOff[mv->dst] = sp;
+            }
+            continue;
+        }
+        if (auto const add = decAddXUimm(w)) {
+            if (add->rd < 31u) {
+                bool const isLc = add->rn < 31u && ((locRegs & (1u << add->rn)) || (locDerivedRegs & (1u << add->rn)));
+                bool const isIt = add->rn < 31u && (itRegs & (1u << add->rn));
+                StackAddrInfo sa{};
+                if (add->rn == 31u || stackAddr[add->rn].valid) {
+                    sa = StackAddrInfo{true, stackAddr[add->rn].isFp, stackAddr[add->rn].disp + add->imm};
+                }
+                if (isIt && add->imm >= 0xe0 && add->imm <= 0x160 && (add->imm % 8) == 0 && res.rpmStackOff >= 0
+                    && res.packInstanceStride < 0) {
+                    res.packInstanceStride = add->imm;
+                }
+                clearReg(add->rd);
+                if (isLc) locDerivedRegs |= (1u << add->rd);
+                if (isIt && add->imm >= 0xe0 && add->imm <= 0x160 && (add->imm % 8) == 0) itRegs |= (1u << add->rd);
+                stackAddr[add->rd] = sa;
+            }
+            continue;
+        }
+        if (auto const sub = decSubXUimm(w)) {
+            if (sub->rd < 31u) {
+                bool const isEnd = sub->rn < 31u && (endRegs & (1u << sub->rn));
+                bool const isIt  = sub->rn < 31u && (itRegs & (1u << sub->rn));
+                if ((isEnd || isIt) && sub->imm >= 0xe0 && sub->imm <= 0x160 && (sub->imm % 8) == 0
+                    && res.rpmStackOff >= 0 && res.packInstanceStride < 0) {
+                    res.packInstanceStride = sub->imm;
+                }
+                clearReg(sub->rd);
+                if ((isEnd || isIt) && sub->imm >= 0xe0 && sub->imm <= 0x160 && (sub->imm % 8) == 0) {
+                    itRegs |= (1u << sub->rd);
+                }
+            }
+            continue;
+        }
+        if (auto const ldx = decLdrXUimm(w)) {
+            if (ldx->rt < 31u) {
+                bool const fromThis  = ldx->rn < 31u && (thisRegs & (1u << ldx->rn)) && ldx->off >= 0x10
+                                    && ldx->off <= 0x200 && (ldx->off % 8) == 0;
+                bool const fromStack = ldx->rn < 31u && (stackRegs & (1u << ldx->rn));
+                int32_t const sOff   = fromStack ? stackOffByReg[ldx->rn] : -1;
+                bool const fromIt    = ldx->rn < 31u && (itRegs & (1u << ldx->rn)) && ldx->off >= 0x80
+                                    && ldx->off < 0x180 && (ldx->off % 8) == 0;
+                bool const fromSavedLoc = (ldx->rn == 31u || stackAddr[ldx->rn].valid)
+                                       && (writeFlags.count(
+                                               stackSlotKey(stackAddr[ldx->rn].isFp, stackAddr[ldx->rn].disp + ldx->off)
+                                           )
+                                           != 0u)
+                                       && ((writeFlags.at(stackSlotKey(
+                                                stackAddr[ldx->rn].isFp,
+                                                stackAddr[ldx->rn].disp + ldx->off
+                                            ))
+                                            & 8u)
+                                           != 0u);
+                clearReg(ldx->rt);
+                if (fromThis) {
+                    stackRegs |= (1u << ldx->rt);
+                    stackOffByReg[ldx->rt] = ldx->off;
+                } else if (fromStack && ldx->off == 8) {
+                    sawVecBeginLoad = true;
+                    pendingStackOff = sOff;
+                    itRegs |= (1u << ldx->rt);
+                } else if (fromStack && ldx->off == 16) {
+                    endRegs |= (1u << ldx->rt);
+                    if (sawVecBeginLoad && res.rpmStackOff < 0) {
+                        res.rpmStackOff = (sOff >= 0) ? sOff : pendingStackOff;
+                    }
+                } else if (fromIt) {
+                    piPackOff[ldx->rt] = ldx->off;
+                } else if (fromSavedLoc) {
+                    locRegs |= (1u << ldx->rt);
+                }
+            }
+            continue;
+        }
+        if (auto const ldw = decLdrWUimm(w) ? decLdrWUimm(w) : decLdrswUimm(w)) {
+            if (ldw->rt < 31u) {
+                int32_t const sp = (ldw->rn < 31u && (itRegs & (1u << ldw->rn)) && ldw->off >= 0x80 && ldw->off < 0x180
+                                    && (ldw->off % 4) == 0)
+                                     ? ldw->off
+                                     : -1;
+                clearReg(ldw->rt);
+                piSubpackOff[ldw->rt] = sp;
+            }
+            continue;
+        }
+        uint32_t const writes = overwrittenGpRegMask(w);
+        for (unsigned r = 0u; r < 31u; ++r) {
+            if (writes & (1u << r)) clearReg(r);
+        }
+    }
+}
+
+void resolvePackResourceAccessors(ResolveContext& ctx) {
+    auto&       img     = ctx.img;
+    auto&       out     = ctx.out;
+    auto const& ciSlots = ctx.getSlots("ClientInstance");
+    auto const& mgSlots = ctx.getSlots("MinecraftGame");
+
+    int32_t mgRpmOff = -1;
+
+    if (out.ciGetResourcePackRepoSlot >= 0 && !ciSlots.empty() && !mgSlots.empty()) {
+        int const repoSlot = out.ciGetResourcePackRepoSlot;
+
+        // 1) ClientInstance::getResourcePackManager (relative +1, fallback [-2..+3]).
+        auto tryRpmSlot = [&](int slot) -> bool {
+            if (slot < 0 || slot == repoSlot || static_cast<size_t>(slot) >= ciSlots.size()) return false;
+            uintptr_t const ciFn = ciSlots[static_cast<size_t>(slot)];
+            uintptr_t const mgFn = decodeCiToMgTarget(img, ciFn, out.ciMinecraftGameOff, mgSlots);
+            if (mgFn == 0) return false;
+            auto const off = matchMgSimplePtrGetter(img, mgFn);
+            if (!off || *off == out.mgResourcePackRepoOff) return false;
+            out.ciGetResourcePackMgrSlot = slot;
+            out.ciGetResourcePackMgrVa   = ciFn;
+            mgRpmOff                     = *off;
+            return true;
+        };
+        if (!tryRpmSlot(repoSlot + 1)) {
+            constexpr std::array<int, 4> kFallbackDeltas = {-1, 2, -2, 3};
+            for (int delta : kFallbackDeltas) {
+                if (tryRpmSlot(repoSlot + delta)) break;
+            }
+        }
+        if (out.ciGetResourcePackMgrSlot < 0) {
+            out.notes.push_back("ClientInstance::getResourcePackManager: not found near getResourcePackRepository");
+        }
+
+        // 2) ClientInstance::getGeometryGroup (relative -3, fallback [-6..-1]).
+        auto tryGeomSlot = [&](int slot) -> bool {
+            if (slot < 0 || slot == repoSlot || slot == out.ciGetResourcePackMgrSlot
+                || static_cast<size_t>(slot) >= ciSlots.size()) {
+                return false;
+            }
+            uintptr_t const ciFn = ciSlots[static_cast<size_t>(slot)];
+            uintptr_t const mgFn = decodeCiToMgTarget(img, ciFn, out.ciMinecraftGameOff, mgSlots);
+            if (mgFn == 0 || !matchMgGeometryGroupGetter(img, mgFn)) return false;
+            out.ciGetGeometryGroupSlot = slot;
+            out.ciGetGeometryGroupVa   = ciFn;
+            return true;
+        };
+        if (!tryGeomSlot(repoSlot - 3)) {
+            constexpr std::array<int, 5> kFallbackDeltas = {-1, -2, -4, -5, -6};
+            for (int delta : kFallbackDeltas) {
+                if (tryGeomSlot(repoSlot + delta)) break;
+            }
+        }
+        if (out.ciGetGeometryGroupSlot < 0) {
+            out.notes.push_back("ClientInstance::getGeometryGroup: not found near getResourcePackRepository");
+        }
+    } else {
+        out.notes.push_back("ClientInstance pack/geometry accessors: skipped (missing repo slot or vtables)");
+    }
+
+    // 3) ResourcePackManager vtable & slot[2] load().
+    uintptr_t rpmVt     = 0;
+    uintptr_t rpmLoadVa = 0;
+    for (auto const& cand : img.resolvePrimaryVtable("19ResourcePackManager")) {
+        if (cand.slots.size() > 2u && looksLikeRpmLoad(img, cand.slots[2])) {
+            rpmVt     = cand.vtable;
+            rpmLoadVa = cand.slots[2];
+            break;
+        }
+    }
+    if (rpmLoadVa == 0 && mgRpmOff >= 0) {
+        std::tie(rpmVt, rpmLoadVa) = findRpmVtableFromMgInit(img, ctx, mgRpmOff);
+    }
+    if (rpmVt != 0 && rpmLoadVa != 0) {
+        out.rpmLoadSlot = 2;
+        out.rpmLoadVa   = rpmLoadVa;
+    } else {
+        out.notes.push_back("ResourcePackManager::load: vtable or slot[2] not resolved");
+        return;
+    }
+
+    // 4) rpmStackOff, PackInstance layout, Pack::getResource & string_view ABI.
+    RpmExtractResult res;
+    extractPackLoopFromRpmLoad(img, rpmLoadVa, false, true, true, -1, 0, res);
+
+    if (res.rpmStackOff >= 0) out.rpmStackOff = res.rpmStackOff;
+    else out.notes.push_back("ResourcePackManager::mStack offset not resolved");
+
+    if (res.packInstanceStride > 0) out.packInstanceStride = res.packInstanceStride;
+    else out.notes.push_back("PackInstance stride not resolved");
+
+    if (res.packInstancePackOff >= 0) out.packInstancePackOff = res.packInstancePackOff;
+    else out.notes.push_back("PackInstance::mPack offset not resolved");
+
+    if (res.packInstanceSubpackIdxOff >= 0) out.packInstanceSubpackIdxOff = res.packInstanceSubpackIdxOff;
+    else out.notes.push_back("PackInstance::mSubpackIndex offset not resolved");
+
+    if (res.packGetResourceVa != 0) {
+        out.packGetResourceVa             = res.packGetResourceVa;
+        out.packGetResourceUsesStringView = res.hasStringViewVerdict ? res.packGetResourceUsesStringView : false;
+    } else {
+        out.notes.push_back("Pack::getResource not resolved");
+    }
+}
+
 } // namespace
 
 void resolveResourcePackAnchors(ResolveContext& ctx) {
@@ -653,6 +1786,8 @@ void resolveResourcePackAnchors(ResolveContext& ctx) {
             }
         }
     }
+
+    resolvePackResourceAccessors(ctx);
 }
 
 } // namespace playback::platform::android::anchors_detail

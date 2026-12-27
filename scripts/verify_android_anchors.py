@@ -61,14 +61,36 @@ CUSTOM_BLOCK_CORE_FIELDS = {
     "levelGetBlockPaletteVa": ("rvas", "levelGetBlockPalette"),
     "blockPaletteFromRuntimeIdOff": ("offsets", "blockPaletteFromRuntimeIdOff"),
 }
+CUSTOM_BLOCK_GEOM_FIELDS = {
+    "ciGetGeometryGroupSlot": ("slots", "ciGetGeometryGroupSlot"),
+    "ciGetResourcePackMgrSlot": ("slots", "ciGetResourcePackMgrSlot"),
+    "rpmLoadSlot": ("slots", "rpmLoadSlot"),
+    "ciGetGeometryGroupVa": ("rvas", "ciGetGeometryGroup"),
+    "ciGetResourcePackMgrVa": ("rvas", "ciGetResourcePackMgr"),
+    "rpmLoadVa": ("rvas", "rpmLoad"),
+    "geometryLoadModelPackSyncVa": ("rvas", "geometryLoadModelPackSync"),
+}
+CUSTOM_BLOCK_VISUAL_FIELDS = {
+    "rpmStackOff": ("offsets", "rpmStackOff"),
+    "packInstanceStride": ("offsets", "packInstanceStride"),
+    "packInstancePackOff": ("offsets", "packInstancePackOff"),
+    "packInstanceSubpackIdxOff": ("offsets", "packInstanceSubpackIdxOff"),
+    "packGetResourceVa": ("rvas", "packGetResource"),
+    "packGetResourceUsesStringView": ("top", "packGetResourceUsesStringView"),
+    "blockDefBaseComponentsOff": ("offsets", "blockDefBaseComponentsOff"),
+    "blockTypeComponentsOff": ("offsets", "blockTypeComponentsOff"),
+    "blockComponentsOff": ("offsets", "blockComponentsOff"),
+    "bcsAllowModifyingOff": ("offsets", "bcsAllowModifyingOff"),
+    "bcsAllowReplacementOff": ("offsets", "bcsAllowReplacementOff"),
+    "vtableBlockMatInstDesc": ("vtables", "BlockMatInstDesc"),
+    "blockMatInstCtorVa": ("rvas", "blockMatInstCtor"),
+    "blockMatInstInitUsesCtx": ("top", "blockMatInstInitUsesCtx"),
+    "blockTypeFinalizeVa": ("rvas", "blockTypeFinalize"),
+}
 CUSTOM_BLOCK_OPTIONAL_FIELDS = {
     "blockPaletteInitFromDefsVa": ("rvas", "blockPaletteInitFromDefs"),
     "blockPaletteCacheCompDataVa": ("rvas", "blockPaletteCacheCompData"),
     "blockCacheCompDataVa": ("rvas", "blockCacheCompData"),
-    "ciGetGeometryGroupSlot": ("slots", "ciGetGeometryGroupSlot"),
-    "ciGetResourcePackMgrSlot": ("slots", "ciGetResourcePackMgrSlot"),
-    "rpmLoadSlot": ("slots", "rpmLoadSlot"),
-    "geometryLoadModelPackSyncVa": ("rvas", "geometryLoadModelPackSync"),
 }
 
 
@@ -168,7 +190,7 @@ def _valid_anchor_value(section, value):
         return type(value) is int and value >= 0
     if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
         return False
-    return section != "rvas" or int(value, 16) != 0
+    return section not in ("rvas", "vtables") or int(value, 16) != 0
 
 
 def _missing_fields(data, missing, field_map, strict=False):
@@ -188,7 +210,12 @@ def _missing_fields(data, missing, field_map, strict=False):
 
 
 def missing_new_anchors(data, missing, strict=False):
-    required_map = {**NEW_ANCHOR_REPORT_FIELDS, **CUSTOM_BLOCK_CORE_FIELDS}
+    required_map = {
+        **NEW_ANCHOR_REPORT_FIELDS,
+        **CUSTOM_BLOCK_CORE_FIELDS,
+        **CUSTOM_BLOCK_GEOM_FIELDS,
+        **CUSTOM_BLOCK_VISUAL_FIELDS,
+    }
     return _missing_fields(data, missing, required_map, strict)
 
 
