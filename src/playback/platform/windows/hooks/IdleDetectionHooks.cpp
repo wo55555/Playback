@@ -1,5 +1,6 @@
 #include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 
+#include "playback/core/ui/InterruptionPolicy.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
@@ -27,24 +28,26 @@ namespace playback::exporting {
 
 namespace {
 
-std::atomic_bool gIdleDetectionGuardInstalled{false};
-std::atomic_bool gAllowNextPauseMenu{false};
-std::atomic_bool gPendingNativePauseMenu{false};
+std::atomic_bool           gIdleDetectionGuardInstalled{false};
+core::ui::InterruptionPolicy gInterruptionPolicy;
+
+core::ui::InterruptionContext currentInterruptionContext() noexcept {
+    bool const exportActive = exporting::isExportActivityActive();
+    if (exportActive) return {.exportActive = true};
+    return {
+        .exportActive      = false,
+        .uiVisible         = editor::input::isUiVisible(),
+        .gameInputCaptured = editor::input::isGameInputCaptured(),
+    };
+}
 
 // Playback owns the cursor while its UI is up, so the game sees no input and interrupts itself.
 bool shouldSuppressGameInterruptions() {
-    if (exporting::isExportActivityActive()) return true;
-    return editor::input::isUiVisible() && !editor::input::isGameInputCaptured();
+    return gInterruptionPolicy.shouldSuppressIdleRoute(currentInterruptionContext());
 }
 
 bool shouldSuppressGameInterruptionsForPauseMenu() {
-    if (exporting::isExportActivityActive()) {
-        gPendingNativePauseMenu.store(false, std::memory_order_release);
-        gAllowNextPauseMenu.store(false, std::memory_order_release);
-        return true;
-    }
-    if (gAllowNextPauseMenu.exchange(false, std::memory_order_acq_rel)) return false;
-    return editor::input::isUiVisible() && !editor::input::isGameInputCaptured();
+    return gInterruptionPolicy.shouldSuppressPauseMenu(currentInterruptionContext());
 }
 
 template <typename T>
@@ -115,7 +118,9 @@ LL_TYPE_INSTANCE_HOOK(
     &AppPlatform::$getFocusState,
     AppFocusState
 ) {
-    if (exporting::isExportActivityActive()) return AppFocusState::Focused;
+    if (core::ui::InterruptionPolicy::shouldForceFocused(exporting::isExportActivityActive())) {
+        return AppFocusState::Focused;
+    }
     return origin();
 }
 
@@ -201,43 +206,36 @@ void invokeOpenPauseMenu(GameT& mcGame) {
     }
 }
 
-void allowNextPauseMenu() noexcept {
-    if (exporting::isExportActivityActive()) {
-        gAllowNextPauseMenu.store(false, std::memory_order_release);
-        return;
-    }
-    gAllowNextPauseMenu.store(true, std::memory_order_release);
-}
+void allowNextPauseMenu() noexcept { gInterruptionPolicy.allowNextPauseMenu(exporting::isExportActivityActive()); }
 
-void clearAllowNextPauseMenu() noexcept {
-    gPendingNativePauseMenu.store(false, std::memory_order_release);
-    gAllowNextPauseMenu.store(false, std::memory_order_release);
-}
+void clearAllowNextPauseMenu() noexcept { gInterruptionPolicy.clearAllowNextPauseMenu(); }
 
 void requestNativePauseMenuOpen() noexcept {
-    if (exporting::isExportActivityActive()) {
-        gPendingNativePauseMenu.store(false, std::memory_order_release);
-        return;
-    }
-    gPendingNativePauseMenu.store(true, std::memory_order_release);
+    gInterruptionPolicy.requestNativePauseMenuOpen(exporting::isExportActivityActive());
 }
 
 void flushPendingNativePauseMenu() noexcept {
-    if (exporting::isExportActivityActive()) {
-        gPendingNativePauseMenu.store(false, std::memory_order_release);
-        gAllowNextPauseMenu.store(false, std::memory_order_release);
-        return;
-    }
-    if (!gPendingNativePauseMenu.exchange(false, std::memory_order_acq_rel)) return;
+    if (!gInterruptionPolicy.takePendingNativePauseMenu(exporting::isExportActivityActive())) return;
     auto ci = game::clientInstance();
     if (!ci) return;
-    if (ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen()) return;
-    if (!ci->hasLevel() || !ci->isWorldActive()) return;
-    if (ci->getTopScreenName() == "pause_screen") return;
+    bool const loadingScreen =
+        ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen();
+    bool const hasLevel    = ci->hasLevel();
+    bool const worldActive = ci->isWorldActive();
+    if (loadingScreen || !hasLevel || !worldActive) return;
+    if (!core::ui::InterruptionPolicy::shouldOpenPendingPause(
+            exporting::isExportActivityActive(),
+            loadingScreen,
+            hasLevel,
+            worldActive,
+            ci->getTopScreenName()
+        )) {
+        return;
+    }
 
     struct AllowPauseGuard {
         AllowPauseGuard() noexcept { allowNextPauseMenu(); }
-        ~AllowPauseGuard() noexcept { gAllowNextPauseMenu.store(false, std::memory_order_release); }
+        ~AllowPauseGuard() noexcept { clearAllowNextPauseMenu(); }
     } guard;
 
     if (exporting::isExportActivityActive()) return;
