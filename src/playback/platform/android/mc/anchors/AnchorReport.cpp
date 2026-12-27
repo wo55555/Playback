@@ -421,6 +421,8 @@ namespace {
     X(ciGetResourcePackRepoVa)                                                                                         \
     X(vtableResourcePackRepository)                                                                                    \
     X(vtableBlockMatInstDesc)                                                                                          \
+    X(vtableAppPlatform)                                                                                               \
+    X(vtableAppPlatformAndroid)                                                                                        \
     X(rprRefreshPacksVa)                                                                                               \
     X(rprIsResourcePackLoadedVa)                                                                                       \
     X(rprAddWorldPackSourceVa)                                                                                         \
@@ -1105,7 +1107,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ParticleEngine\": " << formatRvaHex(vtableParticleEngine, loadBias) << ",\n";
     os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << ",\n";
     os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << ",\n";
-    os << "    \"BlockMatInstDesc\": " << formatRvaHex(vtableBlockMatInstDesc, loadBias) << "\n";
+    os << "    \"BlockMatInstDesc\": " << formatRvaHex(vtableBlockMatInstDesc, loadBias) << ",\n";
+    os << "    \"AppPlatform\": " << formatRvaHex(vtableAppPlatform, loadBias) << ",\n";
+    os << "    \"AppPlatform_android\": " << formatRvaHex(vtableAppPlatformAndroid, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     auto emitSlot = [&](std::string_view name, int32_t slot) {
@@ -1472,6 +1476,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"hashedStringCopyAssign\": " << formatRvaHex(hashedStringCopyAssignVa, loadBias) << ",\n";
     os << "    \"fullScreenEffectRendererRender\": " << formatRvaHex(fullScreenEffectRendererRenderVa, loadBias) << ",\n";
     os << "    \"playerIsScoping\": " << formatRvaHex(playerIsScopingVa, loadBias) << ",\n";
+    os << "    \"actorSetPos\": " << formatRvaHex(actorSetPosVa, loadBias) << ",\n";
+    os << "    \"actorSetPosImpl\": " << formatRvaHex(actorSetPosImplVa, loadBias) << ",\n";
+    os << "    \"actorSetRot\": " << formatRvaHex(actorSetRotVa, loadBias) << ",\n";
+    os << "    \"lrpGetFov\": " << formatRvaHex(lrpGetFovVa, loadBias) << ",\n";
     os << "    \"actorGetEffect\": " << formatRvaHex(actorGetEffectVa, loadBias) << ",\n";
     os << "    \"actorHasEffect\": " << formatRvaHex(actorHasEffectVa, loadBias) << ",\n";
     os << "    \"hudVignetteRendererRender\": " << formatRvaHex(hudVignetteRendererRenderVa, loadBias) << ",\n";

@@ -466,8 +466,17 @@ struct ActorMotion {
 
     void stopInterpolator(AndroidGameAnchors const& a) const {
         if (!movement.address) return;
-        if (isCodePtrInImage(a.movementInterpolatorStopVa, a))
+        if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
             reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(movement.address);
+        } else {
+            movement.address->pos          = {};
+            movement.address->rot          = {};
+            movement.address->headYaw      = 0.0f;
+            movement.address->posSteps     = 0;
+            movement.address->rotSteps     = 0;
+            movement.address->headYawSteps = 0;
+            movement.address->isActive     = 0;
+        }
     }
 
     void applyTickMove(AndroidGameAnchors const& a, core::replay::TickMoveWritePlan const& plan) const {
@@ -808,12 +817,20 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     bool const riding   = mc::isActorRiding(actor, a);
     bool const sleeping = mc::isActorSleeping(actor, a);
     bool const skipPos  = riding || sleeping;
-    if (!skipPos && isCodePtrInImage(a.actorSetPosVa, a)) {
+    if (!skipPos) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
-        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos, true);
+        if (isCodePtrInImage(a.actorSetPosVa, a)) {
+            reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos, true);
+        } else if (isCodePtrInImage(a.actorSetPosImplVa, a)) {
+            if (auto* const ctx = actorContext(actor); isSanePtr(ctx))
+                reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosImplVa))(ctx, &pos, true);
+        }
     }
-    if (isCodePtrInImage(a.actorSetRotVa, a))
+    if (isCodePtrInImage(a.actorSetRotVa, a)) {
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
+    } else if (isSanePtr(t.rotation)) {
+        writeField<Vec2Data>(t.rotation, 0, rot);
+    }
     using core::replay::RotationPrevPolicy;
     motion.applyTickMove(a, core::replay::makeTickMovePlan(
         !skipPos, {pos.x, pos.y, pos.z}, previous, {rot.x, rot.y}, sample.headYaw, sample.bodyYaw, prevSnap,

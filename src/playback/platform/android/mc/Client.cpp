@@ -16,6 +16,7 @@
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -936,6 +937,49 @@ int32_t AndroidGameRuntime::HookOwner::appPlatformGetFocusStateDetour(void* appP
 }
 
 namespace {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+[[nodiscard]] bool writeRelroSlot(uintptr_t* slotAddr, uintptr_t value) noexcept {
+    if (!slotAddr) return false;
+    long const      rawPageSize = ::sysconf(_SC_PAGESIZE);
+    size_t const    pageSize    = (rawPageSize > 0) ? static_cast<size_t>(rawPageSize) : size_t{4096};
+    if ((pageSize & (pageSize - 1u)) != 0u) return false;
+    uintptr_t const addr = mc::stripTag(slotAddr);
+    if (addr < pageSize || addr % alignof(uintptr_t) != 0
+        || addr > std::numeric_limits<uintptr_t>::max() - sizeof(uintptr_t)) {
+        return false;
+    }
+    uintptr_t const pageMask  = ~(static_cast<uintptr_t>(pageSize) - 1u);
+    uintptr_t const pageStart = addr & pageMask;
+    uintptr_t const lastByte  = addr + sizeof(uintptr_t) - 1u;
+    uintptr_t const pageEnd   = (lastByte & pageMask) + pageSize;
+    if (pageEnd <= pageStart) return false;
+    size_t const span = static_cast<size_t>(pageEnd - pageStart);
+    auto* const  base = reinterpret_cast<void*>(pageStart);
+    if (::mprotect(base, span, PROT_READ | PROT_WRITE) != 0) {
+        return false;
+    }
+    __atomic_store_n(reinterpret_cast<uintptr_t*>(addr), value, __ATOMIC_RELEASE);
+    return ::mprotect(base, span, PROT_READ) == 0;
+}
+
+[[nodiscard]] bool patchVtableSlot(
+    uintptr_t* slotAddr,
+    uintptr_t  expectedOrigVa,
+    uintptr_t  replacementVa,
+    uintptr_t& outOrigVa
+) noexcept {
+    if (!isSanePtr(slotAddr) || !expectedOrigVa || !replacementVa) return false;
+    uintptr_t current = 0;
+    if (!readProcessMemory(mc::stripTag(slotAddr), sizeof(current), &current)) {
+        return false;
+    }
+    if (mc::stripTag(current) != mc::stripTag(expectedOrigVa)) return false;
+    if (!writeRelroSlot(slotAddr, replacementVa)) return false;
+    outOrigVa = current;
+    return true;
+}
+#endif
+
 struct OverlayActors {
     void* local{};
     void* subject{};
@@ -1097,9 +1141,14 @@ AndroidGameRuntime::HookOwner::sampleSubjectScreenEffect(void* subject, AndroidG
     core::replay::ScreenEffectSample sample{};
     sample.tick = tick;
     sample.valid = true;
-    auto const getEffect = isCodePtrInImage(a.actorGetEffectVa, a)
-                             ? reinterpret_cast<void const* (*)(void*, int)>(mc::stripTag(a.actorGetEffectVa))
-                             : nullptr;
+    auto const origGetEffect =
+        reinterpret_cast<decltype(&actorGetEffectDetour)>(loadOrigPtr(rt.mHookOwner->origActorGetEffect));
+    auto const getEffect =
+        origGetEffect ? origGetEffect
+                      : (!rt.mHookOwner->actorGetEffectHooked.load(std::memory_order_acquire)
+                                 && isCodePtrInImage(a.actorGetEffectVa, a)
+                             ? reinterpret_cast<decltype(&actorGetEffectDetour)>(mc::stripTag(a.actorGetEffectVa))
+                             : nullptr);
     void const* effect = nullptr;
     if (hasEffect) {
         sample.nauseaPresent = hasEffect(subject, nausea);
@@ -1162,6 +1211,16 @@ bool AndroidGameRuntime::HookOwner::actorHasEffectDetour(void* actor, int effect
     if (effectId == kConfusion && gOverlayActors.subject && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local))
         actor = gOverlayActors.subject;
     return orig && orig(actor, effectId);
+}
+
+void const* AndroidGameRuntime::HookOwner::actorGetEffectDetour(void* actor, int effectId) {
+    auto& rt = AndroidGameRuntime::instance();
+    DetourDepthGuard guard(rt.mActiveDetours);
+    auto const orig = reinterpret_cast<decltype(&actorGetEffectDetour)>(loadOrigPtr(rt.mHookOwner->origActorGetEffect));
+    constexpr int kConfusion = 9;
+    if (effectId == kConfusion && gOverlayActors.subject && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local))
+        actor = gOverlayActors.subject;
+    return orig ? orig(actor, effectId) : nullptr;
 }
 
 AndroidGameRuntime::HookOwner::OverlayVec3
@@ -1228,6 +1287,25 @@ bool AndroidGameRuntime::HookOwner::tryUnhook() {
         hook->entry.route->dormantOriginal = hook->original;
         if (drained && !hook->tryUnhook()) ok = false;
         hook = next;
+    }
+    if (drained) {
+        bool anyPatched = false;
+        for (auto& patch : appPlatformGetFocusStatePatches) {
+            if (!patch.patched) continue;
+            if (writeRelroSlot(patch.slotAddr, patch.origVa)) {
+                patch = {};
+            } else {
+                anyPatched = true;
+                ok         = false;
+            }
+        }
+        if (!anyPatched) {
+            if (void* const orig = loadOrigPtr(origAppPlatformGetFocusState)) {
+                auto const entry = hookEntry<&HookOwner::appPlatformGetFocusStateDetour>();
+                *entry.route     = {orig, nullptr};
+                clearOrigPtr(origAppPlatformGetFocusState);
+            }
+        }
     }
 #endif
     gDispatch.admitting = true;
@@ -1715,6 +1793,16 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->actorHasEffectHooked,
             "Actor::hasEffect"
         );
+    else if (isCodePtrInImage(viewAnchors.actorGetEffectVa, viewAnchors))
+        installDetour(
+            viewAnchors.actorGetEffectVa,
+            viewAnchors,
+            hookEntry<&HookOwner::actorGetEffectDetour>(),
+            mHookOwner->origActorGetEffect,
+            mHookOwner->actorGetEffectHook,
+            mHookOwner->actorGetEffectHooked,
+            "Actor::getEffect"
+        );
     if (viewAnchors.vanillaOffsetGetCameraPosVa)
         installDetour(
             viewAnchors.vanillaOffsetGetCameraPosVa,
@@ -1954,16 +2042,89 @@ bool AndroidGameRuntime::initialize() {
             )) {
             playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked openPauseMenu");
         }
-        if (installDetour(
-                mDetourAnchors.appPlatformGetFocusStateVa,
-                mDetourAnchors,
-                hookEntry<&HookOwner::appPlatformGetFocusStateDetour>(),
-                mHookOwner->origAppPlatformGetFocusState,
-                mHookOwner->appPlatformGetFocusStateHook,
-                mHookOwner->appPlatformGetFocusStateHooked,
-                "AppPlatform::getFocusState"
-            )) {
-            playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked AppPlatform::getFocusState");
+        if (mDetourAnchors.appPlatformGetFocusStateSlot >= 0 && mDetourAnchors.appPlatformGetFocusStateVa != 0) {
+            auto const entry         = hookEntry<&HookOwner::appPlatformGetFocusStateDetour>();
+            auto const replacementVa = reinterpret_cast<uintptr_t>(entry.detour);
+            auto const slotOffset    = static_cast<size_t>(mDetourAnchors.appPlatformGetFocusStateSlot)
+                                     * sizeof(uintptr_t);
+            std::array<uintptr_t, 2> const vtables{
+                mDetourAnchors.vtableAppPlatform,
+                mDetourAnchors.vtableAppPlatformAndroid,
+            };
+            int   patchedCount = 0;
+            bool  patchFailed  = false;
+            void* firstOrig    = nullptr;
+            mHookOwner->appPlatformGetFocusStateHooked.store(false, std::memory_order_release);
+            {
+                std::lock_guard dispatchLock(gDispatch.mutex);
+                mHookOwner->appPlatformGetFocusStatePatches = {};
+                *entry.route                                = {};
+                for (uintptr_t const vtSlot0 : vtables) {
+                    if (vtSlot0 == 0) continue;
+                    uintptr_t const vtAddr = mc::stripTag(vtSlot0);
+                    if (vtAddr > std::numeric_limits<uintptr_t>::max() - slotOffset) {
+                        patchFailed = true;
+                        break;
+                    }
+                    auto* const slotAddr = reinterpret_cast<uintptr_t*>(vtAddr + slotOffset);
+                    bool        dup      = false;
+                    for (int i = 0; i < patchedCount; ++i) {
+                        if (mHookOwner->appPlatformGetFocusStatePatches[static_cast<size_t>(i)].slotAddr == slotAddr) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    uintptr_t origVa = 0;
+                    if (!patchVtableSlot(slotAddr, mDetourAnchors.appPlatformGetFocusStateVa, replacementVa, origVa)) {
+                        patchFailed = true;
+                        break;
+                    }
+                    if (!firstOrig) firstOrig = reinterpret_cast<void*>(origVa);
+                    mHookOwner->appPlatformGetFocusStatePatches[static_cast<size_t>(patchedCount)] = {
+                        slotAddr,
+                        origVa,
+                        true,
+                    };
+                    ++patchedCount;
+                }
+                if (patchFailed && patchedCount > 0) {
+                    bool anyStillPatched = false;
+                    for (int i = 0; i < patchedCount; ++i) {
+                        auto& patch = mHookOwner->appPlatformGetFocusStatePatches[static_cast<size_t>(i)];
+                        if (patch.patched && writeRelroSlot(patch.slotAddr, patch.origVa)) {
+                            patch = {};
+                        } else if (patch.patched) {
+                            anyStillPatched = true;
+                        }
+                    }
+                    patchedCount = 0;
+                    if (anyStillPatched) {
+                        __atomic_store_n(&mHookOwner->origAppPlatformGetFocusState, firstOrig, __ATOMIC_RELEASE);
+                    } else {
+                        clearOrigPtr(mHookOwner->origAppPlatformGetFocusState);
+                    }
+                } else if (patchedCount > 0) {
+                    __atomic_store_n(&mHookOwner->origAppPlatformGetFocusState, firstOrig, __ATOMIC_RELEASE);
+                    mHookOwner->appPlatformGetFocusStateHooked.store(true, std::memory_order_release);
+                } else {
+                    clearOrigPtr(mHookOwner->origAppPlatformGetFocusState);
+                }
+            }
+            if (patchedCount > 0) {
+                playback::log::info(
+                    game::activeContext(),
+                    "AndroidGameRuntime: patched AppPlatform::getFocusState vtable slot {} ({} table(s))",
+                    mDetourAnchors.appPlatformGetFocusStateSlot,
+                    patchedCount
+                );
+            } else {
+                playback::log::warn(
+                    game::activeContext(),
+                    "AndroidGameRuntime: failed to patch AppPlatform::getFocusState vtable slot {}",
+                    mDetourAnchors.appPlatformGetFocusStateSlot
+                );
+            }
         }
     }
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
@@ -2103,6 +2264,7 @@ bool AndroidGameRuntime::shutdown() {
         mHookOwner->lrpGetFovWithoutGameplayHooked.store(false, std::memory_order_release);
         mHookOwner->playerIsScopingHooked.store(false, std::memory_order_release);
         mHookOwner->actorHasEffectHooked.store(false, std::memory_order_release);
+        mHookOwner->actorGetEffectHooked.store(false, std::memory_order_release);
         mHookOwner->vanillaOffsetGetCameraPosHooked.store(false, std::memory_order_release);
         mHookOwner->actorIsOnFireHooked.store(false, std::memory_order_release);
         mHookOwner->itemInHandRendererOverlayHooked.store(false, std::memory_order_release);
@@ -2237,6 +2399,7 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mHookOwner->origLrpGetFovWithoutGameplay);
             clearOrigPtr(mHookOwner->origPlayerIsScoping);
             clearOrigPtr(mHookOwner->origActorHasEffect);
+            clearOrigPtr(mHookOwner->origActorGetEffect);
             clearOrigPtr(mHookOwner->origItemInHandRendererOverlay);
             clearOrigPtr(mHookOwner->origTogglePerspective);
             clearOrigPtr(mHookOwner->origVanillaCameraApiTryGetPortalData);

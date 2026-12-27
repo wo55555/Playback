@@ -204,14 +204,19 @@ bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, 
 }
 
 void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
-    constexpr int32_t activeOffset = offsetof(MovementInterpolatorData, isActive);
     uint8_t bytes[sizeof(MovementInterpolatorData)]{};
     auto* interpolator = observerComponent(player, kMovementInterpolatorComponentId, bytes);
     if (!interpolator) return;
     if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
         reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
-    } else if (bytes[activeOffset] == 1) {
-        writeField<uint8_t>(interpolator, activeOffset, 0);
+    } else {
+        writeField<Vec3Data>(interpolator, offsetof(MovementInterpolatorData, pos), {});
+        writeField<Vec2Data>(interpolator, offsetof(MovementInterpolatorData, rot), {});
+        writeField<float>(interpolator, offsetof(MovementInterpolatorData, headYaw), 0.0f);
+        writeField<int32_t>(interpolator, offsetof(MovementInterpolatorData, posSteps), 0);
+        writeField<int32_t>(interpolator, offsetof(MovementInterpolatorData, rotSteps), 0);
+        writeField<int32_t>(interpolator, offsetof(MovementInterpolatorData, headYawSteps), 0);
+        writeField<uint8_t>(interpolator, offsetof(MovementInterpolatorData, isActive), 0);
     }
 }
 
@@ -298,6 +303,12 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
     } else if (isCodePtrInImage(a.actorSetPosVa, a)) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eye, true);
+    } else if (isCodePtrInImage(a.actorSetPosImplVa, a)) {
+        void* const ctx = static_cast<uint8_t*>(player) + sizeof(void*);
+        if (isSanePtr(ctx)) {
+            using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
+            reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosImplVa))(ctx, &eye, true);
+        }
     }
     if (isCodePtrInImage(a.lpApplyTurnDeltaVa, a)) {
         bool simPaused = false;
@@ -321,6 +332,8 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
     if (isCodePtrInImage(a.actorSetRotVa, a)) {
         Vec2Data const rot{pitch, yaw};
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
+    } else if (isSanePtr(components->rotation)) {
+        writeField<ActorRotationData>(components->rotation, 0, {pitch, yaw, curRot.prevPitch, curRot.prevYaw});
     }
     auto const current = observerComponents(ci, a);
     if (!current || current->player != player) return false;

@@ -444,7 +444,6 @@ void injectBlockVisualComponents(
 
 [[nodiscard]] bool hasCustomBlockAnchors(AndroidGameRuntime const& rt, AndroidGameAnchors const& a) noexcept {
     return a.hasCustomBlockRegistrationAnchors()
-        && a.startGamePayloadOff >= 0
         && a.startGameBlockPropertiesOff >= 0
         && a.blockSerializationIdOff >= 0
         && isCodePtrInImage(a.digestServerBlockPropertiesVa, a)
@@ -673,7 +672,7 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
 
             // 2. Read StartGamePacket::mBlockProperties.
             auto const* const propVec =
-                static_cast<uint8_t const*>(startPkt.sp.ptr) + a.startGamePayloadOff + a.startGameBlockPropertiesOff;
+                static_cast<uint8_t const*>(startPkt.sp.ptr) + a.startGameBlockPropertiesOff;
             auto const* const propBeginPtr = readField<uint8_t const*>(propVec, 0);
             auto const* const propEndPtr =
                 readField<uint8_t const*>(propVec, static_cast<int32_t>(sizeof(uintptr_t)));

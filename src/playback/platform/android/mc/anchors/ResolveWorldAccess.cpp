@@ -703,6 +703,117 @@ void resolveStartGame(ResolveContext& ctx) {
                 }
             }
         }
+        if (out.startGamePayloadOff < 0) {
+            // Legacy Packet::write trampolines forward via vtable dispatch (up to 2 hops).
+            auto followVirtualTrampoline = [&](uintptr_t fn) -> uintptr_t {
+                fn = img.resolveVeneer(fn);
+                if (!ctx.concreteEntry(fn)) return 0;
+                auto const [sz, code, cnt] = img.getFuncInsns(fn, 8);
+                if (!code || sz == 0 || sz > 32 || cnt < 3) return 0;
+                int vtReg = -1, targetReg = -1, slotIdx = -1;
+                for (size_t i = 0; i < cnt; ++i) {
+                    uint32_t const w = code[i];
+                    if (w == kInsnRet || arm64decode::isBl(w)) return 0;
+                    if (auto const br = decBrBlr(w)) {
+                        if (!br->isBlr && targetReg >= 0 && br->rn == targetReg && slotIdx >= 0
+                            && size_t(slotIdx) < slots.size()) {
+                            return img.resolveVeneer(slots[size_t(slotIdx)]);
+                        }
+                        return 0;
+                    }
+                    if (auto const ld = decLdrXUimm(w)) {
+                        if (ld->rn == 0 && ld->off == 0 && ld->rt < 31) {
+                            vtReg = ld->rt;
+                        } else if (vtReg >= 0 && ld->rn == vtReg && ld->off >= 0 && (ld->off % 8) == 0
+                                   && ld->rt < 31) {
+                            targetReg = ld->rt;
+                            slotIdx   = ld->off / 8;
+                        } else {
+                            if (ld->rt == vtReg) vtReg = -1;
+                            if (ld->rt == targetReg) targetReg = -1;
+                        }
+                    }
+                }
+                return 0;
+            };
+            uintptr_t const slot6Fn = img.resolveVeneer(slots[6]);
+            uintptr_t       writeFn = slot6Fn;
+            for (int hop = 0; hop < 2; ++hop) {
+                uintptr_t const next = followVirtualTrampoline(writeFn);
+                if (!next || next == writeFn) break;
+                writeFn = next;
+            }
+            if (writeFn && writeFn != slot6Fn && ctx.concreteEntry(writeFn)) {
+                auto const [wsz, wp, wn]   = img.getFuncInsns(writeFn);
+                uint32_t          selfMask = 1u << 0;
+                std::set<int32_t> hits;
+                for (size_t i = 0; i < wn && wp[i] != kInsnRet; ++i) {
+                    uint32_t const w = wp[i];
+                    if (arm64decode::isBl(w) || arm64decode::blrReg(w)) break;
+                    if (auto const m = decMovXReg(w)) {
+                        if (m->dst < 31 && m->src < 31) {
+                            if (selfMask & (1u << m->src)) selfMask |= (1u << m->dst);
+                            else selfMask &= ~(1u << m->dst);
+                        }
+                        continue;
+                    }
+                    if (auto const add = decAddXUimm(w)) {
+                        if (add->rd == 0 && add->rn < 31 && (selfMask & (1u << add->rn)) && add->imm >= 0x20
+                            && add->imm <= 0x40) {
+                            hits.insert(add->imm);
+                        }
+                        if (add->rd < 31) selfMask &= ~(1u << add->rd);
+                        continue;
+                    }
+                    if (auto const ld = decLdrXUimm(w); ld && ld->rt < 31) selfMask &= ~(1u << ld->rt);
+                    else if (auto const ldw = decLdrWUimm(w); ldw && ldw->rt < 31) selfMask &= ~(1u << ldw->rt);
+                    else if (auto const ldb = decLdrbUimm(w); ldb && ldb->rt < 31) selfMask &= ~(1u << ldb->rt);
+                }
+                if (hits.size() == 1) out.startGamePayloadOff = *hits.begin();
+            }
+        }
+    }
+    if (out.startGamePayloadOff < 0 && !slots.empty()) {
+        uintptr_t const dtor = img.resolveVeneer(slots[0]);
+        if (ctx.concreteEntry(dtor)) {
+            auto const [dsz, dp, dn]   = img.getFuncInsns(dtor);
+            uint32_t          selfMask = 1u << 0;
+            std::set<int32_t> hits;
+            for (size_t i = 0; i < dn; ++i) {
+                uint32_t const w = dp[i];
+                if (auto const m = decMovXReg(w)) {
+                    if (m->dst < 31 && m->src < 31) {
+                        if (selfMask & (1u << m->src)) selfMask |= (1u << m->dst);
+                        else selfMask &= ~(1u << m->dst);
+                    }
+                    continue;
+                }
+                if (auto const b = decBBl(w, dtor + i * 4); b && !b->isBl) {
+                    if (b->target < dtor || b->target >= dtor + dsz) {
+                        for (size_t back = 1; back <= 6 && back <= i; ++back) {
+                            uint32_t const pw = dp[i - back];
+                            if (pw == kInsnRet || arm64decode::isBl(pw) || arm64decode::blrReg(pw) || decBrBlr(pw))
+                                break;
+                            if (auto const add = decAddXUimm(pw); add && add->rd == 0 && add->rn < 31
+                                && (selfMask & (1u << add->rn)) && add->imm >= 0x20 && add->imm <= 0x40) {
+                                hits.insert(add->imm);
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (arm64decode::isBl(w) || arm64decode::blrReg(w)) {
+                    selfMask &= ~((1u << 19) - 1u);
+                    continue;
+                }
+                if (auto const ld = decLdrXUimm(w); ld && ld->rt < 31) selfMask &= ~(1u << ld->rt);
+                else if (auto const ldw = decLdrWUimm(w); ldw && ldw->rt < 31) selfMask &= ~(1u << ldw->rt);
+                else if (auto const ldb = decLdrbUimm(w); ldb && ldb->rt < 31) selfMask &= ~(1u << ldb->rt);
+                else if (auto const add = decAddXUimm(w); add && add->rd < 31) selfMask &= ~(1u << add->rd);
+            }
+            if (hits.size() == 1) out.startGamePayloadOff = *hits.begin();
+        }
     }
     // Pair the Level block-definitions getter (`ldr x0,[x0,#mBD]; ret`) with the
     // digest thunk (`ldr x0,[x0,#mBD]; add x1,x1,#pktOff; b bdg_digest`).

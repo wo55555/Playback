@@ -119,26 +119,61 @@ uintptr_t resolveCodeTarget(RuntimeImage const& img, uintptr_t ownerFn, uintptr_
 int decodeSetterPayloadOff(RuntimeImage const& img, uintptr_t leaf, bool selectedSlot) {
     if (!leaf || !img.isText(leaf)) return -1;
     auto [lo, hi] = img.funcBounds(leaf);
-    if (lo != leaf || hi <= lo || hi - lo > 8u * 4u) return -1;
+    if (lo != leaf || hi <= lo) return -1;
+    if (hi - lo <= 8u * 4u) {
+        std::set<int> hits;
+        for (auto pc = lo; pc + 4 < hi; pc += 4) {
+            uint32_t const lw = word(img, pc);
+            int            rt = -1;
+            if (selectedSlot) {
+                // ldrsb wRt, [x1]
+                if ((lw & 0xFFFFFFE0u) == 0x39C00020u && (lw & 0x1Fu) < 31u) rt = int(lw & 0x1Fu);
+            } else {
+                // ldrb wRt, [x1]
+                if (auto ld = decLdrbUimm(lw); ld && ld->rn == 1 && ld->off == 0 && ld->rt < 31) rt = ld->rt;
+            }
+            if (rt < 0) continue;
+            uint32_t const sw = word(img, pc + 4);
+            if (selectedSlot) {
+                // str wRt, [x0, #off]
+                if (auto st = decStrWUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
+            } else {
+                // strb wRt, [x0, #off]
+                if (auto st = decStrbUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
+            }
+        }
+        if (hits.size() == 1) return *hits.begin();
+    }
+    if (hi - lo > 0x300u) return -1;
+    // Fallback for inlined entt::meta setter wrappers:
+    // ldrsb/ldrb wRt, [x0] followed within 1..4 insns by str/strb wRt, [xRn, #off].
     std::set<int> hits;
     for (auto pc = lo; pc + 4 < hi; pc += 4) {
         uint32_t const lw = word(img, pc);
         int            rt = -1;
         if (selectedSlot) {
-            // ldrsb wRt, [x1]
-            if ((lw & 0xFFFFFFE0u) == 0x39C00020u && (lw & 0x1Fu) < 31u) rt = int(lw & 0x1Fu);
+            // ldrsb wRt, [x0]
+            if ((lw & 0xFFFFFFE0u) == 0x39C00000u && (lw & 0x1Fu) < 31u) rt = int(lw & 0x1Fu);
         } else {
-            // ldrb wRt, [x1]
-            if (auto ld = decLdrbUimm(lw); ld && ld->rn == 1 && ld->off == 0 && ld->rt < 31) rt = ld->rt;
+            // ldrb wRt, [x0]
+            if (auto ld = decLdrbUimm(lw); ld && ld->rn == 0 && ld->off == 0 && ld->rt < 31) rt = ld->rt;
         }
         if (rt < 0) continue;
-        uint32_t const sw = word(img, pc + 4);
-        if (selectedSlot) {
-            // str wRt, [x0, #off]
-            if (auto st = decStrWUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
-        } else {
-            // strb wRt, [x0, #off]
-            if (auto st = decStrbUimm(sw); st && st->rn == 0 && st->rt == rt && st->off >= 0) hits.insert(st->off);
+        for (uintptr_t step = 1; step <= 4 && pc + step * 4 < hi; ++step) {
+            uintptr_t const spc = pc + step * 4;
+            uint32_t const  sw  = word(img, spc);
+            if (sw == kInsnRet || decBBl(sw, spc) || decBrBlr(sw)) break;
+            if (selectedSlot) {
+                if (auto st = decStrWUimm(sw); st && st->rt == rt && st->rn != 0 && st->rn < 31 && st->off >= 0) {
+                    hits.insert(st->off);
+                    break;
+                }
+            } else {
+                if (auto st = decStrbUimm(sw); st && st->rt == rt && st->rn != 0 && st->rn < 31 && st->off >= 0) {
+                    hits.insert(st->off);
+                    break;
+                }
+            }
         }
     }
     return hits.size() == 1 ? *hits.begin() : -1;
@@ -153,7 +188,7 @@ int resolveSetterPayloadOff(
     bool                selectedSlot
 ) {
     if (!ref) return -1;
-    uintptr_t limit = std::min(fnEnd, ref + 48u * 4u);
+    uintptr_t limit = std::min(fnEnd, ref + 96u * 4u);
     if (stopRef > ref && stopRef < limit) limit = stopRef;
     std::set<int>       matches;
     std::set<uintptr_t> visited;
@@ -176,15 +211,195 @@ int resolveSetterPayloadOff(
     return matches.size() == 1 ? *matches.begin() : -1;
 }
 
-void resolveMobEquipmentExtraOffsets(RuntimeImage const& img, Packet& p) {
+bool isSelfReg(int reg) { return reg == 0 || (reg >= 19 && reg <= 28); }
+
+bool writesGpr(uint32_t w, int reg) {
+    if (reg < 0 || reg >= 31) return false;
+    if (auto const m = decMovXReg(w); m && m->dst == reg) return true;
+    if (auto const m = decMovWReg(w); m && m->dst == reg) return true;
+    if (auto const m = decMovzW(w); m && m->rd == reg) return true;
+    if (auto const a = decAddXUimm(w); a && a->rd == reg) return true;
+    if (auto const s = decSubXUimm(w); s && s->rd == reg) return true;
+    if (auto const l = decLdrXUimm(w); l && l->rt == reg) return true;
+    if (auto const l = decLdrWUimm(w); l && l->rt == reg) return true;
+    if (auto const l = decLdrbUimm(w); l && l->rt == reg) return true;
+    if ((w & 0xFFC00000u) == 0x39C00000u && int(w & 0x1Fu) == reg) return true; // ldrsb Wt, [Xn, #uimm12]
+    return false;
+}
+
+int findWireByteOffNearRef(RuntimeImage const& img, uintptr_t fn, uintptr_t fnEnd, uintptr_t ref) {
+    if (!ref || ref < fn || ref >= fnEnd) return -1;
+    auto isStop = [](uint32_t w) {
+        return w == kInsnRet || arm64decode::isBl(w) || decBrBlr(w).has_value();
+    };
+    auto matchDir = [&](bool backward, bool requireW1) -> int {
+        std::set<int> hits;
+        for (int step = 1; step <= 8; ++step) {
+            uintptr_t const pc = backward ? (ref - uintptr_t(step * 4)) : (ref + uintptr_t(step * 4));
+            if (pc < fn || pc >= fnEnd) break;
+            uint32_t const w = word(img, pc);
+            if (isStop(w)) break;
+            if (auto const ld = decLdrbUimm(w); ld && isSelfReg(ld->rn) && ld->rt < 31 && ld->off >= 0) {
+                if (!requireW1 || ld->rt == 1) hits.insert(ld->off);
+                if (requireW1 && ld->rt == 1) break;
+            }
+        }
+        return hits.size() == 1 ? *hits.begin() : -1;
+    };
+    if (int off = matchDir(true, true); off >= 0) return off;
+    if (int off = matchDir(true, false); off >= 0) return off;
+    if (int off = matchDir(false, true); off >= 0) return off;
+    return matchDir(false, false);
+}
+
+void resolveLegacyMobEquipmentExtraOffsets(
+    RuntimeImage const& img,
+    AndroidGameAnchors& out,
+    std::vector<uintptr_t> const& mobEqSlots,
+    int wireSelOff,
+    int wireContOff
+) {
+    auto& p = out.packets;
+    if (wireSelOff <= p.mobEquipmentRuntimeIdOff || wireContOff <= p.mobEquipmentRuntimeIdOff
+        || wireSelOff == wireContOff) {
+        return;
+    }
+    if (out.packetReadImplSlot < 0 || size_t(out.packetReadImplSlot) >= mobEqSlots.size()) return;
+    uintptr_t const readFn = img.resolveVeneer(mobEqSlots[size_t(out.packetReadImplSlot)]);
+    auto [fn, fnEnd]       = img.funcBounds(readFn);
+    if (!fn || fnEnd <= fn) return;
+
+    auto isStop = [](uint32_t w) {
+        return w == kInsnRet || arm64decode::isBl(w) || decBrBlr(w).has_value();
+    };
+
+    std::set<int> selectedCandidates;
+    int           selfReg = -1;
+    for (uintptr_t pc = fn; pc < fnEnd; pc += 4) {
+        uint32_t const w = word(img, pc);
+        // ldrsb wRt, [xSelf, #wireSelOff]
+        if ((w & 0xFFC00000u) != 0x39C00000u) continue;
+        int const rt  = int(w & 0x1Fu);
+        int const rn  = int((w >> 5) & 0x1Fu);
+        int const off = int((w >> 10) & 0xFFFu);
+        if (rt >= 31 || !isSelfReg(rn) || off != wireSelOff) continue;
+        for (int step = 1; step <= 16; ++step) {
+            uintptr_t const spc = pc + uintptr_t(step * 4);
+            if (spc >= fnEnd) break;
+            uint32_t const sw = word(img, spc);
+            if (isStop(sw)) break;
+            if (auto const st = decStrWUimm(sw); st && st->rn == rn && st->rt == rt && st->off >= 0) {
+                selectedCandidates.insert(st->off);
+                selfReg = rn;
+                break;
+            }
+            if (auto const stp = decStpWSigned(sw); stp && stp->rn == rn && stp->off >= 0) {
+                if (stp->rt1 == rt) {
+                    selectedCandidates.insert(stp->off);
+                    selfReg = rn;
+                    break;
+                }
+                if (stp->rt2 == rt) {
+                    selectedCandidates.insert(stp->off + int(sizeof(int32_t)));
+                    selfReg = rn;
+                    break;
+                }
+            }
+            if (writesGpr(sw, rt) || writesGpr(sw, rn)) break;
+        }
+    }
+
+    std::set<int> containerCandidates;
+    auto          matchSelf = [&](int rn) { return selfReg >= 0 ? rn == selfReg : isSelfReg(rn); };
+    // Primary legacy pattern: `_read()` writes the decoded wire byte to both the shadow field and mContainerId.
+    for (uintptr_t pc = fn; pc < fnEnd; pc += 4) {
+        auto const st = decStrbUimm(word(img, pc));
+        if (!st || st->rt >= 31 || !matchSelf(st->rn) || st->off != wireContOff) continue;
+        for (int dir : {1, -1}) {
+            for (int step = 1; step <= 4; ++step) {
+                uintptr_t const spc = dir > 0 ? pc + uintptr_t(step * 4) : pc - uintptr_t(step * 4);
+                if (spc < fn || spc >= fnEnd) break;
+                uint32_t const sw = word(img, spc);
+                if (isStop(sw) || decBBl(sw, spc).has_value()) break;
+                if (auto const st2 = decStrbUimm(sw);
+                    st2 && st2->rn == st->rn && st2->rt == st->rt && st2->off >= 0 && st2->off != wireContOff) {
+                    containerCandidates.insert(st2->off);
+                }
+                if (writesGpr(sw, st->rt) || writesGpr(sw, st->rn)) break;
+            }
+        }
+    }
+    // Secondary legacy pattern: `ldrb wRt, [xSelf, #wireContOff]` copied to `strb wRt, [xSelf, #mContainerId]`.
+    if (containerCandidates.empty()) {
+        for (uintptr_t pc = fn; pc < fnEnd; pc += 4) {
+            auto const ld = decLdrbUimm(word(img, pc));
+            if (!ld || ld->rt >= 31 || !matchSelf(ld->rn) || ld->off != wireContOff) continue;
+            for (int step = 1; step <= 12; ++step) {
+                uintptr_t const spc = pc + uintptr_t(step * 4);
+                if (spc >= fnEnd) break;
+                uint32_t const sw = word(img, spc);
+                if (isStop(sw)) break;
+                if (auto const st = decStrbUimm(sw);
+                    st && st->rn == ld->rn && st->rt == ld->rt && st->off >= 0 && st->off != wireContOff) {
+                    containerCandidates.insert(st->off);
+                    break;
+                }
+                if (writesGpr(sw, ld->rt) || writesGpr(sw, ld->rn)) break;
+            }
+        }
+    }
+
+    int const selectedAbs  = selectedCandidates.size() == 1 ? *selectedCandidates.begin() : -1;
+    int const containerAbs = containerCandidates.size() == 1 ? *containerCandidates.begin() : -1;
+    if (selectedAbs <= p.mobEquipmentRuntimeIdOff || containerAbs <= p.mobEquipmentRuntimeIdOff) return;
+    if ((selectedAbs % int(sizeof(int32_t))) != 0 || selectedAbs == containerAbs) return;
+    p.mobEquipmentSelectedSlotOff = selectedAbs;
+    p.mobEquipmentContainerIdOff  = containerAbs;
+}
+
+void resolveMobEquipmentExtraOffsets(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& mobEqSlots
+) {
+    auto& p = out.packets;
     if (p.mobEquipmentRuntimeIdOff < 0) return;
     auto const exact = img.findRodataCstrExactBatch({"MobEquipmentPacketPayload", "Selected Slot", "Container ID"});
     auto const payloadIt = exact.find("MobEquipmentPacketPayload");
-    if (payloadIt == exact.end() || payloadIt->second.empty()) return;
     std::vector<uintptr_t> targets;
     for (auto const& [name, vas] : exact)
         for (auto va : vas) targets.push_back(va);
     auto refs = img.findAdrpAddXrefsBatch(targets);
+
+    auto uniqueRefInRange = [&](std::string_view key, uintptr_t fn, uintptr_t fnEnd) -> uintptr_t {
+        auto const it = exact.find(key);
+        if (it == exact.end()) return 0;
+        std::set<uintptr_t> hits;
+        for (auto va : it->second) {
+            for (auto pc : refs[va]) {
+                if (pc >= fn && pc < fnEnd) hits.insert(pc);
+            }
+        }
+        return hits.size() == 1 ? *hits.begin() : 0;
+    };
+
+    if (payloadIt == exact.end() || payloadIt->second.empty()) {
+        std::set<int> writeSlots{out.packetWriteSlot, out.packetWriteWithCtxSlot, out.packetWriteWithModeSlot};
+        for (int slot : writeSlots) {
+            if (slot < 0 || size_t(slot) >= mobEqSlots.size()) continue;
+            uintptr_t const writeFn = img.resolveVeneer(mobEqSlots[size_t(slot)]);
+            auto [fn, fnEnd]        = img.funcBounds(writeFn);
+            if (!fn || fnEnd <= fn) continue;
+            uintptr_t const selRef  = uniqueRefInRange("Selected Slot", fn, fnEnd);
+            uintptr_t const contRef = uniqueRefInRange("Container ID", fn, fnEnd);
+            if (!selRef || !contRef) continue;
+            int const wireSelOff  = findWireByteOffNearRef(img, fn, fnEnd, selRef);
+            int const wireContOff = findWireByteOffNearRef(img, fn, fnEnd, contRef);
+            resolveLegacyMobEquipmentExtraOffsets(img, out, mobEqSlots, wireSelOff, wireContOff);
+            if (p.mobEquipmentSelectedSlotOff >= 0 && p.mobEquipmentContainerIdOff >= 0) return;
+        }
+        return;
+    }
 
     std::set<uintptr_t> payloadFns;
     for (auto va : payloadIt->second) {
@@ -197,20 +412,8 @@ void resolveMobEquipmentExtraOffsets(RuntimeImage const& img, Packet& p) {
     if (payloadFns.size() != 1) return;
     auto [fn, fnEnd] = img.funcBounds(*payloadFns.begin());
 
-    auto uniqueRefInFn = [&](std::string_view key) -> uintptr_t {
-        auto const it = exact.find(key);
-        if (it == exact.end()) return 0;
-        std::set<uintptr_t> hits;
-        for (auto va : it->second) {
-            for (auto pc : refs[va]) {
-                if (pc >= fn && pc < fnEnd) hits.insert(pc);
-            }
-        }
-        return hits.size() == 1 ? *hits.begin() : 0;
-    };
-
-    uintptr_t const selectedRef  = uniqueRefInFn("Selected Slot");
-    uintptr_t const containerRef = uniqueRefInFn("Container ID");
+    uintptr_t const selectedRef  = uniqueRefInRange("Selected Slot", fn, fnEnd);
+    uintptr_t const containerRef = uniqueRefInRange("Container ID", fn, fnEnd);
     int const       selectedOff  = resolveSetterPayloadOff(img, fn, fnEnd, selectedRef, containerRef, true);
     int const       containerOff = resolveSetterPayloadOff(img, fn, fnEnd, containerRef, selectedRef, false);
     int const       selectedAbs  = selectedOff >= 0 ? p.mobEquipmentRuntimeIdOff + selectedOff : -1;
@@ -224,12 +427,14 @@ void resolveMobEquipmentExtraOffsets(RuntimeImage const& img, Packet& p) {
 void resolveRemapExtPacketAnchors(RuntimeImage const& img, AndroidGameAnchors& out) {
     std::vector<std::string_view> names;
     for (auto const& rule : remapExt::rules) names.push_back(rule.name);
-    auto          cache = img.findRodataCstrExactBatch(names);
-    std::set<int> slots{out.packetWriteSlot, out.packetWriteWithCtxSlot, out.packetWriteWithModeSlot};
+    auto                   cache = img.findRodataCstrExactBatch(names);
+    std::set<int>          slots{out.packetWriteSlot, out.packetWriteWithCtxSlot, out.packetWriteWithModeSlot};
+    std::vector<uintptr_t> mobEqSlots;
     for (auto const& rule : remapExt::rules) {
         auto tables = img.resolvePrimaryVtable(rule.name, &cache);
         if (tables.size() != 1) continue;
         auto const& entries = tables.front().slots;
+        if (rule.name == "18MobEquipmentPacket") mobEqSlots = entries;
         for (int slot : slots) {
             if (slot < 0 || size_t(slot) >= entries.size()) continue;
             auto              fn = img.resolveVeneer(entries[slot]);
@@ -241,5 +446,5 @@ void resolveRemapExtPacketAnchors(RuntimeImage const& img, AndroidGameAnchors& o
             break;
         }
     }
-    remapExt::resolveMobEquipmentExtraOffsets(img, out.packets);
+    remapExt::resolveMobEquipmentExtraOffsets(img, out, mobEqSlots);
 }

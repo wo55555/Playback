@@ -376,6 +376,31 @@ static void resolveIdlePauseFocusEcoAnchors(RuntimeImage const& img, AndroidGame
                 out.appPlatformGetFocusStateSlot = focusCands[0].slot;
                 out.appPlatformGetFocusStateVa   = focusCands[0].va;
                 out.appFocusStateFocusedVal      = focusCands[0].focusedVal;
+                auto const slotIdx               = static_cast<size_t>(out.appPlatformGetFocusStateSlot);
+                auto       resolveMatchingVtable = [&](std::string_view ztsName) -> uintptr_t {
+                    auto cands = img.resolvePrimaryVtable(ztsName, &ctx.exactCache, false);
+                    if (cands.empty()) {
+                        cands = img.resolvePrimaryVtable(ztsName, &ctx.exactCache, true);
+                    }
+                    std::vector<uintptr_t> matches;
+                    for (auto const& cand : cands) {
+                        if (cand.slots.size() <= slotIdx) continue;
+                        uintptr_t const slotFn = cand.slots[slotIdx];
+                        if (slotFn == out.appPlatformGetFocusStateVa
+                            || img.resolveVeneer(slotFn) == out.appPlatformGetFocusStateVa) {
+                            matches.push_back(cand.vtable);
+                        }
+                    }
+                    return (matches.size() == 1u) ? matches[0] : 0u;
+                };
+                out.vtableAppPlatform        = resolveMatchingVtable("11AppPlatform");
+                out.vtableAppPlatformAndroid = resolveMatchingVtable("19AppPlatform_android");
+                if (out.vtableAppPlatform == 0 && out.vtableAppPlatformAndroid == 0) {
+                    out.notes.push_back(
+                        "AppPlatform::getFocusState: neither primary vtable matched slot "
+                        + std::to_string(out.appPlatformGetFocusStateSlot)
+                    );
+                }
             } else {
                 out.notes.push_back(
                     "AppPlatform::getFocusState: expected 1 candidate, got " + std::to_string(focusCands.size())

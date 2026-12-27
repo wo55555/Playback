@@ -895,6 +895,8 @@ struct AndroidGameAnchors {
     int32_t   appPlatformGetFocusStateSlot = -1;
     uintptr_t appPlatformGetFocusStateVa   = 0;
     int32_t   appFocusStateFocusedVal      = -1;
+    uintptr_t vtableAppPlatform            = 0; // slot0 VA (primary vtable)
+    uintptr_t vtableAppPlatformAndroid     = 0; // slot0 VA (primary vtable)
     uintptr_t optionsSetEcoModeVa          = 0;
     uintptr_t optionsGetEcoModeVa          = 0;
     int32_t   optionsSetEcoModeSlot        = -1;
@@ -975,7 +977,7 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasIdleGuardAnchors() const noexcept {
         return oreUiRouterPushRouteVa != 0 && openPauseMenuVa != 0 && appPlatformGetFocusStateVa != 0
-            && appFocusStateFocusedVal >= 0;
+            && appFocusStateFocusedVal >= 0 && (vtableAppPlatform != 0 || vtableAppPlatformAndroid != 0);
     }
     [[nodiscard]] bool hasEcoModeAnchors() const noexcept {
         return ciGetOptionsSlot >= 0 && ciGetOptionsVa != 0 && optionsSetEcoModeVa != 0 && optionsGetEcoModeVa != 0

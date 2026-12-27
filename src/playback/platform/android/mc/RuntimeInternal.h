@@ -1194,6 +1194,7 @@ struct AndroidGameRuntime::HookOwner {
     static bool        isLocalPlayerActor(void* actor);
     static bool        playerIsScopingDetour(void* player);
     static bool        actorHasEffectDetour(void* actor, int effectId);
+    static void const* actorGetEffectDetour(void* actor, int effectId);
     static OverlayVec3 vanillaOffsetGetCameraPosDetour(void* actor, float alpha);
     static bool        actorIsOnFireDetour(void* actor);
     static bool        onHscShowSurvivalUi(void* controller);
@@ -1204,6 +1205,7 @@ struct AndroidGameRuntime::HookOwner {
 
     void*             origPlayerIsScoping{};
     void*             origActorHasEffect{};
+    void*             origActorGetEffect{};
     void*             origVanillaOffsetGetCameraPos{};
     void*             origActorIsOnFire{};
     void*             origItemInHandRendererOverlay{};
@@ -1217,6 +1219,7 @@ struct AndroidGameRuntime::HookOwner {
     std::atomic<bool> hudVignetteRendererRenderHooked{false};
     std::atomic<bool> playerIsScopingHooked{false};
     std::atomic<bool> actorHasEffectHooked{false};
+    std::atomic<bool> actorGetEffectHooked{false};
     std::atomic<bool> vanillaOffsetGetCameraPosHooked{false};
     std::atomic<bool> actorIsOnFireHooked{false};
     std::atomic<bool> itemInHandRendererOverlayHooked{false};
@@ -1249,14 +1252,20 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
     detail::HookHandle hscShowSurvivalUiHook, actorIsSpectatorHook;
     detail::HookHandle hudTouchControlsVisibleHook;
-    detail::HookHandle oreUiRouterPushRouteHook, openPauseMenuHook, appPlatformGetFocusStateHook;
+    struct VtableSlotPatch {
+        uintptr_t* slotAddr{};
+        uintptr_t  origVa{};
+        bool       patched{};
+    };
+    detail::HookHandle             oreUiRouterPushRouteHook, openPauseMenuHook;
+    std::array<VtableSlotPatch, 2> appPlatformGetFocusStatePatches{};
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
     detail::HookHandle togglePerspectiveHook, vanillaCameraApiTryGetPortalDataHook, hudVignetteRendererRenderHook;
-    detail::HookHandle playerIsScopingHook, actorHasEffectHook, vanillaOffsetGetCameraPosHook, actorIsOnFireHook,
-        itemInHandRendererOverlayHook;
+    detail::HookHandle playerIsScopingHook, actorHasEffectHook, actorGetEffectHook, vanillaOffsetGetCameraPosHook,
+        actorIsOnFireHook, itemInHandRendererOverlayHook;
     detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;

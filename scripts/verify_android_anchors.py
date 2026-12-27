@@ -106,6 +106,17 @@ ECO_MODE_FIELDS = {
     "optionsGetEcoModeSlot": ("slots", "optionsGetEcoModeSlot"),
     "optionIdEcoMode": ("top_pos_int", "optionIdEcoMode"),
 }
+# Verified runtime offsets, packet layout fields, and fallback/hook RVAs required on all versions.
+# Note: AnchorReport emits mobEquipment*Off at top level of summary.anchors (no anchors.packets table).
+REQUIRED_RUNTIME_FIELDS = {
+    "startGamePayloadOff": ("offsets", "startGamePayloadOff"),
+    "startGameBlockPropertiesOff": ("offsets", "startGameBlockPropertiesOff"),
+    "mobEquipmentSelectedSlotOff": ("top_nonneg_int", "mobEquipmentSelectedSlotOff"),
+    "mobEquipmentContainerIdOff": ("top_nonneg_int", "mobEquipmentContainerIdOff"),
+    "actorSetPosImplVa": ("rvas", "actorSetPosImpl"),
+    "actorGetEffectVa": ("rvas", "actorGetEffect"),
+    "lrpGetFovVa": ("rvas", "lrpGetFov"),
+}
 REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
 
 
@@ -237,6 +248,7 @@ def missing_new_anchors(data, missing, strict=False):
         **CUSTOM_BLOCK_VISUAL_FIELDS,
         **IDLE_GUARD_FIELDS,
         **ECO_MODE_FIELDS,
+        **REQUIRED_RUNTIME_FIELDS,
     }
     return _missing_fields(data, missing, required_map, strict)
 
