@@ -1154,8 +1154,16 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
             && spec.sourceUuid == mLocalSourceUuid) {
             localSourceName = mLocalSourceName;
         }
-        auto const&     start = mPassiveCache.startGameIdentity();
-        session.gameType = protocol::resolvePlayerGameType(session.gameType, start ? start->gameType : 0);
+        if (!protocol::isExplicitPlayerGameType(session.gameType)) {
+            protocol::StartGameEnvironmentValues env{};
+            if (protocol::parseStartGameEnvironment(mConfig.startGamePacket(), env)
+                && protocol::isExplicitPlayerGameType(env.worldDefaultGameType)) {
+                session.gameType = env.worldDefaultGameType;
+            } else {
+                auto const& start = mPassiveCache.startGameIdentity();
+                session.gameType = start ? protocol::resolvePlayerGameType(start->gameType) : 0;
+            }
+        }
     }
     CaptureError             error;
     SnapshotCaptureCallbacks cb;

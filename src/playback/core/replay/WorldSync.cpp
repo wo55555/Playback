@@ -283,14 +283,20 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
             mPackStatus = PackStatus::Skipped;
             auto active = mHost.system().activeResourcePacks();
             auto entries = mDeclaredPacks;
-            if (!game::isOk(active) || !resolveCachedPacks(entries, std::get<0>(active), mPackRoot)) return true;
+            if (!game::isOk(active)) return true;
+            bool const resolved = resolveCachedPacks(entries, std::get<0>(active), mPackRoot);
+            if (!resolved) {
+                if (mResourcePacksInfo.empty() || mResourcePackStack.empty()) return true;
+                // Keep local hits mounted while the launch driver probes the game's download cache.
+                std::erase_if(entries, [](auto const& pack) { return pack.path.empty(); });
+            }
             if (!entries.empty()) {
                 mPacksInUse = true;
                 auto result = mHost.system().mountResourcePacks(entries);
                 if (!game::isOk(result) || !std::get<0>(result).allMounted || !std::get<0>(result).failures.empty())
                     throw std::runtime_error("Could not mount cached server packs");
             }
-            mPackStatus = PackStatus::Loaded;
+            if (resolved) mPackStatus = PackStatus::Loaded;
             return true;
         }
         if (entry.status != playback::io::ZipEntryReadStatus::Ok)
@@ -492,16 +498,18 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         setPhase(Phase::Failed);
         return false;
     }
-    mLaunch.enableServerResourcePacks =
-        mLaunch.enableServerResourcePacks && serverResourcePackStatus() == PackStatus::Loaded;
-    game::LaunchConfigPayloads const payloads{
+    auto const packStatus = serverResourcePackStatus();
+    bool const probeCache = !path.empty() && packStatus == PackStatus::Skipped && !mResourcePacksInfo.empty()
+                         && !mResourcePackStack.empty();
+    mLaunch.enableServerResourcePacks = !path.empty() && (packStatus == PackStatus::Loaded || probeCache);
+    game::LaunchConfigPayloads payloads{
         .startGame                 = mConfig.startGamePacket(),
         .itemRegistry              = mConfig.itemRegistryPacket(),
         .resourcePacksInfo         = mResourcePacksInfo,
         .resourcePackStack         = mResourcePackStack,
         .enableServerResourcePacks = mLaunch.enableServerResourcePacks,
     };
-    bool const required = !payloads.itemRegistry.empty()
+    bool required = !payloads.itemRegistry.empty()
         || (payloads.enableServerResourcePacks
             && (!payloads.resourcePacksInfo.empty() || !payloads.resourcePackStack.empty()));
     if (!clearLaunchConfig(required)) {
@@ -511,16 +519,25 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         return reject(error, "failed to clear replay launch config");
     }
     mLaunchConfigRequired = required;
-    auto const configStatus = mHost.worldSession().prepareReplayLaunchConfig(payloads);
+    auto configStatus = mHost.worldSession().prepareReplayLaunchConfig(payloads);
+    if (auto const* failure = game::errorOf(configStatus);
+        probeCache && failure && failure->code == game::ErrorCode::Rejected && failure->primitive == "resourcePackCache") {
+        report(configStatus);
+        mLaunch.enableServerResourcePacks = payloads.enableServerResourcePacks = false;
+        mLaunchConfigRequired = required = !payloads.itemRegistry.empty();
+        configStatus = mHost.worldSession().prepareReplayLaunchConfig(payloads);
+    }
     if (auto const* failure = game::errorOf(configStatus);
         failure && (required || failure->code != game::ErrorCode::Unavailable)) {
         report(configStatus);
         clearLaunchConfig();
         mSessionFailed = true;
         releasePacks();
+        if (probeCache) mPackStatus = PackStatus::Failed;
         setPhase(Phase::Failed);
         return reject(error, failure->reason.empty() ? "replay launch config failed" : failure->reason);
     }
+    if (probeCache && payloads.enableServerResourcePacks) mPackStatus = PackStatus::Loaded;
     auto const result = mHost.worldSession().launchReplayWorld(mLaunch);
     if (auto const* failure = game::errorOf(result)) {
         report(result);
