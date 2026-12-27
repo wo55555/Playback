@@ -27,14 +27,14 @@
       "windows_impl": "src/playback/platform/windows/drivers/SystemDriver.cpp",
       "android_impl": "src/playback/platform/android/drivers/SystemDriver.cpp",
       "parity_status": "full_parity",
-      "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows. Full parity is required. Android resource_pack_loading is OPEN (Dev-P1-04): replay stages ResourcePacksInfo and ResourcePackStack but does not complete the server resource pack handshake."
+      "platform_notes": "Storage roots follow host conventions. Touch is primary on Android and secondary on Windows. Full parity is required. Android replay stages resource packs in replay_cache and completes the server resource pack handshake (Dev-P1-04)."
     },
     "view": {
       "cap_headers": ["src/playback/game/caps/CameraPresentationCap.h"],
       "windows_impl": "src/playback/platform/windows/drivers/ViewDriver.cpp",
       "android_impl": "src/playback/platform/android/drivers/ViewDriver.cpp",
       "parity_status": "full_parity",
-      "platform_notes": "Each host routes its own input events and restores presentation state when overrides end. Android weather parity is OPEN: tickRain overrides biome temperature but supplies no rainable biome fallback for dry biomes."
+      "platform_notes": "Each host routes its own input events and restores presentation state when overrides end. On Android, tickRain overrides biome temperature and uses BiomeRegistry to find a rainable fallback for dry biomes."
     },
     "world": {
       "cap_headers": [
@@ -59,7 +59,7 @@
         "src/playback/platform/android/drivers/WorldTerrainDriver.cpp"
       ],
       "parity_status": "full_parity",
-      "platform_notes": "Full parity is required; Android world parity is OPEN. Dev-P1-02: replay stages StartGame but does not register custom block definitions. Persistent updates lack getBlock/getExtraBlock for the target layer: missing NBT versions use a runtime version instead of the existing block's version (Par-P1-09), and identical writes are not skipped (Par-P2-02). Both hosts must enforce world guards and report snapshot failures."
+      "platform_notes": "Full parity is required. Android calls ServerLevel::getLevelId() directly. Persistent updates backfill missing NBT versions from the existing block at the target position and layer (Par-P1-09) and skip identical writes with ApplyBlockStatus::Idempotent (Par-P2-02). Android custom block definition registration remains OPEN (Dev-P1-02). hasDimensionManagerAnchors remains OPEN on Android 1.26.10 and 1.26.13. Both hosts must enforce world guards and report snapshot failures."
     }
   },
   "capabilities": {

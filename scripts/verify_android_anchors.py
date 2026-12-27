@@ -26,6 +26,17 @@ NEW_ANCHOR_REPORT_FIELDS = {
     "blockSourceGetLevelSlot": ("slots", "blockSourceGetLevel"),
     "blockSourceGetLevelVa": ("rvas", "blockSourceGetLevel"),
     "blockSourceLevelOff": ("offsets", "blockSourceLevelOff"),
+    "blockSourceGetBlockSlot": ("slots", "blockSourceGetBlock"),
+    "blockSourceGetBlockVa": ("rvas", "blockSourceGetBlock"),
+    "blockSourceGetExtraBlockSlot": ("slots", "blockSourceGetExtraBlock"),
+    "blockSourceGetExtraBlockVa": ("rvas", "blockSourceGetExtraBlock"),
+    "levelGetLevelIdSlot": ("slots", "levelGetLevelId"),
+    "levelGetLevelIdVa": ("rvas", "levelGetLevelId"),
+    "levelIdOff": ("offsets", "levelIdOff"),
+    "levelGetBiomeRegistrySlot": ("slots", "levelGetBiomeRegistry"),
+    "biomeRegistryLookupByIdVa": ("rvas", "biomeRegistryLookupById"),
+    "biomeRegistryVecOff": ("offsets", "biomeRegistryVecOff"),
+    "biomeRainOff": ("offsets", "biomeRainOff"),
 }
 
 
