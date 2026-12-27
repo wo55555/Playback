@@ -889,6 +889,18 @@ struct AndroidGameAnchors {
     uintptr_t ciSetViewportInfoVa    = 0;
     int32_t   ciViewportInfoOff      = -1;
 
+    // Idle route, pause menu, focus state and EcoMode anchors
+    uintptr_t oreUiRouterPushRouteVa       = 0;
+    uintptr_t openPauseMenuVa              = 0; // Captureless std::function::__func::__invoke: void(void* unused, void* clientInstance)
+    int32_t   appPlatformGetFocusStateSlot = -1;
+    uintptr_t appPlatformGetFocusStateVa   = 0;
+    int32_t   appFocusStateFocusedVal      = -1;
+    uintptr_t optionsSetEcoModeVa          = 0;
+    uintptr_t optionsGetEcoModeVa          = 0;
+    int32_t   optionsSetEcoModeSlot        = -1;
+    int32_t   optionsGetEcoModeSlot        = -1;
+    int32_t   optionIdEcoMode              = -1;
+
     AndroidPacketAnchors packets{};
 
     // Diagnostics
@@ -960,6 +972,14 @@ struct AndroidGameAnchors {
             && blockTypeComponentsOff >= 0 && blockComponentsOff >= 0 && bcsAllowModifyingOff >= 0
             && bcsAllowReplacementOff >= 0 && vtableBlockMatInstDesc != 0 && blockMatInstCtorVa != 0
             && blockTypeFinalizeVa != 0;
+    }
+    [[nodiscard]] bool hasIdleGuardAnchors() const noexcept {
+        return oreUiRouterPushRouteVa != 0 && openPauseMenuVa != 0 && appPlatformGetFocusStateVa != 0
+            && appFocusStateFocusedVal >= 0;
+    }
+    [[nodiscard]] bool hasEcoModeAnchors() const noexcept {
+        return ciGetOptionsSlot >= 0 && ciGetOptionsVa != 0 && optionsSetEcoModeVa != 0 && optionsGetEcoModeVa != 0
+            && optionIdEcoMode > 0;
     }
     [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
         return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;

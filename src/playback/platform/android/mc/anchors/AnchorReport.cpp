@@ -577,6 +577,8 @@ namespace {
     X(optIdHideHud)                                                                                                    \
     X(optionsGetHideHudSlot)                                                                                           \
     X(optionsSetHideHudSlot)                                                                                           \
+    X(appFocusStateFocusedVal)                                                                                         \
+    X(optionIdEcoMode)                                                                                                 \
     X(mscTickSlot)                                                                                                     \
     X(smscTickSlot)                                                                                                    \
     X(mscScreenModelOff)                                                                                               \
@@ -773,7 +775,12 @@ namespace {
     X(playerInvGetSelectedItemVa)                                                                                      \
     X(itemStackGetMaxUseDurationVa)                                                                                    \
     X(playerStartUsingItemVa)                                                                                          \
-    X(playerStopUsingItemVa)
+    X(playerStopUsingItemVa)                                                                                           \
+    X(oreUiRouterPushRouteVa)                                                                                          \
+    X(openPauseMenuVa)                                                                                                 \
+    X(appPlatformGetFocusStateVa)                                                                                      \
+    X(optionsSetEcoModeVa)                                                                                             \
+    X(optionsGetEcoModeVa)
 
 #define PLAYBACK_WORLD_SHORT_SLOTS(X)                                                                                  \
     X(networkChunkSourceGetExistingChunkSlot)                                                                          \
@@ -798,7 +805,10 @@ namespace {
     X(inventorySetItemSlot)                                                                                            \
     X(playerSetGameTypeSlot)                                                                                           \
     X(levelGetDefaultGameTypeSlot)                                                                                     \
-    X(ssfPlayAtSlot)
+    X(ssfPlayAtSlot)                                                                                                   \
+    X(appPlatformGetFocusStateSlot)                                                                                    \
+    X(optionsSetEcoModeSlot)                                                                                           \
+    X(optionsGetEcoModeSlot)
 
 #define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \
     X(dimensionChunkSourceOff)                                                                                         \
@@ -875,6 +885,8 @@ namespace {
     X(hasCustomBlockRegistrationAnchors)                                                                               \
     X(hasCustomBlockGeometryPreloadAnchors)                                                                            \
     X(hasCustomBlockVisualSynthesisAnchors)                                                                            \
+    X(hasIdleGuardAnchors)                                                                                             \
+    X(hasEcoModeAnchors)                                                                                               \
     X(hasDimensionProfileAnchors)                                                                                      \
     X(hasChunkSerializationAnchors)                                                                                    \
     X(hasDimensionManagerAnchors)                                                                                      \
@@ -1045,6 +1057,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"packGetResourceUsesStringView\": " << (packGetResourceUsesStringView ? "true" : "false") << ",\n";
     os << "  \"blockMatInstInitUsesCtx\": " << (blockMatInstInitUsesCtx ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
+    os << "  \"appFocusStateFocusedVal\": " << appFocusStateFocusedVal << ",\n";
+    os << "  \"optionIdEcoMode\": " << optionIdEcoMode << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
     os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
@@ -1603,6 +1617,8 @@ std::string AndroidGameAnchors::summaryString() const {
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
+    os << " appFocusStateFocusedVal=" << appFocusStateFocusedVal;
+    os << " optionIdEcoMode=" << optionIdEcoMode;
     os << " levelChunkSerializeBiomesIsClosure=" << (levelChunkSerializeBiomesIsClosure ? 1 : 0);
     os << " playerStartUsingItemHasSource=" << (playerStartUsingItemHasSource ? 1 : 0);
     os << " itemInUseTypeHash=0x" << std::hex << itemInUseTypeHash << std::dec;

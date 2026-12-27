@@ -92,6 +92,21 @@ CUSTOM_BLOCK_OPTIONAL_FIELDS = {
     "blockPaletteCacheCompDataVa": ("rvas", "blockPaletteCacheCompData"),
     "blockCacheCompDataVa": ("rvas", "blockCacheCompData"),
 }
+IDLE_GUARD_FIELDS = {
+    "oreUiRouterPushRouteVa": ("rvas", "oreUiRouterPushRoute"),
+    "openPauseMenuVa": ("rvas", "openPauseMenu"),
+    "appPlatformGetFocusStateSlot": ("slots", "appPlatformGetFocusStateSlot"),
+    "appPlatformGetFocusStateVa": ("rvas", "appPlatformGetFocusState"),
+    "appFocusStateFocusedVal": ("top_nonneg_int", "appFocusStateFocusedVal"),
+}
+ECO_MODE_FIELDS = {
+    "optionsSetEcoModeVa": ("rvas", "optionsSetEcoMode"),
+    "optionsGetEcoModeVa": ("rvas", "optionsGetEcoMode"),
+    "optionsSetEcoModeSlot": ("slots", "optionsSetEcoModeSlot"),
+    "optionsGetEcoModeSlot": ("slots", "optionsGetEcoModeSlot"),
+    "optionIdEcoMode": ("top_pos_int", "optionIdEcoMode"),
+}
+REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
 
 
 def version_key(name):
@@ -186,6 +201,10 @@ def find_exe():
 def _valid_anchor_value(section, value):
     if section == "top":
         return type(value) is bool
+    if section == "top_nonneg_int":
+        return type(value) is int and value >= 0
+    if section == "top_pos_int":
+        return type(value) is int and value > 0
     if section == "slots":
         return type(value) is int and value >= 0
     if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
@@ -198,12 +217,13 @@ def _missing_fields(data, missing, field_map, strict=False):
     anchors = data.get("anchors")
     if not isinstance(anchors, dict):
         anchors = {}
+    is_top = lambda s: s in ("top", "top_nonneg_int", "top_pos_int")
     if strict or any(
-        (key in anchors if section == "top" else isinstance(anchors.get(section), dict) and key in anchors[section])
+        (key in anchors if is_top(section) else isinstance(anchors.get(section), dict) and key in anchors[section])
         for section, key in field_map.values()
     ):
         for field, (section, key) in field_map.items():
-            table = anchors if section == "top" else anchors.get(section)
+            table = anchors if is_top(section) else anchors.get(section)
             if not isinstance(table, dict) or not _valid_anchor_value(section, table.get(key)):
                 bad.add(field)
     return sorted(bad)
@@ -215,6 +235,8 @@ def missing_new_anchors(data, missing, strict=False):
         **CUSTOM_BLOCK_CORE_FIELDS,
         **CUSTOM_BLOCK_GEOM_FIELDS,
         **CUSTOM_BLOCK_VISUAL_FIELDS,
+        **IDLE_GUARD_FIELDS,
+        **ECO_MODE_FIELDS,
     }
     return _missing_fields(data, missing, required_map, strict)
 
@@ -235,8 +257,8 @@ def evaluate(data, version, policy, strict=False):
     false = {key for key, value in preds.items() if not value} | {key for key in LAYOUTS if not data.get(key)}
     if false != names(data["falsePredicates"]):
         failures.append("falsePredicates disagrees with predicates")
-    allowed = {key for key, start in boundaries.items() if version < start} - required
-    needed = required | {key for key, start in boundaries.items() if version >= start}
+    allowed = {key for key, start in boundaries.items() if version < start} - required - REQUIRED_NEW_PREDICATES
+    needed = required | REQUIRED_NEW_PREDICATES | {key for key, start in boundaries.items() if version >= start}
     bad = (false - allowed) | {key for key in needed if (data if key in LAYOUTS else preds).get(key) is not True}
     if bad:
         failures.append("false or missing: " + ", ".join(sorted(bad)))
