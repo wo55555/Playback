@@ -676,18 +676,7 @@ std::set<uintptr_t> registrationCallbacks(ResolveContext const& ctx, std::vector
     return callbacks;
 }
 
-uintptr_t nextDirectCall(RuntimeImage const& img, uintptr_t pc, size_t window) {
-    auto const [size, p, n] = img.getFuncInsns(pc, window + 1);
-    for (size_t i = 1; i < n && p[i] != kInsnRet && !decBrBlr(p[i]); ++i) {
-        auto const b = decBBl(p[i], pc + 4 * i);
-        if (!b) continue;
-        auto const fn = img.resolveVeneer(b->target);
-        return b->isBl && img.isText(fn) && !img.isPltStub(fn) ? fn : 0;
-    }
-    return 0;
-}
-
-void resolveStartGame(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
+void resolveStartGame(ResolveContext& ctx) {
     auto const& img   = ctx.img;
     auto&       out   = ctx.out;
     auto const& slots = ctx.getSlots("StartGamePacket");
@@ -715,77 +704,44 @@ void resolveStartGame(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
             }
         }
     }
-    auto const fn =
-        out.cnhHandleStartGameVa ? out.cnhHandleStartGameVa : resolvePacketDispatchSlot(ctx, "StartGamePacket").second;
-    auto const [size, p, n]                                         = img.getFuncInsns(fn, 0x8000);
-    auto const&                                          levelSlots = ctx.getSlots("Level");
-    std::set<std::tuple<uintptr_t, int, int, uintptr_t>> chainMatches;
-    for (size_t i = 0; i < n; ++i) {
-        if (!arm64decode::blrReg(p[i])) continue;
-        int const slot = virtualSlot(p, i);
-        if (slot <= 0 || static_cast<size_t>(slot) >= levelSlots.size()) continue;
-        auto const [leaf, count] = img.getInsns(img.resolveVeneer(levelSlots[slot]), 2);
-        auto const defOff        = arm64decode::timeManagerLoad(leaf, count);
-        if (!defOff || *defOff < 0x20 || *defOff > 0x280) continue;
-        for (size_t j = i + 1; j < n && j <= i + 6; ++j) {
-            if (p[j] == kInsnRet || decBrBlr(p[j]) || decBBl(p[j], fn + j * 4)) break;
-            auto const add = decAddXUimm(p[j]);
-            if (!add || add->rd != 1 || add->rn == 31 || add->imm < 0x400 || add->imm > 0x800) continue;
-            auto const target = nextDirectCall(img, fn + j * 4, std::min<size_t>(4, n - j - 1));
-            if (target && img.funcSize(target) >= 0x80)
-                chainMatches.emplace(levelSlots[slot], *defOff, add->imm, target);
+    // Pair the Level block-definitions getter (`ldr x0,[x0,#mBD]; ret`) with the
+    // digest thunk (`ldr x0,[x0,#mBD]; add x1,x1,#pktOff; b bdg_digest`).
+    auto const& levelSlots = ctx.getSlots("Level");
+    std::map<int32_t, std::vector<uintptr_t>> getters;
+    std::vector<std::tuple<int32_t, int32_t, uintptr_t>> digests;
+    for (auto rawSlot : levelSlots) {
+        auto const slotFn = img.resolveVeneer(rawSlot);
+        if (!ctx.concreteEntry(slotFn)) continue;
+        auto const [bytes, code, count] = img.getFuncInsns(slotFn, 3);
+        if (bytes == 8 && count == 2) {
+            if (auto const defOff = arm64decode::timeManagerLoad(code, count)) {
+                getters[*defOff].push_back(slotFn);
+            }
+            continue;
         }
+        if (bytes != 12 || count != 3) continue;
+        auto const ld  = decLdrXUimm(code[0]);
+        auto const add = decAddXUimm(code[1]);
+        auto const br  = decBBl(code[2], slotFn + 8);
+        if (!ld || ld->rt != 0 || ld->rn != 0 || !add || add->rd != 1 || add->rn != 1 || !br || br->isBl) continue;
+        auto const target = img.resolveVeneer(br->target);
+        if (!ctx.concreteEntry(target)) continue;
+        digests.emplace_back(ld->off, add->imm, target);
     }
-    if (chainMatches.size() == 1) {
+    std::set<std::tuple<uintptr_t, int32_t, int32_t, uintptr_t>> matches;
+    for (auto const& [defOff, pktOff, target] : digests) {
+        auto const it = getters.find(defOff);
+        if (it == getters.end()) continue;
+        for (auto const getterFn : it->second) matches.emplace(getterFn, defOff, pktOff, target);
+    }
+    if (matches.size() == 1) {
         std::tie(
             out.levelGetBlockDefinitionsVa,
             out.levelBlockDefinitionsOff,
             out.startGameBlockPropertiesOff,
             out.digestServerBlockPropertiesVa
-        ) = *chainMatches.begin();
-        return;
+        ) = *matches.begin();
     }
-
-    std::set<int> offsets;
-    for (auto callback : registrationCallbacks(ctx, refs)) {
-        auto const [bytes, code, count] = img.getFuncInsns(callback, 32);
-        for (size_t i = 0; i < count && code[i] != kInsnRet; ++i) {
-            auto const ld  = decLdrXUimm(code[i]);
-            auto const add = decAddXUimm(code[i]);
-            int const  off = ld && ld->rn != 31 ? ld->off : add && add->rn != 31 ? add->imm : -1;
-            if (off >= 0x400 && off <= 0x800) offsets.insert(off);
-        }
-    }
-    if (offsets.size() == 1) out.startGameBlockPropertiesOff = *offsets.begin();
-
-    std::set<std::pair<uintptr_t, int>> getters;
-    std::set<std::pair<int, uintptr_t>> digests;
-    for (size_t i = 0; i < n; ++i) {
-        auto const pc = fn + i * 4;
-        if (auto add = decAddXUimm(p[i]); add && add->rd == 1 && add->rn != 31) {
-            for (int off : offsets) {
-                if (add->imm != off && (out.startGamePayloadOff < 0 || add->imm != off + out.startGamePayloadOff))
-                    continue;
-                if (auto target = nextDirectCall(img, pc, 12)) digests.emplace(off, target);
-            }
-        }
-        if (arm64decode::blrReg(p[i])) {
-            int const slot = virtualSlot(p, i);
-            if (slot < 0 || (slot != out.ciGetLevelSlot && slot != out.ciGetLevelConstSlot)) continue;
-        } else {
-            auto const call = decBBl(p[i], pc);
-            if (!call || !call->isBl) continue;
-            auto const target = img.resolveVeneer(call->target);
-            if (target != out.ciGetLevelVa && target != out.ciGetLevelConstVa) continue;
-        }
-        auto const getter        = nextDirectCall(img, pc, 12);
-        auto const [leaf, count] = img.getInsns(getter, 2);
-        if (auto off = arm64decode::timeManagerLoad(leaf, count); off && *off >= 0x20 && *off <= 0x80)
-            getters.emplace(getter, *off);
-    }
-    if (getters.size() == 1) std::tie(out.levelGetBlockDefinitionsVa, out.levelBlockDefinitionsOff) = *getters.begin();
-    if (digests.size() == 1)
-        std::tie(out.startGameBlockPropertiesOff, out.digestServerBlockPropertiesVa) = *digests.begin();
 }
 
 // Track addresses derived from an incoming argument. A load through the address
@@ -2535,7 +2491,7 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
         for (auto va : cache[key]) pcs.insert(pcs.end(), xrefs[va].begin(), xrefs[va].end());
         return pcs;
     };
-    resolveStartGame(ctx, refs("Block Properties"));
+    resolveStartGame(ctx);
     resolveItemRegistry(ctx, xrefs[item == ctx.vtables.end() ? 0 : item->second.vtable]);
     resolveDimensionData(ctx, refs("minecraft:overworld"));
     auto const ocean = refs("minecraft:ocean");
