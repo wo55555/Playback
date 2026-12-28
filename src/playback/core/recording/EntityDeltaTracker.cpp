@@ -1,8 +1,8 @@
 #include "playback/core/recording/EntityDeltaTracker.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include <algorithm>
 #include <cmath>

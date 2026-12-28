@@ -1,7 +1,7 @@
 #include "playback/core/replay/ReplayPacketPolicy.h"
 
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 
 #include <algorithm>

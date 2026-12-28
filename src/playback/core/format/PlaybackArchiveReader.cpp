@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <cstddef>

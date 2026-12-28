@@ -2,8 +2,8 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include <algorithm>
 #include <bit>

@@ -5,7 +5,7 @@
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/game/System.h"
 #include "playback/utils/Log.h"

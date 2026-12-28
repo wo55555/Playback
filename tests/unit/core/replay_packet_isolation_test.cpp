@@ -1,4 +1,5 @@
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 
 #include "testing/test_framework.h"
 

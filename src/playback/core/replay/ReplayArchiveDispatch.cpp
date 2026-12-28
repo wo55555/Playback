@@ -3,7 +3,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayDimensionState.h"

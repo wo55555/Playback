@@ -1,6 +1,6 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 

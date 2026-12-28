@@ -3,7 +3,7 @@
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 
 #include "playback/core/replay/BlockOverridePolicy.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/abi/Structs.h"
 #include "playback/platform/android/drivers/WorldInternal.h"

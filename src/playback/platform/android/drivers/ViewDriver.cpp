@@ -1,6 +1,6 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
@@ -170,9 +170,19 @@ bool retainSkin(void* player, Anchors const& a, ScopedMcSharedPtr& saved) {
     return true;
 }
 
+int readClientSubId(void const* player, Anchors const& a) noexcept {
+    if (!isSanePtr(player) || a.playerClientSubIdOff < 0) return 0;
+    uint8_t    value = 0;
+    auto const base  = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    if (!isSaneAddr(base)
+        || !readProcessMemory(base + static_cast<size_t>(a.playerClientSubIdOff), sizeof(value), &value))
+        return 0;
+    return static_cast<int>(value);
+}
+
 void applySkin(void* player, Anchors const& a, ScopedMcSharedPtr const& skin) {
     using Update = void (*)(void*, Runtime::RawSharedPtr const&, int);
-    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, 0); // primary Android client
+    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, readClientSubId(player, a));
 }
 
 struct InventoryView {

@@ -1,6 +1,6 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"

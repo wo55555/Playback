@@ -1,4 +1,4 @@
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 
 #include <uuid.h>
 

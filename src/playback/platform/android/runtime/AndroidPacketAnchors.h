@@ -214,6 +214,7 @@ struct AndroidPacketAnchors {
     int32_t playerSkinRefOff                 = -1;
     // Relative to the referenced SerializedSkinImpl.
     int32_t serializedSkinTrustedOff     = -1;
+    int32_t serializedSkinPersonaOff     = -1;
     int32_t serializedSkinPrimaryUserOff = -1;
 
     bool    setScoreIsVariantLayout  = false;
@@ -265,6 +266,7 @@ struct AndroidPacketAnchors {
     [[nodiscard]] bool hasPlayerSkinPacketLayout() const noexcept {
         return allResolved(playerSkinUuidOff, playerSkinRefOff, serializedSkinTrustedOff, serializedSkinPrimaryUserOff);
     }
+    [[nodiscard]] bool hasPlayerSkinPersonaLayout() const noexcept { return serializedSkinPersonaOff >= 0; }
     [[nodiscard]] bool hasSetScorePacketLayout() const noexcept {
         if (!allResolved(setScoreEntriesVecOff, setScorePlayerIdOff, setScoreEntityIdOff) || setScoreEntryStride < 8
             || std::max(setScorePlayerIdOff, setScoreEntityIdOff) > setScoreEntryStride - 8)

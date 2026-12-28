@@ -7,7 +7,7 @@
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ObserverStateLease.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"

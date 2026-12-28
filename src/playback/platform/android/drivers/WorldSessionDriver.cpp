@@ -1,5 +1,5 @@
 #include "playback/core/protocol/WorldConfiguration.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldSync.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
 

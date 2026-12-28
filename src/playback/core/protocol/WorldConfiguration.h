@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 
 #include <cstdint>
 #include <filesystem>

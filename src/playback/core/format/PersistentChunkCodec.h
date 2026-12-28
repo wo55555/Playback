@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <array>
 #include <cstddef>

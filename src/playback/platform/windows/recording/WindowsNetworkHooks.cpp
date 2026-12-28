@@ -1,16 +1,15 @@
 #include "WindowsChunkMutationBarrier.h"
 #include "WindowsRecordingHooksInternal.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/windows/drivers/WorldInternal.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/Context.h"
-// Include after SdkCompat.h/Context.h so playback::game::Packet does not shadow ::Packet in PacketReadHooksCallbacks.
-#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/windows/runtime/VtablePatch.h"
 #include "playback/utils/Log.h"
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <array>
 #include <cstddef>

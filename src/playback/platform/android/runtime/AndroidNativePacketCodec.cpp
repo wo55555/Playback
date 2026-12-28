@@ -2,8 +2,8 @@
 
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #include "playback/utils/Log.h"

@@ -1,6 +1,6 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <format>

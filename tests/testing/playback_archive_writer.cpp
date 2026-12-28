@@ -1,7 +1,7 @@
 #include "testing/playback_archive_writer.h"
 
 #include "playback/core/format/ChunkCacheCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/io/ArchiveEntryWriter.h"
 #include "playback/io/ZipArchive.h"

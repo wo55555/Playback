@@ -2,9 +2,9 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketModels.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidPacketAnchors.h"
 #include "testing/test_framework.h"
 

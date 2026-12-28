@@ -57,6 +57,83 @@ void skinAccessors(RuntimeImage const& img, AndroidPacketAnchors& p) {
     }
 }
 
+std::optional<uintptr_t> decAdrX8X9(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0x9F000000u) != 0x10000000u) return std::nullopt;
+    uint32_t const rd = w & 0x1Fu;
+    if (rd != 8u && rd != 9u) return std::nullopt;
+    int64_t const disp = signExt((((w >> 5) & 0x7FFFFu) << 2) | ((w >> 29) & 3u), 21);
+    return static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp);
+}
+
+int matchSkinBoolSetter(RuntimeImage const& img, uintptr_t setter) {
+    if (!setter || !img.isText(setter) || (setter & 3u) != 0) return -1;
+    auto [ins, n] = img.getInsns(setter, 3);
+    if (!ins || n < 3) return -1;
+    auto ld = decLdrXUimm(ins[0]);
+    auto st = decStrbUimm(ins[1]);
+    if (!ld || ld->rt != 8 || ld->rn != 0 || ld->off != 0) return -1;
+    if (!st || st->rt != 1 || st->rn != 8 || st->off < 0) return -1;
+    if (ins[2] != kInsnRet) return -1;
+    return st->off;
+}
+
+// Anchored on the unique Cereal "IsPersona" binding xref across all supported Android versions.
+void skinPersona(RuntimeImage const& img, std::vector<uintptr_t> const& personaRefs, AndroidPacketAnchors& p) {
+    if (personaRefs.size() != 1) return;
+    if (p.serializedSkinTrustedOff < 0 && p.serializedSkinPrimaryUserOff < 0) return;
+    auto isValidPersonaOff = [&](int off) -> bool {
+        return off >= 0 && (p.serializedSkinTrustedOff < 0 || off == p.serializedSkinTrustedOff + 2)
+            && (p.serializedSkinPrimaryUserOff < 0 || off == p.serializedSkinPrimaryUserOff - 2);
+    };
+    auto scanWindow = [&](uintptr_t start) -> int {
+        auto const      hi  = img.funcBounds(start).second;
+        uintptr_t const end = (hi > start) ? std::min(hi, start + size_t(90) * 4) : start + size_t(90) * 4;
+        for (uintptr_t pc = start; pc < end && img.isText(pc); pc += 4) {
+            auto cb = decAdrX8X9(word(img, pc), pc);
+            if (!cb || !img.isText(*cb) || (*cb & 3u) != 0) continue;
+            // Form C/D (1.26.50-66): at cb - 8, ldrb w1, [x1]; b setter; setter: ldr x8, [x0]; strb w1, [x8, #off]; ret.
+            if (*cb >= img.textRange.start + 8 && img.isText(*cb - 8)) {
+                auto [pre, pn] = img.getInsns(*cb - 8, 2);
+                if (pre && pn >= 2) {
+                    auto ld = decLdrbUimm(pre[0]);
+                    auto br = decBBl(pre[1], *cb - 4);
+                    if (ld && ld->rt == 1 && ld->rn == 1 && ld->off == 0 && br && !br->isBl) {
+                        if (int off = matchSkinBoolSetter(img, img.resolveCallTarget(br->target));
+                            isValidPersonaOff(off))
+                            return off;
+                    }
+                }
+            }
+            // Form A/B (1.26.10-45): callback function bounds have size 0x1dc; scan [fn + 0x140, end).
+            auto [cbLo, cbHi] = img.funcBounds(*cb);
+            if (cbLo == *cb && cbHi > cbLo && (cbHi - cbLo) == 0x1dc) {
+                for (uintptr_t fnPc = cbLo + 0x140; fnPc < cbHi; fnPc += 4) {
+                    if (auto callee = call(img, fnPc)) {
+                        if (int off = matchSkinBoolSetter(img, callee); isValidPersonaOff(off)) return off;
+                    }
+                    if (auto st = decStrbUimm(word(img, fnPc));
+                        st && st->rn != 31 && st->off > 0 && isValidPersonaOff(st->off))
+                        return st->off;
+                }
+            }
+        }
+        return -1;
+    };
+    uintptr_t const ref    = personaRefs.front();
+    auto const      refEnd = img.funcBounds(ref).second;
+    // Form D (1.26.60-66): bl to an outlined binder within 6 insns after xref.
+    uintptr_t const blEnd  = (refEnd > ref) ? std::min(refEnd, ref + size_t(8) * 4) : ref + size_t(8) * 4;
+    for (uintptr_t pc = ref + 4; pc < blEnd && img.isText(pc); pc += 4) {
+        if (auto helper = call(img, pc); helper && img.isText(helper)) {
+            if (int off = scanWindow(helper); off >= 0) {
+                p.serializedSkinPersonaOff = off;
+                return;
+            }
+        }
+    }
+    if (int off = scanWindow(ref); off >= 0) p.serializedSkinPersonaOff = off;
+}
+
 void scoreVector(RuntimeImage const& img, uintptr_t dtor, AndroidPacketAnchors& p) {
     auto reads = fields(img, dtor, 0), raw = fields(img, dtor);
     for (auto end : reads) {
@@ -106,7 +183,9 @@ void resolveRemapCorePacketAnchors(RuntimeImage const& img, AndroidGameAnchors& 
         "14SetScorePacket",
         "27SetScoreboardIdentityPacket"
     };
-    auto                   cache = img.findRodataCstrExactBatch(names);
+    auto exactQueries = names;
+    exactQueries.push_back("IsPersona");
+    auto                   cache = img.findRodataCstrExactBatch(exactQueries);
     std::array<int, Count> base;
     base.fill(-1);
     for (int i = 0; i < Count; ++i) {
@@ -188,11 +267,18 @@ void resolveRemapCorePacketAnchors(RuntimeImage const& img, AndroidGameAnchors& 
     std::vector<uintptr_t> targets;
     for (auto const& entry : strings)
         for (auto va : entry.second) targets.push_back(va);
+    if (auto it = cache.find("IsPersona"); it != cache.end())
+        for (auto va : it->second) targets.push_back(va);
     auto                                                         refs = img.findAdrpAddXrefsBatch(targets);
     std::unordered_map<std::string_view, std::vector<uintptr_t>> byName;
     for (auto const& [name, vas] : strings)
         for (auto va : vas)
             for (auto pc : refs[va]) byName[name].push_back(pc);
+    std::vector<uintptr_t> personaRefs;
+    if (auto it = cache.find("IsPersona"); it != cache.end())
+        for (auto va : it->second)
+            if (auto rit = refs.find(va); rit != refs.end())
+                for (auto pc : rit->second) personaRefs.push_back(pc);
     auto related = [&](uintptr_t pc, std::string_view key) -> uintptr_t {
         auto [lo, hi] = img.funcBounds(pc);
         for (auto ref : byName[key])
@@ -304,6 +390,7 @@ void resolveRemapCorePacketAnchors(RuntimeImage const& img, AndroidGameAnchors& 
             int off = nearest(fields(img, img.funcBounds(ref).first, 0), ref, "bn");
             if (off > 0) p.serializedSkinPrimaryUserOff = off;
         }
+    skinPersona(img, personaRefs, p);
 
     if (!p.setScoreIsVariantLayout) {
         for (auto ref : byName["Identity Definition Type"]) {

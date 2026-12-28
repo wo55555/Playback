@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketModels.h"
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 

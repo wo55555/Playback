@@ -292,6 +292,7 @@ struct AndroidGameAnchors {
     // Observer skin and HUD mirroring
     uintptr_t playerGetSkinVa             = 0;
     int32_t   playerSkinOff               = -1;
+    int32_t   playerClientSubIdOff        = -1;
     uintptr_t playerUpdateSkinVa          = 0;
     uintptr_t playerGetSuppliesVa         = 0;
     int32_t   playerSuppliesOff           = -1;
@@ -392,6 +393,7 @@ struct AndroidGameAnchors {
     uintptr_t actorSetPosVa         = 0;
     uintptr_t actorSetPosImplVa     = 0;
     uintptr_t actorSetRotVa         = 0;
+    uintptr_t actorSetNameTagVa     = 0;
     uintptr_t actorGetPosPrevVa     = 0;
     uintptr_t actorGetPosDeltaVa    = 0;
 

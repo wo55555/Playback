@@ -26,7 +26,7 @@
 #include "playback/CompatApi.h"
 #include "playback/core/format/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"

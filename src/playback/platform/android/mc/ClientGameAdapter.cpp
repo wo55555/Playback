@@ -4,7 +4,7 @@
 #include "playback/configuration/ConfigStore.h"
 #include "playback/core/events/GameBus.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"

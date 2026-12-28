@@ -1,6 +1,6 @@
 #include "playback/platform/android/mc/anchors/ResolveInternal.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 
 #include <algorithm>

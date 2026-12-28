@@ -2,7 +2,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/ui/HostUi.h"
 

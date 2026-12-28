@@ -762,6 +762,7 @@ namespace {
     X(inGamePlayScreenShouldRenderItemInHandVa)                                                                        \
     X(inGamePlayScreenRenderItemInHandVa)                                                                              \
     X(itemInHandRendererRenderVa)                                                                                      \
+    X(actorSetNameTagVa)                                                                                               \
     X(playerGetSkinVa)                                                                                                 \
     X(playerUpdateSkinVa)                                                                                              \
     X(playerGetSuppliesVa)                                                                                             \
@@ -861,6 +862,7 @@ namespace {
     X(screenContextFrameAlphaOff)                                                                                      \
     X(screenContextFrameAlphaIdxOff)                                                                                   \
     X(playerSkinOff)                                                                                                   \
+    X(playerClientSubIdOff)                                                                                            \
     X(playerSuppliesOff)                                                                                               \
     X(playerInventorySelectedOff)                                                                                      \
     X(playerInventoryContainerOff)                                                                                     \

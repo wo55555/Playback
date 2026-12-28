@@ -3,7 +3,7 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/replay/BlockOverridePolicy.h"

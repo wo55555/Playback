@@ -6,7 +6,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/game/System.h"

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/model/BlockOverride.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <charconv>

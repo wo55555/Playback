@@ -2,8 +2,9 @@
 
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/utils/Log.h"
 

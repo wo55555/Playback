@@ -10,7 +10,7 @@
 #include "mc/world/level/storage/GameRules.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldSync.h"
 #include "playback/utils/PathUtf8.h"
 #include "mc/network/MinecraftPackets.h"

@@ -3,7 +3,7 @@
 #include "testing/replay_tick_driver.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"

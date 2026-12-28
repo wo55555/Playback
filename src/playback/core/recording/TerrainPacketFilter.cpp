@@ -1,6 +1,6 @@
 #include "playback/core/recording/TerrainPacketFilter.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <utility>
 #include <vector>

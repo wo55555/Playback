@@ -1,7 +1,7 @@
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
 
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <string>
 #include <utility>

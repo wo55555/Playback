@@ -12,7 +12,8 @@
 #include "mc-external/IOptionRegistry.h"
 #endif
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/utils/AbiCompat.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/sym/GameSymbols.h"

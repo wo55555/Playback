@@ -2,7 +2,7 @@
 
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayReloadState.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/System.h"

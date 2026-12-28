@@ -3,7 +3,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/format/ActionRegistry.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingNaming.h"

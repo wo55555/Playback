@@ -1,7 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/core/ui/InterruptionPolicy.h"

@@ -1,7 +1,7 @@
 #include "playback/core/recording/SnapshotStepper.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <chrono>

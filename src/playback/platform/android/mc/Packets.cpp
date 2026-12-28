@@ -6,16 +6,16 @@
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayCommandDispatcher.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/utils/Utf8Truncate.h"
 #include "playback/game/caps/PacketBridgeCap.h"
@@ -168,7 +168,40 @@ auto&                 skinCache = *new SkinCache;
 auto&                 nameCache = *new NameCache;
 // Incremented on every cache reset so in-flight dispatches cannot commit stale entries into a new session.
 std::atomic<uint64_t> cacheGeneration{0};
-thread_local bool     gRestoringReplayNametag = false;
+
+bool readActorMemory(uintptr_t address, size_t bytes, void* out) noexcept {
+    address = mc::stripTag(address);
+    return isSanePtr(reinterpret_cast<void const*>(address)) && readProcessMemory(address, bytes, out);
+}
+
+int readReplayClientSubId(AndroidGameRuntime const& rt, void const* player) noexcept {
+    auto const& a = rt.anchors();
+    if (!isSanePtr(player) || a.playerClientSubIdOff < 0) return 0;
+    uint8_t    value = 0;
+    auto const base  = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    if (!readActorMemory(base + static_cast<size_t>(a.playerClientSubIdOff), sizeof(value), &value)) return 0;
+    return static_cast<int>(value);
+}
+
+// Player + playerSkinOff holds a pointer to SerializedSkinRef (shared_ptr<SerializedSkinImpl> at +0x00).
+// Fail closed (return true) when anchors are missing or any read fails so unknown skins are protected.
+bool isLivePersonaPlayer(AndroidGameRuntime const& rt, void const* player) noexcept {
+    auto const& a = rt.anchors();
+    if (!isSanePtr(player) || a.playerSkinOff < 0 || !a.packets.hasPlayerSkinPersonaLayout()) return true;
+    auto const base = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    uintptr_t  ref  = 0;
+    if (!readActorMemory(base + static_cast<size_t>(a.playerSkinOff), sizeof(ref), &ref)) return true;
+    ref = mc::stripTag(ref);
+    if (!isSaneAddr(ref)) return true;
+    uintptr_t impl = 0;
+    if (!readActorMemory(ref, sizeof(impl), &impl)) return true;
+    impl = mc::stripTag(impl);
+    if (!isSaneAddr(impl)) return true;
+    uint8_t flag = 0;
+    if (!readActorMemory(impl + static_cast<size_t>(a.packets.serializedSkinPersonaOff), sizeof(flag), &flag))
+        return true;
+    return flag != 0;
+}
 
 bool cacheStillCurrent(AndroidGameRuntime const& rt, uint64_t expectedGen, uint64_t expectedSession) noexcept {
     if (cacheGeneration.load(std::memory_order_acquire) != expectedGen) return false;
@@ -321,10 +354,12 @@ std::optional<PlayerUuid> replayPlayerUuid(void* player, AndroidGameAnchors cons
     return playerUuid(player, a);
 }
 
-void applyReplaySkin(void* player, ScopedMcSharedPtr const& skin, AndroidGameAnchors const& a) {
+void applyReplaySkin(
+    AndroidGameRuntime const& rt, void* player, ScopedMcSharedPtr const& skin, AndroidGameAnchors const& a
+) {
     if (!skin.sp.ptr || !isCodePtrInImage(a.playerUpdateSkinVa, a)) return;
     using Update = void (*)(void*, AndroidGameRuntime::RawSharedPtr const&, int);
-    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, 0);
+    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, readReplayClientSubId(rt, player));
 }
 
 struct LiveReplayPlayer {
@@ -379,10 +414,10 @@ void finishPlayerSpawn(
         auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), spawn.runtimeId, a);
         if (!live.player || live.uuid != spawn.uuid) return;
         bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
-        auto const* skin = skinCache.find(spawn.uuid);
-        // NEEDS NEW ANCHOR: mIsPersona / clientSubId offsets are not yet resolved on Android.
-        if (core::replay::shouldApplyReplaySkin(skin != nullptr, isLocalPlayer, false)) {
-            applyReplaySkin(live.player, *skin, a);
+        auto const* skin         = skinCache.find(spawn.uuid);
+        bool const isLivePersona = (skin != nullptr && !isLocalPlayer) ? isLivePersonaPlayer(rt, live.player) : false;
+        if (core::replay::shouldApplyReplaySkin(skin != nullptr, isLocalPlayer, isLivePersona)) {
+            applyReplaySkin(rt, live.player, *skin, a);
         }
     }
     if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
@@ -427,9 +462,9 @@ void finishPlayerBatch(
         auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), uuid, deleteFn, a);
         if (!live.player) continue;
         bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
-        // NEEDS NEW ANCHOR: mIsPersona / clientSubId offsets are not yet resolved on Android.
-        if (!core::replay::shouldApplyReplaySkin(true, isLocalPlayer, false)) continue;
-        applyReplaySkin(live.player, *skin, a);
+        bool const isLivePersona = !isLocalPlayer ? isLivePersonaPlayer(rt, live.player) : false;
+        if (!core::replay::shouldApplyReplaySkin(true, isLocalPlayer, isLivePersona)) continue;
+        applyReplaySkin(rt, live.player, *skin, a);
     }
 }
 } // namespace
@@ -440,8 +475,6 @@ void clearCachedReplaySkins() noexcept {
     skinCache.clear();
     nameCache.clear();
 }
-
-void setRestoringReplayNametag(bool active) noexcept { gRestoringReplayNametag = active; }
 
 void storePacketRead(void const* pkt, ReadPacketCapture read) {
     auto&           cache = packetReads;
@@ -898,10 +931,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             finishPlayerBatch(*this, liveLevel, liveCi, mcDeleteFn(), a, skins, names, startCacheGen, startSession);
         }
     } else if (metadataRuntimeId) {
-        // NEEDS NEW ANCHOR: direct setNameTag anchor is not yet available on Android, so restoreReplayNametag
-        // injects a synthetic SetActorData packet. Skip post-dispatch status-flag writes and recursive repair
-        // when that synthetic packet re-enters so it never overwrites fresh ActorDataFlagComponent bits with stale key 0.
-        if (gRestoringReplayNametag || !cacheStillCurrent(*this, startCacheGen, startSession)) return true;
+        if (!cacheStillCurrent(*this, startCacheGen, startSession)) return true;
         auto const initial = findLiveReplayRemotePlayer(*this, liveLevel(), metadataRuntimeId, a);
         if (initial.player) {
             auto const targetUuid = initial.uuid;

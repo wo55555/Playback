@@ -1,6 +1,6 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/WorldCapture.h"
 #include "playback/core/replay/WorldDriver.h"

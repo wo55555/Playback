@@ -1,7 +1,7 @@
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include <algorithm>
 #include <array>

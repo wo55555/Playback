@@ -39,7 +39,7 @@ namespace playback::game::compat {
 
 struct PacketReadHooksCallbacks {
     void (*wrapDispatcher)(IPacketHandlerDispatcher const* dispatcher);
-    void (*onPacketRead)(Packet const* packet, char const* data, std::size_t size, bool ok);
+    void (*onPacketRead)(::Packet const* packet, char const* data, std::size_t size, bool ok);
 };
 
 // Installs or removes the packet read capture hook (Packet::readNoHeader on 26.10-26.50,

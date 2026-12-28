@@ -1,7 +1,7 @@
 #include "fakes/FakeGame.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/recording/DeferredSensitivePacketQueue.h"
 #include "playback/core/recording/DimensionTransitionStaging.h"

@@ -7514,6 +7514,160 @@ void resolveBiomeRegistryAnchors(ResolveContext& ctx) {
     }
 }
 
+void resolveActorSetNameTag(ResolveContext& ctx) {
+    auto const& img    = ctx.img;
+    auto&       out    = ctx.out;
+    auto const  strVas = img.findRodataCstrExact("LinksTag");
+    if (strVas.empty()) {
+        out.notes.emplace_back("Actor::setNameTag: string \"LinksTag\" not found");
+        return;
+    }
+
+    std::set<uintptr_t> checked;
+    std::set<uintptr_t> candidates;
+    for (auto const& [va, pcs] : img.findAdrpAddXrefsBatch(strVas)) {
+        (void)va;
+        for (uintptr_t pc : pcs) {
+            uintptr_t const xrefFn = img.funcBounds(pc).first;
+            if (!ctx.concreteEntry(xrefFn)) continue;
+            auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), xrefFn);
+            if (it == img.ehStarts.end() || *it != xrefFn) continue;
+            for (int back = 0; back <= 5; ++back) {
+                uintptr_t const fn = *it;
+                if (checked.insert(fn).second && ctx.concreteEntry(fn)) {
+                    auto const [size, code, count] = img.getFuncInsns(fn, 0x450u / 4u + 1u);
+                    if (code != nullptr && size >= 0x100u && size <= 0x450u && count * 4u == size
+                        && hasImm32Insn(code, count, 0x1779e2c7u)) {
+                        bool hasLdrb30 = false;
+                        bool hasLdr20  = false;
+                        bool hasLdr420 = false;
+                        bool hasMov4   = false;
+                        bool hasMov84  = false;
+                        for (size_t i = 0u; i < count; ++i) {
+                            uint32_t const w = code[i];
+                            if (auto const ld = decLdrbUimm(w); ld && ld->off == 0x30) {
+                                hasLdrb30 = true;
+                            }
+                            if (auto const ld = decLdrXUimm(w); ld && ld->rt == 1u && ld->rn == 8u) {
+                                if (ld->off == 0x20) hasLdr20 = true;
+                                else if (ld->off == 0x420) hasLdr420 = true;
+                            }
+                            if (auto const mz = decMovzW(w); mz && mz->rd == 1u) {
+                                if (mz->imm16 == 4u) hasMov4 = true;
+                                else if (mz->imm16 == 0x84u) hasMov84 = true;
+                            } else if (w == 0x321E03E1u) {
+                                // orr w1, wzr, #4
+                                hasMov4 = true;
+                            }
+                        }
+                        if (hasLdrb30 && ((hasLdr20 && hasLdr420) || (hasMov4 && hasMov84))) {
+                            candidates.insert(fn);
+                        }
+                    }
+                }
+                if (it == img.ehStarts.begin()) break;
+                --it;
+            }
+        }
+    }
+
+    if (candidates.size() == 1u) {
+        out.actorSetNameTagVa = *candidates.begin();
+    } else {
+        out.notes.push_back("Actor::setNameTag: expected 1 candidate, got " + std::to_string(candidates.size()));
+    }
+}
+
+void resolvePlayerClientSubId(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+    if (out.vtablePlayer == 0u) {
+        out.notes.emplace_back("Player::mClientSubId: vtablePlayer not resolved");
+        return;
+    }
+
+    // out.vtablePlayer already points to slot 0 (_ZTV6Player + 0x10).
+    auto const xrefMap = img.findAdrpAddXrefsBatch({out.vtablePlayer});
+    auto const xIt     = xrefMap.find(out.vtablePlayer);
+    if (xIt == xrefMap.end() || xIt->second.empty()) {
+        out.notes.emplace_back("Player::mClientSubId: no adrp+add refs to vtablePlayer");
+        return;
+    }
+
+    std::set<uintptr_t> fns;
+    for (uintptr_t pc : xIt->second) {
+        uintptr_t const fn = img.funcBounds(pc).first;
+        if (ctx.concreteEntry(fn)) fns.insert(fn);
+    }
+
+    uintptr_t ctorFn   = 0u;
+    size_t    ctorSize = 0u;
+    for (uintptr_t fn : fns) {
+        size_t const sz = img.funcSize(fn);
+        if (sz > ctorSize) {
+            ctorSize = sz;
+            ctorFn   = fn;
+        }
+    }
+    if (ctorFn == 0u) {
+        out.notes.emplace_back("Player::mClientSubId: no concrete function referencing vtablePlayer");
+        return;
+    }
+
+    auto const [fnBytes, code, count] = img.getFuncInsns(ctorFn, 8192u);
+    (void)fnBytes;
+    if (!code || count == 0u) return;
+
+    std::optional<int32_t> spillOff;
+    size_t const           prologueEnd = std::min<size_t>(count, 40u);
+    for (size_t i = 0u; i < prologueEnd; ++i) {
+        uint32_t const w = code[i];
+        if (auto const st = decStrWUimm(w); st && st->rt == 6u && st->rn == 31u) {
+            spillOff = st->off;
+            break;
+        }
+        if (auto const stp = decStpWSigned(w); stp && stp->rn == 31u) {
+            if (stp->rt1 == 6u && stp->off >= 0) {
+                spillOff = stp->off;
+                break;
+            }
+            if (stp->rt2 == 6u && stp->off + 4 >= 0) {
+                spillOff = stp->off + 4;
+                break;
+            }
+        }
+    }
+    if (!spillOff) {
+        out.notes.emplace_back("Player::mClientSubId: no w6 spill to [sp, #imm] in first 40 insns");
+        return;
+    }
+
+    std::set<int32_t> hits;
+    for (size_t i = 0u; i < count; ++i) {
+        auto const ld = decLdrWUimm(code[i]);
+        if (!ld || ld->rn != 31u || ld->off != *spillOff || ld->rt >= 31u) continue;
+        size_t const winEnd = std::min(count, i + 26u);
+        for (size_t j = i + 1u; j < winEnd; ++j) {
+            uint32_t const wj = code[j];
+            if (arm64decode::isBl(wj)) break;
+            if (auto const sb = decStrbUimm(wj); sb && sb->rn == 19u && sb->rt == ld->rt) {
+                hits.insert(sb->off);
+            }
+        }
+    }
+
+    if (hits.size() == 1u) {
+        int32_t const off = *hits.begin();
+        if (out.playerSkinOff < 0 || off == out.playerSkinOff + 0x50) {
+            out.playerClientSubIdOff = off;
+        } else {
+            out.notes.emplace_back("Player::mClientSubId: offset mismatch against playerSkinOff + 0x50");
+        }
+    } else {
+        out.notes.push_back("Player::mClientSubId: expected 1 hit, got " + std::to_string(hits.size()));
+    }
+}
+
 } // namespace
 
 void resolveEntityRenderAnchors(ResolveContext& ctx) {
@@ -8002,6 +8156,8 @@ void resolveEntityRenderAnchors(ResolveContext& ctx) {
     resolveBlockSourceGetAndExtraBlock(ctx);
     resolveLevelId(ctx);
     resolveBiomeRegistryAnchors(ctx);
+    resolveActorSetNameTag(ctx);
+    resolvePlayerClientSubId(ctx);
 }
 
 } // namespace playback::platform::android::anchors_detail

@@ -1,6 +1,6 @@
 #pragma once
 #include "playback/core/events/Subscription.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/game/caps/SessionCap.h"
 

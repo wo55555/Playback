@@ -4,7 +4,7 @@
 #include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/mc/AddressNorm.h"

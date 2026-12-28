@@ -1,7 +1,7 @@
 #include "playback/platform/windows/hooks/BlockOverrideHooks.h"
 
 #include "playback/core/replay/BlockOverridePolicy.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/mc/Context.h"

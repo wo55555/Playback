@@ -25,7 +25,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/io/ZipArchive.h"
 
 #include "fakes/FakeGame.h"
