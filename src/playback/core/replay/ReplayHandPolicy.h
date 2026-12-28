@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/game/caps/CameraPresentationCap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -228,6 +229,45 @@ inline void stepHandSway(HandSwayState& sway, void const* subject, long double t
         sway.hand.y   += h * sway.vel.y;
     }
     if (std::abs(sway.vel.x) >= 1000.0f || std::abs(sway.vel.y) >= 1000.0f) sway.vel = {};
+}
+
+// Restore only selections we still own. Native inventory updates can replace them between presentations.
+class RecorderHotbarOverride {
+    int mSaved{-1};
+    int mWritten{-1};
+
+public:
+    template <class Select>
+    bool sync(int live, std::optional<int> requested, Select select) {
+        if (live != mWritten) mWritten = -1;
+        if (!requested) {
+            if (mWritten >= 0 && live != mSaved && !select(mSaved)) return false;
+            mWritten = -1;
+            return true;
+        }
+        if (live < 0 || live > 8 || *requested < 0 || *requested > 8) return false;
+        if (live == *requested) return true;
+        if (!select(*requested)) return false;
+        if (mWritten < 0) mSaved = live;
+        mWritten = *requested;
+        return true;
+    }
+};
+
+[[nodiscard]] inline std::optional<game::SubjectHandPass>
+subjectHandPass(game::Presentation const& presentation, game::WorldGuard guard) noexcept {
+    auto const& o = presentation.observer;
+    if (!o.followActive || presentation.camera.thirdPerson || !presentation.visibility.firstPersonHandsVisible
+        || (!o.subjectActorId && !o.followedRuntimeId))
+        return std::nullopt;
+    return game::SubjectHandPass{
+        guard,
+        o.subjectActorId,
+        o.followedRuntimeId,
+        o.followingRecorder,
+        o.mirrorSkin,
+        o.mirrorHud
+    };
 }
 
 } // namespace playback::core::replay

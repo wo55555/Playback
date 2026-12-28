@@ -3,6 +3,7 @@
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/world/actor/player/LayeredAbilities.h"
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
@@ -412,7 +413,8 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
     }
     if (out.localActor && options.previousLocalSlot) {
         int const slot = p->getSelectedItemSlot();
-        if (options.needsLocalMainHand(slot)) out.localMainHand = mainHandPacket(*p, slot);
+        if (core::recording::needsLocalMainHand(options.previousLocalSlot, slot))
+            out.localMainHand = mainHandPacket(*p, slot);
     }
     return out;
 } catch (...) {

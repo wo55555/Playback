@@ -1,6 +1,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/WorldCapture.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/game/PlatformHost.h"
@@ -238,6 +239,9 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     }
     Result<ColumnState> readColumnState(WorldGuard guard, ColumnKey key) override {
         return record().readColumnState(guard, key);
+    }
+    Result<bool> isColumnReadyForInjection(WorldGuard guard, ColumnKey key) override {
+        return record().isColumnReadyForInjection(guard, key);
     }
     SubChunkPresence readSubChunkPresence(WorldGuard guard, ColumnKey key, std::int8_t y) override {
         return record().readSubChunkPresence(guard, key, y);
@@ -868,7 +872,7 @@ struct LocalSelectionTest : ::testing::Test {
         };
         fake::setRecordingInputs(backend.ctx, inputs);
         host.actors().supplySelection = [&](auto const& options, auto& batch) {
-            if (batch.localActor && options.needsLocalMainHand(selected)) {
+            if (batch.localActor && core::recording::needsLocalMainHand(options.previousLocalSlot, selected)) {
                 ++encoded;
                 batch.localMainHand = hand(batch.localActor->runtimeId, selected);
             }

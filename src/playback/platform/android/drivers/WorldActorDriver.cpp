@@ -1,4 +1,5 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
@@ -604,8 +605,19 @@ std::string playerMetadata(void* raw, std::string_view name, bool duplicateType,
                 if (liveName.empty()) input.liveNameState = LiveNametagState::Empty;
                 else if (liveName.size() <= bytes.size()
                          && reader(reinterpret_cast<uintptr_t>(liveName.data()), liveName.size(), bytes.data())) {
-                    input.liveNameState = core::protocol::isLegacyPlaybackPlaceholderName({bytes.data(), liveName.size()})
-                        ? LiveNametagState::Empty : LiveNametagState::NonEmpty;
+                    std::string_view const readableLive{bytes.data(), liveName.size()};
+                    if (core::protocol::isLegacyPlaybackPlaceholderName(readableLive)) {
+                        input.liveNameState = LiveNametagState::Empty;
+                    } else if (auto const uid =
+                                   probeEnttActorComponent<int64_t>(mc::stripTag(raw), kActorUniqueIdComponentId)) {
+                        auto const action = core::replay::planReplayNametagRepair(readableLive, name, *uid);
+                        input.liveNameState = action == core::replay::ReplayNametagRepairAction::KeepLive
+                            ? LiveNametagState::NonEmpty
+                            : LiveNametagState::Empty;
+                    } else {
+                        // Preserve readable existing names if the actor unique ID cannot be read.
+                        input.liveNameState = LiveNametagState::NonEmpty;
+                    }
                 }
             }
         }
@@ -747,7 +759,7 @@ bool captureLocalMainHand(
     PlayerInventory inventory;
     if (!inventory.readSelection(rt, raw)) return false;
     int const slot = inventory.selected;
-    if (!options.needsLocalMainHand(slot)) return true;
+    if (!core::recording::needsLocalMainHand(options.previousLocalSlot, slot)) return true;
     if (!inventory.resolveContainer(rt)) return false;
     auto       item    = readStack(c, g, rt, inventory.get(inventory.container, slot));
     bool const fixedId = fixedItemId(rt);

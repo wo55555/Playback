@@ -32,29 +32,6 @@ struct ObserverState {
     std::optional<int>          recordedHotbarSlot{};
 };
 
-// Restore only selections we still own. Native inventory updates can replace them between presentations.
-class RecorderHotbarOverride {
-    int mSaved{-1};
-    int mWritten{-1};
-
-public:
-    template <class Select>
-    bool sync(int live, std::optional<int> requested, Select select) {
-        if (live != mWritten) mWritten = -1;
-        if (!requested) {
-            if (mWritten >= 0 && live != mSaved && !select(mSaved)) return false;
-            mWritten = -1;
-            return true;
-        }
-        if (live < 0 || live > 8 || *requested < 0 || *requested > 8) return false;
-        if (live == *requested) return true;
-        if (!select(*requested)) return false;
-        if (mWritten < 0) mSaved = live;
-        mWritten = *requested;
-        return true;
-    }
-};
-
 struct VisibilityState {
     core::model::SceneVisibility scene;
     std::vector<std::uint64_t> hiddenRuntimeIds;
@@ -79,21 +56,6 @@ struct Presentation {
     ObserverState observer;
     VisibilityState visibility;
     EnvironmentState environment;
-
-    [[nodiscard]] std::optional<SubjectHandPass> subjectHandPass(WorldGuard guard) const noexcept {
-        auto const& o = observer;
-        if (!o.followActive || camera.thirdPerson || !visibility.firstPersonHandsVisible
-            || (!o.subjectActorId && !o.followedRuntimeId))
-            return std::nullopt;
-        return SubjectHandPass{
-            guard,
-            o.subjectActorId,
-            o.followedRuntimeId,
-            o.followingRecorder,
-            o.mirrorSkin,
-            o.mirrorHud
-        };
-    }
 };
 struct RenderedCamera {
     CameraPose pose;

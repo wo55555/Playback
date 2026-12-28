@@ -8,6 +8,7 @@
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -504,7 +505,7 @@ TEST_F(WorldDriverTest, RecorderSlotFollowsOnlyTheRecorderHudAndRefreshesCopiedP
 }
 
 TEST(RecorderHotbarOverrideTest, RestoresOnlyItsOwnSelectionAndSkipsRedundantWrites) {
-    game::RecorderHotbarOverride selection;
+    core::replay::RecorderHotbarOverride selection;
     int                          live = 1;
     std::vector<int>             writes;
     auto                         select = [&](int slot) {
@@ -818,34 +819,34 @@ TEST(SubjectHandPassTest, MatchesOnlyTheSameWorldSubjectAndVisibleFirstPersonReq
     game::WorldGuard const guard{1, 2, 3};
     game::Presentation     view;
     view.observer     = {-42, 7, true, true, true, true, std::nullopt};
-    auto const failed = view.subjectHandPass(guard);
+    auto const failed = core::replay::subjectHandPass(view, guard);
     ASSERT_TRUE(failed.has_value());
-    EXPECT_TRUE(failed == view.subjectHandPass(guard));
-    EXPECT_FALSE(failed == view.subjectHandPass({1, 2, 4}));
-    EXPECT_FALSE(failed == view.subjectHandPass({1, 3, 3}));
-    EXPECT_FALSE(failed == view.subjectHandPass({2, 2, 3}));
+    EXPECT_TRUE(failed == core::replay::subjectHandPass(view, guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {1, 2, 4}));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {1, 3, 3}));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {2, 2, 3}));
 
     auto next                    = view;
     next.observer.subjectActorId = -43;
-    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     next                            = view;
     next.observer.followedRuntimeId = 8;
-    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     for (auto flag :
          {&game::ObserverState::followingRecorder, &game::ObserverState::mirrorSkin, &game::ObserverState::mirrorHud}) {
         next                = view;
         next.observer.*flag = false;
-        EXPECT_FALSE(failed == next.subjectHandPass(guard));
+        EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     }
     next                    = view;
     next.camera.thirdPerson = true;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
     next                                    = view;
     next.visibility.firstPersonHandsVisible = false;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
     next                       = view;
     next.observer.followActive = false;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
 }
 
 // FakeGame's failNextCall uses the call name as the error primitive. Inject a specific native
@@ -1645,50 +1646,143 @@ TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionEnforcesCapsAndInheritsOfflin
     OfflineRenderSpec const offline{640, 360, 2, 1};
     FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 320, .targetHeight = 180};
 
-    auto const first = planReplayCaptureAdmission(exportSpec, offline, 0, false);
+    auto const first = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 0, .exportOpen = false});
     EXPECT_FALSE(first.busy);
     EXPECT_TRUE(first.lockKey);
     EXPECT_EQ(first.width, 640u);
     EXPECT_EQ(first.height, 360u);
 
-    auto const secondLocked = planReplayCaptureAdmission(exportSpec, offline, 1, true);
+    auto const secondLocked = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 1, .exportOpen = true});
     EXPECT_FALSE(secondLocked.busy);
     EXPECT_FALSE(secondLocked.lockKey);
     EXPECT_EQ(secondLocked.width, 640u);
     EXPECT_EQ(secondLocked.height, 360u);
 
-    auto const exportFull = planReplayCaptureAdmission(exportSpec, offline, 2, false);
+    auto const exportFull = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 2, .exportOpen = false});
     EXPECT_TRUE(exportFull.busy);
     EXPECT_FALSE(exportFull.lockKey);
 
-    auto const noOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, 0, false);
+    auto const noOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, {.exportCount = 0, .exportOpen = false});
     EXPECT_TRUE(noOffline.busy);
     EXPECT_FALSE(noOffline.lockKey);
 
-    auto const keepZeroOffline = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 0, 1, 1}, 0, false);
+    auto const keepZeroOffline =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 0, 1, 1}, {.exportCount = 0, .exportOpen = false});
     EXPECT_FALSE(keepZeroOffline.busy);
     EXPECT_TRUE(keepZeroOffline.lockKey);
     EXPECT_EQ(keepZeroOffline.width, 320u);
     EXPECT_EQ(keepZeroOffline.height, 180u);
 
-    auto const partialWidth = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{640, 0, 1, 1}, 0, false);
+    auto const partialWidth =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{640, 0, 1, 1}, {.exportCount = 0, .exportOpen = false});
     EXPECT_EQ(partialWidth.width, 320u);
     EXPECT_EQ(partialWidth.height, 180u);
 
-    auto const partialHeight = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 360, 1, 1}, 0, false);
+    auto const partialHeight =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 360, 1, 1}, {.exportCount = 0, .exportOpen = false});
     EXPECT_EQ(partialHeight.width, 320u);
     EXPECT_EQ(partialHeight.height, 180u);
 
     FrameCaptureSpec const thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
-    auto const             thumbOk = planReplayCaptureAdmission(thumbSpec, offline, 0, false);
+    auto const             thumbOk = planReplayCaptureAdmission(thumbSpec, offline, {});
     EXPECT_FALSE(thumbOk.busy);
     EXPECT_FALSE(thumbOk.lockKey);
     EXPECT_EQ(thumbOk.width, 160u);
     EXPECT_EQ(thumbOk.height, 90u);
 
-    auto const thumbFull = planReplayCaptureAdmission(thumbSpec, offline, 1, false);
+    auto const thumbFull = planReplayCaptureAdmission(thumbSpec, offline, {.thumbnailPending = true});
     EXPECT_TRUE(thumbFull.busy);
     EXPECT_FALSE(thumbFull.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionEnforcesCrossPurposeMutex) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+    FrameCaptureSpec const  thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+
+    auto const thumbWithExportQueued =
+        planReplayCaptureAdmission(thumbSpec, offline, {.exportCount = 1, .exportOpen = false});
+    EXPECT_TRUE(thumbWithExportQueued.busy);
+    EXPECT_FALSE(thumbWithExportQueued.lockKey);
+
+    auto const thumbWhileExportOpenAfterDrain =
+        planReplayCaptureAdmission(thumbSpec, offline, {.exportCount = 0, .exportOpen = true});
+    EXPECT_TRUE(thumbWhileExportOpenAfterDrain.busy);
+    EXPECT_FALSE(thumbWhileExportOpenAfterDrain.lockKey);
+
+    auto const exportWithThumbPending =
+        planReplayCaptureAdmission(exportSpec, offline, {.thumbnailPending = true, .exportOpen = false});
+    EXPECT_TRUE(exportWithThumbPending.busy);
+    EXPECT_FALSE(exportWithThumbPending.lockKey);
+
+    auto const exportAfterDrainWhileOpen =
+        planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 0, .exportOpen = true});
+    EXPECT_FALSE(exportAfterDrainWhileOpen.busy);
+    EXPECT_FALSE(exportAfterDrainWhileOpen.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionRejectsDuplicateZeroFrameAndAllowsReuse) {
+    struct Entry {
+        bool          isExport{};
+        std::uint64_t frameIndex{};
+        bool          submitted{};
+        bool          armed{};
+    };
+    auto const isExport     = [](Entry const& entry) { return entry.isExport; };
+    auto const frameIndexOf = [](Entry const& entry) { return entry.frameIndex; };
+
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+
+    std::vector<std::pair<std::uint64_t, Entry>> const thumbOnly{{1, {false, 0, false, false}}};
+    EXPECT_FALSE(hasDuplicateExportFrameIndex(thumbOnly, 0, isExport, frameIndexOf));
+
+    for (Entry const existing : {Entry{true, 0, false, false}, Entry{true, 0, true, false}, Entry{true, 0, false, true}}) {
+        std::vector<std::pair<std::uint64_t, Entry>> queue{{2, existing}};
+        bool const duplicate = hasDuplicateExportFrameIndex(queue, 0, isExport, frameIndexOf);
+        EXPECT_TRUE(duplicate);
+        auto const rejected = planReplayCaptureAdmission(
+            exportSpec, offline, {.exportCount = queue.size(), .duplicateExportFrame = duplicate, .exportOpen = true}
+        );
+        EXPECT_TRUE(rejected.busy);
+        EXPECT_FALSE(rejected.lockKey);
+
+        EXPECT_FALSE(hasDuplicateExportFrameIndex(queue, 1, isExport, frameIndexOf));
+        auto const nextFrame = planReplayCaptureAdmission(
+            exportSpec, offline, {.exportCount = queue.size(), .duplicateExportFrame = false, .exportOpen = true}
+        );
+        EXPECT_FALSE(nextFrame.busy);
+        EXPECT_FALSE(nextFrame.lockKey);
+
+        queue.clear();
+        bool const duplicateAfterDone = hasDuplicateExportFrameIndex(queue, 0, isExport, frameIndexOf);
+        EXPECT_FALSE(duplicateAfterDone);
+        auto const reused = planReplayCaptureAdmission(
+            exportSpec,
+            offline,
+            {.exportCount = queue.size(), .duplicateExportFrame = duplicateAfterDone, .exportOpen = true}
+        );
+        EXPECT_FALSE(reused.busy);
+        EXPECT_FALSE(reused.lockKey);
+    }
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionRejectsReentryWhileEnding) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+    FrameCaptureSpec const  thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+
+    auto const exportEnding = planReplayCaptureAdmission(exportSpec, offline, {.ending = true});
+    EXPECT_TRUE(exportEnding.busy);
+    EXPECT_FALSE(exportEnding.lockKey);
+
+    auto const thumbEnding = planReplayCaptureAdmission(thumbSpec, offline, {.ending = true});
+    EXPECT_TRUE(thumbEnding.busy);
+    EXPECT_FALSE(thumbEnding.lockKey);
+
+    auto const exportEndingNoOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, {.ending = true});
+    EXPECT_TRUE(exportEndingNoOffline.busy);
+    EXPECT_FALSE(exportEndingNoOffline.lockKey);
 }
 
 TEST(PreviewFramePolicyTest, ReplayCaptureKeyLocksOnFirstExportIncludingNullopt) {

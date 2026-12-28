@@ -199,6 +199,7 @@ class AndroidRenderDriver final : public game::IRenderCap {
     Context& mContext;
     // EGL readbacks are per-frame. Keep the first export's key (including no key) under mContext.mutex.
     core::replay::ReplayCaptureKey mExportKey{};
+    bool                           mEnding{};
 
 public:
     explicit AndroidRenderDriver(Context& c) noexcept : mContext(c) {}
@@ -239,25 +240,35 @@ Result<Ticket> AndroidRenderDriver::requestFrameCapture(
         return failure(ErrorCode::StaleSession, "requestFrameCapture", "Invalid session");
     if (!isOk(surfaceMetrics()) || !runtime().isExportClockHooksInstalled()) return unavailable("requestFrameCapture");
     std::lock_guard lock(c.mutex);
+    if (mEnding) return busy();
     std::optional<core::replay::OfflineRenderSpec> activeOffline;
     if (c.offline) activeOffline = offlineSpec(*c.offline);
+    if (spec.isExport && (!activeOffline || c.renderGuard != g))
+        return unavailable("requestFrameCapture", "Offline session inactive");
+    auto const isExportWork = [](CaptureWork const& work) {
+        return work.request.purpose == CapturePurpose::Export;
+    };
+    auto const frameIndexOf = [](CaptureWork const& work) { return work.request.frameIndex; };
+    core::replay::ReplayCaptureQueueFacts facts{};
+    facts.exportOpen = mExportKey.locked;
+    facts.ending     = mEnding;
+    for (auto const& [_, work] : c.captures) {
+        if (isExportWork(work)) ++facts.exportCount;
+        else facts.thumbnailPending = true;
+    }
     if (spec.isExport) {
-        if (!activeOffline || c.renderGuard != g)
-            return unavailable("requestFrameCapture", "Offline session inactive");
+        facts.duplicateExportFrame = core::replay::hasDuplicateExportFrameIndex(
+            c.captures, q.frameIndex, isExportWork, frameIndexOf
+        );
+    }
+    auto const admission = core::replay::planReplayCaptureAdmission(spec, activeOffline, facts);
+    if (admission.busy) return busy();
+    if (spec.isExport) {
         auto const result = core::replay::validateFrameCaptureSpec(
             spec, activeOffline, mExportKey.value, mExportKey.locked
         );
         if (result != core::replay::RenderValidationResult::Ok) return invalid("requestFrameCapture");
     }
-    auto const samePurpose = static_cast<std::size_t>(std::count_if(
-        c.captures.begin(), c.captures.end(), [&](auto const& pair) {
-            return pair.second.request.purpose == q.purpose;
-        }
-    ));
-    auto const admission = core::replay::planReplayCaptureAdmission(
-        spec, activeOffline, samePurpose, mExportKey.locked
-    );
-    if (admission.busy) return busy();
     auto request         = q;
     request.targetWidth  = admission.width;
     request.targetHeight = admission.height;
@@ -275,7 +286,7 @@ Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettin
         if (&c != &activeContext() || !isOk(surfaceMetrics())) return unavailable("beginOfflineRender");
         {
             std::lock_guard lock(c.mutex);
-            if (c.offline || c.renderCallbacks) return busy();
+            if (c.offline || mEnding || c.renderCallbacks) return busy();
         }
         bool install = !rt.isExportClockHooksInstalled();
         if (install && !rt.setExportClockHooksEnabled(true)) return unavailable("exportClock");
@@ -316,7 +327,7 @@ Result<Ticket> AndroidRenderDriver::renderSample(
         std::unique_lock lock(c.mutex);
         auto validate = [&]() -> std::optional<Error> {
             if (!c.offline || c.renderGuard != g) return unavailable("renderSample");
-            if (c.step) return busy();
+            if (c.step || mEnding) return busy();
             if (!sample.capture) return {};
             auto it = c.captures.find(sample.capture->sequence);
             if (sample.capture->generation != c.generation || it == c.captures.end() || it->second.guard != g
@@ -360,13 +371,22 @@ Status AndroidRenderDriver::endOfflineRender() {
     bool                      restore{};
     {
         std::lock_guard lock(c.mutex);
-        if (c.renderCallbacks) return busy();
+        if (c.renderCallbacks || mEnding) return busy();
         if (!c.offline) return okStatus();
+        mEnding = true;
         c.offline.reset();
         mExportKey = {};
         step    = std::exchange(c.step, {});
         restore = c.restoreClock;
     }
+    struct EndingGuard {
+        Context& ctx;
+        bool&    ending;
+        ~EndingGuard() {
+            std::lock_guard lock(ctx.mutex);
+            ending = false;
+        }
+    } endingGuard{c, mEnding};
     auto& rt = runtime();
     if (step) rt.finishOfflineRenderTime();
     rt.endOfflineRenderTime();
@@ -396,7 +416,22 @@ Status AndroidRenderDriver::releaseRenderResources() {
     auto& c = mContext;
     auto status = endOfflineRender();
     if (!isOk(status)) return status;
-    cancelCaptures(c, true);
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.renderCallbacks || mEnding) return busy();
+        mEnding = true;
+    }
+    {
+        struct EndingGuard {
+            Context& ctx;
+            bool&    ending;
+            ~EndingGuard() {
+                std::lock_guard lock(ctx.mutex);
+                ending = false;
+            }
+        } endingGuard{c, mEnding};
+        cancelCaptures(c, true);
+    }
     {
         std::lock_guard lock(c.mutex);
         if (c.renderCallbacks) return busy();

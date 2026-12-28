@@ -310,6 +310,25 @@ template <typename Range, typename Eligible>
     return std::nullopt;
 }
 
+template <typename Range, typename IsExport, typename FrameIndexOf>
+[[nodiscard]] inline bool hasDuplicateExportFrameIndex(
+    Range const& entries, std::uint64_t frameIndex, IsExport&& isExport, FrameIndexOf&& frameIndexOf
+) {
+    for (auto const& [seq, work] : entries) {
+        (void)seq;
+        if (isExport(work) && frameIndexOf(work) == frameIndex) return true;
+    }
+    return false;
+}
+
+struct ReplayCaptureQueueFacts {
+    std::size_t exportCount{};
+    bool        thumbnailPending{};
+    bool        duplicateExportFrame{};
+    bool        exportOpen{};
+    bool        ending{};
+};
+
 struct ReplayCaptureAdmission {
     bool          busy{}, lockKey{};
     std::uint32_t width{}, height{};
@@ -318,18 +337,23 @@ struct ReplayCaptureAdmission {
 [[nodiscard]] inline ReplayCaptureAdmission planReplayCaptureAdmission(
     FrameCaptureSpec const&                 spec,
     std::optional<OfflineRenderSpec> const& activeOffline,
-    std::size_t                             samePurposeCount,
-    bool                                    keyLocked
+    ReplayCaptureQueueFacts const&          facts
 ) noexcept {
-    std::size_t const capacity = spec.isExport ? (activeOffline ? activeOffline->capacity : 0u) : 1u;
-    if (samePurposeCount >= capacity) return {.busy = true};
+    bool isBusy = facts.ending;
+    if (!spec.isExport) {
+        isBusy = isBusy || facts.thumbnailPending || facts.exportCount > 0 || facts.exportOpen;
+    } else {
+        std::size_t const capacity = activeOffline ? activeOffline->capacity : 0u;
+        isBusy = isBusy || facts.thumbnailPending || facts.exportCount >= capacity || facts.duplicateExportFrame;
+    }
+    if (isBusy) return {.busy = true};
     std::uint32_t width  = spec.targetWidth;
     std::uint32_t height = spec.targetHeight;
     if (spec.isExport && activeOffline && activeOffline->width && activeOffline->height) {
         width  = activeOffline->width;
         height = activeOffline->height;
     }
-    return {.busy = false, .lockKey = spec.isExport && !keyLocked, .width = width, .height = height};
+    return {.busy = false, .lockKey = spec.isExport && !facts.exportOpen, .width = width, .height = height};
 }
 
 struct ReplayCaptureKey {

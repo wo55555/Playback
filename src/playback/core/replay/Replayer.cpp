@@ -12,7 +12,9 @@
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
@@ -1111,7 +1113,7 @@ void Replayer::onClientUpdate(game::ClientUpdateSample const&) {
             } else {
                 log::error(mHost.context(), "Failed to restart replay after world cleanup");
             }
-        } else if (action == PendingReloadAction::PopToStartMenu && game::isReturnToStartPoppableScreen(session.screenName)) {
+        } else if (action == PendingReloadAction::PopToStartMenu && playback::core::replay::isReturnToStartPoppableScreen(session.screenName)) {
             std::string_view const expected[]{session.screenName};
             (void)mHost.clientSession().popTopScreenIfExpected(expected);
         }
@@ -1153,7 +1155,7 @@ void Replayer::clearCameraOverrideOwned(CameraClearContext context) {
 
 void Replayer::evaluateCameraPresentationOwned() {
     auto const world = mDriver.worldState();
-    bool const sessionNonSpectator = game::isNonSpectatorInteractiveSession(
+    bool const sessionNonSpectator = playback::core::replay::isNonSpectatorInteractiveSession(
         mHost.clientSession().sessionState(), mDriver.sync().simulationMode()
     );
     if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {

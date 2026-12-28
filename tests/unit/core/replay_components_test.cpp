@@ -301,6 +301,49 @@ TEST(ChunkInjectionQueueTest, TerrainColumnReadiness) {
         EXPECT_FALSE(terrainColumnReady(false, true, allowPlaceholder));
         EXPECT_TRUE(terrainColumnReady(true, false, allowPlaceholder));
         EXPECT_EQ(terrainColumnReady(true, true, allowPlaceholder), allowPlaceholder);
+        EXPECT_EQ(
+            terrainInjectionColumnReady(false, false, allowPlaceholder),
+            terrainColumnReady(false, false, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(false, true, allowPlaceholder),
+            terrainColumnReady(false, true, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(true, false, allowPlaceholder),
+            terrainColumnReady(true, false, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(true, true, allowPlaceholder),
+            terrainColumnReady(true, true, allowPlaceholder)
+        );
+    }
+    EXPECT_FALSE(terrainSerializationColumnReady(false, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(false, true));
+    EXPECT_TRUE(terrainSerializationColumnReady(true, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(true, true));
+    EXPECT_FALSE((core::recording::ColumnState{false, false, {}}.ready()));
+    EXPECT_FALSE((core::recording::ColumnState{false, true, {}}.ready()));
+    EXPECT_TRUE((core::recording::ColumnState{true, false, {}}.ready()));
+    EXPECT_FALSE((core::recording::ColumnState{true, true, {}}.ready()));
+}
+
+TEST(ChunkInjectionQueueTest, TerrainSerializationPlaceholderAndRealAirMatrix) {
+    using State  = TerrainSectionState;
+    using Action = TerrainSerializeAction;
+    // Loaded placeholder column is injection-ready only during isolated replay, never serializable.
+    EXPECT_TRUE(terrainInjectionColumnReady(true, true, true));
+    EXPECT_FALSE(terrainInjectionColumnReady(true, true, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(true, true));
+    // Real air section is non-placeholder, so serialization stays enabled for Normal/Processed/Finished.
+    EXPECT_TRUE(terrainSerializationColumnReady(true, false));
+    for (State state : {State::Normal, State::Processed, State::Finished}) {
+        EXPECT_EQ(planTerrainSerialization(false, state), Action::Serialize);
+        EXPECT_EQ(planTerrainSerialization(true, state), Action::SkipPlaceholder);
+    }
+    for (State state : {State::NeedsRequest, State::Received, State::Processing, State::WaitingCache, State::Other}) {
+        EXPECT_EQ(planTerrainSerialization(false, state), Action::Busy);
+        EXPECT_EQ(planTerrainSerialization(true, state), Action::SkipPlaceholder);
     }
 }
 

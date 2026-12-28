@@ -10,8 +10,10 @@
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/utils/Utf8Truncate.h"
 #include "playback/game/caps/SessionCap.h"
 
@@ -2689,32 +2691,36 @@ TEST(WorldConfigurationTest, SanitizesWorldDisplayNameAndValidatesReplayWorldSpe
 TEST(SessionCapHelpersTest, EvaluatesDefaultsExportGuardChangesAndPoppableScreens) {
     game::SessionState const defaults{};
     EXPECT_EQ(defaults.gameType, -1);
-    EXPECT_FALSE(game::isNonSpectatorSession(defaults));
-    EXPECT_FALSE(game::isNonSpectatorInteractiveSession(defaults, game::SimulationMode{}));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorSession(defaults));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorInteractiveSession(defaults, game::SimulationMode{}));
 
     game::SessionState creative{};
     creative.inWorld         = true;
     creative.playerAvailable = true;
     creative.gameType        = 1;
-    EXPECT_TRUE(game::isNonSpectatorInteractiveSession(creative, game::SimulationMode{}));
-    EXPECT_FALSE(game::isNonSpectatorInteractiveSession(creative, game::SimulationMode{.exportTimeline = true}));
+    EXPECT_TRUE(playback::core::replay::isNonSpectatorInteractiveSession(creative, game::SimulationMode{}));
+    EXPECT_FALSE(
+        playback::core::replay::isNonSpectatorInteractiveSession(creative, game::SimulationMode{.exportTimeline = true})
+    );
 
     game::SessionState survival = creative;
     survival.gameType           = 0;
-    EXPECT_TRUE(game::isNonSpectatorInteractiveSession(survival, game::SimulationMode{}));
-    EXPECT_FALSE(game::isNonSpectatorInteractiveSession(survival, game::SimulationMode{.exportTimeline = true}));
+    EXPECT_TRUE(playback::core::replay::isNonSpectatorInteractiveSession(survival, game::SimulationMode{}));
+    EXPECT_FALSE(
+        playback::core::replay::isNonSpectatorInteractiveSession(survival, game::SimulationMode{.exportTimeline = true})
+    );
 
     game::SessionState spectator = creative;
     spectator.gameType           = 6;
-    EXPECT_FALSE(game::isNonSpectatorSession(spectator));
-    EXPECT_FALSE(game::isNonSpectatorInteractiveSession(spectator, game::SimulationMode{}));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorSession(spectator));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorInteractiveSession(spectator, game::SimulationMode{}));
 
     game::SessionState base{};
-    EXPECT_FALSE(game::hasSessionStateChanged(base, base));
+    EXPECT_FALSE(playback::core::replay::hasSessionStateChanged(base, base));
     auto checkChanged = [&](auto mutate) {
         game::SessionState copy = base;
         mutate(copy);
-        EXPECT_TRUE(game::hasSessionStateChanged(base, copy));
+        EXPECT_TRUE(playback::core::replay::hasSessionStateChanged(base, copy));
     };
     checkChanged([](auto& s) { s.guard.generation = 1; });
     checkChanged([](auto& s) { s.networkReady = true; });
@@ -2732,12 +2738,12 @@ TEST(SessionCapHelpersTest, EvaluatesDefaultsExportGuardChangesAndPoppableScreen
     checkChanged([](auto& s) { s.levelId = "world_1"; });
     checkChanged([](auto& s) { s.worldName = "My World"; });
 
-    EXPECT_TRUE(game::isReturnToStartPoppableScreen("play_screen"));
-    EXPECT_TRUE(game::isReturnToStartPoppableScreen("ui://./hbui/index.html"));
-    EXPECT_TRUE(game::isReturnToStartPoppableScreen("ui://./hbui/index.html#/play"));
-    EXPECT_FALSE(game::isReturnToStartPoppableScreen("start_screen"));
-    EXPECT_FALSE(game::isReturnToStartPoppableScreen("hud_screen"));
-    EXPECT_FALSE(game::isReturnToStartPoppableScreen(""));
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("play_screen"));
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("ui://./hbui/index.html"));
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("ui://./hbui/index.html#/play"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen("start_screen"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen("hud_screen"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen(""));
 }
 
 TEST(WorldConfigurationTest, DimensionDefinitionPlanIncludesModifiedVanillaWhileCustomPlanStaysNonVanilla) {

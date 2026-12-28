@@ -1,5 +1,6 @@
 #include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 
@@ -23,7 +24,7 @@ ui::OverlayFrameDecision followFrame(ObserverReadbackResult const& readback) {
     return ui::evaluateOverlayFramePolicy({
         .editorVisible    = true,
         .followActive     = true,
-        .nonSpectatorMode = game::isNonSpectatorSession(session),
+        .nonSpectatorMode = playback::core::replay::isNonSpectatorSession(session),
     });
 }
 

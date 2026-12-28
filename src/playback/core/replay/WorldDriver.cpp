@@ -12,6 +12,7 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/game/System.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
@@ -336,13 +337,13 @@ ChunkDispatchHooks WorldDriver::chunkHooks(game::WorldGuard guard) {
     hooks.isColumnReady = [this, guard, current](int32_t dim, int32_t x, int32_t z) {
         if (dim != guard.dimensionId || !current()) throw std::runtime_error("Stale terrain guard");
         game::ColumnKey key{x, z};
-        auto            state = mHost.terrain().readColumnState(guard, key);
-        if (auto e = game::errorOf(state)) {
+        auto            ready = mHost.terrain().isColumnReadyForInjection(guard, key);
+        if (auto e = game::errorOf(ready)) {
             if (e->code == game::ErrorCode::Busy) return false;
             log::error(mHost.context(), e->reason);
             throw std::runtime_error(e->reason);
         }
-        if (!current() || !std::get<0>(state).ready()) return false;
+        if (!current() || !std::get<0>(ready)) return false;
         if (mPins.contains(key)) return true;
         auto lease = mHost.terrain().retainColumn(guard, key);
         if (auto e = game::errorOf(lease)) {
@@ -581,7 +582,7 @@ void WorldDriver::syncLevelSimPause(bool freeze) {
     auto       mode            = mSync.simulationMode();
     bool const dimTransition   = mSync.isDimensionTransitionPending();
     auto const session         = mHost.clientSession().sessionState();
-    bool const allowLiveServer = game::isNonSpectatorInteractiveSession(session, mode);
+    bool const allowLiveServer = playback::core::replay::isNonSpectatorInteractiveSession(session, mode);
     bool const effectiveFreeze = freeze && !allowLiveServer;
     bool const suppress        = mode.joined && !dimTransition && !allowLiveServer;
     if (mode.levelPaused == effectiveFreeze && mode.dimensionTransitionPending == dimTransition

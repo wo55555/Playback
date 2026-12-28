@@ -4,6 +4,7 @@
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
@@ -589,7 +590,7 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         bool                                                nonSpectator = false;
         if (active && onGame) {
             auto&           c = game::activeContext();
-            nonSpectator      = game::isNonSpectatorSession(game::client::sessionState(c));
+            nonSpectator      = playback::core::replay::isNonSpectatorSession(game::client::sessionState(c));
             std::lock_guard lock(c.mutex);
             preview = c.simulation.joined && !c.simulation.exportTimeline && !nonSpectator
                    && (!existing || existing->source != keyframe::CameraTimelineSource::Export);

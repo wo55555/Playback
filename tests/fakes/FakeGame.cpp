@@ -831,6 +831,11 @@ public:
         auto it = c.inputs.columns.find(key);
         return it == c.inputs.columns.end() ? ColumnState{} : it->second.state;
     }
+    Result<bool> isColumnReadyForInjection(WorldGuard g, ColumnKey key) override {
+        auto state = readColumnState(g, key);
+        if (auto e = errorOf(state)) return *e;
+        return std::get<0>(state).ready();
+    }
     SubChunkPresence readSubChunkPresence(WorldGuard g, ColumnKey key, std::int8_t y) override {
         Lock lock(c.mutex);
         if (c.check(__func__, &c.caps.readColumnState, g)) return {};

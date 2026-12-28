@@ -319,7 +319,7 @@ class ParityContractChecks(unittest.TestCase):
             f'{android}/drivers/ViewDriver.cpp': 'ObserverModeLease lease; evaluatePresentationTransition({});',
             f'{windows}/drivers/ViewDriver.cpp': 'ObserverOwnerIdentity owner; evaluatePresentationTransition({});',
             overlay: 'bool const nonSpectatorMode = session.gameType != 6; .nonSpectatorMode = nonSpectatorMode,',
-            editor: ('bool nonSpectatorMode = false; if (visible) nonSpectatorMode = game::isNonSpectatorSession(session);'
+            editor: ('bool nonSpectatorMode = false; if (visible) nonSpectatorMode = core::replay::isNonSpectatorSession(session);'
                      ' .nonSpectatorMode = nonSpectatorMode,'),
         }
         _write_files(self.root, files)
@@ -330,7 +330,7 @@ class ParityContractChecks(unittest.TestCase):
             (f'{android}/drivers/ViewDriver.cpp', 'ObserverModeLease', 'OtherLease', 'ObserverModeLease'),
             (f'{windows}/drivers/ViewDriver.cpp', 'evaluatePresentationTransition', 'other', 'evaluatePresentationTransition'),
             (overlay, 'session.gameType != 6', 'false', 'nonSpectatorMode'),
-            (editor, 'game::isNonSpectatorSession(session)', 'false', 'nonSpectatorMode'),
+            (editor, 'core::replay::isNonSpectatorSession(session)', 'false', 'nonSpectatorMode'),
             (overlay, '.nonSpectatorMode = nonSpectatorMode', '.nonSpectatorMode = true', 'nonSpectatorMode'),
             (editor, '.nonSpectatorMode = nonSpectatorMode', '.nonSpectatorMode = false', 'nonSpectatorMode'),
         ):

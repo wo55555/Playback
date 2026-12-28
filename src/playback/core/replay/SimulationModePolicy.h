@@ -8,6 +8,28 @@
 
 namespace playback::core::replay {
 
+[[nodiscard]] constexpr bool isNonSpectatorSession(game::SessionState const& s) noexcept {
+    return s.inWorld && s.playerAvailable && s.gameType >= 0 && s.gameType != 6;
+}
+
+[[nodiscard]] constexpr bool
+isNonSpectatorInteractiveSession(game::SessionState const& s, game::SimulationMode const& mode) noexcept {
+    return !mode.exportTimeline && isNonSpectatorSession(s);
+}
+
+[[nodiscard]] inline bool
+hasSessionStateChanged(game::SessionState const& a, game::SessionState const& b) noexcept {
+    return a.guard != b.guard || a.networkReady != b.networkReady || a.inWorld != b.inWorld
+        || a.inServer != b.inServer || a.playerAvailable != b.playerAvailable || a.worldReady != b.worldReady
+        || a.screenOpen != b.screenOpen || a.screenName != b.screenName
+        || a.onStartMenu != b.onStartMenu || a.startMenuOnStack != b.startMenuOnStack
+        || a.screenModelReady != b.screenModelReady || a.scheduledPopCount != b.scheduledPopCount
+        || a.loadingScreenVisible != b.loadingScreenVisible
+        || a.waitingForDimensionAck != b.waitingForDimensionAck || a.leaveDone != b.leaveDone
+        || a.localRuntimeId != b.localRuntimeId || a.gameType != b.gameType
+        || a.replayPreview != b.replayPreview || a.levelId != b.levelId || a.worldName != b.worldName;
+}
+
 enum class SimulationModeDecision : std::uint8_t { Accept, Invalid, Busy };
 
 struct SimulationModeTransition {

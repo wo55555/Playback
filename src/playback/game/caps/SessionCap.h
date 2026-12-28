@@ -25,9 +25,6 @@ struct SessionState {
     bool onStartMenu{}, startMenuOnStack{}, screenModelReady{};
     std::int32_t scheduledPopCount{};
 };
-[[nodiscard]] constexpr bool isNonSpectatorSession(SessionState const& s) noexcept {
-    return s.inWorld && s.playerAvailable && s.gameType >= 0 && s.gameType != 6;
-}
 struct TickSample {
     std::uint64_t tickIndex{};
     double deltaSeconds{};
@@ -43,25 +40,6 @@ struct SimulationMode {
     std::optional<std::uint64_t> grantTick;
     bool dimensionTransitionPending{};
 };
-[[nodiscard]] constexpr bool
-isNonSpectatorInteractiveSession(SessionState const& s, SimulationMode const& mode) noexcept {
-    return !mode.exportTimeline && isNonSpectatorSession(s);
-}
-[[nodiscard]] inline bool
-hasSessionStateChanged(SessionState const& a, SessionState const& b) noexcept {
-    return a.guard != b.guard || a.networkReady != b.networkReady || a.inWorld != b.inWorld
-        || a.inServer != b.inServer || a.playerAvailable != b.playerAvailable || a.worldReady != b.worldReady
-        || a.screenOpen != b.screenOpen || a.screenName != b.screenName
-        || a.onStartMenu != b.onStartMenu || a.startMenuOnStack != b.startMenuOnStack
-        || a.screenModelReady != b.screenModelReady || a.scheduledPopCount != b.scheduledPopCount
-        || a.loadingScreenVisible != b.loadingScreenVisible
-        || a.waitingForDimensionAck != b.waitingForDimensionAck || a.leaveDone != b.leaveDone
-        || a.localRuntimeId != b.localRuntimeId || a.gameType != b.gameType
-        || a.replayPreview != b.replayPreview || a.levelId != b.levelId || a.worldName != b.worldName;
-}
-[[nodiscard]] constexpr bool isReturnToStartPoppableScreen(std::string_view screenName) noexcept {
-    return screenName == "play_screen" || screenName.starts_with("ui://");
-}
 
 class IClientSessionCap {
 public:

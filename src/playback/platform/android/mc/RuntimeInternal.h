@@ -302,7 +302,7 @@ static_assert(sizeof(SubChunkHeightMapBuffer) == 576);
 
 using GetExistingChunkFn = AndroidGameRuntime::RawSharedPtr (*)(void* chunkSource, ChunkPosData const* pos);
 using OnSubChunkLoadedFn =
-    void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t subChunkOffset, bool isInitialLoad);
+    void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t absoluteY, bool isInitialLoad);
 using LevelChunkRecomputeHeightMapFn = void (*)(void* levelChunk, bool isClient);
 using GetRenderChunkCoordinatorFn    = AndroidGameRuntime::RawSharedPtr (*)(void* levelRenderer, int32_t dimId);
 using RenderChunkSetDirtyFn = void (*)(
@@ -473,11 +473,14 @@ struct ProxyPacketVtable {
 static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, offsetToTop) == 16);
 static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, typeInfo) == 8);
 
+template <class T = void>
 struct ScopedAtomicPtr {
-    std::atomic<void*>& target;
+    std::atomic<T*>& target;
+    T*               previous;
 
-    ScopedAtomicPtr(std::atomic<void*>& t, void* v) noexcept : target(t) { target.store(v, std::memory_order_release); }
-    ~ScopedAtomicPtr() noexcept { target.store(nullptr, std::memory_order_release); }
+    ScopedAtomicPtr(std::atomic<T*>& t, T* v) noexcept
+        : target(t), previous(t.exchange(v, std::memory_order_acq_rel)) {}
+    ~ScopedAtomicPtr() noexcept { target.store(previous, std::memory_order_release); }
 
     ScopedAtomicPtr(ScopedAtomicPtr const&)            = delete;
     ScopedAtomicPtr& operator=(ScopedAtomicPtr const&) = delete;

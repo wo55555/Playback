@@ -45,6 +45,12 @@ enum class ReplayPacketRoute : std::uint8_t {
     return validRgbaDimensions && !isLivePersona;
 }
 
+[[nodiscard]] constexpr bool shouldApplyReplaySkin(
+    bool hasValidSkin, bool isLocalPlayer, bool isLivePersona
+) noexcept {
+    return hasValidSkin && !isLocalPlayer && !isLivePersona;
+}
+
 enum class ReplayNametagRepairAction : std::uint8_t { KeepLive, ApplyResolvedName, ReplaceFallbackWithValidName };
 
 [[nodiscard]] ReplayNametagRepairAction planReplayNametagRepair(

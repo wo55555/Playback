@@ -1,5 +1,7 @@
 #include "playback/core/replay/WorldSync.h"
 
+#include "playback/core/replay/ReplayReloadState.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -205,7 +207,7 @@ void WorldSync::publishReplayIsolation() { setSimulationMode(mSimulation); }
 void WorldSync::setSimulationMode(game::SimulationMode mode) {
     bool const dimTransition = isDimensionTransitionPending();
     auto const session         = mHost.clientSession().sessionState();
-    bool const allowLiveServer = game::isNonSpectatorInteractiveSession(session, mode);
+    bool const allowLiveServer = playback::core::replay::isNonSpectatorInteractiveSession(session, mode);
     mode.joined                     = hasJoinedReplayWorld();
     mode.isolated                   = mode.joined || phase() == Phase::Launching;
     mode.dimensionTransitionPending = dimTransition;
@@ -682,7 +684,7 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
         .loadingScreenVisible = session.loadingScreenVisible,
         .inNonReplayWorld     = session.inServer
                             || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId)),
-        .canPopToStartMenu    = session.startMenuOnStack && game::isReturnToStartPoppableScreen(session.screenName),
+        .canPopToStartMenu    = session.startMenuOnStack && playback::core::replay::isReturnToStartPoppableScreen(session.screenName),
         .elapsedMs            = elapsedMs,
     };
     if (mLastPopAt) inputs.sinceLastPopMs = duration_cast<milliseconds>(time - *mLastPopAt).count();
@@ -1020,7 +1022,7 @@ WorldSync::takePendingReload(std::optional<PendingReloadInputs> menu, PendingRel
     auto const decision = evaluatePendingReload(inputs);
     if (decision == PendingReloadAction::PopToStartMenu) {
         if (session.scheduledPopCount != 0 || session.onStartMenu) return std::nullopt;
-        if (game::isReturnToStartPoppableScreen(session.screenName)) {
+        if (playback::core::replay::isReturnToStartPoppableScreen(session.screenName)) {
             // Consume the request here so only a successful native pop starts the shared cooldown.
             popToStartMenu(session, time);
         } else if (menu && action && session.screenName.empty()) {

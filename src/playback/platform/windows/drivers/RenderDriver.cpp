@@ -189,26 +189,51 @@ Result<Ticket> WindowsRenderDriver::requestFrameCapture(
     std::function<void(FrameCaptureReceipt)> done
 ) {
     auto& c = mContext;
+    core::replay::FrameCaptureSpec const spec{
+        .isExport       = r.purpose == CapturePurpose::Export,
+        .hasCallback    = bool(done),
+        .targetWidth    = r.targetWidth,
+        .targetHeight   = r.targetHeight,
+        .ptsDenominator = r.ptsDenominator,
+        .alphaKey       = r.alphaKey,
+        .purposeValid   = r.purpose == CapturePurpose::Thumbnail || r.purpose == CapturePurpose::Export,
+    };
+    if (core::replay::validateFrameCaptureSpec(spec, {}, {}, false) != core::replay::RenderValidationResult::Ok)
+        return invalid(__func__);
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
-    using core::replay::RenderValidationResult;
-    auto const validation = core::replay::validateFrameCaptureSpec(
-        {.isExport       = r.purpose == CapturePurpose::Export,
-         .hasCallback    = bool(done),
-         .targetWidth    = r.targetWidth,
-         .targetHeight   = r.targetHeight,
-         .ptsDenominator = r.ptsDenominator,
-         .alphaKey       = r.alphaKey,
-         .purposeValid   = r.purpose <= CapturePurpose::Export},
-        c.offline ? std::optional{offlineSpec(*c.offline)} : std::nullopt,
-        c.alphaKey,
-        c.tapOpen
-    );
-    if (validation == RenderValidationResult::Invalid) return invalid(__func__);
     if (!c.renderer) return unavailable(__func__);
     if (c.ending) return busy(__func__);
-    auto ticket = c.ticket();
-    if (r.purpose == CapturePurpose::Thumbnail) {
-        if (c.thumbnail || c.tapOpen) return busy(__func__);
+    std::optional<core::replay::OfflineRenderSpec> activeOffline;
+    if (c.offline) activeOffline = offlineSpec(*c.offline);
+    if (spec.isExport && (!activeOffline || c.renderGuard != g)) return stale(__func__);
+    auto const isExportWork = [](Context::Capture const& cap) {
+        return cap.request.purpose == CapturePurpose::Export;
+    };
+    auto const frameIndexOf = [](Context::Capture const& cap) { return cap.request.frameIndex; };
+    core::replay::ReplayCaptureQueueFacts facts{};
+    facts.thumbnailPending = bool(c.thumbnail);
+    facts.exportOpen       = c.tapOpen;
+    facts.ending           = c.ending;
+    for (auto const& [_, cap] : c.captures) {
+        if (isExportWork(cap)) ++facts.exportCount;
+        else facts.thumbnailPending = true;
+    }
+    if (spec.isExport) {
+        facts.duplicateExportFrame = core::replay::hasDuplicateExportFrameIndex(
+            c.captures, r.frameIndex, isExportWork, frameIndexOf
+        );
+    }
+    auto const admission = core::replay::planReplayCaptureAdmission(spec, activeOffline, facts);
+    if (admission.busy) return busy(__func__);
+    if (spec.isExport
+        && core::replay::validateFrameCaptureSpec(spec, activeOffline, c.alphaKey, c.tapOpen)
+               != core::replay::RenderValidationResult::Ok)
+        return invalid(__func__);
+    auto ticket          = c.ticket();
+    auto request         = r;
+    request.targetWidth  = admission.width;
+    request.targetHeight = admission.height;
+    if (!spec.isExport) {
         auto mailbox = std::make_shared<Context::Thumbnail>();
         if (!c.renderer->requestThumbnailReceipt(ticket.sequence, [mailbox, ticket](FrameCaptureReceipt receipt) {
                 receipt.ticket = ticket;
@@ -217,20 +242,13 @@ Result<Ticket> WindowsRenderDriver::requestFrameCapture(
             }))
             return busy(__func__);
         c.thumbnail = std::move(mailbox);
-    } else {
-        if (!c.offline || c.renderGuard != g) return stale(__func__);
-        if (c.thumbnail || c.captures.size() >= c.offline->capacity) return busy(__func__);
-        for (auto& [_, cap] : c.captures)
-            if (cap.request.frameIndex == r.frameIndex) return busy(__func__);
-        if (validation != RenderValidationResult::Ok) return invalid(__func__);
-        if (!c.tapOpen) {
-            if (!c.renderer->openExportCapture(c.offline->capacity, c.offline->sampleCount, r.alphaKey))
-                return busy(__func__);
-            c.tapOpen  = true;
-            c.alphaKey = r.alphaKey;
-        }
+    } else if (admission.lockKey) {
+        if (!c.renderer->openExportCapture(c.offline->capacity, c.offline->sampleCount, request.alphaKey))
+            return busy(__func__);
+        c.tapOpen  = true;
+        c.alphaKey = request.alphaKey;
     }
-    c.captures.emplace(ticket.sequence, Context::Capture{ticket, g, r, std::move(done)});
+    c.captures.emplace(ticket.sequence, Context::Capture{ticket, g, request, std::move(done)});
     return ticket;
 }
 Status WindowsRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& s) {
@@ -380,6 +398,11 @@ Status WindowsRenderDriver::releaseRenderResources() {
     auto status = endOfflineRender();
     if (!isOk(status)) return status;
     if (c.thumbnail) {
+        c.ending = true;
+        struct EndingGuard {
+            bool& ending;
+            ~EndingGuard() { ending = false; }
+        } endingGuard{c.ending};
         auto id = c.captures.begin()->first;
         c.renderer->cancelReplayThumbnailCapture(id);
         pollFrames(c);

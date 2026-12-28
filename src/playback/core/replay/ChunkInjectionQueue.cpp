@@ -383,6 +383,10 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
         for (auto it = mPending.begin(); it != mPending.end() && !expired();) {
             auto const column = it->first;
             auto const [dim, x, z] = column;
+            if (mSubChunkBusySince.contains(column)) {
+                ++it;
+                continue;
+            }
             if (!ready(column)) {
                 if (generation != mGeneration) return fail();
                 ++it;
@@ -398,10 +402,14 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
             mReloadingBases.erase(column);
             it = mPending.erase(it);
         }
-        while (!mBulk && !mLanding.empty() && !expired()) {
-            auto const [dim, x, z] = *mLanding.begin();
+        for (auto it = mLanding.begin(); !mBulk && it != mLanding.end() && !expired();) {
+            if (mSubChunkBusySince.contains(*it)) {
+                ++it;
+                continue;
+            }
+            auto const [dim, x, z] = *it;
             if (!hooks.markChunkDirty(dim, x, z) || generation != mGeneration) return fail();
-            mLanding.erase(mLanding.begin());
+            it = mLanding.erase(it);
         }
         if (!mPackets.empty() || !mPending.empty() || (!mBulk && !mLanding.empty())) return waiting();
         bool const snapshot = std::exchange(mSnapshotPending, false);

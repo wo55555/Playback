@@ -476,11 +476,11 @@ LocalPlayer* replayLocalAfterDispatch(WorldGuard guard, std::shared_ptr<ReplayPl
     return skinCacheGuard == guard && playerCache == cache ? player : nullptr;
 }
 
-void stageReplaySkin(SkinCache& cache, SkinCache::Batch& batch, mce::UUID const& uuid, SerializedSkinRef const& skin) {
+bool stageReplaySkin(SkinCache& cache, SkinCache::Batch& batch, mce::UUID const& uuid, SerializedSkinRef const& skin) {
     // The native reference supports copy assignment but has no exported copy constructor.
     auto saved = std::make_shared<SerializedSkinRef>();
     *saved     = skin;
-    cache.stageAdd(batch, skinKey(uuid), std::move(saved));
+    return cache.stageAdd(batch, skinKey(uuid), std::move(saved));
 }
 
 bool hasUsableReplaySkin(SerializedSkinRef const& skin, bool isLivePersona = false) {
@@ -491,32 +491,37 @@ bool hasUsableReplaySkin(SerializedSkinRef const& skin, bool isLivePersona = fal
     );
 }
 
+bool isLivePersonaPlayer(Player const& player) {
+    return player.mSkin && hasUsableReplaySkin(*player.mSkin) && player.mSkin->mSkinImpl->mObject.mIsPersona;
+}
+
 void trustReplaySkin(SerializedSkinRef& skin) {
     if (!skin.mSkinImpl) return;
     skin.mSkinImpl->mObject.mIsPrimaryUser = false;
     skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
 }
 
-void applyReplaySkin(Player& player, SerializedSkinRef const& skin, bool isLivePersona = false) {
-    if (!hasUsableReplaySkin(skin, isLivePersona)) return;
+void applyReplaySkin(Player& player, bool isSelf, SerializedSkinRef const& skin, bool isLivePersona) {
+    bool const usable = hasUsableReplaySkin(skin);
+    if (!core::replay::shouldApplyReplaySkin(usable, isSelf, isLivePersona)) return;
     player.updateSkin(skin, static_cast<int>(player.getClientSubId()));
     player.mFirstPersonAnimationComponent.reset();
 }
 
-void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCache const& cache) {
+void applyListedSkin(Level& level, Player& player, bool isSelf, mce::UUID const& uuid, SkinCache const& cache) {
+    if (isSelf) return;
     // A resolved Persona can contain appearance data absent from the list's fallback image.
-    bool const livePersona = player.mSkin && hasUsableReplaySkin(*player.mSkin)
-                          && player.mSkin->mSkinImpl->mObject.mIsPersona;
-    auto const& entries = level.getPlayerList();
-    auto const  entry   = entries.find(uuid);
-    bool const  listed  = entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin);
-    auto const* cached  = listed ? nullptr : cache.find(skinKey(uuid));
+    bool const  livePersona = isLivePersonaPlayer(player);
+    auto const& entries     = level.getPlayerList();
+    auto const  entry       = entries.find(uuid);
+    bool const  listed      = entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin);
+    auto const* cached      = listed ? nullptr : cache.find(skinKey(uuid));
     switch (core::replay::selectReplaySkinSource(listed, cached != nullptr, false, livePersona)) {
     case core::replay::ReplaySkinSource::Listed:
-        applyReplaySkin(player, *entry->second.mSkin, livePersona);
+        applyReplaySkin(player, isSelf, *entry->second.mSkin, livePersona);
         break;
     case core::replay::ReplaySkinSource::Cached:
-        applyReplaySkin(player, **cached, livePersona);
+        applyReplaySkin(player, isSelf, **cached, livePersona);
         break;
     case core::replay::ReplaySkinSource::TrustedDefault:
     case core::replay::ReplaySkinSource::Skip:
@@ -539,26 +544,34 @@ PlayerListBatch sanitizeReplayList(List& list, SkinCache& cache) {
         batch.names.emplace_back(uuid, std::string{});
     };
     auto prepare = [&](auto& entry) {
-        batch.added.push_back(*entry.mUUID);
-        if (core::protocol::isValidPlayerNametag(*entry.mName)) batch.names.emplace_back(*entry.mUUID, *entry.mName);
-        auto& skin = *entry.mSkin;
-        bool const listed = hasUsableReplaySkin(skin);
-        auto const* cached = listed ? nullptr : cache.resolveFallback(skinKey(*entry.mUUID), batch.skins);
+        auto& entryUuid = *entry.mUUID;
+        if (core::protocol::isZeroPlayerUuid(skinKey(entryUuid))) return;
+        auto&       skin   = *entry.mSkin;
+        bool const  listed = hasUsableReplaySkin(skin);
+        auto const* cached = listed ? nullptr : cache.resolveFallback(skinKey(entryUuid), batch.skins);
+        SerializedSkinRef resolved;
+        bool              overwriteEntry = false;
         switch (core::replay::selectReplaySkinSource(listed, cached != nullptr, true, false)) {
         case core::replay::ReplaySkinSource::Listed:
+            resolved = skin;
             break;
         case core::replay::ReplaySkinSource::Cached:
-            skin = **cached;
+            resolved       = **cached;
+            overwriteEntry = true;
             break;
         case core::replay::ReplaySkinSource::TrustedDefault:
-            skin = compat::createTrustedDefaultSkin();
-            if (!hasUsableReplaySkin(skin)) return;
+            resolved = compat::createTrustedDefaultSkin();
+            if (!hasUsableReplaySkin(resolved)) return;
+            overwriteEntry = true;
             break;
         case core::replay::ReplaySkinSource::Skip:
             return;
         }
-        trustReplaySkin(skin);
-        stageReplaySkin(cache, batch.skins, *entry.mUUID, skin);
+        trustReplaySkin(resolved);
+        if (!stageReplaySkin(cache, batch.skins, entryUuid, resolved)) return;
+        if (overwriteEntry) skin = resolved;
+        else trustReplaySkin(skin);
+        if (core::protocol::isValidPlayerNametag(*entry.mName)) batch.names.emplace_back(entryUuid, *entry.mName);
     };
     if constexpr (requires { list.mAction; }) {
         for (auto& entry : *list.mEntries) {
@@ -683,10 +696,9 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     std::string                        name;
     PlayerListBatch                    listBatch;
     SkinCache::Batch                   skinBatch;
-    Level*                             mapLevel       = nullptr;
-    LocalPlayer*                       self           = nullptr;
-    Player*                            resolvedPlayer = nullptr;
-    Status                             status         = okStatus();
+    Level*                             mapLevel = nullptr;
+    LocalPlayer*                       self     = nullptr;
+    Status                             status   = okStatus();
     bool const keepPacketAfterDispatch = route == Route::PlayerSkin || route == Route::MapData;
 
     if (route == Route::SetActorData) {
@@ -766,8 +778,15 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             }
             break;
         case Step::CommitSkins:
-            if (route == Route::PlayerList) cache->skins.commitBatch(std::move(listBatch.skins));
-            else cache->skins.commitBatch(std::move(skinBatch));
+            if (route == Route::PlayerList) {
+                auto const keys = listBatch.skins.stagedAddKeys();
+                listBatch.added.clear();
+                listBatch.added.reserve(keys.size());
+                for (auto const& key : keys) listBatch.added.push_back(std::bit_cast<mce::UUID>(key));
+                cache->skins.commitBatch(std::move(listBatch.skins));
+            } else {
+                cache->skins.commitBatch(std::move(skinBatch));
+            }
             break;
         case Step::CommitNames:
             if (route == Route::AddPlayer) {
@@ -781,22 +800,27 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             break;
         case Step::RepairNametag:
             if (route == Route::AddPlayer) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
                 if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
                     auto& player = static_cast<Player&>(*actor);
-                    if (player.getUuid() == uuid) {
-                        resolvedPlayer = &player;
-                        if (&player != self) repairReplayNametag(player, name);
-                    }
+                    if (player.getUuid() == uuid && &player != self) repairReplayNametag(player, name);
                 }
             } else if (route == Route::SetActorData) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
                 if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
                     auto& player = static_cast<Player&>(*actor);
                     if (&player != self) repairReplayNametag(player, cache->lookupName(player.getUuid()));
                 }
             } else if (route == Route::PlayerList) {
-                auto& level = self->getLevel();
                 for (auto const& entryUuid : listBatch.added) {
-                    if (auto* player = level.getPlayer(entryUuid); player && player != self) {
+                    WORLD_GUARD();
+                    self = replayLocalAfterDispatch(g, cache);
+                    if (!self) return stale(__func__);
+                    if (auto* player = self->getLevel().getPlayer(entryUuid); player && player != self) {
                         repairReplayNametag(*player, cache->lookupName(entryUuid));
                     }
                 }
@@ -804,25 +828,51 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             break;
         case Step::ApplySkin:
             if (route == Route::AddPlayer) {
-                if (resolvedPlayer) applyListedSkin(self->getLevel(), *resolvedPlayer, uuid, cache->skins);
-            } else if (route == Route::PlayerList) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
                 auto& level = self->getLevel();
+                if (auto* actor = level.getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
+                    auto& player = static_cast<Player&>(*actor);
+                    if (player.getUuid() == uuid && &player != self) {
+                        applyListedSkin(level, player, &player == self, uuid, cache->skins);
+                    }
+                }
+            } else if (route == Route::PlayerList) {
                 for (auto const& entryUuid : listBatch.added) {
-                    if (auto* player = level.getPlayer(entryUuid)) {
-                        applyListedSkin(level, *player, entryUuid, cache->skins);
+                    WORLD_GUARD();
+                    self = replayLocalAfterDispatch(g, cache);
+                    if (!self) return stale(__func__);
+                    auto& level = self->getLevel();
+                    if (auto* player = level.getPlayer(entryUuid); player && player != self) {
+                        applyListedSkin(level, *player, player == self, entryUuid, cache->skins);
                     }
                 }
             } else if (route == Route::PlayerSkin) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
                 auto& update = static_cast<PlayerSkinPacket&>(*packet);
-                if (auto* player = self->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, *update.mSkin);
+                if (auto* player = self->getLevel().getPlayer(*update.mUUID); player && player != self) {
+                    applyReplaySkin(*player, player == self, *update.mSkin, isLivePersonaPlayer(*player));
+                }
             }
             break;
         case Step::BackfillMaps:
             if (route == Route::EquipmentAndMap) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
                 auto* actor = equipmentTarget ? self->getLevel().getRuntimeEntity(*equipmentTarget, false) : self;
                 if (actor && actor->isPlayer()) backfillHeldMaps(c, g, cache, static_cast<Player&>(*actor));
-            } else if (route == Route::AddPlayer && resolvedPlayer) {
-                backfillHeldMaps(c, g, cache, *resolvedPlayer);
+            } else if (route == Route::AddPlayer) {
+                WORLD_GUARD();
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
+                if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
+                    auto& player = static_cast<Player&>(*actor);
+                    if (player.getUuid() == uuid) backfillHeldMaps(c, g, cache, player);
+                }
             }
             break;
         case Step::RestoreMapAfter:

@@ -16,10 +16,6 @@ struct ActorCaptureOptions {
     ActorDetail               unknownDetail{ActorDetail::WithSpawn};
     // Omitted for snapshots and non-recording callers. -1 requests the first valid selection.
     std::optional<int> previousLocalSlot{};
-
-    [[nodiscard]] bool needsLocalMainHand(int slot) const noexcept {
-        return previousLocalSlot && slot >= 0 && slot < 9 && slot != *previousLocalSlot;
-    }
 };
 
 struct ActorCaptureBatch {

@@ -372,7 +372,7 @@ struct MirrorRestore {
     std::shared_ptr<FollowedHudMirror> hud;
     std::shared_ptr<SerializedSkinRef> skin;
     bool                               recorder{};
-    RecorderHotbarOverride             selection;
+    core::replay::RecorderHotbarOverride selection;
     std::optional<HudAir>              savedAir;
 
     bool syncRecorderSelection(LocalPlayer& player, std::optional<int> slot) {
@@ -721,7 +721,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
         .firstPersonHandsVisible = v.firstPersonHandsVisible,
         .pauseParticleAging      = v.pauseParticleAging,
         .screenPreview           = v.screenPreview,
-        .hasHandPass             = s.subjectHandPass(g).has_value(),
+        .hasHandPass             = core::replay::subjectHandPass(s, g).has_value(),
         .needsEnvBaseline        = envPlan.needsBaseline,
         .hasSolidSky             = env.hasSolidSky,
         .disableFog              = env.disableFog,

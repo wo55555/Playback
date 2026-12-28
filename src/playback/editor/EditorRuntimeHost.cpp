@@ -6,6 +6,7 @@
 #include "playback/core/recording/Recorder.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/Replayer.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
@@ -155,7 +156,7 @@ void EditorRuntimeHost::publish() {
             session.replayPreview
             || (poppableScreen && mReplayer.hasJoinedReplayWorld() && mReplayer.presentation().visibility.screenPreview);
         nativeMenuOpen   = nonHudScreen && !(screenPreview && poppableScreen);
-        nonSpectatorMode = model.editorVisible && game::isNonSpectatorSession(session);
+        nonSpectatorMode = model.editorVisible && playback::core::replay::isNonSpectatorSession(session);
     }
     auto const frame = core::ui::evaluateOverlayFramePolicy({
         .transitioning       = mReplayer.isReplayWorldTransitioning(),

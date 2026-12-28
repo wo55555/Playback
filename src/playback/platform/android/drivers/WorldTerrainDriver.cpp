@@ -71,9 +71,6 @@ Result<ColumnState> inspect(WorldGuard g, Pin const& pin, bool serializing = fal
     if (!isSanePtr(ptr)) return failed("readColumnState");
     auto state = __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE);
     if (state != a.levelChunkStateLoadedVal) return ColumnState{false, true, {}};
-    // Replay worlds inject request-mode FullChunkData (-2) whose subchunks stay placeholders
-    // until ChunkInjectionQueue applies SubChunkPacket (174) after isColumnReady() succeeds.
-    if (runtime().isReplayIsolationActive()) return ColumnState{true, false, {}};
     bool degraded{};
     auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
     if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
@@ -121,14 +118,17 @@ SubChunkPresence inspectSection(Runtime& rt, void* sub) {
     return {SubChunkResidency::Missing};
 }
 
-Result<Pin> ready(Context&, WorldGuard g, ColumnKey key, bool serializing = false) {
+Result<Pin> ready(Context&, WorldGuard g, ColumnKey key, bool serializing = false, bool allowPlaceholder = false) {
     auto pin = fetch(g, key);
     if (auto e = errorOf(pin)) return *e;
     auto state = inspect(g, std::get<Pin>(pin), serializing);
     if (auto e = errorOf(state)) return *e;
     auto const& column = std::get<ColumnState>(state);
-    if (!core::replay::terrainColumnReady(column.loaded, column.empty, false))
-        return failure(ErrorCode::Busy, "readColumnState", "Column unloading or not ready");
+    bool const  ok     = serializing
+        ? core::replay::terrainSerializationColumnReady(column.loaded, column.empty)
+        : core::replay::terrainInjectionColumnReady(column.loaded, column.empty, allowPlaceholder);
+    if (!ok)
+        return failure(ErrorCode::Busy, serializing ? "serializeColumn" : "readColumnState", "Column unloading or not ready");
     return pin;
 }
 } // namespace
@@ -150,6 +150,7 @@ public:
     Result<BlockPickResult> pickBlock(WorldGuard, Vec3 start, Vec3 end) override;
     Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard, ColumnKey center, std::int32_t radius) override;
     Result<ColumnState> readColumnState(WorldGuard, ColumnKey) override;
+    Result<bool> isColumnReadyForInjection(WorldGuard, ColumnKey) override;
     SubChunkPresence readSubChunkPresence(WorldGuard, ColumnKey, int8_t) override;
     Result<SerializedColumn> serializeColumn(WorldGuard, ColumnKey, bool persistent) override;
     Status applyLevelChunk(WorldGuard, std::string_view payload) override;
@@ -223,6 +224,19 @@ Result<ColumnState> AndroidWorldTerrainDriver::readColumnState(WorldGuard g, Col
         return inspect(g, std::get<Pin>(pin));
     });
 }
+Result<bool> AndroidWorldTerrainDriver::isColumnReadyForInjection(WorldGuard g, ColumnKey key) {
+    auto& c = mContext;
+    return onGameThread<bool>(c, "isColumnReadyForInjection", g, [&](Runtime& rt) -> Result<bool> {
+        auto pin = fetch(g, key);
+        if (auto e = errorOf(pin)) return *e;
+        auto state = inspect(g, std::get<Pin>(pin));
+        if (auto e = errorOf(state)) return *e;
+        auto const& column = std::get<ColumnState>(state);
+        return core::replay::terrainInjectionColumnReady(
+            column.loaded, column.empty, rt.isReplayIsolationActive()
+        );
+    });
+}
 SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, ColumnKey key, int8_t y) try {
     auto result = onGameThread<SubChunkPresence>(mContext, __func__, g, [&](Runtime& rt) -> Result<SubChunkPresence> {
         auto pin = fetch(g, key);
@@ -251,8 +265,8 @@ SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, C
 }
 Result<ColumnLease> AndroidWorldTerrainDriver::retainColumn(WorldGuard g, ColumnKey key) {
     auto& c = mContext;
-    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime&) -> Result<ColumnLease> {
-        auto pin = ready(c, g, key);
+    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime& rt) -> Result<ColumnLease> {
+        auto pin = ready(c, g, key, false, rt.isReplayIsolationActive());
         if (auto e = errorOf(pin)) return *e;
         ColumnLease     lease{c.ticket(), g, key};
         std::lock_guard lock(c.mutex);
@@ -357,13 +371,19 @@ Result<SerializedColumn> AndroidWorldTerrainDriver::serializeColumn(WorldGuard g
         result.level = {level->packetId, std::move(level->payload)};
         for (auto& sub : rt.serializeLiveSubChunkPackets(g.dimensionId, key.first, key.second))
             result.subs.push_back({sub.packetId, std::move(sub.payload)});
-        if (result.subs.empty() || !result.validFor(g.dimensionId, key.first, key.second))
+        if (result.subs.empty()) {
+            auto recheck = ready(c, g, key, true);
+            if (auto e = errorOf(recheck)) return *e;
+            if (std::get<Pin>(recheck)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
+                return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
             return failed("serializeColumn");
+        }
+        if (!result.validFor(g.dimensionId, key.first, key.second)) return failed("serializeColumn");
         if (persistent) {
             result.persistentChunk = encodePersistentColumnFromPackets(rt, std::get<Pin>(pin)->sp.ptr, result);
             if (result.persistentChunk.empty()) return failed("serializeColumn");
         }
-        auto check = ready(c, g, key);
+        auto check = ready(c, g, key, true);
         if (auto e = errorOf(check)) return *e;
         if (std::get<Pin>(check)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
             return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
@@ -399,7 +419,7 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
             targets.push_back(pos);
             ColumnKey key{pos.x, pos.z};
             if (pins.contains(key)) continue;
-            auto pin = ready(c, g, key);
+            auto pin = ready(c, g, key, false, rt.isReplayIsolationActive());
             if (auto err = errorOf(pin)) return *err;
             pins.emplace(key, std::get<Pin>(pin));
         }

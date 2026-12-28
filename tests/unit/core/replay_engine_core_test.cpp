@@ -4635,6 +4635,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     std::vector<std::string> seenPayloads;
     std::vector<int8_t>      notified;
     int                      applyCalls = 0;
+    int                      dirtyCalls = 0;
 
     ChunkDispatchHooks hooks;
     hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
@@ -4647,7 +4648,10 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
         notified.push_back(y);
         return true;
     };
-    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++dirtyCalls;
+        return true;
+    };
 
     constexpr int64_t kNowNs = 1'000'000'000LL;
     ChunkInjectionQueue queue;
@@ -4660,6 +4664,9 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(applyCalls, 1);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
+    EXPECT_TRUE(notified.empty());
+    EXPECT_EQ(dirtyCalls, 0);
 
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 10'000'000LL, hooks), ChunkDrainStatus::Completed);
     EXPECT_EQ(applyCalls, 2);
@@ -4669,7 +4676,73 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     EXPECT_EQ(queue.pendingPacketCount(), 0u);
     EXPECT_EQ(queue.pendingColumnCount(), 0u);
     EXPECT_TRUE(queue.isSettled());
-    EXPECT_FALSE(notified.empty());
+    EXPECT_EQ(notified.size(), 1u);
+    EXPECT_EQ(dirtyCalls, 1);
+}
+
+TEST(ChunkInjectionQueueTest, SubChunkBusyPreservesPendingAndLeaseWithoutDuplicateApply) {
+    auto col0 = makeTerrainColumn(0);
+    col0.subChunks = {{.offsetY = 0, .serializedSubChunk = "sec0"}};
+    auto col1 = makeTerrainColumn(0);
+    col1.subChunks = {{.offsetY = 1, .serializedSubChunk = "sec1"}};
+    auto const encoded0 = protocol::encodePersistentChunkPackets(col0);
+    auto const encoded1 = protocol::encodePersistentChunkPackets(col1);
+
+    int                 firstCalls  = 0;
+    int                 secondCalls = 0;
+    int                 dirtyCalls  = 0;
+    std::vector<int8_t> notified;
+
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view payload) {
+        if (payload == encoded0.subChunkPayload) {
+            ++firstCalls;
+            return SubChunkApplyResult::Applied;
+        }
+        ++secondCalls;
+        return secondCalls == 1 ? SubChunkApplyResult::Busy : SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t, int32_t, int8_t y) {
+        notified.push_back(y);
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++dirtyCalls;
+        return true;
+    };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, encoded0.levelChunkPayload},
+            {PacketIds::SubChunkPacket, encoded0.subChunkPayload},
+            {PacketIds::SubChunkPacket, encoded1.subChunkPayload},
+        },
+        false
+    ));
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(secondCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
+    EXPECT_TRUE(notified.empty());
+    EXPECT_EQ(dirtyCalls, 0);
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 10'000'000LL, hooks), ChunkDrainStatus::Completed);
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(secondCalls, 2);
+    ASSERT_EQ(notified.size(), 2u);
+    EXPECT_EQ(notified[0], static_cast<int8_t>(col0.minimumSubChunkY));
+    EXPECT_EQ(notified[1], static_cast<int8_t>(col1.minimumSubChunkY + 1));
+    EXPECT_EQ(dirtyCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
 }
 
 TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
@@ -4703,7 +4776,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs / 2, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(applyCalls, 2);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);
-    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
 
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs - 1, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);

@@ -112,4 +112,8 @@ struct RecordingPackExportJob {
     core::recording::ReplayResourcePackWriterFn                  writeResourcePacks;
 };
 
+[[nodiscard]] inline bool needsLocalMainHand(std::optional<int> previousLocalSlot, int slot) noexcept {
+    return previousLocalSlot && slot >= 0 && slot < 9 && slot != *previousLocalSlot;
+}
+
 } // namespace playback::core::recording

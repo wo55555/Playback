@@ -256,7 +256,7 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     if (level) s.guard.sessionId = c.epoch;
     if (refreshPlan.bindTransition) c.transitionTargetSession = s.guard.sessionId;
     auto next           = probe(c, s);
-    bool sessionChanged = change || hasSessionStateChanged(old, s);
+    bool sessionChanged = change || playback::core::replay::hasSessionStateChanged(old, s);
     bool                            announce;
     std::optional<game::PacketView> formClose;
     {

@@ -51,6 +51,14 @@ struct TerrainSectionPosition {
     return loaded && (!empty || allowPlaceholder);
 }
 
+[[nodiscard]] constexpr bool terrainInjectionColumnReady(bool loaded, bool empty, bool allowPlaceholder) noexcept {
+    return terrainColumnReady(loaded, empty, allowPlaceholder);
+}
+
+[[nodiscard]] constexpr bool terrainSerializationColumnReady(bool loaded, bool empty) noexcept {
+    return terrainColumnReady(loaded, empty, false);
+}
+
 [[nodiscard]] constexpr bool terrainSectionReadable(TerrainSectionState s) noexcept {
     using State = TerrainSectionState;
     return s == State::Normal || s == State::NeedsRequest || s == State::Finished;
@@ -90,7 +98,8 @@ struct ChunkPacket {
 };
 
 struct ChunkDispatchHooks {
-    // Ready means Loaded and non-empty. Payload views are valid only during the call.
+    // Ready means injection-ready (Loaded and non-empty, or Loaded placeholder during isolated replay).
+    // Payload views are valid only during the call.
     std::function<bool(int32_t, int32_t, int32_t)>                isColumnReady;
     std::function<bool(uint16_t, std::string_view)>               dispatchPacket;
     std::function<SubChunkApplyResult(std::string_view)>          applySubChunk;

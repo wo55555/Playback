@@ -8,6 +8,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/events/GameBus.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/utils/Log.h"
@@ -39,7 +40,7 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     if (!isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
     auto const ctx      = keyframe::currentCameraTimelineRenderContext();
     bool const isExport = ctx && ctx->source == keyframe::CameraTimelineSource::Export;
-    if (!isExport && game::isNonSpectatorSession(game::client::sessionState(game::activeContext()))) return;
+    if (!isExport && playback::core::replay::isNonSpectatorSession(game::client::sessionState(game::activeContext()))) return;
     std::optional<keyframe::CameraRenderState> orientation;
     if (ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state))
         orientation = ctx->sample->state;

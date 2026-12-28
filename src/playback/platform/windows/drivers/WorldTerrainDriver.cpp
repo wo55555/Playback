@@ -300,9 +300,10 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, 
 
         chunk.populateHeightMapDataForSubChunkPacket(static_cast<short>(actualAbsoluteY), data);
     }
+    if (subChunkPacket->mSubChunkData->empty()) return busy(__func__);
     SerializedColumn out;
     out.level = encode(*level);
-    if (!subChunkPacket->mSubChunkData->empty()) out.subs.push_back(encode(*subChunkPacket));
+    out.subs.push_back(encode(*subChunkPacket));
     if (persistent)
         out.persistentChunk = encodePersistentColumnFromPackets(
             pos, g.dimensionId, minimumSubChunkY, maximumSubChunkY, *level, *subChunkPacket
@@ -539,6 +540,11 @@ public:
     }
     game::Result<game::ColumnState> readColumnState(game::WorldGuard guard, game::ColumnKey key) override {
         return game::world::terrain::readColumnState(mContext, guard, key);
+    }
+    game::Result<bool> isColumnReadyForInjection(game::WorldGuard guard, game::ColumnKey key) override {
+        auto state = readColumnState(guard, key);
+        if (auto e = game::errorOf(state)) return *e;
+        return std::get<0>(state).ready();
     }
     game::SubChunkPresence readSubChunkPresence(game::WorldGuard guard, game::ColumnKey key, int8_t y) override {
         return game::world::terrain::readSubChunkPresence(mContext, guard, key, y);

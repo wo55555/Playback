@@ -1684,8 +1684,50 @@ std::vector<std::string> sentArmorPayloads(game::Context& ctx) {
     return out;
 }
 
+constexpr uint16_t kPlayerHotbar     = 48;
 constexpr uint16_t kInventoryContent = 49;
 constexpr uint16_t kInventorySlot    = 50;
+
+std::string hotbarPacket(uint8_t slot, uint8_t container = 0, uint8_t select = 1) {
+    return std::string{static_cast<char>(slot), static_cast<char>(container), static_cast<char>(select)};
+}
+
+struct InterceptingWorldPacketCap final : game::IWorldPacketCap {
+    game::IWorldPacketCap&                                                     base;
+    std::function<game::Status(game::WorldGuard, uint16_t, std::string_view)> onApply;
+
+    explicit InterceptingWorldPacketCap(game::IWorldPacketCap& inner) : base(inner) {}
+
+    void setReplayDefaultGameType(std::int32_t gameType) noexcept override {
+        base.setReplayDefaultGameType(gameType);
+    }
+
+    [[nodiscard]] game::Status applyPacket(game::WorldGuard guard, uint16_t id, std::string_view payload) override {
+        if (onApply) return onApply(guard, id, payload);
+        return base.applyPacket(guard, id, payload);
+    }
+};
+
+struct InterceptingPlatformHost final : game::IPlatformHost {
+    game::IPlatformHost&       base;
+    InterceptingWorldPacketCap packets;
+
+    explicit InterceptingPlatformHost(game::IPlatformHost& inner) : base(inner), packets(inner.worldPackets()) {}
+
+    [[nodiscard]] game::Context&                context() noexcept override { return base.context(); }
+    [[nodiscard]] game::Context const&          context() const noexcept override { return base.context(); }
+    [[nodiscard]] game::ISystemCap&             system() noexcept override { return base.system(); }
+    [[nodiscard]] game::IClientSessionCap&      clientSession() noexcept override { return base.clientSession(); }
+    [[nodiscard]] game::IWorldSessionCap&       worldSession() noexcept override { return base.worldSession(); }
+    [[nodiscard]] game::IClientPacketCap&       clientPackets() noexcept override { return base.clientPackets(); }
+    [[nodiscard]] game::IWorldPacketCap&        worldPackets() noexcept override { return packets; }
+    [[nodiscard]] game::IActorAccessCap&        actors() noexcept override { return base.actors(); }
+    [[nodiscard]] game::ITerrainAccessCap&      terrain() noexcept override { return base.terrain(); }
+    [[nodiscard]] game::IPersistentWorldCap&    persistentWorld() noexcept override { return base.persistentWorld(); }
+    [[nodiscard]] game::ICameraPresentationCap& camera() noexcept override { return base.camera(); }
+    [[nodiscard]] game::IRenderCap&             render() noexcept override { return base.render(); }
+    [[nodiscard]] game::IAudioCap&              audio() noexcept override { return base.audio(); }
+};
 } // namespace
 
 TEST_F(PacketStreamerTest, SynthesizesArmorFromWave3CerealOnlyInventoryPackets) {
@@ -1801,6 +1843,187 @@ TEST_F(PacketStreamerTest, ClearAcceptedNativeEntitiesClearsArmorAndMismatched97
     ASSERT_TRUE(stream.injectGamePacket(kInventorySlot, cerealSlot));
     stream.pumpOnGameThread();
     EXPECT_EQ(sentArmorPayloads(ctx).size(), 1u);
+}
+
+TEST_F(PacketStreamerTest, HotbarObservationCommitsOnlyWhenAcceptedFreshAndSameWorld) {
+    InterceptingPlatformHost host{ctx.host()};
+    PacketStreamer           observed{host};
+    observed.configureArchive({});
+
+    // Outside dispatch or for non-PlayerEquipment packets, TLS observation is a no-op.
+    PacketStreamer::observeEntityHotbarSlot(77, 1);
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(77));
+
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::SetTime) PacketStreamer::observeEntityHotbarSlot(77, 1);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    ASSERT_TRUE(observed.injectGamePacket(ids::SetTime, "tick"));
+    observed.pumpOnGameThread();
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(77));
+
+    // Invalid runtimeId or out-of-range slot is ignored even during PlayerEquipment.
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) {
+            PacketStreamer::observeEntityHotbarSlot(0, 2);
+            PacketStreamer::observeEntityHotbarSlot(77, 9);
+        }
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const invalidTicket = observed.injectGamePacket(ids::PlayerEquipment, "invalid");
+    ASSERT_TRUE(invalidTicket);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*invalidTicket), Ticket::Completed);
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(0));
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(77));
+
+    // Accepted, fresh, same-world dispatch commits both TLS entity slot and PlayerHotbar slot.
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 2);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const equipOk = observed.injectGamePacket(ids::PlayerEquipment, "equip");
+    auto const barOk   = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(3));
+    ASSERT_TRUE(equipOk);
+    ASSERT_TRUE(barOk);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*equipOk), Ticket::Completed);
+    EXPECT_EQ(observed.packetTicketState(*barOk), Ticket::Completed);
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    // World generation change during applyPacket drops staged observations despite acceptance.
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 5);
+        observed.clearAcceptedNativeEntities();
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const equipWorldChange = observed.injectGamePacket(ids::PlayerEquipment, "world-change");
+    ASSERT_TRUE(equipWorldChange);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*equipWorldChange), Ticket::Completed);
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(77));
+
+    auto const barWorldChange = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(6));
+    ASSERT_TRUE(barWorldChange);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*barWorldChange), Ticket::Completed);
+    EXPECT_FALSE(observed.recordedHotbarSlot());
+
+    // Re-seed valid slots, then verify stream invalidation during applyPacket discards staged writes.
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 2);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    ASSERT_TRUE(observed.injectGamePacket(ids::PlayerEquipment, "seed"));
+    ASSERT_TRUE(observed.injectGamePacket(kPlayerHotbar, hotbarPacket(3)));
+    observed.pumpOnGameThread();
+    ASSERT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+    ASSERT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 6);
+        observed.invalidateGeneration();
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const staleEquip = observed.injectGamePacket(ids::PlayerEquipment, "stale-equip");
+    ASSERT_TRUE(staleEquip);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*staleEquip), Ticket::Stale);
+    // invalidateGeneration() clears pending queues and hotbar slots, so the staged write is discarded too.
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::nullopt);
+
+    auto const staleBar = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(7));
+    ASSERT_TRUE(staleBar);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*staleBar), Ticket::Stale);
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::nullopt);
+}
+
+TEST_F(PacketStreamerTest, HotbarObservationDiscardsStagedSlotOnRejectionFailureOrStaleGuard) {
+    InterceptingPlatformHost host{ctx.host()};
+    PacketStreamer           observed{host};
+    observed.configureArchive({});
+
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 2);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    ASSERT_TRUE(observed.injectGamePacket(ids::PlayerEquipment, "seed"));
+    ASSERT_TRUE(observed.injectGamePacket(kPlayerHotbar, hotbarPacket(3)));
+    observed.pumpOnGameThread();
+    ASSERT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+    ASSERT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    // Explicit packet failure discards the staged TLS observation without overwriting slot 2.
+    host.packets.onApply = [](game::WorldGuard, uint16_t id, std::string_view) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 4);
+        return game::makeError(game::ErrorCode::Failed, {}, "applyPacket", "failed");
+    };
+    auto const failedEquip = observed.injectGamePacket(ids::PlayerEquipment, "fail-equip");
+    ASSERT_TRUE(failedEquip);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*failedEquip), Ticket::Rejected);
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+
+    // Explicit dispatch rejection discards PlayerHotbar without overwriting slot 3.
+    host.packets.onApply = [](game::WorldGuard, uint16_t, std::string_view) {
+        return game::makeError(game::ErrorCode::Rejected, {}, "applyPacket", "rejected");
+    };
+    auto const rejectedBar = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(5));
+    ASSERT_TRUE(rejectedBar);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*rejectedBar), Ticket::Rejected);
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    // Stale WorldGuard on direct pump discards staged observation when base.applyPacket rejects it.
+    auto staleGuard = guard;
+    --staleGuard.sessionId;
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 6);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const staleGuardEquip = observed.injectGamePacket(ids::PlayerEquipment, "stale-guard-equip");
+    ASSERT_TRUE(staleGuardEquip);
+    observed.pumpOnGameThread(staleGuard);
+    EXPECT_EQ(observed.packetTicketState(*staleGuardEquip), Ticket::Rejected);
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+
+    // Stale WorldGuard on posted batch is rejected before applyPacket runs.
+    int applyCalls = 0;
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        ++applyCalls;
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const staleGuardBar = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(8));
+    ASSERT_TRUE(staleGuardBar);
+    observed.dispatchInjectBatch(staleGuard);
+    EXPECT_EQ(applyCalls, 0);
+    EXPECT_EQ(observed.packetTicketState(*staleGuardBar), Ticket::Rejected);
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    // A staged observation from a rejected dispatch does not leak into the next accepted dispatch.
+    bool shouldStage     = true;
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) -> game::Status {
+        if (shouldStage) {
+            PacketStreamer::observeEntityHotbarSlot(88, 6);
+            return game::makeError(game::ErrorCode::Failed, {}, "applyPacket", "failed");
+        }
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    auto const rejectedStage = observed.injectGamePacket(ids::PlayerEquipment, "reject-stage");
+    ASSERT_TRUE(rejectedStage);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*rejectedStage), Ticket::Rejected);
+
+    shouldStage = false;
+    auto const cleanFollowUp = observed.injectGamePacket(ids::PlayerEquipment, "clean-followup");
+    ASSERT_TRUE(cleanFollowUp);
+    observed.pumpOnGameThread();
+    EXPECT_EQ(observed.packetTicketState(*cleanFollowUp), Ticket::Completed);
+    EXPECT_FALSE(observed.hotbarSlotForRuntimeId(88));
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
 }
 
 } // namespace

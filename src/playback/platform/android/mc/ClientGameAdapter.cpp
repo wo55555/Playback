@@ -5,6 +5,7 @@
 #include "playback/core/events/GameBus.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/anchors/AnchorReport.h"
@@ -596,7 +597,7 @@ int64_t syncSessionBeforeUpdate(
 ) {
     bool const ready  = AndroidEglOverlay::instance().isEglReady();
     bool const launch = game::runtime().canLaunchReplayWorld();
-    if (game::hasSessionStateChanged(previous, current) || ready != eglReady || launch != launchReady) {
+    if (playback::core::replay::hasSessionStateChanged(previous, current) || ready != eglReady || launch != launchReady) {
         dispatchSessionChanged(c, current);
         eglReady    = ready;
         launchReady = launch;

@@ -2,6 +2,7 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/replay/ReplayCommandDispatcher.h"
 
 #include "testing/test_framework.h"
@@ -232,6 +233,65 @@ TEST(ReplayPacketPolicyTest, TrustsOnlyValidReplaySkinsWithoutLivePersona) {
     EXPECT_FALSE(shouldTrustReplaySkin(true, true));
     EXPECT_FALSE(shouldTrustReplaySkin(false, false));
     EXPECT_FALSE(shouldTrustReplaySkin(false, true));
+}
+
+TEST(ReplayPacketPolicyTest, AppliesReplaySkinOnlyWhenValidRemoteAndNotLivePersona) {
+    EXPECT_TRUE(shouldApplyReplaySkin(true, false, false));
+    EXPECT_FALSE(shouldApplyReplaySkin(true, false, true));
+    EXPECT_FALSE(shouldApplyReplaySkin(true, true, false));
+    EXPECT_FALSE(shouldApplyReplaySkin(true, true, true));
+    EXPECT_FALSE(shouldApplyReplaySkin(false, false, false));
+    EXPECT_FALSE(shouldApplyReplaySkin(false, false, true));
+    EXPECT_FALSE(shouldApplyReplaySkin(false, true, false));
+    EXPECT_FALSE(shouldApplyReplaySkin(false, true, true));
+}
+
+TEST(ReplayPacketPolicyTest, SnapshotsEffectiveStagedAddKeysBeforeAndAfterCommit) {
+    using Cache = protocol::ReplaySkinCache<int>;
+    using Uuid  = protocol::PlayerUuid;
+    Uuid const zero{};
+    Uuid const a{1};
+    Uuid const b{2};
+    Uuid const c{3};
+
+    Cache        cache(2);
+    Cache::Batch batch;
+    EXPECT_FALSE(cache.stageAdd(batch, zero, 99));
+    EXPECT_TRUE(cache.stageAdd(batch, a, 10));
+    EXPECT_TRUE(cache.stageAdd(batch, b, 20));
+    EXPECT_TRUE(cache.stageAdd(batch, a, 11));
+    EXPECT_TRUE(cache.stageAdd(batch, c, 30));
+    cache.stageRemove(batch, c);
+
+    auto const snapshot = batch.stagedAddKeys();
+    EXPECT_EQ(snapshot, (std::vector<Uuid>{b, a}));
+    EXPECT_TRUE(batch.stagedRemovals().contains(c));
+
+    cache.commitBatch(std::move(batch));
+    EXPECT_TRUE(batch.stagedAddKeys().empty());
+    EXPECT_EQ(snapshot, (std::vector<Uuid>{b, a}));
+    ASSERT_NE(cache.find(a), nullptr);
+    ASSERT_NE(cache.find(b), nullptr);
+    EXPECT_EQ(*cache.find(a), 11);
+    EXPECT_EQ(*cache.find(b), 20);
+    EXPECT_EQ(cache.find(c), nullptr);
+    EXPECT_EQ(cache.size(), 2u);
+
+    Cache::Batch secondBatch;
+    cache.stageRemove(secondBatch, b);
+    EXPECT_TRUE(cache.stageAdd(secondBatch, b, 21));
+    EXPECT_TRUE(cache.stageAdd(secondBatch, c, 31));
+    EXPECT_EQ(secondBatch.stagedAddKeys(), (std::vector<Uuid>{b, c}));
+    EXPECT_FALSE(secondBatch.stagedRemovals().contains(b));
+
+    cache.commitBatch(std::move(secondBatch));
+    EXPECT_TRUE(secondBatch.stagedAddKeys().empty());
+    EXPECT_EQ(cache.size(), 2u);
+    EXPECT_EQ(cache.find(a), nullptr);
+    ASSERT_NE(cache.find(b), nullptr);
+    ASSERT_NE(cache.find(c), nullptr);
+    EXPECT_EQ(*cache.find(b), 21);
+    EXPECT_EQ(*cache.find(c), 31);
 }
 
 TEST(ReplayPacketPolicyTest, RepairsOnlyMissingPlaceholderOrExactActorFallbackNametags) {

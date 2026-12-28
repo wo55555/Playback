@@ -9,6 +9,8 @@
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/Context.h"
+// Include after SdkCompat.h/Context.h so playback::game::Packet does not shadow ::Packet in PacketReadHooksCallbacks.
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/windows/runtime/VtablePatch.h"
 #include "playback/utils/Log.h"
 
@@ -80,7 +82,7 @@ core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet con
     auto const session = game::client::sessionState(c);
     result.replayActive = true;
     result.worldJoined = mode.joined;
-    result.filterMovementPackets = !game::isNonSpectatorInteractiveSession(session, mode);
+    result.filterMovementPackets = !playback::core::replay::isNonSpectatorInteractiveSession(session, mode);
     result.dimensionTransitionPending = session.waitingForDimensionAck;
     result.dropLocalServerWorldPackets = true;
     auto const id = static_cast<uint32_t>(packet.getId());

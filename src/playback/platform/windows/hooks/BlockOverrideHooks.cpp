@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/mc/Context.h"
 
@@ -48,7 +49,7 @@ void captureBlockChange(BlockSource& source, BlockPos const& pos, Block const& b
         if (!c.onOwner() || c.offline) return;
 
         auto const session = game::client::sessionState(c);
-        if (session.waitingForDimensionAck || session.loadingScreenVisible || !game::isNonSpectatorInteractiveSession(session, mode)
+        if (session.waitingForDimensionAck || session.loadingScreenVisible || !playback::core::replay::isNonSpectatorInteractiveSession(session, mode)
             || session.levelId != c.launch.levelId
             || !core::replay::isReplayWorldId(session.levelId)) {
             return;

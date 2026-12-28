@@ -1,8 +1,11 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include <type_traits>
+
+namespace playback::platform::android::detail {
+void setRestoringReplayNametag(bool active) noexcept;
+} // namespace playback::platform::android::detail
 
 namespace playback::game {
 // The capture callback runs before forward(); replay must also look up the actor before injecting the removal.
@@ -166,25 +169,6 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
         core::protocol::ActorSpawnIds removed{};
         if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
         bool const injected = rt.injectPacketOnGameThread(id, data);
-        if (injected && id == ids::PlayerEquipment && currentGuard(mContext) == g && rt.isPacketCodecReady()) {
-            auto const& p = rt.anchors().packets;
-            if (p.mobEquipmentRuntimeIdOff >= 0 && p.mobEquipmentSelectedSlotOff >= 0
-                && p.mobEquipmentContainerIdOff >= 0) {
-                ScopedMcSharedPtr pktGuard(rt.createNativePacket(ids::PlayerEquipment));
-                if (isSanePtr(pktGuard.sp.ptr) && rt.readNativePacket(pktGuard.sp.ptr, data)) {
-                    auto const* base         = static_cast<std::uint8_t const*>(pktGuard.sp.ptr);
-                    auto const  runtimeId    = readField<std::uint64_t>(base, p.mobEquipmentRuntimeIdOff);
-                    auto const  selectedSlot = readField<std::int32_t>(base, p.mobEquipmentSelectedSlotOff);
-                    auto const  containerId  = readField<std::uint8_t>(base, p.mobEquipmentContainerIdOff);
-                    if (core::replay::shouldObserveReplayHotbarSlot(id, containerId, selectedSlot)) {
-                        core::replay::PacketStreamer::observeEntityHotbarSlot(
-                            runtimeId,
-                            static_cast<std::uint8_t>(selectedSlot)
-                        );
-                    }
-                }
-            }
-        }
         auto const preview = core::replay::planReplayHeldMap(id, injected, true, true);
         if (preview.observe || preview.target != core::replay::ReplayHeldMapTarget::None) {
             bool const current = currentGuard(mContext) == g;
@@ -240,12 +224,19 @@ using namespace internal;
 
 void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn) try {
     // Our synthetic SetActorData also runs the post-dispatch repair hook.
+    // NEEDS NEW ANCHOR: replace synthetic SetActorData injection with a direct setNameTag call once anchored.
     static thread_local bool repairing = false;
     if (repairing) return;
     struct ScopedFlag {
         bool& flag;
-        explicit ScopedFlag(bool& f) noexcept : flag(f) { flag = true; }
-        ~ScopedFlag() { flag = false; }
+        explicit ScopedFlag(bool& f) noexcept : flag(f) {
+            flag = true;
+            platform::android::detail::setRestoringReplayNametag(true);
+        }
+        ~ScopedFlag() {
+            platform::android::detail::setRestoringReplayNametag(false);
+            flag = false;
+        }
     } guard(repairing);
 
     // Old recordings and minimal spawns may carry only the AddPlayer header name.

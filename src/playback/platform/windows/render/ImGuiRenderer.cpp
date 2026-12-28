@@ -12,6 +12,7 @@
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -1722,7 +1723,7 @@ bool ImGuiRenderer::renderInternal(
         nativeMenuOpen = session.inWorld && !state.browser.visible && !recordDialogVisible && session.screenOpen
                       && !session.screenName.empty() && session.screenName != "hud_screen"
                       && !(session.replayPreview && core::replay::isReplayPoppableScreen(session.screenName));
-        nonSpectatorMode = state.editorVisible && game::isNonSpectatorSession(session);
+        nonSpectatorMode = state.editorVisible && playback::core::replay::isNonSpectatorSession(session);
         if (pauseScreenOpen && !p.wasPauseScreenOpen && !exportActive && !state.paused && p.editorContext) {
             EditorAction pauseAction{};
             pauseAction.type  = EditorActionType::SetPaused;

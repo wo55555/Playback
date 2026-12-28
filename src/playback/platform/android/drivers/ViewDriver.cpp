@@ -216,7 +216,7 @@ struct InventoryView {
         mode     = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(p);
         return get && selected >= 0 && selected < 9;
     }
-    bool syncSelection(Anchors const& a, RecorderHotbarOverride& selection, std::optional<int> slot) const {
+    bool syncSelection(Anchors const& a, core::replay::RecorderHotbarOverride& selection, std::optional<int> slot) const {
         auto current = [&] { return readField<int>(supplies, a.playerInventorySelectedOff); };
         return selection.sync(current(), slot, [&](int target) {
             if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return false;
@@ -560,14 +560,14 @@ struct HudEquipment {
 };
 
 struct SavedHud {
-    AirMirror                 airMirror;
-    int                       mode{};
-    RecorderHotbarOverride    selection;
-    std::optional<McTagOwner> offhand;
-    std::optional<ArmorTags>  baselineArmor;
-    std::string               baselineAttributes;
-    std::string               lastArmorPayload, lastHudAttributesPayload;
-    uint64_t                  localId{}, attributeSubject{};
+    AirMirror                            airMirror;
+    int                                  mode{};
+    core::replay::RecorderHotbarOverride selection;
+    std::optional<McTagOwner>            offhand;
+    std::optional<ArmorTags>             baselineArmor;
+    std::string                          baselineAttributes;
+    std::string                          lastArmorPayload, lastHudAttributesPayload;
+    uint64_t                             localId{}, attributeSubject{};
 
     bool restoreArmor(Context& c, InventoryView const& local, Anchors const& a) {
         if (lastArmorPayload.empty()) return true;
@@ -2300,7 +2300,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         bool const mirror = o.mirrorHud || o.mirrorSkin;
         bool const sceneFilter = !scene.isDefault();
         bool const filter = sceneFilter || !v.hiddenRuntimeIds.empty() || v.hideSubject;
-        auto const handPass = p.subjectHandPass(g);
+        auto const handPass = core::replay::subjectHandPass(p, g);
         auto const plan = core::replay::evaluateEnvironmentPresentation(e);
         bool const emptyTarget = core::replay::isPresentationEmptyTarget({
             .nativeFree              = nativeFree,

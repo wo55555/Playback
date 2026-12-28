@@ -10,6 +10,7 @@
 #include <span>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace playback::core::protocol {
 
@@ -50,7 +51,13 @@ class ReplaySkinCache {
 public:
     struct Batch {
         [[nodiscard]] bool           empty() const noexcept { return adds.entries.empty() && removals.empty(); }
-        [[nodiscard]] Entries const& stagedAdds() const noexcept { return adds.entries; }
+        [[nodiscard]] Entries const&              stagedAdds() const noexcept { return adds.entries; }
+        [[nodiscard]] std::vector<PlayerUuid>     stagedAddKeys() const {
+            std::vector<PlayerUuid> keys;
+            keys.reserve(adds.entries.size());
+            for (auto const& entry : adds.entries) keys.push_back(entry.first);
+            return keys;
+        }
         [[nodiscard]] std::set<PlayerUuid> const& stagedRemovals() const noexcept { return removals; }
         [[nodiscard]] SkinHandle const* findAdded(PlayerUuid const& uuid) const noexcept { return adds.find(uuid); }
 
