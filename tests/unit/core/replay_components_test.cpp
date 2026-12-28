@@ -633,6 +633,45 @@ TEST(DeferredSeekMoveCoalescerTest, CoalescesPerActorToLatestSamplePreservingFir
     EXPECT_EQ(remaining[0].actorUniqueId, 300);
 }
 
+TEST(ReplayMemorySoundCacheTest, ValidatesPayloadSizeAndSoundParameters) {
+    using Spec = MemorySoundRequestSpec;
+    constexpr std::size_t limit = 16u * 1024u * 1024u;
+    EXPECT_FALSE(isValidMemorySoundRequest({0}));
+    EXPECT_TRUE(isValidMemorySoundRequest({limit}));
+    EXPECT_FALSE(isValidMemorySoundRequest({limit + 1}));
+    EXPECT_TRUE(isValidMemorySoundRequest({.byteSize = 1, .volume = 0.0f}));
+    EXPECT_FALSE(isValidMemorySoundRequest({.byteSize = 1, .pitch = 0.0f}));
+    for (auto field : {&Spec::volume, &Spec::pitch, &Spec::minDistance, &Spec::maxDistance}) {
+        Spec request{1};
+        request.*field = -1.0f;
+        EXPECT_FALSE(isValidMemorySoundRequest(request));
+        request.*field = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_FALSE(isValidMemorySoundRequest(request));
+    }
+}
+
+TEST(ReplayMemorySoundCacheTest, ValidatesFiniteListenerCoordinatesAndOptionalMasterGain) {
+    auto const nan = std::numeric_limits<float>::quiet_NaN();
+    auto const inf = std::numeric_limits<float>::infinity();
+    EXPECT_TRUE(isValidAudioListenerPos(-1.0f, 0.0f, 1.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(nan, 0.0f, 0.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(0.0f, inf, 0.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(0.0f, 0.0f, -inf));
+
+    EXPECT_TRUE(isValidMasterGain(std::nullopt));
+    EXPECT_TRUE(isValidMasterGain(0.0f));
+    EXPECT_TRUE(isValidMasterGain(1.0f));
+    EXPECT_FALSE(isValidMasterGain(-1.0f));
+    EXPECT_FALSE(isValidMasterGain(nan));
+    EXPECT_FALSE(isValidMasterGain(inf));
+}
+
+TEST(ReplayMemorySoundCacheTest, EvictsAtActiveVoiceLimit) {
+    EXPECT_FALSE(shouldEvictMemorySoundVoice(63));
+    EXPECT_TRUE(shouldEvictMemorySoundVoice(64));
+    EXPECT_TRUE(shouldEvictMemorySoundVoice(65));
+}
+
 TEST(ReplayMemorySoundCacheTest, FormatsContentAddressedArchivePath) {
     EXPECT_EQ(formatMemorySoundArchivePath(0x1234abcdULL), "sounds/000000001234abcd.bin");
 }

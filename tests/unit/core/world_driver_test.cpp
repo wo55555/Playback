@@ -12,6 +12,7 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -1422,6 +1423,124 @@ TEST(PreviewFramePolicyTest, CameraViewRejectsNonFinitePositionsAndAnglesOnEithe
             EXPECT_FALSE(sameCameraView(valid, view));
         }
     }
+}
+
+TEST(PreviewFramePolicyTest, OfflineRenderLimitsApplyAfterSupersamplingWithoutOverflow) {
+    EXPECT_TRUE(validateOfflineRenderSpec({}));
+    EXPECT_FALSE(validateOfflineRenderSpec({.sampleCount = 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 0}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 360, 0}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 360, 1, 0}));
+    EXPECT_TRUE(validateOfflineRenderSpec({16384, 16384}));
+    EXPECT_FALSE(validateOfflineRenderSpec({16385, 1}));
+    EXPECT_TRUE(validateOfflineRenderSpec({8192, 8192, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({8193, 8192, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({8192, 8193, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({0x80000000u, 1, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({1, 0x80000000u, 1, 2}));
+}
+
+TEST(PreviewFramePolicyTest, ExportCaptureInheritsSizeAndRequiresConsistentOpenTapKey) {
+    using Result = RenderValidationResult;
+    OfflineRenderSpec const offline{640, 360, 1, 2};
+    FrameCaptureSpec        spec{.isExport = true, .hasCallback = true, .alphaKey = 0x123456u};
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, false), Result::Ok);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::AlphaKeyMismatch);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, 0x123457u, true), Result::AlphaKeyMismatch);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, 0x123456u, true), Result::Ok);
+
+    spec.targetWidth  = 640;
+    spec.targetHeight = 360;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, spec.alphaKey, true), Result::Ok);
+    spec.targetHeight = 361;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, spec.alphaKey, true), Result::SizeMismatch);
+    spec.isExport = false;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::Ok);
+    spec.purposeValid = false;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::Invalid);
+    spec.purposeValid = true;
+    spec.alphaKey     = 0x1000000u;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, false), Result::Invalid);
+}
+
+TEST(PreviewFramePolicyTest, RenderSampleRequiresValidTimesAndMatchingCapturePass) {
+    using Spec = RenderSampleSpec;
+    Spec const valid{true, true, true, true, true, true};
+    EXPECT_TRUE(validateRenderSampleSpec(valid));
+    for (auto field : {&Spec::hasCallback, &Spec::replayTimeValid, &Spec::clientTimeValid, &Spec::hasCapture,
+                       &Spec::passValid, &Spec::passIsCapture}) {
+        auto sample   = valid;
+        sample.*field = false;
+        EXPECT_FALSE(validateRenderSampleSpec(sample));
+    }
+    auto sample          = valid;
+    sample.hasCapture    = false;
+    sample.passIsCapture = false;
+    EXPECT_TRUE(validateRenderSampleSpec(sample));
+    sample.wholeTicks = -1;
+    EXPECT_FALSE(validateRenderSampleSpec(sample));
+    sample.wholeTicks = 0;
+    sample.deltaTicks = -0.5f;
+    EXPECT_FALSE(validateRenderSampleSpec(sample));
+    for (float invalid : nonFiniteValues) {
+        sample.deltaTicks = invalid;
+        EXPECT_FALSE(validateRenderSampleSpec(sample));
+    }
+}
+
+TEST(PreviewFramePolicyTest, DirectScaleRequiresSizedThumbnailWithoutChromaKey) {
+    EXPECT_TRUE(canUseDirectThumbnailScale(true, std::nullopt, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(false, std::nullopt, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, 0u, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, std::nullopt, 0, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, std::nullopt, 160, 0));
+}
+
+TEST(PreviewFramePolicyTest, RenderUiRequiresEveryStabilityCondition) {
+    using Inputs = RenderUiStabilityInputs;
+    Inputs const ready{true, true, true, true, true, true};
+    EXPECT_TRUE(isRenderUiStable(ready));
+    for (auto field : {&Inputs::clockApplied, &Inputs::inWorldNoMenu, &Inputs::noLoadingScreen,
+                       &Inputs::noProgressScreen, &Inputs::noWorldProgressScreen, &Inputs::noPendingAck}) {
+        auto inputs   = ready;
+        inputs.*field = false;
+        EXPECT_FALSE(isRenderUiStable(inputs));
+    }
+}
+
+TEST(PreviewFramePolicyTest, ChromaKeyClearsOnlyAlphaOfExactRgbMatches) {
+    using B = std::byte;
+    std::vector<B> pixels{B{0x12}, B{0x34}, B{0x56}, B{128}, B{0x12}, B{0x34}, B{0x57}, B{255}};
+    auto           expected = pixels;
+    expected[3]             = B{0};
+    applyChromaKeyRgba(pixels, 0x123456u);
+    EXPECT_EQ(pixels, expected);
+}
+
+TEST(PreviewFramePolicyTest, BoxDownsampleAveragesEachChannelInPlace) {
+    using B = std::byte;
+    std::vector<B> pixels{
+        B{0}, B{10}, B{20}, B{0}, B{4}, B{14}, B{24}, B{255},
+        B{8}, B{18}, B{28}, B{0}, B{12}, B{22}, B{32}, B{255}
+    };
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 2, 0, 1, pixels));
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 2, 3, 1, pixels));
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 3, 1, 1, pixels));
+    ASSERT_TRUE(boxDownsampleRgba(pixels, 2, 2, 1, 1, pixels));
+    EXPECT_EQ(pixels, (std::vector<B>{B{6}, B{16}, B{26}, B{127}}));
+}
+
+TEST(PreviewFramePolicyTest, CapturedRowsCheckPitchSkipPaddingAndConvertBgra) {
+    using B      = std::byte;
+    using Format = CapturePixelFormat;
+    std::vector<B> const src{B{1}, B{2}, B{3}, B{4}, B{99}, B{5}, B{6}, B{7}, B{8}, B{99}};
+    std::vector<B>       dst;
+    EXPECT_FALSE(copyCapturedRowsToRgba(src, 1, 2, 3, Format::Rgba8, dst));
+    EXPECT_FALSE(copyCapturedRowsToRgba(src, 1, 2, 6, Format::Rgba8, dst));
+    ASSERT_TRUE(copyCapturedRowsToRgba(src, 1, 2, 5, Format::Rgba8, dst));
+    EXPECT_EQ(dst, (std::vector<B>{B{1}, B{2}, B{3}, B{4}, B{5}, B{6}, B{7}, B{8}}));
+    ASSERT_TRUE(copyCapturedRowsToRgba(src, 1, 2, 5, Format::Bgra8, dst));
+    EXPECT_EQ(dst, (std::vector<B>{B{3}, B{2}, B{1}, B{4}, B{7}, B{6}, B{5}, B{8}}));
 }
 
 TEST(PreviewFramePolicyTest, NonSpectatorClearsSamplesAndPassesNativePartial) {

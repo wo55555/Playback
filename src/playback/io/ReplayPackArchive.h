@@ -2,6 +2,7 @@
 
 #include "playback/io/ArchiveEntryWriter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -82,6 +83,35 @@ struct PackCopyResult {
 [[nodiscard]] std::optional<EmbeddedPackIndex>             parseEmbeddedPackIndex(std::string_view indexJson);
 [[nodiscard]] std::optional<PackCopyResult>
 copyPackDirectory(std::filesystem::path const& source, std::filesystem::path const& destination);
+
+enum class PackCacheLoadOutcome : std::uint8_t { ClearOnly, Loaded, RecoverableMiss, RollbackRequired };
+
+template <typename T, typename Proj>
+void stableOrderPacksByPriority(std::vector<T>& packs, Proj priority) {
+    std::ranges::stable_sort(packs, {}, priority);
+}
+
+[[nodiscard]] inline bool matchesPackIdentity(
+    std::string_view uuidA,
+    std::string_view verA,
+    std::string_view uuidB,
+    std::string_view verB
+) {
+    return packKey(uuidA, verA) == packKey(uuidB, verB);
+}
+
+[[nodiscard]] constexpr PackCacheLoadOutcome classifyCachedPackLoad(
+    bool requestedEmpty,
+    bool refreshOk,
+    bool hasMountedSources,
+    bool foundRecordedPack
+) noexcept {
+    if (requestedEmpty) return PackCacheLoadOutcome::ClearOnly;
+    if (!refreshOk) return PackCacheLoadOutcome::RollbackRequired;
+    // A clean miss still needs cache cleanup before the caller can recover.
+    if (!hasMountedSources && !foundRecordedPack) return PackCacheLoadOutcome::RecoverableMiss;
+    return PackCacheLoadOutcome::Loaded;
+}
 
 // Pack worker thread: zips each loaded pack into <recordDir>/resource_packs/<folder>.zip.
 EmbedJobResult embedServerPacks(

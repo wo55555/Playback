@@ -1,3 +1,4 @@
+#include "playback/core/ui/SettingsSchema.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/profiles/TargetProfile.h"
@@ -199,17 +200,14 @@ std::string AndroidSystemDriver::platformName() { return "android"; }
 std::string AndroidSystemDriver::activeLocale() {
     char locale[PROP_VALUE_MAX]{};
     if (!__system_property_get("persist.sys.locale", locale)) __system_property_get("ro.product.locale", locale);
-    std::string result = *locale ? locale : "en_US";
-    std::replace(result.begin(), result.end(), '-', '_');
-    return result;
+    return core::ui::normalizeLocaleTag(locale);
 }
 bool AndroidSystemDriver::isTouchPrimary() { return true; }
 static std::filesystem::path preference(PreferenceFile file) {
-    constexpr char const* files[]{"editor-layout.json", "recording-indicator.json", "replay.json", "config.json"};
-    auto                  index = static_cast<size_t>(file);
-    auto                  root  = modDirectory();
-    if (index >= std::size(files) || root.empty()) return {};
-    return root / "config" / files[index];
+    auto const name = core::ui::preferenceFileName(file);
+    auto const root = modDirectory();
+    if (name.empty() || root.empty()) return {};
+    return root / "config" / name;
 }
 Result<std::optional<std::string>> AndroidSystemDriver::readPreference(PreferenceFile file) {
     auto& c = mContext;
@@ -218,8 +216,8 @@ Result<std::optional<std::string>> AndroidSystemDriver::readPreference(Preferenc
     if (path.empty()) return unavailable("readPreference");
     std::error_code ec;
     bool            exists = std::filesystem::exists(path, ec);
-    if (!ec && !exists && file == PreferenceFile::EditorLayout) {
-        path   = modDirectory() / "editor-layout.json";
+    if (!ec && !exists && core::ui::usesLegacyModRootFallback(file)) {
+        path   = modDirectory() / path.filename();
         exists = std::filesystem::exists(path, ec);
     }
     if (!exists && !ec) return std::optional<std::string>{};
@@ -273,7 +271,7 @@ Result<std::vector<ResourcePackEntry>> AndroidSystemDriver::activeResourcePacks(
         return out;
     });
 }
-Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> entries) {
+Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> requested) {
     auto& c = mContext;
     return onGameThread<ResourcePackMountReport>(
         c,
@@ -282,12 +280,14 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
         [&](Runtime& rt) -> Result<ResourcePackMountReport> {
             if (!rt.areResourcePacksReady()) return unavailable("mountResourcePacks");
             ResourcePackMountReport report;
-            if (entries.empty()) {
+            if (requested.empty()) {
                 report.allMounted = true;
                 return report;
             }
             namespace fs = std::filesystem;
             namespace packs = core::io::packs;
+            std::vector<ResourcePackEntry> entries(requested.begin(), requested.end());
+            packs::stableOrderPacksByPriority(entries, &ResourcePackEntry::priority);
             auto const cache = modDirectory() / "data/cache";
             auto const embedded = core::util::utf8ToPath(entries.front().path).parent_path();
             auto root = embedded.parent_path();

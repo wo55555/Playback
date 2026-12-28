@@ -86,6 +86,38 @@ void addZipEntry(zip_t* archive, std::string const& name, std::string const& con
     ASSERT_GE(index, 0);
 }
 
+TEST(ReplayPackArchiveTest, OrdersByAscendingPriorityPreservingTies) {
+    struct Pack {
+        int              priority;
+        std::string_view name;
+    };
+    std::vector<Pack> ordered{{2, "second"}, {1, "first"}, {2, "third"}, {0, "base"}};
+    packs::stableOrderPacksByPriority(ordered, &Pack::priority);
+    ASSERT_EQ(ordered.size(), 4u);
+    EXPECT_EQ(ordered[0].name, "base");
+    EXPECT_EQ(ordered[1].name, "first");
+    EXPECT_EQ(ordered[2].name, "second");
+    EXPECT_EQ(ordered[3].name, "third");
+}
+
+TEST(ReplayPackArchiveTest, IdentityIgnoresUuidCaseAndRequiresExactVersion) {
+    constexpr std::string_view upper = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+    constexpr std::string_view lower = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    EXPECT_TRUE(packs::matchesPackIdentity(upper, "1.2.3-Beta", lower, "1.2.3-Beta"));
+    EXPECT_FALSE(packs::matchesPackIdentity(upper, "1.2.3-Beta", lower, "1.2.3-beta"));
+    EXPECT_FALSE(packs::matchesPackIdentity(upper, "1.2.3", lower, "1.2.4"));
+    EXPECT_FALSE(packs::matchesPackIdentity(upper, "1.2.3", "11111111-2222-3333-4444-555555555555", "1.2.3"));
+}
+
+TEST(ReplayPackArchiveTest, ClassifiesCachedPackLoadAndRecovery) {
+    using Outcome = packs::PackCacheLoadOutcome;
+    EXPECT_EQ(packs::classifyCachedPackLoad(true, false, false, false), Outcome::ClearOnly);
+    EXPECT_EQ(packs::classifyCachedPackLoad(false, false, false, false), Outcome::RollbackRequired);
+    EXPECT_EQ(packs::classifyCachedPackLoad(false, true, false, false), Outcome::RecoverableMiss);
+    EXPECT_EQ(packs::classifyCachedPackLoad(false, true, true, false), Outcome::Loaded);
+    EXPECT_EQ(packs::classifyCachedPackLoad(false, true, false, true), Outcome::Loaded);
+}
+
 TEST(ReplayPackArchiveTest, PackKeyAndFolderNormalization) {
     EXPECT_EQ(
         packs::packKey("A1B2C3D4-E5F6-7890-ABCD-EF1234567890", "1.2.3-Beta"),

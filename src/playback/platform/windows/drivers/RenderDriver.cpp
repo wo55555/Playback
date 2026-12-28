@@ -5,6 +5,7 @@
 #include "mc/deps/renderer/ViewportInfo.h"
 #include "mc/entity/components/DimensionStateComponent.h"
 #include "mc/entity/components/LoadingStateComponent.h"
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
@@ -48,10 +49,17 @@ void completeStep(Context& c, bool submitted, Error error = {}) {
     receipt.error          = std::move(error);
     clearOfflineRenderClockSample(step.clock);
     visuals::setExportChunkFadeSkip(false);
-    if (c.renderGuard != client::sessionState(c).guard) receipt.error = stale("render.renderSample");
+    auto const session = client::sessionState(c);
+    if (c.renderGuard != session.guard) receipt.error = stale("render.renderSample");
     if (auto ci = clientInstance()) {
-        receipt.uiStable = ci->isInWorldAndNotShowingAnyMenuScreens() && !ci->isShowingLoadingScreen()
-                        && !ci->isShowingProgressScreen() && !ci->isShowingWorldProgressScreen();
+        receipt.uiStable = core::replay::isRenderUiStable({
+            .clockApplied          = receipt.clockApplied,
+            .inWorldNoMenu         = ci->isInWorldAndNotShowingAnyMenuScreens(),
+            .noLoadingScreen       = !ci->isShowingLoadingScreen(),
+            .noProgressScreen      = !ci->isShowingProgressScreen(),
+            .noWorldProgressScreen = !ci->isShowingWorldProgressScreen(),
+            .noPendingAck          = !session.waitingForDimensionAck,
+        });
         receipt.renderSizeChanged = c.offline && c.offline->width;
         auto m                    = render::surfaceMetrics(c);
         if (auto* surface = std::get_if<SurfaceMetrics>(&m)) receipt.surface = *surface;
@@ -110,22 +118,16 @@ void pollFrames(Context& c) {
         out.width      = frame->width;
         out.height     = frame->height;
         out.alphaKeyed = frame->alphaKeyed;
-        auto& request  = it->second.request;
-        auto  pitch    = uint64_t(out.width) * 4;
-        if (!out.width || !out.height || pitch > frame->rowPitch
-            || uint64_t(frame->rowPitch) * out.height > frame->pixels.size()
-            || (request.targetWidth && (request.targetWidth != out.width || request.targetHeight != out.height))
-            || (request.alphaKey && !out.alphaKeyed))
+        auto const& request = it->second.request;
+        using core::replay::CapturePixelFormat;
+        auto const format = frame->pixelFormat == visuals::FramePixelFormat::Bgra8 ? CapturePixelFormat::Bgra8
+                                                                                  : CapturePixelFormat::Rgba8;
+        if ((request.targetWidth && (request.targetWidth != out.width || request.targetHeight != out.height))
+            || (request.alphaKey && !out.alphaKeyed)
+            || !core::replay::copyCapturedRowsToRgba(
+                frame->pixels, out.width, out.height, frame->rowPitch, format, out.rgbaBytes
+            ))
             out.error = failed("render.download");
-        else {
-            out.rgbaBytes.resize(pitch * out.height);
-            for (uint32_t i = 0; i < out.height; ++i) {
-                auto* row = out.rgbaBytes.data() + pitch * i;
-                std::copy_n(frame->pixels.data() + size_t(frame->rowPitch) * i, pitch, row);
-                if (frame->pixelFormat == visuals::FramePixelFormat::Bgra8)
-                    for (size_t x = 0; x < pitch; x += 4) std::swap(row[x], row[x + 2]);
-            }
-        }
         finish(c, it->first, std::move(out));
     }
     if (c.tapOpen) {
@@ -144,6 +146,10 @@ namespace render {
 namespace {
 using namespace native;
 using namespace exporting;
+
+core::replay::OfflineRenderSpec offlineSpec(OfflineRenderSettings const& s) noexcept {
+    return {s.width, s.height, s.capacity, s.sampleCount};
+}
 
 class WindowsRenderDriver final : public game::IRenderCap {
     game::Context& mContext;
@@ -182,9 +188,20 @@ Result<Ticket> WindowsRenderDriver::requestFrameCapture(
 ) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
-    if (!done || r.ptsDenominator <= 0 || bool(r.targetWidth) != bool(r.targetHeight) || r.targetWidth > 16384
-        || r.targetHeight > 16384 || r.alphaKey.value_or(0) > 0xffffff || r.purpose > CapturePurpose::Export)
-        return invalid(__func__);
+    using core::replay::RenderValidationResult;
+    auto const validation = core::replay::validateFrameCaptureSpec(
+        {.isExport       = r.purpose == CapturePurpose::Export,
+         .hasCallback    = bool(done),
+         .targetWidth    = r.targetWidth,
+         .targetHeight   = r.targetHeight,
+         .ptsDenominator = r.ptsDenominator,
+         .alphaKey       = r.alphaKey,
+         .purposeValid   = r.purpose <= CapturePurpose::Export},
+        c.offline ? std::optional{offlineSpec(*c.offline)} : std::nullopt,
+        c.alphaKey,
+        c.tapOpen
+    );
+    if (validation == RenderValidationResult::Invalid) return invalid(__func__);
     if (!c.renderer) return unavailable(__func__);
     if (c.ending) return busy(__func__);
     auto ticket = c.ticket();
@@ -203,7 +220,7 @@ Result<Ticket> WindowsRenderDriver::requestFrameCapture(
         if (c.thumbnail || c.captures.size() >= c.offline->capacity) return busy(__func__);
         for (auto& [_, cap] : c.captures)
             if (cap.request.frameIndex == r.frameIndex) return busy(__func__);
-        if (c.tapOpen && r.alphaKey != c.alphaKey) return invalid(__func__);
+        if (validation != RenderValidationResult::Ok) return invalid(__func__);
         if (!c.tapOpen) {
             if (!c.renderer->openExportCapture(c.offline->capacity, c.offline->sampleCount, r.alphaKey))
                 return busy(__func__);
@@ -218,9 +235,7 @@ Status WindowsRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettin
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (c.offline || c.ending || c.renderCallbacks) return busy(__func__);
-    if (!s.capacity || !s.sampleCount || bool(s.width) != bool(s.height) || (!s.width && s.sampleCount != 1)
-        || uint64_t(s.width) * s.sampleCount > 16384 || uint64_t(s.height) * s.sampleCount > 16384)
-        return invalid(__func__);
+    if (!core::replay::validateOfflineRenderSpec(offlineSpec(s))) return invalid(__func__);
     if (!c.renderer || !isOfflineRenderClockAvailable()) return unavailable(__func__);
     auto metrics = surfaceMetrics();
     if (auto* e = errorOf(metrics)) return *e;
@@ -284,8 +299,16 @@ Result<Ticket> WindowsRenderDriver::renderSample(
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     if (!c.offline || c.renderGuard != g || !c.renderer) return unavailable(__func__);
     if (c.step || c.ending) return busy(__func__);
-    if (!done || !s.replayTime.isValid() || !s.clientTime.isValid() || !std::isfinite(s.deltaTicks) || s.deltaTicks < 0
-        || s.wholeTicks < 0 || s.pass > RenderPass::Capture || bool(s.capture) != (s.pass == RenderPass::Capture))
+    if (!core::replay::validateRenderSampleSpec({
+            .hasCallback     = bool(done),
+            .replayTimeValid = s.replayTime.isValid(),
+            .clientTimeValid = s.clientTime.isValid(),
+            .hasCapture      = s.capture.has_value(),
+            .passValid       = s.pass <= RenderPass::Capture,
+            .passIsCapture   = s.pass == RenderPass::Capture,
+            .deltaTicks      = s.deltaTicks,
+            .wholeTicks      = s.wholeTicks,
+        }))
         return invalid(__func__);
     Context::Capture* cap = nullptr;
     if (s.capture) {

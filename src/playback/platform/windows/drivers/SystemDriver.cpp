@@ -1,4 +1,5 @@
 #include "playback/platform/windows/drivers/WorldInternal.h"
+#include "playback/core/ui/SettingsSchema.h"
 #include "playback/io/ReplayPackArchive.h"
 #include "ll/api/Versions.h"
 #include "ll/api/mod/NativeMod.h"
@@ -136,10 +137,9 @@ std::string utf8(fs::path const& path) {
     auto s = path.u8string();
     return {reinterpret_cast<char const*>(s.data()), s.size()};
 }
-std::mutex            fileLocks[4];
-constexpr char const* names[] = {"editor-layout.json", "recording-indicator.json", "replay.json", "config.json"};
-auto&                 mod() { return *ll::mod::NativeMod::current(); }
-ResourcePackEntry     entry(PackManifest const& m, uint32_t priority) {
+std::mutex        fileLocks[4];
+auto&             mod() { return *ll::mod::NativeMod::current(); }
+ResourcePackEntry entry(PackManifest const& m, uint32_t priority) {
     return {
         m.mIdentity->mId->asString(),
         m.mIdentity->mVersion->asString(),
@@ -203,21 +203,22 @@ int32_t WindowsSystemDriver::protocolVersion() { return static_cast<int32_t>(ll:
 std::string WindowsSystemDriver::platformName() { return "windows"; }
 std::string WindowsSystemDriver::activeLocale() {
     wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
-    if (!GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH)) return "en_US";
+    if (!GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH)) return core::ui::normalizeLocaleTag({});
     std::string locale;
     for (auto ch : name) {
         if (!ch) break;
-        locale += ch == L'-' ? '_' : char(ch);
+        locale += char(ch);
     }
-    return locale;
+    return core::ui::normalizeLocaleTag(locale);
 }
 bool WindowsSystemDriver::isTouchPrimary() { return false; }
 Result<std::optional<std::string>> WindowsSystemDriver::readPreference(PreferenceFile file) try {
-    auto i = static_cast<size_t>(file);
-    if (i >= std::size(names)) return invalid(__func__);
+    auto const i    = static_cast<size_t>(file);
+    auto const name = core::ui::preferenceFileName(file);
+    if (name.empty() || i >= std::size(fileLocks)) return invalid(__func__);
     std::lock_guard l(fileLocks[i]);
-    auto            path = mod().getConfigDir() / names[i];
-    if (!fs::exists(path) && i == 0) path = mod().getModDir() / names[i];
+    auto            path = mod().getConfigDir() / name;
+    if (core::ui::usesLegacyModRootFallback(file) && !fs::exists(path)) path = mod().getModDir() / name;
     if (!fs::exists(path)) return std::optional<std::string>{};
     std::ifstream in(path, std::ios::binary);
     if (!in) return failed(__func__);
@@ -228,10 +229,11 @@ Result<std::optional<std::string>> WindowsSystemDriver::readPreference(Preferenc
     return failed(__func__);
 }
 Status WindowsSystemDriver::writePreference(PreferenceFile file, std::string_view text) try {
-    auto i = static_cast<size_t>(file);
-    if (i >= std::size(names)) return invalid(__func__);
+    auto const i    = static_cast<size_t>(file);
+    auto const name = core::ui::preferenceFileName(file);
+    if (name.empty() || i >= std::size(fileLocks)) return invalid(__func__);
     std::lock_guard l(fileLocks[i]);
-    auto            path = mod().getConfigDir() / names[i];
+    auto            path = mod().getConfigDir() / name;
     fs::create_directories(path.parent_path());
     auto temp  = path;
     temp      += L".tmp";
@@ -293,7 +295,7 @@ Result<ResourcePackMountReport> WindowsSystemDriver::mountResourcePacks(std::spa
     auto&                          sources = *cache->mPackSources;
     ResourcePackMountReport        report;
     std::vector<ResourcePackEntry> ordered(entries.begin(), entries.end());
-    std::ranges::stable_sort(ordered, {}, &ResourcePackEntry::priority);
+    core::io::packs::stableOrderPacksByPriority(ordered, &ResourcePackEntry::priority);
     c.mounted.reserve(c.mounted.size() + ordered.size());
     for (auto& pack : ordered) try {
             auto path = fs::u8path(pack.path);
@@ -313,7 +315,7 @@ Result<ResourcePackMountReport> WindowsSystemDriver::mountResourcePacks(std::spa
             bool found = false;
             repo.forEachPack([&](ResourcePack const& p) {
                 auto e = entry(compat::manifestOf(p), 0);
-                if (e.uuid == pack.uuid && e.version == pack.version) found = true;
+                if (core::io::packs::matchesPackIdentity(e.uuid, e.version, pack.uuid, pack.version)) found = true;
             });
             if (found) report.mountedIds.push_back(pack.uuid);
             else report.failures.push_back(error(ErrorCode::Failed, __func__, pack.uuid));
@@ -362,9 +364,12 @@ Status removeCachedResourcePacks(Context& c) try {
 }
 
 Status loadCachedResourcePacks(Context& c, ::ResourcePacksInfoPacket const& info) try {
+    using core::io::packs::classifyCachedPackLoad;
+    using core::io::packs::PackCacheLoadOutcome;
     if (!c.onOwner()) return native::wrongThread(__func__);
     auto const& packs = compat::resourcePacksOf(info);
-    if (packs.empty()) return removeCachedResourcePacks(c);
+    if (classifyCachedPackLoad(packs.empty(), false, false, false) == PackCacheLoadOutcome::ClearOnly)
+        return removeCachedResourcePacks(c);
     auto ci = clientInstance();
     if (!ci) return native::unavailable(__func__);
     auto& repository = ci->getResourcePackRepository();
@@ -387,8 +392,8 @@ Status loadCachedResourcePacks(Context& c, ::ResourcePacksInfoPacket const& info
         auto& repo  = static_cast<ResourcePackRepository&>(repository);
         auto status = refreshMountedSources(c, repo);
         // addCachedResourcePacks returns void. A clean miss is recoverable; SDK failures are not.
+        bool found = false;
         if (isOk(status) && c.mounted.empty()) {
-            bool found = false;
             repo.forEachPack([&](ResourcePack const& pack) {
                 if (found) return;
                 auto const& manifest = compat::manifestOf(pack);
@@ -397,9 +402,11 @@ Status loadCachedResourcePacks(Context& c, ::ResourcePacksInfoPacket const& info
                 auto const key = core::io::packs::packKey(id.mId->asString(), id.mVersion->asString());
                 found = std::ranges::find(identities, key) != identities.end();
             });
-            if (!found) status = native::error(ErrorCode::Rejected, "resourcePackCache", "No recorded packs in cache");
         }
-        if (isOk(status)) return status;
+        auto const outcome = classifyCachedPackLoad(false, isOk(status), !c.mounted.empty(), found);
+        if (outcome == PackCacheLoadOutcome::Loaded) return status;
+        if (outcome == PackCacheLoadOutcome::RecoverableMiss)
+            status = native::error(ErrorCode::Rejected, "resourcePackCache", "No recorded packs in cache");
         auto rollback = removeCachedResourcePacks(c);
         return isOk(rollback) ? status : rollback;
     } catch (...) {

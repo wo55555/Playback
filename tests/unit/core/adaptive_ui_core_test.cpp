@@ -606,6 +606,28 @@ TEST(AdaptiveUiCoreTest, SolvesFloatingPillLayoutAndFormatsDuration) {
     EXPECT_EQ(formatFloatingPillDuration(20 * 65), "01:05");
 }
 
+TEST(AdaptiveUiCoreTest, MapsPreferenceFilesAndLimitsLegacyFallbackToEditorLayout) {
+    using File = game::PreferenceFile;
+    constexpr auto unknown = static_cast<File>(255);
+    EXPECT_EQ(preferenceFileName(File::EditorLayout), "editor-layout.json");
+    EXPECT_EQ(preferenceFileName(File::RecordingIndicator), "recording-indicator.json");
+    EXPECT_EQ(preferenceFileName(File::Replay), "replay.json");
+    EXPECT_EQ(preferenceFileName(File::Config), "config.json");
+    EXPECT_EQ(preferenceFileName(unknown), "");
+
+    EXPECT_TRUE(usesLegacyModRootFallback(File::EditorLayout));
+    EXPECT_FALSE(usesLegacyModRootFallback(File::RecordingIndicator));
+    EXPECT_FALSE(usesLegacyModRootFallback(File::Replay));
+    EXPECT_FALSE(usesLegacyModRootFallback(File::Config));
+    EXPECT_FALSE(usesLegacyModRootFallback(unknown));
+}
+
+TEST(AdaptiveUiCoreTest, DefaultsAndNormalizesLocaleTags) {
+    EXPECT_EQ(normalizeLocaleTag(""), "en_US");
+    EXPECT_EQ(normalizeLocaleTag("zh-CN"), "zh_CN");
+    EXPECT_EQ(normalizeLocaleTag("zh_CN"), "zh_CN");
+}
+
 TEST(AdaptiveUiCoreTest, ValidatesRecordingHudModelEditorCommandsAndSettingsSchema) {
     // RecordingHudModel
     EXPECT_EQ(computeRecordUiState(true, false, false), RecordUiState::Hidden);
