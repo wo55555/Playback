@@ -178,6 +178,7 @@ private:
     bool                       mWasApplyingOverride{false};
     std::optional<game::ClearCameraMode> mPendingClearOverride;
     bool                       mPreviewTimelineApplied{false};
+    bool                       mWasInFirstPersonShot{false};
     bool                       mWasPaused{false};
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;
     std::optional<keyframe::CameraRenderState> mPausedAppliedTickPose;

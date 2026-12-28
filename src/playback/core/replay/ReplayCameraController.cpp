@@ -69,6 +69,7 @@ void ReplayCameraController::reset() noexcept {
     mShotSubjectOverride.reset();
     confirmOverrideCleared();
     mPreviewTimelineApplied  = false;
+    mWasInFirstPersonShot    = false;
     mWasPaused               = false;
     clearPausedPreview();
     mPendingNativeSyncFrames = 0;
@@ -78,7 +79,8 @@ void ReplayCameraController::reset() noexcept {
 
 void ReplayCameraController::confirmOverrideCleared() noexcept {
     mPendingClearOverride.reset();
-    mWasApplyingOverride = false;
+    mWasApplyingOverride  = false;
+    mWasInFirstPersonShot = false;
 }
 
 game::ClearCameraMode ReplayCameraController::mergedClearMode(game::ClearCameraMode requested) const noexcept {
@@ -160,6 +162,7 @@ void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppr
     if (enabled != mFullscreenNativeControl) {
         clearPausedPreview();
         mPreviewTimelineApplied = false;
+        mWasInFirstPersonShot   = false;
     } else if (suppress != mSuppressTimelinePreview) {
         bool const     keepReleased    = mPausedPreviewReleasedToFree;
         uint64_t const keepReleasedGen = mPausedReleasedTimelineGen;
@@ -167,6 +170,7 @@ void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppr
         mPausedPreviewReleasedToFree = keepReleased;
         mPausedReleasedTimelineGen   = keepReleasedGen;
         mPreviewTimelineApplied      = false;
+        mWasInFirstPersonShot        = false;
     }
     mFullscreenNativeControl = enabled;
     mSuppressTimelinePreview = suppress;
@@ -483,6 +487,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         clearPausedPreview();
         mWasPaused              = false;
         mPreviewTimelineApplied = false;
+        mWasInFirstPersonShot   = false;
         keyframe::setPreviewCameraApplied(false);
         out.clearOverride    = mWasApplyingOverride || mPendingClearOverride.has_value();
         mWasApplyingOverride = mPendingClearOverride.has_value();
@@ -497,6 +502,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         clearPausedPreview();
         mWasPaused               = in.isPaused;
         mPreviewTimelineApplied  = false;
+        mWasInFirstPersonShot    = false;
         keyframe::setPreviewCameraApplied(false);
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
@@ -517,9 +523,10 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         return out;
     }
 
-    bool                        thirdPersonFlag = false;
-    bool                        hasPreviewPose  = false;
-    bool                        isPersonShot    = false;
+    bool                        thirdPersonFlag   = false;
+    bool                        hasPreviewPose    = false;
+    bool                        isFirstPersonShot = false;
+    bool                        isPersonShot      = false;
     keyframe::CameraRenderState cameraToApply{
         mFreePose.x,
         mFreePose.y,
@@ -549,8 +556,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     } else if (camSampleTime.has_value() && wantsPreviewTimelineSample()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
             if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
-                isPersonShot = (shot.mode == core::model::CameraKeyframeMode::FirstPerson
-                             || shot.mode == core::model::CameraKeyframeMode::ThirdPerson);
+                isFirstPersonShot = (shot.mode == core::model::CameraKeyframeMode::FirstPerson);
+                isPersonShot      = isFirstPersonShot
+                                 || shot.mode == core::model::CameraKeyframeMode::ThirdPerson;
                 if (shot.isEvaluatorDriven()) {
                     if (preSampledPreview.sampled) {
                         if (preSampledPreview.state) {
@@ -601,10 +609,22 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         return yawTurnedAway || pitchTurnedAway;
     };
 
+    bool const alreadyInFirstPerson = mWasInFirstPersonShot && !mPausedPreviewReleasedToFree;
+    bool const holdPausedFirstPerson = mFullscreenNativeControl && in.isPaused && wantsPreviewTimelineSample()
+                                    && alreadyInFirstPerson && !isFirstPersonShot;
+    if (holdPausedFirstPerson) {
+        isFirstPersonShot = true;
+        isPersonShot      = true;
+        thirdPersonFlag   = false;
+        hasPreviewPose    = true;
+        cameraToApply     = mPausedAppliedPose ? *mPausedAppliedPose : mLastAppliedPose;
+    }
+
     bool const pausedPreview = mFullscreenNativeControl && in.isPaused && hasPreviewPose;
     auto const timelineGen   = keyframe::previewTimelineGeneration();
-    if (pausedPreview && mPausedPreviewReleasedToFree && timelineGen != mPausedReleasedTimelineGen) {
-        // Explicit timeline republish/camera selection while paused re-engages the preview camera.
+    if (pausedPreview && mPausedPreviewReleasedToFree && timelineGen != mPausedReleasedTimelineGen
+        && !isFirstPersonShot) {
+        // Explicit timeline republish/camera selection while paused re-engages non-1P preview cameras.
         clearPausedPreview();
     }
     bool holdPausedPersonView = false;
@@ -613,9 +633,17 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         // Already exited into free-cam while paused: keep free-cam across all paused seeks until resume or re-select.
         mPausedFromPreviewLock = false;
         thirdPersonFlag        = false;
+    } else if (pausedPreview && isFirstPersonShot && !alreadyInFirstPerson) {
+        // Defer entering 1P while paused in free-cam until playback starts.
+        mPausedFromPreviewLock = false;
+        thirdPersonFlag        = false;
+        mPausedAppliedPose.reset();
+        mPausedAppliedTickPose.reset();
     } else if (pausedPreview) {
         // The displayed frame and the paused timeline sample can be a fraction of a tick apart.
-        if (!mWasPaused && mPausedFromPreviewLock) {
+        if (holdPausedFirstPerson && mWasPaused) {
+            if (mPausedAppliedPose) cameraToApply = *mPausedAppliedPose;
+        } else if (!mWasPaused && mPausedFromPreviewLock) {
             mPausedAppliedTickPose  = cameraToApply;
             mPausedAppliedSeekCount = in.seekFinishCount;
         } else if (!mWasPaused || !mPausedAppliedTickPose || in.seekFinishCount != mPausedAppliedSeekCount
@@ -689,6 +717,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     }
     mWasPaused                   = in.isPaused;
     mPreviewTimelineApplied      = hasPreviewPose && (!pausedPreview || holdPausedPersonView);
+    mWasInFirstPersonShot        = isFirstPersonShot && mPreviewTimelineApplied;
     bool const nativeFreeControl = mFullscreenNativeControl && !mFollowingRecordedPlayer && !mPreviewTimelineApplied;
 
     if (nativeFreeControl) {

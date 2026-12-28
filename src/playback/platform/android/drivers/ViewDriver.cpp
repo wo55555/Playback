@@ -269,20 +269,15 @@ int32_t subjectHandGameType(void* subject, Anchors const& a) {
     return core::replay::resolveHandPassGameType(raw, raw == 5 ? replayDefaultGameType() : -1);
 }
 
+std::optional<bool> tryIsStackNull(void const* item, Anchors const& a) noexcept;
+
 McTagOwner saveStack(void const* item, Anchors const& a) {
-    auto destroy = reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa));
-    if (!isSanePtr(item)) return {nullptr, destroy};
-    auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(item));
-    uint8_t    valid = 0, count = 0;
-    void*      itemPtr = nullptr;
-    if (!isSaneAddr(addr) || !readProcessMemory(addr + 0x23, sizeof(valid), &valid)
-        || !readProcessMemory(addr + 0x08, sizeof(itemPtr), &itemPtr)
-        || !readProcessMemory(addr + 0x22, sizeof(count), &count))
-        return {nullptr, destroy};
+    auto destroy      = reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa));
+    auto const isNull = tryIsStackNull(item, a);
+    if (!isNull) return {nullptr, destroy};
     // World.cpp uses an empty compound for air; native save requires a live stack.
     try {
-        if (!valid || (!itemPtr && !count))
-            return readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4});
+        if (*isNull) return readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4});
         if (!isCodePtrInImage(a.itemStackBaseSaveVa, a)) return {nullptr, destroy};
         using Save              = McCompoundTagSret (*)(void const*, uint8_t const*);
         constexpr uint8_t clone = 2;
@@ -400,6 +395,27 @@ std::optional<bool> tryIsStackNull(void const* item, Anchors const& a) noexcept 
         || !readProcessMemory(addr + 0x22, sizeof(count), &count))
         return std::nullopt;
     return !valid || (!itemPtr && !count);
+}
+
+void logObserverWarnThrottled(char const* scope, char const* reason, int slot = -1) noexcept {
+    static thread_local std::chrono::steady_clock::time_point nextWarning{};
+    static thread_local char const* lastScope{};
+    static thread_local char const* lastReason{};
+    static thread_local int         lastSlot{-2};
+    auto const now = std::chrono::steady_clock::now();
+    if (now < nextWarning) {
+        if (scope == lastScope && reason == lastReason && slot == lastSlot) return;
+        if (now + std::chrono::seconds(4) < nextWarning) return;
+    }
+    lastScope   = scope;
+    lastReason  = reason;
+    lastSlot    = slot;
+    nextWarning = now + std::chrono::seconds(5);
+    if (slot >= 0) {
+        __android_log_print(ANDROID_LOG_WARN, "Playback", "%s (slot %d): %s", scope, slot, reason);
+    } else {
+        __android_log_print(ANDROID_LOG_WARN, "Playback", "%s: %s", scope, reason);
+    }
 }
 
 bool canSerializeTag(Anchors const& a) {
@@ -758,14 +774,21 @@ struct SavedHud {
     std::string                                              baselineAttributes;
     std::string                                              lastArmorPayload, lastHudAttributesPayload;
     bool                                                     attributesDirty{};
+    bool                                                     hotbarWritable{true};
+    bool                                                     armorWritable{true};
     uint64_t                                                 localId{}, attributeSubject{};
 
     char const* mirrorHotbar(
         Context& c, InventoryView const& local, void* subject, Anchors const& a,
         ReplayHotbarStore& hotbars, std::optional<int> recordedHotbarSlot
     ) {
-        if (!local.setItem) return "inventory: hotbar setter";
         hotbars.syncEpoch(c);
+        if (!local.setItem) {
+            hotbarWritable = false;
+            logObserverWarnThrottled("mirrorHotbar", "hotbar setter unavailable");
+            return nullptr;
+        }
+        hotbarWritable        = true;
         mirror.hotbarMirrored = true;
         uint64_t const subjectId = subject ? actorRuntimeId(subject) : 0;
         InventoryView  remote;
@@ -822,12 +845,18 @@ struct SavedHud {
             }
             if (!live.isKnown()) continue;
             if (core::replay::shouldRefreshBaselineOnExternalChange(slotState, liveFp)) {
-                if (!makeAirIfNull(live, a)) return "inventory: hotbar baseline";
+                if (!makeAirIfNull(live, a)) {
+                    logObserverWarnThrottled("mirrorHotbar", "hotbar baseline unavailable", slot);
+                    continue;
+                }
                 savedHotbar[index]    = std::move(live);
                 slotState.baseline    = liveFp;
                 slotState.hasBaseline = true;
             }
-            if (!makeAirIfNull(*target, a)) return "inventory: hotbar item";
+            if (!makeAirIfNull(*target, a)) {
+                logObserverWarnThrottled("mirrorHotbar", "hotbar target unavailable", slot);
+                continue;
+            }
             NativeStack stack(a, target->tag);
             local.setItem(local.container, slot, stack.stack.bytes);
             core::replay::recordSlotWrite(slotState, targetFp);
@@ -838,14 +867,19 @@ struct SavedHud {
             bar.items[static_cast<size_t>(selected)] = std::move(*heldItem);
         }
         if (liveSelected != selected) {
-            if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return "inventory: selection rejected";
-            using Select = bool (*)(void*, int, int8_t);
-            (void)reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa))(local.supplies, selected, 0);
-            if (readField<int>(local.supplies, a.playerInventorySelectedOff) != selected)
-                return "inventory: selection rejected";
+            if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) {
+                logObserverWarnThrottled("mirrorHotbar", "selectSlot unavailable");
+            } else {
+                using Select = bool (*)(void*, int, int8_t);
+                (void)reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa))(local.supplies, selected, 0);
+                if (readField<int>(local.supplies, a.playerInventorySelectedOff) != selected) {
+                    logObserverWarnThrottled("mirrorHotbar", "selection rejected");
+                } else if (mirror.selection.hasBaseline) {
+                    mirror.selection.written = selected;
+                    mirror.selection.dirty   = true;
+                }
+            }
         }
-        mirror.selection.written = selected;
-        mirror.selection.dirty   = true;
         return nullptr;
     }
 
@@ -912,12 +946,22 @@ struct SavedHud {
                 slotState.baseline    = targetFp;
                 slotState.hasBaseline = true;
             }
+            ItemFingerprint liveFp{};
             if (auto const* livePtr = mc::readActorArmorSlotItem(local.player, slot, a)) {
-                auto const liveFp = saveItemTag(livePtr, a).fingerprint();
-                if (sameItemFingerprint(liveFp, targetFp)) {
+                liveFp = saveItemTag(livePtr, a).fingerprint();
+            }
+            if (core::replay::hasRestorableBaseline(slotState)) {
+                if (!core::replay::shouldRestoreSlot(slotState, liveFp)) {
                     core::replay::clearSlotDirty(slotState);
                     continue;
                 }
+            } else if (!liveFp.isKnown()) {
+                logObserverWarnThrottled("restoreArmor", "skipping restore with unknown live slot and baseline", slot);
+                core::replay::clearSlotDirty(slotState);
+                continue;
+            } else if (sameItemFingerprint(liveFp, targetFp)) {
+                core::replay::clearSlotDirty(slotState);
+                continue;
             }
             NativeStack stack(a, targetTag);
             local.setArmor(local.player, slot, stack.stack.bytes);
@@ -961,6 +1005,7 @@ struct SavedHud {
     }
 
     char const* mirrorArmor(Context& c, InventoryView const& local, Anchors const& a, HudEquipment& snapshot) {
+        armorWritable = local.setArmor != nullptr;
         auto& [guard, id, attributes, ownAttributes] = snapshot;
         if (core::replay::shouldResetObserverAttributes(attributeSubject, id) && !resetAttributes())
             return "inventory: attributes restore";
@@ -988,9 +1033,15 @@ struct SavedHud {
         if (action == EquipmentAction::Restore) {
             if (!restoreArmor(c, local, a)) return "inventory: armor restore";
         } else if (action == EquipmentAction::Apply) {
-            if (!local.setArmor) return "inventory: armor setter";
+            if (!local.setArmor) {
+                logObserverWarnThrottled("mirrorArmor", "armor setter unavailable");
+                return nullptr;
+            }
             auto items = observedArmor(c, guard, id, a, armor);
-            if (!items) return "inventory: armor decode";
+            if (!items) {
+                logObserverWarnThrottled("mirrorArmor", "armor decode failed");
+                return nullptr;
+            }
             if (!baselineArmor) {
                 if (ownArmor.empty()) {
                     std::array<ItemFingerprint, core::replay::kArmorSlotCount> capturedFps{};
@@ -999,24 +1050,35 @@ struct SavedHud {
                     );
                     if (baselineArmor) {
                         for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
-                            mirror.armor[slot].baseline    = std::move(capturedFps[slot]);
-                            mirror.armor[slot].hasBaseline = mirror.armor[slot].baseline.isKnown();
+                            auto& slotState = mirror.armor[slot];
+                            if (slotState.dirty || slotState.hasBaseline) continue;
+                            slotState.baseline    = std::move(capturedFps[slot]);
+                            slotState.hasBaseline = slotState.baseline.isKnown();
                         }
                     }
                 } else {
                     baselineArmor = observedArmor(c, guard, localId, a, ownArmor);
                     if (baselineArmor) {
                         for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
-                            auto fp                        = fingerprintTag((*baselineArmor)[slot], a);
-                            mirror.armor[slot].baseline    = std::move(fp);
-                            mirror.armor[slot].hasBaseline = mirror.armor[slot].baseline.isKnown();
+                            auto& slotState = mirror.armor[slot];
+                            if (slotState.dirty || slotState.hasBaseline) continue;
+                            auto fp               = fingerprintTag((*baselineArmor)[slot], a);
+                            slotState.baseline    = std::move(fp);
+                            slotState.hasBaseline = slotState.baseline.isKnown();
                         }
                     }
                 }
-                if (!baselineArmor) return "inventory: armor baseline";
+                if (!baselineArmor) {
+                    logObserverWarnThrottled("mirrorArmor", "armor baseline capture failed");
+                    return nullptr;
+                }
             }
-            for (auto const& baseTag : *baselineArmor)
-                if (!baseTag) return "inventory: armor baseline";
+            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                if (!(*baselineArmor)[slot]) {
+                    logObserverWarnThrottled("mirrorArmor", "armor baseline slot empty", slot);
+                    return nullptr;
+                }
+            }
             for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
                 auto&      slotState = mirror.armor[slot];
                 auto const next      = fingerprintTag((*items)[slot], a);
@@ -1025,7 +1087,15 @@ struct SavedHud {
                     slotState.baseline    = std::move(fp);
                     slotState.hasBaseline = slotState.baseline.isKnown();
                 }
-                if (!core::replay::shouldWriteSlot(slotState, {}, next)) continue;
+                ItemFingerprint liveFp{};
+                if (auto const* livePtr = mc::readActorArmorSlotItem(local.player, slot, a)) {
+                    liveFp = saveItemTag(livePtr, a).fingerprint();
+                }
+                if (!liveFp.isKnown() && !slotState.hasBaseline) {
+                    logObserverWarnThrottled("mirrorArmor", "armor live slot unknown without baseline", slot);
+                    continue;
+                }
+                if (!core::replay::shouldWriteSlot(slotState, liveFp, next)) continue;
                 NativeStack stack(a, (*items)[slot]);
                 local.setArmor(local.player, slot, stack.stack.bytes);
                 core::replay::recordSlotWrite(slotState, next);
@@ -2331,12 +2401,14 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         if (local.setOffhand) targetOffhand = observedOffhand(c, subject, a);
         if (saved.hud && saved.hud->offhand && !local.setOffhand) return "hand: offhand setter";
         if (!saved.hud) {
-            saved.hud       = std::make_unique<SavedHud>();
-            saved.hud->mode = saved.modeLease.logicalBaseline(owner).value_or(local.mode);
+            saved.hud                 = std::make_unique<SavedHud>();
+            saved.hud->mode           = saved.modeLease.logicalBaseline(owner).value_or(local.mode);
+            saved.hud->hotbarWritable = local.setItem != nullptr;
+            saved.hud->armorWritable  = local.setArmor != nullptr;
         }
         // Publish the owner and baseline before any native selection or stack mutation.
         saved.player = player;
-        if (targetOffhand && !saved.hud->offhand) saved.hud->offhand = observedOffhand(c, player, a);
+        if (local.setOffhand && !saved.hud->offhand) saved.hud->offhand = observedOffhand(c, player, a);
         auto const hidden     = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
         auto       targetMode = subjectMode(subject, a, o.followingRecorder, hidden);
         saved.hud->localId = observer;
@@ -2580,7 +2652,7 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
             if (auto const* livePtr = mc::readActorArmorSlotItem(player, slot, a))
                 liveFp = saveItemTag(livePtr, a).fingerprint();
         }
-        core::replay::recordDivertedBaseline(slotState, liveFp, std::move(baselineFp));
+        return core::replay::recordDivertedBaseline(slotState, liveFp, std::move(baselineFp));
     };
 
     auto captureArmorBaseline = [&](int targetSlot, McTagOwner&& tag, ItemFingerprint const& fp,
@@ -2609,6 +2681,7 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
             );
             if (plan.outcome == core::replay::HudDiversionOutcome::Failed) return false;
             if (plan.outcome == core::replay::HudDiversionOutcome::FallThrough) return std::nullopt;
+            if (!hud.hotbarWritable && !hud.mirror.anyHotbarDirty()) return std::nullopt;
             InventoryView local;
             int const     liveSelected = local.resolve(player, a) ? local.selected : -1;
             hud.mirror.selection.recordDivertedBaseline(liveSelected, plan.clampedSelected);
@@ -2621,15 +2694,32 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
         if (id == kInventorySlotId) {
             auto const layout = inventorySlotLayout(rt, cereal);
             if (!layout) {
-                auto       peek = in;
-                auto const cid  = peek.word();
-                if (core::replay::isHudDivertedContainer(cid)) return false;
-                return std::nullopt;
+                auto       peekBytes = in.bytes;
+                auto const cidOpt    = core::protocol::readVarUInt(peekBytes);
+                if (!cidOpt || *cidOpt > UINT32_MAX) {
+                    if (!hud.hotbarWritable && !hud.mirror.anyHotbarDirty() && !hud.armorWritable
+                        && !hud.mirror.anyArmorDirty())
+                        return std::nullopt;
+                    return false;
+                }
+                auto const cid = static_cast<uint32_t>(*cidOpt);
+                if (!core::replay::isHudDivertedContainer(cid)) return std::nullopt;
+                if (cid == core::replay::kHudContainerInventory && !hud.hotbarWritable
+                    && !hud.mirror.anyHotbarDirty())
+                    return std::nullopt;
+                if (cid == core::replay::kHudContainerArmor && !hud.armorWritable && !hud.mirror.anyArmorDirty())
+                    return std::nullopt;
+                return false;
             }
             auto const container = layout->first ? static_cast<uint32_t>(in.fixed<uint8_t>()) : in.word();
             auto const slot      = in.word();
             auto const kind      = core::replay::classifyInventorySlotDiversion(container, slot);
             if (kind == core::replay::HudDiversionKind::None) return std::nullopt;
+            if (kind == core::replay::HudDiversionKind::Hotbar && !hud.hotbarWritable
+                && !hud.mirror.anyHotbarDirty())
+                return std::nullopt;
+            if (kind == core::replay::HudDiversionKind::Armor && !hud.armorWritable && !hud.mirror.anyArmorDirty())
+                return std::nullopt;
             if (in.take(layout->second.size()) != layout->second) return false;
             auto item = decodeDivertedDescriptor(c, g, rt, level, in, cereal, a);
             if (!in.bytes.empty() || !item.isKnown() || !makeAirIfNull(item, a)) return false;
@@ -2642,17 +2732,15 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
                     std::array<ItemFingerprint, core::replay::kArmorSlotCount> capturedFps{};
                     auto baseline = captureArmorBaseline(armorSlot, std::move(item.tag), itemFp, &capturedFps);
                     if (!baseline) return false;
+                    if (!markArmorDiverted(armorSlot, std::move(capturedFps[armorSlot]))) return false;
                     for (int s = 0; s < core::replay::kArmorSlotCount; ++s) {
-                        if (s == armorSlot) {
-                            markArmorDiverted(s, std::move(capturedFps[s]));
-                        } else {
-                            hud.mirror.armor[s].baseline    = std::move(capturedFps[s]);
-                            hud.mirror.armor[s].hasBaseline = hud.mirror.armor[s].baseline.isKnown();
-                        }
+                        if (s == armorSlot) continue;
+                        hud.mirror.armor[s].baseline    = std::move(capturedFps[s]);
+                        hud.mirror.armor[s].hasBaseline = hud.mirror.armor[s].baseline.isKnown();
                     }
                     hud.baselineArmor = std::move(*baseline);
                 } else {
-                    markArmorDiverted(armorSlot, std::move(itemFp));
+                    if (!markArmorDiverted(armorSlot, std::move(itemFp))) return false;
                     (*hud.baselineArmor)[slot] = std::move(item.tag);
                 }
             } else {
@@ -2670,6 +2758,11 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
         auto const split = core::replay::planInventoryContentDiversion(container, count);
         if (split.outcome == core::replay::HudDiversionOutcome::FallThrough) return std::nullopt;
         if (split.outcome == core::replay::HudDiversionOutcome::Failed) return false;
+        if (split.kind == core::replay::HudDiversionKind::Hotbar && !hud.hotbarWritable
+            && !hud.mirror.anyHotbarDirty())
+            return std::nullopt;
+        if (split.kind == core::replay::HudDiversionKind::Armor && !hud.armorWritable && !hud.mirror.anyArmorDirty())
+            return std::nullopt;
         uint32_t const divertCount = split.divertedCount;
         std::vector<SavedItemTag>                          divertedItems;
         std::vector<std::pair<uint32_t, std::string_view>> forwardedSlots;
@@ -2716,14 +2809,18 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
                 divertedItems[2].fingerprint(),
                 divertedItems[3].fingerprint(),
             };
+            for (auto const& fp : fps) {
+                if (!fp.isKnown()) return false;
+            }
             ArmorTags tags{
                 std::move(divertedItems[0].tag),
                 std::move(divertedItems[1].tag),
                 std::move(divertedItems[2].tag),
                 std::move(divertedItems[3].tag),
             };
-            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot)
-                markArmorDiverted(slot, std::move(fps[slot]));
+            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                if (!markArmorDiverted(slot, std::move(fps[slot]))) return false;
+            }
             hud.baselineArmor = std::move(tags);
         } else {
             auto itemFp = divertedItems[0].fingerprint();
@@ -3297,6 +3394,18 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         auto handError = saved.handRestoreError();
         auto error      = handError ? handError : mirrorObserver(c, o, a);
         if (error) {
+            static thread_local std::chrono::steady_clock::time_point nextMirrorWarn{};
+            static thread_local char const* lastMirrorError{};
+            auto const now = std::chrono::steady_clock::now();
+            if (now >= nextMirrorWarn
+                || (error != lastMirrorError && now + std::chrono::seconds(4) >= nextMirrorWarn)) {
+                lastMirrorError = error;
+                nextMirrorWarn  = now + std::chrono::seconds(5);
+                __android_log_print(
+                    ANDROID_LOG_WARN, "Playback", "mirrorObserver failed (%s): %s",
+                    handError ? "firstPersonHands" : "observerSkinHud", error
+                );
+            }
             if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
             // A despawn or failed subject switch must not leave the previous player's HUD active.
             if (saved.player) restoreForApply(ClearCameraMode::RestoreAndCancel);

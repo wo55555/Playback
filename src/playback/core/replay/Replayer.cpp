@@ -33,6 +33,13 @@ namespace playback::core::replay {
 
 namespace {
 
+constexpr uint32_t kMaxDegradedFollowRetries = 3;
+
+constexpr std::chrono::seconds degradedFollowRetryDelay(uint32_t retries) noexcept {
+    // 1s -> 2s -> 4s backoff for transient unpaused follow failures on the same binding.
+    return std::chrono::seconds{uint64_t{1} << retries};
+}
+
 void invalidatePreviewLocked(
     ObserverRenderSnapshot&                     render,
     std::optional<keyframe::CameraRenderState>& pendingPark
@@ -599,6 +606,9 @@ void Replayer::enterLiveSession() {
             mPreviewPlayheadTick     = 0;
             mLastNotifiedPaused      = mClock.isPaused();
             mNotifiedTimeScale       = 1.0f;
+            mDegradedFollowKey.reset();
+            mDegradedFollowRetryAt   = {};
+            mDegradedFollowRetries   = 0;
             mFullscreenNativeControl = false;
             mCamera.reset();
             mUserCameraTakeoverPending.store(false);
@@ -799,6 +809,9 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         mActiveSeekTarget             = -1;
         mLastNotifiedPaused           = mClock.isPaused();
         mNotifiedTimeScale            = 1.0f;
+        mDegradedFollowKey.reset();
+        mDegradedFollowRetryAt        = {};
+        mDegradedFollowRetries        = 0;
         mClientTickSeekWindowEntered  = false;
         mClientTickBulkCatchUpActive  = false;
         mClientTickWorldReadyNotified = false;
@@ -1181,8 +1194,9 @@ void Replayer::clearCameraOverrideOwned(CameraClearContext context) {
 
 void Replayer::evaluateCameraPresentationOwned() {
     auto const world = mDriver.worldState();
+    auto const session             = mHost.clientSession().sessionState();
     bool const sessionNonSpectator = playback::core::replay::isNonSpectatorInteractiveSession(
-        mHost.clientSession().sessionState(), mDriver.sync().simulationMode()
+        session, mDriver.sync().simulationMode()
     );
     if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {
         bool const waiting = mDriver.isWaitingForScreenClose();
@@ -1215,6 +1229,7 @@ void Replayer::evaluateCameraPresentationOwned() {
     auto const             livePose     = capturedView(mDriver);
     bool                   exportActive = false;
     bool                   nonSpectator = false;
+    bool                   paused       = false;
     ObserverRenderSnapshot render;
     render.bindingRevision       = entityBindingRevision();
     render.waitingForScreenClose = mDriver.isWaitingForScreenClose();
@@ -1277,8 +1292,11 @@ void Replayer::evaluateCameraPresentationOwned() {
                 }
 
                 previewShot = preSampledPreview.state.has_value() || effectiveMode != CameraMode::Interpolated;
+                bool const holdingPausedFirstPerson = mClock.isPaused() && mCamera.timelinePreviewActive()
+                                                   && mObserverRenderSnapshot.followViewActive
+                                                   && !mObserverRenderSnapshot.thirdPerson;
                 if (mFullscreenNativeControl && mObserverRenderSnapshot.evaluatedCamera && mClock.isPaused()
-                    && previewShot) {
+                    && (previewShot || holdingPausedFirstPerson)) {
                     // The rendered camera still reflects our override. Only acknowledge a park
                     // from the player after both the local move and any server move have settled.
                     lock.unlock();
@@ -1353,11 +1371,23 @@ void Replayer::evaluateCameraPresentationOwned() {
                 auto const& parked = mObserverRenderSnapshot;
                 bool const isPersonMode      = effectiveMode == CameraMode::FirstPerson
                                             || effectiveMode == CameraMode::ThirdPerson;
-                bool const isThirdPersonMode = effectiveMode == CameraMode::ThirdPerson;
+                bool       isThirdPersonMode = effectiveMode == CameraMode::ThirdPerson;
                 bool const atPersonShot      = pausedNative && !camOut.clearOverride && isPersonMode
-                    && (camOut.applyOverride || (parked.followViewActive && parked.thirdPerson == isThirdPersonMode
-                        && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
-                if (atPersonShot) {
+                    && ((camOut.applyOverride && mCamera.timelinePreviewActive())
+                        || (parked.followViewActive && parked.thirdPerson == isThirdPersonMode
+                            && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
+                bool const holdPausedFirstPerson = pausedNative && !camOut.clearOverride && camOut.applyOverride
+                                                && mCamera.timelinePreviewActive() && parked.followViewActive
+                                                && !parked.thirdPerson && !camOut.thirdPersonValue
+                                                && (!isPersonMode || isThirdPersonMode);
+                if (holdPausedFirstPerson) {
+                    effectiveMode             = CameraMode::FirstPerson;
+                    isThirdPersonMode         = false;
+                    render.thirdPerson        = false;
+                    render.effectiveSubjectId = parked.effectiveSubjectId;
+                    render.followingRecorder  = parked.followingRecorder;
+                    render.evaluatedCamera    = parked.evaluatedCamera;
+                } else if (atPersonShot) {
                     // Clearing the override hands input back to the user. Keep the eye position fixed
                     // for subsequent movement checks, including when only the view direction changes.
                     if (!camOut.applyOverride) render.evaluatedCamera = parked.evaluatedCamera;
@@ -1376,18 +1406,19 @@ void Replayer::evaluateCameraPresentationOwned() {
                     listener               = {camOut.x, camOut.y, camOut.z, true};
                     render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
                 }
+                bool const heldPersonView = atPersonShot || holdPausedFirstPerson;
                 bool const personViewChanged =
                     !parked.followViewActive || parked.thirdPerson != isThirdPersonMode
                     || render.evaluatedCamera != parked.evaluatedCamera;
                 if (!pausedNative) {
                     mPendingObserverPark.reset();
                 } else if (previewShot && camOut.applyOverride
-                           && (atPersonShot ? personViewChanged
-                                            : (wasPreviewing || render.evaluatedCamera != parked.evaluatedCamera))) {
+                           && (heldPersonView ? personViewChanged
+                                              : (wasPreviewing || render.evaluatedCamera != parked.evaluatedCamera))) {
                     mPendingObserverPark = render.evaluatedCamera;
                 }
                 if (!camOut.clearOverride && mPendingObserverPark
-                    && (effectiveMode == CameraMode::Interpolated || atPersonShot)) {
+                    && (effectiveMode == CameraMode::Interpolated || heldPersonView)) {
                     render.parkPending     = true;
                     render.evaluatedCamera = mPendingObserverPark;
                 }
@@ -1396,18 +1427,95 @@ void Replayer::evaluateCameraPresentationOwned() {
         render.followViewActive = !nonSpectator && effectiveMode != CameraMode::Interpolated;
         render.thirdPerson      = !nonSpectator
                                && playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
+        paused                  = mClock.isPaused();
         mObserverRenderSnapshot = render;
     }
     publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
     // The offline sample owns the whole presentation. A client tick must not replace just its subject.
     if (exportActive) return;
     bool const targetThirdPerson = render.followViewActive ? render.thirdPerson : camOut.thirdPersonValue;
-    mDriver.syncNativeFollowPresentation(
-        render.effectiveSubjectId,
-        render.followViewActive,
-        render.followingRecorder,
-        render.thirdPerson
-    );
+    auto const activeGuard =
+        mLiveSessionAtomic.load(std::memory_order_acquire) ? session.guard : mDriver.sync().activeGuard();
+    auto const resolvedSubjectId = (render.followViewActive && render.followingRecorder && !render.effectiveSubjectId)
+                                     ? std::optional<int64_t>{protocol::kRecordedPlayerUniqueId}
+                                     : render.effectiveSubjectId;
+    uint64_t const bindingRevision = entityBindingRevision();
+    bool const     needRoster =
+        render.followViewActive && resolvedSubjectId && *resolvedSubjectId != protocol::kRecordedPlayerUniqueId;
+    auto const roster = needRoster ? std::optional<ReplayEntityRoster>{mDriver.streamer().roster()} : std::nullopt;
+    uint64_t const runtimeId = !render.followViewActive || !resolvedSubjectId               ? 0
+                             : *resolvedSubjectId == protocol::kRecordedPlayerUniqueId
+                                 ? protocol::kRecordedPlayerRuntimeId
+                                 : roster->resolveRuntimeId(*resolvedSubjectId).value_or(0);
+    DegradedFollowKey const followKey{
+        .sessionId         = activeGuard.sessionId,
+        .dimensionId       = activeGuard.dimensionId,
+        .bindingRevision   = bindingRevision,
+        .subjectId         = render.effectiveSubjectId,
+        .runtimeId         = runtimeId,
+        .followActive      = render.followViewActive,
+        .followingRecorder = render.followingRecorder,
+        .thirdPerson       = render.thirdPerson,
+        .paused            = paused,
+        .seekFinishCount   = seekFinishCount(),
+    };
+    auto const now          = std::chrono::steady_clock::now();
+    auto const beforeFollow = mDriver.presentation();
+    bool       skipFollow   = false;
+    bool       retryDue     = false;
+    if (render.followViewActive && beforeFollow.observer.followActive && !beforeFollow.observer.mirrorSkin
+        && !beforeFollow.observer.mirrorHud && beforeFollow.camera.thirdPerson == render.thirdPerson
+        && beforeFollow.observer.subjectActorId == resolvedSubjectId
+        && beforeFollow.observer.followingRecorder == render.followingRecorder) {
+        std::lock_guard lock(mMutex);
+        if (mDegradedFollowKey == followKey) {
+            if (!paused && mDegradedFollowRetries < kMaxDegradedFollowRetries
+                && mDegradedFollowRetryAt != std::chrono::steady_clock::time_point{}
+                && now >= mDegradedFollowRetryAt) {
+                retryDue = true;
+            } else {
+                skipFollow = true;
+            }
+        }
+    }
+    if (!skipFollow) {
+        mDriver.syncNativeFollowPresentation(
+            render.effectiveSubjectId,
+            render.followViewActive,
+            render.followingRecorder,
+            render.thirdPerson
+        );
+        auto const afterFollow   = mDriver.presentation();
+        bool const checkDegraded = render.followViewActive && !render.thirdPerson
+                                && afterFollow.observer.followActive && !afterFollow.observer.mirrorSkin
+                                && !afterFollow.observer.mirrorHud
+                                && afterFollow.observer.subjectActorId == resolvedSubjectId
+                                && afterFollow.observer.followingRecorder == render.followingRecorder
+                                && mHost.clientSession().capabilityBits().has(game::CapBit::ObserverSkinHud);
+        bool const degraded =
+            checkDegraded
+            && (render.followingRecorder
+                || (resolvedSubjectId
+                    && isPlayerSubject(classifyCameraSubject(
+                        resolvedSubjectId, roster ? roster->isKnownPlayer(*resolvedSubjectId) : false
+                    ))));
+        std::lock_guard lock(mMutex);
+        if (!degraded) {
+            mDegradedFollowKey.reset();
+            mDegradedFollowRetryAt = {};
+            mDegradedFollowRetries = 0;
+        } else if (mDegradedFollowKey != followKey) {
+            mDegradedFollowKey     = followKey;
+            mDegradedFollowRetries = 0;
+            mDegradedFollowRetryAt =
+                paused ? std::chrono::steady_clock::time_point{} : now + degradedFollowRetryDelay(0);
+        } else if (!paused && retryDue) {
+            ++mDegradedFollowRetries;
+            mDegradedFollowRetryAt = mDegradedFollowRetries < kMaxDegradedFollowRetries
+                                       ? now + degradedFollowRetryDelay(mDegradedFollowRetries)
+                                       : std::chrono::steady_clock::time_point{};
+        }
+    }
     if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
     // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
     if (camOut.setThirdPerson && mDriver.presentation().camera.thirdPerson != targetThirdPerson)
@@ -2428,6 +2536,9 @@ void Replayer::clearSessionStateLocked() noexcept {
     mActivePauseOnLanding         = true;
     mLastNotifiedPaused           = mClock.isPaused();
     mNotifiedTimeScale            = 1.0f;
+    mDegradedFollowKey.reset();
+    mDegradedFollowRetryAt        = {};
+    mDegradedFollowRetries        = 0;
     mClientTickSeekWindowEntered  = false;
     mClientTickBulkCatchUpActive  = false;
     mClientTickWorldReadyNotified = false;

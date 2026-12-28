@@ -336,8 +336,26 @@ private:
     int                               mActiveSeekTarget{-1};
     bool                              mPendingPauseOnLanding{true};
     bool                              mActivePauseOnLanding{true};
-    bool                              mLastNotifiedPaused{false};
-    float                             mNotifiedTimeScale{1.0f};
+    struct DegradedFollowKey {
+        uint64_t               sessionId{0};
+        int                    dimensionId{0};
+        uint64_t               bindingRevision{0};
+        std::optional<int64_t> subjectId;
+        uint64_t               runtimeId{0};
+        bool                   followActive{false};
+        bool                   followingRecorder{false};
+        bool                   thirdPerson{false};
+        bool                   paused{false};
+        uint64_t               seekFinishCount{0};
+
+        bool operator==(DegradedFollowKey const&) const = default;
+    };
+
+    bool                                  mLastNotifiedPaused{false};
+    float                                 mNotifiedTimeScale{1.0f};
+    std::optional<DegradedFollowKey>      mDegradedFollowKey;
+    std::chrono::steady_clock::time_point mDegradedFollowRetryAt{};
+    uint32_t                              mDegradedFollowRetries{0};
     bool                              mClientTickSeekWindowEntered{false};
     bool                              mClientTickBulkCatchUpActive{false};
     bool                              mClientTickWorldReadyNotified{false};
