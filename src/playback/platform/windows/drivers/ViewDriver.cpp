@@ -31,7 +31,6 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
-#include "playback/core/replay/PresentationTransitionPlan.h"
 #include "playback/core/ui/PointerOwnership.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"

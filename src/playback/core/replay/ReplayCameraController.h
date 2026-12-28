@@ -1,9 +1,9 @@
 #pragma once
 
 #include "playback/core/model/Vec3.h"
-#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/keyframe/CameraRenderState.h"
 
 #include <cstdint>
@@ -12,6 +12,17 @@
 #include <string>
 
 namespace playback::core::replay {
+
+struct CameraClearContext {
+    bool userTakeoverActive{false};
+    bool teardownOrReset{false};
+};
+
+[[nodiscard]] constexpr game::ClearCameraMode resolveCameraClearMode(CameraClearContext const& ctx) noexcept {
+    if (ctx.teardownOrReset) return game::ClearCameraMode::RestoreAndCancel;
+    if (ctx.userTakeoverActive) return game::ClearCameraMode::PreserveLiveUserInput;
+    return game::ClearCameraMode::ParkAtPose;
+}
 
 struct PreSampledPreview {
     bool                                       sampled{false};

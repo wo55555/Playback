@@ -4,7 +4,6 @@
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
-#include "playback/core/replay/PresentationTransitionPlan.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/exporting/ExportActivity.h"

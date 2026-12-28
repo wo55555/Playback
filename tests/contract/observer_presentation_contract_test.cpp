@@ -1,6 +1,5 @@
 #include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
-#include "playback/core/replay/PresentationTransitionPlan.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 

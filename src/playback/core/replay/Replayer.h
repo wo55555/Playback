@@ -6,7 +6,6 @@
 #include "playback/core/model/FreezeTrack.h"
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/model/Vec3.h"
-#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/LegacyReplayTypes.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
