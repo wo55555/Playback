@@ -101,12 +101,15 @@ void completeNativeScene(Context& c) {
                 renderHeight = c.offline->height * c.offline->sampleCount;
             }
         }
-        if (!capture)
-            for (auto& [seq, work] : c.captures)
-                if (work.request.purpose == CapturePurpose::Thumbnail && !work.submitted) {
-                    capture = Ticket{c.generation, seq};
-                    break;
+        if (auto const selected = core::replay::selectReplayCaptureSequence(
+                capture ? std::optional<uint64_t>(capture->sequence) : std::nullopt,
+                c.captures,
+                [](CaptureWork const& work) {
+                    return work.request.purpose == CapturePurpose::Thumbnail && !work.submitted;
                 }
+            )) {
+            if (!capture) capture = Ticket{c.generation, *selected};
+        }
         if (capture) {
             auto it = c.captures.find(capture->sequence);
             if (it == c.captures.end() || it->second.submitted) capture.reset();
@@ -195,8 +198,7 @@ core::replay::OfflineRenderSpec offlineSpec(OfflineRenderSettings const& setting
 class AndroidRenderDriver final : public game::IRenderCap {
     Context& mContext;
     // EGL readbacks are per-frame. Keep the first export's key (including no key) under mContext.mutex.
-    bool                         mExportKeySet{};
-    std::optional<std::uint32_t> mExportAlphaKey;
+    core::replay::ReplayCaptureKey mExportKey{};
 
 public:
     explicit AndroidRenderDriver(Context& c) noexcept : mContext(c) {}
@@ -237,28 +239,31 @@ Result<Ticket> AndroidRenderDriver::requestFrameCapture(
         return failure(ErrorCode::StaleSession, "requestFrameCapture", "Invalid session");
     if (!isOk(surfaceMetrics()) || !runtime().isExportClockHooksInstalled()) return unavailable("requestFrameCapture");
     std::lock_guard lock(c.mutex);
+    std::optional<core::replay::OfflineRenderSpec> activeOffline;
+    if (c.offline) activeOffline = offlineSpec(*c.offline);
     if (spec.isExport) {
-        if (!c.offline || c.renderGuard != g) return unavailable("requestFrameCapture", "Offline session inactive");
+        if (!activeOffline || c.renderGuard != g)
+            return unavailable("requestFrameCapture", "Offline session inactive");
         auto const result = core::replay::validateFrameCaptureSpec(
-            spec, offlineSpec(*c.offline), mExportAlphaKey, mExportKeySet
+            spec, activeOffline, mExportKey.value, mExportKey.locked
         );
         if (result != core::replay::RenderValidationResult::Ok) return invalid("requestFrameCapture");
     }
-    auto n = std::count_if(c.captures.begin(), c.captures.end(), [&](auto const& pair) {
-        return pair.second.request.purpose == q.purpose;
-    });
-    if (n >= (spec.isExport ? c.offline->capacity : 1)) return busy();
-    auto request = q;
-    if (spec.isExport && c.offline->width) {
-        request.targetWidth  = c.offline->width;
-        request.targetHeight = c.offline->height;
-    }
-    auto id = c.ticket();
+    auto const samePurpose = static_cast<std::size_t>(std::count_if(
+        c.captures.begin(), c.captures.end(), [&](auto const& pair) {
+            return pair.second.request.purpose == q.purpose;
+        }
+    ));
+    auto const admission = core::replay::planReplayCaptureAdmission(
+        spec, activeOffline, samePurpose, mExportKey.locked
+    );
+    if (admission.busy) return busy();
+    auto request         = q;
+    request.targetWidth  = admission.width;
+    request.targetHeight = admission.height;
+    auto id              = c.ticket();
     c.captures.emplace(id.sequence, CaptureWork{g, request, std::move(done)});
-    if (spec.isExport && !mExportKeySet) {
-        mExportAlphaKey = q.alphaKey;
-        mExportKeySet   = true;
-    }
+    if (admission.lockKey) core::replay::commitReplayCaptureKey(mExportKey, spec);
     return id;
 }
 Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& settings) {
@@ -358,8 +363,7 @@ Status AndroidRenderDriver::endOfflineRender() {
         if (c.renderCallbacks) return busy();
         if (!c.offline) return okStatus();
         c.offline.reset();
-        mExportAlphaKey.reset();
-        mExportKeySet = false;
+        mExportKey = {};
         step    = std::exchange(c.step, {});
         restore = c.restoreClock;
     }

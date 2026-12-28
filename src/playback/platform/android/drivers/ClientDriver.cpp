@@ -1,5 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
+#include "playback/core/events/LifecycleBus.h"
+#include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 
@@ -143,7 +145,7 @@ Status AndroidClientSessionDriver::setSimulationMode(SimulationMode const& next)
         c.simulation    = plan.nextMode;
         c.claimedGrant  = plan.nextClaimedGrant;
         c.consumedGrant = plan.nextConsumedGrant;
-        if (!next.isolated || !next.joined) c.seekPending.reset();
+        if (plan.clearSeekPending) c.seekPending.reset();
         return okStatus();
     });
 }
@@ -259,9 +261,9 @@ SessionState AndroidClientSessionDriver::sessionState() {
     state.onStartMenu            = state.screenName == "start_screen";
     // Android has no isOnSceneStack anchor. Only infer a covered start menu for the
     // same post-leave Play/Ore UI screens that the return path can safely pop.
-    state.startMenuOnStack = state.onStartMenu
-                          || (!state.inWorld && state.leaveDone && !state.loadingScreenVisible
-                              && game::isReturnToStartPoppableScreen(state.screenName));
+    state.startMenuOnStack = core::replay::inferClientStartMenuOnStack(
+        state.onStartMenu, state.inWorld, state.leaveDone, state.loadingScreenVisible, state.screenName
+    );
     // Unknown must not look like an idle queue to evaluatePendingReload. Only the
     // game thread can dereference the live scene stack.
     state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
@@ -273,9 +275,13 @@ SessionState AndroidClientSessionDriver::sessionState() {
     }
     state.worldName  = world.worldName;
     state.levelId    = world.levelId;
-    state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
-                    && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
-                    && state.guard.dimensionId >= 0;
+    state.worldReady = core::events::isClientWorldReady(
+        state,
+        {.identity       = hasWorldIdentity,
+         .tickReady      = rt.isClientTickReady(),
+         .chunkReady     = true,
+         .dimensionValid = state.guard.dimensionId >= 0}
+    );
     if (identity.worldSessionId == state.guard.sessionId) {
         state.gameType       = identity.playerAvailable ? identity.gameType : -1;
         state.localActorId   = identity.uniqueId.value_or(0);

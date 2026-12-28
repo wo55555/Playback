@@ -115,11 +115,8 @@ void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId,
         };
         auto const mainHand = hand(ids::PlayerEquipment);
         auto const offHand  = hand(uint16_t(ids::PlayerEquipment | 0x8000u));
-        bool const hasMap = mainHand || offHand;
-        if (reset || !hasMap) state.heldMaps.erase(runtimeId);
-        if (!core::replay::shouldTrackHeldMapActor(state.heldMaps.size(), state.heldMaps.contains(runtimeId), hasMap))
-            return;
-        reqs = state.heldMaps[runtimeId].update(mainHand, offHand);
+        reqs = core::replay::updateReplayHeldMaps(state.heldMaps, runtimeId, mainHand, offHand, reset);
+        if (!reqs[0] && !reqs[1]) return;
     }
 
     using GetSavedDataFn = void* (*)(void*, int64_t);
@@ -188,35 +185,46 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
                 }
             }
         }
-        if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
+        auto const preview = core::replay::planReplayHeldMap(id, injected, true, true);
+        if (preview.observe || preview.target != core::replay::ReplayHeldMapTarget::None) {
+            bool const current = currentGuard(mContext) == g;
+            if (!current) return applied(injected, "applyPacket");
             std::optional<uint64_t> addPlayerRuntimeId;
             if (route == Route::AddPlayer) {
                 if (auto player = core::protocol::parseAddPlayerHeader(data);
                     player && player->runtimeId && player->runtimeId != UINT64_MAX)
                     addPlayerRuntimeId = player->runtimeId;
             }
+            core::replay::ReplayHeldMapPlan heldMapPlan{};
             {
                 std::lock_guard lock(mContext.mutex);
                 auto&           state = mContext.observed;
-                if (state.session != g.sessionId) {
+                heldMapPlan = core::replay::planReplayHeldMap(id, injected, current, state.session == g.sessionId);
+                if (heldMapPlan.clearSession) {
                     state.heldMaps.clear();
                     return applied(injected, "applyPacket");
                 }
-                core::protocol::observeActorEquipment(state.equipment, id, data, removed);
-                if (core::replay::shouldEvictHeldMapOnPacket(id)) {
+                if (heldMapPlan.observe) core::protocol::observeActorEquipment(state.equipment, id, data, removed);
+                if (heldMapPlan.evict) {
                     if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
                     else if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
                 }
             }
-            if (id == ids::PlayerEquipment) {
+            switch (heldMapPlan.target) {
+            case core::replay::ReplayHeldMapTarget::EquipmentActor: {
                 auto bytes = data;
                 if (auto runtimeId = core::protocol::readVarUInt(bytes)) backfillHeldMaps(rt, mContext, g, *runtimeId);
-            } else if (addPlayerRuntimeId) {
-                backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, true);
+                break;
             }
-        } else if (injected && route == Route::EquipmentAndMap && id != ids::PlayerEquipment
-                   && currentGuard(mContext) == g) {
-            if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
+            case core::replay::ReplayHeldMapTarget::AddedPlayer:
+                if (addPlayerRuntimeId) backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, heldMapPlan.reset);
+                break;
+            case core::replay::ReplayHeldMapTarget::Local:
+                if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
+                break;
+            case core::replay::ReplayHeldMapTarget::None:
+                break;
+            }
         }
         return applied(injected, "applyPacket");
     });

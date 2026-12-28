@@ -1,13 +1,51 @@
 #pragma once
 #include "playback/core/events/Subscription.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/game/caps/SessionCap.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 namespace playback::core::events {
+
+inline constexpr std::int32_t kClientLocalViewSampleRate = 60;
+
+[[nodiscard]] inline std::optional<game::PacketView> makeClientFormClosePacket(
+    game::PacketCaptureMode mode,
+    std::string_view        oldScreen,
+    std::string_view        nextScreen,
+    bool                    sameSession,
+    bool                    clientLive
+) noexcept {
+    if (mode != game::PacketCaptureMode::Recording || !sameSession || !clientLive
+        || oldScreen != "third_party_server_screen" || nextScreen == oldScreen) {
+        return std::nullopt;
+    }
+    game::PacketView close{};
+    close.packetId  = protocol::PacketIds::ClientboundCloseScreen;
+    close.direction = game::PacketDirection::Inbound;
+    return close;
+}
+
+[[nodiscard]] inline bool acceptsClientCapturePacket(
+    game::PacketCaptureMode      mode,
+    game::PacketView const&      packet,
+    std::optional<std::uint64_t> connection
+) noexcept {
+    if (mode == game::PacketCaptureMode::Off) return false;
+    if (mode == game::PacketCaptureMode::ReplayRequests
+        && (packet.direction != game::PacketDirection::Outbound
+            || packet.packetId != protocol::PacketIds::SubChunkRequestPacket)) {
+        return false;
+    }
+    if (connection && packet.connectionId && packet.connectionId != *connection) return false;
+    return true;
+}
 
 class GameBus {
 public:

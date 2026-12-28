@@ -13,6 +13,7 @@
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/Replayer.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ZipArchive.h"
@@ -2566,6 +2567,51 @@ TEST(ReplayReloadStateTest, ReturnToStart) {
     EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
     in.elapsedMs = 15000;
     EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+}
+
+TEST(ReplayReloadStateTest, InfersClientStartMenuOnStackFromPostLeavePoppableScreens) {
+    EXPECT_TRUE(inferClientStartMenuOnStack(true, true, false, true, "hud_screen"));
+    EXPECT_TRUE(inferClientStartMenuOnStack(false, false, true, false, "play_screen"));
+    EXPECT_TRUE(inferClientStartMenuOnStack(false, false, true, false, "ui://play"));
+
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, true, true, false, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, false, false, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, true, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, ""));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, "pause_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, "hud_screen"));
+}
+
+TEST(SimulationModePolicyTest, ClearSeekPendingMatchesIsolatedAndJoinedState) {
+    game::SimulationMode previous{};
+    previous.isolated = true;
+    previous.joined   = true;
+
+    for (bool isolated : {false, true}) {
+        for (bool joined : {false, true}) {
+            game::SimulationMode requested{};
+            requested.isolated = isolated;
+            requested.joined   = joined;
+            auto const plan    = planSimulationModeTransition(previous, requested, {}, {});
+            EXPECT_EQ(plan.decision, SimulationModeDecision::Accept);
+            EXPECT_EQ(plan.clearSeekPending, !isolated || !joined);
+        }
+    }
+
+    game::SimulationMode invalid{};
+    invalid.timeScale = 0.f;
+    auto const invalidPlan = planSimulationModeTransition(previous, invalid, {}, {});
+    EXPECT_EQ(invalidPlan.decision, SimulationModeDecision::Invalid);
+    EXPECT_FALSE(invalidPlan.clearSeekPending);
+
+    previous.gateClientTicks = true;
+    previous.grantTick       = 3u;
+    game::SimulationMode busy{};
+    busy.gateClientTicks = true;
+    busy.grantTick       = 4u;
+    auto const busyPlan = planSimulationModeTransition(previous, busy, {}, {});
+    EXPECT_EQ(busyPlan.decision, SimulationModeDecision::Busy);
+    EXPECT_FALSE(busyPlan.clearSeekPending);
 }
 
 TEST(ReplayWorldDriverTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {

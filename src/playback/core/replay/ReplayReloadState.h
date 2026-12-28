@@ -1,7 +1,10 @@
 #pragma once
 
+#include "playback/game/caps/SessionCap.h"
+
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace playback::core::replay {
 
@@ -66,6 +69,12 @@ struct ReturnToStartInputs {
         return ReturnToStartAction::PopToStartMenu;
     }
     return ReturnToStartAction::Wait;
+}
+
+[[nodiscard]] inline bool inferClientStartMenuOnStack(
+    bool onStart, bool inWorld, bool leaveDone, bool loading, std::string_view screenName
+) noexcept {
+    return onStart || (!inWorld && leaveDone && !loading && game::isReturnToStartPoppableScreen(screenName));
 }
 
 } // namespace playback::core::replay

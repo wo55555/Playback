@@ -334,9 +334,7 @@ Status refreshMountedSources(Context& c, ResourcePackRepository& repo) {
     if (!c.mounted.empty()) {
         auto& cache = repo.mSources->mCachePackSource;
         if (!cache) return unavailable(__func__);
-        auto& sources = *cache->mPackSources;
-        std::erase_if(sources, [&](auto* p) { return std::ranges::find(c.mounted, p) != c.mounted.end(); });
-        sources.insert(sources.begin(), c.mounted.begin(), c.mounted.end());
+        core::io::packs::prioritizeReplayPackSources(*cache->mPackSources, c.mounted);
     }
     repo.refreshPacks();
     return okStatus();

@@ -153,7 +153,7 @@ void bindObserverPulse(void* server, std::shared_ptr<std::atomic_bool> const& ca
     observerPulse.guard  = game::currentGuard(game::activeContext());
     observerPulse.level  = server;
     observerPulse.cancel = cancel;
-    observerPulse.ticks.allowAtLeast(2);
+    observerPulse.ticks.allowAtLeast(core::replay::kReplayObserverPulseTicks);
 }
 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
@@ -911,7 +911,7 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
             if (matchesLaunch() && mServerLevel == serverLevel && observerPulse.cancel == request.cancellation.state) {
                 if (status == Status::Succeeded && observerPulse.current(serverLevel) && !mStopping.load()
                     && mReplayIsolationActive.load() && mSuppressServerSubTick.load())
-                    observerPulse.ticks.allowAtLeast(2);
+                    observerPulse.ticks.allowAtLeast(core::replay::kReplayObserverPulseTicks);
                 else resetObserverPulse();
             }
         }

@@ -289,22 +289,17 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
             std::vector<ResourcePackEntry> entries(requested.begin(), requested.end());
             packs::stableOrderPacksByPriority(entries, &ResourcePackEntry::priority);
             auto const cache = modDirectory() / "data/cache";
-            auto const embedded = core::util::utf8ToPath(entries.front().path).parent_path();
-            auto root = embedded.parent_path();
-            bool const fallback = root.parent_path() == cache / "replay_cache";
-            if (!fallback && root.parent_path() != cache / "replay_packs")
+            auto const plan = packs::planReplayPackSource(cache, core::util::utf8ToPath(entries.front().path));
+            if (plan.kind == packs::ReplayPackMountKind::Invalid)
                 return failure(ErrorCode::InvalidArgument, "mountResourcePacks", "Unexpected staging directory");
+            auto root = plan.root;
+            bool const fallback = plan.kind == packs::ReplayPackMountKind::CacheFallback;
             for (auto const& entry : entries) {
                 auto const path = core::util::utf8ToPath(entry.path);
-                auto const parent = path.parent_path();
                 auto const key = packs::packKey(entry.uuid, entry.version);
+                auto const actualKey = packs::manifestKey(path);
                 // WorldSync can resolve each requested pack from a different completed cache entry.
-                auto const sourceRoot = parent.parent_path();
-                bool const validSource = fallback
-                    ? sourceRoot.parent_path() == cache / "replay_cache" && path.filename() == packs::folderFor(key)
-                    : parent == embedded;
-                if (!validSource || parent.filename() != "embedded" || path != path.lexically_normal()
-                    || packs::manifestKey(path) != key)
+                if (!actualKey || !packs::acceptReplayPackSource(plan, cache, path, key, *actualKey))
                     return failure(ErrorCode::InvalidArgument, "mountResourcePacks", "Pack identity mismatch");
             }
             std::unique_lock lock(mPackMutex, std::try_to_lock);
@@ -316,7 +311,7 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
                 if (ec) return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
                 auto nonce = static_cast<uint32_t>(steadyNowNs());
                 do {
-                    root = parent / std::format("{:08x}", nonce++);
+                    root = packs::replayPackStageRoot(cache, nonce++);
                 } while (!fs::create_directory(root, ec) && !ec);
                 if (ec) return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
                 mFallbackMount = root;
@@ -325,7 +320,7 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
                 for (auto const& entry : entries) {
                     if (ec) break;
                     auto const source = core::util::utf8ToPath(entry.path);
-                    auto const dest = target / source.filename();
+                    auto const dest = packs::replayPackStageDestination(root, source);
                     fs::copy(source, dest, fs::copy_options::recursive | fs::copy_options::skip_symlinks, ec);
                     if (!ec && packs::manifestKey(dest) != packs::packKey(entry.uuid, entry.version))
                         ec = std::make_error_code(std::errc::invalid_argument);
@@ -337,8 +332,9 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
                     return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
                 }
             }
-            if (!rt.mountReplayResourcePacks(root)) {
-                if (fallback) (void)unmountPacksLocked();
+            bool const mounted = rt.mountReplayResourcePacks(root);
+            if (!mounted) {
+                if (packs::shouldRollbackReplayPackStage(plan.kind, mounted)) (void)unmountPacksLocked();
                 return failure(ErrorCode::Failed, "mountResourcePacks", "Repository rejected staged packs");
             }
             for (auto const& entry : entries) report.mountedIds.push_back(entry.uuid);

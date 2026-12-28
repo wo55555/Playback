@@ -6,6 +6,7 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/events/GameBus.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
@@ -355,7 +356,7 @@ AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
 
 int AndroidGameRuntime::localViewSampleRate() const noexcept {
     std::lock_guard lock(mLifecycleMutex);
-    return mInitialized && mAnchors.hasCoreCameraHooks() ? 60 : 0;
+    return mInitialized && mAnchors.hasCoreCameraHooks() ? core::events::kClientLocalViewSampleRate : 0;
 }
 
 bool AndroidGameRuntime::resetMovementCorrection() noexcept {

@@ -4,10 +4,12 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace playback::core::replay {
@@ -187,6 +189,65 @@ bool isSnapshotImmediateGamePacket(uint16_t packetId, std::string_view payload) 
         }
     }
     return false;
+}
+
+std::optional<std::string> replayBlockGeometryPath(std::string_view identifier) {
+    constexpr std::string_view kPrefix = "geometry.";
+    constexpr std::string_view kMarker = ".block.";
+    auto const marker = identifier.find(kMarker);
+    if (!identifier.starts_with(kPrefix) || marker == std::string_view::npos || marker <= kPrefix.size()) {
+        return std::nullopt;
+    }
+    std::string path = "models/blocks/";
+    path.append(identifier.substr(kPrefix.size(), marker - kPrefix.size()));
+    path.push_back('/');
+    path.append(identifier.substr(marker + kMarker.size()));
+    std::replace(path.begin(), path.end(), '.', '_');
+    path.append(".geometry.json");
+    return path;
+}
+
+bool beginReplayBlockRegistration(
+    ReplayBlockRegistration& state, ReplayBlockLaunch const& launch, std::string_view levelId
+) {
+    if (!launch.active || !launch.hasStart || launch.applied) return false;
+    if (state.context == launch.context && state.generation == launch.generation) return false;
+    state = {launch.context, launch.generation, std::string(levelId), ReplayBlockPhase::Pending};
+    return true;
+}
+
+bool tryApplyReplayBlocks(
+    ReplayBlockRegistration& state, ReplayBlockLaunch const& launch, std::string_view levelId
+) noexcept {
+    if (state.context != launch.context || state.phase != ReplayBlockPhase::Pending || state.levelId != levelId) {
+        return false;
+    }
+    if (!launch.active || launch.generation != state.generation || !launch.hasStart || launch.applied) return false;
+    state.phase = ReplayBlockPhase::Applying;
+    return true;
+}
+
+bool finishReplayBlockRegistration(
+    ReplayBlockRegistration& state,
+    std::uint64_t            context,
+    std::uint64_t            generation,
+    bool                     success,
+    bool                     mutated
+) noexcept {
+    if (state.context != context || state.generation != generation || state.phase != ReplayBlockPhase::Applying) {
+        return false;
+    }
+    state.phase = success ? ReplayBlockPhase::Applied
+                          : (mutated ? ReplayBlockPhase::Failed : ReplayBlockPhase::Pending);
+    return true;
+}
+
+std::int32_t resolveReplayAbilityGameType(ReplayAbilityFacts const& facts, std::int32_t worldDefault) noexcept {
+    if (facts.noClip) return 6;
+    if (facts.instabuild) return 1;
+    if (facts.build || facts.mine) return 0;
+    if (facts.anyEnabledBool) return 2;
+    return protocol::resolvePlayerGameType(5, worldDefault);
 }
 
 } // namespace playback::core::replay

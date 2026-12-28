@@ -151,12 +151,9 @@ void preloadRecordedBlockGeometry(auto const& properties) {
     std::unordered_set<std::string> paths;
     auto collect = [&](auto const& self, CompoundTagVariant const& value) -> void {
         if (auto const* text = std::get_if<StringTag>(&value.mTagStorage)) {
-            auto const& name = static_cast<std::string const&>(*text);
-            auto const marker = name.find(".block.");
-            if (!name.starts_with("geometry.") || marker == std::string::npos || marker <= 9) return;
-            auto path = "models/blocks/" + name.substr(9, marker - 9) + '/' + name.substr(marker + 7);
-            std::replace(path.begin(), path.end(), '.', '_');
-            paths.insert(path + ".geometry.json");
+            if (auto path = core::replay::replayBlockGeometryPath(static_cast<std::string const&>(*text))) {
+                paths.insert(std::move(*path));
+            }
         } else if (auto const* compound = std::get_if<CompoundTag>(&value.mTagStorage)) {
             for (auto const& [key, nested] : *compound) self(self, nested);
         }
@@ -187,12 +184,14 @@ std::unordered_map<std::string, std::string> legacyBlockTextures() {
             if (texture->is_string()) {
                 alias = texture->get<std::string>();
             } else if (texture->is_object()) {
-                for (auto face : {"north", "up", "south", "east", "west", "down"}) {
-                    auto candidate = texture->find(face);
-                    if (candidate != texture->end() && candidate->is_string()) {
-                        alias = candidate->get<std::string>();
-                        break;
-                    }
+                if (auto selected = core::replay::selectReplayBlockTexture(
+                        [&](std::string_view face) -> std::optional<std::string> {
+                            auto const candidate = texture->find(std::string(face));
+                            if (candidate == texture->end() || !candidate->is_string()) return std::nullopt;
+                            return candidate->get<std::string>();
+                        }
+                    )) {
+                    alias = std::move(*selected);
                 }
             }
             if (!alias.empty()) result.emplace(name, std::move(alias));
@@ -201,15 +200,9 @@ std::unordered_map<std::string, std::string> legacyBlockTextures() {
     return result;
 }
 
-enum class BlockPhase { Pending, Applying, Applied, Failed };
-struct BlockRegistration {
-    uint64_t context{}, generation{};
-    std::string levelId;
-    BlockPhase phase{BlockPhase::Pending};
-};
 // Serialize the two registration entry points. A native callback may reenter on this thread.
 std::recursive_mutex gRegistryMutex;
-BlockRegistration gBlocks;
+core::replay::ReplayBlockRegistration gBlocks;
 
 Status registerBlocks(Level& level, StartGamePacket const& start, bool& mutated) try {
     auto const& properties = *start.mBlockProperties;
@@ -292,34 +285,56 @@ void beginRecordedCustomBlocks(Context& c) {
     std::lock_guard registryLock(gRegistryMutex);
     auto& launch = c.replayLaunch;
     std::lock_guard lock(launch.mutex);
-    if (!launch.active || !launch.startGame || launch.customBlocksApplied) return;
-    if (gBlocks.context == c.generation && gBlocks.generation == launch.generation) return;
-    gBlocks = {c.generation, launch.generation, c.launch.levelId};
+    (void)core::replay::beginReplayBlockRegistration(
+        gBlocks,
+        {
+            .context    = c.generation,
+            .generation = launch.generation,
+            .active     = launch.active,
+            .hasStart   = static_cast<bool>(launch.startGame),
+            .applied    = launch.customBlocksApplied,
+        },
+        c.launch.levelId
+    );
 }
 
 Status applyRecordedCustomBlocks(Context& c, Level& level) {
     std::lock_guard registryLock(gRegistryMutex);
-    if (gBlocks.context != c.generation || gBlocks.phase != BlockPhase::Pending
-        || gBlocks.levelId != level.getLevelId()) return okStatus();
+    if (gBlocks.context != c.generation || gBlocks.phase != core::replay::ReplayBlockPhase::Pending) {
+        return okStatus();
+    }
+    auto const levelId = level.getLevelId();
+    if (gBlocks.levelId != levelId) return okStatus();
     auto& launch = c.replayLaunch;
     auto const generation = gBlocks.generation;
     std::shared_ptr<StartGamePacket const> start;
     {
         std::lock_guard lock(launch.mutex);
-        if (!launch.active || launch.generation != generation || !launch.startGame || launch.customBlocksApplied)
+        if (!core::replay::tryApplyReplayBlocks(
+                gBlocks,
+                {
+                    .context    = c.generation,
+                    .generation = launch.generation,
+                    .active     = launch.active,
+                    .hasStart   = static_cast<bool>(launch.startGame),
+                    .applied    = launch.customBlocksApplied,
+                },
+                levelId
+            )) {
             return okStatus();
+        }
         start = launch.startGame;
-        gBlocks.phase = BlockPhase::Applying;
     }
     bool mutated = false;
     auto status = registerBlocks(level, *start, mutated);
-    if (gBlocks.context != c.generation || gBlocks.generation != generation) return stale(__func__);
-    if (auto* e = errorOf(status)) {
-        gBlocks.phase = mutated ? BlockPhase::Failed : BlockPhase::Pending;
+    auto const* e = errorOf(status);
+    if (!core::replay::finishReplayBlockRegistration(gBlocks, c.generation, generation, e == nullptr, mutated)) {
+        return stale(__func__);
+    }
+    if (e) {
         return error(e->code, __func__, std::string(mutated ? "Failed after mutation; retry disabled: "
                                                            : "Pending; may retry before rendering: ") + e->reason);
     }
-    gBlocks.phase = BlockPhase::Applied;
     std::lock_guard lock(launch.mutex);
     if (!launch.active || launch.generation != generation) return stale(__func__);
     launch.customBlocksApplied = true;
@@ -342,15 +357,31 @@ using game::compat::makeDimensionType;
 std::atomic<int32_t> replayDefaultGameType{0};
 
 GameType replayGameType(LayeredAbilities const& abilities) {
-    if (abilities.getBool(AbilitiesIndex::NoClip)) return GameType::Spectator;
-    if (abilities.getBool(AbilitiesIndex::Instabuild)) return GameType::Creative;
-    if (abilities.getBool(AbilitiesIndex::Build) || abilities.getBool(AbilitiesIndex::Mine)) return GameType::Survival;
-    for (auto const& layer : *abilities.mLayers) {
-        for (auto const& ability : *layer.mAbilities) {
-            if (ability.mType == Ability::Type::Bool && ability.mValue->mBoolVal) return GameType::Adventure;
+    static_assert(static_cast<int32_t>(GameType::Survival) == 0);
+    static_assert(static_cast<int32_t>(GameType::Creative) == 1);
+    static_assert(static_cast<int32_t>(GameType::Adventure) == 2);
+    static_assert(static_cast<int32_t>(GameType::Default) == 5);
+    static_assert(static_cast<int32_t>(GameType::Spectator) == 6);
+    core::replay::ReplayAbilityFacts facts{
+        .noClip     = abilities.getBool(AbilitiesIndex::NoClip),
+        .instabuild = abilities.getBool(AbilitiesIndex::Instabuild),
+        .build      = abilities.getBool(AbilitiesIndex::Build),
+        .mine       = abilities.getBool(AbilitiesIndex::Mine),
+    };
+    if (!facts.noClip && !facts.instabuild && !facts.build && !facts.mine) {
+        for (auto const& layer : *abilities.mLayers) {
+            for (auto const& ability : *layer.mAbilities) {
+                if (ability.mType == Ability::Type::Bool && ability.mValue->mBoolVal) {
+                    facts.anyEnabledBool = true;
+                    break;
+                }
+            }
+            if (facts.anyEnabledBool) break;
         }
     }
-    return static_cast<GameType>(core::protocol::resolvePlayerGameType(5, replayDefaultGameType.load()));
+    return static_cast<GameType>(
+        core::replay::resolveReplayAbilityGameType(facts, replayDefaultGameType.load())
+    );
 }
 
 template <class PlayerPacket>
@@ -479,10 +510,18 @@ void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCa
                           && player.mSkin->mSkinImpl->mObject.mIsPersona;
     auto const& entries = level.getPlayerList();
     auto const  entry   = entries.find(uuid);
-    if (entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin)) {
+    bool const  listed  = entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin);
+    auto const* cached  = listed ? nullptr : cache.find(skinKey(uuid));
+    switch (core::replay::selectReplaySkinSource(listed, cached != nullptr, false, livePersona)) {
+    case core::replay::ReplaySkinSource::Listed:
         applyReplaySkin(player, *entry->second.mSkin, livePersona);
-    } else if (auto const* cached = cache.find(skinKey(uuid))) {
+        break;
+    case core::replay::ReplaySkinSource::Cached:
         applyReplaySkin(player, **cached, livePersona);
+        break;
+    case core::replay::ReplaySkinSource::TrustedDefault:
+    case core::replay::ReplaySkinSource::Skip:
+        break;
     }
 }
 
@@ -504,13 +543,20 @@ PlayerListBatch sanitizeReplayList(List& list, SkinCache& cache) {
         batch.added.push_back(*entry.mUUID);
         if (core::protocol::isValidPlayerNametag(*entry.mName)) batch.names.emplace_back(*entry.mUUID, *entry.mName);
         auto& skin = *entry.mSkin;
-        if (!hasUsableReplaySkin(skin)) {
-            if (auto const* cached = cache.resolveFallback(skinKey(*entry.mUUID), batch.skins)) {
-                skin = **cached;
-            } else {
-                skin = compat::createTrustedDefaultSkin();
-                if (!hasUsableReplaySkin(skin)) return;
-            }
+        bool const listed = hasUsableReplaySkin(skin);
+        auto const* cached = listed ? nullptr : cache.resolveFallback(skinKey(*entry.mUUID), batch.skins);
+        switch (core::replay::selectReplaySkinSource(listed, cached != nullptr, true, false)) {
+        case core::replay::ReplaySkinSource::Listed:
+            break;
+        case core::replay::ReplaySkinSource::Cached:
+            skin = **cached;
+            break;
+        case core::replay::ReplaySkinSource::TrustedDefault:
+            skin = compat::createTrustedDefaultSkin();
+            if (!hasUsableReplaySkin(skin)) return;
+            break;
+        case core::replay::ReplaySkinSource::Skip:
+            return;
         }
         trustReplaySkin(skin);
         stageReplaySkin(cache, batch.skins, *entry.mUUID, skin);
@@ -586,12 +632,8 @@ void backfillHeldMaps(Context& c, WorldGuard g, std::shared_ptr<ReplayPlayerCach
     {
         std::lock_guard lock(skinCacheMutex);
         if (skinCacheGuard != g || playerCache != cache) return;
-        auto& maps = cache->heldMaps;
-        if (!core::replay::shouldTrackHeldMapActor(maps.size(), maps.contains(runtimeId), mainHand || offHand)) {
-            maps.erase(runtimeId);
-            return;
-        }
-        requests = maps[runtimeId].update(mainHand, offHand);
+        requests = core::replay::updateReplayHeldMaps(cache->heldMaps, runtimeId, mainHand, offHand, false);
+        if (!requests[0] && !requests[1]) return;
     }
     for (auto id : requests) {
         if (!id) continue;
@@ -624,137 +666,172 @@ void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
 Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
     using Route = core::replay::ReplayPacketRoute;
+    using Step  = core::replay::ReplayDispatchStep;
     auto const route = core::replay::classifyReplayPacketRoute(id);
     if (route == Route::RejectInvalid) return invalid(__func__);
     auto const type = static_cast<MinecraftPacketIds>(id);
     auto packet = decode(type, payload);
     if (!packet) return invalid(__func__);
-    switch (route) {
-    case Route::EquipmentAndMap: {
-        auto const cache = replayPlayers(g);
-        std::optional<ActorRuntimeID> target;
-        if (type == MinecraftPacketIds::PlayerEquipment) {
-            auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
-            target = *equipment.mRuntimeId;
-            int const         slot      = equipment.mSelectedSlot;
-            ContainerID const container = equipment.mContainerId;
-            if (core::replay::shouldObserveReplayHotbarSlot(id, static_cast<uint8_t>(container), slot))
-                core::replay::PacketStreamer::observeEntityHotbarSlot(target->rawID, static_cast<uint8_t>(slot));
-        }
-        auto const status = dispatch(c, std::move(packet));
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        auto* self = replayLocalAfterDispatch(g, cache);
-        if (!self) return stale(__func__);
-        auto* actor = target ? self->getLevel().getRuntimeEntity(*target, false) : self;
-        if (actor && actor->isPlayer()) backfillHeldMaps(c, g, cache, static_cast<Player&>(*actor));
-        return status;
+    bool const removeActor = route == Route::Standard && core::replay::shouldEvictHeldMapOnPacket(id);
+    auto const steps = core::replay::replayDispatchOrder(route, removeActor);
+    if (steps.empty()) return invalid(__func__);
+
+    std::shared_ptr<ReplayPlayerCache> cache;
+    std::optional<ActorRuntimeID>      equipmentTarget;
+    std::optional<uint64_t>            removalRuntimeId;
+    ActorRuntimeID                     runtimeId{};
+    mce::UUID                          uuid{};
+    std::string                        name;
+    PlayerListBatch                    listBatch;
+    SkinCache::Batch                   skinBatch;
+    Level*                             mapLevel       = nullptr;
+    LocalPlayer*                       self           = nullptr;
+    Player*                            resolvedPlayer = nullptr;
+    Status                             status         = okStatus();
+    bool const keepPacketAfterDispatch = route == Route::PlayerSkin || route == Route::MapData;
+
+    if (route == Route::SetActorData) {
+        runtimeId = static_cast<SetActorDataPacket const&>(*packet).mId;
+        cache     = replayPlayers(g);
     }
-    case Route::AddPlayer: {
-        auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
-        sanitizeReplayPlayer(addPlayer);
-        auto const runtimeId = *addPlayer.mRuntimeId;
-        auto const uuid      = *addPlayer.mUuid;
-        auto const cache     = replayPlayers(g);
-        auto const name      = core::protocol::isValidPlayerNametag(*addPlayer.mName) ? *addPlayer.mName
-                                                                                     : cache->lookupName(uuid);
-        auto const status    = dispatch(c, std::move(packet));
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        auto* self = replayLocalAfterDispatch(g, cache);
-        if (!self) return stale(__func__);
-        if (core::replay::shouldEvictHeldMapOnPacket(id)) evictHeldMaps(g, cache, runtimeId.rawID);
-        if (core::protocol::isValidPlayerNametag(name)) cache->rememberName(uuid, name);
-        auto& level = self->getLevel();
-        if (auto* actor = level.getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
-            auto& player = static_cast<Player&>(*actor);
-            if (player.getUuid() == uuid) {
-                if (&player != self) repairReplayNametag(player, name);
-                applyListedSkin(level, player, uuid, cache->skins);
-                backfillHeldMaps(c, g, cache, player);
+
+    for (auto const step : steps) {
+        switch (step) {
+        case Step::ObserveHotbar:
+            cache = replayPlayers(g);
+            if (type == MinecraftPacketIds::PlayerEquipment) {
+                auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
+                equipmentTarget = *equipment.mRuntimeId;
+                int const         slot      = equipment.mSelectedSlot;
+                ContainerID const container = equipment.mContainerId;
+                if (core::replay::shouldObserveReplayHotbarSlot(id, static_cast<uint8_t>(container), slot)) {
+                    core::replay::PacketStreamer::observeEntityHotbarSlot(
+                        equipmentTarget->rawID, static_cast<uint8_t>(slot)
+                    );
+                }
             }
+            break;
+        case Step::PreparePlayer: {
+            auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
+            sanitizeReplayPlayer(addPlayer);
+            runtimeId = *addPlayer.mRuntimeId;
+            uuid      = *addPlayer.mUuid;
+            cache     = replayPlayers(g);
+            name      = core::protocol::isValidPlayerNametag(*addPlayer.mName) ? *addPlayer.mName
+                                                                               : cache->lookupName(uuid);
+            break;
         }
-        return status;
-    }
-    case Route::SetActorData: {
-        ActorRuntimeID const runtimeId = static_cast<SetActorDataPacket const&>(*packet).mId;
-        auto const cache  = replayPlayers(g);
-        auto const status = dispatch(c, std::move(packet));
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        auto* self = replayLocalAfterDispatch(g, cache);
-        if (!self) return stale(__func__);
-        if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
-            auto& player = static_cast<Player&>(*actor);
-            if (&player != self) repairReplayNametag(player, cache->lookupName(player.getUuid()));
+        case Step::StageList:
+            cache     = replayPlayers(g);
+            listBatch = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet), cache->skins);
+            break;
+        case Step::StageSkin: {
+            auto& update = static_cast<PlayerSkinPacket&>(*packet);
+            auto& skin   = *update.mSkin;
+            if (!hasUsableReplaySkin(skin)) return okStatus();
+            trustReplaySkin(skin);
+            cache = replayPlayers(g);
+            stageReplaySkin(cache->skins, skinBatch, *update.mUUID, skin);
+            break;
         }
-        return status;
-    }
-    case Route::PlayerList: {
-        auto const cache  = replayPlayers(g);
-        auto       batch  = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet), cache->skins);
-        auto const status = dispatch(c, std::move(packet));
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        auto* self = replayLocalAfterDispatch(g, cache);
-        if (!self) return stale(__func__);
-        cache->skins.commitBatch(std::move(batch.skins));
-        for (auto const& [uuid, name] : batch.names) {
-            if (name.empty()) cache->names.erase(nameKey(uuid));
-            else cache->rememberName(uuid, name);
+        case Step::ResolveRemoval: {
+            // RemoveActor carries a unique ID; resolve the runtime key before native dispatch removes the actor.
+            auto const uid = core::protocol::parseRemoveActorUniqueId(payload);
+            if (!uid) return dispatch(c, std::move(packet));
+            auto* actor = local()->getLevel().fetchEntity(ActorUniqueID{*uid}, false);
+            if (!actor) return dispatch(c, std::move(packet));
+            removalRuntimeId = actor->getRuntimeID().rawID;
+            cache            = replayPlayers(g);
+            break;
         }
-        auto& level = self->getLevel();
-        for (auto const& uuid : batch.added) {
-            if (auto* player = level.getPlayer(uuid)) {
-                if (player != self) repairReplayNametag(*player, cache->lookupName(uuid));
-                applyListedSkin(level, *player, uuid, cache->skins);
+        case Step::RestoreMapBefore:
+            mapLevel = &local()->getLevel();
+            restoreReplayMap(*mapLevel, static_cast<ClientboundMapItemDataPacket&>(*packet), false);
+            break;
+        case Step::Dispatch:
+            status = keepPacketAfterDispatch ? dispatch(c, packet) : dispatch(c, std::move(packet));
+            if (!isOk(status)) return status;
+            break;
+        case Step::Revalidate:
+            WORLD_GUARD();
+            if (route != Route::Standard) {
+                self = replayLocalAfterDispatch(g, cache);
+                if (!self) return stale(__func__);
             }
+            break;
+        case Step::EvictHeldMap:
+            if (route == Route::AddPlayer) {
+                if (core::replay::shouldEvictHeldMapOnPacket(id)) evictHeldMaps(g, cache, runtimeId.rawID);
+            } else if (removalRuntimeId) {
+                evictHeldMaps(g, cache, *removalRuntimeId);
+            }
+            break;
+        case Step::CommitSkins:
+            if (route == Route::PlayerList) cache->skins.commitBatch(std::move(listBatch.skins));
+            else cache->skins.commitBatch(std::move(skinBatch));
+            break;
+        case Step::CommitNames:
+            if (route == Route::AddPlayer) {
+                if (core::protocol::isValidPlayerNametag(name)) cache->rememberName(uuid, name);
+            } else if (route == Route::PlayerList) {
+                for (auto const& [entryUuid, entryName] : listBatch.names) {
+                    if (entryName.empty()) cache->names.erase(nameKey(entryUuid));
+                    else cache->rememberName(entryUuid, entryName);
+                }
+            }
+            break;
+        case Step::RepairNametag:
+            if (route == Route::AddPlayer) {
+                if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
+                    auto& player = static_cast<Player&>(*actor);
+                    if (player.getUuid() == uuid) {
+                        resolvedPlayer = &player;
+                        if (&player != self) repairReplayNametag(player, name);
+                    }
+                }
+            } else if (route == Route::SetActorData) {
+                if (auto* actor = self->getLevel().getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
+                    auto& player = static_cast<Player&>(*actor);
+                    if (&player != self) repairReplayNametag(player, cache->lookupName(player.getUuid()));
+                }
+            } else if (route == Route::PlayerList) {
+                auto& level = self->getLevel();
+                for (auto const& entryUuid : listBatch.added) {
+                    if (auto* player = level.getPlayer(entryUuid); player && player != self) {
+                        repairReplayNametag(*player, cache->lookupName(entryUuid));
+                    }
+                }
+            }
+            break;
+        case Step::ApplySkin:
+            if (route == Route::AddPlayer) {
+                if (resolvedPlayer) applyListedSkin(self->getLevel(), *resolvedPlayer, uuid, cache->skins);
+            } else if (route == Route::PlayerList) {
+                auto& level = self->getLevel();
+                for (auto const& entryUuid : listBatch.added) {
+                    if (auto* player = level.getPlayer(entryUuid)) {
+                        applyListedSkin(level, *player, entryUuid, cache->skins);
+                    }
+                }
+            } else if (route == Route::PlayerSkin) {
+                auto& update = static_cast<PlayerSkinPacket&>(*packet);
+                if (auto* player = self->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, *update.mSkin);
+            }
+            break;
+        case Step::BackfillMaps:
+            if (route == Route::EquipmentAndMap) {
+                auto* actor = equipmentTarget ? self->getLevel().getRuntimeEntity(*equipmentTarget, false) : self;
+                if (actor && actor->isPlayer()) backfillHeldMaps(c, g, cache, static_cast<Player&>(*actor));
+            } else if (route == Route::AddPlayer && resolvedPlayer) {
+                backfillHeldMaps(c, g, cache, *resolvedPlayer);
+            }
+            break;
+        case Step::RestoreMapAfter:
+            restoreReplayMap(*mapLevel, static_cast<ClientboundMapItemDataPacket&>(*packet), true);
+            break;
         }
-        return status;
     }
-    case Route::PlayerSkin: {
-        auto& update = static_cast<PlayerSkinPacket&>(*packet);
-        auto& skin   = *update.mSkin;
-        if (!hasUsableReplaySkin(skin)) return okStatus();
-        trustReplaySkin(skin);
-        SkinCache::Batch batch;
-        auto const cache = replayPlayers(g);
-        stageReplaySkin(cache->skins, batch, *update.mUUID, skin);
-        auto const status = dispatch(c, packet);
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        auto* self = replayLocalAfterDispatch(g, cache);
-        if (!self) return stale(__func__);
-        cache->skins.commitBatch(std::move(batch));
-        if (auto* player = self->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, skin);
-        return status;
-    }
-    case Route::MapData: {
-        auto& map = static_cast<ClientboundMapItemDataPacket&>(*packet);
-        auto& level = local()->getLevel();
-        restoreReplayMap(level, map, false);
-        auto status = dispatch(c, packet);
-        if (isOk(status)) restoreReplayMap(level, map, true);
-        return status;
-    }
-    case Route::Standard: {
-        if (!core::replay::shouldEvictHeldMapOnPacket(id)) break;
-        // RemoveActor carries a unique ID; resolve the runtime key before native dispatch removes the actor.
-        auto const uid = core::protocol::parseRemoveActorUniqueId(payload);
-        if (!uid) break;
-        auto* actor = local()->getLevel().fetchEntity(ActorUniqueID{*uid}, false);
-        if (!actor) break;
-        auto const runtimeId = actor->getRuntimeID().rawID;
-        auto const cache     = replayPlayers(g);
-        auto const status    = dispatch(c, std::move(packet));
-        if (!isOk(status)) return status;
-        WORLD_GUARD();
-        evictHeldMaps(g, cache, runtimeId);
-        return status;
-    }
-    default: return invalid(__func__);
-    }
-    return dispatch(c, std::move(packet));
+    return status;
 } catch (...) {
     return failed(__func__);
 }

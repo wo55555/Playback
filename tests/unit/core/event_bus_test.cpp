@@ -461,5 +461,330 @@ TEST(GameBus, ConcurrentDispatchAndSubscriptionChurnReadCoherentCapabilityPairs)
     EXPECT_EQ(bus.subscriberCount(), 1u);
 }
 
+TEST(ClientCapabilities, ResolvesDependencyPriorityAndDerivedStates) {
+    auto makeAvailable = [] {
+        game::CapabilitySnapshot s{};
+        auto ok = [](char const* name) { return game::CapabilityState{true, "1.0", name, ""}; };
+        s.worldSnapshot              = ok("world.serializeColumn");
+        s.chunkInjection             = ok("world.markChunkDirty");
+        s.readColumnState            = ok("world.readColumnState");
+        s.serializeItemRegistry      = ok("world.serializeItemRegistry");
+        s.installDimensionDefinition = ok("world.installDimensionDefinition");
+        s.registerDimension          = ok("world.registerDimension");
+        s.readDimensionDefinitions   = ok("world.readDimensionDefinitions");
+        s.columnRetention            = ok("world.retainColumn");
+        s.inventoryAndHud            = ok("world.readInventoryAndHud");
+        s.packetCodec                = ok("protocol.packetCodec");
+        s.packetReplay               = ok("world.applyPacket");
+        s.exportClock                = ok("render.exportClock");
+        s.frameCapture               = ok("render.requestFrameCapture");
+        return s;
+    };
+
+    // Self failures remain when every dependency is available.
+    auto selfFail = makeAvailable();
+    selfFail.worldSnapshot  = {false, "1.0", "world.serializeColumn", "self-snap"};
+    selfFail.chunkInjection = {false, "1.0", "world.markChunkDirty", "self-chunk"};
+    resolveClientCapabilityDependencies(selfFail);
+    EXPECT_FALSE(selfFail.worldSnapshot.available);
+    EXPECT_EQ(selfFail.worldSnapshot.reason, "self-snap");
+    EXPECT_FALSE(selfFail.chunkInjection.available);
+    EXPECT_EQ(selfFail.chunkInjection.reason, "self-chunk");
+    EXPECT_TRUE(selfFail.persistentChunks.available);
+    EXPECT_TRUE(selfFail.offlineRender.available);
+    EXPECT_TRUE(selfFail.asyncExport.available);
+
+    // Multi-failure priority: first missing dependency overrides self and later deps.
+    auto multi = makeAvailable();
+    multi.worldSnapshot              = {false, "1.0", "world.serializeColumn", "self-snap"};
+    multi.chunkInjection             = {false, "1.0", "world.markChunkDirty", "self-chunk"};
+    multi.readColumnState            = {false, "1.0", "world.readColumnState", "r-col"};
+    multi.serializeItemRegistry      = {false, "1.0", "world.serializeItemRegistry", "r-item"};
+    multi.installDimensionDefinition = {false, "1.0", "world.installDimensionDefinition", "r-inst"};
+    multi.registerDimension          = {false, "1.0", "world.registerDimension", "r-reg"};
+    multi.readDimensionDefinitions   = {false, "1.0", "world.readDimensionDefinitions", "r-read"};
+    multi.columnRetention            = {false, "1.0", "world.retainColumn", "r-ret"};
+    multi.inventoryAndHud            = {false, "1.0", "world.readInventoryAndHud", "r-inv"};
+    multi.packetCodec                = {false, "1.0", "protocol.packetCodec", "r-codec"};
+    multi.packetReplay               = {false, "1.0", "world.applyPacket", "r-replay"};
+    resolveClientCapabilityDependencies(multi);
+    EXPECT_EQ(multi.worldSnapshot.reason, "r-col");
+    EXPECT_EQ(multi.chunkInjection.reason, "r-col");
+    EXPECT_FALSE(multi.persistentChunks.available);
+    EXPECT_EQ(multi.persistentChunks.reason, "r-col");
+
+    // Step through each remaining snapshot dependency priority.
+    auto stepSnap = makeAvailable();
+    stepSnap.serializeItemRegistry      = {false, "1.0", "world.serializeItemRegistry", "r-item"};
+    stepSnap.installDimensionDefinition = {false, "1.0", "world.installDimensionDefinition", "r-inst"};
+    stepSnap.registerDimension          = {false, "1.0", "world.registerDimension", "r-reg"};
+    stepSnap.readDimensionDefinitions   = {false, "1.0", "world.readDimensionDefinitions", "r-read"};
+    stepSnap.inventoryAndHud            = {false, "1.0", "world.readInventoryAndHud", "r-inv"};
+    stepSnap.packetCodec                = {false, "1.0", "protocol.packetCodec", "r-codec"};
+    stepSnap.columnRetention            = {false, "1.0", "world.retainColumn", "r-ret"};
+    stepSnap.packetReplay               = {false, "1.0", "world.applyPacket", "r-replay"};
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-item");
+    EXPECT_EQ(stepSnap.chunkInjection.reason, "r-ret");
+
+    stepSnap.serializeItemRegistry.available = true;
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-inst");
+
+    stepSnap.installDimensionDefinition.available = true;
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-reg");
+
+    stepSnap.registerDimension.available = true;
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-read");
+
+    stepSnap.readDimensionDefinitions.available = true;
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-inv");
+
+    stepSnap.inventoryAndHud.available = true;
+    stepSnap.columnRetention.available = true;
+    resolveClientCapabilityDependencies(stepSnap);
+    EXPECT_EQ(stepSnap.worldSnapshot.reason, "r-codec");
+    EXPECT_EQ(stepSnap.chunkInjection.reason, "r-replay");
+
+    // offlineRender prefers exportClock failure else frameCapture; asyncExport inherits offlineRender.
+    auto offline = makeAvailable();
+    offline.exportClock  = {false, "1.0", "render.exportClock", "r-clock"};
+    offline.frameCapture = {false, "1.0", "render.requestFrameCapture", "r-frame"};
+    resolveClientCapabilityDependencies(offline);
+    EXPECT_FALSE(offline.offlineRender.available);
+    EXPECT_EQ(offline.offlineRender.reason, "r-clock");
+    EXPECT_EQ(offline.asyncExport.reason, "r-clock");
+
+    offline.exportClock.available = true;
+    resolveClientCapabilityDependencies(offline);
+    EXPECT_FALSE(offline.offlineRender.available);
+    EXPECT_EQ(offline.offlineRender.reason, "r-frame");
+    EXPECT_EQ(offline.asyncExport.reason, "r-frame");
+}
+
+TEST(ClientLifecycle, WorldReadyRequiresEveryCommonAndDriverFlag) {
+    game::SessionState base{};
+    base.inWorld                = true;
+    base.playerAvailable        = true;
+    base.clientAvailable        = true;
+    base.readyToRender          = true;
+    base.loadingScreenVisible   = false;
+    base.waitingForDimensionAck = false;
+    ClientWorldReadyInputs const allIn{true, true, true, true};
+    EXPECT_TRUE(isClientWorldReady(base, allIn));
+
+    auto check = [&](auto mutate) {
+        auto s  = base;
+        auto in = allIn;
+        mutate(s, in);
+        EXPECT_FALSE(isClientWorldReady(s, in));
+    };
+    check([](auto& s, auto&) { s.inWorld = false; });
+    check([](auto& s, auto&) { s.playerAvailable = false; });
+    check([](auto& s, auto&) { s.clientAvailable = false; });
+    check([](auto& s, auto&) { s.readyToRender = false; });
+    check([](auto& s, auto&) { s.loadingScreenVisible = true; });
+    check([](auto& s, auto&) { s.waitingForDimensionAck = true; });
+    check([](auto&, auto& in) { in.identity = false; });
+    check([](auto&, auto& in) { in.tickReady = false; });
+    check([](auto&, auto& in) { in.chunkReady = false; });
+    check([](auto&, auto& in) { in.dimensionValid = false; });
+}
+
+TEST(ClientLifecycle, PlanClientRefreshHandlesConnectionEpochAndTransition) {
+    game::SessionState oldState{};
+    oldState.inWorld           = true;
+    oldState.connectionId      = 3;
+    oldState.guard.sessionId   = 5;
+    oldState.guard.dimensionId = 0;
+    oldState.levelId           = "world-a";
+
+    // Steady state stays on the same connection and epoch.
+    auto steady = planClientRefresh(oldState, oldState, {.hasLevel = true});
+    EXPECT_EQ(steady.connection, ClientConnectionAction::Keep);
+    EXPECT_FALSE(steady.advanceEpoch);
+    EXPECT_FALSE(steady.bindTransition);
+
+    // Leaving world clears the connection ID.
+    game::SessionState left{};
+    left.inWorld = false;
+    auto leave   = planClientRefresh(oldState, left, {.levelChanged = true});
+    EXPECT_EQ(leave.connection, ClientConnectionAction::Clear);
+    EXPECT_TRUE(leave.advanceEpoch);
+    EXPECT_FALSE(leave.bindTransition);
+
+    // Menu-to-menu keeps connection cleared.
+    game::SessionState menuOld{};
+    game::SessionState menuNext{};
+    auto menu = planClientRefresh(menuOld, menuNext, {});
+    EXPECT_EQ(menu.connection, ClientConnectionAction::Keep);
+    EXPECT_FALSE(menu.advanceEpoch);
+    EXPECT_FALSE(menu.bindTransition);
+
+    // First entry into world or server advances connection.
+    // Windows ClientDriver.cpp does not gate transition binding on old.inWorld or newDimension:
+    // with default transition (session 0, dim 0) and newConnection == false, it binds to the new epoch.
+    game::SessionState entered{};
+    entered.inWorld = true;
+    entered.levelId = "world-a";
+    auto enterWorld = planClientRefresh(menuOld, entered, {.levelChanged = true, .hasLevel = true});
+    EXPECT_EQ(enterWorld.connection, ClientConnectionAction::Advance);
+    EXPECT_TRUE(enterWorld.advanceEpoch);
+    EXPECT_TRUE(enterWorld.bindTransition);
+
+    game::SessionState serverOnly{};
+    serverOnly.inServer = true;
+    auto enterServer    = planClientRefresh(menuOld, serverOnly, {});
+    EXPECT_EQ(enterServer.connection, ClientConnectionAction::Advance);
+
+    // Dimension change binds matching transition when not starting a new connection.
+    auto nether              = oldState;
+    nether.guard.dimensionId = 1;
+    auto dimPlan             = planClientRefresh(
+        oldState,
+        nether,
+        {.hasLevel = true, .transitionSession = 5, .targetDimension = 1}
+    );
+    EXPECT_EQ(dimPlan.connection, ClientConnectionAction::Keep);
+    EXPECT_TRUE(dimPlan.advanceEpoch);
+    EXPECT_TRUE(dimPlan.bindTransition);
+
+    // Explicit newConnection advances epoch/connection and blocks transition binding.
+    auto newConnPlan = planClientRefresh(
+        oldState,
+        nether,
+        {.newConnection = true, .hasLevel = true, .transitionSession = 5, .targetDimension = 1}
+    );
+    EXPECT_EQ(newConnPlan.connection, ClientConnectionAction::Advance);
+    EXPECT_TRUE(newConnPlan.advanceEpoch);
+    EXPECT_FALSE(newConnPlan.bindTransition);
+
+    // Level change triggers epoch advance; mismatched transition or missing level skips binding.
+    auto otherLevel    = oldState;
+    otherLevel.levelId = "world-b";
+    auto levelPlan     = planClientRefresh(
+        oldState,
+        otherLevel,
+        {.hasLevel = true, .transitionSession = 4, .targetDimension = 0}
+    );
+    EXPECT_EQ(levelPlan.connection, ClientConnectionAction::Keep);
+    EXPECT_TRUE(levelPlan.advanceEpoch);
+    EXPECT_FALSE(levelPlan.bindTransition);
+
+    auto noLevelPlan = planClientRefresh(
+        oldState,
+        nether,
+        {.hasLevel = false, .transitionSession = 5, .targetDimension = 1}
+    );
+    EXPECT_TRUE(noLevelPlan.advanceEpoch);
+    EXPECT_FALSE(noLevelPlan.bindTransition);
+
+    auto newDimFlag = planClientRefresh(oldState, oldState, {.newDimension = true, .hasLevel = true});
+    EXPECT_TRUE(newDimFlag.advanceEpoch);
+}
+
+TEST(ClientLifecycle, ShouldAnnounceCapabilitiesChecksFirstAndKeyFlags) {
+    game::CapabilitySnapshot oldCaps{};
+    game::CapabilitySnapshot nextCaps{};
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+
+    oldCaps.revision = 1;
+    EXPECT_FALSE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, true, false));
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, true));
+
+    nextCaps.packetCapture.available = true;
+    EXPECT_FALSE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+    nextCaps.packetCapture.available = false;
+
+    nextCaps.fmodCapture.available = true;
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+    nextCaps.fmodCapture.available = false;
+
+    nextCaps.frameCapture.available = true;
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+    nextCaps.frameCapture.available = false;
+
+    nextCaps.worldLaunch.available = true;
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+    nextCaps.worldLaunch.available = false;
+
+    nextCaps.exportClock.available = true;
+    EXPECT_TRUE(shouldAnnounceClientCapabilities(oldCaps, nextCaps, false, false));
+}
+
+TEST(ClientGameBus, MakeClientFormClosePacketEmitsOnlyWhenLeavingFormWhileRecording) {
+    static_assert(std::is_same_v<decltype(kClientLocalViewSampleRate), std::int32_t const>);
+    EXPECT_EQ(kClientLocalViewSampleRate, 60);
+
+    auto const close = makeClientFormClosePacket(
+        game::PacketCaptureMode::Recording, "third_party_server_screen", "hud_screen", true, true
+    );
+    ASSERT_TRUE(close.has_value());
+    EXPECT_EQ(close->packetId, protocol::PacketIds::ClientboundCloseScreen);
+    EXPECT_EQ(close->direction, game::PacketDirection::Inbound);
+    EXPECT_TRUE(close->payload.empty());
+    EXPECT_EQ(close->connectionId, 0u);
+    EXPECT_FALSE(close->synthetic);
+
+    for (auto mode : {
+             game::PacketCaptureMode::Off,
+             game::PacketCaptureMode::Passive,
+             game::PacketCaptureMode::Paused,
+             game::PacketCaptureMode::ReplayRequests,
+         }) {
+        EXPECT_FALSE(makeClientFormClosePacket(mode, "third_party_server_screen", "hud_screen", true, true).has_value());
+    }
+    EXPECT_FALSE(makeClientFormClosePacket(
+        game::PacketCaptureMode::Recording, "third_party_server_screen", "hud_screen", false, true
+    ).has_value());
+    EXPECT_FALSE(makeClientFormClosePacket(
+        game::PacketCaptureMode::Recording, "third_party_server_screen", "hud_screen", true, false
+    ).has_value());
+    EXPECT_FALSE(makeClientFormClosePacket(
+        game::PacketCaptureMode::Recording, "third_party_server_screen", "third_party_server_screen", true, true
+    ).has_value());
+    EXPECT_FALSE(makeClientFormClosePacket(
+        game::PacketCaptureMode::Recording, "hud_screen", "pause_screen", true, true
+    ).has_value());
+}
+
+TEST(ClientGameBus, AcceptsClientCapturePacketMatchesModeAndConnectionRules) {
+    game::PacketView outboundSubChunk{};
+    outboundSubChunk.direction    = game::PacketDirection::Outbound;
+    outboundSubChunk.packetId     = protocol::PacketIds::SubChunkRequestPacket;
+    outboundSubChunk.connectionId = 7;
+
+    game::PacketView inboundSubChunk = outboundSubChunk;
+    inboundSubChunk.direction        = game::PacketDirection::Inbound;
+
+    game::PacketView outboundOther = outboundSubChunk;
+    outboundOther.packetId         = protocol::PacketIds::MovePlayer;
+
+    game::PacketView zeroConn = outboundOther;
+    zeroConn.connectionId     = 0;
+
+    EXPECT_FALSE(acceptsClientCapturePacket(game::PacketCaptureMode::Off, outboundSubChunk, 7u));
+    EXPECT_TRUE(acceptsClientCapturePacket(game::PacketCaptureMode::ReplayRequests, outboundSubChunk, 7u));
+    EXPECT_FALSE(acceptsClientCapturePacket(game::PacketCaptureMode::ReplayRequests, inboundSubChunk, 7u));
+    EXPECT_FALSE(acceptsClientCapturePacket(game::PacketCaptureMode::ReplayRequests, outboundOther, 7u));
+
+    for (auto mode : {
+             game::PacketCaptureMode::Passive,
+             game::PacketCaptureMode::Recording,
+             game::PacketCaptureMode::Paused,
+         }) {
+        EXPECT_TRUE(acceptsClientCapturePacket(mode, outboundOther, 7u));
+        EXPECT_TRUE(acceptsClientCapturePacket(mode, inboundSubChunk, 7u));
+        EXPECT_TRUE(acceptsClientCapturePacket(mode, zeroConn, 7u));
+        EXPECT_FALSE(acceptsClientCapturePacket(mode, outboundOther, 8u));
+        EXPECT_FALSE(acceptsClientCapturePacket(mode, outboundOther, 0u));
+        EXPECT_TRUE(acceptsClientCapturePacket(mode, outboundOther, std::nullopt));
+    }
+}
+
 } // namespace
 } // namespace playback::core::events

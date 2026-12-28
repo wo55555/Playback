@@ -11,9 +11,12 @@
 
 namespace playback::core::replay {
 
+inline constexpr uint32_t kReplayObserverPulseTicks = 2;
+
 class ServerSubTickAllowance {
 public:
     void allowAtLeast(uint32_t ticks) noexcept;
+    void allowObserverTeleport() noexcept { allowAtLeast(kReplayObserverPulseTicks); }
     bool tryConsume() noexcept;
     void reset() noexcept;
     uint32_t load() const noexcept;

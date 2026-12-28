@@ -18,6 +18,9 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 #include "mc/world/level/storage/LevelData.h"
+#include "playback/core/events/GameBus.h"
+#include "playback/core/events/HotPathCapabilityTracker.h"
+#include "playback/core/events/LifecycleBus.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ObserverReadbackPolicy.h"
@@ -107,25 +110,7 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.inventoryAndHud            = leaf(live, "world.readInventoryAndHud");
     a.serverObserverFeet         = leaf(live && bool(serverLevel()), "view.setServerObserverFeet");
     a.worldSnapshot              = leaf(s.worldReady, "world.serializeColumn");
-    for (auto* dep :
-         {&a.readColumnState,
-          &a.serializeItemRegistry,
-          &a.installDimensionDefinition,
-          &a.registerDimension,
-          &a.readDimensionDefinitions,
-          &a.inventoryAndHud,
-          &a.packetCodec})
-        if (!dep->available) {
-            a.worldSnapshot = *dep;
-            break;
-        }
-    a.chunkInjection = leaf(live && clientInstance()->getLevelRenderer(), "world.markChunkDirty");
-    for (auto* dep : {&a.readColumnState, &a.columnRetention, &a.packetReplay})
-        if (!dep->available) {
-            a.chunkInjection = *dep;
-            break;
-        }
-    a.persistentChunks    = a.readColumnState;
+    a.chunkInjection             = leaf(live && clientInstance()->getLevelRenderer(), "world.markChunkDirty");
     a.persistentBlocks    = leaf(live, "world.applyPersistentBlockUpdates");
     a.persistentItems     = leaf(live, "world.applyPersistentItemUpdate");
     a.entityInterpolation = leaf(live, "world.resetEntityInterpolation");
@@ -149,8 +134,7 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.nativeSpatialAudio = leaf(false, "audio.nativeSpatialAudio");
     a.exportClock        = leaf(exporting::isOfflineRenderClockAvailable(), "render.exportClock");
     a.frameCapture       = leaf(renderer, "render.requestFrameCapture");
-    a.offlineRender      = a.exportClock.available ? a.frameCapture : a.exportClock;
-    a.asyncExport        = a.offlineRender;
+    core::events::resolveClientCapabilityDependencies(a);
     return a;
 }
 void runTasks(Context& c, bool shutdown) {
@@ -237,16 +221,30 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
             .rawNativeGameType    = rawPlayerType,
             .worldDefaultGameType = worldDefaultType,
         }).logicalGameType;
-        s.localViewSampleRate    = 60;
-        s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
-                    && bool(player->getDimension().mChunkSource);
+        s.localViewSampleRate    = core::events::kClientLocalViewSampleRate;
+        s.worldReady             = core::events::isClientWorldReady(
+            s,
+            {.identity       = true,
+             .tickReady      = true,
+             .chunkReady     = bool(player->getDimension().mChunkSource),
+             .dimensionValid = true}
+        );
     }
     s.networkReady = c.networkHandler != nullptr;
     if (auto presentation = c.presentation.load()) s.replayPreview = presentation->visibility.screenPreview;
-    if (newConnection || (!old.connectionId && (s.inWorld || s.inServer))) s.connectionId = ++c.connection;
-    else if (!old.inWorld || s.inWorld) s.connectionId = old.connectionId;
-    bool change = newDimension || newConnection || level != c.levelIdentity
-               || old.guard.dimensionId != s.guard.dimensionId || old.levelId != s.levelId;
+    auto const refreshPlan = core::events::planClientRefresh(
+        old,
+        s,
+        {.newConnection     = newConnection,
+         .newDimension      = newDimension,
+         .levelChanged      = level != c.levelIdentity,
+         .hasLevel          = level != nullptr,
+         .transitionSession = c.transition.sessionId,
+         .targetDimension   = c.transition.targetDimensionId}
+    );
+    if (refreshPlan.connection == core::events::ClientConnectionAction::Advance) s.connectionId = ++c.connection;
+    else if (refreshPlan.connection == core::events::ClientConnectionAction::Keep) s.connectionId = old.connectionId;
+    bool change = refreshPlan.advanceEpoch;
     if (change) {
         restorePresentation(c);
         c.leases.clear();
@@ -256,32 +254,26 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         ++c.epoch;
     }
     if (level) s.guard.sessionId = c.epoch;
-    if (change && c.transition.sessionId == old.guard.sessionId && s.guard.dimensionId == c.transition.targetDimensionId
-        && level && !newConnection)
-        c.transitionTargetSession = s.guard.sessionId;
+    if (refreshPlan.bindTransition) c.transitionTargetSession = s.guard.sessionId;
     auto next           = probe(c, s);
     bool sessionChanged = change || hasSessionStateChanged(old, s);
-    bool announce, recordFormClose;
+    bool                            announce;
+    std::optional<game::PacketView> formClose;
     {
         std::lock_guard l(c.mutex);
-        recordFormClose = c.captureMode == PacketCaptureMode::Recording && !change && ci && player
-                       && old.screenName == "third_party_server_screen" && s.screenName != old.screenName;
-        announce = forceProbe || sessionChanged || !c.caps.revision
-                || next.fmodCapture.available != c.caps.fmodCapture.available
-                || next.frameCapture.available != c.caps.frameCapture.available
-                || next.worldLaunch.available != c.caps.worldLaunch.available
-                || next.exportClock.available != c.caps.exportClock.available;
+        formClose = core::events::makeClientFormClosePacket(
+            c.captureMode, old.screenName, s.screenName, !change, bool(ci && player)
+        );
+        announce      = core::events::shouldAnnounceClientCapabilities(c.caps, next, forceProbe, sessionChanged);
         next.revision = c.caps.revision + announce;
         c.session     = s;
         c.caps        = next;
         c.capBits     = capabilityBitsOf(c.caps);
     }
-    if (recordFormClose) {
+    if (formClose) {
         // Local form responses have no server echo. ClientboundCloseScreen has an empty body.
-        PacketView close{};
-        close.connectionId = s.connectionId;
-        close.packetId     = core::protocol::PacketIds::ClientboundCloseScreen;
-        dispatchPacket(c, close, nullptr);
+        formClose->connectionId = s.connectionId;
+        dispatchPacket(c, *formClose, nullptr);
     }
     if (announce) emit(c, &Events::capabilitiesChanged, next);
     if (sessionChanged) emit(c, &Events::sessionChanged, s);
@@ -321,12 +313,7 @@ void dispatchTick(Context& c, TickSample const& sample) {
 void dispatchPacket(Context& c, PacketView packet, void const* nativePacket) {
     {
         std::lock_guard l(c.mutex);
-        if (c.captureMode == PacketCaptureMode::Off) return;
-        if (c.captureMode == PacketCaptureMode::ReplayRequests
-            && (packet.direction != PacketDirection::Outbound
-                || packet.packetId != core::protocol::PacketIds::SubChunkRequestPacket))
-            return;
-        if (packet.connectionId && packet.connectionId != c.session.connectionId) return;
+        if (!core::events::acceptsClientCapturePacket(c.captureMode, packet, c.session.connectionId)) return;
         packet.guard        = c.session.guard;
         packet.connectionId = c.session.connectionId;
     }
@@ -416,7 +403,7 @@ Result<Ticket> teleportServer(
             && c.simulation.suppressServerSubTick) {
             observerPulse.guard = g;
             observerPulse.level = admittedLevel;
-            observerPulse.ticks.allowAtLeast(2);
+            observerPulse.ticks.allowObserverTeleport();
         }
     }
     try {
@@ -451,7 +438,7 @@ Result<Ticket> teleportServer(
                     std::lock_guard lock(c.mutex);
                     if (!c.events || c.session.guard != g || c.observerServerGeneration.load() != *expectedGen) return;
                     if (observerPulse.level == &*level && observerPulse.guard == g && c.simulation.suppressServerSubTick)
-                        observerPulse.ticks.allowAtLeast(2);
+                        observerPulse.ticks.allowObserverTeleport();
                 }
                 state->result = okStatus();
             } catch (...) {

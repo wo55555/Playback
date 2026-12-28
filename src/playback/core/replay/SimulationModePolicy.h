@@ -18,6 +18,7 @@ struct SimulationModeTransition {
     bool                         simPausedChanged{false};
     bool                         levelPausedChanged{false};
     bool                         startingSession{false};
+    bool                         clearSeekPending{};
 };
 
 [[nodiscard]] inline SimulationModeTransition planSimulationModeTransition(
@@ -51,6 +52,7 @@ struct SimulationModeTransition {
     }
     plan.simPausedChanged   = previous.paused != requested.paused;
     plan.levelPausedChanged = previous.levelPaused != requested.levelPaused;
+    plan.clearSeekPending   = !requested.isolated || !requested.joined;
     return plan;
 }
 

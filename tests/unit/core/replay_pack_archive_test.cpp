@@ -118,6 +118,103 @@ TEST(ReplayPackArchiveTest, ClassifiesCachedPackLoadAndRecovery) {
     EXPECT_EQ(packs::classifyCachedPackLoad(false, true, false, true), Outcome::Loaded);
 }
 
+TEST(ReplayPackArchiveTest, PrioritizeMountedSourcesPreservesCachedOrder) {
+    int a = 1, b = 2, c = 3, d = 4, m1 = 10, m2 = 20, m3 = 30;
+    std::vector<int*> sources{&a, &m2, &b, &m1, &c, &m2, &d};
+    std::vector<int*> const mounted{&m1, &m2, &m3};
+    packs::prioritizeReplayPackSources(sources, mounted);
+    std::vector<int*> const expected{&m1, &m2, &m3, &a, &b, &c, &d};
+    EXPECT_EQ(sources, expected);
+
+    std::vector<int*> untouched{&a, &b, &c};
+    std::vector<int*> const emptyMounted;
+    packs::prioritizeReplayPackSources(untouched, emptyMounted);
+    std::vector<int*> const expectedUntouched{&a, &b, &c};
+    EXPECT_EQ(untouched, expectedUntouched);
+}
+
+TEST(ReplayPackArchiveTest, PackSourceDirectFallbackAndTraversalGuards) {
+    using Kind = packs::ReplayPackMountKind;
+    std::filesystem::path const cache      = "pb_cache_root";
+    std::filesystem::path const otherCache = "pb_other_cache";
+
+    auto const keyA    = packs::packKey("11111111-1111-1111-1111-111111111111", "1.0.0");
+    auto const keyB    = packs::packKey("22222222-2222-2222-2222-222222222222", "2.0.0");
+    auto const folderA = packs::folderFor(keyA);
+    auto const folderB = packs::folderFor(keyB);
+
+    auto const directRoot = cache / "replay_packs" / "00000001";
+    auto const directA    = directRoot / "embedded" / folderA;
+    auto const directB    = directRoot / "embedded" / "custom_folder";
+    auto const directOtherRoot = cache / "replay_packs" / "00000002" / "embedded" / folderB;
+
+    auto const directPlan = packs::planReplayPackSource(cache, directA);
+    EXPECT_EQ(directPlan.kind, Kind::Direct);
+    EXPECT_EQ(directPlan.root, directRoot);
+    EXPECT_EQ(directPlan.embedded, directRoot / "embedded");
+    EXPECT_TRUE(packs::acceptReplayPackSource(directPlan, cache, directA, keyA, keyA));
+    EXPECT_TRUE(packs::acceptReplayPackSource(directPlan, cache, directB, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(directPlan, cache, directOtherRoot, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(directPlan, otherCache, directA, keyA, keyA));
+    EXPECT_FALSE(packs::acceptReplayPackSource(directPlan, cache, directA, keyA, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(directPlan, cache, directA, "", ""));
+
+    auto const fallbackRoot1 = cache / "replay_cache" / "entry1";
+    auto const fallbackA     = fallbackRoot1 / "embedded" / folderA;
+    auto const fallbackB     = cache / "replay_cache" / "entry2" / "embedded" / folderB;
+    auto const fallbackWrongFolder = cache / "replay_cache" / "entry2" / "embedded" / folderA;
+    auto const fallbackOtherCache  = otherCache / "replay_cache" / "entry2" / "embedded" / folderB;
+
+    auto const fallbackPlan = packs::planReplayPackSource(cache, fallbackA);
+    EXPECT_EQ(fallbackPlan.kind, Kind::CacheFallback);
+    EXPECT_EQ(fallbackPlan.root, fallbackRoot1);
+    EXPECT_EQ(fallbackPlan.embedded, fallbackRoot1 / "embedded");
+    EXPECT_TRUE(packs::acceptReplayPackSource(fallbackPlan, cache, fallbackA, keyA, keyA));
+    EXPECT_TRUE(packs::acceptReplayPackSource(fallbackPlan, cache, fallbackB, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, fallbackWrongFolder, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, fallbackOtherCache, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, otherCache, fallbackB, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, directA, keyA, keyA));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, fallbackB, keyB, keyA));
+
+    auto const nonEmbedded = cache / "replay_cache" / "entry1" / "other" / folderA;
+    auto const traversal   = cache / "replay_cache" / "entry1" / ".." / "entry2" / "embedded" / folderB;
+    auto const leadingUp   = std::filesystem::path{".."} / cache / "replay_packs" / "00000001" / "embedded" / folderA;
+    auto const unrelated   = cache / "other" / "entry1" / "embedded" / folderA;
+
+    EXPECT_EQ(packs::planReplayPackSource(cache, nonEmbedded).kind, Kind::Invalid);
+    EXPECT_EQ(packs::planReplayPackSource(cache, traversal).kind, Kind::Invalid);
+    EXPECT_EQ(packs::planReplayPackSource(cache, leadingUp).kind, Kind::Invalid);
+    EXPECT_EQ(packs::planReplayPackSource(cache, unrelated).kind, Kind::Invalid);
+
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, nonEmbedded, keyA, keyA));
+    EXPECT_FALSE(packs::acceptReplayPackSource(fallbackPlan, cache, traversal, keyB, keyB));
+    EXPECT_FALSE(packs::acceptReplayPackSource(directPlan, cache, leadingUp, keyA, keyA));
+    EXPECT_FALSE(packs::acceptReplayPackSource(packs::ReplayPackSourcePlan{}, cache, directA, keyA, keyA));
+}
+
+TEST(ReplayPackArchiveTest, PackStagePathsAndRollbackDecision) {
+    using Kind = packs::ReplayPackMountKind;
+    std::filesystem::path const cache = "pb_cache_root";
+
+    auto const paddedRoot = packs::replayPackStageRoot(cache, 0x0000002au);
+    EXPECT_EQ(paddedRoot, cache / "replay_packs" / "0000002a");
+    EXPECT_EQ(paddedRoot.filename().string().size(), 8u);
+
+    auto const fullRoot = packs::replayPackStageRoot(cache, 0xabcdef01u);
+    EXPECT_EQ(fullRoot, cache / "replay_packs" / "abcdef01");
+
+    auto const source = cache / "replay_cache" / "entry1" / "embedded" / "0123456789ab";
+    EXPECT_EQ(packs::replayPackStageDestination(paddedRoot, source), paddedRoot / "embedded" / "0123456789ab");
+
+    EXPECT_TRUE(packs::shouldRollbackReplayPackStage(Kind::CacheFallback, false));
+    EXPECT_FALSE(packs::shouldRollbackReplayPackStage(Kind::CacheFallback, true));
+    EXPECT_FALSE(packs::shouldRollbackReplayPackStage(Kind::Direct, false));
+    EXPECT_FALSE(packs::shouldRollbackReplayPackStage(Kind::Direct, true));
+    EXPECT_FALSE(packs::shouldRollbackReplayPackStage(Kind::Invalid, false));
+    EXPECT_FALSE(packs::shouldRollbackReplayPackStage(Kind::Invalid, true));
+}
+
 TEST(ReplayPackArchiveTest, PackKeyAndFolderNormalization) {
     EXPECT_EQ(
         packs::packKey("A1B2C3D4-E5F6-7890-ABCD-EF1234567890", "1.2.3-Beta"),

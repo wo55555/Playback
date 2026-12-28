@@ -2,6 +2,7 @@
 
 #include "playback/audio/AudioHooks.h"
 #include "playback/configuration/ConfigStore.h"
+#include "playback/core/events/GameBus.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
@@ -436,11 +437,7 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
         removed = game::resolveEquipmentRemoval(c, packet.guard, packet.payload);
     {
         std::lock_guard lock(c.mutex);
-        if (c.mode == game::PacketCaptureMode::Off) return;
-        if (c.mode == game::PacketCaptureMode::ReplayRequests
-            && (packet.direction != game::PacketDirection::Outbound
-                || packet.packetId != core::protocol::PacketIds::SubChunkRequestPacket))
-            return;
+        if (!core::events::acceptsClientCapturePacket(c.mode, packet, std::nullopt)) return;
         if (!packet.synthetic && packet.direction == game::PacketDirection::Inbound
             && packet.guard.generation == c.generation && packet.guard.sessionId == game::runtime().worldSessionId()) {
             auto& state = c.observed;
@@ -604,19 +601,18 @@ int64_t syncSessionBeforeUpdate(
         eglReady    = ready;
         launchReady = launch;
     }
-    bool recordFormClose = false;
+    std::optional<game::PacketView> formClose;
     if (current.guard == previous.guard && current.inWorld && previous.screenName == "third_party_server_screen"
         && current.screenName != previous.screenName) {
         std::lock_guard lock(c.mutex);
-        recordFormClose = c.mode == game::PacketCaptureMode::Recording;
+        formClose =
+            core::events::makeClientFormClosePacket(c.mode, previous.screenName, current.screenName, true, true);
     }
-    if (recordFormClose) {
+    if (formClose) {
         // Local form responses have no server echo. ClientboundCloseScreen has an empty body.
-        game::PacketView close{};
-        close.guard        = current.guard;
-        close.connectionId = current.connectionId;
-        close.packetId     = core::protocol::PacketIds::ClientboundCloseScreen;
-        dispatchPacket(c, close);
+        formClose->guard        = current.guard;
+        formClose->connectionId = current.connectionId;
+        dispatchPacket(c, *formClose);
     }
     auto const now = game::system::steadyNowNs(c);
     if (tickStartNs && current.guard == tickGuard && now > tickStartNs) {

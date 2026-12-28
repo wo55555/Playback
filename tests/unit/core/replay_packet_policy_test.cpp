@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace playback::core::replay {
 namespace {
@@ -509,6 +511,246 @@ TEST(ReplayCommandDispatcherTest, MatchesEntityAndPlayerSelectors) {
     EXPECT_FALSE(hideAll.showAll);
     EXPECT_TRUE(hideAll.setHidden);
     EXPECT_EQ(hideAll.targetKeys.size(), 4u);
+}
+
+TEST(ReplayPacketPolicyTest, ConvertsBlockGeometryIdentifiersToPaths) {
+    EXPECT_EQ(
+        replayBlockGeometryPath("geometry.custom.block.chair"),
+        std::optional<std::string>("models/blocks/custom/chair.geometry.json")
+    );
+    EXPECT_EQ(
+        replayBlockGeometryPath("geometry.my.pack.block.fancy.table"),
+        std::optional<std::string>("models/blocks/my_pack/fancy_table.geometry.json")
+    );
+    EXPECT_EQ(
+        replayBlockGeometryPath("geometry.ns.block."),
+        std::optional<std::string>("models/blocks/ns/.geometry.json")
+    );
+    EXPECT_FALSE(replayBlockGeometryPath("").has_value());
+    EXPECT_FALSE(replayBlockGeometryPath("custom.block.chair").has_value());
+    EXPECT_FALSE(replayBlockGeometryPath("geometry.custom.chair").has_value());
+    EXPECT_FALSE(replayBlockGeometryPath("geometry.block.chair").has_value());
+    EXPECT_FALSE(replayBlockGeometryPath("geometry..block.chair").has_value());
+}
+
+TEST(ReplayPacketPolicyTest, SelectsFirstValidBlockTextureFaceInPriorityOrder) {
+    std::vector<std::string> visited;
+    auto const selected = selectReplayBlockTexture([&](std::string_view face) -> std::optional<std::string> {
+        visited.emplace_back(face);
+        if (face == "north") return std::string{};
+        if (face == "south") return std::string("side_tex");
+        if (face == "east") return std::string("late_tex");
+        return std::nullopt;
+    });
+    EXPECT_EQ(selected, std::optional<std::string>("side_tex"));
+    EXPECT_EQ(visited, (std::vector<std::string>{"north", "up", "south"}));
+
+    auto const none = selectReplayBlockTexture([](std::string_view) -> std::optional<std::string> {
+        return std::nullopt;
+    });
+    EXPECT_FALSE(none.has_value());
+
+    std::vector<std::string> allVisited;
+    auto const downOnly = selectReplayBlockTexture([&](std::string_view face) -> std::optional<std::string> {
+        allVisited.emplace_back(face);
+        return face == "down" ? std::optional<std::string>("bottom") : std::optional<std::string>{};
+    });
+    EXPECT_EQ(downOnly, std::optional<std::string>("bottom"));
+    EXPECT_EQ(allVisited, (std::vector<std::string>{"north", "up", "south", "east", "west", "down"}));
+}
+
+TEST(ReplayPacketPolicyTest, TransitionsBlockRegistrationStateMachineSafely) {
+    ReplayBlockRegistration state;
+    ReplayBlockLaunch const launch1{.context = 10, .generation = 1, .active = true, .hasStart = true, .applied = false};
+
+    EXPECT_FALSE(beginReplayBlockRegistration(state, {.context = 10, .generation = 1, .active = false, .hasStart = true}, "lvl"));
+    EXPECT_FALSE(beginReplayBlockRegistration(state, {.context = 10, .generation = 1, .active = true, .hasStart = false}, "lvl"));
+    EXPECT_FALSE(beginReplayBlockRegistration(state, {.context = 10, .generation = 1, .active = true, .hasStart = true, .applied = true}, "lvl"));
+
+    EXPECT_TRUE(beginReplayBlockRegistration(state, launch1, "worldA"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Pending);
+    EXPECT_EQ(state.levelId, "worldA");
+
+    EXPECT_FALSE(tryApplyReplayBlocks(state, launch1, "worldB"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Pending);
+
+    EXPECT_TRUE(tryApplyReplayBlocks(state, launch1, "worldA"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applying);
+
+    // Same generation must never reset an active or finished registration.
+    EXPECT_FALSE(beginReplayBlockRegistration(state, launch1, "worldB"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applying);
+    EXPECT_EQ(state.levelId, "worldA");
+
+    // Failure before mutation returns to Pending and allows retry.
+    EXPECT_TRUE(finishReplayBlockRegistration(state, 10, 1, false, false));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Pending);
+    EXPECT_TRUE(tryApplyReplayBlocks(state, launch1, "worldA"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applying);
+
+    // Stale completion must not touch current generation.
+    EXPECT_FALSE(finishReplayBlockRegistration(state, 10, 0, true, false));
+    EXPECT_FALSE(finishReplayBlockRegistration(state, 9, 1, true, false));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applying);
+
+    // Failure after mutation locks the generation in Failed.
+    EXPECT_TRUE(finishReplayBlockRegistration(state, 10, 1, false, true));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Failed);
+    EXPECT_FALSE(beginReplayBlockRegistration(state, launch1, "worldA"));
+    EXPECT_FALSE(tryApplyReplayBlocks(state, launch1, "worldA"));
+
+    // Newer generation supersedes Failed and succeeds into Applied.
+    ReplayBlockLaunch const launch2{.context = 10, .generation = 2, .active = true, .hasStart = true, .applied = false};
+    EXPECT_TRUE(beginReplayBlockRegistration(state, launch2, "worldB"));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Pending);
+    EXPECT_TRUE(tryApplyReplayBlocks(state, launch2, "worldB"));
+    EXPECT_FALSE(finishReplayBlockRegistration(state, 10, 1, false, true));
+    EXPECT_TRUE(finishReplayBlockRegistration(state, 10, 2, true, true));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applied);
+    EXPECT_FALSE(beginReplayBlockRegistration(state, launch2, "worldB"));
+    EXPECT_FALSE(finishReplayBlockRegistration(state, 10, 2, false, true));
+    EXPECT_EQ(state.phase, ReplayBlockPhase::Applied);
+}
+
+TEST(ReplayPacketPolicyTest, ResolvesAbilityGameTypeByPriority) {
+    EXPECT_EQ(resolveReplayAbilityGameType({true, true, true, true, true}, 2), 6);
+    EXPECT_EQ(resolveReplayAbilityGameType({false, true, true, true, true}, 2), 1);
+    EXPECT_EQ(resolveReplayAbilityGameType({false, false, true, false, true}, 2), 0);
+    EXPECT_EQ(resolveReplayAbilityGameType({false, false, false, true, true}, 2), 0);
+    EXPECT_EQ(resolveReplayAbilityGameType({false, false, false, false, true}, 1), 2);
+    EXPECT_EQ(resolveReplayAbilityGameType({}, 1), 1);
+    EXPECT_EQ(resolveReplayAbilityGameType({}, 2), 2);
+    EXPECT_EQ(resolveReplayAbilityGameType({}, 6), 6);
+    EXPECT_EQ(resolveReplayAbilityGameType({}, 5), 0);
+}
+
+TEST(ReplayPacketPolicyTest, SelectsReplaySkinSourceAndProtectsLivePersona) {
+    EXPECT_EQ(selectReplaySkinSource(true, true, true, true), ReplaySkinSource::Skip);
+    EXPECT_EQ(selectReplaySkinSource(false, true, true, true), ReplaySkinSource::Skip);
+    EXPECT_EQ(selectReplaySkinSource(true, true, true, false), ReplaySkinSource::Listed);
+    EXPECT_EQ(selectReplaySkinSource(false, true, true, false), ReplaySkinSource::Cached);
+    EXPECT_EQ(selectReplaySkinSource(false, true, false, false), ReplaySkinSource::Cached);
+    EXPECT_EQ(selectReplaySkinSource(false, false, true, false), ReplaySkinSource::TrustedDefault);
+    EXPECT_EQ(selectReplaySkinSource(false, false, false, false), ReplaySkinSource::Skip);
+}
+
+TEST(ReplayPacketPolicyTest, ReturnsExpectedDispatchStepOrdersForAllRoutes) {
+    auto toVec = [](std::span<ReplayDispatchStep const> s) {
+        return std::vector<ReplayDispatchStep>(s.begin(), s.end());
+    };
+    using S = ReplayDispatchStep;
+    using R = ReplayPacketRoute;
+
+    EXPECT_TRUE(replayDispatchOrder(R::RejectInvalid, false).empty());
+    EXPECT_EQ(toVec(replayDispatchOrder(R::Standard, false)), (std::vector<S>{S::Dispatch}));
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::Standard, true)),
+        (std::vector<S>{S::ResolveRemoval, S::Dispatch, S::Revalidate, S::EvictHeldMap})
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::EquipmentAndMap, false)),
+        (std::vector<S>{S::ObserveHotbar, S::Dispatch, S::Revalidate, S::BackfillMaps})
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::AddPlayer, false)),
+        (std::vector<S>{
+            S::PreparePlayer,
+            S::Dispatch,
+            S::Revalidate,
+            S::EvictHeldMap,
+            S::CommitNames,
+            S::RepairNametag,
+            S::ApplySkin,
+            S::BackfillMaps,
+        })
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::SetActorData, false)),
+        (std::vector<S>{S::Dispatch, S::Revalidate, S::RepairNametag})
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::PlayerList, false)),
+        (std::vector<S>{
+            S::StageList,
+            S::Dispatch,
+            S::Revalidate,
+            S::CommitSkins,
+            S::CommitNames,
+            S::RepairNametag,
+            S::ApplySkin,
+        })
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::PlayerSkin, false)),
+        (std::vector<S>{S::StageSkin, S::Dispatch, S::Revalidate, S::CommitSkins, S::ApplySkin})
+    );
+    EXPECT_EQ(
+        toVec(replayDispatchOrder(R::MapData, false)),
+        (std::vector<S>{S::RestoreMapBefore, S::Dispatch, S::RestoreMapAfter})
+    );
+}
+
+TEST(ReplayPacketPolicyTest, PlansHeldMapHandlingAndUpdatesCacheWithCap) {
+    using Target = ReplayHeldMapTarget;
+    auto const notInjected = planReplayHeldMap(protocol::PacketIds::PlayerEquipment, false, true, true);
+    EXPECT_EQ(notInjected.target, Target::None);
+    EXPECT_FALSE(notInjected.observe);
+    EXPECT_FALSE(notInjected.clearSession);
+
+    auto const notCurrent = planReplayHeldMap(protocol::PacketIds::AddPlayer, true, false, true);
+    EXPECT_EQ(notCurrent.target, Target::None);
+    EXPECT_FALSE(notCurrent.evict);
+    EXPECT_FALSE(notCurrent.clearSession);
+
+    auto const staleSession = planReplayHeldMap(protocol::PacketIds::PlayerEquipment, true, true, false);
+    EXPECT_TRUE(staleSession.clearSession);
+    EXPECT_FALSE(staleSession.observe);
+    EXPECT_EQ(staleSession.target, Target::None);
+
+    auto const equipment = planReplayHeldMap(protocol::PacketIds::PlayerEquipment, true, true, true);
+    EXPECT_EQ(equipment.target, Target::EquipmentActor);
+    EXPECT_TRUE(equipment.observe);
+    EXPECT_FALSE(equipment.evict);
+    EXPECT_FALSE(equipment.reset);
+    EXPECT_FALSE(equipment.clearSession);
+
+    auto const addPlayer = planReplayHeldMap(protocol::PacketIds::AddPlayer, true, true, true);
+    EXPECT_EQ(addPlayer.target, Target::AddedPlayer);
+    EXPECT_TRUE(addPlayer.observe);
+    EXPECT_TRUE(addPlayer.evict);
+    EXPECT_TRUE(addPlayer.reset);
+
+    auto const removeActor = planReplayHeldMap(protocol::PacketIds::RemoveActor, true, true, true);
+    EXPECT_EQ(removeActor.target, Target::None);
+    EXPECT_TRUE(removeActor.observe);
+    EXPECT_TRUE(removeActor.evict);
+    EXPECT_FALSE(removeActor.reset);
+
+    auto const localHotbar = planReplayHeldMap(48, true, true, true);
+    EXPECT_EQ(localHotbar.target, Target::Local);
+    EXPECT_FALSE(localHotbar.observe);
+    EXPECT_FALSE(planReplayHeldMap(48, true, true, false).clearSession);
+    EXPECT_EQ(planReplayHeldMap(49, true, true, true).target, Target::Local);
+    EXPECT_EQ(planReplayHeldMap(50, true, true, true).target, Target::Local);
+    EXPECT_EQ(planReplayHeldMap(protocol::PacketIds::Text, true, true, true).target, Target::None);
+
+    std::unordered_map<std::uint64_t, HeldMapBackfillTracker> cache;
+    using Hands = HeldMapBackfillTracker::Hands;
+
+    EXPECT_EQ(updateReplayHeldMaps(cache, 1, 7, 7, false), (Hands{7, 7}));
+    EXPECT_EQ(updateReplayHeldMaps(cache, 1, 7, 7, false), Hands{});
+    EXPECT_EQ(updateReplayHeldMaps(cache, 1, 7, 7, true), (Hands{7, 7}));
+    EXPECT_EQ(updateReplayHeldMaps(cache, 1, std::nullopt, std::nullopt, false), Hands{});
+    EXPECT_FALSE(cache.contains(1));
+
+    for (std::uint64_t key = 1; key <= kMaxHeldMapTrackedActors; ++key) {
+        SCOPED_TRACE(std::string("actor=") + std::to_string(key));
+        EXPECT_EQ(updateReplayHeldMaps(cache, key, static_cast<std::int64_t>(key), std::nullopt, false), (Hands{static_cast<std::int64_t>(key), std::nullopt}));
+    }
+    EXPECT_EQ(cache.size(), kMaxHeldMapTrackedActors);
+    EXPECT_EQ(updateReplayHeldMaps(cache, kMaxHeldMapTrackedActors + 1, 999, std::nullopt, false), Hands{});
+    EXPECT_FALSE(cache.contains(kMaxHeldMapTrackedActors + 1));
+    EXPECT_EQ(updateReplayHeldMaps(cache, 1, 1, 5, false), (Hands{std::nullopt, 5}));
 }
 
 } // namespace

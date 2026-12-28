@@ -1607,6 +1607,118 @@ TEST(PreviewFramePolicyTest, DirectScaleRequiresSizedThumbnailWithoutChromaKey) 
     EXPECT_FALSE(canUseDirectThumbnailScale(true, std::nullopt, 160, 0));
 }
 
+TEST(PreviewFramePolicyTest, ReplayCaptureSelectionPrefersExportWithoutFallback) {
+    struct Entry {
+        bool thumbnail{};
+        bool submitted{};
+    };
+    std::vector<std::pair<std::uint64_t, Entry>> const queue{
+        {10, {false, false}},
+        {11, {true, true}},
+        {12, {true, false}},
+        {13, {true, false}},
+    };
+    auto const eligible = [](Entry const& entry) { return entry.thumbnail && !entry.submitted; };
+
+    std::size_t predicateCalls = 0;
+    auto const  counting       = [&](Entry const& entry) {
+        ++predicateCalls;
+        return eligible(entry);
+    };
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{42}, queue, counting), std::uint64_t{42});
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{0}, queue, counting), std::uint64_t{0});
+    EXPECT_EQ(predicateCalls, 0u);
+
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, queue, eligible), std::uint64_t{12});
+
+    std::vector<std::pair<std::uint64_t, Entry>> const noneEligible{
+        {20, {false, false}},
+        {21, {true, true}},
+    };
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, noneEligible, eligible), std::nullopt);
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{99}, noneEligible, eligible), std::uint64_t{99});
+    std::vector<std::pair<std::uint64_t, Entry>> const empty{};
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, empty, eligible), std::nullopt);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionEnforcesCapsAndInheritsOfflineSize) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 320, .targetHeight = 180};
+
+    auto const first = planReplayCaptureAdmission(exportSpec, offline, 0, false);
+    EXPECT_FALSE(first.busy);
+    EXPECT_TRUE(first.lockKey);
+    EXPECT_EQ(first.width, 640u);
+    EXPECT_EQ(first.height, 360u);
+
+    auto const secondLocked = planReplayCaptureAdmission(exportSpec, offline, 1, true);
+    EXPECT_FALSE(secondLocked.busy);
+    EXPECT_FALSE(secondLocked.lockKey);
+    EXPECT_EQ(secondLocked.width, 640u);
+    EXPECT_EQ(secondLocked.height, 360u);
+
+    auto const exportFull = planReplayCaptureAdmission(exportSpec, offline, 2, false);
+    EXPECT_TRUE(exportFull.busy);
+    EXPECT_FALSE(exportFull.lockKey);
+
+    auto const noOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, 0, false);
+    EXPECT_TRUE(noOffline.busy);
+    EXPECT_FALSE(noOffline.lockKey);
+
+    auto const keepZeroOffline = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 0, 1, 1}, 0, false);
+    EXPECT_FALSE(keepZeroOffline.busy);
+    EXPECT_TRUE(keepZeroOffline.lockKey);
+    EXPECT_EQ(keepZeroOffline.width, 320u);
+    EXPECT_EQ(keepZeroOffline.height, 180u);
+
+    auto const partialWidth = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{640, 0, 1, 1}, 0, false);
+    EXPECT_EQ(partialWidth.width, 320u);
+    EXPECT_EQ(partialWidth.height, 180u);
+
+    auto const partialHeight = planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 360, 1, 1}, 0, false);
+    EXPECT_EQ(partialHeight.width, 320u);
+    EXPECT_EQ(partialHeight.height, 180u);
+
+    FrameCaptureSpec const thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+    auto const             thumbOk = planReplayCaptureAdmission(thumbSpec, offline, 0, false);
+    EXPECT_FALSE(thumbOk.busy);
+    EXPECT_FALSE(thumbOk.lockKey);
+    EXPECT_EQ(thumbOk.width, 160u);
+    EXPECT_EQ(thumbOk.height, 90u);
+
+    auto const thumbFull = planReplayCaptureAdmission(thumbSpec, offline, 1, false);
+    EXPECT_TRUE(thumbFull.busy);
+    EXPECT_FALSE(thumbFull.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureKeyLocksOnFirstExportIncludingNullopt) {
+    ReplayCaptureKey nullKey{};
+    commitReplayCaptureKey(nullKey, {.isExport = false, .alphaKey = 0x112233u});
+    EXPECT_FALSE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    commitReplayCaptureKey(nullKey, {.isExport = true, .alphaKey = std::nullopt});
+    EXPECT_TRUE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    commitReplayCaptureKey(nullKey, {.isExport = true, .alphaKey = 0x445566u});
+    EXPECT_TRUE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    ReplayCaptureKey rgbKey{};
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = 0x00ff00u});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = std::nullopt});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = 0xff00ffu});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+}
+
 TEST(PreviewFramePolicyTest, RenderUiRequiresEveryStabilityCondition) {
     using Inputs = RenderUiStabilityInputs;
     Inputs const ready{true, true, true, true, true, true};

@@ -2,11 +2,42 @@
 #include "playback/core/events/LifecycleBus.h"
 #include "playback/game/System.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 
 namespace playback::core::events {
+
+inline void resolveClientCapabilityDependencies(game::CapabilitySnapshot& snapshot) {
+    for (game::CapabilityState const* dep : std::array<game::CapabilityState const*, 7>{
+             &snapshot.readColumnState,
+             &snapshot.serializeItemRegistry,
+             &snapshot.installDimensionDefinition,
+             &snapshot.registerDimension,
+             &snapshot.readDimensionDefinitions,
+             &snapshot.inventoryAndHud,
+             &snapshot.packetCodec,
+         }) {
+        if (!dep->available) {
+            snapshot.worldSnapshot = *dep;
+            break;
+        }
+    }
+    for (game::CapabilityState const* dep : std::array<game::CapabilityState const*, 3>{
+             &snapshot.readColumnState,
+             &snapshot.columnRetention,
+             &snapshot.packetReplay,
+         }) {
+        if (!dep->available) {
+            snapshot.chunkInjection = *dep;
+            break;
+        }
+    }
+    snapshot.persistentChunks = snapshot.readColumnState;
+    snapshot.offlineRender    = snapshot.exportClock.available ? snapshot.frameCapture : snapshot.exportClock;
+    snapshot.asyncExport      = snapshot.offlineRender;
+}
 
 class HotPathCapabilityTracker {
 public:

@@ -159,6 +159,24 @@ TEST(ServerSubTickAllowanceTest, ConcurrentConsumersShareOneBudget) {
     EXPECT_EQ(allowance.load(), 0u);
 }
 
+TEST(ServerSubTickAllowanceTest, ObserverTeleportGuaranteesMinimumPulseWithoutAccumulating) {
+    EXPECT_EQ(kReplayObserverPulseTicks, 2u);
+    ServerSubTickAllowance allowance;
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+
+    EXPECT_TRUE(allowance.tryConsume());
+    EXPECT_EQ(allowance.load(), 1u);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+
+    allowance.allowAtLeast(5);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), 5u);
+}
+
 TEST(ObserverSyncTest, ServerColumnChangesOnlyForGuardColumnParkOrRetry) {
     ServerObserverColumn const column{-1, 2};
     EXPECT_TRUE(column.needsSync({}, true, false, false));

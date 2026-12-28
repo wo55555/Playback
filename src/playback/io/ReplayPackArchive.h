@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -111,6 +112,76 @@ void stableOrderPacksByPriority(std::vector<T>& packs, Proj priority) {
     // A clean miss still needs cache cleanup before the caller can recover.
     if (!hasMountedSources && !foundRecordedPack) return PackCacheLoadOutcome::RecoverableMiss;
     return PackCacheLoadOutcome::Loaded;
+}
+
+enum class ReplayPackMountKind : std::uint8_t { Direct, CacheFallback, Invalid };
+
+struct ReplayPackSourcePlan {
+    ReplayPackMountKind   kind{ReplayPackMountKind::Invalid};
+    std::filesystem::path root;
+    std::filesystem::path embedded;
+};
+
+template <typename Sources, typename Mounted>
+inline void prioritizeReplayPackSources(Sources& sources, Mounted const& mounted) {
+    if (mounted.empty()) return;
+    std::erase_if(sources, [&](auto const& source) { return std::ranges::find(mounted, source) != mounted.end(); });
+    sources.insert(sources.begin(), mounted.begin(), mounted.end());
+}
+
+[[nodiscard]] inline ReplayPackSourcePlan
+planReplayPackSource(std::filesystem::path const& cache, std::filesystem::path const& firstPath) {
+    ReplayPackSourcePlan plan;
+    if (cache.empty() || firstPath.empty() || firstPath != firstPath.lexically_normal()) return plan;
+    if (std::ranges::any_of(firstPath, [](auto const& part) { return part == ".."; })) return plan;
+    auto const embedded = firstPath.parent_path();
+    auto const root     = embedded.parent_path();
+    auto const parent   = root.parent_path();
+    if (embedded.filename() != "embedded" || root.empty()) return plan;
+    if (parent == cache / "replay_cache") {
+        plan.kind     = ReplayPackMountKind::CacheFallback;
+        plan.root     = root;
+        plan.embedded = embedded;
+    } else if (parent == cache / "replay_packs") {
+        plan.kind     = ReplayPackMountKind::Direct;
+        plan.root     = root;
+        plan.embedded = embedded;
+    }
+    return plan;
+}
+
+[[nodiscard]] inline bool acceptReplayPackSource(
+    ReplayPackSourcePlan const&  plan,
+    std::filesystem::path const& cache,
+    std::filesystem::path const& path,
+    std::string_view             key,
+    std::string_view             manifestKey
+) {
+    if (plan.kind == ReplayPackMountKind::Invalid || cache.empty() || path.empty() || key.empty()) return false;
+    if (manifestKey != key || path != path.lexically_normal()) return false;
+    if (std::ranges::any_of(path, [](auto const& part) { return part == ".."; })) return false;
+    auto const parent     = path.parent_path();
+    auto const sourceRoot = parent.parent_path();
+    if (parent.filename() != "embedded" || sourceRoot.empty()) return false;
+    if (plan.kind == ReplayPackMountKind::CacheFallback) {
+        return sourceRoot.parent_path() == cache / "replay_cache" && path.filename() == folderFor(std::string(key));
+    }
+    return plan.kind == ReplayPackMountKind::Direct && parent == plan.embedded
+        && sourceRoot.parent_path() == cache / "replay_packs";
+}
+
+[[nodiscard]] inline std::filesystem::path
+replayPackStageRoot(std::filesystem::path const& cache, std::uint32_t nonce) {
+    return cache / "replay_packs" / std::format("{:08x}", nonce);
+}
+
+[[nodiscard]] inline std::filesystem::path
+replayPackStageDestination(std::filesystem::path const& root, std::filesystem::path const& source) {
+    return root / "embedded" / source.filename();
+}
+
+[[nodiscard]] constexpr bool shouldRollbackReplayPackStage(ReplayPackMountKind kind, bool mounted) noexcept {
+    return kind == ReplayPackMountKind::CacheFallback && !mounted;
 }
 
 // Pack worker thread: zips each loaded pack into <recordDir>/resource_packs/<folder>.zip.

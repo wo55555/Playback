@@ -299,6 +299,50 @@ struct RenderUiStabilityInputs {
         && spec.deltaTicks >= 0.0f && spec.wholeTicks >= 0 && spec.passValid && spec.hasCapture == spec.passIsCapture;
 }
 
+template <typename Range, typename Eligible>
+[[nodiscard]] inline std::optional<std::uint64_t> selectReplayCaptureSequence(
+    std::optional<std::uint64_t> exportSeq, Range const& thumbnails, Eligible&& isEligible
+) {
+    if (exportSeq) return exportSeq;
+    for (auto const& [seq, work] : thumbnails) {
+        if (isEligible(work)) return static_cast<std::uint64_t>(seq);
+    }
+    return std::nullopt;
+}
+
+struct ReplayCaptureAdmission {
+    bool          busy{}, lockKey{};
+    std::uint32_t width{}, height{};
+};
+
+[[nodiscard]] inline ReplayCaptureAdmission planReplayCaptureAdmission(
+    FrameCaptureSpec const&                 spec,
+    std::optional<OfflineRenderSpec> const& activeOffline,
+    std::size_t                             samePurposeCount,
+    bool                                    keyLocked
+) noexcept {
+    std::size_t const capacity = spec.isExport ? (activeOffline ? activeOffline->capacity : 0u) : 1u;
+    if (samePurposeCount >= capacity) return {.busy = true};
+    std::uint32_t width  = spec.targetWidth;
+    std::uint32_t height = spec.targetHeight;
+    if (spec.isExport && activeOffline && activeOffline->width && activeOffline->height) {
+        width  = activeOffline->width;
+        height = activeOffline->height;
+    }
+    return {.busy = false, .lockKey = spec.isExport && !keyLocked, .width = width, .height = height};
+}
+
+struct ReplayCaptureKey {
+    bool                         locked{};
+    std::optional<std::uint32_t> value;
+};
+
+inline void commitReplayCaptureKey(ReplayCaptureKey& key, FrameCaptureSpec const& spec) noexcept {
+    if (!spec.isExport || key.locked) return;
+    key.value  = spec.alphaKey;
+    key.locked = true;
+}
+
 [[nodiscard]] inline bool canUseDirectThumbnailScale(
     bool                         isThumbnail,
     std::optional<std::uint32_t> alphaKey,
