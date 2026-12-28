@@ -43,6 +43,7 @@
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "mc/deps/core/utility/BinaryStream.h"
@@ -366,13 +367,16 @@ void sanitizeReplayPlayer(PlayerPacket& player) {
 
 template <class RemotePlayer>
 void repairReplayNametag(RemotePlayer& player, std::string_view name) {
-    auto const& live = player.getNameTag();
-    if (live.empty() || core::protocol::isLegacyPlaybackPlaceholderName(live)) {
-        player.setNameTag(core::protocol::resolveSpawnPlayerName(name, player.getOrCreateUniqueID().rawID));
-    } else if (core::protocol::isValidPlayerNametag(name) && live != name && live.starts_with("Player ")
-               && live == core::protocol::resolveSpawnPlayerName({}, player.getOrCreateUniqueID().rawID)) {
-        // A late PlayerList entry can replace our generated fallback, preserving formatted live tags.
+    using Action = core::replay::ReplayNametagRepairAction;
+    auto const uid = player.getOrCreateUniqueID().rawID;
+    switch (core::replay::planReplayNametagRepair(player.getNameTag(), name, uid)) {
+    case Action::ApplyResolvedName:
+        player.setNameTag(core::protocol::resolveSpawnPlayerName(name, uid));
+        break;
+    case Action::ReplaceFallbackWithValidName:
         player.setNameTag(std::string(name));
+        break;
+    case Action::KeepLive: break;
     }
     static_assert(static_cast<uint32_t>(ActorFlags::CanShowName) == core::protocol::kActorFlagCanShowNametag);
     static_assert(static_cast<uint32_t>(ActorFlags::AlwaysShowName) == core::protocol::kActorFlagAlwaysShowNametag);
@@ -449,10 +453,12 @@ void stageReplaySkin(SkinCache& cache, SkinCache::Batch& batch, mce::UUID const&
     cache.stageAdd(batch, skinKey(uuid), std::move(saved));
 }
 
-bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
+bool hasUsableReplaySkin(SerializedSkinRef const& skin, bool isLivePersona = false) {
     if (!skin.mSkinImpl) return false;
     auto const& image = *skin.mSkinImpl->mObject.mSkinImage;
-    return core::protocol::isValidSkinRgbaDimensions(image.mWidth, image.mHeight, image.mImageBytes.size());
+    return core::replay::shouldTrustReplaySkin(
+        core::protocol::isValidSkinRgbaDimensions(image.mWidth, image.mHeight, image.mImageBytes.size()), isLivePersona
+    );
 }
 
 void trustReplaySkin(SerializedSkinRef& skin) {
@@ -461,21 +467,22 @@ void trustReplaySkin(SerializedSkinRef& skin) {
     skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
 }
 
-void applyReplaySkin(Player& player, SerializedSkinRef const& skin) {
-    if (!hasUsableReplaySkin(skin)) return;
+void applyReplaySkin(Player& player, SerializedSkinRef const& skin, bool isLivePersona = false) {
+    if (!hasUsableReplaySkin(skin, isLivePersona)) return;
     player.updateSkin(skin, static_cast<int>(player.getClientSubId()));
     player.mFirstPersonAnimationComponent.reset();
 }
 
 void applyListedSkin(Level& level, Player& player, mce::UUID const& uuid, SkinCache const& cache) {
     // A resolved Persona can contain appearance data absent from the list's fallback image.
-    if (player.mSkin && hasUsableReplaySkin(*player.mSkin) && player.mSkin->mSkinImpl->mObject.mIsPersona) return;
+    bool const livePersona = player.mSkin && hasUsableReplaySkin(*player.mSkin)
+                          && player.mSkin->mSkinImpl->mObject.mIsPersona;
     auto const& entries = level.getPlayerList();
     auto const  entry   = entries.find(uuid);
     if (entry != entries.end() && hasUsableReplaySkin(*entry->second.mSkin)) {
-        applyReplaySkin(player, *entry->second.mSkin);
+        applyReplaySkin(player, *entry->second.mSkin, livePersona);
     } else if (auto const* cached = cache.find(skinKey(uuid))) {
-        applyReplaySkin(player, **cached);
+        applyReplaySkin(player, **cached, livePersona);
     }
 }
 
@@ -566,9 +573,12 @@ std::shared_ptr<::Packet> fullMapPacket(Saved& saved) {
     else return {};
 }
 
-void backfillHeldMaps(
-    Context& c, WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache, Player& player, bool spawned = false
-) {
+void evictHeldMaps(WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache, uint64_t runtimeId) {
+    std::lock_guard lock(skinCacheMutex);
+    if (skinCacheGuard == g && playerCache == cache) cache->heldMaps.erase(runtimeId);
+}
+
+void backfillHeldMaps(Context& c, WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache, Player& player) {
     auto const runtimeId = player.getRuntimeID().rawID;
     auto const mainHand  = heldMapId(player.getCarriedItem());
     auto const offHand   = heldMapId(player.getOffhandSlot());
@@ -576,9 +586,12 @@ void backfillHeldMaps(
     {
         std::lock_guard lock(skinCacheMutex);
         if (skinCacheGuard != g || playerCache != cache) return;
-        if (spawned || (!mainHand && !offHand)) cache->heldMaps.erase(runtimeId);
-        if (!mainHand && !offHand) return;
-        requests = cache->heldMaps[runtimeId].update(mainHand, offHand);
+        auto& maps = cache->heldMaps;
+        if (!core::replay::shouldTrackHeldMapActor(maps.size(), maps.contains(runtimeId), mainHand || offHand)) {
+            maps.erase(runtimeId);
+            return;
+        }
+        requests = maps[runtimeId].update(mainHand, offHand);
     }
     for (auto id : requests) {
         if (!id) continue;
@@ -610,23 +623,22 @@ void setReplayDefaultGameType(Context&, int32_t gameType) noexcept {
 
 Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
-    auto type = static_cast<MinecraftPacketIds>(id);
-    if (type == MinecraftPacketIds::FullChunkData || type == MinecraftPacketIds::SubChunkPacket)
-        return invalid(__func__);
+    using Route = core::replay::ReplayPacketRoute;
+    auto const route = core::replay::classifyReplayPacketRoute(id);
+    if (route == Route::RejectInvalid) return invalid(__func__);
+    auto const type = static_cast<MinecraftPacketIds>(id);
     auto packet = decode(type, payload);
     if (!packet) return invalid(__func__);
-    switch (type) {
-    case MinecraftPacketIds::PlayerEquipment:
-    case MinecraftPacketIds::InventorySlot:
-    case MinecraftPacketIds::InventoryContent:
-    case MinecraftPacketIds::PlayerHotbar: {
+    switch (route) {
+    case Route::EquipmentAndMap: {
         auto const cache = replayPlayers(g);
         std::optional<ActorRuntimeID> target;
         if (type == MinecraftPacketIds::PlayerEquipment) {
             auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
             target = *equipment.mRuntimeId;
-            int const slot = equipment.mSelectedSlot;
-            if (equipment.mContainerId == ContainerID::Inventory && slot >= 0 && slot < 9)
+            int const         slot      = equipment.mSelectedSlot;
+            ContainerID const container = equipment.mContainerId;
+            if (core::replay::shouldObserveReplayHotbarSlot(id, static_cast<uint8_t>(container), slot))
                 core::replay::PacketStreamer::observeEntityHotbarSlot(target->rawID, static_cast<uint8_t>(slot));
         }
         auto const status = dispatch(c, std::move(packet));
@@ -638,7 +650,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         if (actor && actor->isPlayer()) backfillHeldMaps(c, g, cache, static_cast<Player&>(*actor));
         return status;
     }
-    case MinecraftPacketIds::AddPlayer: {
+    case Route::AddPlayer: {
         auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
         sanitizeReplayPlayer(addPlayer);
         auto const runtimeId = *addPlayer.mRuntimeId;
@@ -651,6 +663,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         WORLD_GUARD();
         auto* self = replayLocalAfterDispatch(g, cache);
         if (!self) return stale(__func__);
+        if (core::replay::shouldEvictHeldMapOnPacket(id)) evictHeldMaps(g, cache, runtimeId.rawID);
         if (core::protocol::isValidPlayerNametag(name)) cache->rememberName(uuid, name);
         auto& level = self->getLevel();
         if (auto* actor = level.getRuntimeEntity(runtimeId, false); actor && actor->isPlayer()) {
@@ -658,12 +671,12 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             if (player.getUuid() == uuid) {
                 if (&player != self) repairReplayNametag(player, name);
                 applyListedSkin(level, player, uuid, cache->skins);
-                backfillHeldMaps(c, g, cache, player, true);
+                backfillHeldMaps(c, g, cache, player);
             }
         }
         return status;
     }
-    case MinecraftPacketIds::SetActorData: {
+    case Route::SetActorData: {
         ActorRuntimeID const runtimeId = static_cast<SetActorDataPacket const&>(*packet).mId;
         auto const cache  = replayPlayers(g);
         auto const status = dispatch(c, std::move(packet));
@@ -677,7 +690,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         }
         return status;
     }
-    case MinecraftPacketIds::PlayerList: {
+    case Route::PlayerList: {
         auto const cache  = replayPlayers(g);
         auto       batch  = sanitizeReplayList(static_cast<PlayerListPacket&>(*packet), cache->skins);
         auto const status = dispatch(c, std::move(packet));
@@ -699,7 +712,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         }
         return status;
     }
-    case MinecraftPacketIds::PlayerSkin: {
+    case Route::PlayerSkin: {
         auto& update = static_cast<PlayerSkinPacket&>(*packet);
         auto& skin   = *update.mSkin;
         if (!hasUsableReplaySkin(skin)) return okStatus();
@@ -716,7 +729,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         if (auto* player = self->getLevel().getPlayer(*update.mUUID)) applyReplaySkin(*player, skin);
         return status;
     }
-    case MinecraftPacketIds::MapData: {
+    case Route::MapData: {
         auto& map = static_cast<ClientboundMapItemDataPacket&>(*packet);
         auto& level = local()->getLevel();
         restoreReplayMap(level, map, false);
@@ -724,7 +737,22 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
         if (isOk(status)) restoreReplayMap(level, map, true);
         return status;
     }
-    default: break;
+    case Route::Standard: {
+        if (!core::replay::shouldEvictHeldMapOnPacket(id)) break;
+        // RemoveActor carries a unique ID; resolve the runtime key before native dispatch removes the actor.
+        auto const uid = core::protocol::parseRemoveActorUniqueId(payload);
+        if (!uid) break;
+        auto* actor = local()->getLevel().fetchEntity(ActorUniqueID{*uid}, false);
+        if (!actor) break;
+        auto const runtimeId = actor->getRuntimeID().rawID;
+        auto const cache     = replayPlayers(g);
+        auto const status    = dispatch(c, std::move(packet));
+        if (!isOk(status)) return status;
+        WORLD_GUARD();
+        evictHeldMaps(g, cache, runtimeId);
+        return status;
+    }
+    default: return invalid(__func__);
     }
     return dispatch(c, std::move(packet));
 } catch (...) {

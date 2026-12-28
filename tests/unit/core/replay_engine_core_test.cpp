@@ -4174,6 +4174,58 @@ TEST(PacketStreamerTest, FiltersAndSuppressesUpdateSubChunkBlocksPacket) {
     EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateSubChunkBlocks), std::vector<std::string>{expectedKept});
 }
 
+TEST(PersistentChunkCodecTest, ClassifiesPersistentBlockAndEquipmentPackets) {
+    using format::PersistentPacketKind;
+    using format::classifyPersistentPacket;
+
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateBlock), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateBlockSynced), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateSubChunkBlocks), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::PlayerEquipment), PersistentPacketKind::ItemUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::MobArmorEquipment), PersistentPacketKind::ItemUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::BlockActorData), PersistentPacketKind::Ignore);
+    EXPECT_EQ(classifyPersistentPacket(0), PersistentPacketKind::Ignore);
+}
+
+TEST(PersistentChunkCodecTest, BlockPreflightChecksLayerAndHeightBeforeChunkState) {
+    using Action = format::PersistentBlockPreflightAction;
+    using format::preflightPersistentBlockUpdate;
+
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, -64, -64, 320, true, false), Action::Proceed);
+    EXPECT_EQ(preflightPersistentBlockUpdate(1, 319, -64, 320, true, false), Action::Proceed);
+    EXPECT_EQ(preflightPersistentBlockUpdate(2, 64, -64, 320, true, false), Action::FailInvalidLayer);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, -65, -64, 320, true, false), Action::FailOutOfHeight);
+    EXPECT_EQ(preflightPersistentBlockUpdate(1, 320, -64, 320, false, false), Action::FailOutOfHeight);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, false, false), Action::DeferMissingChunk);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, false, true), Action::DeferMissingChunk);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, true, true), Action::SkipIdempotent);
+}
+
+TEST(PersistentChunkCodecTest, EffectiveAppliedCountIncludesIdempotentUpdatesAndExcludesFailures) {
+    EXPECT_EQ(format::effectiveAppliedBlockCount({.applied = 3, .idempotent = 2, .failed = 1}), 5u);
+    EXPECT_EQ(format::effectiveAppliedBlockCount({.failed = 4}), 0u);
+}
+
+TEST(PersistentChunkCodecTest, ItemDecodeRequiresNbtOnlyForNonEmptyItems) {
+    using format::PersistentItemDecodeMode;
+    using format::planPersistentItemDecode;
+
+    EXPECT_EQ(planPersistentItemDecode(false, false), PersistentItemDecodeMode::ClearEmpty);
+    EXPECT_EQ(planPersistentItemDecode(false, true), PersistentItemDecodeMode::ClearEmpty);
+    EXPECT_EQ(planPersistentItemDecode(true, true), PersistentItemDecodeMode::DecodeNonEmpty);
+    EXPECT_EQ(planPersistentItemDecode(true, false), PersistentItemDecodeMode::InvalidMissingNbt);
+}
+
+TEST(PersistentChunkCodecTest, EquipmentContainersMapOnlyToHandSlots) {
+    using format::PersistentItemSlotKind;
+    using format::mapEquipmentContainerToPersistentSlot;
+
+    EXPECT_EQ(mapEquipmentContainerToPersistentSlot(0), PersistentItemSlotKind::MainHand);
+    EXPECT_EQ(mapEquipmentContainerToPersistentSlot(119), PersistentItemSlotKind::Offhand);
+    EXPECT_FALSE(mapEquipmentContainerToPersistentSlot(120).has_value());
+    EXPECT_FALSE(mapEquipmentContainerToPersistentSlot(1).has_value());
+}
+
 TEST(PersistentChunkCodecTest, PersistentBlockTargetLayerVersion) {
     using format::BlockNbtVersionAction;
     using format::planBlockNbtVersion;

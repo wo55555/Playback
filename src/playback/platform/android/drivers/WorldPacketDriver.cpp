@@ -1,6 +1,7 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include <type_traits>
 
 namespace playback::game {
@@ -27,10 +28,6 @@ using namespace game;
 using namespace game::world::internal;
 
 namespace {
-constexpr uint16_t kPlayerHotbarId     = 48;
-constexpr uint16_t kInventoryContentId = 49;
-constexpr uint16_t kInventorySlotId    = 50;
-
 // Non-trivial return selects the AAPCS64 indirect result register (x8) for unique_ptr<Packet>.
 struct RawUniquePtr {
     void* ptr = nullptr;
@@ -118,9 +115,10 @@ void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId,
         };
         auto const mainHand = hand(ids::PlayerEquipment);
         auto const offHand  = hand(uint16_t(ids::PlayerEquipment | 0x8000u));
-        if (reset || (!mainHand && !offHand)) state.heldMaps.erase(runtimeId);
-        if (!mainHand && !offHand) return;
-        if (state.heldMaps.size() >= 256 && !state.heldMaps.contains(runtimeId)) return;
+        bool const hasMap = mainHand || offHand;
+        if (reset || !hasMap) state.heldMaps.erase(runtimeId);
+        if (!core::replay::shouldTrackHeldMapActor(state.heldMaps.size(), state.heldMaps.contains(runtimeId), hasMap))
+            return;
         reqs = state.heldMaps[runtimeId].update(mainHand, offHand);
     }
 
@@ -164,7 +162,9 @@ void AndroidWorldPacketDriver::setReplayDefaultGameType(std::int32_t gameType) n
 
 Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std::string_view data) {
     return onGameThread(mContext, "applyPacket", g, [&](Runtime& rt) -> Status {
-        if (!id || id == ids::FullChunkData || id == ids::SubChunkPacket) return invalid("applyPacket");
+        using Route = core::replay::ReplayPacketRoute;
+        auto const route = core::replay::classifyReplayPacketRoute(id);
+        if (route == Route::RejectInvalid) return invalid("applyPacket");
         if (!rt.isPacketReplayReady()) return unavailable("applyPacket");
         core::protocol::ActorSpawnIds removed{};
         if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
@@ -179,7 +179,7 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
                     auto const  runtimeId    = readField<std::uint64_t>(base, p.mobEquipmentRuntimeIdOff);
                     auto const  selectedSlot = readField<std::int32_t>(base, p.mobEquipmentSelectedSlotOff);
                     auto const  containerId  = readField<std::uint8_t>(base, p.mobEquipmentContainerIdOff);
-                    if (containerId == 0 && selectedSlot >= 0 && selectedSlot <= 8) {
+                    if (core::replay::shouldObserveReplayHotbarSlot(id, containerId, selectedSlot)) {
                         core::replay::PacketStreamer::observeEntityHotbarSlot(
                             runtimeId,
                             static_cast<std::uint8_t>(selectedSlot)
@@ -190,7 +190,7 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
         }
         if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
             std::optional<uint64_t> addPlayerRuntimeId;
-            if (id == ids::AddPlayer) {
+            if (route == Route::AddPlayer) {
                 if (auto player = core::protocol::parseAddPlayerHeader(data);
                     player && player->runtimeId && player->runtimeId != UINT64_MAX)
                     addPlayerRuntimeId = player->runtimeId;
@@ -203,8 +203,10 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
                     return applied(injected, "applyPacket");
                 }
                 core::protocol::observeActorEquipment(state.equipment, id, data, removed);
-                if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
-                if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
+                if (core::replay::shouldEvictHeldMapOnPacket(id)) {
+                    if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
+                    else if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
+                }
             }
             if (id == ids::PlayerEquipment) {
                 auto bytes = data;
@@ -212,7 +214,7 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
             } else if (addPlayerRuntimeId) {
                 backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, true);
             }
-        } else if (injected && (id == kPlayerHotbarId || id == kInventoryContentId || id == kInventorySlotId)
+        } else if (injected && route == Route::EquipmentAndMap && id != ids::PlayerEquipment
                    && currentGuard(mContext) == g) {
             if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
         }

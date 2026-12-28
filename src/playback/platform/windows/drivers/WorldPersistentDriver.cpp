@@ -132,12 +132,11 @@ void appendPersistentItemUpdates(
         entries.push_back(std::move(entry));
     };
     if (hand) {
-        auto const& equipment = static_cast<MobEquipmentPacket const&>(packet);
-        Slot        slot;
-        if (equipment.mContainerId == ContainerID::Inventory) slot = Slot::MainHand;
-        else if (equipment.mContainerId == ContainerID::Offhand) slot = Slot::Offhand;
-        else return;
-        emit(slot, game::compat::itemFromDescriptor(*equipment.mItem, level.getBlockPalette()));
+        auto const&       equipment   = static_cast<MobEquipmentPacket const&>(packet);
+        ContainerID const containerId = equipment.mContainerId;
+        auto const        slot = core::format::mapEquipmentContainerToPersistentSlot(static_cast<uint8_t>(containerId));
+        if (!slot) return;
+        emit(*slot, game::compat::itemFromDescriptor(*equipment.mItem, level.getBlockPalette()));
         return;
     }
 
@@ -183,7 +182,15 @@ bool putItem(Level& level, Actor* actor, core::format::PersistentItemUpdateEntry
         }
         return true;
     };
-    if (!entry.wasNonEmpty) return apply(ItemStack::EMPTY_ITEM());
+    using Mode = core::format::PersistentItemDecodeMode;
+    switch (core::format::planPersistentItemDecode(entry.wasNonEmpty, !entry.itemNbt.empty())) {
+    case Mode::ClearEmpty:
+        return apply(ItemStack::EMPTY_ITEM());
+    case Mode::InvalidMissingNbt:
+        return false;
+    case Mode::DecodeNonEmpty:
+        break;
+    }
     auto tag = CompoundTag::fromBinaryNbt(entry.itemNbt, true);
     if (!tag) return false;
     ItemStack item = ItemStack::fromTag(*tag, level);
@@ -195,23 +202,15 @@ namespace {
 namespace persistent {
 Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
-    auto type = static_cast<MinecraftPacketIds>(id);
-    switch (type) {
-    case MinecraftPacketIds::UpdateBlock:
-    case MinecraftPacketIds::UpdateBlockSynced:
-    case MinecraftPacketIds::UpdateSubChunkBlocks:
-    case MinecraftPacketIds::PlayerEquipment:
-    case MinecraftPacketIds::MobArmorEquipment:
-        break;
-    default:
-        return PersistentUpdates{};
-    }
-    auto p = decode(type, payload);
+    using Kind      = core::format::PersistentPacketKind;
+    auto const kind = core::format::classifyPersistentPacket(id);
+    if (kind == Kind::Ignore) return PersistentUpdates{};
+    auto p = decode(static_cast<MinecraftPacketIds>(id), payload);
     if (!p) return invalid(__func__);
     PersistentUpdates out;
     auto&             l = local()->getLevel();
-    appendPersistentBlockUpdates(*p, l, out.blocks);
-    appendPersistentItemUpdates(*p, l, out.items);
+    if (kind == Kind::BlockUpdate) appendPersistentBlockUpdates(*p, l, out.blocks);
+    else if (kind == Kind::ItemUpdate) appendPersistentItemUpdates(*p, l, out.items);
     return out;
 } catch (...) {
     return failed(__func__);
@@ -237,14 +236,24 @@ Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
             return ctx;
         }
     }();
-    PersistentBlockApplyOutcome outcome;
+    using Preflight = core::format::PersistentBlockPreflightAction;
+    PersistentBlockApplyOutcome              outcome;
+    core::format::PersistentBlockBatchCounts counts;
     for (auto const& e : entries) try {
-        if (e.layer > 1 || e.y < dimension.mHeightRange->mMin || e.y >= dimension.mHeightRange->mMax) {
-            ++outcome.failed;
+        auto const preflight = [&](bool chunkLoaded, bool matchesExisting) {
+            return core::format::preflightPersistentBlockUpdate(
+                e.layer, e.y, dimension.mHeightRange->mMin, dimension.mHeightRange->mMax, chunkLoaded, matchesExisting
+            );
+        };
+        // Reject invalid coordinates before looking up the chunk.
+        auto const bounds = preflight(false, false);
+        if (bounds == Preflight::FailInvalidLayer || bounds == Preflight::FailOutOfHeight) {
+            ++counts.failed;
             continue;
         }
-        auto chunk = chunkSource->getExistingChunk(ChunkPos{e.x >> 4, e.z >> 4});
-        if (!chunk || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
+        auto const chunk  = chunkSource->getExistingChunk(ChunkPos{e.x >> 4, e.z >> 4});
+        bool const loaded = chunk && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded;
+        if (preflight(loaded, false) == Preflight::DeferMissingChunk) {
             outcome.deferred.push_back(e);
             continue;
         }
@@ -262,7 +271,7 @@ Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
         using Action = core::format::BlockNbtVersionAction;
         switch (plan.action) {
         case Action::Fail:
-            ++outcome.failed;
+            ++counts.failed;
             continue;
         case Action::Defer:
             outcome.deferred.push_back(e);
@@ -284,22 +293,24 @@ Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
                 e.z,
                 e.layer
             );
-            ++outcome.failed;
+            ++counts.failed;
             continue;
         }
-        if (existing == *block) {
-            ++outcome.applied;
+        if (preflight(loaded, existing == *block) == Preflight::SkipIdempotent) {
+            ++counts.idempotent;
             continue;
         }
         if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
             log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
-            ++outcome.failed;
+            ++counts.failed;
             continue;
         }
-        ++outcome.applied;
+        ++counts.applied;
     } catch (...) {
-        ++outcome.failed;
+        ++counts.failed;
     }
+    outcome.applied = core::format::effectiveAppliedBlockCount(counts);
+    outcome.failed  = counts.failed;
     return outcome;
 } catch (...) {
     return unavailable(__func__);

@@ -258,10 +258,10 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
 ) try {
     auto& c = mContext;
     return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime& rt) -> Result<PersistentUpdates> {
-        bool const hand = id == ids::PlayerEquipment;
-        bool const equipment = hand || id == ids::MobArmorEquipment;
-        if (!equipment && id != ids::UpdateBlock && id != ids::UpdateBlockSynced && id != ids::UpdateSubChunkBlocks)
-            return PersistentUpdates{};
+        using Kind = core::format::PersistentPacketKind;
+        auto const kind = core::format::classifyPersistentPacket(id);
+        if (kind == Kind::Ignore) return PersistentUpdates{};
+        bool const equipment = kind == Kind::ItemUpdate;
         if (equipment ? !mc::persistentItemExtractionReady(rt) : !mc::persistentBlockExtractionReady(rt))
             return unavailable("readPersistentUpdates");
         auto level = liveLevel(g);
@@ -280,11 +280,12 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
                     entry.itemNbt = saveEquipment(c, g, rt, level, in, cereal);
                     entry.wasNonEmpty = !entry.itemNbt.empty();
                 };
-                if (hand) {
+                if (id == ids::PlayerEquipment) {
                     if (in.bytes.size() < 4) throw BadUpdate{};
-                    auto container = static_cast<uint8_t>(in.bytes.back());
-                    if (container != 0 && container != 119) return out;
-                    emit(container == 0 ? Slot::MainHand : Slot::Offhand);
+                    auto const container = static_cast<uint8_t>(in.bytes.back());
+                    auto const slot = core::format::mapEquipmentContainerToPersistentSlot(container);
+                    if (!slot) return out;
+                    emit(*slot);
                     in.take(3); // Inventory slot, hotbar slot, container ID.
                 } else {
                     for (auto slot : {Slot::ArmorHead, Slot::ArmorChest, Slot::ArmorLegs, Slot::ArmorFeet, Slot::ArmorBody})
@@ -349,6 +350,7 @@ Result<PersistentBlockApplyOutcome> AndroidWorldPersistentDriver::applyPersisten
             };
             auto result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
             PersistentBlockApplyOutcome outcome{};
+            // The runtime combines writes and idempotent updates before returning.
             outcome.applied  = result.applied;
             outcome.failed   = static_cast<std::size_t>(result.dropped) + result.wrongDimension;
             outcome.deferred = std::move(result.deferred);

@@ -1,11 +1,46 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 
 namespace playback::core::replay {
+
+enum class ReplayAnimSyncAction : std::uint8_t { Noop, ResetAndHold, AdvanceTick, HoldBetweenTicks };
+
+struct ReplayAnimSyncDecision {
+    ReplayAnimSyncAction action{ReplayAnimSyncAction::Noop};
+    bool                 resetTracks{};
+    bool                 beginTick{};
+    bool                 advanceIdle{};
+    bool                 runItemUse{};
+};
+
+[[nodiscard]] constexpr ReplayAnimSyncDecision planReplayAnimSync(
+    bool                guardChanged,
+    bool                storeChanged,
+    int                 tick,
+    int                 committedTick,
+    std::optional<bool> bulkCatchUp,
+    bool                hold
+) noexcept {
+    bool const reset = guardChanged || storeChanged || tick < committedTick;
+    // Reset clears the item-use baseline and restores the committed tick before the boundary check.
+    if (reset) committedTick = -1;
+    if (bulkCatchUp.has_value() && tick != committedTick) {
+        return {ReplayAnimSyncAction::AdvanceTick, reset, true, !*bulkCatchUp, true};
+    }
+    if (reset) return {ReplayAnimSyncAction::ResetAndHold, true, false, false, hold};
+    if (hold) return {ReplayAnimSyncAction::HoldBetweenTicks, false, false, false, true};
+    return {};
+}
+
+[[nodiscard]] constexpr bool shouldStepReplayGlide(bool recordedPlayer, bool movedThisTick, bool bulkCatchUp) noexcept {
+    return recordedPlayer && (!movedThisTick || bulkCatchUp);
+}
 
 struct WalkAnimTracker {
     float speedOld{};
@@ -91,5 +126,51 @@ private:
     std::unordered_map<std::int64_t, Baseline> mHeld;
     bool                                       mBulkCatchUp{};
 };
+
+struct ActorCaptureDecision {
+    bool includeActor{};
+    bool captureLocal{};
+    bool readMetadata{};
+    bool emitActorSpawn{};
+    bool emitLocalSpawn{};
+    bool stripLocalSpawn{};
+    bool stripActorSpawn{};
+};
+
+[[nodiscard]] constexpr ActorCaptureDecision planActorCapture(
+    bool isLocal,
+    bool isExcluded,
+    bool isKnown,
+    bool includeLocal,
+    bool localWithSpawn,
+    bool unknownWithSpawn
+) noexcept {
+    bool const captureLocal = isLocal && includeLocal;
+    bool const unknown      = !isExcluded && !isKnown;
+    bool const actorSpawn   = unknown && unknownWithSpawn;
+    bool const localSpawn   = captureLocal && localWithSpawn;
+    bool const sharedState  = captureLocal && !isExcluded;
+    return {
+        !isExcluded,
+        captureLocal,
+        unknown || localSpawn, // Unknown pose queries also supply labels for the entity picker.
+        actorSpawn,
+        localSpawn,
+        sharedState && !localSpawn,
+        sharedState && !actorSpawn,
+    };
+}
+
+inline constexpr std::array<int, 3> kSnapshotInventoryContainerOrder{0, 120, 119};
+inline constexpr int kInventorySlotCount = 36, kArmorSlotCount = 4, kHotbarSlotCount = 9;
+
+[[nodiscard]] constexpr bool isValidHotbarSlot(int slot) noexcept {
+    return slot >= 0 && slot < kHotbarSlotCount;
+}
+
+[[nodiscard]] constexpr bool
+shouldUseObservedEquipmentSlot(bool isOffhand, bool hasExplicitLocalOffhandInventory) noexcept {
+    return isOffhand && !hasExplicitLocalOffhandInventory;
+}
 
 } // namespace playback::core::replay

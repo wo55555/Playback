@@ -102,6 +102,20 @@ struct ResetWritePlan {
     return {makeRenderFreezePlan(snap), true, snap.pos, snap.rot, savedInterpHeadYaw};
 }
 
+struct ResetClearWritePlan {
+    bool zeroWalkAnim{};
+    bool zeroMovementThisTick{};
+    bool syncPosPrev{};
+    bool syncRotPrev{};
+    bool syncInterpTarget{};
+    bool clearInterpSteps{};
+    bool clearCorrectedFlag{};
+};
+
+[[nodiscard]] constexpr ResetClearWritePlan makeResetClearPlan() noexcept {
+    return {true, true, true, true, true, true, true};
+}
+
 struct WalkAnimWritePlan {
     float speedO{};
     float speed{};

@@ -406,17 +406,22 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     static PersistentBlockWarnThrottle summaryThrottle;
 
     auto const applyEntry = [&](core::format::PersistentBlockUpdateEntry const& entry) -> ApplyBlockStatus {
-        if (entry.layer > 1) {
+        using Action = core::format::PersistentBlockPreflightAction;
+        auto const preflight = [&](bool loaded, bool matches) {
+            return core::format::preflightPersistentBlockUpdate(entry.layer, entry.y, minY, maxY, loaded, matches);
+        };
+        // Validate coordinates before native lookup; block identity is known only after decoding.
+        auto const bounds = preflight(false, false);
+        if (bounds == Action::FailInvalidLayer) {
             ++invalidLayerFailed;
             return ApplyBlockStatus::Failed;
         }
-        if (entry.y < minY || entry.y >= maxY) return ApplyBlockStatus::Failed;
+        if (bounds == Action::FailOutOfHeight) return ApplyBlockStatus::Failed;
         auto const chunk = fetchExistingLevelChunk(chunkSource, a, entry.x >> 4, entry.z >> 4);
-        if (!isSanePtr(chunk.sp.ptr)
-            || __atomic_load_n(static_cast<uint8_t const*>(chunk.sp.ptr) + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
-                   != a.levelChunkStateLoadedVal) {
-            return ApplyBlockStatus::Deferred;
-        }
+        bool const loaded = isSanePtr(chunk.sp.ptr)
+            && __atomic_load_n(static_cast<uint8_t const*>(chunk.sp.ptr) + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                   == a.levelChunkStateLoadedVal;
+        if (preflight(loaded, false) == Action::DeferMissingChunk) return ApplyBlockStatus::Deferred;
         std::string_view nbtView = entry.blockNbt;
         std::string      patchedNbt;
         auto const       versionScan = scanCompoundVersion(nbtView);
@@ -468,7 +473,8 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             return ApplyBlockStatus::Failed;
         }
         // Both getters and the NBT decoder return canonical palette blocks.
-        if (mc::stripTag(existing) == mc::stripTag(result.block)) return ApplyBlockStatus::Idempotent;
+        bool const matches = mc::stripTag(existing) == mc::stripTag(result.block);
+        if (preflight(loaded, matches) == Action::SkipIdempotent) return ApplyBlockStatus::Idempotent;
         bool const written = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
                                               : setExtraBlock(source, &pos, result.block, 3);
         if (!written) {
@@ -512,7 +518,8 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
             invalidLayerFailed
         );
     }
-    return {applied + idempotent, 0, dropped, std::move(deferredEntries)};
+    auto const effective = core::format::effectiveAppliedBlockCount({applied, idempotent, dropped});
+    return {static_cast<uint32_t>(effective), 0, dropped, std::move(deferredEntries)};
 }
 
 bool AndroidGameRuntime::hasBlockRaycastHooks() const noexcept {

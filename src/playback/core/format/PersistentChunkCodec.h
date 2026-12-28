@@ -1,7 +1,9 @@
 #pragma once
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketIds.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,6 +11,23 @@
 #include <vector>
 
 namespace playback::core::format {
+
+enum class PersistentPacketKind : std::uint8_t { Ignore, BlockUpdate, ItemUpdate };
+
+[[nodiscard]] constexpr PersistentPacketKind classifyPersistentPacket(std::uint16_t packetId) noexcept {
+    namespace PacketIds = protocol::PacketIds;
+    switch (packetId) {
+    case PacketIds::UpdateBlock:
+    case PacketIds::UpdateBlockSynced:
+    case PacketIds::UpdateSubChunkBlocks:
+        return PersistentPacketKind::BlockUpdate;
+    case PacketIds::PlayerEquipment:
+    case PacketIds::MobArmorEquipment:
+        return PersistentPacketKind::ItemUpdate;
+    default:
+        return PersistentPacketKind::Ignore;
+    }
+}
 
 struct PersistentSubChunkData {
     int8_t      offsetX{0};
@@ -34,6 +53,39 @@ struct PersistentChunkColumn {
 
     bool operator==(PersistentChunkColumn const&) const = default;
 };
+
+enum class PersistentBlockPreflightAction : std::uint8_t {
+    Proceed,
+    FailInvalidLayer,
+    FailOutOfHeight,
+    DeferMissingChunk,
+    SkipIdempotent,
+};
+
+[[nodiscard]] constexpr PersistentBlockPreflightAction preflightPersistentBlockUpdate(
+    std::uint32_t layer,
+    std::int32_t  y,
+    std::int32_t  minY,
+    std::int32_t  maxY,
+    bool          chunkLoaded,
+    bool          matchesExisting
+) noexcept {
+    using Action = PersistentBlockPreflightAction;
+    if (layer > 1) return Action::FailInvalidLayer;
+    if (y < minY || y >= maxY) return Action::FailOutOfHeight;
+    if (!chunkLoaded) return Action::DeferMissingChunk;
+    return matchesExisting ? Action::SkipIdempotent : Action::Proceed;
+}
+
+struct PersistentBlockBatchCounts {
+    std::size_t applied{};
+    std::size_t idempotent{};
+    std::size_t failed{};
+};
+
+[[nodiscard]] constexpr std::size_t effectiveAppliedBlockCount(PersistentBlockBatchCounts c) noexcept {
+    return c.applied + c.idempotent;
+}
 
 enum class BlockNbtVersionAction : std::uint8_t { Keep, Patch, Defer, Fail };
 
@@ -86,6 +138,21 @@ enum class PersistentItemSlotKind : uint8_t {
     ArmorFeet  = 5,
     ArmorBody  = 6,
 };
+
+[[nodiscard]] constexpr std::optional<PersistentItemSlotKind>
+mapEquipmentContainerToPersistentSlot(std::uint8_t containerId) noexcept {
+    if (containerId == 0) return PersistentItemSlotKind::MainHand;
+    if (containerId == 119) return PersistentItemSlotKind::Offhand;
+    return std::nullopt;
+}
+
+enum class PersistentItemDecodeMode : std::uint8_t { ClearEmpty, DecodeNonEmpty, InvalidMissingNbt };
+
+[[nodiscard]] constexpr PersistentItemDecodeMode
+planPersistentItemDecode(bool wasNonEmpty, bool hasNonEmptyNbt) noexcept {
+    if (!wasNonEmpty) return PersistentItemDecodeMode::ClearEmpty;
+    return hasNonEmptyNbt ? PersistentItemDecodeMode::DecodeNonEmpty : PersistentItemDecodeMode::InvalidMissingNbt;
+}
 
 struct PersistentItemUpdateEntry {
     int64_t                actorUniqueId{0};

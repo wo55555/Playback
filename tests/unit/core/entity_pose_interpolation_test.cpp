@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -757,6 +758,118 @@ TEST(EntityPoseInterpolationTest, PublishRidingAttachmentsUpdatesAndRemovesInBat
     EXPECT_FLOAT_EQ(freed2->position.y, 2.0f);
     EXPECT_FLOAT_EQ(freed3->position.x, 4.0f);
     EXPECT_FLOAT_EQ(freed3->position.y, 5.0f);
+}
+
+TEST(ReplayActorAnimPolicyTest, GuardStoreAndRewindResetTracksBeforeCheckingTickBoundary) {
+    auto const guard = planReplayAnimSync(true, false, 8, 8, std::nullopt, true);
+    EXPECT_EQ(guard.action, ReplayAnimSyncAction::ResetAndHold);
+    EXPECT_TRUE(guard.resetTracks);
+    EXPECT_FALSE(guard.beginTick);
+    EXPECT_FALSE(guard.advanceIdle);
+    EXPECT_TRUE(guard.runItemUse);
+
+    auto const store = planReplayAnimSync(false, true, 8, 8, false, false);
+    EXPECT_EQ(store.action, ReplayAnimSyncAction::AdvanceTick);
+    EXPECT_TRUE(store.resetTracks);
+    EXPECT_TRUE(store.beginTick);
+    EXPECT_TRUE(store.advanceIdle);
+    EXPECT_TRUE(store.runItemUse);
+
+    auto const rewind = planReplayAnimSync(false, false, 7, 8, std::nullopt, false);
+    EXPECT_EQ(rewind.action, ReplayAnimSyncAction::ResetAndHold);
+    EXPECT_TRUE(rewind.resetTracks);
+    EXPECT_FALSE(rewind.runItemUse);
+}
+
+TEST(ReplayActorAnimPolicyTest, BulkCatchUpSkipsIdleAndCommittedTicksOnlyHoldOnRequest) {
+    auto const bulk = planReplayAnimSync(false, false, 9, 8, true, false);
+    EXPECT_EQ(bulk.action, ReplayAnimSyncAction::AdvanceTick);
+    EXPECT_FALSE(bulk.resetTracks);
+    EXPECT_TRUE(bulk.beginTick);
+    EXPECT_FALSE(bulk.advanceIdle);
+    EXPECT_TRUE(bulk.runItemUse);
+
+    auto const hold = planReplayAnimSync(false, false, 9, 9, false, true);
+    EXPECT_EQ(hold.action, ReplayAnimSyncAction::HoldBetweenTicks);
+    EXPECT_FALSE(hold.resetTracks);
+    EXPECT_FALSE(hold.beginTick);
+    EXPECT_FALSE(hold.advanceIdle);
+    EXPECT_TRUE(hold.runItemUse);
+
+    auto const noop = planReplayAnimSync(false, false, 9, 9, false, false);
+    EXPECT_EQ(noop.action, ReplayAnimSyncAction::Noop);
+    EXPECT_FALSE(noop.resetTracks);
+    EXPECT_FALSE(noop.beginTick);
+    EXPECT_FALSE(noop.advanceIdle);
+    EXPECT_FALSE(noop.runItemUse);
+}
+
+TEST(ReplayActorAnimPolicyTest, GlideStepsOnlyRecordedPlayersAndAvoidsRepeatingMovementOutsideCatchUp) {
+    EXPECT_TRUE(shouldStepReplayGlide(true, false, false));
+    EXPECT_FALSE(shouldStepReplayGlide(true, true, false));
+    EXPECT_TRUE(shouldStepReplayGlide(true, true, true));
+    EXPECT_FALSE(shouldStepReplayGlide(false, false, false));
+    EXPECT_FALSE(shouldStepReplayGlide(false, true, true));
+}
+
+TEST(ReplayActorAnimPolicyTest, ActorCaptureReadsUnknownMetadataEvenWithoutSpawn) {
+    auto const unknown = planActorCapture(false, false, false, true, true, false);
+    EXPECT_TRUE(unknown.includeActor);
+    EXPECT_FALSE(unknown.captureLocal);
+    EXPECT_TRUE(unknown.readMetadata);
+    EXPECT_FALSE(unknown.emitActorSpawn);
+    EXPECT_FALSE(unknown.emitLocalSpawn);
+
+    auto const known = planActorCapture(true, false, true, false, true, true);
+    EXPECT_TRUE(known.includeActor);
+    EXPECT_FALSE(known.captureLocal);
+    EXPECT_FALSE(known.readMetadata);
+    EXPECT_FALSE(known.emitActorSpawn);
+    EXPECT_FALSE(known.emitLocalSpawn);
+
+    auto const excluded = planActorCapture(false, true, false, true, true, true);
+    EXPECT_FALSE(excluded.includeActor);
+    EXPECT_FALSE(excluded.readMetadata);
+    EXPECT_FALSE(excluded.emitActorSpawn);
+}
+
+TEST(ReplayActorAnimPolicyTest, LocalCaptureKeepsSpawnFlagsIndependentWhenSharingActorState) {
+    auto const local = planActorCapture(true, false, true, true, true, true);
+    EXPECT_TRUE(local.includeActor);
+    EXPECT_TRUE(local.captureLocal);
+    EXPECT_TRUE(local.readMetadata);
+    EXPECT_TRUE(local.emitLocalSpawn);
+    EXPECT_FALSE(local.emitActorSpawn);
+    EXPECT_FALSE(local.stripLocalSpawn);
+    EXPECT_TRUE(local.stripActorSpawn);
+
+    auto const actor = planActorCapture(true, false, false, true, false, true);
+    EXPECT_FALSE(actor.emitLocalSpawn);
+    EXPECT_TRUE(actor.emitActorSpawn);
+    EXPECT_TRUE(actor.stripLocalSpawn);
+    EXPECT_FALSE(actor.stripActorSpawn);
+
+    auto const excluded = planActorCapture(true, true, false, true, true, true);
+    EXPECT_FALSE(excluded.includeActor);
+    EXPECT_TRUE(excluded.captureLocal);
+    EXPECT_TRUE(excluded.emitLocalSpawn);
+    EXPECT_FALSE(excluded.emitActorSpawn);
+    EXPECT_FALSE(excluded.stripLocalSpawn);
+    EXPECT_FALSE(excluded.stripActorSpawn);
+}
+
+TEST(ReplayActorAnimPolicyTest, ObservedEquipmentOnlyFillsMissingOffhandInventory) {
+    EXPECT_TRUE(shouldUseObservedEquipmentSlot(true, false));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(true, true));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(false, false));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(false, true));
+}
+
+TEST(ReplayActorAnimPolicyTest, HotbarSlotsRangeFromZeroThroughEight) {
+    EXPECT_FALSE(isValidHotbarSlot(-1));
+    EXPECT_TRUE(isValidHotbarSlot(0));
+    EXPECT_TRUE(isValidHotbarSlot(8));
+    EXPECT_FALSE(isValidHotbarSlot(9));
 }
 
 TEST(ReplayActorAnimPolicyTest, WalkUsesHorizontalDistanceAndDecaysOnceWhenIdle) {

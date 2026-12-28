@@ -590,6 +590,16 @@ bool AndroidGameRuntime::hasPersistentItemHooks() const noexcept {
 
 bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) {
     if (!isOnGameThread() || !hasPersistentItemHooks()) return false;
+    using Mode = core::format::PersistentItemDecodeMode;
+    auto const mode = core::format::planPersistentItemDecode(entry.wasNonEmpty, !entry.itemNbt.empty());
+    constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
+    std::string_view nbt;
+    switch (mode) {
+    case Mode::ClearEmpty: nbt = emptyCompound; break;
+    case Mode::DecodeNonEmpty: nbt = entry.itemNbt; break;
+    case Mode::InvalidMissingNbt: return false;
+    }
+
     auto const& a  = mDetourAnchors;
     void* const ci = mClientInstance.load();
     if (!isSanePtr(ci)) return false;
@@ -617,8 +627,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
 
     try {
         ScopedCapturedItemRegistry registry(*this);
-        constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
-        auto const tag = readPersistentTag(a, entry.wasNonEmpty ? std::string_view{entry.itemNbt} : emptyCompound);
+        auto const tag = readPersistentTag(a, nbt);
         if (!tag) return false;
 
         using FromTag = McItemStackSret (*)(void const*);
@@ -628,7 +637,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
             item.bytes,
             reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa))
         };
-        if (entry.wasNonEmpty) {
+        if (mode == Mode::DecodeNonEmpty) {
             void const* itemPtr = nullptr;
             std::memcpy(&itemPtr, item.bytes + 0x08, sizeof(itemPtr));
             if (item.bytes[0x23] == 0 || (!itemPtr && item.bytes[0x22] == 0)) return false;

@@ -549,6 +549,17 @@ TEST(ActorPoseWritePlanTest, ResetPlanZerosPosDeltaAndStoresSavedInterpHeadYaw) 
     EXPECT_FLOAT_EQ(windows.mInterpHeadYaw, savedInterpHeadYaw);
 }
 
+TEST(ActorPoseWritePlanTest, ResetClearPlanClearsMovementAndSynchronizesInterpolation) {
+    auto const plan = makeResetClearPlan();
+    EXPECT_TRUE(plan.zeroWalkAnim);
+    EXPECT_TRUE(plan.zeroMovementThisTick);
+    EXPECT_TRUE(plan.syncPosPrev);
+    EXPECT_TRUE(plan.syncRotPrev);
+    EXPECT_TRUE(plan.syncInterpTarget);
+    EXPECT_TRUE(plan.clearInterpSteps);
+    EXPECT_TRUE(plan.clearCorrectedFlag);
+}
+
 TEST(ActorPoseWritePlanTest, WalkAnimPlanHandlesValidPosePausedAndUnpausedStates) {
     std::optional<EntityWalkAnimationSample> const walk{EntityWalkAnimationSample{0.85f, 12.25f}};
     std::optional<EntityWalkAnimationSample> const noWalk{};

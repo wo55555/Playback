@@ -62,6 +62,72 @@ TEST(ReplayPacketPolicyTest, VerifiesAddedPacketIdNumericValues) {
     EXPECT_EQ(protocol::PacketIds::ClientboundCloseScreen, 310u);
 }
 
+TEST(ReplayPacketPolicyTest, ClassifiesReplayPacketRoutes) {
+    constexpr uint16_t playerHotbar     = 48;
+    constexpr uint16_t inventoryContent = 49;
+    constexpr uint16_t inventorySlot    = 50;
+
+    EXPECT_EQ(classifyReplayPacketRoute(0), ReplayPacketRoute::RejectInvalid);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::FullChunkData), ReplayPacketRoute::RejectInvalid);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::SubChunkPacket), ReplayPacketRoute::RejectInvalid);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::PlayerEquipment), ReplayPacketRoute::EquipmentAndMap);
+    EXPECT_EQ(classifyReplayPacketRoute(playerHotbar), ReplayPacketRoute::EquipmentAndMap);
+    EXPECT_EQ(classifyReplayPacketRoute(inventoryContent), ReplayPacketRoute::EquipmentAndMap);
+    EXPECT_EQ(classifyReplayPacketRoute(inventorySlot), ReplayPacketRoute::EquipmentAndMap);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::MobArmorEquipment), ReplayPacketRoute::Standard);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::AddPlayer), ReplayPacketRoute::AddPlayer);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::SetActorData), ReplayPacketRoute::SetActorData);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::PlayerList), ReplayPacketRoute::PlayerList);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::PlayerSkin), ReplayPacketRoute::PlayerSkin);
+    EXPECT_EQ(classifyReplayPacketRoute(protocol::PacketIds::MapData), ReplayPacketRoute::MapData);
+}
+
+TEST(ReplayPacketPolicyTest, HeldMapLimitAllowsUpdatesToTrackedActorsAtCapacity) {
+    EXPECT_TRUE(shouldTrackHeldMapActor(255, false, true));
+    EXPECT_FALSE(shouldTrackHeldMapActor(256, false, true));
+    EXPECT_TRUE(shouldTrackHeldMapActor(256, true, true));
+    EXPECT_FALSE(shouldTrackHeldMapActor(255, false, false));
+    EXPECT_FALSE(shouldTrackHeldMapActor(256, true, false));
+}
+
+TEST(ReplayPacketPolicyTest, EvictsHeldMapsOnPlayerSpawnAndActorRemoval) {
+    EXPECT_TRUE(shouldEvictHeldMapOnPacket(protocol::PacketIds::AddPlayer));
+    EXPECT_TRUE(shouldEvictHeldMapOnPacket(protocol::PacketIds::RemoveActor));
+    EXPECT_FALSE(shouldEvictHeldMapOnPacket(protocol::PacketIds::AddActor));
+    EXPECT_FALSE(shouldEvictHeldMapOnPacket(protocol::PacketIds::PlayerEquipment));
+    EXPECT_FALSE(shouldEvictHeldMapOnPacket(protocol::PacketIds::MapData));
+}
+
+TEST(ReplayPacketPolicyTest, ObservesOnlyMainInventoryEquipmentWithValidHotbarSlots) {
+    EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 0, -1));
+    EXPECT_TRUE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 0, 0));
+    EXPECT_TRUE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 0, 8));
+    EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 0, 9));
+    EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 119, 0));
+    EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::MobArmorEquipment, 0, 0));
+}
+
+TEST(ReplayPacketPolicyTest, TrustsOnlyValidReplaySkinsWithoutLivePersona) {
+    EXPECT_TRUE(shouldTrustReplaySkin(true, false));
+    EXPECT_FALSE(shouldTrustReplaySkin(true, true));
+    EXPECT_FALSE(shouldTrustReplaySkin(false, false));
+    EXPECT_FALSE(shouldTrustReplaySkin(false, true));
+}
+
+TEST(ReplayPacketPolicyTest, RepairsOnlyMissingPlaceholderOrExactActorFallbackNametags) {
+    using Action = ReplayNametagRepairAction;
+    EXPECT_EQ(planReplayNametagRepair("Captain", "Alex", 42), Action::KeepLive);
+    EXPECT_EQ(planReplayNametagRepair("Player 43", "Alex", 42), Action::KeepLive);
+    EXPECT_EQ(planReplayNametagRepair("Player 42", "", 42), Action::KeepLive);
+    EXPECT_EQ(planReplayNametagRepair("Player 42", "Player 42", 42), Action::KeepLive);
+    EXPECT_EQ(planReplayNametagRepair("Player 42", "Alex", 42), Action::ReplaceFallbackWithValidName);
+    EXPECT_EQ(planReplayNametagRepair("", "Alex", 42), Action::ApplyResolvedName);
+    EXPECT_EQ(
+        planReplayNametagRepair("__playback_00000000-0000-0000-0000-000000000042", "Alex", 42),
+        Action::ApplyResolvedName
+    );
+}
+
 TEST(ReplayPacketPolicyTest, ClassifiesTransientLevelEventIdBoundaries) {
     // Transient sound/particle/FX ranges.
     EXPECT_FALSE(isTransientLevelEventId(std::numeric_limits<int32_t>::min()));
