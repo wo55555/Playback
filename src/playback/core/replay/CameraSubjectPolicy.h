@@ -1,14 +1,30 @@
 #pragma once
 
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayTypes.h"
 
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace playback::core::replay {
 
 enum class CameraSubjectKind : std::uint8_t { None, Recorder, RemotePlayer, NonPlayer };
+
+[[nodiscard]] inline bool isCameraSubjectEyeHeightValid(float eye) noexcept {
+    return std::isfinite(eye) && eye > 0.05f && eye < 64.f;
+}
+
+[[nodiscard]] inline float resolveCameraSubjectEyeHeight(float eye, float height) noexcept {
+    if (isCameraSubjectEyeHeightValid(eye)) return eye;
+    return std::isfinite(height) && height > 0.f ? height * 0.85f : 0.f;
+}
+
+[[nodiscard]] inline std::optional<std::int64_t>
+resolveCameraSubjectKey(std::string_view key, std::optional<std::int64_t> recorderId) noexcept {
+    return key.empty() ? recorderId : parseEntityChoice(key);
+}
 
 [[nodiscard]] constexpr CameraSubjectKind
 classifyCameraSubject(std::optional<std::int64_t> id, bool knownPlayer) noexcept {
@@ -27,6 +43,21 @@ template <class Live, class Pose>
     return !live.valid || !live.hasPosition
         || (std::fabs(live.x - eye.x) <= 0.05f && std::fabs(live.y - eye.y) <= 0.05f
             && std::fabs(live.z - eye.z) <= 0.05f);
+}
+
+enum class ReplayCameraReadSource : std::uint8_t { Renderer, Client, Unavailable };
+
+[[nodiscard]] constexpr ReplayCameraReadSource resolveReplayCameraReadSource(bool renderer, bool client) noexcept {
+    if (renderer) return ReplayCameraReadSource::Renderer;
+    return client ? ReplayCameraReadSource::Client : ReplayCameraReadSource::Unavailable;
+}
+
+[[nodiscard]] constexpr float resolveReplayCameraFov(std::optional<float> rendered, float fallback) noexcept {
+    return rendered.value_or(fallback);
+}
+
+[[nodiscard]] constexpr bool shouldCaptureReplaySleepingView(bool sleeping, bool foreign) noexcept {
+    return sleeping && !foreign;
 }
 
 [[nodiscard]] constexpr int

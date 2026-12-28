@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <type_traits>
 
 #include "testing/test_framework.h"
@@ -606,6 +607,32 @@ TEST(ActorPoseWritePlanTest, WalkAnimPlanHandlesValidPosePausedAndUnpausedStates
     EXPECT_FLOAT_EQ(pausedW.mWalkAnimSpeedO, 0.625f);
     EXPECT_FLOAT_EQ(pausedW.mWalkAnimSpeed, origW.mWalkAnimSpeed);
     EXPECT_FLOAT_EQ(pausedW.mWalkAnimPos, origW.mWalkAnimPos);
+}
+
+TEST(ActorPoseWritePlanTest, CaptureInterpolationRequiresNoPassengerAndPositivePerFieldSteps) {
+    auto const missing = planReplayCaptureInterp(false, false, 1, 1, 1);
+    EXPECT_FALSE(missing.position);
+    EXPECT_FALSE(missing.rotation);
+    EXPECT_FALSE(missing.headYaw);
+
+    auto const passenger = planReplayCaptureInterp(true, true, 1, 1, 1);
+    EXPECT_FALSE(passenger.position);
+    EXPECT_FALSE(passenger.rotation);
+    EXPECT_FALSE(passenger.headYaw);
+
+    for (int pos : {-1, 0, 1}) {
+        for (int rot : {-1, 0, 1}) {
+            for (int head : {-1, 0, 1}) {
+                SCOPED_TRACE(
+                    "pos=" + std::to_string(pos) + " rot=" + std::to_string(rot) + " head=" + std::to_string(head)
+                );
+                auto const plan = planReplayCaptureInterp(true, false, pos, rot, head);
+                EXPECT_EQ(plan.position, pos == 1);
+                EXPECT_EQ(plan.rotation, rot == 1);
+                EXPECT_EQ(plan.headYaw, head == 1);
+            }
+        }
+    }
 }
 
 TEST(ActorPoseWritePlanTest, ScopedRestoreRecoversOriginalStructsByteExact) {

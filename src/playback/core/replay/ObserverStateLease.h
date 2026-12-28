@@ -111,6 +111,68 @@ enum class RestoreRetryAction { Complete, Retry, KeepLeaseAfterExhaustion };
     return attempts < maxAttempts ? RestoreRetryAction::Retry : RestoreRetryAction::KeepLeaseAfterExhaustion;
 }
 
+struct ObserverDimensionPlan {
+    bool rebindGuard{};
+    bool discardPlayer{};
+    bool retainSessionBaselines{};
+};
+
+[[nodiscard]] constexpr ObserverDimensionPlan evaluateObserverDimension(
+    bool sameLiveSession, bool dimensionChanged, bool leaseActive, bool dimensionOnly, bool pending, bool closing
+) noexcept {
+    bool const changed = sameLiveSession && dimensionChanged;
+    return {changed, changed && leaseActive, changed && dimensionOnly && !pending && !closing};
+}
+
+inline constexpr unsigned kObserverRestoreBudget = 3;
+
+struct ObserverRestorePlan {
+    unsigned attempts{};
+    bool     defer{};
+    bool     keepLease{};
+    bool     markExhausted{};
+    bool     keepGuard{};
+};
+
+[[nodiscard]] constexpr ObserverRestorePlan evaluateObserverRestore(
+    unsigned attempts, bool pending, bool live, bool closing, bool lease, bool player
+) noexcept {
+    if (pending) ++attempts;
+    auto const retry = evaluateRestoreRetry(attempts, kObserverRestoreBudget, !pending);
+    if (retry == RestoreRetryAction::Retry && live && !closing) return {.attempts = attempts, .defer = true};
+    bool const keepLease = live && lease;
+    return {
+        .attempts      = attempts,
+        .keepLease     = keepLease,
+        .markExhausted = keepLease && retry == RestoreRetryAction::KeepLeaseAfterExhaustion,
+        .keepGuard     = keepLease && player,
+    };
+}
+
+enum class ObserverEquipmentAction : std::uint8_t { Keep, Apply, Restore };
+
+[[nodiscard]] constexpr ObserverEquipmentAction evaluateObserverArmor(
+    bool hasPayload, bool changed, bool hasNativeInventory, bool hasOwnPayload, bool hasBaseline
+) noexcept {
+    if (!hasPayload) return ObserverEquipmentAction::Restore;
+    if (changed && (!hasNativeInventory || hasOwnPayload || hasBaseline)) return ObserverEquipmentAction::Apply;
+    return ObserverEquipmentAction::Keep;
+}
+
+[[nodiscard]] constexpr ObserverEquipmentAction evaluateObserverAttributes(bool hasRewritten, bool changed) noexcept {
+    if (!hasRewritten) return ObserverEquipmentAction::Restore;
+    return changed ? ObserverEquipmentAction::Apply : ObserverEquipmentAction::Keep;
+}
+
+[[nodiscard]] constexpr bool shouldResetObserverAttributes(std::uint64_t previous, std::uint64_t next) noexcept {
+    return previous != 0 && previous != next;
+}
+
+[[nodiscard]] constexpr ObserverEquipmentAction evaluateObserverOffhand(bool hasTarget, bool hasBaseline) noexcept {
+    if (!hasBaseline) return ObserverEquipmentAction::Keep;
+    return hasTarget ? ObserverEquipmentAction::Apply : ObserverEquipmentAction::Restore;
+}
+
 enum class ObserverHudAttributeWriteMode : std::uint8_t { LiveMirror, RestoreBaseline };
 
 [[nodiscard]] constexpr float clampObserverHudAttributeValue(
@@ -142,6 +204,24 @@ inline constexpr std::array<ObserverHudStep, 7> kObserverHudRestoreOrder{
     ObserverHudStep::Skin,
 };
 
+enum class ObserverPresentationRestoreStep : std::uint8_t {
+    Preview, Camera, World, Undo, Perspective, Hud, Subject, Visibility, Environment, Presentation, Baseline,
+};
+
+inline constexpr std::array<ObserverPresentationRestoreStep, 11> kObserverPresentationRestoreOrder{
+    ObserverPresentationRestoreStep::Preview,
+    ObserverPresentationRestoreStep::Camera,
+    ObserverPresentationRestoreStep::World,
+    ObserverPresentationRestoreStep::Undo,
+    ObserverPresentationRestoreStep::Perspective,
+    ObserverPresentationRestoreStep::Hud,
+    ObserverPresentationRestoreStep::Subject,
+    ObserverPresentationRestoreStep::Visibility,
+    ObserverPresentationRestoreStep::Environment,
+    ObserverPresentationRestoreStep::Presentation,
+    ObserverPresentationRestoreStep::Baseline,
+};
+
 struct ObserverMirrorReuseInput {
     bool ownerMatches{};
     bool subjectMatches{};
@@ -157,6 +237,16 @@ evaluateObserverMirrorReuse(ObserverMirrorReuseInput const& in) noexcept {
     if (in.ownerMatches && in.subjectMatches && in.recorderMatches && in.skinFlagMatches && in.hudFlagMatches)
         return ObserverMirrorReuseAction::ReuseAndDiff;
     return ObserverMirrorReuseAction::FullRestoreThenApply;
+}
+
+enum class ObserverPreApplyAction : std::uint8_t { ResetHudMode, RestoreOverrides, RestoreWorld };
+
+[[nodiscard]] constexpr ObserverPreApplyAction evaluateObserverPreApply(
+    bool restoreBeforeApply, ObserverMirrorReuseAction reuse
+) noexcept {
+    if (!restoreBeforeApply) return ObserverPreApplyAction::ResetHudMode;
+    return reuse == ObserverMirrorReuseAction::ReuseAndDiff ? ObserverPreApplyAction::RestoreOverrides
+                                                           : ObserverPreApplyAction::RestoreWorld;
 }
 
 struct ObserverBaselineDiscardInput {
@@ -233,6 +323,52 @@ struct PresentationTransitionPlan {
         .cancelServerObserverOnCommit = in.nativeFreeMode && in.restoreAndCancel,
         .rollbackReplaysPrevious      = in.hasPreviousMirror,
     };
+}
+
+[[nodiscard]] constexpr bool shouldReplayObserverRollback(
+    PresentationTransitionPlan const& plan, bool hasPrevious, bool ownerMatches, bool replayingPrevious
+) noexcept {
+    return plan.rollbackReplaysPrevious && hasPrevious && ownerMatches && !replayingPrevious;
+}
+
+[[nodiscard]] constexpr bool shouldCommitObserverCancel(
+    PresentationTransitionPlan const& plan, bool replayingPrevious
+) noexcept {
+    return plan.cancelServerObserverOnCommit && !replayingPrevious;
+}
+
+struct ObserverVisualPlan {
+    bool hideSubject{};
+    bool hideHud{};
+    bool driveHud{};
+};
+
+[[nodiscard]] constexpr ObserverVisualPlan evaluateObserverVisuals(
+    bool requestedHide,
+    bool thirdPerson,
+    bool requestedHudHide,
+    bool baselineHud,
+    bool followingPlayer,
+    bool wholeHudHidden
+) noexcept {
+    return {
+        requestedHide && !thirdPerson,
+        requestedHudHide || baselineHud,
+        followingPlayer && !thirdPerson && !wholeHudHidden,
+    };
+}
+
+struct ObserverWorldClockPlan {
+    bool         publish{};
+    std::int32_t time{};
+    bool         running{};
+    float        partial{};
+};
+
+[[nodiscard]] constexpr ObserverWorldClockPlan evaluateObserverWorldClock(
+    bool active, std::optional<std::int32_t> time, std::int32_t baseline, bool stopped, std::optional<float> partial
+) noexcept {
+    return {active, time.value_or(baseline), !stopped, partial.value_or(0.f)};
 }
 
 } // namespace playback::core::replay

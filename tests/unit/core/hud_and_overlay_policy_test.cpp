@@ -1,3 +1,4 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
@@ -7,6 +8,8 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <unordered_set>
 
 #include "testing/test_framework.h"
@@ -129,6 +132,57 @@ TEST(HudAndOverlayPolicyTest, AirUpdatesIgnoreUnrelatedItemsAndRejectDamagedTail
         wire.pop_back();
         EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
     }
+}
+
+TEST(HudAndOverlayPolicyTest, CameraEyeHeightStrictBounds) {
+    using core::replay::isCameraSubjectEyeHeightValid;
+    using core::replay::resolveCameraSubjectEyeHeight;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+
+    for (float eye : {nan, inf, -inf, 0.05f, 64.f}) {
+        EXPECT_FALSE(isCameraSubjectEyeHeightValid(eye));
+        EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(eye, 2.f), 1.7f);
+    }
+    EXPECT_TRUE(isCameraSubjectEyeHeightValid(0.051f));
+    EXPECT_TRUE(isCameraSubjectEyeHeightValid(63.99f));
+    EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(1.62f, 2.f), 1.62f);
+    for (float height : {nan, inf, -1.f, 0.f}) {
+        EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(0.f, height), 0.f);
+    }
+}
+
+TEST(HudAndOverlayPolicyTest, CameraSubjectKeyResolution) {
+    using core::replay::resolveCameraSubjectKey;
+    EXPECT_EQ(resolveCameraSubjectKey("", 42), 42);
+    EXPECT_FALSE(resolveCameraSubjectKey("", std::nullopt));
+    EXPECT_EQ(resolveCameraSubjectKey("entity:17", std::nullopt), 17);
+    EXPECT_EQ(resolveCameraSubjectKey("entity:-7", 42), -7);
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:9223372036854775808", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:17x", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("550e8400-e29b-41d4-a716-446655440000", 42));
+}
+
+TEST(HudAndOverlayPolicyTest, CameraReadPriorityFovAndSleep) {
+    using core::camera::kDefaultCameraFov;
+    using core::replay::ReplayCameraReadSource;
+    using core::replay::resolveReplayCameraFov;
+    using core::replay::resolveReplayCameraReadSource;
+    using core::replay::shouldCaptureReplaySleepingView;
+    EXPECT_EQ(resolveReplayCameraReadSource(true, true), ReplayCameraReadSource::Renderer);
+    EXPECT_EQ(resolveReplayCameraReadSource(true, false), ReplayCameraReadSource::Renderer);
+    EXPECT_EQ(resolveReplayCameraReadSource(false, true), ReplayCameraReadSource::Client);
+    EXPECT_EQ(resolveReplayCameraReadSource(false, false), ReplayCameraReadSource::Unavailable);
+
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(85.f, kDefaultCameraFov), 85.f);
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(0.f, kDefaultCameraFov), 0.f);
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(std::nullopt, 78.f), 78.f);
+
+    EXPECT_TRUE(shouldCaptureReplaySleepingView(true, false));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(true, true));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(false, false));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(false, true));
 }
 
 TEST(HudAndOverlayPolicyTest, TargetViewOverridesPerspectiveAndRestoresUncontrolledBaseline) {

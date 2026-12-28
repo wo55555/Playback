@@ -3,9 +3,10 @@
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 
-#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 #include "testing/test_framework.h"
 
@@ -191,14 +192,163 @@ TEST(ObserverPresentationContractTest, MirrorReuseActionAndBaselineDiscardMatrix
 
 TEST(ObserverPresentationContractTest, HudApplyAndRestoreOrderContract) {
     using Step = ObserverHudStep;
-    constexpr Step steps[]{
+    constexpr std::array apply{
         Step::Mode, Step::Skin, Step::Offhand, Step::Air, Step::HotbarAndSelection, Step::Armor, Step::Attributes,
     };
-    for (auto const& order : {kObserverHudApplyOrder, kObserverHudRestoreOrder}) {
-        ASSERT_EQ(order.size(), 7u);
-        EXPECT_EQ(order.front(), Step::Mode);
-        for (auto step : steps) EXPECT_EQ(std::count(order.begin(), order.end(), step), 1);
+    constexpr std::array restore{
+        Step::Mode, Step::Air, Step::HotbarAndSelection, Step::Offhand, Step::Armor, Step::Attributes, Step::Skin,
+    };
+    EXPECT_EQ(kObserverHudApplyOrder, apply);
+    EXPECT_EQ(kObserverHudRestoreOrder, restore);
+}
+
+TEST(ObserverPresentationContractTest, EquipmentOverrideAndSubjectReset) {
+    using Action = ObserverEquipmentAction;
+    EXPECT_EQ(evaluateObserverArmor(false, true, false, true, true), Action::Restore);
+    EXPECT_EQ(evaluateObserverArmor(true, false, false, true, true), Action::Keep);
+    EXPECT_EQ(evaluateObserverArmor(true, true, true, false, false), Action::Keep);
+    EXPECT_EQ(evaluateObserverArmor(true, true, false, false, false), Action::Apply);
+    EXPECT_EQ(evaluateObserverArmor(true, true, true, true, false), Action::Apply);
+    EXPECT_EQ(evaluateObserverArmor(true, true, true, false, true), Action::Apply);
+
+    EXPECT_EQ(evaluateObserverAttributes(false, true), Action::Restore);
+    EXPECT_EQ(evaluateObserverAttributes(true, false), Action::Keep);
+    EXPECT_EQ(evaluateObserverAttributes(true, true), Action::Apply);
+    EXPECT_FALSE(shouldResetObserverAttributes(0, 42));
+    EXPECT_FALSE(shouldResetObserverAttributes(42, 42));
+    EXPECT_TRUE(shouldResetObserverAttributes(42, 43));
+    EXPECT_TRUE(shouldResetObserverAttributes(42, 0));
+
+    EXPECT_EQ(evaluateObserverOffhand(false, false), Action::Keep);
+    EXPECT_EQ(evaluateObserverOffhand(true, false), Action::Keep);
+    EXPECT_EQ(evaluateObserverOffhand(true, true), Action::Apply);
+    EXPECT_EQ(evaluateObserverOffhand(false, true), Action::Restore);
+}
+
+TEST(ObserverPresentationContractTest, DimensionRetentionAndRestoreBudget) {
+    auto const changed = evaluateObserverDimension(true, true, true, true, false, false);
+    EXPECT_TRUE(changed.rebindGuard);
+    EXPECT_TRUE(changed.discardPlayer);
+    EXPECT_TRUE(changed.retainSessionBaselines);
+    auto const unleased = evaluateObserverDimension(true, true, false, true, false, false);
+    EXPECT_TRUE(unleased.rebindGuard);
+    EXPECT_FALSE(unleased.discardPlayer);
+    EXPECT_TRUE(unleased.retainSessionBaselines);
+    for (auto const& stable : {
+             evaluateObserverDimension(false, true, true, true, false, false),
+             evaluateObserverDimension(true, false, true, true, false, false),
+         }) {
+        EXPECT_FALSE(stable.rebindGuard);
+        EXPECT_FALSE(stable.discardPlayer);
+        EXPECT_FALSE(stable.retainSessionBaselines);
     }
+    EXPECT_FALSE(evaluateObserverDimension(true, true, true, false, false, false).retainSessionBaselines);
+    EXPECT_FALSE(evaluateObserverDimension(true, true, true, true, true, false).retainSessionBaselines);
+    EXPECT_FALSE(evaluateObserverDimension(true, true, true, true, false, true).retainSessionBaselines);
+
+    EXPECT_EQ(kObserverRestoreBudget, 3u);
+    auto const first = evaluateObserverRestore(0, true, true, false, true, true);
+    EXPECT_EQ(first.attempts, 1u);
+    EXPECT_TRUE(first.defer);
+    EXPECT_FALSE(first.keepLease);
+    EXPECT_FALSE(first.markExhausted);
+    EXPECT_FALSE(first.keepGuard);
+    auto const second = evaluateObserverRestore(first.attempts, true, true, false, true, true);
+    EXPECT_EQ(second.attempts, 2u);
+    EXPECT_TRUE(second.defer);
+    auto const exhausted = evaluateObserverRestore(second.attempts, true, true, false, true, true);
+    EXPECT_EQ(exhausted.attempts, 3u);
+    EXPECT_FALSE(exhausted.defer);
+    EXPECT_TRUE(exhausted.keepLease);
+    EXPECT_TRUE(exhausted.markExhausted);
+    EXPECT_TRUE(exhausted.keepGuard);
+
+    auto const closing = evaluateObserverRestore(0, true, true, true, true, true);
+    EXPECT_EQ(closing.attempts, 1u);
+    EXPECT_FALSE(closing.defer);
+    EXPECT_TRUE(closing.keepLease);
+    EXPECT_FALSE(closing.markExhausted);
+    EXPECT_TRUE(closing.keepGuard);
+    auto const complete = evaluateObserverRestore(2, false, true, false, true, false);
+    EXPECT_EQ(complete.attempts, 2u);
+    EXPECT_FALSE(complete.defer);
+    EXPECT_TRUE(complete.keepLease);
+    EXPECT_FALSE(complete.markExhausted);
+    EXPECT_FALSE(complete.keepGuard);
+    for (auto const& released : {
+             evaluateObserverRestore(0, true, false, false, true, true),
+             evaluateObserverRestore(2, true, true, false, false, true),
+         }) {
+        EXPECT_FALSE(released.defer);
+        EXPECT_FALSE(released.keepLease);
+        EXPECT_FALSE(released.markExhausted);
+        EXPECT_FALSE(released.keepGuard);
+    }
+}
+
+TEST(ObserverPresentationContractTest, PartialRestoreAndRollbackOnce) {
+    using Reuse  = ObserverMirrorReuseAction;
+    using Action = ObserverPreApplyAction;
+    EXPECT_EQ(evaluateObserverPreApply(false, Reuse::ReuseAndDiff), Action::ResetHudMode);
+    EXPECT_EQ(evaluateObserverPreApply(false, Reuse::FullRestoreThenApply), Action::ResetHudMode);
+    EXPECT_EQ(evaluateObserverPreApply(true, Reuse::ReuseAndDiff), Action::RestoreOverrides);
+    EXPECT_EQ(evaluateObserverPreApply(true, Reuse::FullRestoreThenApply), Action::RestoreWorld);
+
+    using Step = ObserverPresentationRestoreStep;
+    constexpr std::array restore{
+        Step::Preview, Step::Camera, Step::World, Step::Undo, Step::Perspective, Step::Hud,
+        Step::Subject, Step::Visibility, Step::Environment, Step::Presentation, Step::Baseline,
+    };
+    EXPECT_EQ(kObserverPresentationRestoreOrder, restore);
+
+    auto const plan = evaluatePresentationTransition({
+        .restoreAndCancel  = true,
+        .nativeFreeMode    = true,
+        .hasActiveBaseline = true,
+        .hasPreviousMirror = true,
+    });
+    EXPECT_TRUE(shouldReplayObserverRollback(plan, true, true, false));
+    EXPECT_FALSE(shouldReplayObserverRollback(plan, false, true, false));
+    EXPECT_FALSE(shouldReplayObserverRollback(plan, true, false, false));
+    EXPECT_FALSE(shouldReplayObserverRollback(plan, true, true, true));
+    EXPECT_FALSE(shouldReplayObserverRollback({}, true, true, false));
+    EXPECT_TRUE(shouldCommitObserverCancel(plan, false));
+    EXPECT_FALSE(shouldCommitObserverCancel(plan, true));
+    EXPECT_FALSE(shouldCommitObserverCancel({}, false));
+}
+
+TEST(ObserverPresentationContractTest, ObserverVisualAndClockMatrix) {
+    auto const firstPerson = evaluateObserverVisuals(true, false, false, false, true, false);
+    EXPECT_TRUE(firstPerson.hideSubject);
+    EXPECT_FALSE(firstPerson.hideHud);
+    EXPECT_TRUE(firstPerson.driveHud);
+    auto const thirdPerson = evaluateObserverVisuals(true, true, true, false, true, false);
+    EXPECT_FALSE(thirdPerson.hideSubject);
+    EXPECT_TRUE(thirdPerson.hideHud);
+    EXPECT_FALSE(thirdPerson.driveHud);
+    auto const baseline = evaluateObserverVisuals(false, false, false, true, true, true);
+    EXPECT_FALSE(baseline.hideSubject);
+    EXPECT_TRUE(baseline.hideHud);
+    EXPECT_FALSE(baseline.driveHud);
+    EXPECT_FALSE(evaluateObserverVisuals(true, false, false, false, false, false).driveHud);
+    EXPECT_TRUE(evaluateObserverVisuals(false, false, true, false, true, false).driveHud);
+    EXPECT_FALSE(evaluateObserverVisuals(false, false, false, false, true, true).driveHud);
+
+    auto const fallback = evaluateObserverWorldClock(true, std::nullopt, 6000, false, std::nullopt);
+    EXPECT_TRUE(fallback.publish);
+    EXPECT_EQ(fallback.time, 6000);
+    EXPECT_TRUE(fallback.running);
+    EXPECT_FLOAT_EQ(fallback.partial, 0.f);
+    auto const paused = evaluateObserverWorldClock(true, 0, 6000, true, 0.25f);
+    EXPECT_TRUE(paused.publish);
+    EXPECT_EQ(paused.time, 0);
+    EXPECT_FALSE(paused.running);
+    EXPECT_FLOAT_EQ(paused.partial, 0.25f);
+    auto const inactive = evaluateObserverWorldClock(false, 12000, 6000, false, 0.5f);
+    EXPECT_FALSE(inactive.publish);
+    EXPECT_EQ(inactive.time, 12000);
+    EXPECT_TRUE(inactive.running);
+    EXPECT_FLOAT_EQ(inactive.partial, 0.5f);
 }
 
 TEST(ObserverPresentationContractTest, PresentationEmptyTargetIncludesHandPassAndEnvFields) {

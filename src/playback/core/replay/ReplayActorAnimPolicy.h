@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace playback::core::replay {
 
@@ -71,6 +72,114 @@ inline WalkIdleResult decayIdleWalkAnimation(WalkAnimTracker& state, int tick) n
         return WalkIdleResult::Settled;
     }
     return WalkIdleResult::Advanced;
+}
+
+struct ReplayTrackState {
+    WalkAnimTracker walk{};
+    bool            walking{}, moved{}, recordedPlayer{}, grounded{};
+};
+
+enum class ReplayTrackAction : std::uint8_t { Keep, Replace, Drop };
+
+[[nodiscard]] constexpr ReplayTrackAction planReplayTrack(bool resolved, bool sameIdentity, bool applyingMove) noexcept {
+    if (!resolved) return ReplayTrackAction::Drop;
+    if (sameIdentity) return ReplayTrackAction::Keep;
+    return applyingMove ? ReplayTrackAction::Replace : ReplayTrackAction::Drop;
+}
+
+struct ReplayMoveDecision {
+    bool firstMove{}, stepGlide{};
+};
+
+[[nodiscard]] inline ReplayMoveDecision
+beginReplayMove(ReplayTrackState& state, bool samplePlayer, bool livePlayer, bool grounded) noexcept {
+    state.grounded       = grounded;
+    state.recordedPlayer = samplePlayer && livePlayer;
+    bool const first     = !std::exchange(state.moved, true);
+    return {first, shouldStepReplayGlide(state.recordedPlayer, !first, false)};
+}
+
+struct ReplayWalkUpdate {
+    float                previousSpeed{}, previousPos{};
+    std::optional<float> distance{};
+    bool                 publish{};
+};
+
+[[nodiscard]] inline ReplayWalkUpdate stepReplayMoveWalk(
+    ReplayTrackState& state,
+    float             dx,
+    float             dz,
+    bool              hasPrev,
+    bool              riding,
+    int               committed
+) noexcept {
+    ReplayWalkUpdate update{state.walk.speedNew, state.walk.pos};
+    if (hasPrev && !riding) update.distance = std::hypot(dx, dz);
+    stepWalkAnimation(state.walk, hasPrev ? dx : 0.0f, hasPrev ? dz : 0.0f, riding, committed);
+    state.walking  = true;
+    update.publish = true;
+    return update;
+}
+
+struct ReplayTrackFinish {
+    ReplayWalkUpdate walk{};
+    bool             stepGlide{}, runItemUse{}, capturePosture{};
+};
+
+[[nodiscard]] inline ReplayTrackFinish finishReplayTrack(
+    ReplayTrackState&             state,
+    ReplayAnimSyncDecision const& sync,
+    int                           tick,
+    bool                          bulk,
+    bool                          livePlayer,
+    bool                          subject,
+    bool                          allowSubjectSync,
+    bool                          followPlayer
+) noexcept {
+    ReplayTrackFinish finish{};
+    bool const recorded = livePlayer && (state.recordedPlayer || (allowSubjectSync && subject));
+    finish.runItemUse   = recorded && sync.runItemUse;
+    if (!sync.beginTick) return finish;
+
+    // The final tick is only known at commit, after any coalesced movement samples.
+    bool const moved = std::exchange(state.moved, false);
+    if (moved) state.walk.lastTick = tick;
+    if (state.walking && sync.advanceIdle) {
+        auto const previous = state.walk;
+        auto const result   = decayIdleWalkAnimation(state.walk, tick);
+        if (result != WalkIdleResult::Skipped) {
+            finish.walk   = {previous.speedNew, previous.pos, std::nullopt, true};
+            state.walking = result != WalkIdleResult::Settled;
+        }
+    }
+    finish.stepGlide      = shouldStepReplayGlide(recorded, moved, bulk);
+    finish.capturePosture = recorded && followPlayer && subject;
+    return finish;
+}
+
+[[nodiscard]] constexpr bool
+needsReplaySubjectUse(bool ready, bool runItemUse, bool synced, std::optional<std::int64_t> subject) noexcept {
+    return ready && runItemUse && !synced && subject.has_value() && *subject != 0 && *subject != -1;
+}
+
+struct ReplayAnimCommit {
+    bool captureFollower{}, snapFollower{}, commit{};
+};
+
+[[nodiscard]] constexpr ReplayAnimCommit planReplayAnimCommit(
+    bool beginTick,
+    bool hasSubject,
+    bool player,
+    bool recorder,
+    bool bulk,
+    int  tick,
+    int  committed
+) noexcept {
+    return {
+        beginTick && hasSubject && player && !recorder,
+        bulk || committed < 0 || (static_cast<std::int64_t>(tick) - committed) != 1,
+        beginTick,
+    };
 }
 
 inline constexpr int kMinGlidingSeekTicks = 10;

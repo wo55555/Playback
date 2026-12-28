@@ -20,6 +20,21 @@ struct ActorPoseSnapshot {
     float                headYaw{}, bodyYaw{};
 };
 
+struct ReplayCaptureInterp {
+    bool position{}, rotation{}, headYaw{};
+};
+
+[[nodiscard]] constexpr ReplayCaptureInterp planReplayCaptureInterp(
+    bool hasInterpolator,
+    bool hasPassenger,
+    int  posSteps,
+    int  rotSteps,
+    int  headSteps
+) noexcept {
+    bool const enabled = hasInterpolator && !hasPassenger;
+    return {enabled && posSteps > 0, enabled && rotSteps > 0, enabled && headSteps > 0};
+}
+
 struct InterpWrite {
     bool                 writePos{};
     bool                 clearPosSteps{};

@@ -266,8 +266,8 @@
       "windows_binding": {
         "file": "src/playback/platform/windows/drivers/WorldActorDriver.cpp",
         "tokens": [
-          "stepWalkAnimation",
-          "decayIdleWalkAnimation",
+          "stepReplayMoveWalk",
+          "finishReplayTrack",
           "queueReplayEntityWalkAnimation",
           "removeReplayEntityWalkAnimation"
         ]
@@ -275,8 +275,8 @@
       "android_binding": {
         "file": "src/playback/platform/android/drivers/WorldActorDriver.cpp",
         "tokens": [
-          "stepWalkAnimation",
-          "decayIdleWalkAnimation",
+          "stepReplayMoveWalk",
+          "finishReplayTrack",
           "queueWalkAnimation",
           "removeWalkAnimation"
         ]

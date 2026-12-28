@@ -1,14 +1,101 @@
 #pragma once
 
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplaySampleTime.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
+#include <type_traits>
 
 namespace playback::core::replay {
 
 inline constexpr float HandMaxHeightStep = 0.4f;
 inline constexpr float HandSwapHeight    = 0.1f;
 inline constexpr int   HandOffhandSlot   = 0;
+
+enum class ReplayHandSlotSource : std::uint8_t { Recorded, Local, Remote };
+
+[[nodiscard]] constexpr ReplayHandSlotSource resolveReplayHandSlotSource(bool recorder, bool recorded) noexcept {
+    if (recorded) return ReplayHandSlotSource::Recorded;
+    return recorder ? ReplayHandSlotSource::Local : ReplayHandSlotSource::Remote;
+}
+
+enum class ReplayHandItemSource : std::uint8_t { LocalInventory, ObservedEquipment, RemoteInventory };
+
+[[nodiscard]] constexpr ReplayHandItemSource resolveReplayHandItemSource(bool recorder, bool observed) noexcept {
+    if (recorder) return ReplayHandItemSource::LocalInventory;
+    return observed ? ReplayHandItemSource::ObservedEquipment : ReplayHandItemSource::RemoteInventory;
+}
+
+enum class ReplayHandPacketSource : std::uint8_t { Missing, Primary, OffhandCache };
+
+[[nodiscard]] constexpr ReplayHandPacketSource
+resolveReplayHandPacketSource(bool offhand, bool primaryMatches, bool cachedMatches) noexcept {
+    if (primaryMatches) return ReplayHandPacketSource::Primary;
+    return offhand && cachedMatches ? ReplayHandPacketSource::OffhandCache : ReplayHandPacketSource::Missing;
+}
+
+struct ReplayHotbarPlan {
+    bool selectionOnly{};
+    bool cacheHeld{};
+    int  selected{};
+};
+
+[[nodiscard]] constexpr ReplayHotbarPlan
+evaluateReplayHotbar(bool recorder, std::optional<int> recorded, int remoteSelected) noexcept {
+    int const raw = recorded.value_or(remoteSelected);
+    return {
+        .selectionOnly = recorder,
+        .cacheHeld     = !recorder && isValidHotbarSlot(raw),
+        .selected      = std::clamp(raw, 0, kHotbarSlotCount - 1),
+    };
+}
+
+enum class ReplayHotbarItemSource : std::uint8_t { RemoteInventory, EquipmentCache, HeldItem };
+
+[[nodiscard]] constexpr ReplayHotbarItemSource
+resolveReplayHotbarItemSource(bool selected, bool remoteEmpty, bool cached) noexcept {
+    if (selected) return ReplayHotbarItemSource::HeldItem;
+    return remoteEmpty && cached ? ReplayHotbarItemSource::EquipmentCache : ReplayHotbarItemSource::RemoteInventory;
+}
+
+struct ReplayHandTickPlan {
+    bool         snap{};
+    std::int64_t tick{};
+    std::int64_t steps{};
+    float        partial{};
+};
+
+[[nodiscard]] constexpr ReplayHandTickPlan evaluateReplayHandTicks(
+    std::int64_t     previous,
+    ReplaySampleTime time,
+    bool             changed,
+    std::int64_t     maxCatchUp
+) noexcept {
+    constexpr ReplayHandTickPlan invalid{true, -1, 0, 1.0f};
+    std::int64_t                 tick{};
+    float                        partial{};
+    if (std::is_constant_evaluated()) {
+        // ReplaySampleTime and std::nextafter are not constexpr in C++20.
+        if (time.numerator < 0 || time.denominator <= 0) return invalid;
+        auto const remainder = time.numerator % time.denominator;
+        tick                 = time.numerator / time.denominator + (remainder != 0);
+        constexpr float belowOne = 1.0f - std::numeric_limits<float>::epsilon() / 2.0f;
+        auto const fraction = static_cast<float>(static_cast<long double>(remainder) / time.denominator);
+        partial             = remainder == 0 ? 1.0f : std::min(fraction, belowOne);
+    } else {
+        if (!time.isValid()) return invalid;
+        tick    = time.requiredAppliedTick();
+        partial = time.partialTick();
+    }
+    if (previous < 0 || changed || tick < previous) return {true, tick, 0, partial};
+    auto const delta = tick - previous;
+    bool const snap  = delta > maxCatchUp;
+    return {snap, tick, snap ? 0 : delta, partial};
+}
 
 struct HandPassSelectionInput {
     bool         subjectSleeping{};

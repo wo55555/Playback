@@ -1,5 +1,6 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 
 namespace playback::platform::android::mc {
@@ -13,6 +14,15 @@ constexpr int kInventoryContainer = core::replay::kSnapshotInventoryContainerOrd
 constexpr int kArmorContainer     = core::replay::kSnapshotInventoryContainerOrder[1];
 constexpr int kOffhandContainer   = core::replay::kSnapshotInventoryContainerOrder[2];
 static_assert(core::replay::kHotbarSlotCount <= core::replay::kInventorySlotCount);
+
+using core::replay::ReplayHudStage;
+constexpr auto kHudOrder = core::replay::replayHudOrder(core::replay::ReplayHudPath::ObservedAndLive);
+// Only the observed prefix runs under the observation lock.
+constexpr auto kObservedHud = kHudOrder.first<2>();
+constexpr auto kLiveHud     = kHudOrder.subspan<kObservedHud.size()>();
+static_assert(
+    kObservedHud[0] == ReplayHudStage::ObservedInventory && kObservedHud[1] == ReplayHudStage::ObservedEquipment
+);
 
 bool captureLocalMainHand(
     Context&,
@@ -40,8 +50,11 @@ class AndroidWorldActorDriver final : public game::IActorAccessCap {
     struct Track {
         uint64_t runtimeId{}, registry{};
         uint32_t entity{};
-        bool recordedPlayer{}, grounded{}, moved{}, walking{};
-        core::replay::WalkAnimTracker walk{};
+        core::replay::ReplayTrackState state{};
+
+        bool matches(uint64_t rid, ProbeResult const& key) const noexcept {
+            return runtimeId == rid && registry == key.registry && entity == key.entityId;
+        }
     };
     std::unordered_map<int64_t, Track> mTracks;
     bool syncAnimations(Runtime&, WorldGuard, std::optional<bool> bulk, bool hold);
@@ -319,24 +332,27 @@ Result<std::vector<Packet>> AndroidWorldActorDriver::readInventoryAndHud(WorldGu
             if (c.observed.session == g.sessionId) {
                 bool const isLocal = local.worldSessionId == g.sessionId && local.uniqueId == key.uniqueId
                                   && local.runtimeId == key.runtimeId;
-                if (isLocal) {
-                    for (auto const& [slot, packet] : c.observed.inventory) {
-                        auto const container = slot >> 8;
-                        if (container == kOffhandContainer || container == kArmorContainer) packets.push_back(packet);
-                    }
-                }
-                // The shared observer separates hands and keeps the full merged attribute records for snapshots.
-                constexpr uint16_t offhandKey = ids::PlayerEquipment | 0x8000u;
-                auto const&        equipment  = c.observed.equipment;
-                constexpr uint32_t offhandBase = kOffhandContainer << 8;
-                bool const hasOffhand = isLocal && (c.observed.inventory.contains(offhandBase)
-                                                 || c.observed.inventory.contains(offhandBase + 1));
-                for (auto const& [identity, packet] : equipment) {
-                    if (identity.second != key.runtimeId) continue;
-                    if (packet.packetId == ids::PlayerEquipment
-                        && !core::replay::shouldUseObservedEquipmentSlot(identity.first == offhandKey, hasOffhand))
+                for (auto stage : kObservedHud) {
+                    if (stage == ReplayHudStage::ObservedInventory) {
+                        if (!isLocal) continue;
+                        for (auto const& [slot, packet] : c.observed.inventory) {
+                            auto const container = slot >> 8;
+                            if (container == kOffhandContainer || container == kArmorContainer) packets.push_back(packet);
+                        }
                         continue;
-                    packets.push_back(packet);
+                    }
+                    // The shared observer separates hands and keeps full merged attribute records for snapshots.
+                    constexpr uint16_t offhandKey  = ids::PlayerEquipment | 0x8000u;
+                    constexpr uint32_t offhandBase = kOffhandContainer << 8;
+                    bool const hasOffhand = isLocal && (c.observed.inventory.contains(offhandBase)
+                                                     || c.observed.inventory.contains(offhandBase + 1));
+                    for (auto const& [identity, packet] : c.observed.equipment) {
+                        if (identity.second != key.runtimeId) continue;
+                        if (packet.packetId == ids::PlayerEquipment
+                            && !core::replay::shouldUseObservedEquipmentSlot(identity.first == offhandKey, hasOffhand))
+                            continue;
+                        packets.push_back(packet);
+                    }
                 }
             }
         }
@@ -634,7 +650,7 @@ void skipDescriptor(UpdateReader& in, bool fixedId, SnapshotItem* live = nullptr
     if (network) in.integer();
     auto block = in.integer();
     auto extra = in.take(in.word());
-    if (live && id && id == live->id && count && damage == live->damage && extra == live->extra)
+    if (live && core::replay::matchesReplayBlockItem(live->id, id, count, live->damage, damage, live->extra, extra))
         live->blockRuntimeId = block;
 }
 
@@ -645,15 +661,20 @@ void restoreBlockId(Context& c, WorldGuard g, uint64_t actor, int slot, bool fix
     if (!item.id) return;
     std::lock_guard lock(c.mutex);
     auto const& cache = c.observed;
-    if (cache.session != g.sessionId) return;
-    auto update = cache.inventory.find(1 + slot);
-    if (update != cache.inventory.end()) {
+    auto const update = cache.inventory.find(1 + slot);
+    auto const full   = cache.inventory.find(0);
+    // A slot update shadows the full image even when its descriptor no longer matches.
+    auto const source = core::replay::planReplayBlockSource(
+        item.id != 0, cache.session == g.sessionId, update != cache.inventory.end(), full != cache.inventory.end()
+    );
+    if (source == core::replay::ReplayBlockSource::Skip) return;
+    if (source == core::replay::ReplayBlockSource::Slot) {
         UpdateReader in{update->second.payload};
         if (in.word() != 0 || in.word() != static_cast<uint32_t>(slot) || in.take(slotPrefix.size()) != slotPrefix)
             throw BadUpdate{};
         skipDescriptor(in, fixedId, &item);
         if (!in.bytes.empty()) throw BadUpdate{};
-    } else if (auto full = cache.inventory.find(0); full != cache.inventory.end()) {
+    } else if (source == core::replay::ReplayBlockSource::FullInventory) {
         UpdateReader in{full->second.payload};
         if (in.word() != 0) throw BadUpdate{};
         if (in.word() > static_cast<uint32_t>(slot)) {
@@ -665,7 +686,11 @@ void restoreBlockId(Context& c, WorldGuard g, uint64_t actor, int slot, bool fix
     auto hand = cache.equipment.find({ids::PlayerEquipment, actor});
     if (hand == cache.equipment.end()) return;
     UpdateReader in{hand->second.payload};
-    if (in.wide() != actor || in.bytes.size() < 4 || in.bytes.back() != 0 || in.bytes[in.bytes.size() - 2] != slot)
+    bool const sameActor = in.wide() == actor;
+    if (in.bytes.size() < 4) return;
+    bool const mainInventory = in.bytes.back() == kInventoryContainer;
+    bool const selectedSlot  = in.bytes[in.bytes.size() - 2] == slot;
+    if (!core::replay::shouldProbeReplayHeldBlock(item.blockRuntimeId != 0, sameActor, mainInventory, selectedSlot))
         return;
     skipDescriptor(in, fixedId, &item);
     if (in.bytes.size() != 3) throw BadUpdate{};
@@ -762,15 +787,19 @@ core::protocol::MinimalAddPlayerSpec playerSpec(Runtime& rt, WorldGuard g, void*
 } // namespace
 
 bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& actor) try {
-    bool synthesize = actor.isPlayer && (!actor.spawnPacket || actor.spawnPacket->packetId != ids::AddPlayer);
+    bool const synthesize = core::replay::shouldSynthesizeReplayPlayer(
+        actor.isPlayer, actor.spawnPacket && actor.spawnPacket->packetId == ids::AddPlayer
+    );
     bool coreFallback = false;
     core::protocol::MinimalAddPlayerSpec spec;
     if (synthesize) {
         spec = playerSpec(rt, g, raw, actor);
         auto payload = platform::android::AndroidNativePacketCodec{}.encodeMinimalAddPlayer(spec);
-        coreFallback = payload.empty();
-        if (coreFallback) payload = core::protocol::encodeMinimalAddPlayer(spec);
-        if (payload.empty()) return false;
+        bool const nativeEmpty = payload.empty();
+        if (nativeEmpty) payload = core::protocol::encodeMinimalAddPlayer(spec);
+        auto const encoding = core::replay::planReplaySpawnEncoding(nativeEmpty, payload.empty());
+        if (encoding == core::replay::ReplaySpawnEncoding::Failed) return false;
+        coreFallback = encoding == core::replay::ReplaySpawnEncoding::Core;
         actor.spawnPacket = Packet{ids::AddPlayer, std::move(payload)};
     }
     if (!actor.spawnPacket) return true;
@@ -812,13 +841,13 @@ bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& act
     SnapshotItem item;
     auto const vt = mc::stripTag(readField<uintptr_t>(raw, 0));
     bool const remote = vt && vt == mc::stripTag(rt.anchors().vtableRemotePlayer);
-    if (inventory.resolve(rt, raw)) {
+    auto const held = core::replay::planReplaySpawnHeld(remote, inventory.resolve(rt, raw));
+    if (held == core::replay::ReplayHeldSource::Failed) return false;
+    // A remote actor may only have replicated equipment, without a local inventory container.
+    if (held != core::replay::ReplayHeldSource::Air) {
         item = readStack(c, g, rt, inventory.get(inventory.container, inventory.selected));
-        if (item.id && !remote)
+        if (item.id && held == core::replay::ReplayHeldSource::LiveLocal)
             restoreBlockId(c, g, actor.runtimeId, inventory.selected, fixedId, inventorySlotPrefix(rt, fixedId), item);
-    } else if (!remote) {
-        // A remote actor may only have replicated equipment, without a local inventory container.
-        return false;
     }
     auto encodedHeld = item.encode(fixedId);
     if (!replaceMetadata) {
@@ -878,7 +907,6 @@ bool appendLiveHud(
         }
         return Packet{slotId, std::move(payload)};
     };
-    std::vector<Packet> equipmentSlots;
     auto observed = [&](int container, int slot) {
         return std::any_of(out.begin(), out.end(), [&](Packet const& p) {
             if (p.packetId != 49 && p.packetId != slotId) return false;
@@ -888,60 +916,67 @@ bool appendLiveHud(
         });
     };
     bool hasArmorPacket = false;
-    for (auto const& packet : out) {
-        bool armor = packet.packetId == ids::MobArmorEquipment;
-        if (!armor && packet.packetId != ids::PlayerEquipment) continue;
-        step = "equipmentSlot";
-        UpdateReader r{packet.payload};
-        if (r.wide() != runtimeId) continue;
-        if (armor) hasArmorPacket = true;
-        if (!armor && (r.bytes.size() < 4 || r.bytes.back() != kOffhandContainer)) continue;
-        int const container = armor ? kArmorContainer : kOffhandContainer;
-        for (int i = 0; i < (armor ? core::replay::kArmorSlotCount : 1); ++i) {
-            auto start = r.bytes;
-            skipDescriptor(r, fixedId);
-            if (!armor && r.bytes.size() != 3) {
-                return setFail(
-                    "equipmentSlot(container=" + std::to_string(container) + ",slot=" + std::to_string(i)
-                    + ",remaining=" + std::to_string(r.bytes.size()) + ")"
-                );
+    auto appendEquipmentSlots = [&] {
+        std::vector<Packet> equipmentSlots;
+        for (auto const& packet : out) {
+            bool const armor = packet.packetId == ids::MobArmorEquipment;
+            if (!armor && packet.packetId != ids::PlayerEquipment) continue;
+            step = "equipmentSlot";
+            UpdateReader r{packet.payload};
+            bool const sameActor = r.wide() == runtimeId;
+            bool const offhand = !armor && r.bytes.size() >= 4 && r.bytes.back() == kOffhandContainer;
+            if (!core::replay::shouldFillReplayHudSlot(sameActor, armor, offhand, false)) continue;
+            if (armor) hasArmorPacket = true;
+            int const container = armor ? kArmorContainer : kOffhandContainer;
+            for (int i = 0; i < (armor ? core::replay::kArmorSlotCount : 1); ++i) {
+                auto start = r.bytes;
+                skipDescriptor(r, fixedId);
+                if (!armor && r.bytes.size() != 3) {
+                    return setFail(
+                        "equipmentSlot(container=" + std::to_string(container) + ",slot=" + std::to_string(i)
+                        + ",remaining=" + std::to_string(r.bytes.size()) + ")"
+                    );
+                }
+                if (core::replay::shouldFillReplayHudSlot(sameActor, armor, offhand, observed(container, i)))
+                    equipmentSlots.push_back(slotPacket(container, i, start.substr(0, start.size() - r.bytes.size())));
             }
-            if (!observed(container, i))
-                equipmentSlots.push_back(slotPacket(container, i, start.substr(0, start.size() - r.bytes.size())));
         }
-    }
-    for (auto& slot : equipmentSlots) out.push_back(std::move(slot));
-    bool needArmorSlots = !hasArmorPacket;
-    for (int slot = 0; slot < core::replay::kArmorSlotCount && !needArmorSlots; ++slot) {
-        if (!observed(kArmorContainer, slot)) needArmorSlots = true;
-    }
-    if (needArmorSlots) {
+        for (auto& slot : equipmentSlots) out.push_back(std::move(slot));
+        return true;
+    };
+    auto appendLiveArmor = [&](ReplayHudStage stage) {
+        uint8_t covered{};
+        if (hasArmorPacket) {
+            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                if (!observed(kArmorContainer, slot)) break;
+                covered |= 1u << slot;
+            }
+        }
+        if (!core::replay::planReplayArmor(hasArmorPacket, covered, 0).readLive) return;
         try {
             std::array<std::string, 5> armorDescriptors;
-            std::array<bool, 5>        armorValid{};
+            uint8_t valid{};
             for (int slot = 0; slot < 5; ++slot) {
                 auto const* armorPtr = mc::readActorArmorSlotItem(raw, slot, rt.anchors());
                 if (!armorPtr) continue;
                 auto armorItem = readStack(c, g, rt, armorPtr);
                 armorDescriptors[static_cast<size_t>(slot)] = armorItem.encode(fixedId);
-                armorValid[static_cast<size_t>(slot)]       = true;
+                valid |= 1u << slot;
             }
+            // Probe only readable slots, preserving partial output if a later observation is malformed.
             for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
-                if (armorValid[static_cast<size_t>(slot)] && !observed(kArmorContainer, slot))
+                auto const bit = 1u << slot;
+                if ((valid & bit) && observed(kArmorContainer, slot)) covered |= bit;
+                if (core::replay::planReplayArmor(hasArmorPacket, covered, valid).fillMask & bit)
                     out.push_back(slotPacket(kArmorContainer, slot, armorDescriptors[static_cast<size_t>(slot)]));
             }
-            if (!hasArmorPacket && armorValid[0] && armorValid[1] && armorValid[2] && armorValid[3]) {
+            auto const armor = core::replay::planReplayArmor(hasArmorPacket, covered, valid);
+            if (armor.emitEquipment) {
                 // Slot 4 (Body) is unused on players; encode an empty descriptor if absent.
-                std::string const emptyBody = armorValid[4] ? std::string{} : SnapshotItem{}.encode(fixedId);
+                if (armor.airBody) armorDescriptors[4] = SnapshotItem{}.encode(fixedId);
                 core::format::ByteBuffer armorWire;
                 armorWire.writeUnsignedVarInt64(runtimeId);
-                for (int slot = 0; slot < 5; ++slot) {
-                    armorWire.mBuffer.append(
-                        armorValid[static_cast<size_t>(slot)]
-                            ? std::string_view{armorDescriptors[static_cast<size_t>(slot)]}
-                            : std::string_view{emptyBody}
-                    );
-                }
+                for (auto const& descriptor : armorDescriptors) armorWire.mBuffer.append(descriptor);
                 if (validSnapshotPacket(rt, ids::MobArmorEquipment, armorWire.mBuffer)) {
                     out.push_back({ids::MobArmorEquipment, std::move(armorWire.mBuffer)});
                 } else {
@@ -954,30 +989,16 @@ bool appendLiveHud(
                 }
             }
         } catch (BadUpdate const&) {
+            if (!core::replay::canSkipReplayHudFailure(stage)) throw;
             playback::log::warn(c, "appendLiveHud skipped live armor snapshot (BadUpdate)");
         }
-    }
-    // Empty offhand and armor slots may never receive an equipment or inventory packet.
-    std::string selectedItem;
-    for (int slot = 0; slot < core::replay::kInventorySlotCount; ++slot) {
-        step      = "readStack(slot=" + std::to_string(slot) + ")";
-        auto item = readStack(c, g, rt, inventory.get(inventory.container, slot));
-        if (localInventory) restoreBlockId(c, g, runtimeId, slot, fixedId, prefix, item);
-        auto descriptor = item.encode(fixedId);
-        out.push_back(slotPacket(kInventoryContainer, slot, descriptor));
-        if (slot == inventory.selected) selectedItem = std::move(descriptor);
-    }
-    step = "hotbar";
-    std::string hotbar{static_cast<char>(inventory.selected), static_cast<char>(kInventoryContainer), char(1)};
-    if (!validSnapshotPacket(rt, hotbarId, hotbar)) return setFail("hotbar");
-    out.push_back({hotbarId, std::move(hotbar)});
-    step = "mainHand";
-    out.push_back(mainHandPacket(rt, runtimeId, inventory.selected, selectedItem));
-    step          = "duplicateDataItemType";
-    bool dupType  = duplicateDataItemType(rt);
-    step          = "playerMetadata";
-    auto metadata = playerMetadata(raw, actor.displayName, dupType);
-    if (metadata.front()) {
+    };
+    auto appendMetadata = [&] {
+        step          = "duplicateDataItemType";
+        bool dupType  = duplicateDataItemType(rt);
+        step          = "playerMetadata";
+        auto metadata = playerMetadata(raw, actor.displayName, dupType);
+        if (!metadata.front()) return true;
         step = "setActorData";
         auto wire = actorDataPayload(runtimeId, metadata);
         if (!validSnapshotPacket(rt, ids::SetActorData, wire)) {
@@ -1002,6 +1023,43 @@ bool appendLiveHud(
             return setFail("setActorData(empty=" + emptyHex + ",wire=" + wireHex + ",readOk=" + (readOk ? "1" : "0") + ",rt=" + rtHex + ")");
         }
         out.push_back({ids::SetActorData, std::move(wire)});
+        return true;
+    };
+    std::string selectedItem;
+    for (auto stage : kLiveHud) {
+        switch (stage) {
+        case ReplayHudStage::EquipmentSlots:
+            if (!appendEquipmentSlots()) return false;
+            break;
+        case ReplayHudStage::LiveArmor:
+            appendLiveArmor(stage);
+            break;
+        case ReplayHudStage::Inventory:
+            for (int slot = 0; slot < core::replay::kInventorySlotCount; ++slot) {
+                step      = "readStack(slot=" + std::to_string(slot) + ")";
+                auto item = readStack(c, g, rt, inventory.get(inventory.container, slot));
+                if (localInventory) restoreBlockId(c, g, runtimeId, slot, fixedId, prefix, item);
+                auto descriptor = item.encode(fixedId);
+                out.push_back(slotPacket(kInventoryContainer, slot, descriptor));
+                if (slot == inventory.selected) selectedItem = std::move(descriptor);
+            }
+            break;
+        case ReplayHudStage::Hotbar: {
+            step = "hotbar";
+            std::string hotbar{static_cast<char>(inventory.selected), static_cast<char>(kInventoryContainer), char(1)};
+            if (!validSnapshotPacket(rt, hotbarId, hotbar)) return setFail("hotbar");
+            out.push_back({hotbarId, std::move(hotbar)});
+            break;
+        }
+        case ReplayHudStage::MainHand:
+            step = "mainHand";
+            out.push_back(mainHandPacket(rt, runtimeId, inventory.selected, selectedItem));
+            break;
+        case ReplayHudStage::Metadata:
+            if (!appendMetadata()) return false;
+            break;
+        default: return setFail("unexpected HUD stage");
+        }
     }
     return true;
     } catch (BadUpdate const&) {
@@ -1074,37 +1132,38 @@ Status AndroidWorldActorDriver::applyEntityMoveSample(WorldGuard g, core::format
         bool player{};
         auto* actor = replayActor(rt, g, move.actorUniqueId, rid, key, player);
         auto const store = mUseStore.lock();
-        if (!actor) {
+        auto const it = actor ? mTracks.try_emplace(move.actorUniqueId).first : mTracks.end();
+        auto const action = core::replay::planReplayTrack(
+            actor != nullptr, it != mTracks.end() && it->second.matches(rid, key), true
+        );
+        if (action == core::replay::ReplayTrackAction::Drop) {
             if (store) store->removeWalkAnimation(move.actorUniqueId);
             mTracks.erase(move.actorUniqueId);
             mItemUse.endUse(move.actorUniqueId);
             return okStatus();
         }
-        auto& track = mTracks[move.actorUniqueId];
-        if (track.runtimeId != rid || track.registry != key.registry || track.entity != key.entityId) {
+        auto& track = it->second;
+        if (action == core::replay::ReplayTrackAction::Replace) {
             if (store) store->removeWalkAnimation(move.actorUniqueId);
             mItemUse.endUse(move.actorUniqueId);
             track = {rid, key.registry, key.entityId};
         }
-        track.grounded = move.onGround;
-        track.recordedPlayer = move.isPlayer && player;
-        bool const alreadyMoved = std::exchange(track.moved, true);
-        if (core::replay::shouldStepReplayGlide(track.recordedPlayer, alreadyMoved, false))
-            mc::syncReplayPoseFlags(actor, std::nullopt, true, false);
-        if (alreadyMoved) return okStatus();
+        auto const movement = core::replay::beginReplayMove(track.state, move.isPlayer, player, move.onGround);
+        if (movement.stepGlide) mc::syncReplayPoseFlags(actor, std::nullopt, true, false);
+        if (!movement.firstMove) return okStatus();
         auto const& a = rt.anchors();
         bool const riding = mc::isActorRiding(actor, a);
-        float const dx = hasPrevPos ? (move.x - prevX) : 0.0f;
-        float const dz = hasPrevPos ? (move.z - prevZ) : 0.0f;
-        std::optional<float> walkDistDelta;
-        if (!riding && hasPrevPos) walkDistDelta = std::hypot(dx, dz);
-        auto const previousSpeed = track.walk.speedNew;
-        auto const previousPos   = track.walk.pos;
-        core::replay::stepWalkAnimation(track.walk, dx, dz, riding, static_cast<int>(mUseTick));
-        track.walking = true;
-        mc::applyWalkAnimation(actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, walkDistDelta);
-        if (store) {
-            store->queueWalkAnimation(move.actorUniqueId, previousSpeed, track.walk.speedNew, previousPos, track.walk.pos);
+        auto const update = core::replay::stepReplayMoveWalk(
+            track.state, move.x - prevX, move.z - prevZ, hasPrevPos, riding, static_cast<int>(mUseTick)
+        );
+        if (update.publish) {
+            auto const& walk = track.state.walk;
+            mc::applyWalkAnimation(actor, a, walk.speedOld, walk.speedNew, walk.pos, update.distance);
+            if (store) {
+                store->queueWalkAnimation(
+                    move.actorUniqueId, update.previousSpeed, walk.speedNew, update.previousPos, walk.pos
+                );
+            }
         }
         return okStatus();
     });
@@ -1313,7 +1372,7 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
     for (auto it = mTracks.begin(); it != mTracks.end();) {
         auto& [id, track] = *it;
         bool const isSubject = subjectId && id == *subjectId;
-        if (!plan.beginTick && !track.recordedPlayer && !isSubject) {
+        if (!plan.beginTick && !track.state.recordedPlayer && !isSubject) {
             ++it;
             continue;
         }
@@ -1321,49 +1380,48 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
         ProbeResult key{};
         bool player{};
         auto* actor = replayActor(rt, g, id, rid, key, player);
-        if (!actor || rid != track.runtimeId || key.registry != track.registry || key.entityId != track.entity) {
+        auto const action = core::replay::planReplayTrack(actor != nullptr, track.matches(rid, key), false);
+        if (action == core::replay::ReplayTrackAction::Drop) {
             if (store) store->removeWalkAnimation(id);
             mItemUse.endUse(id);
             it = mTracks.erase(it);
             continue;
         }
         ++it;
-        bool const recorded = player && (track.recordedPlayer || isSubject);
+        // Android syncs the subject directly; it has no separate follower posture capture here.
+        auto const finish = core::replay::finishReplayTrack(
+            track.state, plan, static_cast<int>(tick), snap, player, isSubject, true, false
+        );
         if (plan.beginTick) {
-            bool const moved = std::exchange(track.moved, false);
-            if (moved) track.walk.lastTick = static_cast<int>(tick);
-            if (track.walking && plan.advanceIdle) {
-                auto const previousSpeed = track.walk.speedNew;
-                auto const previousPos   = track.walk.pos;
-                auto const result = core::replay::decayIdleWalkAnimation(track.walk, static_cast<int>(tick));
-                if (result != core::replay::WalkIdleResult::Skipped) {
-                    mc::decayWalkDistPrev(actor, a);
-                    mc::applyWalkAnimation(
-                        actor, a, track.walk.speedOld, track.walk.speedNew, track.walk.pos, std::nullopt
+            if (finish.walk.publish) {
+                auto const& walk = track.state.walk;
+                mc::decayWalkDistPrev(actor, a);
+                mc::applyWalkAnimation(actor, a, walk.speedOld, walk.speedNew, walk.pos, finish.walk.distance);
+                if (store) {
+                    store->queueWalkAnimation(
+                        id, finish.walk.previousSpeed, walk.speedNew, finish.walk.previousPos, walk.pos
                     );
-                    if (store) {
-                        store->queueWalkAnimation(id, previousSpeed, track.walk.speedNew, previousPos, track.walk.pos);
-                    }
-                    track.walking = result != core::replay::WalkIdleResult::Settled;
                 }
             }
-            bool const stepGlide = core::replay::shouldStepReplayGlide(recorded, moved, snap);
-            mc::syncReplayPoseFlags(actor, track.grounded, stepGlide, snap);
+            mc::syncReplayPoseFlags(actor, track.state.grounded, finish.stepGlide, snap);
         }
         // A late observation of a commit invalidates the baseline, but never consumes a tick.
-        if (ready && recorded && plan.runItemUse) {
+        if (ready && finish.runItemUse) {
             syncUse(rt, actor, id, hold);
             if (isSubject) syncedSubject = true;
         }
     }
-    if (ready && plan.runItemUse && !syncedSubject && subjectId && *subjectId && *subjectId != -1) {
+    if (core::replay::needsReplaySubjectUse(ready, plan.runItemUse, syncedSubject, subjectId)) {
         uint64_t rid{};
         ProbeResult key{};
         bool player{};
         auto* actor = replayActor(rt, g, *subjectId, rid, key, player);
         if (actor && player) syncUse(rt, actor, *subjectId, hold);
     }
-    if (plan.beginTick) {
+    auto const commit = core::replay::planReplayAnimCommit(
+        plan.beginTick, subjectId.has_value(), false, false, snap, static_cast<int>(tick), static_cast<int>(mUseTick)
+    );
+    if (commit.commit) {
         // Idle decay runs after WorldDriver commits the movement samples for this tick.
         if (store) store->commitTick(tick);
         mUseTick = tick;

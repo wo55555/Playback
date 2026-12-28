@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "mc/network/MinecraftPackets.h"
@@ -78,7 +79,18 @@ ActorKey keyOf(Actor& a) { return {a.getOrCreateUniqueID().rawID, static_cast<ui
 } // namespace internal
 
 namespace {
+using core::replay::ReplayHudPath;
+using core::replay::ReplayHudStage;
 using game::compat::dimensionIdValue;
+
+// Keep the hotbar packet alive through the remaining snapshot and group equipment per actor.
+constexpr auto kHudOrder     = core::replay::replayHudOrder(ReplayHudPath::LiveOnly);
+constexpr auto kHudSlots     = kHudOrder.first<3>();
+constexpr auto kHudEquipment = kHudOrder.subspan<5, 3>();
+static_assert(
+    kHudOrder.size() == 9 && kHudOrder[3] == ReplayHudStage::Hotbar && kHudOrder[4] == ReplayHudStage::Attributes
+    && kHudOrder.back() == ReplayHudStage::OtherEquipment
+);
 
 struct LiveActorTransform {
     ::Vec3 position;
@@ -91,14 +103,18 @@ LiveActorTransform readLiveActorTransform(Actor const& actor) {
     auto const& context      = actor.getEntityContext();
     auto const  interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
     // The interpolation target can lead passengers by three ticks. Keep vehicle and rider together.
-    bool const useInterpolator = interpolator && !actor.hasPassenger();
-    if (useInterpolator) {
-        if (interpolator->mPositionSteps > 0) position = *interpolator->mPos;
-        if (interpolator->mRotationSteps > 0) rotation = *interpolator->mRot;
-    }
+    auto const plan = core::replay::planReplayCaptureInterp(
+        interpolator != nullptr,
+        interpolator && actor.hasPassenger(),
+        interpolator ? interpolator->mPositionSteps : 0,
+        interpolator ? interpolator->mRotationSteps : 0,
+        interpolator ? interpolator->mHeadYawSteps : 0
+    );
+    if (plan.position) position = *interpolator->mPos;
+    if (plan.rotation) rotation = *interpolator->mRot;
     float headYaw = rotation.y;
     if (auto const head = context.tryGetComponent<ActorHeadRotationComponent>()) headYaw = head->mYHeadRot;
-    if (useInterpolator && interpolator->mHeadYawSteps > 0) headYaw = interpolator->mHeadYaw;
+    if (plan.headYaw) headYaw = interpolator->mHeadYaw;
     float bodyYaw = rotation.y;
     if (auto const body = context.tryGetComponent<MobBodyRotationComponent>()) bodyYaw = body->mYBodyRot;
     return {position, rotation, headYaw, bodyYaw};
@@ -215,13 +231,7 @@ Packet mainHandPacket(Actor& actor, int slot) {
     return encode(MobEquipmentPacket(actor.getRuntimeID(), actor.getCarriedItem(), slot, slot, ContainerID::Inventory));
 }
 
-void appendEquipment(std::vector<Packet>& out, Actor& actor) {
-    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
-    auto const runtime = actor.getRuntimeID();
-    int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
-    out.push_back(mainHandPacket(actor, slot));
-    out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
-
+void appendArmorEquipment(std::vector<Packet>& out, Actor& actor, ActorRuntimeID runtime) {
     using Slot = SharedTypes::Legacy::EquipmentSlot;
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment);
     if (!packet) throw std::runtime_error("Unable to create snapshot armor packet");
@@ -233,6 +243,28 @@ void appendEquipment(std::vector<Packet>& out, Actor& actor) {
     armor.mFeet  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Feet));
     armor.mBody  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Body));
     out.push_back(encode(armor));
+}
+
+void appendEquipment(std::vector<Packet>& out, Actor& actor) {
+    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
+    auto const runtime = actor.getRuntimeID();
+    for (auto stage : kHudEquipment) {
+        switch (stage) {
+        case ReplayHudStage::MainHand: {
+            int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+            out.push_back(mainHandPacket(actor, slot));
+            break;
+        }
+        case ReplayHudStage::OffhandEquipment:
+            out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+            break;
+        case ReplayHudStage::ArmorEquipment:
+            appendArmorEquipment(out, actor, runtime);
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 Actor*   resolve(ActorKey k) {
@@ -298,9 +330,11 @@ ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detai
     };
     if (detail == ActorDetail::WithSpawn) {
         auto spawn = a.tryCreateAddActorPacket();
-        if (a.isPlayer()) {
+        bool const isPlayer = a.isPlayer();
+        if (isPlayer) {
             auto& player = static_cast<Player&>(a);
-            if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
+            bool const hasAddPlayer = spawn && spawn->getId() == MinecraftPacketIds::AddPlayer;
+            if (core::replay::shouldSynthesizeReplayPlayer(isPlayer, hasAddPlayer))
                 spawn = std::make_unique<AddPlayerPacket>(player);
             auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
             auto& level = player.getLevel();
@@ -409,13 +443,25 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     static_assert(core::replay::kHotbarSlotCount <= core::replay::kInventorySlotCount);
     if (!core::replay::isValidHotbarSlot(selected)) return invalid(__func__);
     std::vector<Packet> out;
-    for (int i = 0; i < core::replay::kInventorySlotCount; ++i)
-        out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
-    for (int i = 0; i < core::replay::kArmorSlotCount; ++i)
-        out.push_back(encode(
-            *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
-        ));
-    out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
+    for (auto stage : kHudSlots) {
+        switch (stage) {
+        case ReplayHudStage::Inventory:
+            for (int i = 0; i < core::replay::kInventorySlotCount; ++i)
+                out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
+            break;
+        case ReplayHudStage::Armor:
+            for (int i = 0; i < core::replay::kArmorSlotCount; ++i)
+                out.push_back(encode(
+                    *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
+                ));
+            break;
+        case ReplayHudStage::Offhand:
+            out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
+            break;
+        default:
+            break;
+        }
+    }
     PlayerHotbarPacket bar;
     bar.mSelectedSlot     = selected;
     bar.mShouldSelectSlot = true;
@@ -423,17 +469,22 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     out.push_back(encode(bar));
     out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
     appendEquipment(out, p);
-    if (&p == local()) {
+    bool const localSnapshot = &p == local();
+    if (localSnapshot) {
         // The snapshot appends this batch after all spawns and remaps local references together.
         auto actors = enumerateActors(c, g);
         if (auto error = errorOf(actors)) return *error;
         for (auto const& key : std::get<0>(actors)) {
-            if (key.uniqueId == k.uniqueId) continue;
+            bool const sameUid = key.uniqueId == k.uniqueId;
+            if (sameUid) continue;
             auto* actor = resolve(key);
-            if (!actor || !actor->isAlive()) continue;
-            if (!actor->isPlayer() && (!actor->hasCategory(ActorCategory::Mob) || !actor->tryCreateAddActorPacket()))
-                continue;
-            appendEquipment(out, *actor);
+            bool const alive = actor && actor->isAlive();
+            if (!alive) continue;
+            bool const player    = actor->isPlayer();
+            bool const mob       = !player && actor->hasCategory(ActorCategory::Mob);
+            bool const spawnable = mob && actor->tryCreateAddActorPacket();
+            if (core::replay::includeReplayOtherEquipment(localSnapshot, sameUid, alive, player, mob, spawnable))
+                appendEquipment(out, *actor);
         }
     }
     return out;
@@ -442,12 +493,8 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
 }
 
 struct AnimationTrack {
-    visuals::EntityRenderKey      key;
-    core::replay::WalkAnimTracker walk;
-    bool                          walking{};
-    bool                          moved{};
-    bool                          recordedPlayer{};
-    bool                          onGround{};
+    visuals::EntityRenderKey       key;
+    core::replay::ReplayTrackState state{};
 };
 
 void syncGround(Actor& a, bool onGround) {
@@ -470,14 +517,19 @@ void stepGlide(Actor& a, bool snap) {
     if (ticks) ticks->mValue = core::replay::stepFallFlyTicks(ticks->mValue, gliding, snap);
 }
 
-void publishWalk(Actor& a, AnimationTrack const& track, float previousSpeed, float previousPos) {
-    auto const& state = track.walk;
+void publishWalk(Actor& a, AnimationTrack const& track, core::replay::ReplayWalkUpdate const& update) {
+    if (!update.publish) return;
+    if (auto dist = a.getEntityContext().tryGetComponent<WalkDistComponent>()) {
+        dist->mPrevious = dist->mCurrent;
+        if (update.distance) dist->mCurrent += *update.distance;
+    }
+    auto const& state = track.state.walk;
     if (auto* walk = compat::walkAnimationComponent(a)) {
         walk->mWalkAnimSpeedO = state.speedOld;
         walk->mWalkAnimSpeed  = state.speedNew;
         walk->mWalkAnimPos    = state.pos;
     }
-    visuals::queueReplayEntityWalkAnimation(track.key, previousSpeed, state.speedNew, previousPos, state.pos);
+    visuals::queueReplayEntityWalkAnimation(track.key, update.previousSpeed, state.speedNew, update.previousPos, state.pos);
 }
 
 std::optional<visuals::EntityRenderKey> renderKey(Actor& a) {
@@ -527,35 +579,33 @@ struct ReplayAnimations {
     void finish(int tick, bool bulkCatchUp, core::replay::ReplayAnimSyncDecision const& plan) {
         itemUse.beginTick(bulkCatchUp);
         auto& level = local()->getLevel();
-        bool const followPlayer = visuals::hasReplaySubject() && visuals::isReplaySubjectPlayer()
-                               && !visuals::isReplaySubjectRecorder();
+        bool const hasSubject = visuals::hasReplaySubject();
+        bool const player     = hasSubject && visuals::isReplaySubjectPlayer();
+        auto const commitPlan = core::replay::planReplayAnimCommit(
+            plan.beginTick, hasSubject, player, player && visuals::isReplaySubjectRecorder(), bulkCatchUp, tick, committed
+        );
         visuals::ReplaySubjectPosture posture{};
         for (auto it = tracks.begin(); it != tracks.end();) {
             auto& [id, track] = *it;
             auto* a = level.fetchEntity(ActorUniqueID{id}, false);
-            if (!a || a == local() || dimensionIdValue(a->getDimensionId()) != guard.dimensionId
-                || renderKey(*a) != track.key) {
+            bool const resolved = a && a != local() && dimensionIdValue(a->getDimensionId()) == guard.dimensionId;
+            auto const action = core::replay::planReplayTrack(resolved, resolved && renderKey(*a) == track.key, false);
+            if (action == core::replay::ReplayTrackAction::Drop) {
                 visuals::removeReplayEntityWalkAnimation(track.key);
                 it = tracks.erase(it);
                 continue;
             }
             ++it;
-            syncGround(*a, track.onGround);
-            bool const moved = std::exchange(track.moved, false);
-            if (moved) track.walk.lastTick = tick;
-            if (track.walking && plan.advanceIdle) {
-                auto const prev = track.walk;
-                auto const result = core::replay::decayIdleWalkAnimation(track.walk, tick);
-                if (result != core::replay::WalkIdleResult::Skipped) {
-                    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>())
-                        dist->mPrevious = dist->mCurrent;
-                    publishWalk(*a, track, prev.speedNew, prev.pos);
-                    track.walking = result != core::replay::WalkIdleResult::Settled;
-                }
-            }
-            if (!track.recordedPlayer || !a->isPlayer()) continue;
+            syncGround(*a, track.state.grounded);
+            bool const livePlayer = track.state.recordedPlayer && a->isPlayer();
+            bool const subject = livePlayer && commitPlan.captureFollower && visuals::isReplaySubject(track.key);
+            auto const result = core::replay::finishReplayTrack(
+                track.state, plan, tick, bulkCatchUp, livePlayer, subject,
+                /*allowSubjectSync=*/false, commitPlan.captureFollower
+            );
+            publishWalk(*a, track, result.walk);
             // Sleeping and sneaking can change on ticks without a movement sample.
-            if (followPlayer && visuals::isReplaySubject(track.key)) {
+            if (result.capturePosture) {
                 posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
                 posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
                 posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
@@ -563,22 +613,21 @@ struct ReplayAnimations {
                 posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
                 posture.actorSleeping = a->isSleeping();
             }
-            if (core::replay::shouldStepReplayGlide(track.recordedPlayer, moved, bulkCatchUp)) stepGlide(*a, bulkCatchUp);
-            if (!plan.runItemUse) continue;
+            if (result.stepGlide) stepGlide(*a, bulkCatchUp);
+            if (!result.runItemUse) continue;
             auto& ctx = a->getEntityContext();
             if (auto use = ctx.tryGetComponent<ItemInUseComponent>()) {
                 use->mDuration = itemUse.step(
-                    id, track.recordedPlayer, use->mItem.get().get(), use->mDuration,
+                    id, track.state.recordedPlayer, use->mItem.get().get(), use->mDuration,
                     ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
                 );
             }
         }
-        if (followPlayer) {
-            bool const snap = bulkCatchUp || committed < 0 || tick - committed != 1;
-            visuals::noteReplaySubjectPosture(tick, snap, posture);
+        if (commitPlan.captureFollower) visuals::noteReplaySubjectPosture(tick, commitPlan.snapFollower, posture);
+        if (commitPlan.commit) {
+            visuals::commitReplayEntityPoses(tick);
+            committed = tick;
         }
-        visuals::commitReplayEntityPoses(tick);
-        committed = tick;
     }
 };
 
@@ -598,26 +647,20 @@ Status applyEntityMoveSample(Context& c, WorldGuard g, ReplayAnimations& anim, c
     if (!key) return okStatus();
     auto [it, inserted] = anim.tracks.try_emplace(s.actorUniqueId, AnimationTrack{*key});
     auto& track = it->second;
-    if (!inserted && track.key != *key) {
+    auto const action = core::replay::planReplayTrack(true, inserted || track.key == *key, true);
+    if (action == core::replay::ReplayTrackAction::Replace) {
         visuals::removeReplayEntityWalkAnimation(track.key);
         anim.itemUse.endUse(s.actorUniqueId);
         track = AnimationTrack{*key};
     }
-    track.onGround = s.onGround;
-    track.recordedPlayer = s.isPlayer && a->isPlayer();
-    bool const moved = std::exchange(track.moved, true);
-    if (core::replay::shouldStepReplayGlide(track.recordedPlayer, moved, false)) stepGlide(*a, false);
-    if (moved) return okStatus();
-    float const dx = s.x - prev.x, dz = s.z - prev.z;
-    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>()) {
-        dist->mPrevious = dist->mCurrent;
-        if (!riding) dist->mCurrent += std::hypot(dx, dz);
-    }
-    auto const old = track.walk;
+    auto const move = core::replay::beginReplayMove(track.state, s.isPlayer, s.isPlayer && a->isPlayer(), s.onGround);
+    if (move.stepGlide) stepGlide(*a, false);
+    if (!move.firstMove) return okStatus();
     // The pose store supplies the final tick number at commit (seek may coalesce samples).
-    core::replay::stepWalkAnimation(track.walk, dx, dz, riding, anim.committed);
-    track.walking = true;
-    publishWalk(*a, track, old.speedNew, old.pos);
+    auto const walk = core::replay::stepReplayMoveWalk(
+        track.state, s.x - prev.x, s.z - prev.z, /*hasPrev=*/true, riding, anim.committed
+    );
+    publishWalk(*a, track, walk);
     return okStatus();
 }
 Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim, uint64_t id) {
@@ -667,15 +710,19 @@ Status holdItemUseBetweenTicks(Context& c, WorldGuard g, ReplayAnimations& anim)
     WORLD_GUARD();
     if (!anim.sync(c, g, std::nullopt, true).runItemUse) return okStatus();
     for (auto const& [id, track] : anim.tracks) {
-        if (!track.recordedPlayer) continue;
+        if (!track.state.recordedPlayer) continue;
         auto* a = local()->getLevel().fetchEntity(ActorUniqueID{id}, false);
-        if (a && a != local() && a->isPlayer() && a->getDimensionId() == local()->getDimensionId()
-            && renderKey(*a) == track.key) {
+        bool const resolved = a && a != local() && a->isPlayer() && a->getDimensionId() == local()->getDimensionId();
+        auto const action = core::replay::planReplayTrack(resolved, resolved && renderKey(*a) == track.key, false);
+        if (action == core::replay::ReplayTrackAction::Keep) {
             if (auto use = a->getEntityContext().tryGetComponent<ItemInUseComponent>()) {
-                use->mDuration = anim.itemUse.holdBaseline(id, track.recordedPlayer, use->mItem.get().get(), use->mDuration);
+                use->mDuration = anim.itemUse.holdBaseline(
+                    id, track.state.recordedPlayer, use->mItem.get().get(), use->mDuration
+                );
                 continue;
             }
         }
+        // Between ticks invalidate only the baseline; finish owns track removal.
         anim.itemUse.endUse(id);
     }
     return okStatus();

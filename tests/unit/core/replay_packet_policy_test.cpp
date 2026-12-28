@@ -6,6 +6,7 @@
 
 #include "testing/test_framework.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -105,6 +106,123 @@ TEST(ReplayPacketPolicyTest, ObservesOnlyMainInventoryEquipmentWithValidHotbarSl
     EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 0, 9));
     EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::PlayerEquipment, 119, 0));
     EXPECT_FALSE(shouldObserveReplayHotbarSlot(protocol::PacketIds::MobArmorEquipment, 0, 0));
+}
+
+TEST(ReplayPacketPolicyTest, BlockSlotShadowsFullAndFallsBackToHeld) {
+    using Source = ReplayBlockSource;
+    EXPECT_EQ(planReplayBlockSource(false, true, true, true), Source::Skip);
+    EXPECT_EQ(planReplayBlockSource(true, false, true, true), Source::Skip);
+    EXPECT_EQ(planReplayBlockSource(true, true, true, true), Source::Slot);
+    EXPECT_EQ(planReplayBlockSource(true, true, true, false), Source::Slot);
+    EXPECT_EQ(planReplayBlockSource(true, true, false, true), Source::FullInventory);
+    EXPECT_EQ(planReplayBlockSource(true, true, false, false), Source::HeldEquipment);
+
+    EXPECT_TRUE(shouldProbeReplayHeldBlock(false, true, true, true));
+    EXPECT_FALSE(shouldProbeReplayHeldBlock(true, true, true, true));
+    EXPECT_FALSE(shouldProbeReplayHeldBlock(false, false, true, true));
+    EXPECT_FALSE(shouldProbeReplayHeldBlock(false, true, false, true));
+    EXPECT_FALSE(shouldProbeReplayHeldBlock(false, true, true, false));
+}
+
+TEST(ReplayPacketPolicyTest, BlockMatchIgnoresCountButRejectsZeroAndChangedExtra) {
+    EXPECT_TRUE(matchesReplayBlockItem(7, 7, 1, 3, 3, "abc", "abc"));
+    EXPECT_TRUE(matchesReplayBlockItem(7, 7, 64, 3, 3, "abc", "abc"));
+    EXPECT_FALSE(matchesReplayBlockItem(7, 7, 0, 3, 3, "abc", "abc"));
+    EXPECT_FALSE(matchesReplayBlockItem(0, 0, 1, 3, 3, "abc", "abc"));
+    EXPECT_FALSE(matchesReplayBlockItem(7, 8, 1, 3, 3, "abc", "abc"));
+    EXPECT_FALSE(matchesReplayBlockItem(7, 7, 1, 3, 4, "abc", "abc"));
+    EXPECT_FALSE(matchesReplayBlockItem(7, 7, 1, 3, 3, "abc", "abd"));
+}
+
+TEST(ReplayPacketPolicyTest, SpawnEncodingAndRemoteInventoryFallback) {
+    EXPECT_TRUE(shouldSynthesizeReplayPlayer(true, false));
+    EXPECT_FALSE(shouldSynthesizeReplayPlayer(true, true));
+    EXPECT_FALSE(shouldSynthesizeReplayPlayer(false, false));
+    EXPECT_FALSE(shouldSynthesizeReplayPlayer(false, true));
+
+    EXPECT_EQ(planReplaySpawnEncoding(false, false), ReplaySpawnEncoding::Native);
+    EXPECT_EQ(planReplaySpawnEncoding(false, true), ReplaySpawnEncoding::Native);
+    EXPECT_EQ(planReplaySpawnEncoding(true, false), ReplaySpawnEncoding::Core);
+    EXPECT_EQ(planReplaySpawnEncoding(true, true), ReplaySpawnEncoding::Failed);
+
+    EXPECT_EQ(planReplaySpawnHeld(false, true), ReplayHeldSource::LiveLocal);
+    EXPECT_EQ(planReplaySpawnHeld(true, true), ReplayHeldSource::LiveRemote);
+    EXPECT_EQ(planReplaySpawnHeld(true, false), ReplayHeldSource::Air);
+    EXPECT_EQ(planReplaySpawnHeld(false, false), ReplayHeldSource::Failed);
+}
+
+TEST(ReplayPacketPolicyTest, ExplicitInventoryBeatsEquipment) {
+    EXPECT_TRUE(shouldFillReplayHudSlot(true, true, false, false));
+    EXPECT_TRUE(shouldFillReplayHudSlot(true, false, true, false));
+    EXPECT_FALSE(shouldFillReplayHudSlot(true, true, false, true));
+    EXPECT_FALSE(shouldFillReplayHudSlot(true, false, true, true));
+    EXPECT_FALSE(shouldFillReplayHudSlot(true, false, false, false));
+    EXPECT_FALSE(shouldFillReplayHudSlot(false, true, false, false));
+    EXPECT_FALSE(shouldFillReplayHudSlot(false, false, true, false));
+}
+
+TEST(ReplayPacketPolicyTest, ArmorCoverageValidityAndMissingBody) {
+    for (bool const hasPacket : {false, true}) {
+        for (std::uint8_t covered = 0; covered < 16; ++covered) {
+            for (std::uint8_t valid = 0; valid < 32; ++valid) {
+                SCOPED_TRACE(
+                    "hasPacket=" + std::to_string(hasPacket) + " covered=" + std::to_string(covered)
+                    + " valid=" + std::to_string(valid)
+                );
+                auto const plan = planReplayArmor(hasPacket, covered, valid);
+                EXPECT_EQ(plan.readLive, !hasPacket || covered != 15);
+                EXPECT_EQ(plan.fillMask, valid & (15u ^ covered));
+                EXPECT_EQ(plan.emitEquipment, !hasPacket && (valid == 15 || valid == 31));
+                EXPECT_EQ(plan.airBody, !hasPacket && valid == 15);
+            }
+        }
+    }
+}
+
+TEST(ReplayPacketPolicyTest, HudOrdersAndOptionalArmorFailure) {
+    using Stage = ReplayHudStage;
+    constexpr std::array observed{
+        Stage::ObservedInventory,
+        Stage::ObservedEquipment,
+        Stage::EquipmentSlots,
+        Stage::LiveArmor,
+        Stage::Inventory,
+        Stage::Hotbar,
+        Stage::MainHand,
+        Stage::Metadata,
+    };
+    constexpr std::array live{
+        Stage::Inventory,
+        Stage::Armor,
+        Stage::Offhand,
+        Stage::Hotbar,
+        Stage::Attributes,
+        Stage::MainHand,
+        Stage::OffhandEquipment,
+        Stage::ArmorEquipment,
+        Stage::OtherEquipment,
+    };
+    auto const checkOrder = [](ReplayHudPath path, auto const& expected) {
+        auto const order = replayHudOrder(path);
+        ASSERT_EQ(order.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(order[i], expected[i]);
+            EXPECT_EQ(canSkipReplayHudFailure(order[i]), expected[i] == Stage::LiveArmor);
+        }
+    };
+    checkOrder(ReplayHudPath::ObservedAndLive, observed);
+    checkOrder(ReplayHudPath::LiveOnly, live);
+}
+
+TEST(ReplayPacketPolicyTest, OtherEquipmentRequiresAliveSpawnableMobOrPlayer) {
+    EXPECT_TRUE(includeReplayOtherEquipment(true, false, true, true, false, false));
+    EXPECT_TRUE(includeReplayOtherEquipment(true, false, true, false, true, true));
+    EXPECT_FALSE(includeReplayOtherEquipment(true, false, true, false, true, false));
+    EXPECT_FALSE(includeReplayOtherEquipment(true, false, true, false, false, true));
+    EXPECT_FALSE(includeReplayOtherEquipment(true, false, false, true, false, false));
+    EXPECT_FALSE(includeReplayOtherEquipment(true, false, false, false, true, true));
+    EXPECT_FALSE(includeReplayOtherEquipment(true, true, true, true, false, false));
+    EXPECT_FALSE(includeReplayOtherEquipment(false, false, true, true, false, false));
 }
 
 TEST(ReplayPacketPolicyTest, TrustsOnlyValidReplaySkinsWithoutLivePersona) {

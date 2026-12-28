@@ -285,6 +285,30 @@ core::replay::ObserverOwnerIdentity makeObserverOwner(Context const& c, void con
     return {guard.sessionId, guard.dimensionId, runtimeId, mc::stripTag(player)};
 }
 
+// The caller holds the observation lock. For animation, compare just the item bytes;
+// native stack decoding needs the entire packet, even when the item is explicit air.
+template <class Extract>
+std::string_view handPacket(
+    core::protocol::ActorEquipmentCache const& items, uint64_t id, bool offhand, Extract extract
+) {
+    constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
+    uint8_t const  container = offhand ? 119 : 0;
+    auto read = [&](uint16_t key) -> std::string_view {
+        auto it = items.find({key, id});
+        if (it == items.end() || it->second.payload.empty() || it->second.payload.back() != container) return {};
+        return extract(it->second.payload, container);
+    };
+    auto const primary = read(equipment);
+    auto const cached  = offhand && primary.empty() ? read(equipment | 0x8000u) : std::string_view{};
+    using Source = core::replay::ReplayHandPacketSource;
+    switch (core::replay::resolveReplayHandPacketSource(offhand, !primary.empty(), !cached.empty())) {
+    case Source::Primary: return primary;
+    case Source::OffhandCache: return cached;
+    case Source::Missing: return {};
+    }
+    return {};
+}
+
 // There is no native offhand getter. Only use a session-matched equipment observation,
 // including explicit air, and never hold the observation lock during native decoding.
 std::optional<McTagOwner> observedHand(Context& c, void* actor, Anchors const& a, bool offhand) {
@@ -296,14 +320,10 @@ std::optional<McTagOwner> observedHand(Context& c, void* actor, Anchors const& a
     {
         std::lock_guard lock(c.mutex);
         if (c.observed.session != guard.sessionId) return std::nullopt;
-        auto it = c.observed.equipment.find({equipment, id});
-        if (offhand
-            && (it == c.observed.equipment.end() || it->second.payload.empty() || it->second.payload.back() != 119))
-            it = c.observed.equipment.find({equipment | 0x8000u, id});
-        if (it == c.observed.equipment.end() || it->second.payload.empty()
-            || it->second.payload.back() != (offhand ? 119 : 0))
-            return std::nullopt;
-        payload = it->second.payload;
+        payload = handPacket(c.observed.equipment, id, offhand, [](std::string_view packet, uint8_t) {
+            return packet;
+        });
+        if (payload.empty()) return std::nullopt;
     }
     auto decoded = world::readPersistentUpdates(c, guard, equipment, payload);
     if (errorOf(decoded)) return std::nullopt;
@@ -529,6 +549,16 @@ struct AirMirror {
     }
 };
 
+using HudStep = core::replay::ObserverHudStep;
+using EquipmentAction = core::replay::ObserverEquipmentAction;
+
+// Keep armor and attribute packets from the same observation, across both HUD steps.
+struct HudEquipment {
+    WorldGuard  guard{};
+    uint64_t    subjectId{};
+    std::string attributes, ownAttributes;
+};
+
 struct SavedHud {
     AirMirror                 airMirror;
     int                       mode{};
@@ -575,19 +605,23 @@ struct SavedHud {
         return true;
     }
 
-    char const* mirrorEquipment(
-        Context& c, InventoryView const& local, void* subject, Anchors const& a, std::optional<int> hotbarSlot
-    ) {
-        auto const guard    = currentGuard(c);
+    char const* mirrorAir(Context& c, InventoryView const& local, void* subject, HudEquipment& snapshot) {
+        snapshot.guard      = currentGuard(c);
         auto const id       = actorRuntimeId(subject);
         auto const observer = actorRuntimeId(local.player);
         if (!id || !observer || id == observer || (localId && localId != observer))
             return "inventory: runtime identity";
-        localId = observer;
+        snapshot.subjectId = id;
+        localId            = observer;
         if (!airMirror.mirror(c, local.player, observer, subject, id)) return "inventory: air injection";
-        if (!local.syncSelection(a, selection, hotbarSlot)) return "inventory: selection rejected";
-        if (attributeSubject && attributeSubject != id && !resetAttributes()) return "inventory: attributes restore";
-        std::string armor, attributes, ownArmor, ownAttributes;
+        return nullptr;
+    }
+
+    char const* mirrorArmor(Context& c, InventoryView const& local, Anchors const& a, HudEquipment& snapshot) {
+        auto& [guard, id, attributes, ownAttributes] = snapshot;
+        if (core::replay::shouldResetObserverAttributes(attributeSubject, id) && !resetAttributes())
+            return "inventory: attributes restore";
+        std::string armor, ownArmor;
         bool        hasArmorInventory{};
         {
             std::lock_guard lock(c.mutex);
@@ -599,20 +633,23 @@ struct SavedHud {
                 };
                 copy(hudIds::MobArmorEquipment, id, armor);
                 copy(hudIds::UpdateAttributes, id, attributes);
-                if (lastArmorPayload.empty()) copy(hudIds::MobArmorEquipment, observer, ownArmor);
-                if (!attributes.empty()) copy(hudIds::UpdateAttributes, observer, ownAttributes);
+                if (lastArmorPayload.empty()) copy(hudIds::MobArmorEquipment, localId, ownArmor);
+                if (!attributes.empty()) copy(hudIds::UpdateAttributes, localId, ownAttributes);
                 auto it           = c.observed.inventory.lower_bound(120u << 8);
                 hasArmorInventory = it != c.observed.inventory.end() && (it->first >> 8) == 120;
             }
         }
-        if (armor.empty()) {
+        auto const action = core::replay::evaluateObserverArmor(
+            !armor.empty(), armor != lastArmorPayload, hasArmorInventory, !ownArmor.empty(), baselineArmor.has_value()
+        );
+        if (action == EquipmentAction::Restore) {
             if (!restoreArmor(c, local, a)) return "inventory: armor restore";
-        } else if (armor != lastArmorPayload && (!hasArmorInventory || !ownArmor.empty() || baselineArmor)) {
+        } else if (action == EquipmentAction::Apply) {
             if (!local.setArmor) return "inventory: armor setter";
             auto items = observedArmor(c, guard, id, a, armor);
             if (!items) return "inventory: armor decode";
             if (!ownArmor.empty()) {
-                baselineArmor = observedArmor(c, guard, observer, a, ownArmor);
+                baselineArmor = observedArmor(c, guard, localId, a, ownArmor);
                 if (!baselineArmor) return "inventory: armor baseline";
             }
             for (int slot = 0; slot < 4; ++slot) {
@@ -621,35 +658,42 @@ struct SavedHud {
             }
             lastArmorPayload = std::move(armor);
         }
+        return nullptr;
+    }
+
+    char const* mirrorAttributes(HudEquipment const& snapshot) {
+        auto const& attributes = snapshot.attributes;
         auto rewritten = attributes.empty()
                            ? std::nullopt
                            : core::protocol::rewriteHudUpdateAttributesPacket(attributes, localId, true);
-        if (!rewritten) {
+        auto const action = core::replay::evaluateObserverAttributes(
+            rewritten.has_value(), rewritten && *rewritten != lastHudAttributesPayload
+        );
+        if (action == EquipmentAction::Restore) {
             if (!resetAttributes()) return "inventory: attributes restore";
-        } else if (*rewritten != lastHudAttributesPayload) {
-            auto restore = core::protocol::extendHudRestorePacket(baselineAttributes, ownAttributes, *rewritten);
+        } else if (action == EquipmentAction::Apply) {
+            auto restore = core::protocol::extendHudRestorePacket(
+                baselineAttributes, snapshot.ownAttributes, *rewritten
+            );
             if (!restore) return "inventory: attributes baseline";
             if (!runtime().injectPacketOnGameThread(hudIds::UpdateAttributes, *rewritten))
                 return "inventory: attributes injection";
-            attributeSubject         = id;
+            attributeSubject         = snapshot.subjectId;
             baselineAttributes       = std::move(*restore);
             lastHudAttributesPayload = std::move(*rewritten);
         }
         return nullptr;
     }
 
-    char const* restore(Context& c, InventoryView const& inventory, Anchors const& a) {
-        if (localId && actorRuntimeId(inventory.player) != localId) return "inventory: observer changed";
-        if (offhand && !inventory.setOffhand) return "hand: offhand restore";
-        // kObserverHudRestoreOrder ends with skin, restored by mirrorObserver after the HUD lease ends.
-        if (!inventory.driveMode(a, mode)) return "mode: restore";
-        if (!airMirror.restore(c, inventory.player, localId)) return "inventory: air restore";
-        if (!inventory.syncSelection(a, selection, std::nullopt)) return "inventory: selection restore";
-        if (offhand) applyOffhand(inventory, a, *offhand);
-        offhand.reset();
-        if (!restoreArmor(c, inventory, a)) return "inventory: armor restore";
-        if (!resetAttributes()) return "inventory: attributes restore";
-        return nullptr;
+    void mirrorOffhand(InventoryView const& local, Anchors const& a, std::optional<McTagOwner> const& target) {
+        switch (core::replay::evaluateObserverOffhand(target.has_value(), offhand.has_value())) {
+        case EquipmentAction::Keep: break;
+        case EquipmentAction::Apply: applyOffhand(local, a, *target); break;
+        case EquipmentAction::Restore:
+            applyOffhand(local, a, *offhand);
+            offhand.reset();
+            break;
+        }
     }
 };
 
@@ -717,6 +761,44 @@ struct NativeBaseline {
         }
         handItem.reset();
         return true;
+    }
+
+    char const* restoreMirror(Context& c, void* live, InventoryView const& local, Anchors const& a) {
+        if (hud && hud->localId && actorRuntimeId(local.player) != hud->localId) return "inventory: observer changed";
+        if (hud && hud->offhand && !local.setOffhand) return "hand: offhand restore";
+        for (auto step : core::replay::kObserverHudRestoreOrder) {
+            if (!hud && step != HudStep::Skin) continue;
+            switch (step) {
+            case HudStep::Mode:
+                if (!local.driveMode(a, hud->mode)) return "mode: restore";
+                break;
+            case HudStep::Air:
+                if (!hud->airMirror.restore(c, local.player, hud->localId)) return "inventory: air restore";
+                break;
+            case HudStep::HotbarAndSelection:
+                if (!local.syncSelection(a, hud->selection, std::nullopt)) return "inventory: selection restore";
+                break;
+            case HudStep::Offhand: hud->mirrorOffhand(local, a, std::nullopt); break;
+            case HudStep::Armor:
+                if (!hud->restoreArmor(c, local, a)) return "inventory: armor restore";
+                break;
+            case HudStep::Attributes:
+                if (!hud->resetAttributes()) return "inventory: attributes restore";
+                break;
+            case HudStep::Skin:
+                // All HUD writes succeeded. Failed steps leave the lease for the shared retry budget.
+                if (hud) {
+                    hud.reset();
+                    modeLease.endHud(true);
+                }
+                if (skin) {
+                    applySkin(live, a, *skin);
+                    skin.reset();
+                }
+                break;
+            }
+        }
+        return nullptr;
     }
 };
 NativeBaseline& nativeBaseline() {
@@ -975,61 +1057,54 @@ struct ScopedHandPass {
         for (size_t i = 0; i < offsets.size(); ++i) writeField(heightOwner, offsets[i], values[i]);
     }
 
-    void applyHeights(void* subject, core::replay::ReplaySampleTime time) {
+    void applyHeights(void* subject, core::replay::ReplaySampleTime time, bool changed) {
         auto* renderer = liveRenderer();
         if (!renderer || !readHeights(renderer, savedHeights)) return;
         auto const& observer = context.presentation.observer;
-        int slot = observer.recordedHotbarSlot.value_or(local.selected);
-        if (!observer.followingRecorder && !observer.recordedHotbarSlot) {
+        auto const source = core::replay::resolveReplayHandSlotSource(
+            observer.followingRecorder, observer.recordedHotbarSlot.has_value()
+        );
+        int selected = local.selected;
+        if (source == core::replay::ReplayHandSlotSource::Remote) {
             InventoryView remote;
             if (!remote.resolve(subject, anchors)) return;
-            slot = remote.selected;
+            selected = remote.selected;
         }
-        if (slot < 0 || slot >= 9) return;
+        // Never animate a clamped substitute for an invalid recorded slot.
+        if (observer.recordedHotbarSlot && !core::replay::isValidHotbarSlot(*observer.recordedHotbarSlot)) return;
+        auto const hotbar = core::replay::evaluateReplayHotbar(
+            observer.followingRecorder, observer.recordedHotbarSlot, selected
+        );
+        int const slot = hotbar.selected;
         uint64_t const rid = actorRuntimeId(subject);
         if (!rid) return;
         std::string mainItem, offItem;
         {
             std::lock_guard lock(context.mutex);
             if (context.observed.session != guard.sessionId) return;
-            constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
             auto const& items = context.observed.equipment;
-            if (auto it = items.find({equipment, rid}); it != items.end() && !it->second.payload.empty()) {
-                if (it->second.payload.back() == 0) mainItem = equipmentItemPayload(it->second.payload, 0);
-                if (it->second.payload.back() == 119) offItem = equipmentItemPayload(it->second.payload, 119);
-            }
-            if (auto it = items.find({equipment | 0x8000u, rid});
-                offItem.empty() && it != items.end() && !it->second.payload.empty() && it->second.payload.back() == 119)
-                offItem = equipmentItemPayload(it->second.payload, 119);
+            mainItem = handPacket(items, rid, false, equipmentItemPayload);
+            offItem  = handPacket(items, rid, true, equipmentItemPayload);
         }
-        auto& state = handAnimation;
-        constexpr auto offSlot = core::replay::HandOffhandSlot;
-        float main = 1.0f, off = 1.0f;
-        if (!time.isValid()) {
-            state.tick = -1;
+        auto&             state      = handAnimation;
+        constexpr auto    offSlot    = core::replay::HandOffhandSlot;
+        constexpr int64_t maxCatchUp = 20;
+        auto const ticks = core::replay::evaluateReplayHandTicks(state.tick, time, changed, maxCatchUp);
+        if (ticks.snap) {
             state.main.snap(slot);
             state.off.snap(offSlot);
             state.mainItem = mainItem;
-            state.offItem = offItem;
-        } else {
-            auto const tick = time.requiredAppliedTick();
-            if (state.tick < 0 || tick < state.tick || tick - state.tick > core::replay::HandSwayResetTicks) {
-                state.tick = tick;
-                state.main.snap(slot);
-                state.off.snap(offSlot);
-                state.mainItem = mainItem;
-                state.offItem = offItem;
-            }
-            while (state.tick < tick) {
-                ++state.tick;
-                if (state.main.step(state.mainItem == mainItem, isEmptyEquipmentItem(mainItem), slot))
-                    state.mainItem = mainItem;
-                if (state.off.step(state.offItem == offItem, isEmptyEquipmentItem(offItem), offSlot))
-                    state.offItem = offItem;
-            }
-            main = state.main.height(time.partialTick());
-            off = state.off.height(time.partialTick());
+            state.offItem  = offItem;
         }
+        for (int64_t i = 0; i < ticks.steps; ++i) {
+            if (state.main.step(state.mainItem == mainItem, isEmptyEquipmentItem(mainItem), slot))
+                state.mainItem = mainItem;
+            if (state.off.step(state.offItem == offItem, isEmptyEquipmentItem(offItem), offSlot))
+                state.offItem = offItem;
+        }
+        state.tick = ticks.tick;
+        float const main = state.main.height(ticks.partial);
+        float const off  = state.off.height(ticks.partial);
         heightOwner = renderer;
         writeHeights({main, main, off, off});
     }
@@ -1302,7 +1377,7 @@ struct ScopedHandPass {
             handAnimation.guard = guard;
             handAnimation.subject = subject;
         }
-        applyHeights(subject, time);
+        applyHeights(subject, time, selection.resetHandAnimation);
         // Feed native sway and bob with subject angles and motion, leaving camera position untouched.
         auto borrow = [&](int32_t offset, auto&& copy) {
             auto to = actorComponent(local.player, offset);
@@ -1692,11 +1767,15 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     std::optional<ScopedHandPass> pass(std::in_place, c, local, a);
     void const*                   carried{};
     // The recorder uses the observer's packet-fed inventory and the confirmed HUD selection.
-    if (!o.followingRecorder) {
-        if (!local.setCarried) return fail("hand: carried setter");
-        if (auto item = observedHand(c, subject, a, false)) {
+    if (!o.followingRecorder && !local.setCarried) return fail("hand: carried setter");
+    auto item = o.followingRecorder ? std::nullopt : observedHand(c, subject, a, false);
+    using ItemSource = core::replay::ReplayHandItemSource;
+    auto const source = core::replay::resolveReplayHandItemSource(o.followingRecorder, item.has_value());
+    if (source != ItemSource::LocalInventory) {
+        if (source == ItemSource::ObservedEquipment) {
             recordedHand.emplace(a, *item);
             carried = recordedHand->stack.bytes;
+            item.reset();
         } else {
             InventoryView remote;
             if (!remote.resolve(subject, a) || local.container == remote.container)
@@ -1766,18 +1845,7 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         });
         if (reuse == core::replay::ObserverMirrorReuseAction::FullRestoreThenApply) {
             auto const guard = c.presentationGuard;
-            if (saved.hud) {
-                if (auto error = saved.hud->restore(c, local, a)) {
-                    saved.modeLease.endHud(false);
-                    return error;
-                }
-                saved.hud.reset();
-                saved.modeLease.endHud(true);
-            }
-            if (saved.skin) {
-                applySkin(player, a, *saved.skin);
-                saved.skin.reset();
-            }
+            if (auto error = saved.restoreMirror(c, player, local, a)) return error;
             // Native restore can re-enter and change the receiver, mode or selected slot.
             if (o.mirrorHud || o.mirrorSkin) {
                 if (guard != c.presentationGuard || guard != currentGuard(c) || localPlayer(c, a) != player
@@ -1817,22 +1885,39 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         air.capture(c, player, observer);
         air.drivenMode = targetMode.value_or(saved.hud->mode);
         saved.modeLease.beginHud(owner, local.mode);
-        // kObserverHudApplyOrder: driveMode must verify the original selection before any slot writes.
-        if (!local.driveMode(a, air.drivenMode)) return "mode: Player setter rejected change";
     }
-    if (skin) saved.skin = std::move(skin);
-    saved.player = subject ? player : nullptr;
-    if (o.mirrorSkin) {
-        auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff, a);
-        if (!current) return "skin: observer reference";
-        if (readField<void*>(current, 0) != targetSkin.sp.ptr) applySkin(player, a, targetSkin);
-    }
-    if (o.mirrorHud) {
-        if (saved.hud->offhand) {
-            applyOffhand(local, a, targetOffhand ? *targetOffhand : *saved.hud->offhand);
-            if (!targetOffhand) saved.hud->offhand.reset();
+    HudEquipment snapshot;
+    for (auto step : core::replay::kObserverHudApplyOrder) {
+        if (!o.mirrorHud && step != HudStep::Skin) continue;
+        switch (step) {
+        case HudStep::Mode:
+            // Verify the original selection before any slot writes.
+            if (!local.driveMode(a, saved.hud->airMirror.drivenMode)) return "mode: Player setter rejected change";
+            break;
+        case HudStep::Skin:
+            if (skin) saved.skin = std::move(skin);
+            saved.player = subject ? player : nullptr;
+            if (o.mirrorSkin) {
+                auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff, a);
+                if (!current) return "skin: observer reference";
+                if (readField<void*>(current, 0) != targetSkin.sp.ptr) applySkin(player, a, targetSkin);
+            }
+            break;
+        case HudStep::Offhand: saved.hud->mirrorOffhand(local, a, targetOffhand); break;
+        case HudStep::Air:
+            if (auto error = saved.hud->mirrorAir(c, local, subject, snapshot)) return error;
+            break;
+        case HudStep::HotbarAndSelection:
+            if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot))
+                return "inventory: selection rejected";
+            break;
+        case HudStep::Armor:
+            if (auto error = saved.hud->mirrorArmor(c, local, a, snapshot)) return error;
+            break;
+        case HudStep::Attributes:
+            if (auto error = saved.hud->mirrorAttributes(snapshot)) return error;
+            break;
         }
-        return saved.hud->mirrorEquipment(c, local, subject, a, o.recordedHotbarSlot);
     }
     return nullptr;
 }
@@ -2056,9 +2141,17 @@ void restorePresentationImpl(
                           && guard.sessionId == rt.worldSessionId() && !rt.isStopping();
     if (sameSession && rt.isInWorld()) {
         auto const current = currentGuard(c);
-        if (current.sessionId == guard.sessionId && current.dimensionId != guard.dimensionId) {
+        auto const dimension = core::replay::evaluateObserverDimension(
+            current.sessionId == guard.sessionId,
+            current.dimensionId != guard.dimensionId,
+            saved.modeLease.hasAnyLease(),
+            dimensionChangeOnly,
+            presentationHooks.restorePending,
+            presentationHooks.closing
+        );
+        if (dimension.rebindGuard) {
             // Observer identity and fog are dimension-scoped; keep the other session baselines.
-            if (saved.modeLease.hasAnyLease()) saved.clearPlayer();
+            if (dimension.discardPlayer) saved.clearPlayer();
             resetWorldEnvFrameCaches();
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
             presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
@@ -2066,7 +2159,9 @@ void restorePresentationImpl(
                 std::scoped_lock lock(c.mutex);
                 c.presentationGuard = guard = current;
             }
-            if (dimensionChangeOnly && !presentationHooks.restorePending && !presentationHooks.closing) return;
+            // A detach may have joined while the new guard was being published.
+            if (dimension.retainSessionBaselines && !presentationHooks.restorePending && !presentationHooks.closing)
+                return;
         }
     }
     presentationHooks.reset();
@@ -2114,30 +2209,36 @@ void restorePresentationImpl(
     }
     // All unresolved receivers share one budget for this restoration.
     bool const liveSession = sameSession && rt.isInWorld() && currentGuard(c) == guard;
-    if (pending) ++saved.restoreAttempts;
-    auto const retry = core::replay::evaluateRestoreRetry(saved.restoreAttempts, 3, !pending);
-    if (retry == core::replay::RestoreRetryAction::Retry && liveSession && !presentationHooks.closing) {
+    auto const restore = core::replay::evaluateObserverRestore(
+        saved.restoreAttempts,
+        pending,
+        liveSession,
+        presentationHooks.closing,
+        saved.modeLease.hasAnyLease(),
+        saved.player != nullptr
+    );
+    saved.restoreAttempts = restore.attempts;
+    if (restore.defer) {
         std::lock_guard lock(fence.mutex);
         if (cancelRequested) fence.detachCancel = true;
         deferRestoreLocked(c, mode);
         return;
     }
-    bool const keepLease = liveSession && saved.modeLease.hasAnyLease();
-    if (keepLease && retry == core::replay::RestoreRetryAction::KeepLeaseAfterExhaustion) {
+    if (restore.markExhausted) {
         saved.modeLease.markRestoreExhausted();
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Observer restore exhausted; retaining owner and baseline");
-    } else if (!keepLease && (pending || saved.player || hasSavedWeatherFog(guard) || c.baseline)) {
+    } else if (!restore.keepLease && (pending || saved.player || hasSavedWeatherFog(guard) || c.baseline)) {
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding unresolved presentation baselines after teardown or retry limit");
     }
     resetWorldEnvFrameCaches();
-    if (keepLease) {
+    if (restore.keepLease) {
         saved.restoreAttempts = 0;
         saved.perspective.reset();
     } else saved.clear();
     {
         std::scoped_lock lock(c.mutex);
         // Keep the guard for an explicit retry, but stop automatic retries after the budget.
-        if (!keepLease || !saved.player) c.presentationGuard.reset();
+        if (!restore.keepGuard) c.presentationGuard.reset();
         c.presentation = {};
     }
     c.baseline.reset();
@@ -2422,14 +2523,21 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         }
         rt.setEntityVisibility(std::move(visibility));
         bool const exportingNow = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
-        bool const hideSubject  = v.hideSubject && !camera.thirdPerson;
+        // Android gates the hide request on active export. Sample again after the
+        // environment write, once we can resolve the subject against the committed presentation.
+        auto const visualPlan = [&](bool followingPlayer, bool wholeHudHidden) {
+            return core::replay::evaluateObserverVisuals(
+                v.hideSubject, camera.thirdPerson, wholeHudHidden, c.baselineHud, followingPlayer, wholeHudHidden
+            );
+        };
+        bool const hideSubject = visualPlan(false, false).hideSubject;
         rt.setFollowedSubjectHidden(
             hideSubject ? o.subjectActorId.value_or(0) : 0,
             hideSubject ? o.followedRuntimeId : 0,
             exportingNow
         );
         visuals::setHudHiddenForExport(v.hideHud);
-        rt.setForceHideHud(visuals::isWholeHudHiddenNow() || c.baselineHud);
+        rt.setForceHideHud(visualPlan(false, visuals::isWholeHudHiddenNow()).hideHud);
         if (auto reason = baseline ? writeEnvironment(c, g, e, *baseline) : nullptr) {
             {
                 std::scoped_lock lock(c.mutex);
@@ -2447,8 +2555,8 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         }
         auto* subject = o.followActive ? subjectPlayer(c.level.load(), c.presentation.observer, a) : nullptr;
         std::optional<int> drivenHudMode;
-        if (subject && !camera.thirdPerson && !visuals::isWholeHudHiddenNow()
-            && isCodePtrInImage(a.playerGetGameTypeVa, a)) {
+        auto const visual = visualPlan(subject != nullptr, visuals::isWholeHudHiddenNow());
+        if (visual.driveHud && isCodePtrInImage(a.playerGetGameTypeVa, a)) {
             bool const hideHotbar = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
             drivenHudMode         = subjectMode(subject, a, o.followingRecorder, hideHotbar);
         }
@@ -2485,17 +2593,23 @@ Result<RenderedCamera> AndroidViewDriver::readRenderedCamera(WorldGuard g) {
         auto& overlay = platform::android::AndroidEglOverlay::instance();
         auto  frame   = overlay.frameCount();
         auto  v       = rt.currentRendererCameraState();
-        if (!v) return unavailable("readRenderedCamera");
+        // Android publishes the effective FOV in the renderer snapshot. A live player
+        // pose cannot supply a frame-matched client camera when the snapshot is absent.
+        auto const source = core::replay::resolveReplayCameraReadSource(v.has_value(), /*client=*/false);
+        if (source == core::replay::ReplayCameraReadSource::Unavailable) return unavailable("readRenderedCamera");
+        auto const fov = core::replay::resolveReplayCameraFov(v->fov, core::camera::kDefaultCameraFov);
         auto const& a      = rt.anchors();
         auto*       player = localPlayer(c, a);
         auto*       camera = actorComponent(c.clientInstance.load(), a.ciCameraEntityOff);
         RenderedCamera result{
-            {{v->x, v->y, v->z}, v->yaw, v->pitch, v->roll, v->fov, true},
+            {{v->x, v->y, v->z}, v->yaw, v->pitch, v->roll, fov, true},
             {},
             player && camera && camera != checkedPointer(reinterpret_cast<uintptr_t>(player)),
             frame
         };
-        if (player && !result.foreignCamera && playerSleeping(player)) result.sleepingView = result.pose;
+        bool const sleeping = player && !result.foreignCamera && playerSleeping(player);
+        if (core::replay::shouldCaptureReplaySleepingView(sleeping, result.foreignCamera))
+            result.sleepingView = result.pose;
         if (frame != overlay.frameCount()) return failure(ErrorCode::Busy, "readRenderedCamera", "Frame changed");
         return result;
     });
