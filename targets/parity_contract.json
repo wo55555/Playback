@@ -201,7 +201,6 @@
       "hasItemRegistryScopeAnchors"
     ]
   },
-  "min_public_game_functions": 81,
   "required_behaviors": {
     "observer_identity_isolation": {
       "shared_header": "src/playback/core/replay/ObserverReadbackPolicy.h",

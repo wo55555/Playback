@@ -1,4 +1,6 @@
+import contextlib
 import datetime
+import io
 import json
 from pathlib import Path
 import re
@@ -443,6 +445,71 @@ class ParityContractChecks(unittest.TestCase):
         _write_files(self.root, {f'src/playback/platform/windows/visuals/{hand}': '// hand pass\n'})
         errors = check_arch._check_windows_hook_mapping(mapping, {})
         self.assertIn(f'[parity-contract] windows_hook_mapping: missing mapping for {hand}', errors)
+
+    def test_mod_entry_line_count_warns_not_fails(self):
+        win = 'src/playback/platform/windows/WindowsModEntry.cpp'
+        and_ = 'src/playback/platform/android/AndroidModEntry.cpp'
+        filler = '\n'.join(['// filler'] * 305)
+        preload = 'bool load() { preloadBundledFfmpegDlls(); return true; }\nbool enable() { return true; }\n'
+        _write_files(self.root, {win: preload + filler + '\n', and_: filler + '\n'})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            errors = check_arch.check_clean_u1()
+        self.assertEqual(errors, [])
+        self.assertIn('[mod-entry][warn] windows/WindowsModEntry.cpp', buf.getvalue())
+        self.assertIn('[mod-entry][warn] android/AndroidModEntry.cpp', buf.getvalue())
+
+        _write_files(self.root, {win: 'bool load() { return true; }\nbool enable() { startEncoderDetection(); }\n'})
+        with contextlib.redirect_stdout(io.StringIO()):
+            errors = check_arch.check_clean_u1()
+        self.assertEqual(len(errors), 1)
+        self.assertIn('preloadBundledFfmpegDlls', errors[0])
+
+    def test_anchor_policy_no_count_floor_or_nonempty_boundary(self):
+        _write_files(self.root, {
+            'targets/matrix.json': json.dumps({'targets': [{'os': 'android', 'tier': 'active', 'mc_version': '26.10'}]}),
+            'src/playback/platform/android/runtime/AndroidGameAnchors.h':
+                'struct A { bool hasCoreAnchors() const noexcept { return true; } };\n',
+            'src/playback/platform/android/runtime/AndroidPacketAnchors.h': 'struct P {};\n',
+        })
+        policy = {
+            'supported_version_lines': ['1.26.10'],
+            'required_all_versions': ['hasCoreAnchors'],
+            'version_boundaries': [],
+            'internal_predicates': [],
+        }
+        self.assertEqual(check_arch._check_anchor_policy(policy), set())
+
+        overlap = dict(policy, internal_predicates=['hasCoreAnchors'])
+        with self.assertRaisesRegex(ValueError, 'overlaps'):
+            check_arch._check_anchor_policy(overlap)
+
+        unknown = dict(policy, required_all_versions=['hasMissingAnchors'])
+        with self.assertRaisesRegex(ValueError, 'unknown Android anchor predicates'):
+            check_arch._check_anchor_policy(unknown)
+
+    def test_driver_filename_parity_allows_different_names(self):
+        _write_files(self.root, {
+            'src/playback/platform/windows/drivers/WinUnifiedDriver.cpp': '// win\n',
+            'src/playback/platform/android/drivers/AndWorldDriver.cpp': '// android\n',
+        })
+        self.assertEqual(check_arch.check_driver_filename_parity(), [])
+
+        methods = {'ISystemCap': {'bool init()'}}
+        found = {}
+        ok = 'struct Impl final : public ISystemCap { bool init() override { return true; } };\n'
+        self.assertEqual(check_arch._driver_errors('WinUnifiedDriver.cpp', ok, None, methods, found), [])
+        self.assertEqual(found, {'ISystemCap': ['WinUnifiedDriver.cpp']})
+
+        missing_override = 'struct Impl final : public ISystemCap {};\n'
+        errors = check_arch._driver_errors('WinUnifiedDriver.cpp', missing_override, None, methods, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn('missing override definition for ISystemCap', errors[0])
+
+        unknown_iface = 'struct Impl final : public IUnknownCap {};\n'
+        errors = check_arch._driver_errors('WinUnifiedDriver.cpp', unknown_iface, None, methods, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn('unexpected or duplicate final subclass of IUnknownCap', errors[0])
 
 
 if __name__ == '__main__':
