@@ -3,11 +3,13 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::core::format {
@@ -27,6 +29,35 @@ enum class PersistentPacketKind : std::uint8_t { Ignore, BlockUpdate, ItemUpdate
     default:
         return PersistentPacketKind::Ignore;
     }
+}
+
+struct PersistentSectionPlan {
+    std::int16_t absoluteY{};
+    std::int8_t  offsetY{};
+    bool         allAir{};
+};
+
+[[nodiscard]] constexpr std::optional<PersistentSectionPlan> planPersistentSection(
+    std::int64_t x,
+    std::int64_t y,
+    std::int64_t z,
+    std::int32_t columnX,
+    std::int32_t columnZ,
+    std::int32_t minY,
+    std::int32_t maxY,
+    bool         success,
+    bool         allAir,
+    bool         duplicate
+) noexcept {
+    if (x != columnX || z != columnZ || duplicate || (!success && !allAir)) return std::nullopt;
+    if (y < minY || y >= maxY || !std::in_range<std::int16_t>(y)) return std::nullopt;
+    auto const offsetY = y - minY;
+    if (!std::in_range<std::int8_t>(offsetY)) return std::nullopt;
+    return PersistentSectionPlan{static_cast<std::int16_t>(y), static_cast<std::int8_t>(offsetY), allAir};
+}
+
+[[nodiscard]] constexpr bool persistentSectionBytesValid(bool allAir, std::string_view bytes) noexcept {
+    return allAir || !bytes.empty();
 }
 
 struct PersistentSubChunkData {
@@ -53,6 +84,36 @@ struct PersistentChunkColumn {
 
     bool operator==(PersistentChunkColumn const&) const = default;
 };
+
+[[nodiscard]] constexpr bool persistentUsesSignedBlockY(std::int32_t version) noexcept {
+    return version >= 944;
+}
+
+[[nodiscard]] constexpr bool persistentBlockBatchValid(std::size_t count, std::optional<std::size_t> remaining) noexcept {
+    return count <= 4096 && (!remaining || count <= *remaining / 7);
+}
+
+enum class PersistentRuntimeLookup : std::uint8_t { PaletteHash, Sequential, ScanHash, Skip };
+
+[[nodiscard]] constexpr PersistentRuntimeLookup planPersistentRuntimeLookup(
+    bool          hashed,
+    bool          hashModeKnown,
+    std::uint32_t id,
+    std::size_t   count,
+    bool          paletteTried,
+    bool          sequentialTried,
+    bool          canScan
+) noexcept {
+    using Lookup = PersistentRuntimeLookup;
+    if (!paletteTried && (hashed || !hashModeKnown)) return Lookup::PaletteHash;
+    if (!sequentialTried && !hashed && id < count) return Lookup::Sequential;
+    // Packet normalization can replace a sequential ID with a portable hash.
+    return canScan && count > 0 ? Lookup::ScanHash : Lookup::Skip;
+}
+
+[[nodiscard]] constexpr bool persistentBlockRecordable(bool resolved, std::string_view nbt) noexcept {
+    return resolved && !nbt.empty();
+}
 
 enum class PersistentBlockPreflightAction : std::uint8_t {
     Proceed,
@@ -138,6 +199,23 @@ enum class PersistentItemSlotKind : uint8_t {
     ArmorFeet  = 5,
     ArmorBody  = 6,
 };
+
+inline constexpr std::array<PersistentItemSlotKind, 5> kPersistentArmorSlots{
+    PersistentItemSlotKind::ArmorHead,
+    PersistentItemSlotKind::ArmorChest,
+    PersistentItemSlotKind::ArmorLegs,
+    PersistentItemSlotKind::ArmorFeet,
+    PersistentItemSlotKind::ArmorBody,
+};
+
+enum class PersistentItemCaptureAction : std::uint8_t { EmitEmpty, EmitNonEmpty, Invalid };
+
+[[nodiscard]] constexpr PersistentItemCaptureAction
+planPersistentItemCapture(bool sourceNonEmpty, std::string_view nbt) noexcept {
+    using Action = PersistentItemCaptureAction;
+    if (!sourceNonEmpty) return Action::EmitEmpty;
+    return nbt.empty() ? Action::Invalid : Action::EmitNonEmpty;
+}
 
 [[nodiscard]] constexpr std::optional<PersistentItemSlotKind>
 mapEquipmentContainerToPersistentSlot(std::uint8_t containerId) noexcept {

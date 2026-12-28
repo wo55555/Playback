@@ -25,8 +25,51 @@ struct ReplayWorldSpec {
 [[nodiscard]] bool             isReplayWorldId(std::string_view levelId) noexcept;
 [[nodiscard]] std::string      createReplayWorldId();
 
+[[nodiscard]] constexpr bool isReplayInitialDimension(std::int32_t id) noexcept {
+    return id >= 0 && id <= 2;
+}
+
 [[nodiscard]] inline bool isValidReplayLaunchTarget(std::string_view levelId, std::int32_t initialDimensionId) noexcept {
-    return isReplayWorldId(levelId) && initialDimensionId >= 0 && initialDimensionId <= 2;
+    return isReplayWorldId(levelId) && isReplayInitialDimension(initialDimensionId);
+}
+
+enum class ReplayCreationMode : std::uint8_t { Spectator };
+enum class ReplayCreationGenerator : std::uint8_t { Flat, Void };
+enum class ReplayCommandAccess : std::uint8_t { Owner };
+enum class ReplayPlayerAccess : std::uint8_t { Operator };
+
+struct ReplayCreationRules {
+    ReplayCreationMode      mode;
+    ReplayCreationGenerator generator;
+    ReplayCommandAccess     commands;
+    ReplayPlayerAccess      player;
+    bool                    forceMode;
+    bool                    immutable;
+    bool                    multiplayer;
+    bool                    lan;
+    bool                    disableInteractions;
+    bool                    cheatsEnabled;
+    bool                    commandsEnabled;
+    bool                    lockTime;
+    bool                    lockGameRules;
+};
+
+[[nodiscard]] constexpr ReplayCreationRules replayCreationRules(bool useVoid) noexcept {
+    return {
+        .mode                = ReplayCreationMode::Spectator,
+        .generator           = useVoid ? ReplayCreationGenerator::Void : ReplayCreationGenerator::Flat,
+        .commands            = ReplayCommandAccess::Owner,
+        .player              = ReplayPlayerAccess::Operator,
+        .forceMode           = false,
+        .immutable           = false,
+        .multiplayer         = false,
+        .lan                 = false,
+        .disableInteractions = false,
+        .cheatsEnabled       = true,
+        .commandsEnabled     = true,
+        .lockTime            = true,
+        .lockGameRules       = true,
+    };
 }
 
 // Lists existing directories in worldsRoot whose filename matches isReplayWorldId(...),

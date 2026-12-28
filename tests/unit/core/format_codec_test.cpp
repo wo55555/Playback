@@ -1,5 +1,6 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/ModDataCodec.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
@@ -329,6 +330,80 @@ makeChannelDesc(uint32_t kind, uint32_t version, char const* name, ChannelSink& 
     desc.onRecord   = &ChannelSink::onRecord;
     desc.onReset    = &ChannelSink::onReset;
     return desc;
+}
+
+TEST(PersistentChunkCodecTest, PersistentSectionAdmission) {
+    auto const bottom = planPersistentSection(2, -4, -1, 2, -1, -4, 20, true, false, false);
+    ASSERT_TRUE(bottom);
+    EXPECT_EQ(bottom->absoluteY, -4);
+    EXPECT_EQ(bottom->offsetY, 0);
+    EXPECT_FALSE(bottom->allAir);
+    auto const top = planPersistentSection(2, 19, -1, 2, -1, -4, 20, false, true, false);
+    ASSERT_TRUE(top);
+    EXPECT_EQ(top->absoluteY, 19);
+    EXPECT_EQ(top->offsetY, 23);
+    EXPECT_TRUE(top->allAir);
+
+    EXPECT_FALSE(planPersistentSection(3, 0, -1, 2, -1, -4, 20, true, false, false));
+    EXPECT_FALSE(planPersistentSection(2, 0, -2, 2, -1, -4, 20, true, false, false));
+    EXPECT_FALSE(planPersistentSection(2, -5, -1, 2, -1, -4, 20, true, false, false));
+    EXPECT_FALSE(planPersistentSection(2, 20, -1, 2, -1, -4, 20, false, true, false));
+    EXPECT_FALSE(planPersistentSection(2, 0, -1, 2, -1, -4, 20, true, false, true));
+    EXPECT_FALSE(planPersistentSection(2, 0, -1, 2, -1, -4, 20, false, false, false));
+
+    EXPECT_TRUE(planPersistentSection(0, 32767, 0, 0, 0, 32640, 32769, true, false, false));
+    EXPECT_FALSE(planPersistentSection(0, 32768, 0, 0, 0, 32768, 32769, true, false, false));
+    EXPECT_FALSE(planPersistentSection(0, -32769, 0, 0, 0, -32769, 0, true, false, false));
+    EXPECT_FALSE(planPersistentSection(0, 124, 0, 0, 0, -4, 125, true, false, false));
+
+    EXPECT_FALSE(persistentSectionBytesValid(false, {}));
+    EXPECT_TRUE(persistentSectionBytesValid(false, "section"));
+    EXPECT_TRUE(persistentSectionBytesValid(true, {}));
+    EXPECT_TRUE(persistentSectionBytesValid(true, "entities"));
+}
+
+TEST(PersistentChunkCodecTest, PersistentArmorOrderAndCapture) {
+    using Slot   = PersistentItemSlotKind;
+    using Action = PersistentItemCaptureAction;
+    constexpr std::array expected{Slot::ArmorHead, Slot::ArmorChest, Slot::ArmorLegs, Slot::ArmorFeet, Slot::ArmorBody};
+    EXPECT_EQ(kPersistentArmorSlots, expected);
+    EXPECT_EQ(planPersistentItemCapture(false, {}), Action::EmitEmpty);
+    EXPECT_EQ(planPersistentItemCapture(false, "stale"), Action::EmitEmpty);
+    EXPECT_EQ(planPersistentItemCapture(true, {}), Action::Invalid);
+    EXPECT_EQ(planPersistentItemCapture(true, "nbt"), Action::EmitNonEmpty);
+}
+
+TEST(PersistentChunkCodecTest, PersistentBlockWireLimits) {
+    EXPECT_FALSE(persistentUsesSignedBlockY(943));
+    EXPECT_TRUE(persistentUsesSignedBlockY(944));
+    EXPECT_TRUE(persistentUsesSignedBlockY(945));
+    EXPECT_TRUE(persistentBlockBatchValid(0, 0));
+    EXPECT_TRUE(persistentBlockBatchValid(4096, std::nullopt));
+    EXPECT_FALSE(persistentBlockBatchValid(4097, std::nullopt));
+    EXPECT_TRUE(persistentBlockBatchValid(4096, 4096 * 7));
+    EXPECT_FALSE(persistentBlockBatchValid(4096, 4096 * 7 - 1));
+    EXPECT_FALSE(persistentBlockBatchValid(4097, 4097 * 7));
+    EXPECT_FALSE(persistentBlockRecordable(false, "nbt"));
+    EXPECT_FALSE(persistentBlockRecordable(true, {}));
+    EXPECT_TRUE(persistentBlockRecordable(true, "nbt"));
+}
+
+TEST(PersistentChunkCodecTest, PersistentRuntimeFallback) {
+    using Lookup = PersistentRuntimeLookup;
+    EXPECT_EQ(planPersistentRuntimeLookup(true, true, 1, 0, false, false, false), Lookup::PaletteHash);
+    EXPECT_EQ(planPersistentRuntimeLookup(true, true, 1, 2, true, false, true), Lookup::ScanHash);
+    EXPECT_EQ(planPersistentRuntimeLookup(true, true, 1, 2, true, false, false), Lookup::Skip);
+
+    // Unknown mode tries the palette before treating an in-range ID as an index.
+    EXPECT_EQ(planPersistentRuntimeLookup(false, false, 1, 2, false, false, true), Lookup::PaletteHash);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, false, 1, 2, true, false, true), Lookup::Sequential);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, false, 1, 2, true, true, true), Lookup::ScanHash);
+
+    EXPECT_EQ(planPersistentRuntimeLookup(false, true, 1, 2, false, false, true), Lookup::Sequential);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, true, 1, 2, false, true, true), Lookup::ScanHash);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, true, 2, 2, false, false, true), Lookup::ScanHash);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, true, 2, 2, false, false, false), Lookup::Skip);
+    EXPECT_EQ(planPersistentRuntimeLookup(false, true, 0, 0, false, false, true), Lookup::Skip);
 }
 
 // --- ChunkCacheCodec tests ---

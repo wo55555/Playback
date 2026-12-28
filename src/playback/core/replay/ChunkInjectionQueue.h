@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
@@ -23,6 +24,64 @@ enum class ChunkDrainStatus : uint8_t {
 enum class SubChunkApplyResult : uint8_t {
     Applied, Busy, Failed
 };
+
+enum class TerrainSectionState : std::uint8_t {
+    Normal, NeedsRequest, Received, Processing, WaitingCache, Processed, Finished, Other
+};
+enum class TerrainSerializeAction : std::uint8_t { SkipPlaceholder, Serialize, Busy };
+enum class TerrainInjectionAction : std::uint8_t { Ignore, Invalid, Apply, ResetAir, ResetAirAndApply };
+enum class TerrainSectionResult : std::uint8_t { Other, Success, AllAir };
+
+struct TerrainSectionPosition {
+    std::int64_t x{}, y{}, z{};
+};
+
+[[nodiscard]] constexpr TerrainSectionPosition terrainSectionPosition(
+    std::int32_t x,
+    std::int32_t y,
+    std::int32_t z,
+    std::int8_t  dx,
+    std::int8_t  dy,
+    std::int8_t  dz
+) noexcept {
+    return {std::int64_t{x} + dx, std::int64_t{y} + dy, std::int64_t{z} + dz};
+}
+
+[[nodiscard]] constexpr bool terrainColumnReady(bool loaded, bool empty, bool allowPlaceholder) noexcept {
+    return loaded && (!empty || allowPlaceholder);
+}
+
+[[nodiscard]] constexpr bool terrainSectionReadable(TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    return s == State::Normal || s == State::NeedsRequest || s == State::Finished;
+}
+
+[[nodiscard]] constexpr TerrainSerializeAction planTerrainSerialization(bool placeholder, TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    if (placeholder) return TerrainSerializeAction::SkipPlaceholder;
+    if (s == State::Normal || s == State::Processed || s == State::Finished) return TerrainSerializeAction::Serialize;
+    return TerrainSerializeAction::Busy;
+}
+
+[[nodiscard]] constexpr bool terrainInjectionBusy(TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    return s == State::Received || s == State::Processing || s == State::WaitingCache || s == State::Processed;
+}
+
+[[nodiscard]] constexpr TerrainInjectionAction
+planTerrainInjection(TerrainSectionPosition p, TerrainSectionResult r, bool empty) noexcept {
+    using Action = TerrainInjectionAction;
+    if (r == TerrainSectionResult::Other) return Action::Ignore;
+    if (!std::in_range<std::int32_t>(p.x) || !std::in_range<std::int32_t>(p.z) || !std::in_range<std::int8_t>(p.y)) {
+        return Action::Invalid;
+    }
+    if (r == TerrainSectionResult::Success) return empty ? Action::Invalid : Action::Apply;
+    return empty ? Action::ResetAir : Action::ResetAirAndApply;
+}
+
+[[nodiscard]] constexpr bool terrainEncodeAllAir(bool optionalBlobId, bool uniformAir) noexcept {
+    return !optionalBlobId && uniformAir;
+}
 
 struct ChunkPacket {
     uint16_t                packetId{};

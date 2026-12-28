@@ -5,6 +5,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -292,6 +293,69 @@ TEST(ReplayCameraControllerTest, ThirdPersonPreviewClipsAlongSubjectViewRay) {
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     EXPECT_TRUE(frame.thirdPersonValue);
     expectClippedFollow(frame, followEye.yaw, followEye.pitch);
+}
+
+TEST(ChunkInjectionQueueTest, TerrainColumnReadiness) {
+    for (bool allowPlaceholder : {false, true}) {
+        EXPECT_FALSE(terrainColumnReady(false, false, allowPlaceholder));
+        EXPECT_FALSE(terrainColumnReady(false, true, allowPlaceholder));
+        EXPECT_TRUE(terrainColumnReady(true, false, allowPlaceholder));
+        EXPECT_EQ(terrainColumnReady(true, true, allowPlaceholder), allowPlaceholder);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, TerrainSectionStateMatrix) {
+    using State  = TerrainSectionState;
+    using Action = TerrainSerializeAction;
+    struct Case {
+        State  state;
+        bool   readable;
+        Action serialization;
+        bool   injectionBusy;
+    };
+    constexpr Case cases[]{
+        {State::Normal, true, Action::Serialize, false},
+        {State::NeedsRequest, true, Action::Busy, false},
+        {State::Received, false, Action::Busy, true},
+        {State::Processing, false, Action::Busy, true},
+        {State::WaitingCache, false, Action::Busy, true},
+        {State::Processed, false, Action::Serialize, true},
+        {State::Finished, true, Action::Serialize, false},
+        {State::Other, false, Action::Busy, false},
+    };
+    for (auto const& c : cases) {
+        EXPECT_EQ(terrainSectionReadable(c.state), c.readable);
+        EXPECT_EQ(planTerrainSerialization(false, c.state), c.serialization);
+        EXPECT_EQ(planTerrainSerialization(true, c.state), Action::SkipPlaceholder);
+        EXPECT_EQ(terrainInjectionBusy(c.state), c.injectionBusy);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, TerrainInjectionAdmission) {
+    using Result = TerrainSectionResult;
+    using Action = TerrainInjectionAction;
+    constexpr auto low  = std::numeric_limits<std::int32_t>::min();
+    constexpr auto high = std::numeric_limits<std::int32_t>::max();
+    constexpr auto wide = terrainSectionPosition(high, low, low, 1, -1, -1);
+    EXPECT_EQ(wide.x, std::int64_t{high} + 1);
+    EXPECT_EQ(wide.y, std::int64_t{low} - 1);
+    EXPECT_EQ(wide.z, std::int64_t{low} - 1);
+    EXPECT_EQ(planTerrainInjection(wide, Result::Other, true), Action::Ignore);
+    EXPECT_EQ(planTerrainInjection({wide.x, 0, 0}, Result::Success, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, 0, wide.z}, Result::AllAir, true), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, -129, 0}, Result::Success, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, 128, 0}, Result::AllAir, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({low, -128, high}, Result::Success, false), Action::Apply);
+    EXPECT_EQ(planTerrainInjection({high, 127, low}, Result::Success, true), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({high, 127, low}, Result::AllAir, true), Action::ResetAir);
+    EXPECT_EQ(planTerrainInjection({}, Result::AllAir, false), Action::ResetAirAndApply);
+}
+
+TEST(ChunkInjectionQueueTest, TerrainAllAirWireLayout) {
+    EXPECT_TRUE(terrainEncodeAllAir(false, true));
+    EXPECT_FALSE(terrainEncodeAllAir(false, false));
+    EXPECT_FALSE(terrainEncodeAllAir(true, true));
+    EXPECT_FALSE(terrainEncodeAllAir(true, false));
 }
 
 TEST(ReplayChunkScheduleTest, LocatesTicksAcrossMultiChunkScheduleAndClampsOutOfRange) {

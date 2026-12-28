@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
@@ -15,7 +16,7 @@
 
 namespace playback::game::world::internal {
 
-inline constexpr int32_t kFirstCustomDimensionId = 1000;
+using core::protocol::kFirstCustomDimensionId;
 
 struct Synthetic {
     void const* old;

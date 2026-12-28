@@ -1,4 +1,6 @@
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/WorldSync.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
 
 namespace playback::platform::android::mc {
@@ -91,25 +93,41 @@ Status applied(bool result, char const* name) {
 }
 } // namespace internal
 
-namespace {
-bool validProfile(DimensionProfile const& p) {
-    return p.dimensionId >= core::protocol::kFirstCustomDimensionId && !p.name.empty()
-        && p.name.find('\0') == std::string::npos
-        && core::protocol::DimensionHeightBounds::validRange(p.bounds.minY, p.bounds.maxY);
-}
-} // namespace
-
 } // namespace playback::game::world
 
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world;
 using namespace game::world::internal;
+using core::protocol::WorldDimensionKind;
+using core::protocol::WorldDimensionMatch;
+using core::replay::ReplayLifecycleDecision;
+
+namespace {
+// The returned views borrow the launch status under progress->mutex.
+core::replay::ReplaySessionFacts launchFacts(LaunchStatus const& launch) {
+    return {
+        .activeId      = {},
+        .launchId      = launch.levelId,
+        .cancelledId   = {},
+        .launchPending = launch.progress == NativeProgress::Pending,
+    };
+}
+
+core::replay::ReplaySessionFacts worldFacts(Runtime const& rt, LaunchStatus const& launch) {
+    auto facts      = launchFacts(launch);
+    facts.inWorld   = rt.isInWorld();
+    facts.inServer  = rt.isInServer();
+    facts.leaveDone = rt.isLeaveGameDone();
+    return facts;
+}
+} // namespace
 
 class AndroidWorldSessionDriver final : public game::IWorldSessionCap {
     game::Context& mContext;
     // Protected by progress->mutex; a queued callback can outlive cancellation and an ID retry.
     std::shared_ptr<bool> mLaunchCancelled;
+    std::string           mCancelledLevelId;
 
 public:
     explicit AndroidWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -145,7 +163,7 @@ Result<std::optional<std::string>> AndroidWorldSessionDriver::readDimensionDefin
             std::lock_guard lock(c.mutex);
             if (c.observed.session != g.sessionId) return failed("readDimensionDefinitions");
             auto const& data = c.observed.definitions;
-            if (!data && g.dimensionId >= core::protocol::kFirstCustomDimensionId)
+            if (!data && core::protocol::classifyWorldDimension(g.dimensionId) == WorldDimensionKind::Custom)
                 return unavailable("readDimensionDefinitions", "No DimensionData for this session");
             std::vector<DimensionProfile> profiles;
             if (data && !core::protocol::parseDimensionDataPacket(*data, profiles))
@@ -160,11 +178,10 @@ Result<DimensionProfile> AndroidWorldSessionDriver::readDimensionProfile(WorldGu
         bool degraded    = true;
         auto [low, high] = rt.readDimensionHeightRange(g.dimensionId, &degraded);
         if (degraded) return unavailable("readDimensionProfile", "Native height range unavailable");
-        if (g.dimensionId >= 0 && g.dimensionId <= 2) {
-            constexpr char const* names[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
+        if (core::protocol::classifyWorldDimension(g.dimensionId) == WorldDimensionKind::Vanilla) {
             return DimensionProfile{
                 g.dimensionId,
-                names[g.dimensionId],
+                std::string(core::protocol::worldVanillaDimensionName(g.dimensionId)),
                 {low, high, false, false},
                 1
             };
@@ -175,14 +192,14 @@ Result<DimensionProfile> AndroidWorldSessionDriver::readDimensionProfile(WorldGu
         std::vector<DimensionProfile> profiles;
         if (bytes && core::protocol::parseDimensionDataPacket(*bytes, profiles))
             for (auto& p : profiles)
-                if (p.dimensionId == g.dimensionId && p.bounds.minY == low && p.bounds.maxY == high) return p;
+                if (p.dimensionId == g.dimensionId && core::protocol::matchesWorldDimensionBounds(p, low, high)) return p;
         return unavailable("readDimensionProfile", "No matching live definition");
     });
 }
 Status AndroidWorldSessionDriver::installDimensionDefinition(WorldGuard g, DimensionProfile const& p) {
     auto& c = mContext;
     return onGameThread(c, "installDimensionDefinition", g, [&](Runtime& rt) -> Status {
-        if (!validProfile(p)) return invalid("installDimensionDefinition");
+        if (!core::protocol::validWorldCustomProfile(p)) return invalid("installDimensionDefinition");
         if (!definitionInsertReady(rt)) return unavailable("installDimensionDefinition", "Definition anchors unresolved");
         if (!isSanePtr(liveLevel(g)) || !isSanePtr(activeContext().networkHandler.load()) || !rt.isPacketReplayReady())
             return failed("installDimensionDefinition");
@@ -194,12 +211,10 @@ Status AndroidWorldSessionDriver::installDimensionDefinition(WorldGuard g, Dimen
             if (c.observed.definitions && !core::protocol::parseDimensionDataPacket(*c.observed.definitions, profiles))
                 return failed("installDimensionDefinition");
         }
-        for (auto const& old : profiles) {
-            if (old.name != p.name && old.dimensionId != p.dimensionId) continue;
-            if (old.name == p.name && old.dimensionId == p.dimensionId && old.bounds.minY == p.bounds.minY
-                && old.bounds.maxY == p.bounds.maxY && old.generatorType == p.generatorType) return okStatus();
+        auto const match = core::protocol::matchWorldDimensionDefinitions(p, profiles);
+        if (match == WorldDimensionMatch::Exact) return okStatus();
+        if (match == WorldDimensionMatch::Conflict)
             return failure(ErrorCode::Rejected, "installDimensionDefinition", "Conflicting dimension definition");
-        }
         profiles.push_back(p);
         core::format::ByteBuffer wire;
         wire.writeUnsignedVarInt(static_cast<uint32_t>(profiles.size()));
@@ -223,8 +238,8 @@ Status AndroidWorldSessionDriver::installDimensionDefinition(WorldGuard g, Dimen
 Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfile const& p) {
     auto& c = mContext;
     return onGameThread(c, "registerDimension", g, [&](Runtime& rt) -> Status {
-        bool const vanilla = p.dimensionId >= 0 && p.dimensionId <= 2;
-        if ((!vanilla && !validProfile(p)) || p.dimensionId >= UINT16_MAX) return invalid("registerDimension");
+        bool const vanilla = core::protocol::classifyWorldDimension(p.dimensionId) == WorldDimensionKind::Vanilla;
+        if (!vanilla && !core::protocol::validWorldCustomProfile(p)) return invalid("registerDimension");
         auto const& a = rt.anchors();
         auto level = liveLevel(g);
         if (&c != &activeContext() || !isSanePtr(level) || a.dimensionHeightRangeOff < 0 || a.clientLevelGetDimensionSlot < 0
@@ -240,13 +255,12 @@ Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfi
                 || !readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(dimension)) + a.dimensionHeightRangeOff,
                                       sizeof(range), range))
                 return unavailable("registerDimension", "Live dimension unconfirmed");
-            if (range[0] != p.bounds.minY || range[1] != p.bounds.maxY)
+            if (!core::protocol::matchesWorldDimensionBounds(p, range[0], range[1]))
                 return failure(ErrorCode::Rejected, "registerDimension", "Conflicting live dimension bounds");
             return okStatus();
         };
         if (vanilla) {
-            constexpr char const* names[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
-            if (p.name != names[p.dimensionId] || p.generatorType != 1)
+            if (!core::protocol::matchesWorldVanillaProfile(p))
                 return failure(ErrorCode::Rejected, "registerDimension", "Conflicting vanilla dimension");
             return verifyLive(lookup(level, p.dimensionId).ptr);
         }
@@ -257,15 +271,11 @@ Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfi
                 || !core::protocol::parseDimensionDataPacket(*c.observed.definitions, definitions))
                 return unavailable("registerDimension", "Missing installed definitions");
         }
-        bool found = false;
-        for (auto const& def : definitions) {
-            if (def.name != p.name && def.dimensionId != p.dimensionId) continue;
-            if (found || def.name != p.name || def.dimensionId != p.dimensionId || def.bounds.minY != p.bounds.minY
-                || def.bounds.maxY != p.bounds.maxY || def.generatorType != p.generatorType)
-                return failure(ErrorCode::Rejected, "registerDimension", "Conflicting dimension definition");
-            found = true;
-        }
-        if (!found) return failure(ErrorCode::Rejected, "registerDimension", "Definition not installed");
+        auto const match = core::protocol::matchWorldDimensionDefinitions(p, definitions);
+        if (match == WorldDimensionMatch::Conflict)
+            return failure(ErrorCode::Rejected, "registerDimension", "Conflicting dimension definition");
+        if (match == WorldDimensionMatch::Missing)
+            return failure(ErrorCode::Rejected, "registerDimension", "Definition not installed");
         if (auto dimension = lookup(level, p.dimensionId); dimension.ptr) return verifyLive(dimension.ptr);
         if (!registrationAnchorsReady(rt)) return unavailable("registerDimension", "Registration anchors unresolved");
         auto pointerAt = [](void* base, int32_t offset) -> void* {
@@ -311,8 +321,9 @@ Status AndroidWorldSessionDriver::registerDimension(WorldGuard g, DimensionProfi
             if (c.observed.session != g.sessionId || liveLevel(g) != level) return failed("registerDimension");
             if (!sameScope()) registered = {g.generation, g.sessionId, manager, {}};
             for (auto const& [id, name] : registered.names) {
-                if (id == p.dimensionId && name == p.name) return okStatus();
-                if (id == p.dimensionId || name == p.name)
+                auto const identity = core::protocol::matchWorldDimensionIdentity(p, id, name);
+                if (identity == WorldDimensionMatch::Exact) return okStatus();
+                if (identity == WorldDimensionMatch::Conflict)
                     return failure(ErrorCode::Rejected, "registerDimension", "Conflicting factory registration");
             }
         }
@@ -395,29 +406,24 @@ Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& re
         auto progress = c.progress;
         {
             std::lock_guard lock(progress->mutex);
-            if (rt.isInWorld() || rt.isInServer() || progress->launch.progress == NativeProgress::Pending)
+            auto const decision = core::replay::decideReplayLaunch(
+                worldFacts(rt, progress->launch), request.levelId, request.initialDimensionId
+            );
+            if (decision != ReplayLifecycleDecision::Allow)
                 return failure(ErrorCode::Busy, "launchReplayWorld", "World active");
             mLaunchCancelled = std::make_shared<bool>(false);
             progress->launch = {NativeProgress::Pending, request.levelId, {}};
         }
-        core::replay::ReplayWorldSpec spec{
-            request.worldName,
-            request.spawnX,
-            request.spawnY,
-            request.spawnZ,
-            request.worldTime,
-            request.seed,
-            request.voidGenerator,
-            request.networkVersion,
-            request.enableServerResourcePacks ? core::util::utf8ToPath(request.replayFilePath) : std::filesystem::path{},
-            request.initialDimensionId
-        };
+        auto spec = core::protocol::makeReplayLaunchSpec(
+            request,
+            request.enableServerResourcePacks ? core::util::utf8ToPath(request.replayFilePath) : std::filesystem::path{}
+        );
         rt.launchReplayWorldAsync(
             request.levelId,
             std::move(spec),
             [progress, id = request.levelId, cancelled = mLaunchCancelled](bool ok, std::string error) {
                 std::lock_guard lock(progress->mutex);
-                if (!*cancelled && progress->launch.progress == NativeProgress::Pending && progress->launch.levelId == id)
+                if (core::replay::acceptReplayLaunchCompletion(launchFacts(progress->launch), id, *cancelled))
                     progress->launch = {ok ? NativeProgress::Ready : NativeProgress::Failed, id, std::move(error)};
             }
         );
@@ -427,10 +433,12 @@ Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& re
 Status AndroidWorldSessionDriver::cancelPendingReplayLaunch(std::string_view levelId) {
     auto& c = mContext;
     return onGameThread(c, "cancelPendingReplayLaunch", {}, [&](Runtime& rt) -> Status {
-        if (!core::replay::isReplayWorldId(levelId)) return invalid("cancelPendingReplayLaunch");
         std::lock_guard lock(c.progress->mutex);
-        auto& launch = c.progress->launch;
-        if (launch.progress == NativeProgress::Pending && launch.levelId == levelId) {
+        auto&      launch   = c.progress->launch;
+        auto const decision = core::replay::decideReplayCancel(launchFacts(launch), levelId);
+        if (decision == ReplayLifecycleDecision::Invalid) return invalid("cancelPendingReplayLaunch");
+        if (decision == ReplayLifecycleDecision::Allow) {
+            mCancelledLevelId = launch.levelId;
             rt.cancelPendingWorldLaunch();
             if (mLaunchCancelled) *mLaunchCancelled = true;
             launch.progress = NativeProgress::Idle;
@@ -446,10 +454,14 @@ Result<LaunchStatus> AndroidWorldSessionDriver::launchStatus() {
 Status AndroidWorldSessionDriver::leaveReplayWorld(WorldGuard g) {
     auto& c = mContext;
     return onGameThread(c, "leaveReplayWorld", g, [&](Runtime& rt) -> Status {
-        if (!core::replay::isReplayWorldId(rt.activeWorldIdentity().levelId))
-            return failure(ErrorCode::Rejected, "leaveReplayWorld", "Not a replay world");
+        auto const world = rt.activeWorldIdentity();
         {
             std::lock_guard lock(c.progress->mutex);
+            auto facts        = launchFacts(c.progress->launch);
+            facts.activeId    = world.levelId;
+            facts.cancelledId = mCancelledLevelId;
+            if (core::replay::decideReplayLeave(facts) != ReplayLifecycleDecision::Allow)
+                return failure(ErrorCode::Rejected, "leaveReplayWorld", "Not a replay world");
             if (c.progress->cancelled) c.progress->cancelled->store(true);
             c.progress->dimension = {};
         }
@@ -463,15 +475,16 @@ Status AndroidWorldSessionDriver::deleteReplayWorld(std::string_view id) {
     return onGameThread(c, "deleteReplayWorld", {}, [&](Runtime& rt) -> Status {
         if (!core::replay::isReplayWorldId(id) || std::filesystem::path(id).has_parent_path())
             return invalid("deleteReplayWorld");
-        bool launchPending = false;
+        auto const world = rt.activeWorldIdentity();
         {
             std::lock_guard lock(c.progress->mutex);
-            launchPending =
-                c.progress->launch.progress == NativeProgress::Pending && c.progress->launch.levelId == id;
+            auto facts     = worldFacts(rt, c.progress->launch);
+            facts.activeId = world.levelId;
+            auto const decision = core::replay::decideReplayDelete(facts, id);
+            if (decision == ReplayLifecycleDecision::Invalid) return invalid("deleteReplayWorld");
+            if (decision != ReplayLifecycleDecision::Allow)
+                return failure(ErrorCode::Busy, "deleteReplayWorld", "World active or leave pending");
         }
-        if (launchPending || id == rt.activeWorldIdentity().levelId || rt.isInWorld() || rt.isInServer()
-            || !rt.isLeaveGameDone())
-            return failure(ErrorCode::Busy, "deleteReplayWorld", "World active or leave pending");
         auto root = rt.worldsRootPath();
         if (root.empty()) return unavailable("deleteReplayWorld");
         rt.deleteWorldAsync(std::string(id), root);
@@ -483,12 +496,14 @@ Status AndroidWorldSessionDriver::changeDimension(WorldGuard g, DimensionChangeR
     return onGameThread(c, "changeDimension", g, [&](Runtime& rt) -> Status {
         if (!rt.canChangeDimension()) return unavailable("changeDimension");
         auto p = request.spawnPos;
-        if (request.targetDimensionId < 0 || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        if (!core::replay::validReplayTeleport(request.targetDimensionId, p.x, p.y, p.z))
             return invalid("changeDimension");
         Teleport::Argument teleport{};
         teleport.generation              = nextGeneration();
         teleport.targetDimensionId       = request.targetDimensionId;
-        teleport.relocateWithinDimension = g.dimensionId == teleport.targetDimensionId;
+        // Android keeps the dispatch session across dimensions; only relocation has an immediate target session.
+        teleport.relocateWithinDimension =
+            core::replay::replayInitialTargetSession(g.sessionId, g.dimensionId, teleport.targetDimensionId) != 0;
         auto& pose                       = teleport.targetPose.emplace();
         pose.x                           = p.x;
         pose.y                           = p.y;
@@ -515,17 +530,23 @@ Status AndroidWorldSessionDriver::changeDimension(WorldGuard g, DimensionChangeR
     });
 }
 Result<DimensionStatus> AndroidWorldSessionDriver::dimensionStatus() {
-    auto& c = mContext;
-    auto            state = client::sessionState(c);
+    auto&           c     = mContext;
+    auto const      state = client::sessionState(c);
     std::lock_guard lock(c.progress->mutex);
     auto&           d = c.progress->dimension;
     if (d.progress == NativeProgress::Pending) {
-        if (d.sessionId != state.guard.sessionId) {
-            d.progress = NativeProgress::Failed;
-            d.error    = "Session changed";
+        d.progress = core::replay::pollReplayDimension({
+            .progress      = d.progress,
+            .targetSession = d.sessionId,
+            .liveSession   = state.guard.sessionId,
+            .targetId      = d.targetDimensionId,
+            .liveId        = state.guard.dimensionId,
+            .worldReady    = state.worldReady,
+        });
+        if (d.progress == NativeProgress::Failed) {
+            d.error = "Session changed";
         } else {
             d.waitingForAck = state.waitingForDimensionAck;
-            if (state.worldReady && state.guard.dimensionId == d.targetDimensionId) d.progress = NativeProgress::Ready;
         }
     }
     return d;
@@ -534,8 +555,15 @@ Status AndroidWorldSessionDriver::retryDimensionChangeAck(WorldGuard g) {
     auto& c = mContext;
     return onGameThread(c, "retryDimensionChangeAck", g, [&](Runtime& rt) -> Status {
         auto d = std::get<DimensionStatus>(dimensionStatus());
-        if (!d.waitingForAck || d.sessionId != g.sessionId || d.targetDimensionId != g.dimensionId
-            || d.progress != NativeProgress::Pending)
+        auto const decision = core::replay::decideReplayDimensionAck({
+            .progress      = d.progress,
+            .targetSession = d.sessionId,
+            .liveSession   = g.sessionId,
+            .targetId      = d.targetDimensionId,
+            .liveId        = g.dimensionId,
+            .waitingForAck = d.waitingForAck,
+        });
+        if (decision != ReplayLifecycleDecision::Allow)
             return failure(ErrorCode::StaleSession, "retryDimensionChangeAck", "Transition changed");
         return applied(rt.sendDimensionChangeAck(), "retryDimensionChangeAck");
     });

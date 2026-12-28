@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "fakes/FakeGame.h"
@@ -31,6 +32,121 @@ using Ensure   = WorldSync::DimensionEnsureOutcome;
 using Poll     = WorldSync::DimensionPollOutcome;
 using Packs    = ServerResourcePackStatus;
 using Ticket   = PacketStreamer::PacketTicketState;
+
+constexpr std::string_view kReplayId      = "__playback_replay_world__00000000-0000-4000-8000-000000000001";
+constexpr std::string_view kOtherReplayId = "__playback_replay_world__00000000-0000-4000-8000-000000000002";
+
+TEST(WorldSyncLifecycleTest, ReplayLaunchCancelLateCompletion) {
+    using Decision = ReplayLifecycleDecision;
+    ReplaySessionFacts facts{.leaveDone = true};
+    EXPECT_EQ(decideReplayLaunch(facts, kReplayId, 2), Decision::Allow);
+    EXPECT_EQ(decideReplayLaunch(facts, "foreign", 0), Decision::Invalid);
+    EXPECT_EQ(decideReplayLaunch(facts, kReplayId, -1), Decision::Invalid);
+    EXPECT_EQ(decideReplayLaunch(facts, kReplayId, 3), Decision::Invalid);
+    EXPECT_EQ(decideReplayLaunch({}, kReplayId, 0), Decision::Busy);
+    EXPECT_EQ(decideReplayLaunch({.inWorld = true, .leaveDone = true}, kReplayId, 0), Decision::Busy);
+    EXPECT_EQ(decideReplayLaunch({.inServer = true, .leaveDone = true}, kReplayId, 0), Decision::Busy);
+
+    facts.launchId      = kReplayId;
+    facts.launchPending = true;
+    EXPECT_EQ(decideReplayLaunch(facts, kOtherReplayId, 0), Decision::Busy);
+    EXPECT_EQ(decideReplayCancel(facts, ""), Decision::Invalid);
+    EXPECT_EQ(decideReplayCancel(facts, "foreign"), Decision::Invalid);
+    EXPECT_EQ(decideReplayCancel(facts, kOtherReplayId), Decision::Ignore);
+    EXPECT_FALSE(acceptReplayLaunchCompletion(facts, kOtherReplayId, false));
+    EXPECT_TRUE(acceptReplayLaunchCompletion(facts, kReplayId, false));
+    EXPECT_EQ(decideReplayCancel(facts, kReplayId), Decision::Allow);
+
+    facts.launchPending = false;
+    EXPECT_EQ(decideReplayCancel(facts, kReplayId), Decision::Ignore);
+    EXPECT_FALSE(acceptReplayLaunchCompletion(facts, kReplayId, false));
+    // A callback from the cancelled attempt can arrive during a retry of the same ID.
+    facts.launchPending = true;
+    EXPECT_FALSE(acceptReplayLaunchCompletion(facts, kReplayId, true));
+}
+
+TEST(WorldSyncLifecycleTest, ReplayLeaveDeleteGuards) {
+    using Decision = ReplayLifecycleDecision;
+    ReplaySessionFacts facts{.activeId = "foreign", .launchId = kReplayId};
+    EXPECT_EQ(decideReplayLeave(facts), Decision::Invalid);
+    facts.activeId = kOtherReplayId;
+    EXPECT_EQ(decideReplayLeave(facts), Decision::Invalid);
+    facts.cancelledId = kOtherReplayId;
+    EXPECT_EQ(decideReplayLeave(facts), Decision::Allow);
+    facts.activeId = kReplayId;
+    EXPECT_EQ(decideReplayLeave(facts), Decision::Allow);
+
+    facts.leaveDone = true;
+    EXPECT_EQ(decideReplayDelete(facts, "foreign"), Decision::Invalid);
+    EXPECT_EQ(decideReplayDelete(facts, ".."), Decision::Invalid);
+    EXPECT_EQ(decideReplayDelete(facts, std::string(kReplayId) + "/../other"), Decision::Invalid);
+    EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Busy);
+    EXPECT_EQ(decideReplayDelete({.inWorld = true, .leaveDone = true}, kReplayId), Decision::Busy);
+    EXPECT_EQ(decideReplayDelete({.inServer = true, .leaveDone = true}, kReplayId), Decision::Busy);
+    facts.activeId  = {};
+    facts.leaveDone = false;
+    EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Busy);
+    facts.leaveDone     = true;
+    facts.launchPending = true;
+    EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Busy);
+    EXPECT_EQ(decideReplayDelete(facts, kOtherReplayId), Decision::Allow);
+    facts.launchPending = false;
+    EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Allow);
+}
+
+TEST(WorldSyncLifecycleTest, ReplayDimensionAckMatrix) {
+    using Decision = ReplayLifecycleDecision;
+    using Progress = game::NativeProgress;
+    ReplayDimensionFacts facts{
+        .targetSession = replayInitialTargetSession(7, 1, 1),
+        .liveSession   = 7,
+        .targetId      = 1,
+        .liveId        = 1,
+        .worldReady    = true
+    };
+    EXPECT_EQ(facts.targetSession, 7u);
+    for (auto progress : {Progress::Idle, Progress::Pending, Progress::Ready, Progress::Failed}) {
+        facts.progress = progress;
+        EXPECT_EQ(pollReplayDimension(facts), progress == Progress::Pending ? Progress::Ready : progress);
+        for (bool waiting : {false, true}) {
+            facts.waitingForAck = waiting;
+            bool const allow    = waiting && (progress == Progress::Pending || progress == Progress::Ready);
+            EXPECT_EQ(decideReplayDimensionAck(facts), allow ? Decision::Allow : Decision::Stale);
+        }
+    }
+
+    facts.progress      = Progress::Pending;
+    facts.waitingForAck = true;
+    facts.worldReady    = false;
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Pending);
+    EXPECT_EQ(decideReplayDimensionAck(facts), Decision::Allow);
+    facts.worldReady = true;
+    facts.liveId     = 0;
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Pending);
+    EXPECT_EQ(decideReplayDimensionAck(facts), Decision::Stale);
+    facts.liveId      = 1;
+    facts.liveSession = 8;
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Failed);
+    EXPECT_EQ(decideReplayDimensionAck(facts), Decision::Stale);
+    facts.progress = Progress::Ready;
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Ready);
+    EXPECT_EQ(decideReplayDimensionAck(facts), Decision::Stale);
+    facts.progress      = Progress::Pending;
+    facts.targetSession = replayInitialTargetSession(7, 0, 1);
+    EXPECT_EQ(facts.targetSession, 0u);
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Pending);
+    facts.liveSession = 0;
+    EXPECT_EQ(pollReplayDimension(facts), Progress::Pending);
+    EXPECT_EQ(decideReplayDimensionAck(facts), Decision::Stale);
+
+    auto const nan = std::numeric_limits<float>::quiet_NaN();
+    auto const inf = std::numeric_limits<float>::infinity();
+    EXPECT_TRUE(validReplayTeleport(0, -1, 64, 0));
+    EXPECT_FALSE(validReplayTeleport(-1, 0, 64, 0));
+    EXPECT_FALSE(validReplayTeleport(1, nan, 64, 0));
+    EXPECT_FALSE(validReplayTeleport(1, 0, inf, 0));
+    EXPECT_FALSE(validReplayTeleport(1, 0, 64, -inf));
+}
 
 struct WorldSyncTest : ::testing::Test {
     fake::ScopedFakeContext ctx;

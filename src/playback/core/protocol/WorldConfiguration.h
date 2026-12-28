@@ -3,6 +3,7 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -46,6 +47,77 @@ struct LaunchWorldRequest {
 };
 
 inline constexpr int32_t kFirstCustomDimensionId = 1000;
+inline constexpr std::int32_t kWorldDefaultCloudHeight = 128;
+inline constexpr std::string_view kWorldDefaultBiome = "minecraft:ocean";
+
+enum class WorldDimensionKind : std::uint8_t { Invalid, Vanilla, Custom };
+enum class WorldDimensionMatch : std::uint8_t { Missing, Exact, Conflict };
+
+[[nodiscard]] constexpr WorldDimensionKind classifyWorldDimension(std::int32_t id) noexcept {
+    if (core::replay::isReplayInitialDimension(id)) return WorldDimensionKind::Vanilla;
+    if (id >= kFirstCustomDimensionId && id < UINT16_MAX) return WorldDimensionKind::Custom;
+    return WorldDimensionKind::Invalid;
+}
+
+[[nodiscard]] constexpr std::string_view worldVanillaDimensionName(std::int32_t id) noexcept {
+    switch (id) {
+    case 0: return "minecraft:overworld";
+    case 1: return "minecraft:nether";
+    case 2: return "minecraft:the_end";
+    default: return "";
+    }
+}
+
+[[nodiscard]] inline bool validWorldCustomProfile(DimensionProfile const& profile) noexcept {
+    return classifyWorldDimension(profile.dimensionId) == WorldDimensionKind::Custom && !profile.name.empty()
+        && profile.name.find('\0') == std::string::npos
+        && DimensionHeightBounds::validRange(profile.bounds.minY, profile.bounds.maxY);
+}
+
+[[nodiscard]] inline bool matchesWorldDimensionBounds(
+    DimensionProfile const& profile,
+    std::int32_t            low,
+    std::int32_t            high
+) noexcept {
+    return profile.bounds.minY == low && profile.bounds.maxY == high;
+}
+
+[[nodiscard]] inline bool matchesWorldVanillaProfile(DimensionProfile const& profile) noexcept {
+    return classifyWorldDimension(profile.dimensionId) == WorldDimensionKind::Vanilla
+        && profile.name == worldVanillaDimensionName(profile.dimensionId) && profile.generatorType == 1;
+}
+
+[[nodiscard]] inline WorldDimensionMatch matchWorldDimensionIdentity(
+    DimensionProfile const& profile,
+    std::int32_t            id,
+    std::string_view        name
+) noexcept {
+    bool const sameId   = profile.dimensionId == id;
+    bool const sameName = profile.name == name;
+    if (sameId != sameName) return WorldDimensionMatch::Conflict;
+    return sameId ? WorldDimensionMatch::Exact : WorldDimensionMatch::Missing;
+}
+
+[[nodiscard]] inline WorldDimensionMatch matchWorldDimensionDefinitions(
+    DimensionProfile const&           profile,
+    std::span<DimensionProfile const> definitions
+) noexcept {
+    auto result = WorldDimensionMatch::Missing;
+    for (auto const& definition : definitions) {
+        auto const match = matchWorldDimensionIdentity(profile, definition.dimensionId, definition.name);
+        if (match == WorldDimensionMatch::Missing) continue;
+        if (match == WorldDimensionMatch::Conflict || result == WorldDimensionMatch::Exact
+            || !matchesWorldDimensionBounds(profile, definition.bounds.minY, definition.bounds.maxY)
+            || profile.generatorType != definition.generatorType)
+            return WorldDimensionMatch::Conflict;
+        result = WorldDimensionMatch::Exact;
+    }
+    return result;
+}
+
+[[nodiscard]] core::replay::ReplayWorldSpec
+makeReplayLaunchSpec(LaunchWorldRequest const& request, std::filesystem::path replayFile);
+
 // One store per session. A rejected replacement leaves the last valid packet intact.
 class WorldConfigurationStore {
 public:

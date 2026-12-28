@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/world/actor/player/Player.h"
@@ -41,16 +42,51 @@
 #include "mc/world/level/BlockPos.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 
 namespace playback::game::world {
 using namespace native;
 using namespace internal;
 
 namespace {
+using core::replay::TerrainSectionResult;
+using core::replay::TerrainSectionState;
+
+TerrainSectionState sectionState(SubChunk::SubChunkState state) {
+    using S = SubChunk::SubChunkState;
+    switch (state) {
+    case S::Normal:                     return TerrainSectionState::Normal;
+    case S::NeedsRequest:               return TerrainSectionState::NeedsRequest;
+    case S::ReceivedResponseFromServer: return TerrainSectionState::Received;
+    case S::ProcessingSubChunk:         return TerrainSectionState::Processing;
+    case S::WaitingForCacheResponse:    return TerrainSectionState::WaitingCache;
+    case S::ProcessedSubChunk:          return TerrainSectionState::Processed;
+    case S::RequestFinished:            return TerrainSectionState::Finished;
+    default:                            return TerrainSectionState::Other;
+    }
+}
+
+TerrainSectionResult sectionResult(SubChunkPacket::SubChunkPacketData const& entry) {
+    using R = SubChunkPacket::SubChunkRequestResult;
+    switch (static_cast<R>(entry.mResult)) {
+    case R::Success:       return TerrainSectionResult::Success;
+    case R::SuccessAllAir: return TerrainSectionResult::AllAir;
+    default:               return TerrainSectionResult::Other;
+    }
+}
+
+core::replay::TerrainSectionPosition sectionPosition(
+    SubChunkPos const& center, SubChunkPacket::SubChunkPacketData const& entry
+) {
+    auto const& offset = *entry.mSubChunkPosOffset;
+    return core::replay::terrainSectionPosition(center.x, center.y, center.z, offset.mX, offset.mY, offset.mZ);
+}
+
 std::string encodePersistentColumnFromPackets(
     ChunkPos const&         pos,
     int32_t                 dimensionId,
     int                     minimumSubChunkY,
+    int                     maximumSubChunkY,
     LevelChunkPacket const& levelPacket,
     SubChunkPacket const&   subChunkPacket
 ) {
@@ -61,16 +97,21 @@ std::string encodePersistentColumnFromPackets(
     persistentCol.minimumSubChunkY = minimumSubChunkY;
     persistentCol.biomesAndBorders = *levelPacket.mSerializedChunk;
 
-    auto const& subChunkData = *subChunkPacket.mSubChunkData;
+    auto const&                 subChunkData = *subChunkPacket.mSubChunkData;
+    std::unordered_set<int64_t> seen;
     persistentCol.subChunks.reserve(subChunkData.size());
     for (auto const& data : subChunkData) {
+        auto const point     = sectionPosition(*subChunkPacket.mCenterPos, data);
+        auto const result    = sectionResult(data);
+        bool const duplicate = !seen.insert(point.y).second;
+        auto const plan      = core::format::planPersistentSection(
+            point.x, point.y, point.z, pos.x, pos.z, minimumSubChunkY, maximumSubChunkY,
+            result == TerrainSectionResult::Success, result == TerrainSectionResult::AllAir, duplicate
+        );
+        if (!plan) return {};
         core::format::PersistentSubChunkData persistentSub;
-        auto const&                          offset = *data.mSubChunkPosOffset;
-        persistentSub.offsetX                       = static_cast<int8_t>(offset.mX);
-        persistentSub.offsetY                       = static_cast<int8_t>(offset.mY);
-        persistentSub.offsetZ                       = static_cast<int8_t>(offset.mZ);
-        persistentSub.allAir = static_cast<SubChunkPacket::SubChunkRequestResult const&>(data.mResult)
-                            == SubChunkPacket::SubChunkRequestResult::SuccessAllAir;
+        persistentSub.offsetY = plan->offsetY;
+        persistentSub.allAir  = plan->allAir;
 
         [&](auto const& serializedSub) {
             if constexpr (requires { serializedSub.has_value(); }) {
@@ -79,6 +120,7 @@ std::string encodePersistentColumnFromPackets(
                 persistentSub.serializedSubChunk = serializedSub;
             }
         }(*data.mSerializedSubChunk);
+        if (!core::format::persistentSectionBytesValid(plan->allAir, persistentSub.serializedSubChunk)) return {};
 
         auto const& hm      = *data.mHeightMapData;
         auto const  rawType = static_cast<int>(hm.mHeightMapType);
@@ -119,6 +161,10 @@ ColumnState stateOf(std::shared_ptr<LevelChunk> const& chunk) {
         {}
     };
 }
+bool columnReady(std::shared_ptr<LevelChunk> const& chunk) {
+    auto const state = stateOf(chunk);
+    return core::replay::terrainColumnReady(state.loaded, state.empty, false);
+}
 } // namespace
 
 namespace {
@@ -139,14 +185,14 @@ SubChunkPresence readSubChunkPresence(Context& c, WorldGuard g, ColumnKey key, i
     auto chunk = column(key);
     SubChunkPresence result{SubChunkResidency::Missing, true};
     if (chunk) {
-        if (!stateOf(chunk).ready()) return {};
+        if (!columnReady(chunk)) return {};
         auto* sub = chunk->getSubChunk(short(y));
         if (!sub) return {};
         using S = SubChunk::SubChunkState;
         auto state = static_cast<S>(sub->mSubChunkState);
-        if (state != S::Normal && state != S::NeedsRequest && state != S::RequestFinished) return {};
+        if (!core::replay::terrainSectionReadable(sectionState(state))) return {};
         result = {sub->isPlaceHolderSubChunk() ? SubChunkResidency::Missing : SubChunkResidency::Resident};
-        if (!stateOf(chunk).ready() || state != static_cast<S>(sub->mSubChunkState)) return {};
+        if (!columnReady(chunk) || state != static_cast<S>(sub->mSubChunkState)) return {};
     }
     return check(c, g, __func__).code == ErrorCode::None ? result : SubChunkPresence{};
 } catch (...) {
@@ -156,7 +202,7 @@ SubChunkPresence readSubChunkPresence(Context& c, WorldGuard g, ColumnKey key, i
 Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, bool persistent) try {
     WORLD_GUARD();
     auto ref = column(k);
-    if (!stateOf(ref).ready()) return busy(__func__);
+    if (!columnReady(ref)) return busy(__func__);
     auto&       chunk       = *ref;
     auto const& subChunks   = *chunk.mSubChunks;
     auto        air         = Block::tryGetFromRegistry(BedrockBlockNames::Air());
@@ -164,7 +210,7 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, 
     if (!air || !saveContext || subChunks.empty()) return unavailable(__func__);
     ChunkPos pos{k.first, k.second};
     auto     dimension          = local()->getDimensionId();
-    int      dimensionMinHeight = local()->getDimension().mHeightRange->mMin;
+    auto const& heightRange = *local()->getDimension().mHeightRange;
     auto     levelBase          = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
     if (!levelBase) return failed(__func__);
     auto level             = std::static_pointer_cast<LevelChunkPacket>(std::move(levelBase));
@@ -189,7 +235,8 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, 
     auto subChunkBase = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
     if (!subChunkBase) return failed(__func__);
     auto      subChunkPacket   = std::static_pointer_cast<SubChunkPacket>(std::move(subChunkBase));
-    int const minimumSubChunkY = dimensionMinHeight / 16;
+    int const minimumSubChunkY = heightRange.mMin / 16;
+    int const maximumSubChunkY = heightRange.mMax / 16;
 
     subChunkPacket->mCacheEnabled  = false;
     subChunkPacket->mDimensionType = dimension;
@@ -201,20 +248,18 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, 
         auto const& subChunk        = subChunks[index];
         int const   actualAbsoluteY = static_cast<int>(static_cast<schar>(subChunk.mAbsoluteIndex));
 
-
-        if (subChunk.isPlaceHolderSubChunk()) continue;
-        if (subChunk.mSubChunkState != SubChunk::SubChunkState::Normal
-            && subChunk.mSubChunkState != SubChunk::SubChunkState::RequestFinished
-            && subChunk.mSubChunkState != SubChunk::SubChunkState::ProcessedSubChunk) {
-            return busy(__func__);
-        }
+        auto const state  = sectionState(static_cast<SubChunk::SubChunkState>(subChunk.mSubChunkState));
+        auto const action = core::replay::planTerrainSerialization(subChunk.isPlaceHolderSubChunk(), state);
+        if (action == core::replay::TerrainSerializeAction::SkipPlaceholder) continue;
+        if (action == core::replay::TerrainSerializeAction::Busy) return busy(__func__);
 
         int const relativeY = actualAbsoluteY - minimumSubChunkY;
         if (!std::in_range<schar>(relativeY)) return invalid(__func__);
         BinaryStream   serializedSubChunk;
         constexpr bool optionalBlobId =
             !std::is_integral_v<std::remove_cvref_t<decltype(SubChunkPacket::SubChunkPacketData::mBlobId)>>;
-        bool const allAir = !optionalBlobId && subChunk.isUniform(*air);
+        bool const uniformAir = !optionalBlobId && subChunk.isUniform(*air);
+        bool const allAir     = core::replay::terrainEncodeAllAir(optionalBlobId, uniformAir);
 
         if (!allAir) {
 
@@ -254,9 +299,10 @@ Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey k, 
     out.level = encode(*level);
     if (!subChunkPacket->mSubChunkData->empty()) out.subs.push_back(encode(*subChunkPacket));
     if (persistent)
-        out.persistentChunk =
-            encodePersistentColumnFromPackets(pos, g.dimensionId, minimumSubChunkY, *level, *subChunkPacket);
-    if (!stateOf(ref).ready() || column(k) != ref) return busy(__func__);
+        out.persistentChunk = encodePersistentColumnFromPackets(
+            pos, g.dimensionId, minimumSubChunkY, maximumSubChunkY, *level, *subChunkPacket
+        );
+    if (!columnReady(ref) || column(k) != ref) return busy(__func__);
     if ((persistent && out.persistentChunk.empty()) || !out.validFor(g.dimensionId, k.first, k.second))
         return failed(__func__);
     return out;
@@ -277,14 +323,14 @@ Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, 
     std::vector<ColumnKey> out;
     for (auto const& [pos, weak] : source->getStorage())
         if (std::abs(int64_t(pos.x) - center.first) <= radius && std::abs(int64_t(pos.z) - center.second) <= radius
-            && stateOf(weak.lock()).ready())
+            && columnReady(weak.lock()))
             out.emplace_back(pos.x, pos.z);
     return out;
 }
 Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey k) {
     WORLD_GUARD();
     auto chunk = column(k);
-    if (!stateOf(chunk).ready()) return busy(__func__);
+    if (!columnReady(chunk)) return busy(__func__);
     ColumnLease lease{c.ticket(), g, k};
     c.leases.emplace(lease.id.sequence, std::make_pair(lease, std::move(chunk)));
     return lease;
@@ -368,56 +414,49 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
     auto packet = decode(MinecraftPacketIds::SubChunkPacket, payload);
     if (!packet) return invalid(__func__);
     auto& sub     = static_cast<SubChunkPacket&>(*packet);
-    auto* handler = c.networkHandler;
-    if (!handler) return unavailable(__func__);
     if (sub.mCacheEnabled || static_cast<DimensionType const&>(sub.mDimensionType) != local()->getDimensionId()
         || sub.mSubChunkData->empty())
         return invalid(__func__);
-    using R = SubChunkPacket::SubChunkRequestResult;
+    using Action = core::replay::TerrainInjectionAction;
     using S = SubChunk::SubChunkState;
     struct Target {
         std::shared_ptr<LevelChunk>               ref;
         short                                     y;
         SubChunkPacket::SubChunkPacketData const* entry;
+        Action                                    action;
     };
     std::vector<Target> targets;
     auto&               center = *sub.mCenterPos;
     for (auto const& entry : *sub.mSubChunkData) {
-        auto r = static_cast<R>(entry.mResult);
-        if (r != R::Success && r != R::SuccessAllAir) continue;
-        auto& offset = *entry.mSubChunkPosOffset;
-        auto  x = int64_t(center.x) + offset.mX, y = int64_t(center.y) + offset.mY, z = int64_t(center.z) + offset.mZ;
-        if (!std::in_range<int>(x) || !std::in_range<int>(z) || y < -128 || y > 127
-            || (r == R::Success && compat::isSerializedSubChunkEmpty(entry)))
-            return invalid(__func__);
-        auto chunk = column({int(x), int(z)});
-        if (!stateOf(chunk).ready()) return busy(__func__);
-        auto* sc = chunk->getSubChunk(short(y));
+        auto const point  = sectionPosition(center, entry);
+        auto const action = core::replay::planTerrainInjection(
+            point, sectionResult(entry), compat::isSerializedSubChunkEmpty(entry)
+        );
+        if (action == Action::Ignore) continue;
+        if (action == Action::Invalid) return invalid(__func__);
+        auto chunk = column({int(point.x), int(point.z)});
+        if (!columnReady(chunk)) return busy(__func__);
+        auto* sc = chunk->getSubChunk(short(point.y));
         if (!sc) return busy(__func__);
-        switch (static_cast<S>(sc->mSubChunkState)) {
-        case S::ReceivedResponseFromServer:
-        case S::ProcessingSubChunk:
-        case S::WaitingForCacheResponse:
-        case S::ProcessedSubChunk:
-            return busy(__func__);
-        default:
-            break;
-        }
-        targets.push_back({chunk, short(y), &entry});
+        if (core::replay::terrainInjectionBusy(sectionState(static_cast<S>(sc->mSubChunkState)))) return busy(__func__);
+        targets.push_back({chunk, short(point.y), &entry, action});
     }
+    if (targets.empty()) return okStatus();
+    auto* handler = c.networkHandler;
+    if (!handler) return unavailable(__func__);
     auto air = Block::tryGetFromRegistry(BedrockBlockNames::Air());
     if (!air) return unavailable(__func__);
     Synthetic scope(packet.get());
     auto&     region = local()->getDimensionBlockSource();
-    for (auto& [chunk, y, entry] : targets) {
-        if (!stateOf(chunk).ready()) return failed(__func__);
+    for (auto& [chunk, y, entry, action] : targets) {
+        if (!columnReady(chunk)) return failed(__func__);
         auto* sc = chunk->getSubChunk(y);
         if (!sc) return failed(__func__);
         compat::clearBlockEntitiesInSubChunk(*chunk, y, region);
-        if (static_cast<R>(entry->mResult) == R::SuccessAllAir) {
+        if (action == Action::ResetAir || action == Action::ResetAirAndApply) {
             compat::resetSubChunkToAir(sc, &*air);
             compat::touchSubChunkDirtyTicks(*sc);
-            if (compat::isSerializedSubChunkEmpty(*entry)) {
+            if (action == Action::ResetAir) {
                 sc->mSubChunkState = S::RequestFinished;
                 continue;
             }
@@ -432,7 +471,7 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
 Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey k, int8_t y) {
     WORLD_GUARD();
     auto chunk = column(k);
-    if (!stateOf(chunk).ready()) return busy(__func__);
+    if (!columnReady(chunk)) return busy(__func__);
     auto& level  = local()->getLevel();
     auto  packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
     if (!packet) return unavailable(__func__);
@@ -453,7 +492,7 @@ Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
     if (!std::in_range<int>(int64_t(k.first) * 16) || !std::in_range<int>(int64_t(k.second) * 16))
         return invalid(__func__);
     auto chunk = column(k);
-    if (!stateOf(chunk).ready()) return busy(__func__);
+    if (!columnReady(chunk)) return busy(__func__);
     auto& dim      = local()->getDimension();
     auto* renderer = clientInstance()->getLevelRenderer();
     if (!renderer) return unavailable(__func__);

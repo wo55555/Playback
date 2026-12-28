@@ -3,10 +3,12 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -32,6 +35,114 @@ namespace fake = game::fake;
 namespace ids  = protocol::PacketIds;
 using Drain    = ChunkDrainStatus;
 using Mode     = format::ReplayCompatibilityMode;
+
+TEST(WorldConfigurationTest, WorldDimensionIdBoundaries) {
+    using Kind = protocol::WorldDimensionKind;
+    auto const levelId = createReplayWorldId();
+    auto check = [&](std::int32_t id, Kind kind) {
+        EXPECT_EQ(protocol::classifyWorldDimension(id), kind);
+        EXPECT_EQ(isReplayInitialDimension(id), kind == Kind::Vanilla);
+        EXPECT_EQ(isValidReplayLaunchTarget(levelId, id), kind == Kind::Vanilla);
+    };
+    check(-1, Kind::Invalid);
+    check(0, Kind::Vanilla);
+    check(1, Kind::Vanilla);
+    check(2, Kind::Vanilla);
+    check(3, Kind::Invalid);
+    check(999, Kind::Invalid);
+    check(1000, Kind::Custom);
+    check(65534, Kind::Custom);
+    check(65535, Kind::Invalid);
+    EXPECT_EQ(protocol::worldVanillaDimensionName(0), "minecraft:overworld");
+    EXPECT_EQ(protocol::worldVanillaDimensionName(1), "minecraft:nether");
+    EXPECT_EQ(protocol::worldVanillaDimensionName(2), "minecraft:the_end");
+    EXPECT_TRUE(protocol::worldVanillaDimensionName(1000).empty());
+}
+
+TEST(WorldConfigurationTest, WorldDimensionProfileConflicts) {
+    using protocol::DimensionProfile;
+    using Match = protocol::WorldDimensionMatch;
+    DimensionProfile const profile{1000, "test:sky", {-64, 320, true}, 1};
+    EXPECT_TRUE(validWorldCustomProfile(profile));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({999, "test:sky", {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "", {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, std::string("test:\0sky", 9), {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {-2049, 320}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {-64, 2049}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {64, 64}}));
+    EXPECT_TRUE(protocol::matchesWorldVanillaProfile({1, "minecraft:nether", {}}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1, "minecraft:overworld", {}}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1, "minecraft:nether", {}, 2}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1000, "", {}}));
+
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1001, "test:moon"), Match::Missing);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1001, "test:sky"), Match::Conflict);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1000, "test:moon"), Match::Conflict);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1000, "test:sky"), Match::Exact);
+
+    std::vector<DimensionProfile> definitions{{1001, "test:moon", {}}};
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Missing);
+    definitions.push_back({1000, "test:sky", {-64, 320, false, true}, 1});
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Exact);
+    definitions.back().bounds.maxY = 256;
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back() = profile;
+    definitions.back().generatorType = 2;
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back() = profile;
+    definitions.push_back(profile);
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back().name = "test:other";
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+}
+
+TEST(WorldConfigurationTest, ReplayCreationDefaults) {
+    EXPECT_EQ(protocol::kWorldDefaultCloudHeight, 128);
+    EXPECT_EQ(protocol::kWorldDefaultBiome, "minecraft:ocean");
+    for (bool useVoid : {false, true}) {
+        auto const rules = replayCreationRules(useVoid);
+        EXPECT_EQ(rules.mode, ReplayCreationMode::Spectator);
+        EXPECT_EQ(rules.generator, useVoid ? ReplayCreationGenerator::Void : ReplayCreationGenerator::Flat);
+        EXPECT_EQ(rules.commands, ReplayCommandAccess::Owner);
+        EXPECT_EQ(rules.player, ReplayPlayerAccess::Operator);
+        EXPECT_FALSE(rules.forceMode);
+        EXPECT_FALSE(rules.immutable);
+        EXPECT_FALSE(rules.multiplayer);
+        EXPECT_FALSE(rules.lan);
+        EXPECT_FALSE(rules.disableInteractions);
+        EXPECT_TRUE(rules.cheatsEnabled);
+        EXPECT_TRUE(rules.commandsEnabled);
+        EXPECT_TRUE(rules.lockTime);
+        EXPECT_TRUE(rules.lockGameRules);
+    }
+
+    std::filesystem::path const replayFile{"replay.zip"};
+    protocol::LaunchWorldRequest request;
+    auto const defaults = makeReplayLaunchSpec(request, replayFile);
+    EXPECT_EQ(defaults.levelName, "Playback Replay");
+    EXPECT_TRUE(defaults.replayFile.empty());
+    request.worldName                 = "Test world";
+    request.initialDimensionId        = 2;
+    request.spawnX                    = -12;
+    request.spawnY                    = 90;
+    request.spawnZ                    = 17;
+    request.worldTime                 = 12345;
+    request.seed                      = 12345678901LL;
+    request.voidGenerator             = false;
+    request.networkVersion            = 100;
+    request.enableServerResourcePacks = true;
+    auto const spec = makeReplayLaunchSpec(request, replayFile);
+    EXPECT_EQ(spec.levelName, request.worldName);
+    EXPECT_EQ(spec.initialDimensionId, request.initialDimensionId);
+    EXPECT_EQ(spec.spawnX, request.spawnX);
+    EXPECT_EQ(spec.spawnY, request.spawnY);
+    EXPECT_EQ(spec.spawnZ, request.spawnZ);
+    EXPECT_EQ(spec.timeOfDay, request.worldTime);
+    EXPECT_EQ(spec.randomSeed, request.seed);
+    EXPECT_EQ(spec.useVoidGenerator, request.voidGenerator);
+    EXPECT_EQ(spec.networkVersion, request.networkVersion);
+    EXPECT_EQ(spec.replayFile, replayFile);
+}
 
 std::string levelChunk() {
     format::ByteBuffer wire;

@@ -2,6 +2,7 @@
 
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/utils/Utf8Truncate.h"
+#include "playback/utils/PathUtf8.h"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -33,12 +34,11 @@ std::vector<DimensionProfile> WorldConfigurationStore::customRegistrationPlan() 
 }
 
 std::vector<DimensionProfile> WorldConfigurationStore::dimensionDefinitionPlan() const {
-    constexpr std::string_view vanillaNames[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
     std::vector<DimensionProfile> plan;
     for (auto const& p : mProfiles) {
         if (p.dimensionId < 0) continue;
         if (isDefaultVanillaBounds(p.dimensionId, p.bounds)
-            && (p.name.empty() || p.name == vanillaNames[p.dimensionId])) continue;
+            && (p.name.empty() || p.name == worldVanillaDimensionName(p.dimensionId))) continue;
         plan.push_back(p);
     }
     std::ranges::sort(plan, {}, &DimensionProfile::dimensionId);
@@ -72,7 +72,7 @@ bool WorldConfigurationStore::applyRecordedDimensions(
     for (auto const& p : dimensions) {
         auto const  id = p.dimensionId;
         auto const& b  = p.bounds;
-        if (id < 0 || (id > 2 && id < kFirstCustomDimensionId) || id >= UINT16_MAX || b.degraded
+        if (classifyWorldDimension(id) == WorldDimensionKind::Invalid || b.degraded
             || !DimensionHeightBounds::validRange(b.minY, b.maxY) || b.minY % 16 || b.maxY % 16)
             return fail(error, "Invalid recorded dimension or height range");
         auto [it, inserted] = recorded.emplace(id, p);
@@ -127,6 +127,21 @@ DimensionHeightBounds WorldConfigurationStore::resolveHeightBounds(
     return {-64, 320, id >= 3, true};
 }
 
+core::replay::ReplayWorldSpec makeReplayLaunchSpec(LaunchWorldRequest const& request, std::filesystem::path replayFile) {
+    core::replay::ReplayWorldSpec spec;
+    if (!request.worldName.empty()) spec.levelName = request.worldName;
+    spec.initialDimensionId = request.initialDimensionId;
+    spec.spawnX             = request.spawnX;
+    spec.spawnY             = request.spawnY;
+    spec.spawnZ             = request.spawnZ;
+    spec.timeOfDay          = request.worldTime;
+    spec.randomSeed         = request.seed;
+    spec.useVoidGenerator   = request.voidGenerator;
+    spec.networkVersion     = request.networkVersion;
+    if (request.enableServerResourcePacks) spec.replayFile = std::move(replayFile);
+    return spec;
+}
+
 std::optional<core::replay::ReplayWorldSpec>
 WorldConfigurationStore::buildReplayWorldSpec(LaunchWorldRequest const& request, std::string* outError) const {
     if (outError) outError->clear();
@@ -134,7 +149,6 @@ WorldConfigurationStore::buildReplayWorldSpec(LaunchWorldRequest const& request,
         fail(outError, "Invalid replay world id");
         return std::nullopt;
     }
-    auto const name   = core::utils::sanitizeWorldDisplayName(request.worldName, 256);
     auto const bounds = resolveHeightBounds(request.initialDimensionId);
     if (bounds.degraded) {
         fail(outError, "Invalid or unregistered initial dimension");
@@ -144,18 +158,15 @@ WorldConfigurationStore::buildReplayWorldSpec(LaunchWorldRequest const& request,
         fail(outError, "Invalid network version");
         return std::nullopt;
     }
-    core::replay::ReplayWorldSpec spec;
-    spec.initialDimensionId = request.initialDimensionId;
-    spec.levelName          = name;
+    auto spec = makeReplayLaunchSpec(
+        request,
+        request.enableServerResourcePacks ? core::util::utf8ToPath(request.replayFilePath) : std::filesystem::path{}
+    );
+    spec.levelName = core::utils::sanitizeWorldDisplayName(request.worldName, 256);
     // LaunchWorldRequest already uses integer block positions. The upper height is exclusive.
-    spec.spawnX           = std::clamp(request.spawnX, -30000000, 30000000);
-    spec.spawnY           = std::clamp(request.spawnY, bounds.minY, bounds.maxY - 1);
-    spec.spawnZ           = std::clamp(request.spawnZ, -30000000, 30000000);
-    spec.timeOfDay        = request.worldTime;
-    spec.randomSeed       = request.seed;
-    spec.useVoidGenerator = request.voidGenerator;
-    spec.networkVersion   = request.networkVersion;
-    if (request.enableServerResourcePacks) spec.replayFile = request.replayFilePath;
+    spec.spawnX = std::clamp(request.spawnX, -30000000, 30000000);
+    spec.spawnY = std::clamp(request.spawnY, bounds.minY, bounds.maxY - 1);
+    spec.spawnZ = std::clamp(request.spawnZ, -30000000, 30000000);
     return spec;
 }
 
