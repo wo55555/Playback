@@ -264,20 +264,9 @@ SessionState AndroidClientSessionDriver::sessionState() {
                               && game::isReturnToStartPoppableScreen(state.screenName));
     // Unknown must not look like an idle queue to evaluatePendingReload. Only the
     // game thread can dereference the live scene stack.
-    state.scheduledPopCount = -1;
-    if (rt.isOnGameThread() && rt.hasScreenPreviewHooks()) {
-        namespace detail = platform::android::detail;
-        auto const& a      = rt.anchors();
-        auto*       ci     = ctx.clientInstance.load(std::memory_order_acquire);
-        auto const  offset = detail::resolveCiSceneStackOff(a);
-        auto* stack = detail::isSanePtr(ci) && offset >= 0 ? detail::readField<void*>(ci, offset) : nullptr;
-        if (detail::isSanePtr(stack) && detail::isSaneAddr(a.vtableSceneStack)
-            && mc::stripTag(detail::readField<uintptr_t>(stack, 0)) == mc::stripTag(a.vtableSceneStack)
-            && detail::isCodePtrInImage(a.sceneStackGetScheduledPopCountVa, a)) {
-            auto const count = reinterpret_cast<uint32_t (*)(void*)>(mc::stripTag(a.sceneStackGetScheduledPopCountVa));
-            state.scheduledPopCount = static_cast<int32_t>(count(stack));
-        }
-    }
+    state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
+        rt, ctx.clientInstance.load(std::memory_order_acquire)
+    );
     state.gameType = -1;
     if (!hasWorldIdentity) {
         return state;

@@ -38,6 +38,8 @@ namespace playback::platform::android::detail {
 
 inline std::atomic<int32_t> mLevelDefaultGameType{-1};
 inline std::atomic<int32_t> mReplayDefaultGameType{0};
+inline std::atomic<int32_t> mCiSceneStackOffCache{-1};
+inline std::atomic<int32_t> mMgMainSceneStackOff{-1};
 inline thread_local bool mInFirstPersonHandPass{};
 
 inline int32_t levelDefaultGameType() noexcept { return mLevelDefaultGameType.load(std::memory_order_acquire); }
@@ -47,6 +49,12 @@ inline void setLevelDefaultGameType(int32_t gameType) noexcept {
 inline int32_t replayDefaultGameType() noexcept { return mReplayDefaultGameType.load(std::memory_order_acquire); }
 inline void setReplayDefaultGameType(int32_t gameType) noexcept {
     mReplayDefaultGameType.store(gameType, std::memory_order_release);
+}
+inline int32_t cachedCiSceneStackOff() noexcept { return mCiSceneStackOffCache.load(std::memory_order_acquire); }
+inline int32_t mgMainSceneStackOff() noexcept { return mMgMainSceneStackOff.load(std::memory_order_acquire); }
+inline void setCachedSceneStackOffsets(int32_t ciOff, int32_t mgMainOff) noexcept {
+    mCiSceneStackOffCache.store(ciOff, std::memory_order_release);
+    mMgMainSceneStackOff.store(mgMainOff, std::memory_order_release);
 }
 
 struct alignas(16) OverlayFollowState {
@@ -622,6 +630,10 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
 [[nodiscard]] uintptr_t resolveCiGetSceneStackVa(AndroidGameAnchors const& anchors) noexcept;
 
 [[nodiscard]] int32_t resolveCiSceneStackOff(AndroidGameAnchors const& anchors) noexcept;
+
+[[nodiscard]] int32_t resolveMgMainSceneStackOff(AndroidGameAnchors const& anchors) noexcept;
+
+[[nodiscard]] int32_t readScheduledPopCount(AndroidGameRuntime const& rt, void* ci);
 
 [[nodiscard]] std::string_view viewMcLibcxxString(void const* ptr) noexcept;
 

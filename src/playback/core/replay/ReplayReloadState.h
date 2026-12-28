@@ -9,6 +9,7 @@ inline constexpr int64_t kPendingReloadPopCooldownMs = 500;
 inline constexpr int64_t kPendingReloadTimeoutMs     = 10000;
 inline constexpr int64_t kReturnToStartPopCooldownMs = kPendingReloadPopCooldownMs;
 inline constexpr int64_t kReturnToStartTimeoutMs     = 15000;
+inline constexpr int64_t kReturnToStartMaxArmedMs    = 60000;
 
 enum class PendingReloadAction { Wait, PopToStartMenu, StartReplay, AbortTimeout };
 

@@ -215,6 +215,93 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
     return -1;
 }
 
+[[nodiscard]] int32_t resolveMgMainSceneStackOff(AndroidGameAnchors const& anchors) noexcept {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (anchors.ciGetCurrentSceneStackSlot < 4 || anchors.ciMinecraftGameOff < 0
+        || !isSaneAddr(anchors.vtableClientInstance) || !isSaneAddr(anchors.vtableMinecraftGame)
+        || anchors.ciSlotCount <= 0 || anchors.mgSlotCount <= 0 || anchors.textStart == 0
+        || anchors.textEnd <= anchors.textStart) {
+        return -1;
+    }
+
+    uintptr_t const vtCi    = mc::stripTag(anchors.vtableClientInstance);
+    uintptr_t const vtMg    = mc::stripTag(anchors.vtableMinecraftGame);
+    uintptr_t const textEnd = mc::stripTag(anchors.textEnd);
+
+    auto const decodeLdrX = [](uint32_t w, uint32_t& rt, uint32_t& rn, int32_t& off) noexcept -> bool {
+        if ((w & 0xFFC00000u) != 0xF9400000u) return false;
+        rt  = w & 0x1Fu;
+        rn  = (w >> 5) & 0x1Fu;
+        off = static_cast<int32_t>(((w >> 10) & 0xFFFu) * 8u);
+        return true;
+    };
+
+    auto const decodeThunkMgOff = [&](int ciSlot) noexcept -> int32_t {
+        if (ciSlot < 0 || ciSlot >= anchors.ciSlotCount) return -1;
+        uintptr_t const fn = readField<uintptr_t>(reinterpret_cast<void const*>(vtCi), ciSlot * 8);
+        if (!isCodePtrInImage(fn, anchors)) return -1;
+        uintptr_t const fnStart = mc::stripTag(fn);
+        if (fnStart + 16u > textEnd) return -1;
+
+        auto const* insns = reinterpret_cast<uint32_t const*>(fnStart);
+        uint32_t    rt0 = 0, rn0 = 0, rt1 = 0, rn1 = 0, rt2 = 0, rn2 = 0;
+        int32_t     off0 = 0, off1 = 0, mgVoff = 0;
+        if (!decodeLdrX(insns[0], rt0, rn0, off0) || rt0 != 0u || rn0 != 0u || off0 != anchors.ciMinecraftGameOff) {
+            return -1;
+        }
+        if (!decodeLdrX(insns[1], rt1, rn1, off1) || rt1 == 0u || rt1 == 31u || rn1 != 0u || off1 != 0) {
+            return -1;
+        }
+        if (!decodeLdrX(insns[2], rt2, rn2, mgVoff) || rt2 == 0u || rt2 == 31u || rn2 != rt1 || mgVoff <= 0) {
+            return -1;
+        }
+        int const mgSlot = mgVoff / 8;
+        if (mgSlot < 0 || mgSlot >= anchors.mgSlotCount) return -1;
+        if ((insns[3] & 0xFFFFFC1Fu) != 0xD61F0000u || ((insns[3] >> 5) & 0x1Fu) != rt2) {
+            return -1;
+        }
+
+        uintptr_t const mgFn = readField<uintptr_t>(reinterpret_cast<void const*>(vtMg), mgVoff);
+        if (!isCodePtrInImage(mgFn, anchors)) return -1;
+        uintptr_t const  mgStart         = mc::stripTag(mgFn);
+        constexpr size_t kMaxGetterInsns = 16u;
+        if (mgStart + kMaxGetterInsns * 4u > textEnd) return -1;
+
+        auto const* mgInsns = reinterpret_cast<uint32_t const*>(mgStart);
+        for (size_t k = 0; k < kMaxGetterInsns; ++k) {
+            uint32_t rt = 0, rn = 0;
+            int32_t  off = 0;
+            if (decodeLdrX(mgInsns[k], rt, rn, off) && rn == 0u && off >= 0x200 && off <= 0x8000) {
+                return off;
+            }
+        }
+        return -1;
+    };
+
+    int const curSS     = anchors.ciGetCurrentSceneStackSlot;
+    int32_t   exactOff  = -1;
+    int32_t   uniqueOff = -1;
+    bool      ambiguous = false;
+    for (int s = curSS - 4; s <= curSS - 1; ++s) {
+        int32_t const off = decodeThunkMgOff(s);
+        if (off < 0) continue;
+        if (s == curSS - 2) {
+            exactOff = off;
+        }
+        if (uniqueOff < 0) {
+            uniqueOff = off;
+        } else if (uniqueOff != off) {
+            ambiguous = true;
+        }
+    }
+    if (exactOff >= 0) return exactOff;
+    return !ambiguous ? uniqueOff : -1;
+#else
+    (void)anchors;
+    return -1;
+#endif
+}
+
 [[nodiscard]] std::string_view viewMcLibcxxString(void const* ptr) noexcept {
     if (!isSanePtr(ptr)) {
         return {};
@@ -1422,6 +1509,7 @@ bool AndroidGameRuntime::initialize() {
         );
     }
     mCiSceneStackOff = resolveCiSceneStackOff(mDetourAnchors);
+    setCachedSceneStackOffsets(mCiSceneStackOff, resolveMgMainSceneStackOff(mDetourAnchors));
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (isCodePtrInImage(mDetourAnchors.ciUpdateVa, mDetourAnchors)) {
@@ -2460,6 +2548,7 @@ bool AndroidGameRuntime::shutdown() {
             mPacketsSinceTick.store(0u, std::memory_order_release);
             mInjectReadFailCount.store(0u, std::memory_order_release);
             mCiSceneStackOff = -1;
+            setCachedSceneStackOffsets(-1, -1);
             mAnchors         = AndroidGameAnchors{};
             mDetourAnchors   = AndroidGameAnchors{};
             mInitialized     = false;

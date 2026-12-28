@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace playback::core::replay {
@@ -126,6 +128,51 @@ bool resolveCachedPacks(
     return std::ranges::all_of(entries, [](auto const& entry) { return !entry.path.empty(); });
 }
 
+struct ReturnToStartTracking {
+    WorldSync::TimePoint                armedAt{};
+    std::optional<WorldSync::TimePoint> postExitStartedAt{};
+    bool                                loggedAny{};
+    std::string                         screenName;
+    bool                                outsideWorld{};
+    bool                                leaveDone{};
+    bool                                loadingScreenVisible{};
+    bool                                startMenuOnStack{};
+    std::int32_t                        scheduledPopCount{};
+    ReturnToStartAction                 action{ReturnToStartAction::Wait};
+};
+
+std::mutex& returnToStartTrackingMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<WorldSync const*, ReturnToStartTracking>& returnToStartTrackingMap() {
+    static std::unordered_map<WorldSync const*, ReturnToStartTracking> map;
+    return map;
+}
+
+void clearReturnToStartTracking(WorldSync const* self) {
+    std::lock_guard lock(returnToStartTrackingMutex());
+    returnToStartTrackingMap().erase(self);
+}
+
+void resetReturnToStartTracking(WorldSync const* self, WorldSync::TimePoint armedAt) {
+    std::lock_guard lock(returnToStartTrackingMutex());
+    returnToStartTrackingMap()[self] = ReturnToStartTracking{.armedAt = armedAt, .screenName = {}};
+}
+
+char const* returnToStartActionName(ReturnToStartAction action) noexcept {
+    switch (action) {
+    case ReturnToStartAction::Wait:
+        return "Wait";
+    case ReturnToStartAction::PopToStartMenu:
+        return "PopToStartMenu";
+    case ReturnToStartAction::Finish:
+        return "Finish";
+    }
+    return "Unknown";
+}
+
 } // namespace
 
 WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
@@ -133,6 +180,7 @@ WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
 WorldSync::WorldSync(game::IPlatformHost& host) : mHost(host) {}
 
 WorldSync::~WorldSync() {
+    clearReturnToStartTracking(this);
     clearLaunchConfig();
     if (isDimensionTransitionPending()) resetDimensionTracking();
 }
@@ -465,6 +513,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     auto checked = mConfig.buildReplayWorldSpec(launch, error);
     if (!checked) return false;
     mReturnToStartStartedAt.reset();
+    clearReturnToStartTracking(this);
     if (hasJoinedReplayWorld()) {
         mDeleteId = std::move(mLaunch.levelId);
         clearLaunchConfig();
@@ -497,6 +546,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
 bool WorldSync::dispatchLaunch(std::string* error) {
     // Replacing a joined replay may have armed a return while leaving the old world.
     mReturnToStartStartedAt.reset();
+    clearReturnToStartTracking(this);
     mLeavingExisting = false;
     mElapsed         = 0.0f;
     mSettled         = 0.0f;
@@ -579,7 +629,11 @@ void WorldSync::startCleanup(game::SessionState const& session) {
 
 game::Status WorldSync::requestLeaveReplayWorld(game::WorldGuard guard) {
     auto status = mHost.worldSession().leaveReplayWorld(guard);
-    if (game::isOk(status) && !mReturnToStartStartedAt) mReturnToStartStartedAt = now();
+    if (game::isOk(status) && !mReturnToStartStartedAt) {
+        auto const armedAt      = now();
+        mReturnToStartStartedAt = armedAt;
+        resetReturnToStartTracking(this, armedAt);
+    }
     return status;
 }
 
@@ -592,21 +646,125 @@ void WorldSync::popToStartMenu(game::SessionState const& session, TimePoint time
 ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& session, TimePoint time) {
     using namespace std::chrono;
     if (!mReturnToStartStartedAt) return ReturnToStartAction::Wait;
+    bool const   isOutside     = outsideWorld(session);
+    bool const   postExitReady = isOutside && session.leaveDone && !session.loadingScreenVisible;
+    std::int64_t armedMs{};
+    std::int64_t elapsedMs{};
+    bool         capExpired{};
+    bool         shouldLogState{};
+    {
+        std::lock_guard lock(returnToStartTrackingMutex());
+        auto [it, _] = returnToStartTrackingMap().try_emplace(
+            this,
+            ReturnToStartTracking{.armedAt = *mReturnToStartStartedAt, .screenName = {}}
+        );
+        auto& tracking = it->second;
+        if (postExitReady && !tracking.postExitStartedAt) {
+            tracking.postExitStartedAt = time;
+        }
+        armedMs        = duration_cast<milliseconds>(time - tracking.armedAt).count();
+        capExpired     = armedMs >= kReturnToStartMaxArmedMs;
+        elapsedMs      = capExpired ? kReturnToStartTimeoutMs
+                                    : (tracking.postExitStartedAt
+                                           ? duration_cast<milliseconds>(time - *tracking.postExitStartedAt).count()
+                                           : 0);
+        shouldLogState = !tracking.loggedAny || tracking.screenName != session.screenName
+                      || tracking.outsideWorld != isOutside || tracking.leaveDone != session.leaveDone
+                      || tracking.loadingScreenVisible != session.loadingScreenVisible
+                      || tracking.startMenuOnStack != session.startMenuOnStack
+                      || tracking.scheduledPopCount != session.scheduledPopCount;
+    }
     ReturnToStartInputs inputs{
         .menu                 = menuInputs(session),
         .armed                = true,
-        .outsideWorld         = outsideWorld(session),
+        .outsideWorld         = isOutside,
         .leaveDone            = session.leaveDone,
         .loadingScreenVisible = session.loadingScreenVisible,
         .inNonReplayWorld     = session.inServer
                             || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId)),
         .canPopToStartMenu    = session.startMenuOnStack && game::isReturnToStartPoppableScreen(session.screenName),
-        .elapsedMs            = duration_cast<milliseconds>(time - *mReturnToStartStartedAt).count(),
+        .elapsedMs            = elapsedMs,
     };
     if (mLastPopAt) inputs.sinceLastPopMs = duration_cast<milliseconds>(time - *mLastPopAt).count();
     auto const action = evaluateReturnToStart(inputs);
-    if (action == ReturnToStartAction::Finish) mReturnToStartStartedAt.reset();
-    if (action == ReturnToStartAction::PopToStartMenu) popToStartMenu(session, time);
+    if (action == ReturnToStartAction::Finish) {
+        mReturnToStartStartedAt.reset();
+        clearReturnToStartTracking(this);
+        bool const  isTimeout = capExpired || (!inputs.inNonReplayWorld && !(inputs.outsideWorld && inputs.menu.onStartMenu));
+        char const* reason    = inputs.inNonReplayWorld
+                                  ? "non_replay_world"
+                                  : (inputs.outsideWorld && inputs.menu.onStartMenu ? "start_menu"
+                                                                                    : (capExpired ? "cap_timeout" : "timeout"));
+        if (isTimeout) {
+            log::warn(
+                mHost.context(),
+                "ReturnToStart Finish reason={} screen={} outside={} leaveDone={} loading={} startOnStack={} popCount={} elapsedMs={} armedMs={}",
+                reason,
+                session.screenName,
+                isOutside,
+                session.leaveDone,
+                session.loadingScreenVisible,
+                session.startMenuOnStack,
+                session.scheduledPopCount,
+                elapsedMs,
+                armedMs
+            );
+        } else {
+            log::info(
+                mHost.context(),
+                "ReturnToStart Finish reason={} screen={} elapsedMs={} armedMs={}",
+                reason,
+                session.screenName,
+                elapsedMs,
+                armedMs
+            );
+        }
+        return action;
+    }
+    {
+        std::lock_guard lock(returnToStartTrackingMutex());
+        auto [it, _] = returnToStartTrackingMap().try_emplace(
+            this,
+            ReturnToStartTracking{.armedAt = *mReturnToStartStartedAt, .screenName = {}}
+        );
+        auto& tracking = it->second;
+        shouldLogState = shouldLogState || tracking.action != action;
+        if (shouldLogState) {
+            tracking.loggedAny            = true;
+            tracking.screenName           = session.screenName;
+            tracking.outsideWorld         = isOutside;
+            tracking.leaveDone            = session.leaveDone;
+            tracking.loadingScreenVisible = session.loadingScreenVisible;
+            tracking.startMenuOnStack     = session.startMenuOnStack;
+            tracking.scheduledPopCount    = session.scheduledPopCount;
+            tracking.action               = action;
+        }
+    }
+    if (action == ReturnToStartAction::PopToStartMenu) {
+        log::info(
+            mHost.context(),
+            "ReturnToStart PopToStartMenu screen={} popCount={} elapsedMs={} armedMs={}",
+            session.screenName,
+            session.scheduledPopCount,
+            elapsedMs,
+            armedMs
+        );
+        popToStartMenu(session, time);
+    } else if (shouldLogState && postExitReady && !session.screenName.empty()) {
+        log::info(
+            mHost.context(),
+            "ReturnToStart action={} screen={} outside={} leaveDone={} loading={} startOnStack={} popCount={} elapsedMs={} armedMs={}",
+            returnToStartActionName(action),
+            session.screenName,
+            isOutside,
+            session.leaveDone,
+            session.loadingScreenVisible,
+            session.startMenuOnStack,
+            session.scheduledPopCount,
+            elapsedMs,
+            armedMs
+        );
+    }
     return action;
 }
 
@@ -1049,6 +1207,7 @@ void WorldSync::reset() {
     mCleanupFinishedAt.reset();
     mLastPopAt.reset();
     mReturnToStartStartedAt.reset();
+    clearReturnToStartTracking(this);
     mPopAttemptedThisTick = false;
     setPhase(Phase::Idle);
     resetDimensionTracking();

@@ -69,6 +69,78 @@ struct ObserverPulse {
     }
 };
 ObserverPulse observerPulse;
+
+struct ActiveSceneStackSample {
+    void*       stack{nullptr};
+    std::string topScreenName;
+};
+
+[[nodiscard]] uintptr_t resolveSceneStackVtableFn(
+    AndroidGameAnchors const& a,
+    int                       slot,
+    uintptr_t                 fallback
+) noexcept {
+    if (slot >= 0 && slot < a.sceneStackSlotCount && isSaneAddr(a.vtableSceneStack)) {
+        auto const* vt = reinterpret_cast<void const*>(mc::stripTag(a.vtableSceneStack));
+        auto const  fn = readField<uintptr_t>(vt, slot * 8);
+        if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
+    }
+    return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
+}
+
+[[nodiscard]] ActiveSceneStackSample readActiveSceneStack(
+    void*                     ci,
+    AndroidGameAnchors const& a,
+    int32_t                   ciOff,
+    int32_t                   mgMainOff,
+    void*                     deleteFn
+) {
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.sceneStackGetTopScreenNameVa, a) || !isSaneAddr(a.vtableSceneStack)) {
+        return {};
+    }
+    if (ciOff < 0 && mgMainOff < 0) {
+        return {};
+    }
+
+    uintptr_t const expectedVt = mc::stripTag(a.vtableSceneStack);
+    auto const      getTopName =
+        reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa));
+
+    auto const tryReadStack = [&](void* ss, std::string& outName) -> bool {
+        if (!isSanePtr(ss)) return false;
+        uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
+        if (mc::stripTag(ssVt) != expectedVt) return false;
+        McLibcxxString raw = getTopName(ss);
+        outName            = decodeAndFreeMcString(raw, deleteFn);
+        return true;
+    };
+
+    void*       clientSs   = (ciOff >= 0) ? readField<void*>(ci, ciOff) : nullptr;
+    std::string clientName;
+    bool const  clientValid = tryReadStack(clientSs, clientName);
+    if (clientValid && !clientName.empty()) {
+        return {clientSs, std::move(clientName)};
+    }
+
+    void*       mainSs = nullptr;
+    std::string mainName;
+    bool        mainValid = false;
+    if (mgMainOff >= 0) {
+        void* const mg = getMinecraftGamePtr(ci, a);
+        if (isSanePtr(mg)) {
+            mainSs    = readField<void*>(mg, mgMainOff);
+            mainValid = tryReadStack(mainSs, mainName);
+        }
+    }
+
+    if (mainValid && !mainName.empty()) {
+        return {mainSs, std::move(mainName)};
+    }
+    if (!clientValid && !mainValid) {
+        return {};
+    }
+    return {mainValid ? mainSs : clientSs, {}};
+}
 } // namespace
 
 void resetObserverPulse() noexcept {
@@ -153,21 +225,13 @@ bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     auto const name = currentTopScreen();
     if (name != expected) return false;
 
-    auto const& a       = mDetourAnchors;
-    auto const  resolve = [&](int slot, uintptr_t fallback) {
-        if (slot >= 0 && slot < a.sceneStackSlotCount) {
-            auto const* vt = reinterpret_cast<void const*>(mc::stripTag(a.vtableSceneStack));
-            auto const  fn = readField<uintptr_t>(vt, slot * 8);
-            if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
-        }
-        return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
-    };
-    auto const count = resolve(a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
-    auto const pop   = resolve(a.sceneStackSchedulePopSlot, a.sceneStackSchedulePopVa);
+    auto const& a     = mDetourAnchors;
+    auto const  count = resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
+    auto const  pop   = resolveSceneStackVtableFn(a, a.sceneStackSchedulePopSlot, a.sceneStackSchedulePopVa);
     if (!count || !pop || reinterpret_cast<uint32_t (*)(void*)>(count)(stack) != 0) return false;
 
     // schedulePop borrows the vector; long strings point into the live, nul-terminated name.
-    McLibcxxString entry;
+    McLibcxxString entry{};
     if (name.size() <= 22) {
         entry.words[0] = name.size() << 1;
         std::memcpy(reinterpret_cast<char*>(entry.words) + 1, name.data(), name.size());
@@ -389,26 +453,19 @@ void AndroidGameRuntime::refreshGameGuiScale(void* ci) noexcept {
 }
 
 void* AndroidGameRuntime::pollTopScreenName(void* ci) {
-    AndroidGameAnchors const& a = mDetourAnchors;
-    if (!isSanePtr(ci) || mCiSceneStackOff < 0 || !isCodePtrInImage(a.sceneStackGetTopScreenNameVa, a)
-        || !isSaneAddr(a.vtableSceneStack)) {
+    auto sample = readActiveSceneStack(
+        ci,
+        mDetourAnchors,
+        mCiSceneStackOff,
+        mgMainSceneStackOff(),
+        mMcDeleteFn.load(std::memory_order_acquire)
+    );
+    if (!sample.stack) {
         return nullptr;
     }
 
-    void* ss = readField<void*>(ci, mCiSceneStackOff);
-    if (!isSanePtr(ss)) {
-        return nullptr;
-    }
-    uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
-    if (mc::stripTag(ssVt) != mc::stripTag(a.vtableSceneStack)) {
-        return nullptr;
-    }
-
-    McLibcxxString raw =
-        reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa))(ss);
-    std::string name = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
-
-    uint8_t flags = 0;
+    std::string& name  = sample.topScreenName;
+    uint8_t      flags = 0;
     if (!name.empty()) {
         flags |= kTopScreenFlagNonEmpty;
         if (name == "pause_screen") flags |= kTopScreenFlagPause;
@@ -423,7 +480,24 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
     if (mTopScreenFlags.load(std::memory_order_relaxed) != flags) {
         mTopScreenFlags.store(flags, std::memory_order_release);
     }
-    return ss;
+    return sample.stack;
+}
+
+int32_t detail::readScheduledPopCount(AndroidGameRuntime const& rt, void* ci) {
+    if (!rt.isOnGameThread() || !rt.hasScreenPreviewHooks() || !isSanePtr(ci)) {
+        return -1;
+    }
+    auto const& a      = rt.anchors();
+    auto const  sample = readActiveSceneStack(ci, a, cachedCiSceneStackOff(), mgMainSceneStackOff(), rt.mcDeleteFn());
+    if (!sample.stack) {
+        return -1;
+    }
+    uintptr_t const fn =
+        resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
+    if (!fn) {
+        return -1;
+    }
+    return static_cast<int32_t>(reinterpret_cast<uint32_t (*)(void*)>(fn)(sample.stack));
 }
 
 // Client and server ticks
