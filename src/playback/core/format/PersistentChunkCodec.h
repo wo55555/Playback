@@ -72,6 +72,12 @@ struct PersistentSubChunkData {
     bool operator==(PersistentSubChunkData const&) const = default;
 };
 
+[[nodiscard]] constexpr int8_t normalizeHeightMapType(int rawType, bool hasData) noexcept {
+    if (rawType < 0 || rawType > 3) return 0;
+    if (rawType == 1 && !hasData) return 0;
+    return static_cast<int8_t>(rawType);
+}
+
 struct PersistentChunkColumn {
     static constexpr int32_t FormatVersion = 1;
 

@@ -1,14 +1,12 @@
 #include "playback/core/replay/WorldSync.h"
 
 #include "playback/io/ReplayPackArchive.h"
-#include "playback/io/ZipArchive.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/utils/PathUtf8.h"
 #include "playback/game/System.h"
 #include "playback/utils/Log.h"
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 #include <algorithm>
@@ -332,10 +330,10 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
             mPackStatus = PackStatus::Unavailable;
             return true;
         }
-        auto entry = playback::io::readEntryDetailed(replayFile, "resource_packs/index.json", 4u * 1024u * 1024u);
-        localFallback = entry.status == playback::io::ZipEntryReadStatus::NotFound;
-        auto paths = mHost.system().storagePaths();
-        mPackRoot = game::isOk(paths) ? util::utf8ToPath(std::get<0>(paths).cache) : std::filesystem::path{};
+        auto indexResult = packs::readEmbeddedPackIndex(replayFile);
+        localFallback    = indexResult.status == packs::EmbeddedPackIndexStatus::NotFound;
+        auto paths       = mHost.system().storagePaths();
+        mPackRoot        = game::isOk(paths) ? util::utf8ToPath(std::get<0>(paths).cache) : std::filesystem::path{};
         if (localFallback) {
             log::warn(mHost.context(), "No resource_packs/index.json; checking active and cached server packs");
             mPackStatus = PackStatus::Skipped;
@@ -357,24 +355,26 @@ bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFil
             if (resolved) mPackStatus = PackStatus::Loaded;
             return true;
         }
-        if (entry.status != playback::io::ZipEntryReadStatus::Ok)
-            throw std::runtime_error("Cannot read resource_packs/index.json: " + entry.error);
-        auto parsed = packs::parseEmbeddedPackIndex(entry.data);
-        if (!parsed || parsed->folders.empty()) throw std::runtime_error("Malformed or empty resource_packs/index.json");
+        if (indexResult.status == packs::EmbeddedPackIndexStatus::Malformed
+            || indexResult.status == packs::EmbeddedPackIndexStatus::Empty) {
+            throw std::runtime_error("Malformed or empty resource_packs/index.json");
+        }
+        if (indexResult.status != packs::EmbeddedPackIndexStatus::Ok) {
+            throw std::runtime_error("Cannot read resource_packs/index.json: " + indexResult.error);
+        }
         if (mPackRoot.empty()) return reject(error, "Missing pack cache path");
-        packs::InspectedEmbeddedPacks index{std::move(entry.data), std::move(*parsed)};
+        packs::InspectedEmbeddedPacks index{std::move(indexResult.indexText), std::move(indexResult.index)};
         auto mount = packs::materializeReplayPackMount(replayFile, index, mPackRoot);
         if (!mount) return reject(error, "Could not prepare embedded packs");
         mMountDir   = mount->mountDir;
         auto active = mHost.system().activeResourcePacks();
         if (auto failure = game::errorOf(active)) throw std::runtime_error(failure->reason);
-        auto                                 json = nlohmann::json::parse(index.indexText);
         std::vector<game::ResourcePackEntry> entries;
-        for (auto const& pack : json.at("packs")) {
-            auto uuid    = pack.at("uuid").get<std::string>();
-            auto version = pack.at("version").get<std::string>();
-            auto path    = mount->embeddedDir / util::utf8ToPath(pack.at("folder").get<std::string>());
-            auto key     = packs::packKey(uuid, version);
+        for (auto const& pack : index.index.packs) {
+            auto const& uuid    = pack.uuid;
+            auto const& version = pack.version;
+            auto        path    = mount->embeddedDir / util::utf8ToPath(pack.folder);
+            auto        key     = packs::packKey(uuid, version);
             if (packs::manifestKey(path) != key) throw std::runtime_error("Replay pack identity mismatch");
             if (std::ranges::any_of(std::get<0>(active), [&](auto const& p) {
                     return packs::packKey(p.uuid, p.version) == key;

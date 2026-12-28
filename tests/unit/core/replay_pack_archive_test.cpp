@@ -537,4 +537,89 @@ TEST(ReplayPackArchiveTest, PackEmbedWorkerEmbedsAndDeduplicates) {
     EXPECT_EQ(indexJson["packs"][0].value("version", std::string{}), version);
 }
 
+TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsOkAndParsedEntries) {
+    EXPECT_EQ(packs::kMaxEmbeddedPackIndexBytes, 4u * 1024u * 1024u);
+    ScopedTempDir temp("read_index_ok");
+    auto const    replayFile = temp.path() / "ok.mcpr";
+
+    int   zipError = 0;
+    auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    ASSERT_NE(archive, nullptr);
+    addZipEntry(archive, "resource_packs/index.json", std::string(kSinglePackIndex));
+    ASSERT_EQ(zip_close(archive), 0);
+
+    auto const result = packs::readEmbeddedPackIndex(replayFile);
+    EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::Ok);
+    EXPECT_EQ(result.indexText, kSinglePackIndex);
+    ASSERT_EQ(result.index.packs.size(), 1u);
+    EXPECT_EQ(result.index.packs[0].uuid, "11111111-1111-1111-1111-111111111111");
+    EXPECT_EQ(result.index.packs[0].version, "1.0.0");
+    EXPECT_EQ(result.index.packs[0].folder, "abcdef012345");
+    EXPECT_TRUE(result.index.folders.contains("abcdef012345"));
+    EXPECT_TRUE(result.error.empty());
+}
+
+TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsNotFoundWhenMissing) {
+    ScopedTempDir temp("read_index_not_found");
+    auto const    replayFile = temp.path() / "missing_index.mcpr";
+
+    int   zipError = 0;
+    auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    ASSERT_NE(archive, nullptr);
+    addZipEntry(archive, "meta.json", "{}");
+    ASSERT_EQ(zip_close(archive), 0);
+
+    auto const result = packs::readEmbeddedPackIndex(replayFile);
+    EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::NotFound);
+    EXPECT_TRUE(result.indexText.empty());
+    EXPECT_TRUE(result.index.folders.empty());
+    EXPECT_TRUE(result.index.packs.empty());
+}
+
+TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsEmptyForZeroPacks) {
+    ScopedTempDir temp("read_index_empty");
+    auto const    replayFile = temp.path() / "empty_index.mcpr";
+
+    int   zipError = 0;
+    auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    ASSERT_NE(archive, nullptr);
+    addZipEntry(archive, "resource_packs/index.json", R"({"formatVersion":1,"packs":[]})");
+    ASSERT_EQ(zip_close(archive), 0);
+
+    auto const result = packs::readEmbeddedPackIndex(replayFile);
+    EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::Empty);
+    EXPECT_TRUE(result.index.folders.empty());
+    EXPECT_TRUE(result.index.packs.empty());
+}
+
+TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsTooLargeWhenOverLimit) {
+    ScopedTempDir temp("read_index_too_large");
+    auto const    replayFile = temp.path() / "large_index.mcpr";
+
+    int   zipError = 0;
+    auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    ASSERT_NE(archive, nullptr);
+    addZipEntry(archive, "resource_packs/index.json", std::string(kSinglePackIndex));
+    ASSERT_EQ(zip_close(archive), 0);
+
+    auto const result = packs::readEmbeddedPackIndex(replayFile, kSinglePackIndex.size() - 1);
+    EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::TooLarge);
+    EXPECT_FALSE(result.error.empty());
+}
+
+TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsMalformedForInvalidJson) {
+    ScopedTempDir temp("read_index_malformed");
+    auto const    replayFile = temp.path() / "malformed_index.mcpr";
+
+    int   zipError = 0;
+    auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    ASSERT_NE(archive, nullptr);
+    addZipEntry(archive, "resource_packs/index.json", R"({"packs":[)");
+    ASSERT_EQ(zip_close(archive), 0);
+
+    auto const result = packs::readEmbeddedPackIndex(replayFile);
+    EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::Malformed);
+    EXPECT_FALSE(result.error.empty());
+}
+
 } // namespace

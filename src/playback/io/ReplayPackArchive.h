@@ -45,10 +45,28 @@ struct PackExportStats {
     uint64_t bytes{};
 };
 
+inline constexpr std::size_t kMaxEmbeddedPackIndexBytes = 4u * 1024u * 1024u;
+
+struct EmbeddedPackEntry {
+    std::string uuid;
+    std::string version;
+    std::string folder;
+};
+
 struct EmbeddedPackIndex {
     std::unordered_set<std::string> folders;
     std::unordered_set<std::string> keys;
+    std::vector<EmbeddedPackEntry>  packs;
     size_t                          files{};
+};
+
+enum class EmbeddedPackIndexStatus : std::uint8_t { Ok, NotFound, Empty, TooLarge, ReadError, Malformed };
+
+struct EmbeddedPackIndexReadResult {
+    EmbeddedPackIndexStatus status{EmbeddedPackIndexStatus::ReadError};
+    std::string             indexText;
+    EmbeddedPackIndex       index;
+    std::string             error;
 };
 
 struct InspectedEmbeddedPacks {
@@ -233,8 +251,14 @@ private:
     std::thread                     mThread;
 };
 
-// Inspects resource_packs/index.json inside replayFile. Returns nullopt if the archive cannot be opened,
-// lacks resource_packs/index.json, or indexes zero folders; throws std::runtime_error if unreadable or malformed.
+// Reads and parses resource_packs/index.json inside replayFile with a maxBytes size guard.
+[[nodiscard]] EmbeddedPackIndexReadResult readEmbeddedPackIndex(
+    std::filesystem::path const& replayFile,
+    std::size_t                  maxBytes = kMaxEmbeddedPackIndexBytes
+);
+
+// Inspects resource_packs/index.json inside replayFile. Returns nullopt if the archive
+// lacks resource_packs/index.json or indexes zero folders; throws std::runtime_error if unreadable, too large, or malformed.
 [[nodiscard]] std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem::path const& replayFile);
 
 // Reuses <sharedTempDir>/replay_cache/<cacheKey> or extracts embedded packs in parallel into

@@ -133,26 +133,4 @@ void ObserverSync::invalidate() noexcept {
     // Keep the generation monotonic across world changes.
 }
 
-std::optional<CameraOffsetSample> RecordingCameraSampler::sample(
-    std::optional<model::Vec3> rawEye,
-    std::optional<float>       rawFov,
-    ObserverPose const&        livePose,
-    ObserverPose const*        pinnedPose
-) noexcept {
-    if (!rawEye || !finitePosition(*rawEye) || !rawFov || !validFov(*rawFov) || !validPose(livePose)
-        || (pinnedPose && !validPose(*pinnedPose))) return std::nullopt;
-    // Reject stale renderer frames against the live eye before subtracting any pin.
-    if (distance(*rawEye, livePose.position) > 16.0) return std::nullopt;
-    auto const& base = pinnedPose ? pinnedPose->position : livePose.position;
-    CameraOffsetSample const next{{rawEye->x - base.x, rawEye->y - base.y, rawEye->z - base.z}, *rawFov};
-    if (!finitePosition({next.offset.x, next.offset.y, next.offset.z})) return std::nullopt;
-    constexpr float epsilon = 1e-4f;
-    if (mLast && std::abs(next.offset.x - mLast->offset.x) <= epsilon
-        && std::abs(next.offset.y - mLast->offset.y) <= epsilon && std::abs(next.offset.z - mLast->offset.z) <= epsilon
-        && std::abs(next.fov - mLast->fov) <= epsilon)
-        return std::nullopt;
-    mLast = next;
-    return next;
-}
-
 } // namespace playback::core::replay

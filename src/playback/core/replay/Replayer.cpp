@@ -14,7 +14,6 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/utils/PathUtf8.h"
-#include "playback/io/ZipArchive.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -144,25 +143,30 @@ struct SpawnAndCameraSeed {
 ) {
     // CerealOnly snapshots may omit the manual list. Always validate a present index,
     // even if the snapshot already declares packs.
-    auto const entry = playback::io::readEntryDetailed(filePath, "resource_packs/index.json", 4u * 1024u * 1024u);
+    auto const indexResult      = playback::core::io::packs::readEmbeddedPackIndex(filePath);
     bool       hasEmbeddedPacks = false;
-    if (entry.status == playback::io::ZipEntryReadStatus::Ok) {
-        auto const index = io::packs::parseEmbeddedPackIndex(entry.data);
-        if (!index) {
-            log::warn(
-                gameContext,
-                std::format("Replayer: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath))
-            );
-            return std::nullopt;
-        }
-        hasEmbeddedPacks = !index->folders.empty();
-    } else if (entry.status != playback::io::ZipEntryReadStatus::NotFound) {
+    switch (indexResult.status) {
+    case playback::core::io::packs::EmbeddedPackIndexStatus::Ok:
+        hasEmbeddedPacks = true;
+        break;
+    case playback::core::io::packs::EmbeddedPackIndexStatus::NotFound:
+    case playback::core::io::packs::EmbeddedPackIndexStatus::Empty:
+        break;
+    case playback::core::io::packs::EmbeddedPackIndexStatus::Malformed:
+        log::warn(
+            gameContext,
+            std::format("Replayer: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath))
+        );
+        return std::nullopt;
+    case playback::core::io::packs::EmbeddedPackIndexStatus::TooLarge:
+    case playback::core::io::packs::EmbeddedPackIndexStatus::ReadError:
         log::warn(
             gameContext,
             std::format(
                 "Replayer: cannot read resource_packs/index.json in {}: {}",
                 util::pathToUtf8(filePath),
-                entry.status == playback::io::ZipEntryReadStatus::TooLarge ? "index too large" : entry.error
+                indexResult.status == playback::core::io::packs::EmbeddedPackIndexStatus::TooLarge ? "index too large"
+                                                                                                   : indexResult.error
             )
         );
         return std::nullopt;
@@ -191,7 +195,8 @@ struct SpawnAndCameraSeed {
     }
     context.hasServerResourcePacks = hasEmbeddedPacks || snapshotDeclaresServerResourcePacks(packets);
     // Preserve the declaration so WorldSync can try local packs or report Skipped on launch and reload.
-    if (context.hasServerResourcePacks && entry.status == playback::io::ZipEntryReadStatus::NotFound) {
+    if (context.hasServerResourcePacks
+        && indexResult.status == playback::core::io::packs::EmbeddedPackIndexStatus::NotFound) {
         log::warn(
             gameContext,
             "Replayer: {} declares server packs without resource_packs/index.json; falling back to local resources",

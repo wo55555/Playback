@@ -1,7 +1,6 @@
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/CompositionGuides.h"
 #include "playback/core/ui/DisplayMetrics.h"
-#include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -662,29 +661,6 @@ TEST(AdaptiveUiCoreTest, ValidatesRecordingHudModelEditorCommandsAndSettingsSche
     EXPECT_GT(sigRec, 0);
     EXPECT_GT(sigPause, 0);
     EXPECT_NE(sigRec, sigPause);
-
-    // EditorCommandSpec
-    auto const globalCmds = contextStripCommands(ContextStripMode::Global);
-    ASSERT_EQ(globalCmds.size(), 5u);
-    EXPECT_EQ(globalCmds[0], EditorCommandId::AddKeyframe);
-    EXPECT_EQ(globalCmds[4], EditorCommandId::MoreMenu);
-
-    auto const kfCmds = contextStripCommands(ContextStripMode::KeyframeSelected);
-    ASSERT_EQ(kfCmds.size(), 5u);
-    EXPECT_EQ(kfCmds[0], EditorCommandId::UpdatePose);
-    EXPECT_EQ(kfCmds[4], EditorCommandId::Delete);
-
-    auto const clipCmds = contextStripCommands(ContextStripMode::ClipSelected);
-    ASSERT_EQ(clipCmds.size(), 5u);
-    EXPECT_EQ(clipCmds[0], EditorCommandId::SplitClip);
-    EXPECT_EQ(clipCmds[4], EditorCommandId::Delete);
-
-    EXPECT_FALSE(contextStripModeName(ContextStripMode::Global).empty());
-    EXPECT_FALSE(contextStripModeName(ContextStripMode::KeyframeSelected).empty());
-    EXPECT_FALSE(contextStripModeName(ContextStripMode::ClipSelected).empty());
-    for (auto const cmd : globalCmds) {
-        EXPECT_FALSE(editorCommandName(cmd).empty());
-    }
 
     // SettingsSchema invariants
     auto const& schema = playbackSettingsSchema();

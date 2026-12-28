@@ -3,8 +3,10 @@
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -55,7 +57,13 @@ inline constexpr std::string_view EntityChoicePrefix = "entity:";
 }
 
 inline constexpr std::array<float, 9> PlaybackSpeeds{0.05f, 0.1f, 0.2f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f};
+inline constexpr float                kMinPlaybackSpeed = PlaybackSpeeds.front();
+inline constexpr float                kMaxPlaybackSpeed = PlaybackSpeeds.back();
 
 [[nodiscard]] inline std::span<float const> playbackSpeeds() noexcept { return PlaybackSpeeds; }
+
+[[nodiscard]] inline float clampReplaySimTimeScale(float scale) noexcept {
+    return std::isfinite(scale) ? std::clamp(scale, kMinPlaybackSpeed, kMaxPlaybackSpeed) : 1.0f;
+}
 
 } // namespace playback::core::replay

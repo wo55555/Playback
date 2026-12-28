@@ -124,8 +124,17 @@ std::string encodePersistentColumnFromPackets(
 
         auto const& hm      = *data.mHeightMapData;
         auto const  rawType = static_cast<int>(hm.mHeightMapType);
-        persistentSub.heightMapType =
-            (rawType >= 0 && rawType <= 3) ? static_cast<int8_t>(rawType) : static_cast<int8_t>(0);
+        bool        hasData = false;
+        if (rawType == 1) {
+            [&](auto const& hmValue) {
+                if constexpr (requires { hmValue.has_value(); }) {
+                    hasData = hmValue.has_value();
+                } else {
+                    hasData = true;
+                }
+            }(*hm.mSubchunkHeightMap);
+        }
+        persistentSub.heightMapType = core::format::normalizeHeightMapType(rawType, hasData);
         if (persistentSub.heightMapType == 1) {
             auto copyHeightMap = [&](auto const& map) {
                 auto const bytes = std::as_bytes(std::span{map});
@@ -134,11 +143,7 @@ std::string encodePersistentColumnFromPackets(
             };
             [&](auto const& hmValue) {
                 if constexpr (requires { hmValue.has_value(); }) {
-                    if (hmValue.has_value()) {
-                        copyHeightMap(*hmValue);
-                    } else {
-                        persistentSub.heightMapType = 0;
-                    }
+                    copyHeightMap(*hmValue);
                 } else {
                     copyHeightMap(hmValue);
                 }

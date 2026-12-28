@@ -44,7 +44,6 @@
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
-#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/network/MinecraftPackets.h"

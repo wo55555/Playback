@@ -178,7 +178,9 @@ Result<SurfaceMetrics> WindowsRenderDriver::surfaceMetrics() {
         x = gui->mScreenSizeData->totalScreenSize->x;
         y = gui->mScreenSizeData->totalScreenSize->y;
     }
-    if (!(x >= 1 && y >= 1 && x <= 16384 && y <= 16384)) return unavailable(__func__);
+    if (!(x >= 1 && y >= 1 && x <= core::replay::kMaxRenderFrameDimension
+          && y <= core::replay::kMaxRenderFrameDimension))
+        return unavailable(__func__);
     return SurfaceMetrics{uint32_t(std::lround(x)), uint32_t(std::lround(y)), float(gui->getGuiScale())};
 }
 Result<Ticket> WindowsRenderDriver::requestFrameCapture(

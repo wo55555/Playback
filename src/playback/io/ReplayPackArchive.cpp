@@ -1,5 +1,6 @@
 #include "playback/io/ReplayPackArchive.h"
 
+#include "playback/io/ZipArchive.h"
 #include "playback/utils/Log.h"
 
 #include "xxhash.h"
@@ -242,7 +243,10 @@ std::optional<EmbeddedPackIndex> parseIndex(nlohmann::json const& json) {
         }
         auto const& folder = pack["folder"].get_ref<std::string const&>();
         if (!isFolderName(folder) || !index.folders.insert(folder).second) return std::nullopt;
-        index.keys.insert(packKey(pack["uuid"].get<std::string>(), pack["version"].get<std::string>()));
+        auto const& uuid    = pack["uuid"].get_ref<std::string const&>();
+        auto const& version = pack["version"].get_ref<std::string const&>();
+        index.keys.insert(packKey(uuid, version));
+        index.packs.push_back(EmbeddedPackEntry{uuid, version, folder});
         if (pack.contains("bytes") && !pack["bytes"].is_number_unsigned()) return std::nullopt;
         if (pack.contains("files")) {
             auto const& files = pack["files"];
@@ -940,33 +944,59 @@ void PackEmbedWorker::workerLoop() {
     }
 }
 
+EmbeddedPackIndexReadResult readEmbeddedPackIndex(std::filesystem::path const& replayFile, std::size_t maxBytes) {
+    auto entry = playback::io::readEntryDetailed(replayFile, IndexEntry, maxBytes);
+    switch (entry.status) {
+    case playback::io::ZipEntryReadStatus::NotFound:
+        return {EmbeddedPackIndexStatus::NotFound, {}, {}, std::move(entry.error)};
+    case playback::io::ZipEntryReadStatus::TooLarge:
+        return {EmbeddedPackIndexStatus::TooLarge, {}, {}, std::move(entry.error)};
+    case playback::io::ZipEntryReadStatus::Error:
+        return {EmbeddedPackIndexStatus::ReadError, {}, {}, std::move(entry.error)};
+    case playback::io::ZipEntryReadStatus::Ok:
+        break;
+    }
+    auto index = parseEmbeddedPackIndex(entry.data);
+    if (!index) {
+        return {EmbeddedPackIndexStatus::Malformed, {}, {}, "resource_packs/index.json is malformed"};
+    }
+    if (index->folders.empty()) {
+        return {
+            EmbeddedPackIndexStatus::Empty,
+            std::move(entry.data),
+            std::move(*index),
+            "resource_packs/index.json is empty"
+        };
+    }
+    return {EmbeddedPackIndexStatus::Ok, std::move(entry.data), std::move(*index), {}};
+}
+
 std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem::path const& replayFile) {
-    auto const path     = toUtf8(replayFile);
-    int        zipError = 0;
-    auto       skip     = [](std::string_view reason) -> std::optional<InspectedEmbeddedPacks> {
+    auto skip = [](std::string_view reason) -> std::optional<InspectedEmbeddedPacks> {
         log::debug(game::activeContext(), "Replay embeds no resource packs: {}", reason);
         return std::nullopt;
     };
-    std::unique_ptr<zip_t, decltype(&zip_close)> archive(zip_open(path.c_str(), ZIP_RDONLY, &zipError), &zip_close);
-    if (!archive) throw std::runtime_error(std::format("Unable to open replay archive (zip error {})", zipError));
-
-    auto const indexPosition = zip_name_locate(archive.get(), IndexEntry.data(), 0);
-    if (indexPosition < 0) {
-        if (zip_error_code_zip(zip_get_error(archive.get())) == ZIP_ER_NOENT) return skip("noIndex");
-        throw std::runtime_error(std::format("Unable to locate resource_packs/index.json: {}", zip_strerror(archive.get())));
+    auto result = readEmbeddedPackIndex(replayFile);
+    switch (result.status) {
+    case EmbeddedPackIndexStatus::Ok:
+        return InspectedEmbeddedPacks{std::move(result.indexText), std::move(result.index)};
+    case EmbeddedPackIndexStatus::NotFound:
+        return skip("noIndex");
+    case EmbeddedPackIndexStatus::Empty:
+        return skip("emptyIndex");
+    case EmbeddedPackIndexStatus::TooLarge:
+        throw std::runtime_error(
+            result.error.empty() ? "resource_packs/index.json exceeds the allowed limit" : result.error
+        );
+    case EmbeddedPackIndexStatus::Malformed:
+        throw std::runtime_error("resource_packs/index.json is malformed");
+    case EmbeddedPackIndexStatus::ReadError:
+        throw std::runtime_error(
+            result.error.empty() ? "resource_packs/index.json is unreadable"
+                                 : "resource_packs/index.json is unreadable: " + result.error
+        );
     }
-    zip_stat_t indexStat{};
-    zip_stat_init(&indexStat);
-    if (zip_stat_index(archive.get(), static_cast<zip_uint64_t>(indexPosition), 0, &indexStat) != 0
-        || !(indexStat.valid & ZIP_STAT_SIZE)) {
-        throw std::runtime_error("resource_packs/index.json is unreadable");
-    }
-    auto indexText = readEntry(archive.get(), static_cast<zip_uint64_t>(indexPosition), indexStat.size);
-    if (!indexText) throw std::runtime_error("resource_packs/index.json is unreadable");
-    auto index = parseEmbeddedPackIndex(*indexText);
-    if (!index) throw std::runtime_error("resource_packs/index.json is malformed");
-    if (index->folders.empty()) return skip("emptyIndex");
-    return InspectedEmbeddedPacks{std::move(*indexText), std::move(*index)};
+    return std::nullopt;
 }
 
 std::optional<PreparedPackMount> materializeReplayPackMount(

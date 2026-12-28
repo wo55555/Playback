@@ -2,7 +2,7 @@
 
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
-#include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"

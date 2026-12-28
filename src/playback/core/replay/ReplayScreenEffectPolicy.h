@@ -142,26 +142,4 @@ enum class SkinSource { None, LiveEntity, PlayerListCache };
     return hasPlayerListSkin ? SkinSource::PlayerListCache : SkinSource::None;
 }
 
-class HeldMapBackfillTracker {
-public:
-    using MapId = std::optional<std::int64_t>;
-    using Hands = std::array<MapId, 2>;
-
-    // Each hand requests its own full packet, even when both hold the same map.
-    [[nodiscard]] Hands update(MapId mainHand, MapId offHand) noexcept {
-        Hands const current{mainHand, offHand};
-        Hands       requests{};
-        for (std::size_t hand = 0; hand < current.size(); ++hand) {
-            if (current[hand] != mLast[hand]) requests[hand] = current[hand];
-        }
-        mLast = current;
-        return requests;
-    }
-
-    void reset() noexcept { mLast = {}; }
-
-private:
-    Hands mLast{};
-};
-
 } // namespace playback::core::replay

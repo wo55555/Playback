@@ -1,5 +1,6 @@
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 
 #include <chrono>

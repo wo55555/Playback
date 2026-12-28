@@ -1,5 +1,7 @@
 #pragma once
 
+#include "playback/core/replay/ReplayActorAnimPolicy.h"
+
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/world/item/ItemStack.h"
@@ -14,8 +16,8 @@ namespace playback::platform::windows::replay {
 
 // MobEquipment exposes only the remote player's held item and slot. Retain observed slots by runtime id.
 struct ReplayHotbar {
-    std::array<::ItemStack, 9> items{};
-    int                        selected{-1};
+    std::array<::ItemStack, core::replay::kHotbarSlotCount> items{};
+    int                                                     selected{-1};
 };
 
 struct ReplayHotbarStore {
@@ -25,17 +27,17 @@ struct ReplayHotbarStore {
 };
 
 struct FollowedHudMirror {
-    ReplayHotbarStore          hotbars;
-    bool                       active{};
-    ::ActorUniqueID            subjectId{};
-    int                        savedSelected{};
-    int                        writtenSelected{-1};
-    std::array<::ItemStack, 9> savedHotbar{};
-    std::array<::ItemStack, 9> writtenHotbar{};
-    std::array<::ItemStack, 4> savedArmor{};
-    std::array<::ItemStack, 4> writtenArmor{};
-    ::ItemStack                savedOffhand{};
-    ::ItemStack                writtenOffhand{};
+    ReplayHotbarStore                                       hotbars;
+    bool                                                    active{};
+    ::ActorUniqueID                                         subjectId{};
+    int                                                     savedSelected{};
+    int                                                     writtenSelected{-1};
+    std::array<::ItemStack, core::replay::kHotbarSlotCount> savedHotbar{};
+    std::array<::ItemStack, core::replay::kHotbarSlotCount> writtenHotbar{};
+    std::array<::ItemStack, core::replay::kArmorSlotCount>  savedArmor{};
+    std::array<::ItemStack, core::replay::kArmorSlotCount>  writtenArmor{};
+    ::ItemStack                                             savedOffhand{};
+    ::ItemStack                                             writtenOffhand{};
     // Recorded HUD packets arrive after the mirror has written, so they are kept here instead of applied.
     size_t diverted{};
     // AttributeModifier's copy constructor is not exported. Save only the recorder's attribute values.

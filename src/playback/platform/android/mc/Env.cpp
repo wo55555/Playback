@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
@@ -371,7 +372,7 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
 }
 
 void AndroidGameRuntime::setSimTimeScale(float scale) {
-    float const clamped = std::isfinite(scale) ? std::clamp(scale, kMinSimTimeScale, kMaxSimTimeScale) : 1.0f;
+    float const clamped = core::replay::clampReplaySimTimeScale(scale);
     enqueueGameTask([this, clamped](void* ci) {
         if (!isSanePtr(ci)) return;
         AndroidGameAnchors const& a = mDetourAnchors;

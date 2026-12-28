@@ -11,6 +11,7 @@
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/core/replay/SimulationModePolicy.h"
@@ -655,6 +656,24 @@ TEST(ReplayClockTest, CursorRangeIncludesTotalTicksEndpoint) {
     EXPECT_TRUE(advAtEnd.reachedEnd);
     EXPECT_TRUE(clock.isPaused());
     EXPECT_EQ(clock.currentTick(), 5);
+}
+
+TEST(ReplayTypesTest, ClampReplaySimTimeScaleHandlesNonFiniteAndRangeBounds) {
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(kNaN), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(kInf), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(-kInf), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.0f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(-1.0f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.01f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.05f), 0.05f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(8.0f), 8.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(10.0f), 10.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(20.0f), 20.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(32.0f), kMaxPlaybackSpeed);
 }
 
 // --- ReplayCameraController tests ---

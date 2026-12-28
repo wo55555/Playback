@@ -464,9 +464,10 @@ void publishRenderCameraProjection(
         auto const& reference = clientCamera ? *clientCamera : worldCamera;
         float const fov       = reference.mFov;
         float const aspect    = reference.mAspectRatio;
-        if (core::camera::isValidCameraFov(fov) && std::isfinite(aspect) && aspect > 0.01f) {
+        if (core::camera::isValidCameraFov(fov) && std::isfinite(aspect)
+            && aspect > core::camera::kMinProjectionAspect) {
             zNear      = nearPlaneOf(reference);
-            projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, 4096.0f);
+            projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, core::camera::kDefaultProjectionFar);
         }
     }
 

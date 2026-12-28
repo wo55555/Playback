@@ -1,5 +1,6 @@
 #include "PixelSourceExportCapture.h"
 
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/exporting/AlphaKey.h"
 
 #include <cstring>
@@ -10,11 +11,12 @@ namespace playback::visuals {
 
 namespace {
 
-constexpr uint32_t MaxCapturedDimension = 16384;
-constexpr uint64_t MaxCapturedBytes     = 512ull * 1024 * 1024;
+constexpr uint64_t MaxCapturedBytes = 512ull * 1024 * 1024;
 
 [[nodiscard]] bool fitsCapture(uint32_t width, uint32_t height, uint64_t& bytes) {
-    if (width == 0 || height == 0 || width > MaxCapturedDimension || height > MaxCapturedDimension) return false;
+    if (width == 0 || height == 0 || width > core::replay::kMaxRenderFrameDimension
+        || height > core::replay::kMaxRenderFrameDimension)
+        return false;
     uint64_t const rowBytes = static_cast<uint64_t>(width) * 4;
     bytes                   = rowBytes * height;
     return bytes <= MaxCapturedBytes && bytes <= std::numeric_limits<size_t>::max();

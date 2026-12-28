@@ -1,7 +1,6 @@
 #pragma once
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 
 #include <array>
 #include <cstddef>
@@ -416,6 +415,28 @@ struct ReplayHeldMapPlan {
         return {};
     }
 }
+
+class HeldMapBackfillTracker {
+public:
+    using MapId = std::optional<std::int64_t>;
+    using Hands = std::array<MapId, 2>;
+
+    // Each hand requests its own full packet, even when both hold the same map.
+    [[nodiscard]] Hands update(MapId mainHand, MapId offHand) noexcept {
+        Hands const current{mainHand, offHand};
+        Hands       requests{};
+        for (std::size_t hand = 0; hand < current.size(); ++hand) {
+            if (current[hand] != mLast[hand]) requests[hand] = current[hand];
+        }
+        mLast = current;
+        return requests;
+    }
+
+    void reset() noexcept { mLast = {}; }
+
+private:
+    Hands mLast{};
+};
 
 template <typename Cache>
 HeldMapBackfillTracker::Hands updateReplayHeldMaps(

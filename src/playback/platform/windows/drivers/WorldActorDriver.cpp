@@ -84,13 +84,7 @@ using core::replay::ReplayHudStage;
 using game::compat::dimensionIdValue;
 
 // Keep the hotbar packet alive through the remaining snapshot and group equipment per actor.
-constexpr auto kHudOrder     = core::replay::replayHudOrder(ReplayHudPath::LiveOnly);
-constexpr auto kHudSlots     = kHudOrder.first<3>();
-constexpr auto kHudEquipment = kHudOrder.subspan<5, 3>();
-static_assert(
-    kHudOrder.size() == 9 && kHudOrder[3] == ReplayHudStage::Hotbar && kHudOrder[4] == ReplayHudStage::Attributes
-    && kHudOrder.back() == ReplayHudStage::OtherEquipment
-);
+constexpr auto kHudOrder = core::replay::replayHudOrder(ReplayHudPath::LiveOnly);
 
 struct LiveActorTransform {
     ::Vec3 position;
@@ -245,26 +239,28 @@ void appendArmorEquipment(std::vector<Packet>& out, Actor& actor, ActorRuntimeID
     out.push_back(encode(armor));
 }
 
+void appendEquipmentStage(std::vector<Packet>& out, Actor& actor, ReplayHudStage stage) {
+    auto const runtime = actor.getRuntimeID();
+    switch (stage) {
+    case ReplayHudStage::MainHand: {
+        int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+        out.push_back(mainHandPacket(actor, slot));
+        break;
+    }
+    case ReplayHudStage::OffhandEquipment:
+        out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+        break;
+    case ReplayHudStage::ArmorEquipment:
+        appendArmorEquipment(out, actor, runtime);
+        break;
+    default:
+        break;
+    }
+}
+
 void appendEquipment(std::vector<Packet>& out, Actor& actor) {
     if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
-    auto const runtime = actor.getRuntimeID();
-    for (auto stage : kHudEquipment) {
-        switch (stage) {
-        case ReplayHudStage::MainHand: {
-            int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
-            out.push_back(mainHandPacket(actor, slot));
-            break;
-        }
-        case ReplayHudStage::OffhandEquipment:
-            out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
-            break;
-        case ReplayHudStage::ArmorEquipment:
-            appendArmorEquipment(out, actor, runtime);
-            break;
-        default:
-            break;
-        }
-    }
+    for (auto stage : kHudOrder) appendEquipmentStage(out, actor, stage);
 }
 
 Actor*   resolve(ActorKey k) {
@@ -443,7 +439,7 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
     static_assert(core::replay::kHotbarSlotCount <= core::replay::kInventorySlotCount);
     if (!core::replay::isValidHotbarSlot(selected)) return invalid(__func__);
     std::vector<Packet> out;
-    for (auto stage : kHudSlots) {
+    for (auto stage : kHudOrder) {
         switch (stage) {
         case ReplayHudStage::Inventory:
             for (int i = 0; i < core::replay::kInventorySlotCount; ++i)
@@ -458,33 +454,45 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
         case ReplayHudStage::Offhand:
             out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
             break;
-        default:
+        case ReplayHudStage::Hotbar: {
+            PlayerHotbarPacket bar;
+            bar.mSelectedSlot     = selected;
+            bar.mShouldSelectSlot = true;
+            bar.mContainerId      = ContainerID::Inventory;
+            out.push_back(encode(bar));
             break;
         }
-    }
-    PlayerHotbarPacket bar;
-    bar.mSelectedSlot     = selected;
-    bar.mShouldSelectSlot = true;
-    bar.mContainerId      = ContainerID::Inventory;
-    out.push_back(encode(bar));
-    out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
-    appendEquipment(out, p);
-    bool const localSnapshot = &p == local();
-    if (localSnapshot) {
-        // The snapshot appends this batch after all spawns and remaps local references together.
-        auto actors = enumerateActors(c, g);
-        if (auto error = errorOf(actors)) return *error;
-        for (auto const& key : std::get<0>(actors)) {
-            bool const sameUid = key.uniqueId == k.uniqueId;
-            if (sameUid) continue;
-            auto* actor = resolve(key);
-            bool const alive = actor && actor->isAlive();
-            if (!alive) continue;
-            bool const player    = actor->isPlayer();
-            bool const mob       = !player && actor->hasCategory(ActorCategory::Mob);
-            bool const spawnable = mob && actor->tryCreateAddActorPacket();
-            if (core::replay::includeReplayOtherEquipment(localSnapshot, sameUid, alive, player, mob, spawnable))
-                appendEquipment(out, *actor);
+        case ReplayHudStage::Attributes:
+            out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
+            break;
+        case ReplayHudStage::MainHand:
+        case ReplayHudStage::OffhandEquipment:
+        case ReplayHudStage::ArmorEquipment:
+            appendEquipmentStage(out, p, stage);
+            break;
+        case ReplayHudStage::OtherEquipment: {
+            bool const localSnapshot = &p == local();
+            if (localSnapshot) {
+                // The snapshot appends this batch after all spawns and remaps local references together.
+                auto actors = enumerateActors(c, g);
+                if (auto error = errorOf(actors)) return *error;
+                for (auto const& key : std::get<0>(actors)) {
+                    bool const sameUid = key.uniqueId == k.uniqueId;
+                    if (sameUid) continue;
+                    auto*      actor = resolve(key);
+                    bool const alive = actor && actor->isAlive();
+                    if (!alive) continue;
+                    bool const player    = actor->isPlayer();
+                    bool const mob       = !player && actor->hasCategory(ActorCategory::Mob);
+                    bool const spawnable = mob && actor->tryCreateAddActorPacket();
+                    if (core::replay::includeReplayOtherEquipment(localSnapshot, sameUid, alive, player, mob, spawnable))
+                        appendEquipment(out, *actor);
+                }
+            }
+            break;
+        }
+        default:
+            break;
         }
     }
     return out;
