@@ -3,6 +3,10 @@
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -134,6 +138,97 @@ TEST(ObserverPresentationContractTest, RestoreExhaustionProtectsLogicalBaseline)
     lease.markHandRestored();
     EXPECT_FALSE(lease.hasAnyLease());
     EXPECT_FALSE(lease.restoreExhausted());
+}
+
+TEST(ObserverPresentationContractTest, HealthClampAppliesOnlyToLiveMirrorNotRestore) {
+    using Mode = ObserverHudAttributeWriteMode;
+    for (float value : {0.0f, 0.5f}) {
+        EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(true, value, Mode::LiveMirror), 1.0f);
+        EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(true, value, Mode::RestoreBaseline), value);
+        EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(false, value, Mode::LiveMirror), value);
+        EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(false, value, Mode::RestoreBaseline), value);
+    }
+    EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(true, 12.0f, Mode::LiveMirror), 12.0f);
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FLOAT_EQ(clampObserverHudAttributeValue(true, nan, Mode::LiveMirror), 1.0f);
+    EXPECT_TRUE(std::isnan(clampObserverHudAttributeValue(true, nan, Mode::RestoreBaseline)));
+    EXPECT_TRUE(std::isnan(clampObserverHudAttributeValue(false, nan, Mode::LiveMirror)));
+    EXPECT_TRUE(std::isnan(clampObserverHudAttributeValue(false, nan, Mode::RestoreBaseline)));
+}
+
+TEST(ObserverPresentationContractTest, MirrorReuseActionAndBaselineDiscardMatrix) {
+    using Reuse  = ObserverMirrorReuseInput;
+    using Action = ObserverMirrorReuseAction;
+    constexpr Reuse matches{true, true, true, true, true};
+    EXPECT_EQ(evaluateObserverMirrorReuse(matches), Action::ReuseAndDiff);
+    for (auto field : {
+             &Reuse::ownerMatches,
+             &Reuse::subjectMatches,
+             &Reuse::recorderMatches,
+             &Reuse::skinFlagMatches,
+             &Reuse::hudFlagMatches,
+         }) {
+        auto mismatch   = matches;
+        mismatch.*field = false;
+        EXPECT_EQ(evaluateObserverMirrorReuse(mismatch), Action::FullRestoreThenApply);
+    }
+
+    using Baseline = ObserverBaselineDiscardInput;
+    constexpr Baseline saved{true, true, true, true, true, true, true};
+    EXPECT_FALSE(shouldDiscardObserverBaseline(saved));
+    EXPECT_FALSE(shouldDiscardObserverBaseline({.livePlayerPresent = true}));
+    for (auto field : {
+             &Baseline::livePlayerPresent,
+             &Baseline::savedPlayerTokenMatches,
+             &Baseline::savedHudLocalIdMatches,
+             &Baseline::leaseOwnerMatches,
+         }) {
+        auto stale   = saved;
+        stale.*field = false;
+        EXPECT_TRUE(shouldDiscardObserverBaseline(stale));
+    }
+}
+
+TEST(ObserverPresentationContractTest, HudApplyAndRestoreOrderContract) {
+    using Step = ObserverHudStep;
+    constexpr Step steps[]{
+        Step::Mode, Step::Skin, Step::Offhand, Step::Air, Step::HotbarAndSelection, Step::Armor, Step::Attributes,
+    };
+    for (auto const& order : {kObserverHudApplyOrder, kObserverHudRestoreOrder}) {
+        ASSERT_EQ(order.size(), 7u);
+        EXPECT_EQ(order.front(), Step::Mode);
+        for (auto step : steps) EXPECT_EQ(std::count(order.begin(), order.end(), step), 1);
+    }
+}
+
+TEST(ObserverPresentationContractTest, PresentationEmptyTargetIncludesHandPassAndEnvFields) {
+    using Input = PresentationEmptyTargetInput;
+    constexpr Input clean{.nativeFree = true};
+    EXPECT_TRUE(isPresentationEmptyTarget(clean));
+    for (auto field : {
+             &Input::nativeFree,
+             &Input::hasCameraPose,
+             &Input::thirdPerson,
+             &Input::hasObserverTarget,
+             &Input::mirrorSkin,
+             &Input::mirrorHud,
+             &Input::hasSceneFilter,
+             &Input::hasHiddenRuntimeIds,
+             &Input::hideSubject,
+             &Input::hideHud,
+             &Input::firstPersonHandsVisible,
+             &Input::pauseParticleAging,
+             &Input::screenPreview,
+             &Input::hasHandPass,
+             &Input::needsEnvBaseline,
+             &Input::hasSolidSky,
+             &Input::disableFog,
+             &Input::hasPartialTickOverride,
+         }) {
+        auto target   = clean;
+        target.*field = !(clean.*field);
+        EXPECT_FALSE(isPresentationEmptyTarget(target));
+    }
 }
 
 TEST(ObserverPresentationContractTest, PresentationTransitionDefersServerCancelUntilCommit) {

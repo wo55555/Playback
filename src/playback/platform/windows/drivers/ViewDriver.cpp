@@ -31,6 +31,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/ui/PointerOwnership.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
@@ -80,6 +81,8 @@ namespace native {
 uint64_t cancelServerObserver(Context& c);
 namespace {
 using namespace platform::windows::replay;
+using core::replay::ObserverHudAttributeWriteMode;
+using core::replay::ObserverHudStep;
 using ArmorSlot = SharedTypes::Legacy::ArmorSlot;
 constexpr std::array HudArmorSlots{ArmorSlot::Head, ArmorSlot::Torso, ArmorSlot::Legs, ArmorSlot::Feet};
 bool                 sameHudStack(ItemStack const& left, ItemStack const& right) {
@@ -143,7 +146,9 @@ void notifyAttributeModified(MapT& attributes, AttributeInstance& instance) {
     }
 }
 
-void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const& value) {
+void writeHudAttribute(
+    Player& observer, FollowedHudMirror::SavedAttribute const& value, ObserverHudAttributeWriteMode mode
+) {
     auto const& attribute = Attribute::getByName(value.name);
     if (*attribute.mName != value.name) return;
     auto* attributes = mutableAttributesOf(observer);
@@ -152,14 +157,14 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     if (!game::compat::isValidAttributeInstance(instance.mPtr)) return;
 
     // Keep the observer's modifiers while replacing the subject's HUD values.
+    bool const    isHealth = value.name == *SharedAttributes::HEALTH().mName;
     AttributeData data{*instance.mPtr};
-    data.mCurrentValue    = value.current;
+    data.mCurrentValue    = core::replay::clampObserverHudAttributeValue(isHealth, value.current, mode);
     data.mMinValue        = value.min;
     data.mMaxValue        = value.max;
     data.mDefaultValue    = value.defaultValue;
     data.mDefaultMinValue = value.defaultMin;
     data.mDefaultMaxValue = value.defaultMax;
-    if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
 
     // The spectator health delegate can reject decreases during updateAttribute.
     if (std::isfinite(data.mCurrentValue)) instance.mPtr->mCurrentValue = data.mCurrentValue;
@@ -348,6 +353,11 @@ struct HudAirSlots {
     }
 };
 
+void resetHudGameType(LocalPlayer* player) {
+    int const mode = player ? static_cast<int>(player->getPlayerGameType()) : -1;
+    visuals::setReplayHudGameType(core::protocol::isExplicitPlayerGameType(mode) ? mode : -1);
+}
+
 struct MirrorRestore {
     Context&                           context;
     core::replay::ObserverOwnerIdentity owner{};
@@ -369,25 +379,45 @@ struct MirrorRestore {
     void operator()(LocalPlayer& p) {
         auto const current = currentOwner(context, local());
         if (!owner.matches(current) || current.playerToken != reinterpret_cast<uintptr_t>(&p)) return;
-        if (skin) {
-            p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
-            p.mFirstPersonAnimationComponent.reset();
-        }
-        if (!hud) return;
-        hud->hotbars.clear();
-        if (recorder) {
-            (void)syncRecorderSelection(p, std::nullopt);
-        } else {
-            for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
-            if (p.mInventory && p.getSelectedItemSlot() == hud->writtenSelected
-                && hud->savedSelected != hud->writtenSelected)
-                (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
-        }
-        for (size_t i = 0; i < 4; ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
-        p.setOffhandSlot(hud->savedOffhand);
-        for (auto& attr : hud->savedAttributes) writeHudAttribute(p, attr);
-        if (savedAir) {
-            if (auto slots = HudAirSlots::find(p)) slots->apply(p, *savedAir);
+        for (auto step : core::replay::kObserverHudRestoreOrder) {
+            if (!hud && step != ObserverHudStep::Mode && step != ObserverHudStep::Skin) continue;
+            switch (step) {
+            case ObserverHudStep::Mode:
+                resetHudGameType(&p);
+                break;
+            case ObserverHudStep::Air:
+                if (savedAir) {
+                    if (auto slots = HudAirSlots::find(p)) slots->apply(p, *savedAir);
+                }
+                break;
+            case ObserverHudStep::HotbarAndSelection:
+                hud->hotbars.clear();
+                if (recorder) {
+                    (void)syncRecorderSelection(p, std::nullopt);
+                } else {
+                    for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
+                    if (p.mInventory && p.getSelectedItemSlot() == hud->writtenSelected
+                        && hud->savedSelected != hud->writtenSelected)
+                        (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
+                }
+                break;
+            case ObserverHudStep::Offhand:
+                p.setOffhandSlot(hud->savedOffhand);
+                break;
+            case ObserverHudStep::Armor:
+                for (size_t i = 0; i < HudArmorSlots.size(); ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
+                break;
+            case ObserverHudStep::Attributes:
+                for (auto const& attr : hud->savedAttributes)
+                    writeHudAttribute(p, attr, ObserverHudAttributeWriteMode::RestoreBaseline);
+                break;
+            case ObserverHudStep::Skin:
+                if (skin) {
+                    p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
+                    p.mFirstPersonAnimationComponent.reset();
+                }
+                break;
+            }
         }
     }
 };
@@ -395,8 +425,17 @@ struct MirrorRestore {
 bool ownsBaseline(Context const& c, core::replay::ObserverOwnerIdentity const& current) {
     auto const* camera = c.undoCamera.target<CameraRestore>();
     auto const* mirror = c.undoMirror.target<MirrorRestore>();
-    return c.baseline && c.baseline->guard == c.session.guard && camera && camera->owner.matches(current)
-        && (!c.undoMirror || (mirror && mirror->owner.matches(current)));
+    if (!c.baseline || c.baseline->guard != c.session.guard || !camera || (c.undoMirror && !mirror)) return false;
+    // The camera undo holds the Windows owner lease even when there is no HUD mirror.
+    return !core::replay::shouldDiscardObserverBaseline({
+        .livePlayerPresent       = current.valid(),
+        .hasSavedPlayer          = mirror != nullptr,
+        .savedPlayerTokenMatches = mirror && mirror->owner.playerToken == current.playerToken,
+        .hasSavedHud             = mirror && mirror->hud,
+        .savedHudLocalIdMatches  = mirror && mirror->owner.localRuntimeId == current.localRuntimeId,
+        .leaseActive             = true,
+        .leaseOwnerMatches       = camera->owner.matches(current) && (!mirror || mirror->owner.matches(current)),
+    });
 }
 
 bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
@@ -416,7 +455,7 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
                 hud->savedSelected = observer.getSelectedItemSlot();
                 for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
             }
-            for (size_t i = 0; i < 4; ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
+            for (size_t i = 0; i < HudArmorSlots.size(); ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
             hud->savedOffhand = observer.getOffhandSlot();
             for (auto* attr : hudAttributes())
                 if (auto value = readHudAttribute(observer, *attr)) hud->savedAttributes.push_back(*value);
@@ -424,80 +463,117 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
         }
         c.undoMirror = std::move(restore);
         saved = c.undoMirror.target<MirrorRestore>();
-        if (state.mirrorSkin && subject.mSkin) {
-            observer.updateSkin(*subject.mSkin, static_cast<int>(observer.getClientSubId()));
-            observer.mFirstPersonAnimationComponent.reset();
-        }
     }
-    if (auto const& hud = saved->hud) {
-        // Recorder inventory packets target the observer. The hand pass borrows the subject's held item separately.
-        if (saved->recorder) {
-            if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
-        } else {
-            // Retain slots observed while following, even if the native remote inventory drops them.
-            int const slot = state.recordedHotbarSlot ? *state.recordedHotbarSlot : subject.getSelectedItemSlot();
-            if (slot >= 0 && slot < 9) {
-                auto& bar = hud->hotbars.entries[subject.getRuntimeID().rawID];
-                bar.items[slot] = subject.getCarriedItem();
+    auto const& hud = saved->hud;
+    for (auto step : core::replay::kObserverHudApplyOrder) {
+        if (!hud && step != ObserverHudStep::Skin) continue;
+        switch (step) {
+        case ObserverHudStep::Mode:
+            visuals::setReplayHudGameType(static_cast<int>(subject.getPlayerGameType()));
+            break;
+        case ObserverHudStep::Skin:
+            // The subject can receive a new skin without changing identity or ending the mirror.
+            if (saved->skin && observer.mSkin && subject.mSkin && subject.mSkin->mSkinImpl
+                && observer.mSkin->mSkinImpl != subject.mSkin->mSkinImpl) {
+                observer.updateSkin(*subject.mSkin, static_cast<int>(observer.getClientSubId()));
+                if (c.undoMirror.target<MirrorRestore>() != saved || !current.matches(currentOwner(c, local())))
+                    throw std::runtime_error("Observer changed during skin update");
+                observer.mFirstPersonAnimationComponent.reset();
             }
-            syncHotbar(observer, subject, *hud, slot);
-        }
-        hud->forceWrite = false;
-        for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
-        observer.setOffhandSlot(subject.getOffhandSlot());
-        for (auto* attr : hudAttributes())
-            if (auto value = readHudAttribute(subject, *attr)) writeHudAttribute(observer, *value);
-        if (auto slots = HudAirSlots::find(observer)) {
-            if (auto source = HudAirSlots::find(subject)) {
-                if (!saved->savedAir)
-                    saved->savedAir = HudAir{slots->air, slots->maxAir, observer.getStatusFlag(ActorFlags::Breathing)};
-                slots->apply(observer, {source->air, source->maxAir, subject.getStatusFlag(ActorFlags::Breathing)});
-            } else if (saved->savedAir) {
-                slots->apply(observer, *saved->savedAir);
-                saved->savedAir.reset();
+            break;
+        case ObserverHudStep::Offhand:
+            observer.setOffhandSlot(subject.getOffhandSlot());
+            break;
+        case ObserverHudStep::Air:
+            if (auto slots = HudAirSlots::find(observer)) {
+                if (auto source = HudAirSlots::find(subject)) {
+                    if (!saved->savedAir) {
+                        bool const breathing = observer.getStatusFlag(ActorFlags::Breathing);
+                        saved->savedAir = HudAir{slots->air, slots->maxAir, breathing};
+                    }
+                    slots->apply(observer, {source->air, source->maxAir, subject.getStatusFlag(ActorFlags::Breathing)});
+                } else if (saved->savedAir) {
+                    slots->apply(observer, *saved->savedAir);
+                    saved->savedAir.reset();
+                }
             }
+            break;
+        case ObserverHudStep::HotbarAndSelection:
+            // Recorder inventory packets target the observer. The hand pass borrows the held item separately.
+            if (saved->recorder) {
+                if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
+            } else {
+                // Retain slots observed while following, even if the native remote inventory drops them.
+                int const slot = state.recordedHotbarSlot ? *state.recordedHotbarSlot : subject.getSelectedItemSlot();
+                if (slot >= 0 && slot < 9) {
+                    auto& bar = hud->hotbars.entries[subject.getRuntimeID().rawID];
+                    bar.items[slot] = subject.getCarriedItem();
+                }
+                syncHotbar(observer, subject, *hud, slot);
+            }
+            hud->forceWrite = false;
+            break;
+        case ObserverHudStep::Armor:
+            for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
+            break;
+        case ObserverHudStep::Attributes:
+            for (auto* attr : hudAttributes())
+                if (auto value = readHudAttribute(subject, *attr))
+                    writeHudAttribute(observer, *value, ObserverHudAttributeWriteMode::LiveMirror);
+            break;
         }
-        visuals::setReplayHudGameType(static_cast<int>(subject.getPlayerGameType()));
     }
     return true;
 }
-bool empty(Presentation const& s) {
-    auto& e = s.environment;
-    auto& v = s.visibility;
-    auto& o = s.observer;
-    return s.camera.mode == CameraMode::NativeFree && !s.camera.pose && !s.camera.thirdPerson && !o.subjectActorId
-        && !o.followedRuntimeId && !o.followActive && !o.followingRecorder && !o.mirrorSkin && !o.mirrorHud
-        && v.scene.isDefault() && v.hiddenRuntimeIds.empty() && !v.hideSubject && !v.hideHud
-        && v.firstPersonHandsVisible && !v.pauseParticleAging && !v.screenPreview && !e.timeOfDay && !e.rainLevel
-        && !e.lightningLevel && !e.partialTickOverride && !e.solidSkyColor && !e.disableFog && !e.stopDaylightCycle
-        && !e.lockWeather && e.weatherMode == visuals::ReplayWeatherMode::Recorded;
+
+core::replay::EnvironmentPresentationInput environmentInput(EnvironmentState const& env) {
+    auto const rgb = env.solidSkyColor.value_or(Vec3{});
+    return {
+        .timeOfDay           = env.timeOfDay,
+        .rainLevel           = env.rainLevel,
+        .lightningLevel      = env.lightningLevel,
+        .partialTickOverride = env.partialTickOverride,
+        .hasSolidSky         = env.solidSkyColor.has_value(),
+        .skyR                = rgb.x,
+        .skyG                = rgb.y,
+        .skyB                = rgb.z,
+        // Windows also needs the weather hooks to suppress fog for a solid sky.
+        .disableFog          = env.disableFog || env.solidSkyColor.has_value(),
+        .stopDaylightCycle   = env.stopDaylightCycle,
+        .lockWeather         = env.lockWeather,
+        .weatherMode         = env.weatherMode,
+    };
 }
-void restoreOverrides(Context& c, LocalPlayer& p, Presentation const& next) {
+
+void restoreOverrides(
+    Context& c, LocalPlayer& p, core::replay::EnvironmentPresentationInput const& next, bool overrideFog
+) {
     // A native mirror restore can re-enter the client before we get to the world overrides.
     if (local() != &p || !ownsBaseline(c, currentOwner(c, &p))) return;
-    auto& base = *c.baseline;
-    auto& d    = p.getDimension();
-    auto old = c.presentation.load();
-    auto const& env = next.environment;
-    if (old && old->environment.timeOfDay && !env.timeOfDay) p.getLevel().setTime(base.time);
-    if (d.mHasWeather && d.mWeather && old) {
-        auto& e = old->environment;
-        if ((e.rainLevel || e.lockWeather) && !env.rainLevel) d.mWeather->mRainLevel = base.weather[0];
-        if ((e.lightningLevel || e.lockWeather) && !env.lightningLevel) d.mWeather->mLightningLevel = base.weather[1];
-        if (e.disableFog && !env.disableFog) d.mWeather->mFogLevel = base.weather[2];
+    auto const old = c.presentation.load();
+    if (!old) return;
+    auto const& base  = *c.baseline;
+    auto const  owned = core::replay::computeEnvironmentFieldOwnership(next, environmentInput(old->environment));
+    auto&       d     = p.getDimension();
+    if (owned.time && !next.timeOfDay) p.getLevel().setTime(base.time);
+    // Daylight is driven by the visual clock on Windows, independently of Level::setTime.
+    if (owned.daylightCycle && !next.stopDaylightCycle) visuals::setReplayWorldTimeState(base.time, true, 0.0f);
+    if (d.mHasWeather && d.mWeather) {
+        if (owned.rain && !next.rainLevel) d.mWeather->mRainLevel = base.weather[0];
+        if (owned.lightning && !next.lightningLevel) d.mWeather->mLightningLevel = base.weather[1];
+        if ((owned.fog || owned.weatherOverride) && !overrideFog) d.mWeather->mFogLevel = base.weather[2];
     }
-}
-void resetHudGameType(LocalPlayer* player) {
-    int const mode = player ? static_cast<int>(player->getPlayerGameType()) : -1;
-    visuals::setReplayHudGameType(core::protocol::isExplicitPlayerGameType(mode) ? mode : -1);
 }
 void restoreWorld(Context& c) {
     auto* player = local();
-    // The HUD mode is global, so clear a stale subject even for a skin-only mirror or a departed owner.
-    resetHudGameType(player);
-    if (!player || !ownsBaseline(c, currentOwner(c, player))) return;
+    // The HUD mode is global, so clear a stale subject even for a departed owner.
+    if (!player || !ownsBaseline(c, currentOwner(c, player))) {
+        resetHudGameType(player);
+        return;
+    }
     if (c.undoMirror) std::exchange(c.undoMirror, {})(*player);
-    restoreOverrides(c, *player, {});
+    else resetHudGameType(player);
+    restoreOverrides(c, *player, {}, false);
 }
 void restorePresentationImpl(Context& c, bool cancelObserverServer) {
     if (cancelObserverServer) cancelServerObserver(c);
@@ -573,23 +649,20 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
 Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s, bool replayingPrevious) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
-    auto        cam    = s.camera;
-    auto const& v      = s.visibility;
-    auto const& o      = s.observer;
-    auto const& env    = s.environment;
-    auto const  bits   = client::capabilityBits(c);
-    auto        unit   = [](std::optional<float> n) { return !n || (*n >= 0 && *n <= 1); };
-    auto        sorted = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
+    auto        cam     = s.camera;
+    auto const& v       = s.visibility;
+    auto const& o       = s.observer;
+    auto const  env     = environmentInput(s.environment);
+    auto const  envPlan = core::replay::evaluateEnvironmentPresentation(env);
+    auto const  bits    = client::capabilityBits(c);
+    auto        sorted  = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
     if (cam.mode > CameraMode::ExportDriven || cam.clearMode > ClearCameraMode::RestoreAndCancel
         || (cam.pose && !validateAndClampCameraPose(*cam.pose))
         || ((cam.mode == CameraMode::Override || cam.mode == CameraMode::ExportDriven) && !cam.pose)
         || !sorted(v.hiddenRuntimeIds) || !sorted(v.scene.hiddenEntities)
-        || (!v.hiddenRuntimeIds.empty() && !v.hiddenRuntimeIds.front()) || !unit(env.rainLevel)
-        || !unit(env.lightningLevel) || !unit(env.partialTickOverride))
+        || (!v.hiddenRuntimeIds.empty() && !v.hiddenRuntimeIds.front()) || !envPlan.validUnitRanges)
         return invalid(__func__);
-    if (auto rgb = env.solidSkyColor; rgb && (!unit(rgb->x) || !unit(rgb->y) || !unit(rgb->z)))
-        return invalid(__func__);
-    if ((env.solidSkyColor && !bits.has(CapBit::SolidSky)) || (v.scene.hideParticles && !bits.has(CapBit::HideParticles))
+    if ((env.hasSolidSky && !bits.has(CapBit::SolidSky)) || (v.scene.hideParticles && !bits.has(CapBit::HideParticles))
         || (v.pauseParticleAging && !bits.has(CapBit::ParticleAging))
         || (v.screenPreview && !bits.has(CapBit::ScreenPreview))
         || (!v.firstPersonHandsVisible && !bits.has(CapBit::FirstPersonHands))
@@ -598,9 +671,28 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
     auto*      p           = local();
     auto const current     = currentOwner(c, p);
     bool const sameOwner   = ownsBaseline(c, current);
-    bool const emptyTarget = empty(s);
-    auto const previous    = sameOwner ? c.presentation.load() : nullptr;
-    auto const plan        = core::replay::evaluatePresentationTransition({
+    bool const emptyTarget = core::replay::isPresentationEmptyTarget({
+        .nativeFree              = cam.mode == CameraMode::NativeFree,
+        .hasCameraPose           = cam.pose.has_value(),
+        .thirdPerson             = cam.thirdPerson,
+        .hasObserverTarget       = o.subjectActorId || o.followedRuntimeId || o.followActive || o.followingRecorder,
+        .mirrorSkin              = o.mirrorSkin,
+        .mirrorHud               = o.mirrorHud,
+        .hasSceneFilter          = !v.scene.isDefault(),
+        .hasHiddenRuntimeIds     = !v.hiddenRuntimeIds.empty(),
+        .hideSubject             = v.hideSubject,
+        .hideHud                 = v.hideHud,
+        .firstPersonHandsVisible = v.firstPersonHandsVisible,
+        .pauseParticleAging      = v.pauseParticleAging,
+        .screenPreview           = v.screenPreview,
+        .hasHandPass             = s.subjectHandPass(g).has_value(),
+        .needsEnvBaseline        = envPlan.needsBaseline,
+        .hasSolidSky             = env.hasSolidSky,
+        .disableFog              = env.disableFog,
+        .hasPartialTickOverride  = env.partialTickOverride.has_value(),
+    });
+    auto const previous = sameOwner ? c.presentation.load() : nullptr;
+    auto const plan     = core::replay::evaluatePresentationTransition({
         .emptyTarget       = emptyTarget,
         .restoreAndCancel  = cam.clearMode == ClearCameraMode::RestoreAndCancel,
         .nativeFreeMode    = cam.mode == CameraMode::NativeFree,
@@ -629,7 +721,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
         && (!p->mSkin || !p->mSkin->mSkinImpl || !static_cast<Player*>(subject)->mSkin
             || !static_cast<Player*>(subject)->mSkin->mSkinImpl))
         return unavailable(__func__);
-    if ((env.rainLevel || env.lightningLevel || env.disableFog || env.lockWeather)
+    if ((envPlan.owned.rain || envPlan.owned.lightning || envPlan.overrideFog)
         && (!dim.mHasWeather || !dim.mWeather))
         return unavailable(__func__);
     auto resolve = [&](std::string_view key) -> std::optional<int64_t> {
@@ -653,8 +745,9 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
         if (!a || a->getDimensionId() != p->getDimensionId()) return stale(__func__);
         visible->hiddenUniqueIds.insert(a->getOrCreateUniqueID().rawID);
     }
-    auto next    = std::make_shared<Presentation>(s);
-    next->camera = cam;
+    auto next                    = std::make_shared<Presentation>(s);
+    next->camera                 = cam;
+    next->environment.disableFog = env.disableFog;
     if (c.baseline && !sameOwner) restorePresentationImpl(c, false);
     if (!c.baseline) {
         Context::Baseline base{
@@ -679,10 +772,15 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
     try {
         if (plan.restoreBeforeApply) {
             auto const* saved = c.undoMirror.target<MirrorRestore>();
-            if (saved && saved->owner.matches(current) && subject
-                && saved->subjectId == subject->getOrCreateUniqueID().rawID && saved->recorder == o.followingRecorder
-                && bool(saved->skin) == o.mirrorSkin && bool(saved->hud) == o.mirrorHud)
-                restoreOverrides(c, *p, s);
+            auto const  reuse = core::replay::evaluateObserverMirrorReuse({
+                .ownerMatches    = saved && saved->owner.matches(current),
+                .subjectMatches  = saved && subject && saved->subjectId == subject->getOrCreateUniqueID().rawID,
+                .recorderMatches = saved && saved->recorder == o.followingRecorder,
+                .skinFlagMatches = saved && bool(saved->skin) == o.mirrorSkin,
+                .hudFlagMatches  = saved && bool(saved->hud) == o.mirrorHud,
+            });
+            if (reuse == core::replay::ObserverMirrorReuseAction::ReuseAndDiff)
+                restoreOverrides(c, *p, env, envPlan.overrideFog);
             else restoreWorld(c);
         } else resetHudGameType(p);
         if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
@@ -697,16 +795,14 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
             return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
         }
         bool const allowFreeCamThirdPerson = c.editorContext && c.editorContext->allowFreeCamThirdPerson();
-        int const currentPerspective  = options.getPlayerViewPerspective();
-        int const baselinePerspective = (!o.followActive && allowFreeCamThirdPerson)
-                                          ? currentPerspective
-                                          : c.baseline->perspective;
-        int const desiredPerspective = core::replay::resolveReplayViewPerspective(
+        int const  currentPerspective      = options.getPlayerViewPerspective();
+        int const  desiredPerspective      = core::replay::resolveEffectiveViewPerspective(
             cam.mode != CameraMode::NativeFree,
             o.followActive,
             cam.thirdPerson,
             allowFreeCamThirdPerson,
-            baselinePerspective
+            currentPerspective,
+            c.baseline->perspective
         );
         if (currentPerspective != desiredPerspective) options.setPlayerViewPerspective(desiredPerspective);
         std::optional<visuals::EntityRenderKey> key;
@@ -725,33 +821,23 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
         visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Follow, v.hideSubject);
         visuals::setHudHiddenForExport(v.hideHud || c.baseline->hud);
         visuals::setEntityVisibility(std::move(*visible));
-        visuals::setReplayWorldEnvActive(true);
-        visuals::setReplayWorldTimeState(
-            env.timeOfDay.value_or(c.baseline->time),
-            !env.stopDaylightCycle,
-            env.partialTickOverride.value_or(0)
-        );
+        visuals::setReplayWorldEnvActive(envPlan.envActive);
+        if (envPlan.envActive)
+            visuals::setReplayWorldTimeState(
+                env.timeOfDay.value_or(c.baseline->time),
+                !env.stopDaylightCycle,
+                env.partialTickOverride.value_or(0)
+            );
         visuals::setReplayWorldTimeOverride(env.timeOfDay);
-        using WeatherMode = visuals::ReplayWeatherMode;
-        auto mode = env.weatherMode;
-        if (mode == WeatherMode::Recorded && env.lockWeather) {
-            mode = env.lightningLevel.value_or(0) > 0 ? WeatherMode::Thunder
-                 : env.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
-                                                      : WeatherMode::Clear;
-        }
-        visuals::setReplayWeatherOverride(mode);
-        auto channel = [](float x) { return uint32_t(x * 255 + 0.5f); };
-        auto rgb     = env.solidSkyColor.value_or(Vec3{});
-        visuals::setReplaySolidSky(
-            env.solidSkyColor.has_value(),
-            channel(rgb.x) << 16 | channel(rgb.y) << 8 | channel(rgb.z)
-        );
+        visuals::setReplayWeatherOverride(envPlan.effectiveWeather);
+        visuals::setReplaySolidSky(env.hasSolidSky, core::replay::packSolidSkyRgb(env.skyR, env.skyG, env.skyB));
         if (env.timeOfDay) l.setTime(*env.timeOfDay);
         if (dim.mHasWeather && dim.mWeather) {
             auto& w = *dim.mWeather.get();
             if (env.rainLevel) w.mRainLevel = *env.rainLevel;
             if (env.lightningLevel) w.mLightningLevel = *env.lightningLevel;
-            if (env.disableFog) w.mFogLevel = 0;
+            if (envPlan.overrideFog)
+                w.mFogLevel = env.disableFog ? 0.0f : visuals::targetFogLevelForMode(envPlan.effectiveWeather);
         }
         c.presentation.store(std::move(next));
         if (plan.cancelServerObserverOnCommit && !replayingPrevious) cancelServerObserver(c);

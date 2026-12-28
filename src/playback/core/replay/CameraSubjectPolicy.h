@@ -47,6 +47,22 @@ resolveTargetViewPerspective(bool controlledCamera, bool thirdPerson, int baseli
     return allowFreeCamThirdPerson ? baselinePerspective : 0;
 }
 
+// Target and replay resolution take a single baseline. Here free camera can retain a live perspective change
+// while follow mode uses the saved perspective to preserve the original third-person direction.
+[[nodiscard]] constexpr int resolveEffectiveViewPerspective(
+    bool controlledCamera,
+    bool following,
+    bool followThirdPerson,
+    bool allowFreeCamThirdPerson,
+    int  currentPerspective,
+    int  savedPerspective
+) noexcept {
+    int const baseline = !following && allowFreeCamThirdPerson ? currentPerspective : savedPerspective;
+    return resolveReplayViewPerspective(
+        controlledCamera, following, followThirdPerson, allowFreeCamThirdPerson, baseline
+    );
+}
+
 enum class SubjectCameraMode : std::uint8_t {
     NoneOrInterpolated = 0,
     FirstPerson        = 1,

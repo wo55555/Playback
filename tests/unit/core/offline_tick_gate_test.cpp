@@ -254,6 +254,80 @@ TEST(OfflineTickGateTest, HandClockStepsOnlyForGrantedOfflineTicks) {
 namespace playback::core::replay {
 namespace {
 
+TEST(ReplayHandPolicyTest, HandPassSelectionCoversSleepSpectatorUseAndSwing) {
+    constexpr HandPassSelectionInput ready{
+        .subjectGameType     = 0,
+        .hasSwingOffsets     = true,
+        .swingSnapshotsValid = true,
+        .sampleTimeValid     = true,
+    };
+    auto const idle = evaluateHandPassSelection(ready);
+    EXPECT_FALSE(idle.hideHand);
+    EXPECT_FALSE(idle.copyUsingItem);
+    EXPECT_TRUE(idle.copySwing);
+    EXPECT_FALSE(idle.resetHandAnimation);
+    EXPECT_TRUE(evaluateHandPassSelection({.subjectSleeping = true}).hideHand);
+    EXPECT_TRUE(evaluateHandPassSelection({.subjectGameType = 6}).hideHand);
+
+    auto in                 = ready;
+    in.subjectUsingItemFlag = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).copyUsingItem);
+    in.sameActor    = true;
+    auto const self = evaluateHandPassSelection(in);
+    EXPECT_FALSE(self.copyUsingItem);
+    EXPECT_FALSE(self.copySwing);
+
+    in                     = ready;
+    in.borrowedUseDuration = 1;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copyUsingItem);
+    in.hasBorrowedUse = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).copyUsingItem);
+    in.borrowedUseDuration = 0;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copyUsingItem);
+
+    in                 = ready;
+    in.hasSwingOffsets = false;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copySwing);
+    in                     = ready;
+    in.swingSnapshotsValid = false;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copySwing);
+    in                    = ready;
+    in.animContextChanged = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).resetHandAnimation);
+    in                 = ready;
+    in.sampleTimeValid = false;
+    EXPECT_TRUE(evaluateHandPassSelection(in).resetHandAnimation);
+}
+
+TEST(ReplayHandPolicyTest, SubjectSleepFadeAccumulatesOnlyOnTickAdvanceAndRespectsAllowFlag) {
+    SubjectSleepFadeState state;
+    int                   first{}, second{};
+    stepSubjectSleepFade(state, &first, true, false, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 1.0f);
+    stepSubjectSleepFade(state, &first, true, false, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    stepSubjectSleepFade(state, &first, true, false, true, true, 15);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 2.0f);
+    EXPECT_EQ(state.lastTick, 15);
+
+    stepSubjectSleepFade(state, &first, true, false, true, true, 9);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    stepSubjectSleepFade(state, &first, true, true, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 2.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 0.0f);
+    stepSubjectSleepFade(state, &second, true, false, true, true, 11);
+    EXPECT_EQ(state.subject, &second);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 1.0f);
+
+    stepSubjectSleepFade(state, &second, true, false, true, false, 12);
+    EXPECT_EQ(state.subject, nullptr);
+    EXPECT_EQ(state.lastTick, -1);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 0.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 0.0f);
+}
+
 TEST(ReplayHandPolicyTest, RefreshesSameStackAndSwapsOnlyAfterLowering) {
     ReplayHandArm arm{2};
     EXPECT_TRUE(arm.step(true, false, 2));

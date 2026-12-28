@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -108,6 +109,97 @@ enum class RestoreRetryAction { Complete, Retry, KeepLeaseAfterExhaustion };
 ) noexcept {
     if (succeeded) return RestoreRetryAction::Complete;
     return attempts < maxAttempts ? RestoreRetryAction::Retry : RestoreRetryAction::KeepLeaseAfterExhaustion;
+}
+
+enum class ObserverHudAttributeWriteMode : std::uint8_t { LiveMirror, RestoreBaseline };
+
+[[nodiscard]] constexpr float clampObserverHudAttributeValue(
+    bool isHealth, float value, ObserverHudAttributeWriteMode mode
+) noexcept {
+    if (!isHealth || mode != ObserverHudAttributeWriteMode::LiveMirror) return value;
+    return value >= 1.0f ? value : 1.0f;
+}
+
+enum class ObserverHudStep : std::uint8_t { Mode, Skin, Offhand, Air, HotbarAndSelection, Armor, Attributes };
+
+inline constexpr std::array<ObserverHudStep, 7> kObserverHudApplyOrder{
+    ObserverHudStep::Mode,
+    ObserverHudStep::Skin,
+    ObserverHudStep::Offhand,
+    ObserverHudStep::Air,
+    ObserverHudStep::HotbarAndSelection,
+    ObserverHudStep::Armor,
+    ObserverHudStep::Attributes,
+};
+
+inline constexpr std::array<ObserverHudStep, 7> kObserverHudRestoreOrder{
+    ObserverHudStep::Mode,
+    ObserverHudStep::Air,
+    ObserverHudStep::HotbarAndSelection,
+    ObserverHudStep::Offhand,
+    ObserverHudStep::Armor,
+    ObserverHudStep::Attributes,
+    ObserverHudStep::Skin,
+};
+
+struct ObserverMirrorReuseInput {
+    bool ownerMatches{};
+    bool subjectMatches{};
+    bool recorderMatches{};
+    bool skinFlagMatches{};
+    bool hudFlagMatches{};
+};
+
+enum class ObserverMirrorReuseAction : std::uint8_t { ReuseAndDiff, FullRestoreThenApply };
+
+[[nodiscard]] constexpr ObserverMirrorReuseAction
+evaluateObserverMirrorReuse(ObserverMirrorReuseInput const& in) noexcept {
+    if (in.ownerMatches && in.subjectMatches && in.recorderMatches && in.skinFlagMatches && in.hudFlagMatches)
+        return ObserverMirrorReuseAction::ReuseAndDiff;
+    return ObserverMirrorReuseAction::FullRestoreThenApply;
+}
+
+struct ObserverBaselineDiscardInput {
+    bool livePlayerPresent{};
+    bool hasSavedPlayer{};
+    bool savedPlayerTokenMatches{};
+    bool hasSavedHud{};
+    bool savedHudLocalIdMatches{};
+    bool leaseActive{};
+    bool leaseOwnerMatches{};
+};
+
+[[nodiscard]] constexpr bool shouldDiscardObserverBaseline(ObserverBaselineDiscardInput const& in) noexcept {
+    return !in.livePlayerPresent || (in.hasSavedPlayer && !in.savedPlayerTokenMatches)
+        || (in.hasSavedHud && !in.savedHudLocalIdMatches) || (in.leaseActive && !in.leaseOwnerMatches);
+}
+
+struct PresentationEmptyTargetInput {
+    bool nativeFree{};
+    bool hasCameraPose{};
+    bool thirdPerson{};
+    bool hasObserverTarget{};
+    bool mirrorSkin{};
+    bool mirrorHud{};
+    bool hasSceneFilter{};
+    bool hasHiddenRuntimeIds{};
+    bool hideSubject{};
+    bool hideHud{};
+    bool firstPersonHandsVisible{true};
+    bool pauseParticleAging{};
+    bool screenPreview{};
+    bool hasHandPass{};
+    bool needsEnvBaseline{};
+    bool hasSolidSky{};
+    bool disableFog{};
+    bool hasPartialTickOverride{};
+};
+
+[[nodiscard]] constexpr bool isPresentationEmptyTarget(PresentationEmptyTargetInput const& in) noexcept {
+    return in.nativeFree && !in.hasCameraPose && !in.thirdPerson && !in.hasObserverTarget && !in.mirrorSkin
+        && !in.mirrorHud && !in.hasSceneFilter && !in.hasHiddenRuntimeIds && !in.hideSubject && !in.hideHud
+        && in.firstPersonHandsVisible && !in.pauseParticleAging && !in.screenPreview && !in.hasHandPass
+        && !in.needsEnvBaseline && !in.hasSolidSky && !in.disableFog && !in.hasPartialTickOverride;
 }
 
 struct PresentationTransitionInput {

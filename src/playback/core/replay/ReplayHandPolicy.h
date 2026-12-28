@@ -2,12 +2,72 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace playback::core::replay {
 
 inline constexpr float HandMaxHeightStep = 0.4f;
 inline constexpr float HandSwapHeight    = 0.1f;
 inline constexpr int   HandOffhandSlot   = 0;
+
+struct HandPassSelectionInput {
+    bool         subjectSleeping{};
+    bool         sameActor{};
+    bool         subjectUsingItemFlag{};
+    std::int32_t subjectGameType{-1};
+    bool         hasBorrowedUse{};
+    std::int32_t borrowedUseDuration{};
+    bool         hasSwingOffsets{};
+    bool         swingSnapshotsValid{};
+    bool         animContextChanged{};
+    bool         sampleTimeValid{};
+};
+
+struct HandPassSelection {
+    bool hideHand{};
+    bool copyUsingItem{};
+    bool copySwing{};
+    bool resetHandAnimation{};
+};
+
+[[nodiscard]] constexpr HandPassSelection evaluateHandPassSelection(HandPassSelectionInput const& in) noexcept {
+    constexpr std::int32_t spectator = 6;
+    bool const usingItem = in.subjectUsingItemFlag || (in.hasBorrowedUse && in.borrowedUseDuration > 0);
+    return {
+        .hideHand           = in.subjectSleeping || in.subjectGameType == spectator,
+        .copyUsingItem      = !in.sameActor && usingItem,
+        .copySwing          = !in.sameActor && in.hasSwingOffsets && in.swingSnapshotsValid,
+        .resetHandAnimation = in.animContextChanged || !in.sampleTimeValid,
+    };
+}
+
+struct SubjectSleepFadeState {
+    void const*  subject{};
+    std::int64_t lastTick{-1};
+    float        sleepTicks{};
+    float        viewWeight{};
+};
+
+constexpr void stepSubjectSleepFade(
+    SubjectSleepFadeState& state,
+    void const*            subject,
+    bool                   following,
+    bool                   thirdPersonFollow,
+    bool                   sleeping,
+    bool                   allowSleepFade,
+    std::int64_t           tick
+) noexcept {
+    if (!allowSleepFade || !following || !subject) {
+        state = {};
+        return;
+    }
+    float sleepTicks = 0.0f;
+    if (sleeping && tick >= 0) {
+        bool const continued = state.subject == subject && state.lastTick >= 0 && tick >= state.lastTick;
+        sleepTicks = continued ? state.sleepTicks + (tick != state.lastTick ? 1.0f : 0.0f) : 1.0f;
+    }
+    state = {subject, sleeping ? tick : -1, sleepTicks, thirdPersonFollow ? 0.0f : 1.0f};
+}
 
 struct ReplayHandArm {
     int   slot{-1};

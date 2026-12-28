@@ -1,6 +1,7 @@
 #include "playback/core/replay/ReplayEnvironmentState.h"
 
 #include <cmath>
+#include <limits>
 #include <optional>
 
 #include "testing/test_framework.h"
@@ -441,6 +442,89 @@ TEST(ReplayEnvironmentStateTest, AdvanceRecordedTimeFollowsDaylightAndRestoreKee
     ASSERT_TRUE(state.recordedTime().has_value());
     EXPECT_EQ(*state.recordedTime(), 50);
     EXPECT_FALSE(state.doWeatherCycle());
+}
+
+TEST(ReplayEnvironmentStateTest, EffectiveWeatherModePriorityAndFogOverride) {
+    using Mode = ReplayWeatherMode;
+    EnvironmentPresentationInput in{.rainLevel = 0.5f, .lightningLevel = 0.1f};
+    auto const recorded = evaluateEnvironmentPresentation(in);
+    EXPECT_EQ(recorded.effectiveWeather, Mode::Recorded);
+    EXPECT_FALSE(recorded.overrideFog);
+
+    in.lockWeather   = true;
+    auto const storm = evaluateEnvironmentPresentation(in);
+    EXPECT_EQ(storm.effectiveWeather, Mode::Thunder);
+    EXPECT_TRUE(storm.overrideFog);
+    in.lightningLevel = 0.0f;
+    EXPECT_EQ(evaluateEnvironmentPresentation(in).effectiveWeather, Mode::Rain);
+    in.rainLevel = 0.0f;
+    EXPECT_EQ(evaluateEnvironmentPresentation(in).effectiveWeather, Mode::Clear);
+    in.lightningLevel = 0.1f;
+    EXPECT_EQ(evaluateEnvironmentPresentation(in).effectiveWeather, Mode::Thunder);
+
+    for (auto mode : {Mode::Clear, Mode::Overcast, Mode::Rain, Mode::Snow, Mode::Thunder}) {
+        in.weatherMode    = mode;
+        in.lightningLevel = mode == Mode::Thunder ? 0.0f : 0.1f;
+        for (bool locked : {false, true}) {
+            in.lockWeather  = locked;
+            auto const plan = evaluateEnvironmentPresentation(in);
+            EXPECT_EQ(plan.effectiveWeather, mode);
+            EXPECT_TRUE(plan.overrideFog);
+        }
+    }
+}
+
+TEST(ReplayEnvironmentStateTest, EnvironmentFieldOwnershipAndValidation) {
+    using Input = EnvironmentPresentationInput;
+    constexpr Input clock{.timeOfDay = 0, .stopDaylightCycle = true};
+    constexpr Input weather{.hasSolidSky = true, .lockWeather = true};
+    for (auto const& owned : {
+             computeEnvironmentFieldOwnership(clock, weather),
+             computeEnvironmentFieldOwnership(weather, clock),
+         }) {
+        EXPECT_TRUE(owned.time);
+        EXPECT_TRUE(owned.daylightCycle);
+        EXPECT_TRUE(owned.rain);
+        EXPECT_TRUE(owned.lightning);
+        EXPECT_TRUE(owned.fog);
+        EXPECT_TRUE(owned.weatherOverride);
+    }
+    auto const stopped = computeEnvironmentFieldOwnership({}, {.stopDaylightCycle = true});
+    EXPECT_TRUE(stopped.daylightCycle);
+    EXPECT_FALSE(stopped.time);
+    auto const locked = computeEnvironmentFieldOwnership({.lockWeather = true}, {});
+    EXPECT_TRUE(locked.rain);
+    EXPECT_TRUE(locked.lightning);
+    EXPECT_TRUE(locked.weatherOverride);
+    EXPECT_FALSE(locked.fog);
+    auto const levels = computeEnvironmentFieldOwnership({.rainLevel = 0.0f}, {.lightningLevel = 0.0f});
+    EXPECT_TRUE(levels.rain);
+    EXPECT_TRUE(levels.lightning);
+    EXPECT_FALSE(levels.time);
+    EXPECT_FALSE(levels.daylightCycle);
+    EXPECT_FALSE(levels.fog);
+    EXPECT_FALSE(levels.weatherOverride);
+    auto const fog = computeEnvironmentFieldOwnership({.disableFog = true}, {});
+    EXPECT_TRUE(fog.fog);
+    EXPECT_FALSE(fog.rain);
+    EXPECT_FALSE(fog.lightning);
+    EXPECT_FALSE(fog.weatherOverride);
+    EXPECT_TRUE(computeEnvironmentFieldOwnership({}, {.disableFog = true}).fog);
+    EXPECT_TRUE(computeEnvironmentFieldOwnership({}, {.weatherMode = ReplayWeatherMode::Snow}).weatherOverride);
+
+    using Limits = std::numeric_limits<float>;
+    auto const checkRanges = [](float value, bool valid) {
+        EXPECT_EQ(validateEnvironmentUnitRanges({.rainLevel = value}), valid);
+        EXPECT_EQ(validateEnvironmentUnitRanges({.lightningLevel = value}), valid);
+        EXPECT_EQ(validateEnvironmentUnitRanges({.partialTickOverride = value}), valid);
+        EXPECT_EQ(validateEnvironmentUnitRanges({.hasSolidSky = true, .skyR = value}), valid);
+        EXPECT_EQ(validateEnvironmentUnitRanges({.hasSolidSky = true, .skyG = value}), valid);
+        EXPECT_EQ(validateEnvironmentUnitRanges({.hasSolidSky = true, .skyB = value}), valid);
+    };
+    for (float value : {0.0f, 0.5f, 1.0f}) checkRanges(value, true);
+    for (float value : {-0.1f, 1.1f, Limits::quiet_NaN(), Limits::infinity()}) checkRanges(value, false);
+    EXPECT_EQ(packSolidSkyRgb(0.0f, 0.5f, 1.0f), 0x0080FFu);
+    EXPECT_EQ(packSolidSkyRgb(1.1f, -0.1f, 0.5f), 0xFF0080u);
 }
 
 TEST(ReplayEnvironmentStateTest, ResolveWeatherOverrideMapsAllModes) {
