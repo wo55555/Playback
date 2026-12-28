@@ -436,34 +436,36 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
             else
                 writeField<int32_t>(sub, a.subChunkStateOff, state);
         };
+        bool const hasStateFn =
+            isCodePtrInImage(a.subChunkStateGetVa, a) && isCodePtrInImage(a.subChunkStateSetVa, a);
+        if ((!hasStateFn && a.subChunkStateOff < 0) || !subChunkAccessReady(a) || !columnStateReady(rt))
+            return unavailable("applySubChunk", "SubChunk state or access anchors unavailable");
         std::vector<std::pair<void*, int32_t>> savedStates;
-        if (a.subChunkStateOff >= 0 && subChunkAccessReady(a) && columnStateReady(rt)) {
-            // Pass 1: validate every target subchunk read-only before mutating any state.
-            for (auto const& pos : targets) {
-                auto* chunkPtr = static_cast<uint8_t*>(pins.at(ColumnKey{pos.x, pos.z})->sp.ptr);
-                if (!isSanePtr(chunkPtr)
-                    || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
-                        != a.levelChunkStateLoadedVal)
-                    return failure(ErrorCode::Busy, "applySubChunk", "Column unloading or not ready");
-                auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(pos.y));
-                if (!sub) return failure(ErrorCode::Busy, "applySubChunk", "SubChunk unavailable");
-                auto const state = getState(sub);
-                auto const section = sectionState(state);
-                if (core::replay::terrainInjectionBusy(section))
-                    return failure(ErrorCode::Busy, "applySubChunk", "SubChunk busy");
-                if (section == core::replay::TerrainSectionState::NeedsRequest) continue;
-                bool seen = false;
-                for (auto const& [savedSub, _] : savedStates) {
-                    if (savedSub == sub) {
-                        seen = true;
-                        break;
-                    }
+        // Pass 1: validate every target subchunk read-only before mutating any state.
+        for (auto const& pos : targets) {
+            auto* chunkPtr = static_cast<uint8_t*>(pins.at(ColumnKey{pos.x, pos.z})->sp.ptr);
+            if (!isSanePtr(chunkPtr)
+                || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                    != a.levelChunkStateLoadedVal)
+                return failure(ErrorCode::Busy, "applySubChunk", "Column unloading or not ready");
+            auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(pos.y));
+            if (!sub) return failure(ErrorCode::Busy, "applySubChunk", "SubChunk unavailable");
+            auto const state   = getState(sub);
+            auto const section = sectionState(state);
+            if (core::replay::terrainInjectionBusy(section))
+                return failure(ErrorCode::Busy, "applySubChunk", "SubChunk busy");
+            if (section == core::replay::TerrainSectionState::NeedsRequest) continue;
+            bool seen = false;
+            for (auto const& [savedSub, _] : savedStates) {
+                if (savedSub == sub) {
+                    seen = true;
+                    break;
                 }
-                if (!seen) savedStates.emplace_back(sub, state);
             }
-            // Pass 2: mark NeedsRequest (2) and roll back on synchronous injection failure.
-            for (auto const& [sub, _] : savedStates) setState(sub, 2);
+            if (!seen) savedStates.emplace_back(sub, state);
         }
+        // Pass 2: mark NeedsRequest (2) and roll back on synchronous injection failure.
+        for (auto const& [sub, _] : savedStates) setState(sub, 2);
         bool const ok = rt.injectPacketOnGameThread(ids::SubChunkPacket, data);
         if (!ok) {
             for (auto const& [sub, prevState] : savedStates) setState(sub, prevState);

@@ -50,6 +50,73 @@ struct ObserverRenderSnapshot {
     bool                                       waitingForScreenClose{false};
 };
 
+struct DegradedFollowKey {
+    uint64_t               sessionId{0};
+    int                    dimensionId{0};
+    uint64_t               bindingRevision{0};
+    std::optional<int64_t> subjectId;
+    uint64_t               runtimeId{0};
+    bool                   followActive{false};
+    bool                   followingRecorder{false};
+    bool                   thirdPerson{false};
+    bool                   paused{false};
+    uint64_t               seekFinishCount{0};
+
+    bool operator==(DegradedFollowKey const&) const = default;
+};
+
+struct DegradedFollowRetryState {
+    static constexpr uint32_t kMaxRetries = 3;
+
+    struct Decision {
+        bool skip{false};
+        bool retryDue{false};
+    };
+
+    std::optional<DegradedFollowKey>      key;
+    std::chrono::steady_clock::time_point retryAt{};
+    uint32_t                              retries{0};
+
+    static constexpr std::chrono::seconds retryDelay(uint32_t attempt) noexcept {
+        // 1s -> 2s -> 4s backoff for transient follow failures on the same binding.
+        return std::chrono::seconds{uint64_t{1} << attempt};
+    }
+
+    void reset() noexcept {
+        key.reset();
+        retryAt = {};
+        retries = 0;
+    }
+
+    [[nodiscard]] Decision evaluate(
+        DegradedFollowKey const& followKey, std::chrono::steady_clock::time_point now
+    ) const noexcept {
+        if (key != followKey) return {};
+        if (retries < kMaxRetries && retryAt != std::chrono::steady_clock::time_point{} && now >= retryAt) {
+            return {.skip = false, .retryDue = true};
+        }
+        return {.skip = true, .retryDue = false};
+    }
+
+    void recordOutcome(
+        DegradedFollowKey const&              followKey,
+        bool                                  degraded,
+        bool                                  retryDue,
+        std::chrono::steady_clock::time_point now
+    ) noexcept {
+        if (!degraded) {
+            reset();
+        } else if (key != followKey) {
+            key     = followKey;
+            retries = 0;
+            retryAt = now + retryDelay(0);
+        } else if (retryDue) {
+            ++retries;
+            retryAt = retries < kMaxRetries ? now + retryDelay(retries) : std::chrono::steady_clock::time_point{};
+        }
+    }
+};
+
 // Client ticks own replay advancement; updates service world lifecycle only.
 class Replayer final {
 public:
@@ -313,6 +380,7 @@ private:
     ReplayPlaybackClock                              mClientTickClock;
     ReplayCameraController                           mCamera;
     ObserverRenderSnapshot                           mObserverRenderSnapshot;
+    uint64_t                                         mObserverRenderPoseGeneration{0};
     std::optional<keyframe::CameraRenderState>       mPendingObserverPark;
     std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
@@ -336,26 +404,9 @@ private:
     int                               mActiveSeekTarget{-1};
     bool                              mPendingPauseOnLanding{true};
     bool                              mActivePauseOnLanding{true};
-    struct DegradedFollowKey {
-        uint64_t               sessionId{0};
-        int                    dimensionId{0};
-        uint64_t               bindingRevision{0};
-        std::optional<int64_t> subjectId;
-        uint64_t               runtimeId{0};
-        bool                   followActive{false};
-        bool                   followingRecorder{false};
-        bool                   thirdPerson{false};
-        bool                   paused{false};
-        uint64_t               seekFinishCount{0};
-
-        bool operator==(DegradedFollowKey const&) const = default;
-    };
-
-    bool                                  mLastNotifiedPaused{false};
-    float                                 mNotifiedTimeScale{1.0f};
-    std::optional<DegradedFollowKey>      mDegradedFollowKey;
-    std::chrono::steady_clock::time_point mDegradedFollowRetryAt{};
-    uint32_t                              mDegradedFollowRetries{0};
+    bool                     mLastNotifiedPaused{false};
+    float                    mNotifiedTimeScale{1.0f};
+    DegradedFollowRetryState mDegradedFollowRetry;
     bool                              mClientTickSeekWindowEntered{false};
     bool                              mClientTickBulkCatchUpActive{false};
     bool                              mClientTickWorldReadyNotified{false};

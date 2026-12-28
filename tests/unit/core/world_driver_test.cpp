@@ -2146,6 +2146,208 @@ TEST_F(WorldDriverTest, UnknownBlockEntityAllowsPreviewAndSnapshotPopsResidualSc
     EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
 }
 
+struct ScreenPreviewOrderHost final : game::IPlatformHost, game::ICameraPresentationCap, game::IWorldPacketCap {
+    explicit ScreenPreviewOrderHost(game::IPlatformHost& target) : base(target) {}
+
+    game::IPlatformHost&       base;
+    std::optional<game::Error> presentationFailure;
+    bool                       failNextContainerOpen{false};
+    bool                       failNextScreenPreviewDisable{false};
+    bool                       lastScreenPreview{false};
+    std::vector<std::string>   events;
+
+    game::Status applyPresentation(game::WorldGuard guard, game::Presentation const& value) override {
+        bool const screenPreviewChanged = value.visibility.screenPreview != lastScreenPreview;
+        if (screenPreviewChanged) {
+            events.push_back(value.visibility.screenPreview ? "screenPreview:true" : "screenPreview:false");
+            if (!value.visibility.screenPreview && std::exchange(failNextScreenPreviewDisable, false)) {
+                return game::makeError(game::ErrorCode::Unavailable, {}, "screenPreview", "disable failed");
+            }
+            if (auto error = std::exchange(presentationFailure, std::nullopt)) return *error;
+        }
+        auto status = base.camera().applyPresentation(guard, value);
+        if (game::isOk(status)) lastScreenPreview = value.visibility.screenPreview;
+        return status;
+    }
+
+    void setReplayDefaultGameType(std::int32_t gameType) noexcept override {
+        base.worldPackets().setReplayDefaultGameType(gameType);
+    }
+
+    game::Status applyPacket(game::WorldGuard guard, std::uint16_t id, std::string_view payload) override {
+        if (id == ids::ContainerOpen) {
+            events.push_back("packet:ContainerOpen");
+            if (std::exchange(failNextContainerOpen, false)) {
+                return game::makeError(game::ErrorCode::Failed, {}, "applyPacket", "container open failed");
+            }
+        }
+        return base.worldPackets().applyPacket(guard, id, payload);
+    }
+
+    game::Context&                 context() noexcept override { return base.context(); }
+    game::Context const&           context() const noexcept override { return std::as_const(base).context(); }
+    game::ISystemCap&              system() noexcept override { return base.system(); }
+    game::IClientSessionCap&       clientSession() noexcept override { return base.clientSession(); }
+    game::IWorldSessionCap&        worldSession() noexcept override { return base.worldSession(); }
+    game::IClientPacketCap&        clientPackets() noexcept override { return base.clientPackets(); }
+    game::IWorldPacketCap&         worldPackets() noexcept override { return *this; }
+    game::IActorAccessCap&         actors() noexcept override { return base.actors(); }
+    game::ITerrainAccessCap&       terrain() noexcept override { return base.terrain(); }
+    game::IPersistentWorldCap&     persistentWorld() noexcept override { return base.persistentWorld(); }
+    game::ICameraPresentationCap&  camera() noexcept override { return *this; }
+    game::IRenderCap&              render() noexcept override { return base.render(); }
+    game::IAudioCap&               audio() noexcept override { return base.audio(); }
+    game::Result<game::PlayerPose> readPlayerPose(game::WorldGuard g) override {
+        return base.camera().readPlayerPose(g);
+    }
+    game::Result<game::RenderedCamera> readRenderedCamera(game::WorldGuard g) override {
+        return base.camera().readRenderedCamera(g);
+    }
+    game::Result<float> readRenderedFov(game::WorldGuard g, uint64_t frame) override {
+        return base.camera().readRenderedFov(g, frame);
+    }
+    game::Status setObserverFeet(game::WorldGuard g, model::Vec3 feet, float yaw, float pitch) override {
+        return base.camera().setObserverFeet(g, feet, yaw, pitch);
+    }
+    game::Result<game::Ticket> setServerObserverFeet(
+        game::WorldGuard                  g,
+        model::Vec3                       feet,
+        float                             yaw,
+        float                             pitch,
+        std::function<void(game::Status)> done
+    ) override {
+        return base.camera().setServerObserverFeet(g, feet, yaw, pitch, std::move(done));
+    }
+    game::Status resetMovementCorrection(game::WorldGuard g) override {
+        return base.camera().resetMovementCorrection(g);
+    }
+    game::Status setInputAuthority(game::InputAuthorityState const& state) override {
+        return base.camera().setInputAuthority(state);
+    }
+    game::Status clearParticles(game::WorldGuard g) override { return base.camera().clearParticles(g); }
+};
+
+using ScreenPreviewOrderTest = BasicWorldDriverTest<ScreenPreviewOrderHost>;
+
+format::ByteBuffer makeContainerOpenPacket(uint8_t containerId, int8_t containerType, int x, int y, int z) {
+    format::ByteBuffer open;
+    open.writeByte(containerId);
+    open.writeByte(static_cast<uint8_t>(containerType));
+    open.writeVarInt(x);
+    open.writeVarInt(y);
+    open.writeVarInt(z);
+    open.writeVarInt64(-1);
+    return open;
+}
+
+TEST_F(ScreenPreviewOrderTest, SetScreenPreviewPrecedesContainerOpenAndRollsBackOnFailure) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    platform.failNextContainerOpen = true;
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    ASSERT_EQ(platform.events.size(), 3u);
+    EXPECT_EQ(platform.events[0], "screenPreview:true");
+    EXPECT_EQ(platform.events[1], "packet:ContainerOpen");
+    EXPECT_EQ(platform.events[2], "screenPreview:false");
+
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    ASSERT_EQ(platform.events.size(), 2u);
+    EXPECT_EQ(platform.events[0], "screenPreview:true");
+    EXPECT_EQ(platform.events[1], "packet:ContainerOpen");
+}
+
+TEST_F(ScreenPreviewOrderTest, TransientScreenPreviewFailureDoesNotLockTriedOpenTick) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    platform.presentationFailure =
+        game::makeError(game::ErrorCode::Unavailable, {}, "screenPreview", "transient failure");
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true"}));
+
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(ScreenPreviewOrderTest, RollbackFailureRetriesInTickScreenPreview) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    platform.failNextContainerOpen        = true;
+    platform.failNextScreenPreviewDisable = true;
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(
+        platform.events,
+        (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen", "screenPreview:false"})
+    );
+
+    auto session       = game::client::sessionState(ctx);
+    session.screenOpen = true;
+    fake::setSessionState(ctx, session);
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:false"}));
+}
+
+TEST_F(WorldDriverTest, PlayerInventoryOpenDoesNotShadowChestAcrossBackwardSeek) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest     = makeContainerOpenPacket(2, 0, 1, 64, 3);
+    auto const inventory = makeContainerOpenPacket(0, -1, 0, 0, 0);
+
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    ASSERT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.onTickAdvanced(3, false);
+    driver.injectGamePacket(ids::ContainerOpen, inventory.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.onSeekRequested(0, false, false);
+    driver.onSeekFinished(0, true);
+    driver.syncPreviewAfterSeek();
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.onSeekRequested(4, false, false);
+    driver.onSeekFinished(4, true);
+    driver.syncPreviewAfterSeek();
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
+        return message.find("action=skip:inventory") != std::string::npos;
+    }), 0);
+}
+
+TEST_F(WorldDriverTest, NonBlockEntityContainerOpensWithoutBlockEntity) {
+    join();
+    driver.setFollowingRecorder(true);
+    fake::setBlockEntityPresence(ctx, 4, 64, 5, false);
+    auto const craftingTable = makeContainerOpenPacket(3, 1, 4, 64, 5);
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, craftingTable.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+}
+
 TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
     join();
     driver.setAudioListenerSample({2, 3, 4, true, true});

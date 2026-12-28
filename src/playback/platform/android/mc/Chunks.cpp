@@ -269,6 +269,9 @@ bool AndroidGameRuntime::notifySubChunkRequestManager(int32_t dim, int32_t x, in
     return true;
 }
 
+using RenderChunkOnAreaChangedFn =
+    void (*)(void* coordinator, void* blockSource, BlockPosData const* minPos, BlockPosData const* maxPos);
+
 bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
     auto const& a = mDetourAnchors;
     if (!isOnGameThread() || !hasChunkSourceBinding() || !hasChunkDirtyBinding() || x < INT32_MIN / 16
@@ -278,7 +281,8 @@ bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
         || !isCodePtrInImage(a.renderChunkCoordinatorSetDirtyVa, a))
         return false;
     void* const ci     = mClientInstance.load();
-    auto*       source = resolveDimensionChunkSource(ci, a, dim, nullptr, nullptr);
+    void*       dimPtr = nullptr;
+    auto*       source = resolveDimensionChunkSource(ci, a, dim, nullptr, &dimPtr);
     auto const  chunk  = fetchExistingLevelChunk(source, a, x, z);
     if (!isSanePtr(chunk.sp.ptr)) return false;
     reinterpret_cast<LevelChunkRecomputeHeightMapFn>(mc::stripTag(a.levelChunkRecomputeHeightMapVa))(
@@ -298,6 +302,19 @@ bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
     if (maxY <= minY) return false;
     BlockPosData const lo{x * 16, minY, z * 16};
     BlockPosData const hi{lo.x + 15, maxY - 1, lo.z + 15};
+    if (isSanePtr(dimPtr) && isCodePtrInImage(a.dimGetBlockSourceVa, a)) {
+        void* const blockSource = reinterpret_cast<CiPtrFn>(mc::stripTag(a.dimGetBlockSourceVa))(dimPtr);
+        if (isSanePtr(blockSource)) {
+            if (auto const onAreaChanged = reinterpret_cast<RenderChunkOnAreaChangedFn>(resolveInstanceVtableFn(
+                    coordinator.sp.ptr,
+                    a.renderChunkCoordinatorOnAreaChangedSlot,
+                    a.renderChunkCoordinatorOnAreaChangedVa,
+                    a
+                ))) {
+                onAreaChanged(coordinator.sp.ptr, blockSource, &lo, &hi);
+            }
+        }
+    }
     reinterpret_cast<RenderChunkSetDirtyFn>(mc::stripTag(a.renderChunkCoordinatorSetDirtyVa))(
         coordinator.sp.ptr,
         &lo,

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/state/EditorAction.h"
@@ -30,6 +30,7 @@ public:
     [[nodiscard]] bool                               editorUiHidden() const noexcept;
     [[nodiscard]] bool                               followThirdPerson() const noexcept;
     [[nodiscard]] bool                               allowFreeCamThirdPerson() const noexcept;
+    [[nodiscard]] bool                               followingRecordedPlayer() const noexcept;
     [[nodiscard]] float previewPartialTick() const noexcept;
     [[nodiscard]] core::replay::LiveRenderClockState liveRenderClock() const noexcept;
     // Owner thread only: third-person samples may query terrain. Pass the subject and mode already presented.

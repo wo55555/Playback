@@ -584,6 +584,7 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         core::replay::PreviewFrameInputs                    inputs;
         core::replay::EntityPoseSampler                     entityPoseSampler;
         state::EditorContext const*                         editor = nullptr;
+        state::EditorContext const*                         followEditor = nullptr;
         std::optional<int64_t>                              subjectId;
         bool                                                thirdPerson = false;
         bool                                                preview      = false;
@@ -604,10 +605,13 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
                 inputs.source.generation = c.generation;
                 inputs.source.sessionId  = c.session.guard.sessionId;
                 inputs.source.following  = c.presentation.observer.followActive;
-                if (inputs.source.following && camera.pose) {
-                    editor      = c.editorContext;
-                    subjectId   = c.presentation.observer.subjectActorId;
-                    thirdPerson = camera.thirdPerson;
+                if (inputs.source.following) {
+                    followEditor = c.editorContext;
+                    if (camera.pose) {
+                        editor      = c.editorContext;
+                        subjectId   = c.presentation.observer.subjectActorId;
+                        thirdPerson = camera.thirdPerson;
+                    }
                 }
                 inputs.source.freeView = flags.previewFreeView;
                 inputs.overridePartial = c.presentation.environment.partialTickOverride;
@@ -618,9 +622,13 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
         }
         keyframe::CameraTimelineRenderContextHandle context;
         core::replay::PreviewFrameSamples           samples;
+        bool const exportActive       = existing && existing->source == keyframe::CameraTimelineSource::Export;
+        bool const previewRenderReady = mCameraRenderEnabled.load(std::memory_order_acquire)
+                                     && mReplayWorldJoined.load(std::memory_order_acquire);
         if (!preview) {
             previewState        = {};
             samples.worldPaused = inputs.simPaused || inputs.levelPaused;
+            if (!exportActive) keyframe::setPreviewCameraApplied(false);
             if (float const alpha = presentationHooks.partialTick.load(); active && alpha >= 0) partialTick = alpha;
         } else {
             inputs.source.poseGeneration = poseGen;
@@ -628,8 +636,9 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             inputs.source.hasTimeline    = keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
             samples                      = core::replay::resolvePreviewFrame(previewState, inputs, nativePartial);
             partialTick                  = samples.worldPartial;
-            if (!existing && mCameraRenderEnabled.load(std::memory_order_acquire)
-                && mReplayWorldJoined.load(std::memory_order_acquire)) {
+            if (!previewRenderReady) {
+                keyframe::setPreviewCameraApplied(false);
+            } else if (!existing) {
                 context = previewFrame(samples, editor, subjectId, thirdPerson);
             }
         }
@@ -661,7 +670,17 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             if (captureProjection) enqueueCurrentCameraProjection();
         };
         // A follow sample lives only for this render. Keep the committed override and pause park intact.
-        if (!existing) keyframe::setPreviewCameraApplied(context && !samples.followTime);
+        // Timeline follow preserves the preview flag across render frames; manual follow and free-cam clear it.
+        if (!existing && preview && previewRenderReady) {
+            bool const manualFollow =
+                inputs.source.following
+                && (samples.followTime && context && context->sample
+                        ? context->sample->cameraId.empty()
+                        : followEditor && followEditor->followingRecordedPlayer());
+            if (!inputs.source.following || manualFollow) {
+                keyframe::setPreviewCameraApplied(context && !samples.followTime);
+            }
+        }
         if (context) {
             auto const& pose = context->sample->state;
             if (!samples.followTime && mCameraOverrideActive.load(std::memory_order_acquire)) {

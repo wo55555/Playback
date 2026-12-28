@@ -151,11 +151,7 @@ void EditorRuntimeHost::publish() {
         auto const session = mHost.clientSession().sessionState();
         bool const nonHudScreen = session.inWorld && !model.browser.visible && !recordDialogVisible && session.screenOpen
                                && !session.screenName.empty() && session.screenName != "hud_screen";
-        bool const poppableScreen = nonHudScreen && core::replay::isReplayPoppableScreen(session.screenName);
-        bool const screenPreview =
-            session.replayPreview
-            || (poppableScreen && mReplayer.hasJoinedReplayWorld() && mReplayer.presentation().visibility.screenPreview);
-        nativeMenuOpen   = nonHudScreen && !(screenPreview && poppableScreen);
+        nativeMenuOpen   = nonHudScreen;
         nonSpectatorMode = model.editorVisible && playback::core::replay::isNonSpectatorSession(session);
     }
     auto const frame = core::ui::evaluateOverlayFramePolicy({

@@ -129,7 +129,9 @@ uint64_t ReplayCameraController::previewSeekFinishCount() noexcept {
 }
 
 void ReplayCameraController::parkPlayingPreviewOnPause() noexcept {
-    if (!mFullscreenNativeControl || !wantsPreviewTimelineSample() || !mPreviewTimelineApplied || mWasPaused) return;
+    if (!mHasAppliedPose || !mFullscreenNativeControl || !wantsPreviewTimelineSample() || !mPreviewTimelineApplied
+        || mWasPaused)
+        return;
     // Fall back to the last evaluated shot when no rendered sample is available.
     parkPlayingPreviewAt(mLastAppliedPose);
 }

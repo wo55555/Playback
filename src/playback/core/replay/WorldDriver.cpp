@@ -338,6 +338,15 @@ void WorldDriver::cancelTerrain() {
     for (auto const& [key, lease] : pins) report(mHost.terrain().releaseColumn(lease));
 }
 
+void WorldDriver::cancelTerrainForSnapshot() {
+    ++mTerrainGeneration;
+    auto pins = std::exchange(mPins, {});
+    mStreamer.bindNativeTerrain(nullptr, {});
+    mChunks.cancelPendingForSnapshot();
+    mSnapshotTerrain.clear();
+    for (auto const& [key, lease] : pins) report(mHost.terrain().releaseColumn(lease));
+}
+
 bool WorldDriver::enqueueTerrain(std::vector<ChunkPacket> packets) {
     auto guard = activeGuard();
     if (guard == game::WorldGuard{} || (mTerrainGuard != game::WorldGuard{} && mTerrainGuard != guard)) return false;
@@ -679,8 +688,10 @@ void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& 
     mSeekDrainActive            = true;
     mInSnapshot                 = true;
     mSnapshotLocalPlayerApplied = false;
-    cancelTerrain();
-    mTerrainGuard = activeGuard();
+    auto const guard            = activeGuard();
+    if (guard != game::WorldGuard{} && mTerrainGuard == guard) cancelTerrainForSnapshot();
+    else cancelTerrain();
+    mTerrainGuard = guard;
     resetNativeFollowPresentation();
     invalidateEntityVisibility();
     resetAppliedBlockOverrides();

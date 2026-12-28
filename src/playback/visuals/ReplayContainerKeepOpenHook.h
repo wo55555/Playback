@@ -17,6 +17,7 @@ namespace containerKeepOpen {
 // Both queries require a successful live installation, even when overrides are currently disabled.
 [[nodiscard]] bool isInstalled() noexcept;
 [[nodiscard]] bool isAvailable() noexcept;
+[[nodiscard]] bool prepareForPreview() noexcept;
 } // namespace containerKeepOpen
 
 // Removes the hook; called when the mod unloads.

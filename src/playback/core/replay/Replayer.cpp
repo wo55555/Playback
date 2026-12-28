@@ -33,13 +33,6 @@ namespace playback::core::replay {
 
 namespace {
 
-constexpr uint32_t kMaxDegradedFollowRetries = 3;
-
-constexpr std::chrono::seconds degradedFollowRetryDelay(uint32_t retries) noexcept {
-    // 1s -> 2s -> 4s backoff for transient unpaused follow failures on the same binding.
-    return std::chrono::seconds{uint64_t{1} << retries};
-}
-
 void invalidatePreviewLocked(
     ObserverRenderSnapshot&                     render,
     std::optional<keyframe::CameraRenderState>& pendingPark
@@ -606,9 +599,7 @@ void Replayer::enterLiveSession() {
             mPreviewPlayheadTick     = 0;
             mLastNotifiedPaused      = mClock.isPaused();
             mNotifiedTimeScale       = 1.0f;
-            mDegradedFollowKey.reset();
-            mDegradedFollowRetryAt   = {};
-            mDegradedFollowRetries   = 0;
+            mDegradedFollowRetry.reset();
             mFullscreenNativeControl = false;
             mCamera.reset();
             mUserCameraTakeoverPending.store(false);
@@ -809,9 +800,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         mActiveSeekTarget             = -1;
         mLastNotifiedPaused           = mClock.isPaused();
         mNotifiedTimeScale            = 1.0f;
-        mDegradedFollowKey.reset();
-        mDegradedFollowRetryAt        = {};
-        mDegradedFollowRetries        = 0;
+        mDegradedFollowRetry.reset();
         mClientTickSeekWindowEntered  = false;
         mClientTickBulkCatchUpActive  = false;
         mClientTickWorldReadyNotified = false;
@@ -1053,7 +1042,8 @@ bool Replayer::checkWorldLifecycleOwned(ReplayWorldState const& ws) {
         {
             std::lock_guard lock(mMutex);
             if (ws.failed) {
-                mObserverRenderSnapshot   = {};
+                mObserverRenderSnapshot       = {};
+                mObserverRenderPoseGeneration = 0;
                 bool const alreadyHandled = mWorldFailureHandled;
                 if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
                     cancelExportSeek = !alreadyHandled;
@@ -1204,6 +1194,7 @@ void Replayer::evaluateCameraPresentationOwned() {
         {
             std::lock_guard lock(mMutex);
             mObserverRenderSnapshot                       = {};
+            mObserverRenderPoseGeneration                 = 0;
             mObserverRenderSnapshot.waitingForScreenClose = waiting;
             clear = mCamera
                         .evaluateFrame(
@@ -1253,6 +1244,7 @@ void Replayer::evaluateCameraPresentationOwned() {
             render.followingRecorder = choice.empty() || render.effectiveSubjectId == protocol::kRecordedPlayerUniqueId;
             if (entityTime) render.eyeAnchor = sampleEntityAnchorLocked(*entityTime, choice);
         };
+        uint64_t snapshotPoseGeneration = 0;
         exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         nonSpectator = !exportActive && sessionNonSpectator;
         if (exportActive) {
@@ -1267,6 +1259,7 @@ void Replayer::evaluateCameraPresentationOwned() {
         } else {
             if (isSeekPending()) return;
             auto const generation = keyframe::previewPoseGeneration();
+            snapshotPoseGeneration = generation;
             ReplayCameraController::PreSampledPreview preSampledPreview{};
             std::string                               previewSubject;
             auto                                      controlPose         = livePose;
@@ -1427,8 +1420,9 @@ void Replayer::evaluateCameraPresentationOwned() {
         render.followViewActive = !nonSpectator && effectiveMode != CameraMode::Interpolated;
         render.thirdPerson      = !nonSpectator
                                && playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
-        paused                  = mClock.isPaused();
-        mObserverRenderSnapshot = render;
+        paused                        = mClock.isPaused();
+        mObserverRenderSnapshot       = render;
+        mObserverRenderPoseGeneration = snapshotPoseGeneration;
     }
     publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
     // The offline sample owns the whole presentation. A client tick must not replace just its subject.
@@ -1468,15 +1462,9 @@ void Replayer::evaluateCameraPresentationOwned() {
         && beforeFollow.observer.subjectActorId == resolvedSubjectId
         && beforeFollow.observer.followingRecorder == render.followingRecorder) {
         std::lock_guard lock(mMutex);
-        if (mDegradedFollowKey == followKey) {
-            if (!paused && mDegradedFollowRetries < kMaxDegradedFollowRetries
-                && mDegradedFollowRetryAt != std::chrono::steady_clock::time_point{}
-                && now >= mDegradedFollowRetryAt) {
-                retryDue = true;
-            } else {
-                skipFollow = true;
-            }
-        }
+        auto const      decision = mDegradedFollowRetry.evaluate(followKey, now);
+        skipFollow               = decision.skip;
+        retryDue                 = decision.retryDue;
     }
     if (!skipFollow) {
         mDriver.syncNativeFollowPresentation(
@@ -1500,21 +1488,7 @@ void Replayer::evaluateCameraPresentationOwned() {
                         resolvedSubjectId, roster ? roster->isKnownPlayer(*resolvedSubjectId) : false
                     ))));
         std::lock_guard lock(mMutex);
-        if (!degraded) {
-            mDegradedFollowKey.reset();
-            mDegradedFollowRetryAt = {};
-            mDegradedFollowRetries = 0;
-        } else if (mDegradedFollowKey != followKey) {
-            mDegradedFollowKey     = followKey;
-            mDegradedFollowRetries = 0;
-            mDegradedFollowRetryAt =
-                paused ? std::chrono::steady_clock::time_point{} : now + degradedFollowRetryDelay(0);
-        } else if (!paused && retryDue) {
-            ++mDegradedFollowRetries;
-            mDegradedFollowRetryAt = mDegradedFollowRetries < kMaxDegradedFollowRetries
-                                       ? now + degradedFollowRetryDelay(mDegradedFollowRetries)
-                                       : std::chrono::steady_clock::time_point{};
-        }
+        mDegradedFollowRetry.recordOutcome(followKey, degraded, retryDue, now);
     }
     if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
     // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
@@ -1669,15 +1643,26 @@ bool Replayer::isPaused() const {
 
 std::optional<keyframe::CameraRenderState> Replayer::parkPausedPreviewLocked() {
     if (isSeekPending() || mExport.phase() != ReplayExportTimelinePhase::Inactive || !mFullscreenNativeControl
-        || !mCamera.wantsPreviewTimelineSample() || !keyframe::wasPreviewCameraApplied()) return {};
-    auto displayed = keyframe::takeLastPreviewPose();
-    if (!displayed) displayed = mObserverRenderSnapshot.evaluatedCamera;
+        || !mCamera.wantsPreviewTimelineSample()) return {};
+    auto const poseGenBefore = keyframe::previewPoseGeneration();
+    bool const applied       = keyframe::wasPreviewCameraApplied();
+    bool const hasTimeline   = keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    bool const freshBefore   = mObserverRenderPoseGeneration != 0 && mObserverRenderPoseGeneration == poseGenBefore;
+    bool const fallback      = !applied && mCamera.timelinePreviewActive() && freshBefore && hasTimeline
+                            && mObserverRenderSnapshot.evaluatedCamera.has_value();
+    if (!applied && !fallback) return {};
+    auto       displayed    = keyframe::takeLastPreviewPose();
+    auto const poseGenAfter = keyframe::previewPoseGeneration();
+    if (poseGenAfter != poseGenBefore) return {};
+    bool const hasFreshTimeline = keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    if (!displayed && freshBefore && hasFreshTimeline) displayed = mObserverRenderSnapshot.evaluatedCamera;
     if (displayed) {
         mCamera.parkPlayingPreviewAt(*displayed);
         mPendingObserverPark                    = displayed;
         mObserverRenderSnapshot.evaluatedCamera = displayed;
         mObserverRenderSnapshot.parkPending     = true;
-    } else {
+        mObserverRenderPoseGeneration           = poseGenAfter;
+    } else if (applied && freshBefore && hasFreshTimeline) {
         mCamera.parkPlayingPreviewOnPause();
     }
     return displayed;
@@ -2536,15 +2521,14 @@ void Replayer::clearSessionStateLocked() noexcept {
     mActivePauseOnLanding         = true;
     mLastNotifiedPaused           = mClock.isPaused();
     mNotifiedTimeScale            = 1.0f;
-    mDegradedFollowKey.reset();
-    mDegradedFollowRetryAt        = {};
-    mDegradedFollowRetries        = 0;
+    mDegradedFollowRetry.reset();
     mClientTickSeekWindowEntered  = false;
     mClientTickBulkCatchUpActive  = false;
     mClientTickWorldReadyNotified = false;
     mPreviewPlayheadTickAtomic.store(0, std::memory_order_release);
-    mFullscreenNativeControl = false;
-    mObserverRenderSnapshot  = {};
+    mFullscreenNativeControl      = false;
+    mObserverRenderSnapshot       = {};
+    mObserverRenderPoseGeneration = 0;
     mPendingObserverPark.reset();
     mCamera.reset();
     mUserCameraTakeoverPending.store(false);

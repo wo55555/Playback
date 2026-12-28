@@ -245,16 +245,6 @@ struct InventoryView {
             return current() == target;
         });
     }
-    bool driveMode(Anchors const& a, int target) const {
-        if (mode == target) return true;
-        if (!setMode) return false;
-        setMode(player, target);
-        auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
-        if (getMode(player) == target && readField<int>(supplies, a.playerInventorySelectedOff) == selected)
-            return true;
-        setMode(player, mode);
-        return false;
-    }
 };
 
 std::optional<int> subjectMode(void* subject, Anchors const& a, bool recorder, bool hideHotbar) {
@@ -1166,6 +1156,44 @@ struct SavedHud {
     }
 };
 
+struct GameTypeComponentSnapshot {
+    platform::android::ProbeResult probe{};
+    int32_t*                       component{};
+    int32_t                        value{};
+
+    [[nodiscard]] bool valid() const noexcept {
+        return probe.stage == platform::android::ProbeStage::ok && component != nullptr;
+    }
+    [[nodiscard]] bool sameEntity(GameTypeComponentSnapshot const& other) const noexcept {
+        return isSaneAddr(probe.registry) && probe.registry == other.probe.registry
+            && probe.entityId == other.probe.entityId;
+    }
+};
+
+// ActorGameTypeComponent holds a single int32_t game type at offset 0 (verified on Android 1.26.66.1
+// gameTypeComponentRead 0x101c39b0: hash 0x88d3eddf, `ldr w0, [group, index, lsl #2]`).
+GameTypeComponentSnapshot gameTypeComponent(void* actor) {
+    GameTypeComponentSnapshot result{};
+    if (!isSanePtr(actor)) return result;
+    auto reader = [&](uintptr_t address, size_t size, void* out) {
+        if (!readComponentMemory(address, size, out)) return false;
+        if (out == &result.value && mc::stripTag(address) % alignof(int32_t) == 0)
+            result.component = reinterpret_cast<int32_t*>(address);
+        return true;
+    };
+    result.probe = platform::android::probeEntityComponentBytes(
+        reader,
+        mc::stripTag(reinterpret_cast<uintptr_t>(actor)),
+        kActorGameTypeComponentId,
+        sizeof(int32_t),
+        0,
+        &result.value,
+        sizeof(result.value)
+    );
+    if (!result.valid()) result.component = nullptr;
+    return result;
+}
+
 // Game-thread only. Remember identities for comparison; re-resolve every native receiver before use.
 struct NativeBaseline {
     core::replay::ObserverModeLease    modeLease{};
@@ -1216,7 +1244,11 @@ struct NativeBaseline {
     }
     bool restoreHand(InventoryView& local, Anchors const& a) {
         if (handMode) {
-            if (!local.driveMode(a, *handMode) || !local.resolve(player, a)) return false;
+            auto current = gameTypeComponent(local.player);
+            if (!current.valid()) return false;
+            writeField(current.component, 0, static_cast<int32_t>(*handMode));
+            auto const verify = gameTypeComponent(local.player);
+            if (!verify.valid() || verify.value != *handMode) return false;
             handMode.reset();
         }
         if (!handItem) return true;
@@ -1241,7 +1273,7 @@ struct NativeBaseline {
             if (!hud && step != HudStep::Skin) continue;
             switch (step) {
             case HudStep::Mode:
-                if (!local.driveMode(a, hud->mode)) return "mode: restore";
+                // Keep the local player in Spectator; HUD mode is driven via drivenHudGameType.
                 break;
             case HudStep::Air:
                 if (!hud->airMirror.restore(c, local.player, hud->localId)) return "inventory: air restore";
@@ -1475,8 +1507,8 @@ struct ScopedHandPass {
     std::optional<McTagOwner>        savedTag;
     std::optional<McTagOwner> offhand;
     core::replay::ObserverOwnerIdentity owner{};
-    bool hadHud{};
     bool changedMode{};
+    GameTypeComponentSnapshot savedGameType{};
     std::optional<ActorRotationData> rotation;
     std::optional<Vec3Data> velocity;
     UseSnapshot originalUse{};
@@ -1814,17 +1846,18 @@ struct ScopedHandPass {
         baseline.discardReplacedPlayer(local.player, observer);
         if (baseline.modeLease.discardIfOwnerChanged(current)) baseline.clearPlayer();
         if (auto error = baseline.handRestoreError()) return error;
-        hadHud = baseline.modeLease.hudActive();
         owner = current;
         baseline.modeLease.beginHand(owner, local.mode);
-        if (!local.driveMode(a, mode)) {
-            // A rejected change may also have failed to roll back. Retry it through the same cleanup path.
-            auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
-            changedMode  = local.setMode && getMode(local.player) != local.mode;
+        auto gameType = gameTypeComponent(local.player);
+        if (!gameType.valid()) {
             saved.reset();
-            return "hand: mode";
+            return "hand: game type component";
         }
-        changedMode = local.mode != mode;
+        savedGameType = gameType;
+        if (gameType.value != mode) {
+            writeField(gameType.component, 0, static_cast<int32_t>(mode));
+            changedMode = true;
+        }
         if (carried && saved) local.setCarried(local.player, carried);
         auto const& hud = baseline.hud;
         if (local.setOffhand && !(hud && hud->offhand)) {
@@ -1919,13 +1952,6 @@ struct ScopedHandPass {
             setFlag(flagContext, hiddenFlag, hiddenWhenInvisible);
             setFlag(flagContext, invisibleFlag, invisible);
         }
-        // HUD restoration can re-enter during a hand pass. Never reinstall its outgoing mode.
-        auto restoreMode = local.mode;
-        if (hadHud && !baseline.modeLease.hudActive()) {
-            restoreMode = baseline.modeLease.logicalBaseline(owner).value_or(local.mode);
-        } else if (!hadHud && baseline.modeLease.hudActive() && baseline.hud) {
-            restoreMode = baseline.hud->airMirror.drivenMode;
-        }
         auto const live = localPlayer(context, anchors);
         auto const liveId = live ? actorRuntimeId(live) : 0;
         if (mc::stripTag(live) != owner.playerToken || liveId != owner.localRuntimeId) {
@@ -1933,7 +1959,7 @@ struct ScopedHandPass {
             if (baseline.modeLease.owner().matches(owner)) {
                 // An unavailable receiver is not evidence of replacement. Retry when it returns.
                 baseline.player = local.player;
-                baseline.handMode = restoreMode;
+                if (changedMode && !baseline.handMode) baseline.handMode = savedGameType.value;
                 if (saved && savedTag) {
                     baseline.handSlot = local.selected;
                     baseline.handItem = std::move(savedTag);
@@ -1981,11 +2007,19 @@ struct ScopedHandPass {
             }
         }
         if (changedMode) {
-            local.setMode(local.player, restoreMode);
-            if (reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(local.player)
-                != restoreMode) {
+            // Re-acquire in case native rendering or setters relocated the component storage.
+            auto const restore = savedGameType;
+            auto       current = gameTypeComponent(local.player);
+            if (current.valid() && restore.sameEntity(current)) {
+                writeField(current.component, 0, restore.value);
+                auto const verify = gameTypeComponent(local.player);
+                if (!verify.valid() || verify.value != restore.value) {
+                    baseline.player = local.player;
+                    if (!baseline.handMode) baseline.handMode = restore.value;
+                }
+            } else {
                 baseline.player = local.player;
-                if (!baseline.handMode) baseline.handMode = restoreMode;
+                if (!baseline.handMode) baseline.handMode = restore.value;
             }
         }
         if (offhand) applyOffhand(local, anchors, *offhand);
@@ -2422,8 +2456,8 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         if (!o.mirrorHud && step != HudStep::Skin) continue;
         switch (step) {
         case HudStep::Mode:
-            // Verify the original selection before any slot writes.
-            if (!local.driveMode(a, saved.hud->airMirror.drivenMode)) return "mode: Player setter rejected change";
+            // Keep the local player in Spectator; flipping Player::setPlayerGameType toggles
+            // HasCollision and rebuilds LevelCuller (blank frames + chunk rebuild).
             break;
         case HudStep::Skin:
             if (skin) saved.skin = std::move(skin);

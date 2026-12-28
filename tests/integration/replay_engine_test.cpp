@@ -411,10 +411,11 @@ TEST(ReplayerTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
         if (move.actorUniqueId == 5001) positions.push_back(move.x);
     ASSERT_EQ(positions.size(), 41u);
     for (std::size_t i = 0; i < positions.size(); ++i) EXPECT_FLOAT_EQ(positions[i], 72.0f + static_cast<float>(i));
-    auto const snapshots = fake::actions(world.ctx).levelChunks.size();
+    // Both chunks carry the identical column (0, 0), so snapshot reuse skips redundant re-injection.
+    EXPECT_TRUE(fake::actions(world.ctx).levelChunks.empty());
     world.seek(1);
     EXPECT_EQ(replay.currentChunkIndex(), 0);
-    EXPECT_GT(fake::actions(world.ctx).levelChunks.size(), snapshots);
+    EXPECT_TRUE(fake::actions(world.ctx).levelChunks.empty());
 
     replay.requestStop();
 }

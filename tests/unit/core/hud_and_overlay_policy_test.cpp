@@ -2,6 +2,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -710,17 +711,16 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
 
 TEST(HudAndOverlayPolicyTest, ReplayWorldPauseScreenWithBrowserVisibleDoesNotYieldNativeMenu) {
     // Call sites (EditorRuntimeHost, ImGuiRenderer, AndroidHudOverlay) derive nativeMenuOpen
-    // as nonHudScreen && !browserVisible && !recordDialogVisible && !replayScreenPreview.
-    auto const deriveNativeMenuOpen = [](bool nonHudScreen, bool browserVisible, bool recordDialogVisible,
-                                         bool replayScreenPreview) noexcept {
-        return nonHudScreen && !browserVisible && !recordDialogVisible && !replayScreenPreview;
+    // as nonHudScreen && !browserVisible && !recordDialogVisible without exempting replay screen previews.
+    auto const deriveNativeMenuOpen = [](bool nonHudScreen, bool browserVisible, bool recordDialogVisible) noexcept {
+        return nonHudScreen && !browserVisible && !recordDialogVisible;
     };
 
     // pause_screen in a replay world with browserVisible == true must not trigger nativeMenuYield.
     OverlayFrameInputs withBrowser{};
     withBrowser.allowUi        = true;
     withBrowser.browserVisible = true;
-    withBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withBrowser.browserVisible, false, false);
+    withBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withBrowser.browserVisible, false);
     auto const browserDecision = evaluateOverlayFramePolicy(withBrowser);
     EXPECT_FALSE(browserDecision.nativeMenuYield);
     EXPECT_TRUE(browserDecision.browserOpen);
@@ -731,11 +731,26 @@ TEST(HudAndOverlayPolicyTest, ReplayWorldPauseScreenWithBrowserVisibleDoesNotYie
     OverlayFrameInputs withoutBrowser{};
     withoutBrowser.allowUi        = true;
     withoutBrowser.browserVisible = false;
-    withoutBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withoutBrowser.browserVisible, false, false);
+    withoutBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withoutBrowser.browserVisible, false);
     auto const pausedDecision     = evaluateOverlayFramePolicy(withoutBrowser);
     EXPECT_TRUE(pausedDecision.nativeMenuYield);
     EXPECT_FALSE(pausedDecision.browserOpen);
     EXPECT_FALSE(pausedDecision.uiActive);
+
+    // A poppable container screen (e.g. small_chest_screen) during screenPreview must still yield the editor UI.
+    bool const screenPreview  = true;
+    bool const poppableScreen = core::replay::isReplayPoppableScreen("small_chest_screen");
+    EXPECT_TRUE(screenPreview);
+    EXPECT_TRUE(poppableScreen);
+    OverlayFrameInputs containerPreview{};
+    containerPreview.allowUi        = true;
+    containerPreview.editorVisible  = true;
+    containerPreview.browserVisible = false;
+    containerPreview.nativeMenuOpen = deriveNativeMenuOpen(true, containerPreview.browserVisible, false);
+    auto const containerDecision    = evaluateOverlayFramePolicy(containerPreview);
+    EXPECT_TRUE(containerDecision.nativeMenuYield);
+    EXPECT_FALSE(containerDecision.editorOpen);
+    EXPECT_FALSE(containerDecision.uiActive);
 }
 
 TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurface) {

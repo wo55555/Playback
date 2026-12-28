@@ -1049,10 +1049,8 @@ void updateReplayMouseOwnership(ClientInstance& client) {
             gLastInWorldNoMenu    = true;
             gCachedClientMenuOpen = false;
         } else if (gLastInWorldNoMenu) {
-            gLastInWorldNoMenu       = false;
-            bool const replayPreview = game::client::sessionState(game::activeContext()).replayPreview;
-            gCachedClientMenuOpen =
-                !(replayPreview && core::replay::isReplayPoppableScreen(client.getTopScreenName()));
+            gLastInWorldNoMenu    = false;
+            gCachedClientMenuOpen = true;
         }
         clientMenuOpen = gCachedClientMenuOpen;
     } else {

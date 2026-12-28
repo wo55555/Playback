@@ -1,4 +1,4 @@
-﻿#include "EditorContext.h"
+#include "EditorContext.h"
 
 #include "playback/core/replay/Replayer.h"
 
@@ -44,6 +44,10 @@ bool EditorContext::followThirdPerson() const noexcept {
 
 bool EditorContext::allowFreeCamThirdPerson() const noexcept {
     return (mPreviewFlags.load(std::memory_order_acquire) & AllowFreeCamThirdPerson) != 0;
+}
+
+bool EditorContext::followingRecordedPlayer() const noexcept {
+    return mReplayer.isFollowingRecordedPlayer();
 }
 
 void EditorContext::publishPreviewFlagsLocked() noexcept {

@@ -57,6 +57,23 @@ bool sameCameraPose(std::optional<game::CameraPose> const& current, game::Camera
         && current->pitch == target.pitch && current->roll == target.roll && current->fov == target.fov;
 }
 
+// Matches SharedTypes::Legacy::ContainerType values that require a block entity at open position.
+bool containerTypeNeedsBlockEntity(int containerType) noexcept {
+    switch (containerType) {
+    case 0:  // Container
+    case 2:  // Furnace
+    case 4:  // BrewingStand
+    case 6:  // Dispenser
+    case 7:  // Dropper
+    case 8:  // Hopper
+    case 27: // BlastFurnace
+    case 28: // Smoker
+        return true;
+    default:
+        return false;
+    }
+}
+
 void notePreviewSkip(
     ReplayScreenPreviewState& state,
     game::ISystemCap&         system,
@@ -512,6 +529,7 @@ void WorldDriver::setFollowingRecorder(bool following, bool firstPerson) {
         if (auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick)) openScreenPreview(*wanted);
     } else {
         if (mScreenPreviewState.active()) closeScreenPreview();
+        else if (mPresentation.visibility.screenPreview) setScreenPreview(false);
         mScreenPreviewState.resetTriedOpenTick();
     }
 }
@@ -549,6 +567,10 @@ void WorldDriver::trackScreenPacket(uint16_t packetId, std::string_view payload)
     auto const header = screenHeader(packetId, payload);
     if (!header) {
         notePreviewSkip(mScreenPreviewState, mHost.system(), packetId, mCurrentTick, "skip:invalidHeader");
+        return;
+    }
+    if (packetId == protocol::PacketIds::ContainerOpen && header->containerType == -1) {
+        // The player inventory screen is not previewed and must not enter mRecordedScreens or close active ones.
         return;
     }
     auto const tracked = mScreenPreviewState.recordOpen(packetId, header->containerId, mCurrentTick, payload, seeking);
@@ -601,20 +623,24 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
                 return actor.uniqueId == preview.entityRaw;
             }))
             return skip("skip:entityMissing");
-    } else if (screen.packetId == protocol::PacketIds::ContainerOpen) {
+    } else if (screen.packetId == protocol::PacketIds::ContainerOpen
+               && containerTypeNeedsBlockEntity(header->containerType)) {
         auto const present = mHost.terrain().hasBlockEntity(guard, header->blockX, header->blockY, header->blockZ);
         if (present == false) return skip("skip:blockEntityMissing");
     }
-    auto const ticket = mStreamer.injectGamePacket(screen.packetId, screen.payload);
-    if (!ticket) return skip("skip:injectFailed");
-    mStreamer.pumpOnGameThread(guard);
-    if (!mStreamer.isPacketTicketCompleted(*ticket)) return skip("skip:deliveryIncomplete");
-    mScreenPreviewState.setActive(preview);
     setScreenPreview(true);
-    if (!mPresentation.visibility.screenPreview) {
-        closeScreenPreview();
-        skip("skip:presentationFailed", true);
+    if (!mPresentation.visibility.screenPreview) return skip("skip:presentationFailed");
+    auto const ticket = mStreamer.injectGamePacket(screen.packetId, screen.payload);
+    if (!ticket) {
+        setScreenPreview(false);
+        return skip("skip:injectFailed");
     }
+    mStreamer.pumpOnGameThread(guard);
+    if (!mStreamer.isPacketTicketCompleted(*ticket)) {
+        closeScreenPreview();
+        return skip("skip:deliveryIncomplete");
+    }
+    mScreenPreviewState.setActive(preview);
 }
 
 bool WorldDriver::closeScreenPreview() {
@@ -662,6 +688,10 @@ bool WorldDriver::closeScreenPreview() {
 
 void WorldDriver::tickScreenPreview() {
     if (!mScreenPreviewState.active()) {
+        if (mPresentation.visibility.screenPreview) {
+            setScreenPreview(false);
+            if (mPresentation.visibility.screenPreview) return;
+        }
         if (!canOpenScreenPreview()) return;
         auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
         if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted);

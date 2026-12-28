@@ -126,6 +126,7 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.observerSkinHud    = leaf(live, "view.mirror");
     auto* levelRenderer  = live ? clientInstance()->getLevelRenderer() : nullptr;
     a.particleAging      = leaf(levelRenderer && levelRenderer->mParticleSystemEngine.get(), "view.particleAging");
+    (void)visuals::containerKeepOpen::prepareForPreview();
     a.screenPreview      = leaf(visuals::containerKeepOpen::isAvailable(), "view.screenPreview");
     a.seekFreeze         = leaf(editor::graphics::isSeekFreezeHooked(), "view.seekFreeze");
     a.resourcePacks      = leaf(s.clientAvailable, "system.mountResourcePacks");

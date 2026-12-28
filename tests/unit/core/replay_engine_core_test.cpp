@@ -5622,6 +5622,353 @@ TEST(ChunkInjectionQueueTest, SubChunkFailedCancelsImmediately) {
     EXPECT_TRUE(queue.isSettled());
 }
 
+TEST(ChunkInjectionQueueTest, SnapshotReusesUnchangedColumnsAndFinishesCleanly) {
+    auto makeSnapshot = []() {
+        auto const col0 = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+        auto const col1 = protocol::encodePersistentChunkPackets(makeTerrainColumn(1));
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0.levelChunkPayload},
+            {PacketIds::FullChunkData, col1.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1.subChunkPayload},
+        };
+    };
+
+    int                dispatched = 0;
+    int                applied    = 0;
+    int                notified   = 0;
+    int                marked     = 0;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t, int32_t, int8_t) {
+        ++notified;
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++marked;
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, makeSnapshot(), true));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dispatched, 2);
+    EXPECT_EQ(applied, 2);
+    EXPECT_EQ(notified, 2);
+    EXPECT_EQ(marked, 2);
+
+    dispatched = applied = notified = marked = 0;
+    ASSERT_TRUE(queue.enqueue(0, makeSnapshot(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_FALSE(queue.holdsReplay());
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::Idle);
+    EXPECT_EQ(dispatched, 0);
+    EXPECT_EQ(applied, 0);
+    EXPECT_EQ(notified, 0);
+    EXPECT_EQ(marked, 0);
+}
+
+TEST(ChunkInjectionQueueTest, SnapshotReinjectsChangedAndRemovedColumnsWithoutTouchingUnchanged) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto const col1Spec = makeTerrainColumn(1);
+    auto       col1Mod  = col1Spec;
+    col1Mod.subChunks[0].serializedSubChunk = "changed";
+
+    auto const col0Enc    = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col1Enc    = protocol::encodePersistentChunkPackets(col1Spec);
+    auto const col1ModEnc = protocol::encodePersistentChunkPackets(col1Mod);
+
+    std::vector<int32_t> notifiedCols;
+    std::vector<int32_t> dirtyCols;
+    int                  dispatched = 0;
+    int                  applied    = 0;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t x, int32_t, int8_t) {
+        notifiedCols.push_back(x);
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+    dispatched = applied = 0;
+    notifiedCols.clear();
+    dirtyCols.clear();
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1ModEnc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1ModEnc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dispatched, 1);
+    EXPECT_EQ(applied, 1);
+    EXPECT_EQ(notifiedCols, (std::vector<int32_t>{1}));
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+    // Removing column 1 keeps unchanged column 0 intact and drops column 1 cache.
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_FALSE(queue.holdsReplay());
+    EXPECT_TRUE(queue.canReload(0, 0, -7, 0));
+    EXPECT_FALSE(queue.canReload(0, 1, -7, 0));
+}
+
+TEST(ChunkInjectionQueueTest, CancelInvalidateAndDimensionSwitchClearSnapshotReuse) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto       col0Dim1 = col0Spec;
+    col0Dim1.dimensionId = 1;
+    auto       col0Mut   = col0Spec;
+    col0Mut.subChunks[0].serializedSubChunk = "streamed";
+
+    auto const col0Enc     = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col0Dim1Enc = protocol::encodePersistentChunkPackets(col0Dim1);
+    auto const col0MutEnc  = protocol::encodePersistentChunkPackets(col0Mut);
+
+    auto makeCol0Batch = [&](protocol::EncodedPersistentChunkPackets const& enc) {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, enc.subChunkPayload},
+        };
+    };
+
+    bool               returnBusy = false;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view) {
+        return returnBusy ? SubChunkApplyResult::Busy : SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+
+    // cancel() invalidates reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        queue.cancel();
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // resetWorldState() invalidates reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        queue.resetWorldState();
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // invalidateReceipt() disqualifies column from reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        EXPECT_TRUE(queue.invalidateReceipt(0, 0, -7, 0));
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Dimension switch clears reuse cache.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(1, makeCol0Batch(col0Dim1Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Streaming non-snapshot update disqualifies mutated column from reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, {{PacketIds::SubChunkPacket, col0MutEnc.subChunkPayload}}, false));
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Partial/incomplete column is never reused.
+    {
+        ChunkInjectionQueue queue;
+        returnBusy = true;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::HoldsReplay);
+        returnBusy = false;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, CancelPendingForSnapshotPreservesOnlySettledColumns) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto const col1Spec = makeTerrainColumn(1);
+    auto       col0Dim1 = col0Spec;
+    col0Dim1.dimensionId = 1;
+
+    auto const col0Enc     = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col1Enc     = protocol::encodePersistentChunkPackets(col1Spec);
+    auto const col0Dim1Enc = protocol::encodePersistentChunkPackets(col0Dim1);
+
+    auto makeTwoColSnapshot = [&]() {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+        };
+    };
+    auto makeCol0Batch = [](auto const& enc) {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, enc.subChunkPayload},
+        };
+    };
+
+    bool                 col1Ready  = false;
+    int                  dispatched = 0;
+    int                  applied    = 0;
+    std::vector<int32_t> notifiedCols;
+    std::vector<int32_t> dirtyCols;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady = [&](int32_t, int32_t x, int32_t) { return x == 0 || col1Ready; };
+    hooks.dispatchPacket = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t x, int32_t, int8_t) {
+        notifiedCols.push_back(x);
+        return true;
+    };
+    hooks.markChunkDirty = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+
+    // Settled col0 is preserved while partially applied col1 is cleared and re-injected.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::HoldsReplay);
+        EXPECT_EQ(dirtyCols, (std::vector<int32_t>{0}));
+
+        queue.cancelPendingForSnapshot();
+        EXPECT_EQ(queue.pendingPacketCount(), 0u);
+        EXPECT_EQ(queue.pendingColumnCount(), 0u);
+        EXPECT_FALSE(queue.holdsReplay());
+        EXPECT_TRUE(queue.isSettled());
+
+        dispatched = applied = 0;
+        notifiedCols.clear();
+        dirtyCols.clear();
+        col1Ready = true;
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::Idle);
+        EXPECT_EQ(dispatched, 0);
+        EXPECT_EQ(applied, 0);
+
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 2, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        EXPECT_EQ(dispatched, 1);
+        EXPECT_EQ(applied, 1);
+        EXPECT_EQ(notifiedCols, (std::vector<int32_t>{1}));
+        EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+        // Dimension switch after cancelPendingForSnapshot() still clears reuse cache.
+        queue.cancelPendingForSnapshot();
+        ASSERT_TRUE(queue.enqueue(1, makeCol0Batch(col0Dim1Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 3, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 4u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 4, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+        // Full cancel() still invalidates settled columns.
+        queue.cancel();
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 4u);
+    }
+
+    // Landing-only (not yet marked dirty) column is never reused after cancelPendingForSnapshot().
+    {
+        ChunkInjectionQueue queue;
+        col1Ready = true;
+        queue.setSeekBulkCatchUp(true);
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::Completed);
+        EXPECT_FALSE(queue.isSettled());
+
+        queue.cancelPendingForSnapshot();
+        EXPECT_TRUE(queue.isSettled());
+        queue.setSeekBulkCatchUp(false);
+
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+}
+
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
     namespace ActionNames = core::action::ActionNames;
     auto const                  native = protocol::encodePersistentChunkPackets(makeTerrainColumn(4));
@@ -7230,6 +7577,103 @@ TEST(ReplayerTest, SeekInvalidatesDisplayedPreviewBeforePauseCanParkIt) {
     EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     engine.requestStop();
+}
+
+TEST(ReplayerTest, PauseInTimelineFirstPersonStaysActiveWhenAppliedFlagCleared) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    driveTick(engine);
+    ASSERT_TRUE(engine.timelinePreviewActive());
+    ASSERT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    ASSERT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    ASSERT_TRUE(engine.observerRenderSnapshot().evaluatedCamera.has_value());
+
+    // Simulate a render hook dropping the preview-applied flag right before pausing.
+    (void)keyframe::takeLastPreviewPose();
+    keyframe::setPreviewCameraApplied(false);
+
+    ASSERT_TRUE(engine.setPaused(true));
+    EXPECT_TRUE(engine.observerRenderSnapshot().parkPending);
+    EXPECT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    EXPECT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    EXPECT_TRUE(engine.timelinePreviewActive());
+
+    engine.evaluateCameraPresentation();
+    EXPECT_TRUE(engine.timelinePreviewActive());
+    EXPECT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    EXPECT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
+    engine.requestStop();
+}
+
+TEST(ReplayerTest, PausedDegradedFollowRetriesWithBackoffAndLatches) {
+    DegradedFollowRetryState state;
+    DegradedFollowKey const  key{
+        .sessionId         = 1,
+        .dimensionId       = 0,
+        .bindingRevision   = 1,
+        .subjectId         = -1,
+        .runtimeId         = 42,
+        .followActive      = true,
+        .followingRecorder = true,
+        .thirdPerson       = false,
+        .paused            = true,
+        .seekFinishCount   = 0,
+    };
+    auto const t0 = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+
+    // Initial paused attempt runs immediately and schedules a 1s retry on failure.
+    auto const initial = state.evaluate(key, t0);
+    EXPECT_FALSE(initial.skip);
+    EXPECT_FALSE(initial.retryDue);
+    state.recordOutcome(key, true, initial.retryDue, t0);
+    EXPECT_EQ(state.retries, 0u);
+    EXPECT_EQ(state.retryAt, t0 + std::chrono::seconds{1});
+
+    // Retry delays follow 1s -> 2s -> 4s backoff while paused.
+    std::array<std::chrono::seconds, 3> const delays{
+        std::chrono::seconds{1}, std::chrono::seconds{2}, std::chrono::seconds{4}
+    };
+    auto expectedAt = t0;
+    for (size_t i = 0; i < delays.size(); ++i) {
+        expectedAt += delays[i];
+        auto const tooEarly = state.evaluate(key, expectedAt - std::chrono::milliseconds{1});
+        EXPECT_TRUE(tooEarly.skip);
+        EXPECT_FALSE(tooEarly.retryDue);
+
+        auto const due = state.evaluate(key, expectedAt);
+        EXPECT_FALSE(due.skip);
+        EXPECT_TRUE(due.retryDue);
+        state.recordOutcome(key, true, due.retryDue, expectedAt);
+        EXPECT_EQ(state.retries, static_cast<uint32_t>(i + 1));
+    }
+
+    // After 3 consecutive retries, the same paused key stays latched.
+    EXPECT_EQ(state.retryAt, std::chrono::steady_clock::time_point{});
+    auto const latched = state.evaluate(key, expectedAt + std::chrono::hours{1});
+    EXPECT_TRUE(latched.skip);
+    EXPECT_FALSE(latched.retryDue);
+
+    // Changing the key (or recovering) clears the latch.
+    auto nextKey = key;
+    ++nextKey.seekFinishCount;
+    auto const changed = state.evaluate(nextKey, expectedAt);
+    EXPECT_FALSE(changed.skip);
+    EXPECT_FALSE(changed.retryDue);
+    state.recordOutcome(nextKey, false, changed.retryDue, expectedAt);
+    EXPECT_FALSE(state.key.has_value());
+    EXPECT_EQ(state.retries, 0u);
 }
 
 TEST(ReplayerTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) {

@@ -45,7 +45,7 @@ struct HudFrame {
     NativeUiSnapshot native;
     game::WorldGuard guard{};
     bool inWorld{}, showPill{}, browserVisible{};
-    bool screenPreview{}, dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
+    bool dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
     bool suppressEditorDraw{};
     std::string banner;
 };
@@ -483,8 +483,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     HudFrame frame;
     frame.guard = session.guard;
     frame.inWorld = session.inWorld;
-    // Only the game thread reads the live presentation and recording dialog state.
-    frame.screenPreview = context.presentationGuard == session.guard && context.presentation.visibility.screenPreview;
+    // Only the game thread reads the live recording dialog state.
     frame.dialogVisible = binding->recordingVm.isDialogVisible();
     auto const snap = binding->editorContext.snapshot();
     frame.browserVisible = snap.browser.visible;
@@ -494,10 +493,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     auto&                  runtime   = AndroidGameRuntime::instance();
     std::string_view const topScreen = session.screenName;
     bool const nonHudGameScreen = replay && session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
-    bool const replayScreenPreview =
-        nonHudGameScreen && frame.screenPreview && core::replay::isReplayPoppableScreen(topScreen);
-    bool const nativeMenuOpen =
-        nonHudGameScreen && !snap.browser.visible && !replayScreenPreview && !frame.dialogVisible;
+    bool const nativeMenuOpen = nonHudGameScreen && !snap.browser.visible && !frame.dialogVisible;
     bool const pauseScreenOpen = replay && session.inWorld && topScreen == "pause_screen";
     bool pauseEdge = false;
     {
@@ -611,7 +607,7 @@ bool suppressOverlayForGameScreen() {
     std::lock_guard lock(hudMutex);
     if (published.guard.sessionId != sessionId) return true;
     if (published.dialogVisible || published.browserVisible) return false;
-    return !(published.screenPreview && (flags & AndroidGameRuntime::kTopScreenFlagReplayPoppable) != 0);
+    return true;
 }
 
 bool suppressEditorOverlayForPolicy() {

@@ -499,9 +499,12 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     bool                                                 paused,
     bool                                                 following,
     game::CameraPose const*                              park,
-    game::CameraPose const*                              unpausedRollPose = nullptr
+    game::CameraPose const*                              unpausedRollPose       = nullptr,
+    bool                                                 preservePreviewApplied = false
 ) noexcept {
-    auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
+    auto const clear = [preservePreviewApplied] {
+        if (!preservePreviewApplied) keyframe::setPreviewCameraApplied(false);
+    };
 
     if (paused && !following) {
         clear();
@@ -627,6 +630,7 @@ LL_TYPE_INSTANCE_HOOK(
     integration::setCompatReplayPartial(partialTick);
     if (samples.entityTime && following) (void)visuals::sampleReplaySubjectViewWeight(*samples.entityTime);
     auto pose = samples.entityTime ? platform::windows::mc::renderEntityPoses(*samples.entityTime) : nullptr;
+    bool manualFollow = false;
     if (following && view->camera.pose) {
         auto const sample =
             c.editorContext && samples.followTime
@@ -635,11 +639,17 @@ LL_TYPE_INSTANCE_HOOK(
         if (sample) {
             // Already an absolute camera pose, including orbit and collision for third person.
             gFollowCamera = sample->state;
-        } else if (!view->camera.thirdPerson) {
-            auto const& p = *view->camera.pose;
-            gFollowCamera =
-                keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+            manualFollow  = sample->cameraId.empty();
+        } else {
+            if (c.editorContext) manualFollow = c.editorContext->followingRecordedPlayer();
+            if (!view->camera.thirdPerson) {
+                auto const& p = *view->camera.pose;
+                gFollowCamera =
+                    keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+            }
         }
+    } else if (following && c.editorContext) {
+        manualFollow = c.editorContext->followingRecordedPlayer();
     }
     if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
     struct FollowCameraReset {
@@ -652,7 +662,8 @@ LL_TYPE_INSTANCE_HOOK(
         samples.cameraPaused,
         following,
         park,
-        unpausedRoll
+        unpausedRoll,
+        following && !manualFollow
     );
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);

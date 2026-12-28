@@ -140,6 +140,7 @@ public:
     [[nodiscard]] std::size_t pendingColumnCount() const noexcept { return mPending.size(); }
     bool flushLanding(int32_t dimensionId, ChunkDispatchHooks const& hooks);
     void cancel() noexcept;
+    void cancelPendingForSnapshot() noexcept;
     void resetWorldState() noexcept;
     void setSeekBulkCatchUp(bool active) noexcept { mBulk = active; }
 
@@ -154,19 +155,31 @@ private:
         ChunkPacket                   base;
         std::map<int8_t, ChunkPacket> sections;
     };
+    struct ColumnSignature {
+        uint64_t h1{};
+        uint64_t h2{};
+        uint64_t totalBytes{};
+        uint64_t packetCount{};
+        bool operator==(ColumnSignature const&) const = default;
+    };
     using Index = std::map<Column, CachedColumn>;
     static bool parse(int32_t dimensionId, Packet& packet, Index& index);
-    Index                     mIndex;
-    std::set<Column>          mReloadingBases;
-    std::deque<Packet>        mPackets;
-    Columns                   mPending;
-    Columns                   mReceipts;
-    std::set<Column>          mLanding;
-    std::map<Column, int64_t> mWaitingSince;
-    std::map<Column, int64_t> mSubChunkBusySince;
-    uint64_t                  mGeneration{};
-    bool                      mSnapshotPending{};
-    bool                      mBulk{};
+    static ColumnSignature computeColumnSignature(Column const& column, CachedColumn const& cached) noexcept;
+    void promoteAppliedColumns();
+    Index                             mIndex;
+    std::set<Column>                  mReloadingBases;
+    std::deque<Packet>                mPackets;
+    Columns                           mPending;
+    Columns                           mReceipts;
+    std::set<Column>                  mLanding;
+    std::map<Column, int64_t>         mWaitingSince;
+    std::map<Column, int64_t>         mSubChunkBusySince;
+    std::map<Column, ColumnSignature> mAppliedSignatures;
+    std::map<Column, ColumnSignature> mPendingSignatures;
+    std::optional<int32_t>            mActiveDimension;
+    uint64_t                          mGeneration{};
+    bool                              mSnapshotPending{};
+    bool                              mBulk{};
 };
 
 } // namespace playback::core::replay

@@ -886,7 +886,8 @@ struct ImGuiRenderer::Impl {
         EditorState const&           state,
         bool                         exportFrame     = false,
         std::optional<std::uint32_t> backBufferIndex = std::nullopt,
-        bool                         skipGameCopy    = false
+        bool                         skipGameCopy    = false,
+        bool                         allowEditor     = false
     ) {
         auto const geometry = querySwapChainGeometry(sc);
         if (!geometry || geometry->width == 0 || geometry->height == 0) return false;
@@ -957,7 +958,7 @@ struct ImGuiRenderer::Impl {
             drawOverlayUiFrame(
                 state,
                 io.DeltaTime,
-                state.editorVisible || exportFrame,
+                allowEditor,
                 static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get()))
             );
         }
@@ -1721,8 +1722,7 @@ bool ImGuiRenderer::renderInternal(
         bool const pauseScreenOpen =
             state.editorVisible && session.inWorld && session.screenName == "pause_screen";
         nativeMenuOpen = session.inWorld && !state.browser.visible && !recordDialogVisible && session.screenOpen
-                      && !session.screenName.empty() && session.screenName != "hud_screen"
-                      && !(session.replayPreview && core::replay::isReplayPoppableScreen(session.screenName));
+                      && !session.screenName.empty() && session.screenName != "hud_screen";
         nonSpectatorMode = state.editorVisible && playback::core::replay::isNonSpectatorSession(session);
         if (pauseScreenOpen && !p.wasPauseScreenOpen && !exportActive && !state.paused && p.editorContext) {
             EditorAction pauseAction{};
@@ -1810,7 +1810,16 @@ bool ImGuiRenderer::renderInternal(
         if (p.initialized && !p.shutdown()) return false;
         if (uiActive) {
             MouseInputAttempt inputAttempt;
-            if (!p.renderD3D11(swapChain, true, captureActive, state, forceExportOverlay && exportOverlay)) {
+            if (!p.renderD3D11(
+                    swapChain,
+                    true,
+                    captureActive,
+                    state,
+                    forceExportOverlay && exportOverlay,
+                    std::nullopt,
+                    false,
+                    frameDecision.editorOpen || exportOverlay
+                )) {
                 return false;
             }
             inputAttempt.commit();
@@ -1929,7 +1938,7 @@ bool ImGuiRenderer::renderInternal(
             p.drawOverlayUiFrame(
                 state,
                 io.DeltaTime,
-                state.editorVisible || exportOverlay,
+                frameDecision.editorOpen || exportOverlay,
                 textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
             );
         }

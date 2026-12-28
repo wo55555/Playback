@@ -205,6 +205,7 @@ private:
     void               finishServerObserver();
     bool               flushServerObserver();
     void               cancelTerrain();
+    void               cancelTerrainForSnapshot();
     bool               enqueueTerrain(std::vector<ChunkPacket> packets);
     ChunkDispatchHooks chunkHooks(game::WorldGuard guard);
 
