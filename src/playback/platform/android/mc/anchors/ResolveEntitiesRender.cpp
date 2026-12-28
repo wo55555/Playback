@@ -2237,6 +2237,45 @@ void collectGameTypes(ResolveContext const& ctx, uintptr_t handler, std::set<std
     }
 }
 
+uintptr_t resolveGameTypeComponentRead(ResolveContext const& ctx, uintptr_t getter) {
+    if (!getter || !ctx.concreteEntry(getter)) return 0;
+    auto const& img = ctx.img;
+    auto const [sz, code, count] = img.getFuncInsns(getter, 0x20);
+    if (!code || count == 0 || count > sz / sizeof(*code)) return 0;
+
+    auto targetLoadsGameTypeHash = [&](uintptr_t target) -> bool {
+        if (!target || !ctx.concreteEntry(target)) return false;
+        auto const [tSz, tCode, tCount] = img.getFuncInsns(target, 12);
+        if (!tCode || tCount == 0 || tCount > tSz / sizeof(*tCode)) return false;
+        for (size_t k = 0; k < tCount; ++k) {
+            if (loadsHash(tCode, tCount, k, 0x88d3eddfu)) return true;
+        }
+        return false;
+    };
+
+    std::set<uintptr_t> strictTargets;
+    std::set<uintptr_t> directTargets;
+    for (size_t i = 0; i < count; ++i) {
+        if (code[i] == kInsnRet) break;
+        if (!arm64decode::isBl(code[i])) continue;
+        auto const target = renderCall(img, getter, code, i);
+        if (!targetLoadsGameTypeHash(target)) continue;
+        directTargets.insert(target);
+
+        if (i == 0 || code[i - 1] != 0x91002000u) continue; // add x0, x0, #8
+        for (size_t j = i + 1; j < count && j - i <= 3; ++j) {
+            if (code[j] == kInsnRet) break;
+            if (code[j] == 0x7100141fu) { // cmp w0, #5
+                strictTargets.insert(target);
+                break;
+            }
+        }
+    }
+    if (strictTargets.size() == 1) return *strictTargets.begin();
+    if (strictTargets.empty() && directTargets.size() == 1) return *directTargets.begin();
+    return 0;
+}
+
 void resolveGameType(ResolveContext& ctx, uintptr_t handler) {
     std::set<std::pair<int, uintptr_t>> matches;
     std::set<uintptr_t> directGetters;
@@ -2246,6 +2285,10 @@ void resolveGameType(ResolveContext& ctx, uintptr_t handler) {
     }
     if (matches.size() == 1) std::tie(ctx.out.playerSetGameTypeSlot, ctx.out.playerGetGameTypeVa) = *matches.begin();
     else if (matches.empty() && directGetters.size() == 1) ctx.out.playerGetGameTypeVa = *directGetters.begin();
+
+    if (ctx.out.playerGetGameTypeVa) {
+        ctx.out.gameTypeComponentReadVa = resolveGameTypeComponentRead(ctx, ctx.out.playerGetGameTypeVa);
+    }
 
     auto const setterSlot = ctx.out.playerSetGameTypeSlot;
     auto const& player = ctx.getSlots("Player");

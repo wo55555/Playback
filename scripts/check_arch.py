@@ -329,6 +329,7 @@ REQUIRED_BEHAVIORS = frozenset({
     'auto_pause',
     'focus_override',
     'eco_mode_recovery',
+    'observer_identity_isolation',
 })
 ANDROID_ANCHOR_PREDICATE_RE = re.compile(r'\bbool\s+(has\w+(?:Anchors|Hooks))\s*\(\s*\)\s*const\b')
 POSE_SNAP_DEFAULT_RE = re.compile(r'\bbool\s+snap\s*=\s*false\b')
@@ -522,19 +523,34 @@ def _parse_parity_waivers(raw: object) -> dict[str, dict]:
     return waivers
 
 
-def _check_required_behaviors(behaviors: object, registered_unit_tests: set[str]) -> list[str]:
+def _check_required_behaviors(
+    behaviors: object, registered_unit_tests: set[str], registered_contract_tests: set[str],
+) -> list[str]:
     errors: list[str] = []
     if not isinstance(behaviors, dict) or set(behaviors) != REQUIRED_BEHAVIORS:
         raise ValueError(f'required_behaviors requires keys {sorted(REQUIRED_BEHAVIORS)}')
     for name, entry in sorted(behaviors.items()):
-        _contract_object(entry, f'required_behaviors.{name}',
-                         {'shared_header', 'windows_binding', 'android_binding', 'unit_test'})
+        label = f'required_behaviors.{name}'
+        keys = {'shared_header', 'windows_binding', 'android_binding', 'unit_test'}
+        observer = name == 'observer_identity_isolation'
+        if observer:
+            keys.add('test_tokens')
+        _contract_object(entry, label, keys)
         shared_rel = entry['shared_header']
         if not isinstance(shared_rel, str) or not (ROOT / shared_rel).is_file():
             errors.append(f'[parity-contract] required_behaviors.{name}: missing shared_header {shared_rel!r}')
         unit_rel = entry['unit_test']
-        if not isinstance(unit_rel, str) or unit_rel not in registered_unit_tests or not (ROOT / unit_rel).is_file():
-            errors.append(f'[parity-contract] required_behaviors.{name}: unit_test not registered in tests.unit: {unit_rel!r}')
+        group, registered = ('tests.contract', registered_contract_tests) if observer else ('tests.unit', registered_unit_tests)
+        if not isinstance(unit_rel, str) or unit_rel not in registered or not (ROOT / unit_rel).is_file():
+            errors.append(f'[parity-contract] {label}: unit_test not registered in {group}: {unit_rel!r}')
+        elif observer:
+            tokens = _contract_strings(entry['test_tokens'], f'{label}.test_tokens')
+            if len(tokens) < 7:
+                errors.append(f'[parity-contract] {label}: expected at least seven observer tests')
+            code = _contract_code((ROOT / unit_rel).read_text(encoding='utf-8-sig'))
+            cases = set(re.findall(r'\bTEST\s*\(\s*ObserverPresentationContractTest\s*,\s*(\w+)\s*\)', code))
+            for missing in sorted(tokens - cases):
+                errors.append(f'[parity-contract] {label}: missing test {missing!r} in {unit_rel}')
         for platform in ('windows', 'android'):
             label = f'required_behaviors.{name}.{platform}_binding'
             binding = entry[f'{platform}_binding']
@@ -565,8 +581,8 @@ def _check_windows_hook_mapping(mapping: object, optional_features: dict) -> lis
     errors: list[str] = []
     if not isinstance(mapping, dict):
         raise ValueError('windows_hook_mapping must be an object')
-    hooks_dir = ROOT / 'src/playback/platform/windows/hooks'
-    actual = {p.name for p in hooks_dir.glob('*.cpp') if p.is_file()}
+    windows = ROOT / 'src/playback/platform/windows'
+    actual = {p.name for folder in ('hooks', 'visuals') for p in (windows / folder).glob('*.cpp') if p.is_file()}
     mapped = set(mapping)
     for missing in sorted(actual - mapped):
         errors.append(f'[parity-contract] windows_hook_mapping: missing mapping for {missing}')
@@ -1146,7 +1162,8 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
         conditional = _check_anchor_policy(contract['android_anchor_policy'])
         waivers = _parse_parity_waivers(contract['parity_waivers'])
         registered_unit_tests = {p for p in groups.get('tests.unit', []) if isinstance(p, str)}
-        errors.extend(_check_required_behaviors(contract['required_behaviors'], registered_unit_tests))
+        registered_contract_tests = {p for p in groups.get('tests.contract', []) if isinstance(p, str)}
+        errors.extend(_check_required_behaviors(contract['required_behaviors'], registered_unit_tests, registered_contract_tests))
         platforms = ('windows', 'android')
         domains = _contract_object(contract['game_domains'], 'game_domains', GAME_DOMAINS)
         caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
@@ -2663,6 +2680,52 @@ def check_pose_write_discipline() -> list[str]:
     return errors
 
 
+def check_observer_readback_isolation(repo_root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    platform = 'src/playback/platform'
+    resolver = 'resolveLogicalObserverGameType'
+    transition = 'evaluatePresentationTransition'
+    editor = 'src/playback/editor/EditorRuntimeHost.cpp'
+    targets = {
+        f'{platform}/android/mc/ClientSessionHooks.cpp': (resolver,),
+        f'{platform}/windows/drivers/ClientDriver.cpp': (resolver,),
+        f'{platform}/android/drivers/ViewDriver.cpp': ('ObserverModeLease', transition),
+        f'{platform}/windows/drivers/ViewDriver.cpp': ('ObserverOwnerIdentity', transition),
+        f'{platform}/android/renderer/AndroidHudOverlay.cpp': (),
+        editor: (),
+    }
+    for rel, symbols in targets.items():
+        label = f'[observer-readback] {rel}'
+        try:
+            code = _contract_code((repo_root / rel).read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            errors.append(f'{label}: {exc}')
+            continue
+        for symbol in symbols:
+            suffix = r'\s*\(' if symbol in (resolver, transition) else r'\b'
+            if not re.search(rf'\b{symbol}{suffix}', code):
+                errors.append(f'{label}: missing {symbol}')
+        if symbols:
+            continue
+
+        # The editor starts with a false local default until it queries the session.
+        derived = False
+        assignments = re.finditer(r'(\bbool\s+)?\bnonSpectatorMode\s*=(?!=)\s*([^;,}]+)', code)
+        for assignment in assignments:
+            declaration, rhs = assignment.groups()
+            rhs = rhs.strip()
+            if rel == editor and declaration and rhs == 'false':
+                continue
+            if re.search(r'\bsession\s*\.\s*gameType\b|\bisNonSpectatorSession\s*\(\s*session\s*\)', rhs):
+                derived = True
+            elif rhs != 'nonSpectatorMode':
+                derived = False
+                break
+        if not derived:
+            errors.append(f'{label}: nonSpectatorMode must derive from session.gameType or isNonSpectatorSession(session)')
+    return errors
+
+
 def main() -> int:
     groups, errors = _load_source_manifest()
     errors.extend(check_source_manifest_and_build_parity(groups))
@@ -2674,6 +2737,7 @@ def main() -> int:
     errors.extend(check_offline_render_settings_parity())
     errors.extend(check_android_anchor_predicate_closure())
     errors.extend(check_pose_write_discipline())
+    errors.extend(check_observer_readback_isolation(ROOT))
     errors.extend(check_render_clock_discipline())
     errors.extend(check_replay_session_contract())
     check_no_game_defs_in_mc(errors)

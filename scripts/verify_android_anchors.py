@@ -117,6 +117,12 @@ REQUIRED_RUNTIME_FIELDS = {
     "actorGetEffectVa": ("rvas", "actorGetEffect"),
     "lrpGetFovVa": ("rvas", "lrpGetFov"),
 }
+# Runtime anchor fields required only from a verified binary version boundary onward.
+# gameTypeComponentReadVa is an outlined ActorGameTypeComponent helper (0xc4 B) in >= 1.26.40
+# and is inlined into playerGetGameType/actorIsSpectator in 1.26.10-1.26.33.
+VERSIONED_REQUIRED_RUNTIME_FIELDS = {
+    "gameTypeComponentReadVa": (("rvas", "gameTypeComponentRead"), (1, 26, 40)),
+}
 REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
 
 
@@ -240,7 +246,7 @@ def _missing_fields(data, missing, field_map, strict=False):
     return sorted(bad)
 
 
-def missing_new_anchors(data, missing, strict=False):
+def missing_new_anchors(data, missing, strict=False, version=None):
     required_map = {
         **NEW_ANCHOR_REPORT_FIELDS,
         **CUSTOM_BLOCK_CORE_FIELDS,
@@ -250,11 +256,20 @@ def missing_new_anchors(data, missing, strict=False):
         **ECO_MODE_FIELDS,
         **REQUIRED_RUNTIME_FIELDS,
     }
+    if version is not None:
+        for field, (spec, min_version) in VERSIONED_REQUIRED_RUNTIME_FIELDS.items():
+            if version >= min_version:
+                required_map[field] = spec
     return _missing_fields(data, missing, required_map, strict)
 
 
-def missing_optional_anchors(data, missing):
-    return _missing_fields(data, missing, CUSTOM_BLOCK_OPTIONAL_FIELDS, strict=True)
+def missing_optional_anchors(data, missing, version=None):
+    optional_map = dict(CUSTOM_BLOCK_OPTIONAL_FIELDS)
+    if version is not None:
+        for field, (spec, min_version) in VERSIONED_REQUIRED_RUNTIME_FIELDS.items():
+            if version < min_version:
+                optional_map[field] = spec
+    return _missing_fields(data, missing, optional_map, strict=True)
 
 
 def evaluate(data, version, policy, strict=False):
@@ -282,10 +297,10 @@ def evaluate(data, version, policy, strict=False):
         raise ValueError("invalid anchor counts")
     if len(missing) != total - resolved:
         failures.append("missing anchors disagree with counts")
-    bad_new = missing_new_anchors(data, missing, strict)
+    bad_new = missing_new_anchors(data, missing, strict, version)
     if bad_new:
         failures.append("missing required anchors: " + ", ".join(bad_new))
-    opt_missing = missing_optional_anchors(data, missing) if strict or isinstance(data.get("anchors"), dict) else []
+    opt_missing = missing_optional_anchors(data, missing, version) if strict or isinstance(data.get("anchors"), dict) else []
     return failures, sorted(bad), bad_new, opt_missing
 
 

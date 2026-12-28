@@ -1,6 +1,7 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
@@ -559,6 +560,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         resetWorldEnvFrameCaches();
         clearDimensionRuntime(endSession);
     }
+    // Restoration and readback must use this update's dimension, including transition frames.
+    updateLocalDimensionSnapshot(ci);
     if (presentationHooks.restorePending) game::retryPendingPresentation(game::activeContext());
     if (endSession) {
         mConnectionId.store(0, std::memory_order_release);
@@ -604,15 +607,22 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
             }
         }
     }
-    int const rawPlayerGameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
-        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : -1;
-    int const     defaultGameType = (inGame && worldSessionId() != 0) ? levelDefaultGameType() : -1;
-    int32_t const gameType =
-        (core::protocol::isExplicitPlayerGameType(rawPlayerGameType)
-         || core::protocol::isExplicitPlayerGameType(defaultGameType))
-            ? core::protocol::resolvePlayerGameType(rawPlayerGameType, defaultGameType)
-            : -1;
-    mLocalGameType.store(gameType, std::memory_order_release);
+    auto const dimId     = readLocalDimensionId();
+    auto const runtimeId = isSanePtr(lp) ? observerRuntimeId(lp) : 0;
+    core::replay::ObserverOwnerIdentity const current{worldSessionId(), dimId, runtimeId, mc::stripTag(lp)};
+    auto const baseline = isSanePtr(lp) ? observerBaselineGameType(current) : std::nullopt;
+    int rawPlayerGameType = -1;
+    if (!baseline.has_value() && isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)) {
+        rawPlayerGameType = reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp);
+    }
+    auto const resolved = core::replay::resolveLogicalObserverGameType({
+        .leaseActive           = baseline.has_value(),
+        .identityMatches       = baseline.has_value(),
+        .leaseBaselineGameType = baseline,
+        .rawNativeGameType     = rawPlayerGameType,
+        .worldDefaultGameType  = inGame && current.sessionId ? levelDefaultGameType() : -1,
+    });
+    mLocalGameType.store(resolved.logicalGameType, std::memory_order_release);
     if (inGame && isSanePtr(lp)) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
         void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
@@ -670,7 +680,6 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         recoverEcoModeAfterInterruptedExport();
         flushPendingNativePauseMenu(ci);
     }
-    updateLocalDimensionSnapshot(ci);
     processPendingCameraRay();
     processPendingBlockPick();
 

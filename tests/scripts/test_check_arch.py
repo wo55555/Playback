@@ -304,6 +304,42 @@ class ParityContractChecks(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn(f'[pose-write] {android}:1:', errors[0])
 
+    def test_observer_readback_isolation(self):
+        android = 'src/playback/platform/android'
+        windows = 'src/playback/platform/windows'
+        hooks = f'{android}/mc/ClientSessionHooks.cpp'
+        client = f'{windows}/drivers/ClientDriver.cpp'
+        overlay = f'{android}/renderer/AndroidHudOverlay.cpp'
+        editor = 'src/playback/editor/EditorRuntimeHost.cpp'
+        files = {
+            hooks: 'auto result = core::replay::resolveLogicalObserverGameType(inputs);',
+            client: 's.gameType = resolveLogicalObserverGameType(inputs).logicalGameType;',
+            f'{android}/drivers/ViewDriver.cpp': 'ObserverModeLease lease; evaluatePresentationTransition({});',
+            f'{windows}/drivers/ViewDriver.cpp': 'ObserverOwnerIdentity owner; evaluatePresentationTransition({});',
+            overlay: 'bool const nonSpectatorMode = session.gameType != 6; .nonSpectatorMode = nonSpectatorMode,',
+            editor: ('bool nonSpectatorMode = false; if (visible) nonSpectatorMode = game::isNonSpectatorSession(session);'
+                     ' .nonSpectatorMode = nonSpectatorMode,'),
+        }
+        _write_files(self.root, files)
+        self.assertEqual(check_arch.check_observer_readback_isolation(self.root), [])
+        for rel, old, new, diagnostic in (
+            (hooks, 'resolveLogicalObserverGameType', 'raw /* resolveLogicalObserverGameType() */', 'resolveLogicalObserverGameType'),
+            (client, 'resolveLogicalObserverGameType(inputs)', 'resolveLogicalObserverGameType', 'resolveLogicalObserverGameType'),
+            (f'{android}/drivers/ViewDriver.cpp', 'ObserverModeLease', 'OtherLease', 'ObserverModeLease'),
+            (f'{windows}/drivers/ViewDriver.cpp', 'evaluatePresentationTransition', 'other', 'evaluatePresentationTransition'),
+            (overlay, 'session.gameType != 6', 'false', 'nonSpectatorMode'),
+            (editor, 'game::isNonSpectatorSession(session)', 'false', 'nonSpectatorMode'),
+            (overlay, '.nonSpectatorMode = nonSpectatorMode', '.nonSpectatorMode = true', 'nonSpectatorMode'),
+            (editor, '.nonSpectatorMode = nonSpectatorMode', '.nonSpectatorMode = false', 'nonSpectatorMode'),
+        ):
+            with self.subTest(rel=rel, old=old):
+                _write_files(self.root, {rel: files[rel].replace(old, new)})
+                errors = check_arch.check_observer_readback_isolation(self.root)
+                _write_files(self.root, {rel: files[rel]})
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(rel, errors[0])
+                self.assertIn(diagnostic, errors[0])
+
     def test_required_behaviors_tokens(self):
         shared = 'src/playback/game/Shared.h'
         unit = 'tests/unit/test_behavior.cpp'
@@ -324,10 +360,21 @@ class ParityContractChecks(unittest.TestCase):
             }
             for name in check_arch.REQUIRED_BEHAVIORS
         }
-        self.assertEqual(check_arch._check_required_behaviors(behaviors, {unit}), [])
+        contract = 'tests/contract/observer_presentation_contract_test.cpp'
+        cases = [f'Case{i}' for i in range(7)]
+        tests = [f'TEST(ObserverPresentationContractTest, {case}) {{}}' for case in cases]
+        behaviors['observer_identity_isolation'].update(unit_test=contract, test_tokens=cases)
+        _write_files(self.root, {contract: '\n'.join(tests)})
+        self.assertEqual(check_arch._check_required_behaviors(behaviors, {unit}, {contract}), [])
+
+        _write_files(self.root, {contract: '// ' + '\n'.join(tests)})
+        errors = check_arch._check_required_behaviors(behaviors, {unit}, {contract})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("missing test 'Case0'", errors[0])
+        _write_files(self.root, {contract: '\n'.join(tests)})
 
         _write_files(self.root, {and_: 'void f() { baseToken(); /* reqToken(); */ }\n'})
-        errors = check_arch._check_required_behaviors(behaviors, {unit})
+        errors = check_arch._check_required_behaviors(behaviors, {unit}, {contract})
         self.assertEqual(
             errors,
             [f"[parity-contract] required_behaviors.render_pose_scope.android_binding: missing token 'reqToken' in {and_}"],
@@ -352,6 +399,11 @@ class ParityContractChecks(unittest.TestCase):
         _write_files(self.root, {f'{hooks}/UnmappedHook.cpp': '// extra\n'})
         errors = check_arch._check_windows_hook_mapping(mapping, {})
         self.assertEqual(errors, ['[parity-contract] windows_hook_mapping: missing mapping for UnmappedHook.cpp'])
+
+        hand = 'ReplayFirstPersonHandHooks.cpp'
+        _write_files(self.root, {f'src/playback/platform/windows/visuals/{hand}': '// hand pass\n'})
+        errors = check_arch._check_windows_hook_mapping(mapping, {})
+        self.assertIn(f'[parity-contract] windows_hook_mapping: missing mapping for {hand}', errors)
 
 
 if __name__ == '__main__':

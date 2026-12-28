@@ -476,7 +476,8 @@
     ],
     "contract": [
       "tests/contract/capabilities_contract_test.cpp",
-      "tests/contract/events_and_hotpath_contract_test.cpp"
+      "tests/contract/events_and_hotpath_contract_test.cpp",
+      "tests/contract/observer_presentation_contract_test.cpp"
     ],
     "integration": [
       "tests/integration/archive_roundtrip_test.cpp",

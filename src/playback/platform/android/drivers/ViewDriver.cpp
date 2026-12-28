@@ -3,6 +3,8 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/PresentationTransitionPlan.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/exporting/ExportActivity.h"
@@ -275,6 +277,12 @@ uint64_t actorRuntimeId(void* actor) {
         sizeof(id), 0, &id, sizeof(id)
     );
     return probe.stage == platform::android::ProbeStage::ok ? id : 0;
+}
+
+core::replay::ObserverOwnerIdentity makeObserverOwner(Context const& c, void const* player, uint64_t runtimeId) {
+    if (!c.presentationGuard) return {};
+    auto const& guard = *c.presentationGuard;
+    return {guard.sessionId, guard.dimensionId, runtimeId, mc::stripTag(player)};
 }
 
 // There is no native offhand getter. Only use a session-matched equipment observation,
@@ -643,6 +651,7 @@ struct SavedHud {
 
 // Game-thread only. Remember identities for comparison; re-resolve every native receiver before use.
 struct NativeBaseline {
+    core::replay::ObserverModeLease    modeLease{};
     std::optional<int>                 handMode;
     std::optional<McTagOwner>          handItem;
     int                                handSlot{};
@@ -652,15 +661,30 @@ struct NativeBaseline {
     std::unique_ptr<ScopedMcSharedPtr> skin;
     std::unique_ptr<SavedHud>          hud;
 
-    void discardReplacedPlayer(void* live, uint64_t liveId = 0) {
-        if (!player || !live) return;
-        if (player == live && (!liveId || !hud || !hud->localId || hud->localId == liveId)) return;
-        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding observer baseline: local player replaced");
+    void clearPlayer() {
+        modeLease.reset();
         player = nullptr;
         skin.reset();
         hud.reset();
         handMode.reset();
         handItem.reset();
+    }
+    void clear() {
+        clearPlayer();
+        perspective.reset();
+        restoreAttempts = 0;
+    }
+    void discardReplacedPlayer(void* live, uint64_t liveId) {
+        if (!live) return;
+        auto const token = mc::stripTag(live);
+        bool const playerChanged = player && mc::stripTag(player) != token;
+        bool const hudChanged = hud && hud->localId && liveId && hud->localId != liveId;
+        auto const& owner = modeLease.owner();
+        bool const leaseChanged = modeLease.hasAnyLease()
+            && (owner.playerToken != token || (liveId && owner.localRuntimeId != liveId));
+        if (!playerChanged && !hudChanged && !leaseChanged) return;
+        __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding observer baseline: local player replaced");
+        clearPlayer();
     }
     char const* handRestoreError() const {
         if (handMode) return "hand: mode restore";
@@ -889,6 +913,8 @@ struct ScopedHandPass {
     std::optional<NativeStack>       saved;
     std::optional<McTagOwner>        savedTag;
     std::optional<McTagOwner> offhand;
+    core::replay::ObserverOwnerIdentity owner{};
+    bool hadHud{};
     bool changedMode{};
     std::optional<ActorRotationData> rotation;
     std::optional<Vec3Data> velocity;
@@ -1224,6 +1250,17 @@ struct ScopedHandPass {
             }
         }
         originalUse = useComponent(local.player, a);
+        auto& baseline = nativeBaseline();
+        auto const observer = actorRuntimeId(local.player);
+        auto const current = makeObserverOwner(context, local.player, observer);
+        if (!current.valid() || guard != currentGuard(context) || context.presentationGuard != guard)
+            return "hand: observer identity";
+        baseline.discardReplacedPlayer(local.player, observer);
+        if (baseline.modeLease.discardIfOwnerChanged(current)) baseline.clearPlayer();
+        if (auto error = baseline.handRestoreError()) return error;
+        hadHud = baseline.modeLease.hudActive();
+        owner = current;
+        baseline.modeLease.beginHand(owner, local.mode);
         if (!local.driveMode(a, mode)) {
             // A rejected change may also have failed to roll back. Retry it through the same cleanup path.
             auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
@@ -1233,7 +1270,7 @@ struct ScopedHandPass {
         }
         changedMode = local.mode != mode;
         if (carried && saved) local.setCarried(local.player, carried);
-        auto const& hud = nativeBaseline().hud;
+        auto const& hud = baseline.hud;
         if (local.setOffhand && !(hud && hud->offhand)) {
             if (auto target = observedOffhand(context, subject, a)) {
                 offhand = observedOffhand(context, local.player, a);
@@ -1305,12 +1342,40 @@ struct ScopedHandPass {
         return nullptr;
     }
     ~ScopedHandPass() {
-        if (!runtime().isInWorld() || guard != currentGuard(context)) return;
+        if (!owner.valid()) return;
+        auto& baseline = nativeBaseline();
+        if (!baseline.modeLease.owner().matches(owner)) return;
+        if (!runtime().isInWorld() || guard != currentGuard(context)) {
+            baseline.clearPlayer();
+            return;
+        }
         if (flagContext) {
             setFlag(flagContext, hiddenFlag, hiddenWhenInvisible);
             setFlag(flagContext, invisibleFlag, invisible);
         }
-        if (localPlayer(context, anchors) != local.player) return;
+        // HUD restoration can re-enter during a hand pass. Never reinstall its outgoing mode.
+        auto restoreMode = local.mode;
+        if (hadHud && !baseline.modeLease.hudActive()) {
+            restoreMode = baseline.modeLease.logicalBaseline(owner).value_or(local.mode);
+        } else if (!hadHud && baseline.modeLease.hudActive() && baseline.hud) {
+            restoreMode = baseline.hud->airMirror.drivenMode;
+        }
+        auto const live = localPlayer(context, anchors);
+        auto const liveId = live ? actorRuntimeId(live) : 0;
+        if (mc::stripTag(live) != owner.playerToken || liveId != owner.localRuntimeId) {
+            baseline.discardReplacedPlayer(live, liveId);
+            if (baseline.modeLease.owner().matches(owner)) {
+                // An unavailable receiver is not evidence of replacement. Retry when it returns.
+                baseline.player = local.player;
+                baseline.handMode = restoreMode;
+                if (saved && savedTag) {
+                    baseline.handSlot = local.selected;
+                    baseline.handItem = std::move(savedTag);
+                }
+                baseline.modeLease.endHand(false);
+            }
+            return;
+        }
         if (changedUsingItem && localFlagContext) {
             setFlag(localFlagContext, usingItemFlag, savedUsingItem);
         }
@@ -1339,11 +1404,6 @@ struct ScopedHandPass {
         }
         std::array<float, 4> current{};
         if (heightOwner && liveRenderer() == heightOwner && readHeights(heightOwner, current)) writeHeights(savedHeights);
-        auto& baseline    = nativeBaseline();
-        auto  retainOwner = [&] {
-            baseline.discardReplacedPlayer(local.player);
-            baseline.player = local.player;
-        };
         if (createdStorage) {
             auto const dst = useComponent(local.player, anchors);
             if (originalUse.sameEntity(dst) && dst.component && dst.value == borrowedUse
@@ -1355,11 +1415,11 @@ struct ScopedHandPass {
             }
         }
         if (changedMode) {
-            local.setMode(local.player, local.mode);
+            local.setMode(local.player, restoreMode);
             if (reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(local.player)
-                != local.mode) {
-                retainOwner();
-                if (!baseline.handMode) baseline.handMode = local.mode;
+                != restoreMode) {
+                baseline.player = local.player;
+                if (!baseline.handMode) baseline.handMode = restoreMode;
             }
         }
         if (offhand) applyOffhand(local, anchors, *offhand);
@@ -1367,7 +1427,7 @@ struct ScopedHandPass {
             if (readField<int>(local.supplies, anchors.playerInventorySelectedOff) == local.selected)
                 local.setCarried(local.player, saved->stack.bytes);
             else {
-                retainOwner();
+                baseline.player = local.player;
                 if (!baseline.handItem) {
                     baseline.handSlot = local.selected;
                     baseline.handItem = std::move(savedTag);
@@ -1392,6 +1452,10 @@ struct ScopedHandPass {
         }
         if (localPlayer(context, anchors) == local.player)
             invalidateFirstPersonChildAnims(local.player, anchors);
+        if (baseline.modeLease.owner().matches(owner)) {
+            bool const restoredOk = !baseline.handRestoreError();
+            baseline.modeLease.endHand(restoredOk);
+        }
     }
 };
 
@@ -1657,9 +1721,12 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return nullptr;
     auto player = localPlayer(c, a);
     if (!player) return "inventory: local player";
-    auto const observer = o.mirrorHud || saved.hud ? actorRuntimeId(player) : 0;
+    auto const observer = o.mirrorHud || saved.hud || saved.modeLease.hasAnyLease() ? actorRuntimeId(player) : 0;
     saved.discardReplacedPlayer(player, observer);
-    if ((o.mirrorHud || saved.hud) && !observer) return "inventory: observer identity";
+    auto const owner = makeObserverOwner(c, player, observer);
+    if ((o.mirrorHud || saved.hud || saved.modeLease.hasAnyLease()) && !owner.valid())
+        return "inventory: observer identity";
+    if (saved.modeLease.discardIfOwnerChanged(owner)) saved.clearPlayer();
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return nullptr;
     auto subject = o.mirrorHud || o.mirrorSkin ? subjectPlayer(c.level.load(), o, a) : nullptr;
     if ((o.mirrorHud || o.mirrorSkin) && !subject) return "subject: unresolved or conflicting IDs";
@@ -1676,14 +1743,17 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
     }
     if ((o.mirrorHud || saved.hud || saved.handRestoreError()) && !local.resolve(player, a))
         return "inventory: observer slots";
-    if (saved.handRestoreError() && !saved.restoreHand(local, a)) return saved.handRestoreError();
+    if (saved.handRestoreError()) {
+        if (!saved.restoreHand(local, a)) return saved.handRestoreError();
+        saved.modeLease.markHandRestored();
+    }
     if (o.mirrorHud) {
         if (!local.setMode) return "mode: Player setter unavailable";
         if (local.setOffhand) targetOffhand = observedOffhand(c, subject, a);
         if (saved.hud && saved.hud->offhand && !local.setOffhand) return "hand: offhand setter";
         if (!saved.hud) {
             saved.hud       = std::make_unique<SavedHud>();
-            saved.hud->mode = local.mode;
+            saved.hud->mode = saved.modeLease.logicalBaseline(owner).value_or(local.mode);
         }
         // Publish the owner and baseline before any native selection or stack mutation.
         saved.player = player;
@@ -1694,10 +1764,15 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         auto& air = saved.hud->airMirror;
         air.capture(c, player, observer);
         air.drivenMode = targetMode.value_or(saved.hud->mode);
+        saved.modeLease.beginHud(owner, local.mode);
         if (!local.driveMode(a, air.drivenMode)) return "mode: Player setter rejected change";
     } else if (saved.hud) {
-        if (auto error = saved.hud->restore(c, local, a)) return error;
+        if (auto error = saved.hud->restore(c, local, a)) {
+            saved.modeLease.endHud(false);
+            return error;
+        }
         saved.hud.reset();
+        saved.modeLease.endHud(true);
     }
     if (skin) saved.skin = std::move(skin);
     saved.player = subject ? player : nullptr;
@@ -1905,19 +1980,18 @@ void restorePresentationImpl(
         }
         return;
     }
+    // A queued rollback can retain RestoreAndCancel for the camera without owning a server cancellation.
+    bool const cancelRequested = !cancelOnSuccess && mode == ClearCameraMode::RestoreAndCancel;
     auto mergePendingMode = [&] {
         std::lock_guard lock(fence.mutex);
         mode = std::max(mode, c.restorePendingMode);
     };
     auto finish = [&] {
-        if (mode == ClearCameraMode::RestoreAndCancel) {
-            if (cancelOnSuccess) *cancelOnSuccess = true;
-            else cancelObserverTeleport(c);
-        }
+        if (cancelRequested) cancelObserverTeleport(c);
         if (&c != &activeContext()) return;
         std::unique_lock lock(fence.mutex);
         // A joined detach owns its cancellation even if the enclosing apply later fails.
-        if (fence.detachCancel && (cancelOnSuccess || mode != ClearCameraMode::RestoreAndCancel)) {
+        if (fence.detachCancel && !cancelRequested) {
             lock.unlock();
             cancelObserverTeleport(c);
             lock.lock();
@@ -1930,20 +2004,22 @@ void restorePresentationImpl(
         ++fence.completed;
         fence.done.notify_all();
     };
+    auto& saved = nativeBaseline();
     if (!c.presentationGuard) {
+        if (rt.isOnGameThread() && !rt.isInWorld()) saved.clear();
         resetWorldEnvFrameCaches();
         mergePendingMode();
         return finish();
     }
     auto guard = *c.presentationGuard;
-    auto& saved = nativeBaseline();
     auto const& a = rt.anchors();
     bool const sameSession = rt.isOnGameThread() && guard.generation == c.generation
                           && guard.sessionId == rt.worldSessionId() && !rt.isStopping();
     if (sameSession && rt.isInWorld()) {
         auto const current = currentGuard(c);
         if (current.sessionId == guard.sessionId && current.dimensionId != guard.dimensionId) {
-            // Only fog belongs to the outgoing dimension. Keep the original session baselines.
+            // Observer identity and fog are dimension-scoped; keep the other session baselines.
+            if (saved.modeLease.hasAnyLease()) saved.clearPlayer();
             resetWorldEnvFrameCaches();
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
             presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
@@ -1998,18 +2074,31 @@ void restorePresentationImpl(
         } else c.baseline.reset();
     }
     // All unresolved receivers share one budget for this restoration.
-    if (pending && sameSession && !presentationHooks.closing && rt.isInWorld() && ++saved.restoreAttempts < 3) {
+    bool const liveSession = sameSession && rt.isInWorld() && currentGuard(c) == guard;
+    if (pending) ++saved.restoreAttempts;
+    auto const retry = core::replay::evaluateRestoreRetry(saved.restoreAttempts, 3, !pending);
+    if (retry == core::replay::RestoreRetryAction::Retry && liveSession && !presentationHooks.closing) {
         std::lock_guard lock(fence.mutex);
+        if (cancelRequested) fence.detachCancel = true;
         deferRestoreLocked(c, mode);
         return;
     }
-    if (pending || saved.player || hasSavedWeatherFog(guard) || c.baseline)
+    bool const keepLease = liveSession && saved.modeLease.hasAnyLease();
+    if (keepLease && retry == core::replay::RestoreRetryAction::KeepLeaseAfterExhaustion) {
+        saved.modeLease.markRestoreExhausted();
+        __android_log_write(ANDROID_LOG_WARN, "Playback", "Observer restore exhausted; retaining owner and baseline");
+    } else if (!keepLease && (pending || saved.player || hasSavedWeatherFog(guard) || c.baseline)) {
         __android_log_write(ANDROID_LOG_WARN, "Playback", "Discarding unresolved presentation baselines after teardown or retry limit");
+    }
     resetWorldEnvFrameCaches();
-    saved = {};
+    if (keepLease) {
+        saved.restoreAttempts = 0;
+        saved.perspective.reset();
+    } else saved.clear();
     {
         std::scoped_lock lock(c.mutex);
-        c.presentationGuard.reset();
+        // Keep the guard for an explicit retry, but stop automatic retries after the budget.
+        if (!keepLease || !saved.player) c.presentationGuard.reset();
         c.presentation = {};
     }
     c.baseline.reset();
@@ -2034,7 +2123,7 @@ void restorePresentation(Context& c, bool dimensionChangeOnly) {
 }
 
 void retryPendingPresentation(Context& c) {
-    // A retry contributes no new request; mergePendingMode picks up the retained mode.
+    // Retries cannot commit an apply. Explicit cancellation requests are held by the fence.
     if (presentationHooks.restorePending) restorePresentationImpl(c, ClearCameraMode::ParkAtPose);
 }
 
@@ -2068,17 +2157,31 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         auto const& a      = rt.anchors();
         if (presentationHooks.closing) return unavailable("applyPresentation", "Runtime shutting down");
         bool const nativeFree = camera.mode == CameraMode::NativeFree;
+        bool const mirror = o.mirrorHud || o.mirrorSkin;
+        bool const filter = !scene.isDefault() || !v.hiddenRuntimeIds.empty() || v.hideSubject;
+        auto const handPass = p.subjectHandPass(g);
+        bool const emptyTarget = nativeFree && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview
+            && !needsBaseline(e) && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror
+            && v.firstPersonHandsVisible && !v.pauseParticleAging && !handPass;
+        auto const plan = core::replay::evaluatePresentationTransition({
+            .emptyTarget       = emptyTarget,
+            .restoreAndCancel  = camera.clearMode == ClearCameraMode::RestoreAndCancel,
+            .nativeFreeMode    = nativeFree,
+            .hasActiveBaseline = c.presentationGuard.has_value(),
+            .hasPreviousMirror = c.presentation.observer.mirrorHud || c.presentation.observer.mirrorSkin,
+        });
         // A completed restore can still be followed by a failed presentation write.
-        bool cancelOnSuccess = nativeFree && camera.clearMode == ClearCameraMode::RestoreAndCancel;
+        bool cancelOnSuccess = plan.cancelServerObserverOnCommit;
         auto restoreForApply = [&](ClearCameraMode mode) {
-            restorePresentationImpl(c, mode, false, &cancelOnSuccess);
+            restorePresentationImpl(c, mode, false, emptyTarget ? nullptr : &cancelOnSuccess);
         };
         bool const guardChanged = c.presentationGuard && *c.presentationGuard != g;
         if (presentationHooks.restorePending || guardChanged) {
             if (guardChanged) restoreForApply(ClearCameraMode::RestoreAndCancel);
             else restoreForApply(nativeFree ? camera.clearMode : ClearCameraMode::ParkAtPose);
-            if (presentationHooks.restorePending || (c.presentationGuard && *c.presentationGuard != g))
+            if (presentationHooks.restorePending || c.presentationGuard)
                 return unavailable("applyPresentation", "Presentation restore pending");
+            if (emptyTarget) return okStatus();
         }
         if (!nativeFree && !camera.pose) {
             releaseCamera(c, rt, ClearCameraMode::RestoreAndCancel, /*cancelObserver=*/false);
@@ -2092,7 +2195,6 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             if (pose.roll != 0 && !presentationHooks.setup) return unavailable("cameraRoll");
             if (!rt.isCameraRenderInstalled()) return unavailable("observerPose");
         }
-        bool const mirror = o.mirrorHud || o.mirrorSkin;
         auto const weatherMode = environmentWeatherMode(e);
         bool const overrideFog = e.disableFog || weatherMode != visuals::ReplayWeatherMode::Recorded;
         if ((mirror || overrideFog || hasSavedWeatherFog(g) || nativeBaseline().player)
@@ -2111,7 +2213,6 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             return unavailable("observerSkinHud", "inventory: observer bindings");
         }
         if (!v.firstPersonHandsVisible && !presentationHooks.hands) return unavailable("firstPersonHands");
-        auto const handPass = p.subjectHandPass(g);
         if (handPass && (!observerBindingsReady(a) || !ensureHandRenderHook(a)))
             return unavailable("firstPersonHands", "Subject hand renderer unavailable");
         if (v.pauseParticleAging && !presentationHooks.particle) return unavailable("particleAging");
@@ -2133,22 +2234,17 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         if (weatherMode != visuals::ReplayWeatherMode::Recorded && !rt.isWorldEnvHooked())
             return unavailable("weatherMode", "Weather hooks unavailable");
         if (v.screenPreview && !rt.hasScreenPreviewHooks()) return unavailable("screenPreview");
-        bool filter = !scene.isDefault() || !v.hiddenRuntimeIds.empty() || v.hideSubject;
         if (filter && !rt.isEntityRenderHooksInstalled()) return unavailable("entityVisibility");
-        if (nativeFree && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
-            && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
-            && !v.pauseParticleAging && !handPass) {
+        if (emptyTarget) {
             if (!c.presentationGuard) {
-                releaseCamera(c, rt, camera.clearMode, /*cancelObserver=*/true);
-                if (cancelOnSuccess && camera.clearMode != ClearCameraMode::RestoreAndCancel) cancelObserverTeleport(c);
+                releaseCamera(c, rt, camera.clearMode, plan.cancelServerObserverBeforeApply);
             } else {
                 restorePresentationImpl(c, camera.clearMode);
                 if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
             }
             return okStatus();
         }
-        bool const restoreBaseline = nativeFree && camera.clearMode == ClearCameraMode::RestoreAndCancel
-                                  && c.presentationGuard.has_value();
+        bool const restoreBaseline = plan.restoreBeforeApply && plan.cancelServerObserverOnCommit && c.presentationGuard;
         core::replay::EntityVisibilityState visibility{
             {},
             scene.hidePlayers,
@@ -2484,3 +2580,16 @@ std::unique_ptr<game::ICameraPresentationCap> makeViewDriver(game::Context& c) {
     return std::make_unique<game::view::AndroidViewDriver>(c);
 }
 } // namespace playback::platform::android::drivers
+
+namespace playback::platform::android {
+uint64_t AndroidGameRuntime::observerRuntimeId(void* player) noexcept {
+    return game::actorRuntimeId(player);
+}
+
+std::optional<int32_t>
+AndroidGameRuntime::observerBaselineGameType(core::replay::ObserverOwnerIdentity const& current) const noexcept {
+    if (!isOnGameThread() || !current.valid()) return std::nullopt;
+    auto const& saved = game::nativeBaseline();
+    return saved.modeLease.logicalBaseline(current);
+}
+} // namespace playback::platform::android

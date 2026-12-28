@@ -767,6 +767,7 @@ namespace {
     X(playerGetSuppliesVa)                                                                                             \
     X(playerInventorySelectSlotVa)                                                                                     \
     X(playerGetGameTypeVa)                                                                                             \
+    X(gameTypeComponentReadVa)                                                                                         \
     X(ssfPlayAtVa)                                                                                                     \
     X(fmodChannelSet3DAttributesPltVa)                                                                                 \
     X(fmodSoundSet3DMinMaxDistancePltVa)                                                                               \

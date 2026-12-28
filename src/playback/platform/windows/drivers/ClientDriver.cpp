@@ -20,6 +20,7 @@
 #include "mc/world/level/storage/LevelData.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
@@ -231,10 +232,12 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.localIdentityTrusted   = s.localActorId && s.localRuntimeId && *s.localPlayerUuid != UuidBytes{};
         auto const rawPlayerType    = static_cast<int32_t>(player->getPlayerGameType());
         auto const worldDefaultType = static_cast<int32_t>(level->getDefaultGameType());
-        s.gameType = core::protocol::isExplicitPlayerGameType(rawPlayerType)
-                          || core::protocol::isExplicitPlayerGameType(worldDefaultType)
-                        ? core::protocol::resolvePlayerGameType(rawPlayerType, worldDefaultType)
-                        : -1;
+        s.gameType = core::replay::resolveLogicalObserverGameType({
+            .leaseActive          = false,
+            .identityMatches      = false,
+            .rawNativeGameType    = rawPlayerType,
+            .worldDefaultGameType = worldDefaultType,
+        }).logicalGameType;
         s.localViewSampleRate    = 60;
         s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
                     && bool(player->getDimension().mChunkSource);

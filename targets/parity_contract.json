@@ -59,7 +59,7 @@
         "src/playback/platform/android/drivers/WorldTerrainDriver.cpp"
       ],
       "parity_status": "full_parity",
-      "platform_notes": "Full parity is required. Android calls ServerLevel::getLevelId() directly. Persistent updates backfill missing NBT versions from the existing block at the target position and layer (Par-P1-09) and skip identical writes with ApplyBlockStatus::Idempotent (Par-P2-02). Android custom block definition registration from StartGamePacket and both visual enhancements (preloadRecordedBlockGeometry and legacy blocks.json visual component synthesis) are implemented (Dev-P1-02, custom block anchors verified 13/13 with blockPaletteInitFromDefsVa/blockPaletteCacheCompDataVa/blockCacheCompDataVa absent before 1.26.40, pending live verification; 26.10 synthetic full_block geometry fallback for geometry-less legacy cubes is only emitted if ever needed in live testing). Verified Android version boundaries: dimensionManagerRegister/dimensionManagerRegisterFactory (hasDimensionManagerAnchors) >= 1.26.20, blockPaletteInitFromDefsVa/*CacheCompDataVa >= 1.26.40, mobSwingingHandOff >= 1.26.60. Verified Android behavioral-equivalence fallbacks: actorSetPos -> actorSetPosImpl, actorSetRot -> actorRotationOff, movementInterpolatorStop -> inline struct zeroing, actorHasEffect -> actorGetEffect detour, render5 -> render6/render3. dimensionManagerRegister and dimensionManagerRegisterFactory are absent in the binary before the 1.26.20 line (DimensionManager has only 3 vtable slots and no _registerCustomDimensionWithFactory API). Strict anchor checks also require non-negative mobEquipmentSelectedSlotOff and mobEquipmentContainerIdOff (top-level summary.anchors; verified 140/144 across 13/13 versions in offline_13_anchors_final.json; CustomBlocks reads startPkt + startGameBlockPropertiesOff directly without double-adding startGamePayloadOff). Both hosts must enforce world guards and report snapshot failures."
+      "platform_notes": "Full parity is required. Android calls ServerLevel::getLevelId() directly. Persistent updates backfill missing NBT versions from the existing block at the target position and layer (Par-P1-09) and skip identical writes with ApplyBlockStatus::Idempotent (Par-P2-02). Android custom block definition registration from StartGamePacket and both visual enhancements (preloadRecordedBlockGeometry and legacy blocks.json visual component synthesis) are implemented (Dev-P1-02, custom block anchors verified 13/13 with blockPaletteInitFromDefsVa/blockPaletteCacheCompDataVa/blockCacheCompDataVa absent before 1.26.40, pending live verification; 26.10 synthetic full_block geometry fallback for geometry-less legacy cubes is only emitted if ever needed in live testing). Verified Android version boundaries: dimensionManagerRegister/dimensionManagerRegisterFactory (hasDimensionManagerAnchors) >= 1.26.20, blockPaletteInitFromDefsVa/*CacheCompDataVa >= 1.26.40, gameTypeComponentReadVa >= 1.26.40 (min_version: \"1.26.40\"; outlined ActorGameTypeComponent reader starting in 1.26.40; inlined into playerGetGameType/actorIsSpectator in 1.26.10-1.26.33), mobSwingingHandOff >= 1.26.60. Verified Android behavioral-equivalence fallbacks: actorSetPos -> actorSetPosImpl, actorSetRot -> actorRotationOff, movementInterpolatorStop -> inline struct zeroing, actorHasEffect -> actorGetEffect detour, render5 -> render6/render3. dimensionManagerRegister and dimensionManagerRegisterFactory are absent in the binary before the 1.26.20 line (DimensionManager has only 3 vtable slots and no _registerCustomDimensionWithFactory API). Strict anchor checks also require non-negative mobEquipmentSelectedSlotOff and mobEquipmentContainerIdOff (top-level summary.anchors; verified 140/144 across 13/13 versions in offline_13_anchors_final.json; CustomBlocks reads startPkt + startGameBlockPropertiesOff directly without double-adding startGamePayloadOff). Both hosts must enforce world guards and report snapshot failures."
     }
   },
   "capabilities": {
@@ -90,7 +90,11 @@
     },
     "followed_hud_and_hands": {
       "windows_evidence": ["src/playback/platform/windows/visuals/ReplayHudHooks.cpp", "src/playback/platform/windows/visuals/ReplayFirstPersonHandHooks.cpp"],
-      "android_evidence": ["src/playback/platform/android/drivers/ViewDriver.cpp", "src/playback/platform/android/mc/Entities.cpp"],
+      "android_evidence": [
+        "src/playback/platform/android/drivers/ViewDriver.cpp",
+        "src/playback/platform/android/mc/Entities.cpp",
+        "src/playback/platform/android/mc/ClientSessionHooks.cpp"
+      ],
       "status": "full_parity"
     },
     "entity_visibility_filtering": {
@@ -199,6 +203,27 @@
   },
   "min_public_game_functions": 81,
   "required_behaviors": {
+    "observer_identity_isolation": {
+      "shared_header": "src/playback/core/replay/ObserverReadbackPolicy.h",
+      "windows_binding": {
+        "file": "src/playback/platform/windows/drivers/ClientDriver.cpp",
+        "tokens": ["resolveLogicalObserverGameType"]
+      },
+      "android_binding": {
+        "file": "src/playback/platform/android/mc/ClientSessionHooks.cpp",
+        "tokens": ["resolveLogicalObserverGameType"]
+      },
+      "unit_test": "tests/contract/observer_presentation_contract_test.cpp",
+      "test_tokens": [
+        "FirstPersonFollowDoesNotYieldSpectatorSession",
+        "NonExplicitBaselineNeverFallsBackToSpoofedMode",
+        "HandOnlyReentrantReadbackUsesOuterBaseline",
+        "OwnerMismatchAndPointerReuseInvalidateLease",
+        "RealModeChangeStillYields",
+        "RestoreExhaustionProtectsLogicalBaseline",
+        "PresentationTransitionDefersServerCancelUntilCommit"
+      ]
+    },
     "render_pose_scope": {
       "shared_header": "src/playback/core/replay/ActorPoseWritePlan.h",
       "windows_binding": {
@@ -319,6 +344,11 @@
       "behaviors": ["render_pose_scope"],
       "android_equivalent": "src/playback/platform/android/mc/ClientRenderClock.cpp"
     },
+    "ClientCameraCapture.cpp": {
+      "kind": "parity",
+      "behaviors": ["camera_projection_capture"],
+      "android_equivalent": "src/playback/platform/android/mc/Camera.cpp"
+    },
     "EditorInput.cpp": {
       "kind": "platform_optional",
       "optional_feature": "desktop",
@@ -347,6 +377,61 @@
     "OfflineRenderTimeHooks.cpp": {
       "kind": "parity",
       "behaviors": ["offline_render_time"],
+      "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
+    },
+    "RenderChunkEvictionHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["render_chunk_eviction"],
+      "android_equivalent": "src/playback/platform/android/mc/Chunks.cpp"
+    },
+    "ReplayAttachableHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["attachable_animation"],
+      "android_equivalent": "src/playback/platform/android/drivers/ViewDriver.cpp"
+    },
+    "ReplayContainerKeepOpenHook.cpp": {
+      "kind": "parity",
+      "behaviors": ["screen_preview_capture"],
+      "android_equivalent": "src/playback/platform/android/mc/ClientSessionHooks.cpp"
+    },
+    "ReplayEntityInterpolator.cpp": {
+      "kind": "parity",
+      "behaviors": ["render_pose_scope", "walk_history"],
+      "android_equivalent": "src/playback/platform/android/mc/Entities.cpp"
+    },
+    "ReplayEntityVisibility.cpp": {
+      "kind": "parity",
+      "behaviors": ["entity_visibility_filtering", "particle_render_and_clear"],
+      "android_equivalent": "src/playback/platform/android/mc/Entities.cpp"
+    },
+    "ReplayFirstPersonHandHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["followed_hud_and_hands", "observer_identity_isolation"],
+      "android_equivalent": "src/playback/platform/android/drivers/ViewDriver.cpp"
+    },
+    "ReplayHudHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["followed_hud_and_hands"],
+      "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
+    },
+    "ReplayHudVisibility.cpp": {
+      "kind": "parity",
+      "behaviors": ["hud_visibility"],
+      "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
+    },
+    "ReplaySubjectHideHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["entity_visibility_filtering"],
+      "android_equivalent": "src/playback/platform/android/mc/Entities.cpp"
+    },
+    "ReplayWorldEnvHooks.cpp": {
+      "kind": "parity",
+      "behaviors": ["solid_sky_override"],
+      "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
+    },
+    "ReplayWorldEnvState.cpp": {
+      "kind": "parity",
+      "behaviors": ["weather_override"],
       "android_equivalent": "src/playback/platform/android/mc/Env.cpp"
     },
     "SeekFreezeHooks.cpp": {

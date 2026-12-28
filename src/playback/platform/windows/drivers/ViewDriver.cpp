@@ -28,7 +28,10 @@
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/PresentationTransitionPlan.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
@@ -204,7 +207,48 @@ bool cameraValid(CameraPose const& p) {
     return p.valid && finite(p.position) && std::isfinite(p.roll) && std::isfinite(p.pitch) && std::isfinite(p.yaw)
         && p.fov > 1 && p.fov < 179;
 }
+
+core::replay::ObserverOwnerIdentity currentOwner(Context const& c, LocalPlayer* player) {
+    if (!player || &player->getLevel() != c.levelIdentity) return {};
+    auto const g = c.session.guard; // Only refresh() on the owner thread publishes a new guard.
+    auto&      p = *player;
+    if (compat::dimensionIdValue(p.getDimensionId()) != g.dimensionId) return {};
+    return {
+        .sessionId      = g.sessionId,
+        .dimensionId    = g.dimensionId,
+        .localRuntimeId = static_cast<uint64_t>(p.getRuntimeID().rawID),
+        .playerToken    = reinterpret_cast<uintptr_t>(&p),
+    };
+}
+
+// Keep the baseline owner in the context's callable even while a free camera has no component undo.
+struct CameraRestore {
+    using Component = MinecraftCamera::CameraComponent;
+    Context&                                     context;
+    core::replay::ObserverOwnerIdentity           owner{};
+    std::vector<std::function<void(Component*)>> undo;
+
+    void operator()() {
+        auto pending = std::exchange(undo, {});
+        if (pending.empty() || !owner.matches(currentOwner(context, local()))) return;
+        auto ci = clientInstance();
+        if (!ci) return;
+        auto reg = ci->getCameraRegistry();
+        if (!reg) return;
+        auto restore = [&](EntityContext& e) {
+            auto* p = e.tryGetComponent<Component>().as_ptr();
+            for (auto& f : pending) f(p);
+        };
+        if (auto& game = reg->mGameCamera.get()) restore(*game);
+        for (auto& e : reg->mCameraEntities.get())
+            if (e) restore(*e);
+    }
+};
+
 bool cameraWrite(Context& c, CameraPose const& pose) {
+    auto*      saved   = c.undoCamera.target<CameraRestore>();
+    auto const current = currentOwner(c, local());
+    if (!saved || !saved->owner.matches(current)) return false;
     auto registry = clientInstance()->getCameraRegistry();
     if (!registry) return false;
     using Component = MinecraftCamera::CameraComponent;
@@ -226,14 +270,13 @@ bool cameraWrite(Context& c, CameraPose const& pose) {
     glm::vec3 pos{value.x, value.y, value.z};
     auto      mat = core::camera::viewMatrix(pos, b);
     auto      rot = glm::normalize(glm::quat_cast(glm::mat3{b.right, b.up, -b.forward}));
-    if (!c.undoCamera) {
-        std::vector<std::function<void(Component*)>> undo;
+    if (saved->undo.empty()) {
         for (auto* p : components)
-            undo.emplace_back([p,
-                               oldPos = p->mPosition.get(),
-                               oldRot = p->mOrientation.get(),
-                               oldMat = p->mSavedModelView->_m.get(),
-                               fov    = float(p->mFieldOfView)](Component* live) {
+            saved->undo.emplace_back([p,
+                                      oldPos = p->mPosition.get(),
+                                      oldRot = p->mOrientation.get(),
+                                      oldMat = p->mSavedModelView->_m.get(),
+                                      fov    = float(p->mFieldOfView)](Component* live) {
                 if (live == p) {
                     live->mPosition           = oldPos;
                     live->mOrientation        = oldRot;
@@ -241,19 +284,6 @@ bool cameraWrite(Context& c, CameraPose const& pose) {
                     live->mFieldOfView        = fov;
                 }
             });
-        c.undoCamera = [undo = std::move(undo)] {
-            auto ci = clientInstance();
-            if (!ci) return;
-            auto reg = ci->getCameraRegistry();
-            if (!reg) return;
-            auto restore = [&](EntityContext& e) {
-                auto* p = e.tryGetComponent<Component>().as_ptr();
-                for (auto& f : undo) f(p);
-            };
-            if (auto& game = reg->mGameCamera.get()) restore(*game);
-            for (auto& e : reg->mCameraEntities.get())
-                if (e) restore(*e);
-        };
     }
     for (auto* p : components) {
         p->mPosition           = pos;
@@ -315,6 +345,8 @@ struct HudAirSlots {
 };
 
 struct MirrorRestore {
+    Context&                           context;
+    core::replay::ObserverOwnerIdentity owner{};
     int64_t                            subjectId;
     std::shared_ptr<FollowedHudMirror> hud;
     std::shared_ptr<SerializedSkinRef> skin;
@@ -331,6 +363,8 @@ struct MirrorRestore {
     }
 
     void operator()(LocalPlayer& p) {
+        auto const current = currentOwner(context, local());
+        if (!owner.matches(current) || current.playerToken != reinterpret_cast<uintptr_t>(&p)) return;
         if (skin) {
             p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
             p.mFirstPersonAnimationComponent.reset();
@@ -351,13 +385,22 @@ struct MirrorRestore {
         if (savedAir) {
             if (auto slots = HudAirSlots::find(p)) slots->apply(p, *savedAir);
         }
-        visuals::setReplayHudGameType(static_cast<int>(p.getPlayerGameType()));
     }
 };
+
+bool ownsBaseline(Context const& c, core::replay::ObserverOwnerIdentity const& current) {
+    auto const* camera = c.undoCamera.target<CameraRestore>();
+    auto const* mirror = c.undoMirror.target<MirrorRestore>();
+    return c.baseline && c.baseline->guard == c.session.guard && camera && camera->owner.matches(current)
+        && (!c.undoMirror || (mirror && mirror->owner.matches(current)));
+}
+
 bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
+    auto const current = currentOwner(c, local());
+    if (!ownsBaseline(c, current) || current.playerToken != reinterpret_cast<uintptr_t>(&observer)) return false;
     auto* saved = c.undoMirror.target<MirrorRestore>();
     if (!saved) {
-        MirrorRestore restore{subject.getOrCreateUniqueID().rawID, {}, {}, state.followingRecorder};
+        MirrorRestore restore{c, current, subject.getOrCreateUniqueID().rawID, {}, {}, state.followingRecorder};
         if (state.mirrorSkin && observer.mSkin) {
             restore.skin = std::make_shared<SerializedSkinRef>();
             *restore.skin = *observer.mSkin;
@@ -426,6 +469,8 @@ bool empty(Presentation const& s) {
         && !e.lockWeather && e.weatherMode == visuals::ReplayWeatherMode::Recorded;
 }
 void restoreOverrides(Context& c, LocalPlayer& p, Presentation const& next) {
+    // A native mirror restore can re-enter the client before we get to the world overrides.
+    if (local() != &p || !ownsBaseline(c, currentOwner(c, &p))) return;
     auto& base = *c.baseline;
     auto& d    = p.getDimension();
     auto old = c.presentation.load();
@@ -438,20 +483,27 @@ void restoreOverrides(Context& c, LocalPlayer& p, Presentation const& next) {
         if (e.disableFog && !env.disableFog) d.mWeather->mFogLevel = base.weather[2];
     }
 }
-void restoreWorld(Context& c, LocalPlayer& p) {
-    if (c.undoMirror) std::exchange(c.undoMirror, {})(p);
-    restoreOverrides(c, p, {});
+void resetHudGameType(LocalPlayer* player) {
+    int const mode = player ? static_cast<int>(player->getPlayerGameType()) : -1;
+    visuals::setReplayHudGameType(core::protocol::isExplicitPlayerGameType(mode) ? mode : -1);
+}
+void restoreWorld(Context& c) {
+    auto* player = local();
+    // The HUD mode is global, so clear a stale subject even for a skin-only mirror or a departed owner.
+    resetHudGameType(player);
+    if (!player || !ownsBaseline(c, currentOwner(c, player))) return;
+    if (c.undoMirror) std::exchange(c.undoMirror, {})(*player);
+    restoreOverrides(c, *player, {});
 }
 void restorePresentationImpl(Context& c, bool cancelObserverServer) {
     if (cancelObserverServer) cancelServerObserver(c);
-    if (!c.baseline) return;
-    (void)visuals::setReplayContainerKeepOpen(false);
-    auto* player = local();
-    if (player && &player->getLevel() == c.levelIdentity
-        && compat::dimensionIdValue(player->getDimensionId()) == c.baseline->guard.dimensionId) {
-        if (c.undoCamera) std::exchange(c.undoCamera, {})();
-        restoreWorld(c, *player);
+    if (!c.baseline) {
+        resetHudGameType(local());
+        return;
     }
+    (void)visuals::setReplayContainerKeepOpen(false);
+    if (ownsBaseline(c, currentOwner(c, local()))) c.undoCamera();
+    restoreWorld(c);
     c.undoMirror = {};
     c.undoCamera = {};
     if (auto ci = clientInstance()) ci->getOptions().setPlayerViewPerspective(c.baseline->perspective);
@@ -493,6 +545,7 @@ using namespace native;
 
 class WindowsViewDriver final : public game::ICameraPresentationCap {
     game::Context& mContext;
+    Status applyPresentation(WorldGuard, Presentation const&, bool replayingPrevious);
 
 public:
     explicit WindowsViewDriver(game::Context& context) : mContext(context) {}
@@ -508,6 +561,9 @@ public:
 };
 
 Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s) {
+    return applyPresentation(g, s, false);
+}
+Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s, bool replayingPrevious) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
     auto const& cam    = s.camera;
@@ -532,13 +588,24 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
         || (!v.firstPersonHandsVisible && !bits.has(CapBit::FirstPersonHands))
         || (cam.pose && cam.pose->roll && !bits.has(CapBit::CameraRoll)))
         return unavailable(__func__);
-    bool const restoreAndCancel = cam.clearMode == ClearCameraMode::RestoreAndCancel;
-    if (empty(s)) {
-        if (!restoreAndCancel) c.undoCamera = {};
-        restorePresentationImpl(c, restoreAndCancel);
+    auto*      p           = local();
+    auto const current     = currentOwner(c, p);
+    bool const sameOwner   = ownsBaseline(c, current);
+    bool const emptyTarget = empty(s);
+    auto const previous    = sameOwner ? c.presentation.load() : nullptr;
+    auto const plan        = core::replay::evaluatePresentationTransition({
+        .emptyTarget       = emptyTarget,
+        .restoreAndCancel  = cam.clearMode == ClearCameraMode::RestoreAndCancel,
+        .nativeFreeMode    = cam.mode == CameraMode::NativeFree,
+        .hasActiveBaseline = sameOwner,
+        .hasPreviousMirror = bool(previous),
+    });
+    if (emptyTarget) {
+        if (plan.clearCameraUndoBeforeRestore && sameOwner) c.undoCamera.target<CameraRestore>()->undo.clear();
+        restorePresentationImpl(c, plan.cancelServerObserverBeforeApply);
         return okStatus();
     }
-    auto* p       = local();
+    if (!current.valid()) return stale(__func__);
     auto& l       = p->getLevel();
     auto& dim     = p->getDimension();
     auto& options = clientInstance()->getOptions();
@@ -579,8 +646,8 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
         if (!a || a->getDimensionId() != p->getDimensionId()) return stale(__func__);
         visible->hiddenUniqueIds.insert(a->getOrCreateUniqueID().rawID);
     }
-    auto next     = std::make_shared<Presentation const>(s);
-    auto previous = c.presentation.load();
+    auto next = std::make_shared<Presentation const>(s);
+    if (c.baseline && !sameOwner) restorePresentationImpl(c, false);
     if (!c.baseline) {
         Context::Baseline base{
             g,
@@ -591,27 +658,31 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
         };
         if (dim.mHasWeather && dim.mWeather)
             base.weather = {dim.mWeather->mRainLevel, dim.mWeather->mLightningLevel, dim.mWeather->mFogLevel};
-        c.baseline = base;
+        c.undoCamera = CameraRestore{c, current, {}};
+        c.baseline   = base;
     }
     auto rollback = [&] {
         c.presentation.store(next);
-        restorePresentation(c);
-        if (previous) (void)applyPresentation(g, *previous);
+        restorePresentationImpl(c, false);
+        // Preserve the pending observer even when replaying an earlier NativeFree presentation.
+        if (plan.rollbackReplaysPrevious && previous && current.matches(currentOwner(c, local())))
+            (void)applyPresentation(g, *previous, true);
     };
     try {
-        auto const* saved = c.undoMirror.target<MirrorRestore>();
-        if (saved && subject && saved->subjectId == subject->getOrCreateUniqueID().rawID
-            && saved->recorder == o.followingRecorder && bool(saved->skin) == o.mirrorSkin
-            && bool(saved->hud) == o.mirrorHud)
-            restoreOverrides(c, *p, s);
-        else restoreWorld(c, *p);
+        if (plan.restoreBeforeApply) {
+            auto const* saved = c.undoMirror.target<MirrorRestore>();
+            if (saved && saved->owner.matches(current) && subject
+                && saved->subjectId == subject->getOrCreateUniqueID().rawID && saved->recorder == o.followingRecorder
+                && bool(saved->skin) == o.mirrorSkin && bool(saved->hud) == o.mirrorHud)
+                restoreOverrides(c, *p, s);
+            else restoreWorld(c);
+        } else resetHudGameType(p);
         if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
             throw std::runtime_error("Container hook unavailable");
         if (cam.mode == CameraMode::NativeFree) {
-            if (restoreAndCancel) {
-                cancelServerObserver(c);
-                if (c.undoCamera) std::exchange(c.undoCamera, {})();
-            } else c.undoCamera = {};
+            if (!ownsBaseline(c, currentOwner(c, local()))) throw std::runtime_error("Camera owner changed");
+            if (cam.clearMode == ClearCameraMode::RestoreAndCancel) c.undoCamera();
+            else c.undoCamera.target<CameraRestore>()->undo.clear();
         } else if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
         if ((o.mirrorHud || o.mirrorSkin) && !mirror(c, *p, *static_cast<Player*>(subject), o)) {
             rollback();
@@ -675,6 +746,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
             if (env.disableFog) w.mFogLevel = 0;
         }
         c.presentation.store(std::move(next));
+        if (plan.cancelServerObserverOnCommit && !replayingPrevious) cancelServerObserver(c);
         return okStatus();
     } catch (...) {
         rollback();

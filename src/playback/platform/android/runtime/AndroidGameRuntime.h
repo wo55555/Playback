@@ -5,6 +5,7 @@
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ObserverStateLease.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
@@ -344,6 +345,9 @@ public:
     }
     [[nodiscard]] bool                      hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool                      isOnGameThread() const noexcept;
+    // A non-explicit baseline (including -1) still masks the temporary native mode.
+    [[nodiscard]] std::optional<int32_t>
+    observerBaselineGameType(core::replay::ObserverOwnerIdentity const& current) const noexcept;
     bool                                    popTopScreenIfExpected(std::string_view expected);
     [[nodiscard]] bool                      hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<game::Vec3> clipCameraRay(game::Vec3 anchor, game::Vec3 target) const;
@@ -739,6 +743,7 @@ public:
     void onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting);
 
 private:
+    [[nodiscard]] static uint64_t observerRuntimeId(void* player) noexcept;
     bool emitClientTick(bool authorized);
     AndroidGameRuntime();
     ~AndroidGameRuntime();
