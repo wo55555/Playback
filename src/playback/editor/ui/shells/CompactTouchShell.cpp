@@ -1485,52 +1485,43 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             rightX = pillX - 8.0f * s;
         }
 
-        // Perspective toggle pill: 1P / 3P when following, Free / Free · 3P in free-cam.
-        bool const        following = ctx.state.followingRecordedPlayer;
-        std::string const perspLabel =
-            following ? (ctx.state.followThirdPerson ? "playback.refactorEditor.compactShell.cameraFollow3p"_tr()
-                                                     : "playback.refactorEditor.compactShell.cameraFollow1p"_tr())
-                      : (ctx.state.allowFreeCamThirdPerson
-                             ? ("playback.refactorEditor.compactShell.cameraFree"_tr() + " · "
-                                + "playback.refactorEditor.compactShell.cameraFollow3p"_tr())
-                             : "playback.refactorEditor.compactShell.cameraFree"_tr());
-        char const* const perspIcon = following ? (ctx.state.followThirdPerson ? ICON_USER : ICON_EYE)
-                                                : (ctx.state.allowFreeCamThirdPerson ? ICON_USER : ICON_CAMERA);
-        bool const        perspActive = following ? ctx.state.followThirdPerson : ctx.state.allowFreeCamThirdPerson;
-        float const       perspW      = std::max(84.0f * s, ImGui::CalcTextSize(perspLabel.c_str()).x + 44.0f * s);
-        float const       perspX      = rightX - perspW;
+        // Perspective toggle pill: 1P / 3P when following (touch has no F5 key).
+        bool const following = ctx.state.followingRecordedPlayer;
+        if (following) {
+            std::string const perspLabel = ctx.state.followThirdPerson
+                                             ? "playback.refactorEditor.compactShell.cameraFollow3p"_tr()
+                                             : "playback.refactorEditor.compactShell.cameraFollow1p"_tr();
+            char const* const perspIcon   = ctx.state.followThirdPerson ? ICON_USER : ICON_EYE;
+            bool const        perspActive = ctx.state.followThirdPerson;
+            float const       perspW = std::max(84.0f * s, ImGui::CalcTextSize(perspLabel.c_str()).x + 44.0f * s);
+            float const       perspX = rightX - perspW;
 
-        ImGui::SetNextWindowPos({perspX, pillY});
-        ImGui::SetNextWindowSize({perspW, pillH});
-        ImGui::Begin("##CompactPerspectivePill", nullptr, overlayFlags);
-        ImVec2 const winPos = ImGui::GetWindowPos();
-        drawSurfaceCard(
-            ImGui::GetWindowDrawList(),
-            winPos,
-            {winPos.x + perspW, winPos.y + pillH},
-            pillH * 0.5f,
-            theme::kGlassBg,
-            theme::kGlassBorder
-        );
-        ImGui::SetCursorPos({0.0f, 0.0f});
-        if (compactButton(
-                "##perspective-toggle",
-                perspLabel.c_str(),
-                {perspW, pillH},
-                {.style = ButtonStyle::Flat, .active = perspActive, .rounding = pillH * 0.5f, .icon = perspIcon},
-                s
-            )) {
-            if (following) {
+            ImGui::SetNextWindowPos({perspX, pillY});
+            ImGui::SetNextWindowSize({perspW, pillH});
+            ImGui::Begin("##CompactPerspectivePill", nullptr, overlayFlags);
+            ImVec2 const winPos = ImGui::GetWindowPos();
+            drawSurfaceCard(
+                ImGui::GetWindowDrawList(),
+                winPos,
+                {winPos.x + perspW, winPos.y + pillH},
+                pillH * 0.5f,
+                theme::kGlassBg,
+                theme::kGlassBorder
+            );
+            ImGui::SetCursorPos({0.0f, 0.0f});
+            if (compactButton(
+                    "##perspective-toggle",
+                    perspLabel.c_str(),
+                    {perspW, pillH},
+                    {.style = ButtonStyle::Flat, .active = perspActive, .rounding = pillH * 0.5f, .icon = perspIcon},
+                    s
+                )) {
                 state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
                 action.value = !ctx.state.followThirdPerson;
                 ctx.submitAction(std::move(action));
-            } else {
-                state::EditorAction action{state::EditorActionType::SetAllowFreeCamThirdPerson};
-                action.value = !ctx.state.allowFreeCamThirdPerson;
-                ctx.submitAction(std::move(action));
             }
+            ImGui::End();
         }
-        ImGui::End();
     }
 
     // 5. Centered two-row bottom dock.
