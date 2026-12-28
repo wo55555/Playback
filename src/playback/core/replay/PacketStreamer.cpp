@@ -457,6 +457,8 @@ void PacketStreamer::beginExternalSnapshot(
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        mRecordedHotbarSlot.reset();
+        mEntityHotbarSlots.clear();
         resetSubChunkWaveState(currentSubChunkReqCount);
         staleActorIds = mAcceptedRoster.spawnedEntityUniqueIds();
         mEntityRoster.clear();
@@ -819,8 +821,6 @@ void PacketStreamer::discardQueuedDispatches() noexcept {
 
 void PacketStreamer::clearPendingQueuesLocked() noexcept {
     mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
-    mRecordedHotbarSlot.reset();
-    mEntityHotbarSlots.clear();
     mRecordedArmorMode  = protocol::ArmorWireMode::Unknown;
     mRecordedArmorSlots = {};
     mHasRecordedArmor   = false;
@@ -881,6 +881,8 @@ void PacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReqCount)
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        mRecordedHotbarSlot.reset();
+        mEntityHotbarSlots.clear();
         resetSubChunkWaveState(currentSubChunkReqCount);
         mEntityRoster.clear();
         mPlayerUuidChoices.clear();

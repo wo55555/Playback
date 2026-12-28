@@ -8,6 +8,7 @@
 #include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 #include "mc/world/level/storage/GameRuleId.h"
 #include "mc/world/level/storage/GameRules.h"
+#include "playback/core/events/LifecycleBus.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/model/ReplayWorldSpec.h"
@@ -548,52 +549,86 @@ Status deleteReplayWorld(Context& c, std::string_view id) try {
 } catch (...) {
     return failed(__func__);
 }
-Status changeDimension(Context& c, WorldGuard g, DimensionChangeRequest const& r) {
+struct AckFallbackState {
+    std::uint64_t sessionId{};
+    std::int32_t  targetDimensionId{};
+    bool          queued{};
+};
+
+Status changeDimension(
+    Context& c, WorldGuard g, DimensionChangeRequest const& r, AckFallbackState& ackFallback
+) {
     WORLD_GUARD();
     if (!core::replay::validReplayTeleport(r.targetDimensionId, r.spawnPos.x, r.spawnPos.y, r.spawnPos.z))
         return invalid(__func__);
     auto t = teleportServer(c, g, r.targetDimensionId, r.spawnPos, 0, 0, [&c](Status status) {
         if (auto* e = errorOf(status)) {
+            std::lock_guard lock(c.mutex);
             c.transition.progress = NativeProgress::Failed;
             c.transition.error    = e->reason;
-        } else c.transition.progress = NativeProgress::Ready;
+        }
     });
     if (auto* e = errorOf(t)) return *e;
+    ackFallback = {};
+    std::lock_guard lock(c.mutex);
     c.transition              = {NativeProgress::Pending, g.sessionId, r.targetDimensionId, false, {}};
     c.transitionTargetSession =
         core::replay::replayInitialTargetSession(g.sessionId, g.dimensionId, r.targetDimensionId);
     return okStatus();
 }
-core::replay::ReplayDimensionFacts dimensionFacts(Context& c) {
+core::replay::ReplayDimensionFacts dimensionFacts(Context& c, AckFallbackState const& ackFallback) {
+    auto* const p          = local();
+    bool const  chunkReady = p && bool(p->getDimension().mChunkSource);
     // A same-dimension relocation can already have a renderable world before the server dispatch completes.
     std::lock_guard lock(c.mutex);
     auto const& s = c.session;
+    bool const  allowPendingAck = ackFallback.queued && ackFallback.sessionId == c.transition.sessionId
+                               && ackFallback.targetDimensionId == c.transition.targetDimensionId;
+    bool const  worldReady = !c.serverPending
+        && core::events::isClientWorldReadyForDimensionTransition(
+            s,
+            {.identity       = s.guard.sessionId != 0,
+             .tickReady      = true,
+             .chunkReady     = chunkReady,
+             .dimensionValid = s.guard.dimensionId >= 0},
+            allowPendingAck
+        );
     return {
         .progress      = c.transition.progress,
         .targetSession = c.transitionTargetSession,
         .liveSession   = s.guard.sessionId,
         .targetId      = c.transition.targetDimensionId,
         .liveId        = s.guard.dimensionId,
-        .worldReady    = s.worldReady && !c.serverPending,
+        .worldReady    = worldReady,
         .waitingForAck = s.waitingForDimensionAck,
     };
 }
-Result<DimensionStatus> dimensionStatus(Context& c) {
+Result<DimensionStatus> dimensionStatus(Context& c, AckFallbackState& ackFallback) {
     if (!c.onOwner()) return wrongThread(__func__);
-    auto const facts     = dimensionFacts(c);
-    auto status          = c.transition;
+    auto const      facts = dimensionFacts(c, ackFallback);
+    DimensionStatus status;
+    {
+        std::lock_guard lock(c.mutex);
+        status = c.transition;
+    }
     status.progress      = core::replay::pollReplayDimension(facts);
     status.waitingForAck = facts.waitingForAck;
+    if (status.progress == NativeProgress::Failed || status.progress == NativeProgress::Idle) ackFallback = {};
     return status;
 }
-Status retryDimensionChangeAck(Context& c, WorldGuard g) {
+Status retryDimensionChangeAck(Context& c, WorldGuard g, AckFallbackState& ackFallback) {
     WORLD_GUARD();
-    if (core::replay::decideReplayDimensionAck(dimensionFacts(c)) != ReplayLifecycleDecision::Allow)
+    if (core::replay::decideReplayDimensionAck(dimensionFacts(c, ackFallback)) != ReplayLifecycleDecision::Allow)
         return stale(__func__);
     PlayerActionPacket ack{};
     ack.mAction    = PlayerActionType::ChangeDimensionAck;
     ack.mRuntimeId = local()->getRuntimeID();
     clientInstance()->getPacketSender().sendToServer(ack);
+    std::lock_guard lock(c.mutex);
+    if (c.transition.progress == NativeProgress::Pending && c.transitionTargetSession == g.sessionId
+        && c.transition.targetDimensionId == g.dimensionId) {
+        ackFallback = {c.transition.sessionId, c.transition.targetDimensionId, true};
+    }
     return okStatus();
 }
 
@@ -627,7 +662,8 @@ namespace playback::platform::windows::drivers {
 class WindowsWorldSessionDriver final : public game::IWorldSessionCap {
     game::Context& mContext;
     // A sweep or a subsequent launch can replace Context::launch before native entry finishes.
-    std::string mCancelledLevelId;
+    std::string                                   mCancelledLevelId;
+    game::world::session::AckFallbackState        mAckFallback;
 
 public:
     explicit WindowsWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -666,16 +702,16 @@ public:
         return game::world::session::leaveReplayWorld(mContext, guard, mCancelledLevelId);
     }
     game::Status changeDimension(game::WorldGuard guard, game::DimensionChangeRequest const& request) override {
-        return game::world::session::changeDimension(mContext, guard, request);
+        return game::world::session::changeDimension(mContext, guard, request, mAckFallback);
     }
     game::Result<game::DimensionStatus> dimensionStatus() override {
-        return game::world::session::dimensionStatus(mContext);
+        return game::world::session::dimensionStatus(mContext, mAckFallback);
     }
     game::Status deleteReplayWorld(std::string_view levelId) override {
         return game::world::session::deleteReplayWorld(mContext, levelId);
     }
     game::Status retryDimensionChangeAck(game::WorldGuard guard) override {
-        return game::world::session::retryDimensionChangeAck(mContext, guard);
+        return game::world::session::retryDimensionChangeAck(mContext, guard, mAckFallback);
     }
 };
 

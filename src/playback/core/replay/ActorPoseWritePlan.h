@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/EntityPoseInterpolation.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -57,14 +58,41 @@ struct RenderPoseWritePlan : ActorPoseWrite {
     bool        syncAabb{};
 };
 
-[[nodiscard]] constexpr RenderPoseWritePlan
+[[nodiscard]] inline bool isFinitePosition(EntityRenderPosition const& p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+
+[[nodiscard]] inline bool isFiniteRot(ActorRot const& r) noexcept {
+    return std::isfinite(r.pitch) && std::isfinite(r.yaw);
+}
+
+[[nodiscard]] inline bool isFinitePoseSnapshot(ActorPoseSnapshot const& snap) noexcept {
+    return isFinitePosition(snap.pos) && isFinitePosition(snap.posDelta) && isFiniteRot(snap.rot)
+        && std::isfinite(snap.headYaw) && std::isfinite(snap.bodyYaw);
+}
+
+[[nodiscard]] inline bool isFiniteActorPoseWrite(ActorPoseWrite const& write) noexcept {
+    return (!write.writePos
+            || (isFinitePosition(write.pos) && isFinitePosition(write.posPrev)
+                && isFinitePosition(write.posDelta)))
+        && isFiniteRot(write.rot) && isFiniteRot(write.rotPrev) && std::isfinite(write.head)
+        && std::isfinite(write.headO) && std::isfinite(write.body) && std::isfinite(write.bodyO);
+}
+
+[[nodiscard]] inline bool isFiniteWalkAnimSample(EntityWalkAnimationSample const& walk) noexcept {
+    return std::isfinite(walk.speed) && std::isfinite(walk.pos);
+}
+
+[[nodiscard]] inline RenderPoseWritePlan
 makeRenderPosePlan(bool writePos, EntityRenderPose const& pose, EntityRenderPosition posDelta) noexcept {
-    auto const pos = pose.position;
+    auto const     pos       = pose.position;
     ActorRot const rot{pose.pitch, pose.yaw};
+    bool const     safePos   = writePos && isFinitePosition(pos);
+    auto const     safeDelta = isFinitePosition(posDelta) ? posDelta : EntityRenderPosition{};
     return {
-        {writePos, pos, pos, posDelta, rot, rot, pose.headYaw, pose.headYaw, pose.bodyYaw, pose.bodyYaw},
-        {writePos, writePos, pos, rot, pose.headYaw, true, true},
-        writePos,
+        {safePos, pos, pos, safeDelta, rot, rot, pose.headYaw, pose.headYaw, pose.bodyYaw, pose.bodyYaw},
+        {safePos, safePos, pos, rot, pose.headYaw, true, true},
+        safePos,
     };
 }
 
@@ -72,9 +100,11 @@ struct RenderFreezeWritePlan : ActorPoseWrite {
     bool clearInterpStepsOnly{};
 };
 
-[[nodiscard]] constexpr RenderFreezeWritePlan makeRenderFreezePlan(ActorPoseSnapshot const& snap) noexcept {
+[[nodiscard]] inline RenderFreezeWritePlan makeRenderFreezePlan(ActorPoseSnapshot const& snap) noexcept {
+    bool const safePos   = isFinitePosition(snap.pos);
+    auto const safeDelta = isFinitePosition(snap.posDelta) ? snap.posDelta : EntityRenderPosition{};
     return {
-        {true, snap.pos, snap.pos, snap.posDelta, snap.rot, snap.rot, snap.headYaw, snap.headYaw, snap.bodyYaw, snap.bodyYaw},
+        {safePos, snap.pos, snap.pos, safeDelta, snap.rot, snap.rot, snap.headYaw, snap.headYaw, snap.bodyYaw, snap.bodyYaw},
         true,
     };
 }
@@ -113,7 +143,7 @@ struct ResetWritePlan {
     float                 interpHeadYaw{};
 };
 
-[[nodiscard]] constexpr ResetWritePlan makeResetPlan(ActorPoseSnapshot const& snap, float savedInterpHeadYaw) noexcept {
+[[nodiscard]] inline ResetWritePlan makeResetPlan(ActorPoseSnapshot const& snap, float savedInterpHeadYaw) noexcept {
     return {makeRenderFreezePlan(snap), true, snap.pos, snap.rot, savedInterpHeadYaw};
 }
 
@@ -138,19 +168,27 @@ struct WalkAnimWritePlan {
     float pos{};
 };
 
-[[nodiscard]] constexpr std::optional<WalkAnimWritePlan> makeWalkAnimPlan(
+[[nodiscard]] inline bool isFiniteWalkAnimPlan(WalkAnimWritePlan const& plan) noexcept {
+    return std::isfinite(plan.speedO)
+        && (!plan.writePos || (std::isfinite(plan.speed) && std::isfinite(plan.pos)));
+}
+
+[[nodiscard]] inline std::optional<WalkAnimWritePlan> makeWalkAnimPlan(
     bool                                            hasValidPose,
     std::optional<EntityWalkAnimationSample> const& walk,
     float                                           savedSpeed,
     bool                                            paused
 ) noexcept {
-    if (hasValidPose && walk) return WalkAnimWritePlan{walk->speed, walk->speed, true, walk->pos};
-    if (paused) return WalkAnimWritePlan{savedSpeed, savedSpeed, false, 0.0f};
+    if (hasValidPose && walk && isFiniteWalkAnimSample(*walk)) {
+        return WalkAnimWritePlan{walk->speed, walk->speed, true, walk->pos};
+    }
+    if (paused && std::isfinite(savedSpeed)) return WalkAnimWritePlan{savedSpeed, savedSpeed, false, 0.0f};
     return std::nullopt;
 }
 
 template <class PreviousSpeed, class Speed, class Position>
-constexpr void applyWalkAnimPlan(PreviousSpeed& speedO, Speed& speed, Position& pos, WalkAnimWritePlan const& plan) {
+inline void applyWalkAnimPlan(PreviousSpeed& speedO, Speed& speed, Position& pos, WalkAnimWritePlan const& plan) {
+    if (!isFiniteWalkAnimPlan(plan)) return;
     speedO = plan.speedO;
     if (plan.writePos) {
         speed = plan.speed;

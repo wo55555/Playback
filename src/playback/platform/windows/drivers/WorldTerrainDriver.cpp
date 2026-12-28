@@ -166,14 +166,18 @@ ColumnState stateOf(std::shared_ptr<LevelChunk> const& chunk) {
         {}
     };
 }
-bool columnReady(std::shared_ptr<LevelChunk> const& chunk) {
+bool columnReady(std::shared_ptr<LevelChunk> const& chunk, bool allowPlaceholder = false) {
     auto const state = stateOf(chunk);
-    return core::replay::terrainColumnReady(state.loaded, state.empty, false);
+    return core::replay::terrainInjectionColumnReady(state.loaded, state.empty, allowPlaceholder);
 }
 } // namespace
 
 namespace {
 namespace terrain {
+bool isReplayIsolationActive(Context& c) {
+    std::lock_guard lock(c.mutex);
+    return c.simulation.isolated;
+}
 std::optional<bool> hasBlockEntity(Context& c, WorldGuard g, int x, int y, int z) try {
     if (check(c, g, __func__).code != ErrorCode::None) return std::nullopt;
     auto* player = local();
@@ -336,7 +340,7 @@ Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, 
 Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey k) {
     WORLD_GUARD();
     auto chunk = column(k);
-    if (!columnReady(chunk)) return busy(__func__);
+    if (!columnReady(chunk, isReplayIsolationActive(c))) return busy(__func__);
     ColumnLease lease{c.ticket(), g, k};
     c.leases.emplace(lease.id.sequence, std::make_pair(lease, std::move(chunk)));
     return lease;
@@ -432,7 +436,8 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
         Action                                    action;
     };
     std::vector<Target> targets;
-    auto&               center = *sub.mCenterPos;
+    auto&               center           = *sub.mCenterPos;
+    bool const          allowPlaceholder = isReplayIsolationActive(c);
     for (auto const& entry : *sub.mSubChunkData) {
         auto const point  = sectionPosition(center, entry);
         auto const action = core::replay::planTerrainInjection(
@@ -441,7 +446,7 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
         if (action == Action::Ignore) continue;
         if (action == Action::Invalid) return invalid(__func__);
         auto chunk = column({int(point.x), int(point.z)});
-        if (!columnReady(chunk)) return busy(__func__);
+        if (!columnReady(chunk, allowPlaceholder)) return busy(__func__);
         auto* sc = chunk->getSubChunk(short(point.y));
         if (!sc) return busy(__func__);
         if (core::replay::terrainInjectionBusy(sectionState(static_cast<S>(sc->mSubChunkState)))) return busy(__func__);
@@ -455,7 +460,7 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
     Synthetic scope(packet.get());
     auto&     region = local()->getDimensionBlockSource();
     for (auto& [chunk, y, entry, action] : targets) {
-        if (!columnReady(chunk)) return failed(__func__);
+        if (!columnReady(chunk, allowPlaceholder)) return failed(__func__);
         auto* sc = chunk->getSubChunk(y);
         if (!sc) return failed(__func__);
         compat::clearBlockEntitiesInSubChunk(*chunk, y, region);
@@ -477,7 +482,7 @@ Status applySubChunk(Context& c, WorldGuard g, std::string_view payload) try {
 Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey k, int8_t y) {
     WORLD_GUARD();
     auto chunk = column(k);
-    if (!columnReady(chunk)) return busy(__func__);
+    if (!columnReady(chunk, isReplayIsolationActive(c))) return busy(__func__);
     auto& level  = local()->getLevel();
     auto  packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
     if (!packet) return unavailable(__func__);
@@ -498,7 +503,7 @@ Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
     if (!std::in_range<int>(int64_t(k.first) * 16) || !std::in_range<int>(int64_t(k.second) * 16))
         return invalid(__func__);
     auto chunk = column(k);
-    if (!columnReady(chunk)) return busy(__func__);
+    if (!columnReady(chunk, isReplayIsolationActive(c))) return busy(__func__);
     auto& dim      = local()->getDimension();
     auto* renderer = clientInstance()->getLevelRenderer();
     if (!renderer) return unavailable(__func__);
@@ -544,7 +549,10 @@ public:
     game::Result<bool> isColumnReadyForInjection(game::WorldGuard guard, game::ColumnKey key) override {
         auto state = readColumnState(guard, key);
         if (auto e = game::errorOf(state)) return *e;
-        return std::get<0>(state).ready();
+        auto const& column = std::get<0>(state);
+        return core::replay::terrainInjectionColumnReady(
+            column.loaded, column.empty, game::world::terrain::isReplayIsolationActive(mContext)
+        );
     }
     game::SubChunkPresence readSubChunkPresence(game::WorldGuard guard, game::ColumnKey key, int8_t y) override {
         return game::world::terrain::readSubChunkPresence(mContext, guard, key, y);

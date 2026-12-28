@@ -31,6 +31,7 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/ui/PointerOwnership.h"
@@ -51,6 +52,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/shared_types/legacy/actor/ActorLocation.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/entity/components/AttributesComponent.h"
@@ -68,6 +70,7 @@
 #include "mc/world/attribute/AttributeModificationContext.h"
 #include "mc/world/attribute/BaseAttributeMap.h"
 #include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/GameType.h"
 #include "mc/world/level/Level.h"
 
@@ -79,16 +82,61 @@
 namespace playback::game {
 namespace native {
 uint64_t cancelServerObserver(Context& c);
+
+core::replay::HudItemFingerprint hudItemFingerprint(::ItemStack const& item) {
+    using core::replay::HudItemFingerprint;
+    using core::replay::HudItemFingerprintKind;
+    if (item.isNull() || !static_cast<bool>(item) || item.mCount == 0) {
+        return {HudItemFingerprintKind::Air, {}};
+    }
+    auto saveContext = SaveContextFactory::createCloneSaveContext();
+    if (!saveContext) return {HudItemFingerprintKind::Unknown, {}};
+    auto tag = item.save(*saveContext);
+    if (!tag) return {HudItemFingerprintKind::Unknown, {}};
+    auto bytes = tag->toBinaryNbt(true);
+    if (bytes.empty()) return {HudItemFingerprintKind::Unknown, {}};
+    return {HudItemFingerprintKind::ValidItem, std::move(bytes)};
+}
+
 namespace {
 using namespace platform::windows::replay;
 using core::replay::ObserverHudAttributeWriteMode;
 using core::replay::ObserverHudStep;
 using ArmorSlot = SharedTypes::Legacy::ArmorSlot;
 constexpr std::array HudArmorSlots{ArmorSlot::Head, ArmorSlot::Torso, ArmorSlot::Legs, ArmorSlot::Feet};
-bool                 sameHudStack(ItemStack const& left, ItemStack const& right) {
-    if (left.isNull() || right.isNull()) return left.isNull() && right.isNull();
+bool                 isEmptyHudStack(ItemStack const& item) {
+    return item.isNull() || !static_cast<bool>(item) || item.mCount == 0;
+}
+bool sameHudStack(ItemStack const& left, ItemStack const& right) {
+    bool const leftEmpty  = isEmptyHudStack(left);
+    bool const rightEmpty = isEmptyHudStack(right);
+    if (leftEmpty || rightEmpty) return leftEmpty && rightEmpty;
     return left.getId() == right.getId() && left.hasSameAuxValue(right) && left.mCount == right.mCount
         && left.hasSameUserData(right);
+}
+core::replay::HudItemFingerprint slotLiveFingerprint(
+    core::replay::HudSlotMirrorState const& slotState, ItemStack const& writtenStack, ItemStack const& live
+) {
+    if (slotState.dirty && slotState.written.isKnown() && sameHudStack(live, writtenStack)) {
+        return slotState.written;
+    }
+    return hudItemFingerprint(live);
+}
+core::replay::HudItemFingerprint slotTargetFingerprint(
+    core::replay::HudSlotMirrorState const& slotState, ItemStack const& writtenStack, ItemStack const& target
+) {
+    if (slotState.dirty && slotState.written.isKnown() && sameHudStack(target, writtenStack)) {
+        return slotState.written;
+    }
+    return hudItemFingerprint(target);
+}
+core::replay::HudItemFingerprint slotBaselineFingerprint(
+    core::replay::HudSlotMirrorState const& slotState, ItemStack const& savedStack, ItemStack const& live
+) {
+    if (slotState.hasBaseline && slotState.baseline.isKnown() && sameHudStack(live, savedStack)) {
+        return slotState.baseline;
+    }
+    return hudItemFingerprint(live);
 }
 
 std::array<Attribute const*, 6> hudAttributes() {
@@ -146,6 +194,20 @@ void notifyAttributeModified(MapT& attributes, AttributeInstance& instance) {
     }
 }
 
+bool sameHudAttribute(
+    Player& observer, FollowedHudMirror::SavedAttribute const& value, ObserverHudAttributeWriteMode mode
+) {
+    auto const& attribute = Attribute::getByName(value.name);
+    if (*attribute.mName != value.name) return true;
+    auto const* current = game::compat::findActorAttributeInstance(observer, attribute);
+    if (!current) return true;
+    bool const  isHealth = value.name == *SharedAttributes::HEALTH().mName;
+    float const target   = core::replay::clampObserverHudAttributeValue(isHealth, value.current, mode);
+    return current->mCurrentValue == target && current->mCurrentMinValue == value.min
+        && current->mCurrentMaxValue == value.max && current->mDefaultValue == value.defaultValue
+        && current->mDefaultMinValue == value.defaultMin && current->mDefaultMaxValue == value.defaultMax;
+}
+
 void writeHudAttribute(
     Player& observer, FollowedHudMirror::SavedAttribute const& value, ObserverHudAttributeWriteMode mode
 ) {
@@ -181,24 +243,23 @@ void writeHudAttribute(
     }
 }
 
-void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, int selected) {
+void syncHotbar(
+    Player& observer, Player& subject, ReplayHotbarStore const& hotbars, FollowedHudMirror& mirror, int selected
+) {
     using core::replay::ReplayHotbarItemSource;
-    ReplayHotbar const* hotbar = nullptr;
-    auto const          tracked = mirror.hotbars.entries.find(subject.getRuntimeID().rawID);
-    if (tracked != mirror.hotbars.entries.end()) hotbar = &tracked->second;
-    auto&     inventory        = observer.getInventory();
-    auto&     subjectInventory = subject.getInventory();
-    int const liveSelected     = observer.getSelectedItemSlot();
-    if (liveSelected != mirror.writtenSelected) mirror.savedSelected = liveSelected;
+    ReplayHotbar const* hotbar           = hotbars.cache.find(subject.getRuntimeID().rawID);
+    auto&               inventory        = observer.getInventory();
+    auto&               subjectInventory = subject.getInventory();
+    int const           liveSelected     = observer.getSelectedItemSlot();
+    mirror.state.hotbarMirrored          = true;
     for (int slot = 0; slot < core::replay::kHotbarSlotCount; ++slot) {
-        auto const  index = static_cast<size_t>(slot);
-        auto const& live  = inventory.getItem(slot);
-        if (mirror.writtenSelected < 0 || !sameHudStack(live, mirror.writtenHotbar[index])) {
-            mirror.savedHotbar[index] = live;
-        }
+        auto const  index     = static_cast<size_t>(slot);
+        auto&       slotState = mirror.state.hotbar[index];
+        auto const& live      = inventory.getItem(slot);
+        auto const  liveFp    = slotLiveFingerprint(slotState, mirror.writtenHotbar[index], live);
         // Remote inventories may be incomplete. Equipment packets fill gaps; the held item wins.
         ItemStack item = subjectInventory.getItem(slot);
-        switch (core::replay::resolveReplayHotbarItemSource(slot == selected, item.isNull(), hotbar != nullptr)) {
+        switch (core::replay::resolveReplayHotbarItemSource(slot == selected, isEmptyHudStack(item), hotbar != nullptr)) {
         case ReplayHotbarItemSource::RemoteInventory:
             break;
         case ReplayHotbarItemSource::EquipmentCache:
@@ -208,13 +269,90 @@ void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, in
             item = subject.getCarriedItem();
             break;
         }
-        if (mirror.forceWrite || !sameHudStack(item, live)) inventory.setItem(slot, item);
+        auto const targetFp = slotTargetFingerprint(slotState, mirror.writtenHotbar[index], item);
+        if (!targetFp.isKnown()) continue;
+        if (!core::replay::shouldWriteSlot(slotState, liveFp, targetFp, mirror.state.forceWrite)) {
+            if (slotState.dirty && liveFp.isKnown()) {
+                mirror.writtenHotbar[index] = live;
+                slotState.written           = liveFp;
+            }
+            continue;
+        }
+        if (core::replay::shouldRefreshBaselineOnExternalChange(slotState, liveFp)) {
+            mirror.savedHotbar[index] = live;
+            slotState.baseline        = liveFp;
+            slotState.hasBaseline     = true;
+        } else if (!core::replay::hasRestorableBaseline(slotState)) {
+            continue;
+        }
+        inventory.setItem(slot, item);
         mirror.writtenHotbar[index] = item;
+        core::replay::recordSlotWrite(slotState, targetFp);
     }
-    if (liveSelected != selected && observer.mInventory) {
+    if (mirror.state.selection.shouldWrite(liveSelected, selected, mirror.state.forceWrite) && observer.mInventory) {
         (void)observer.mInventory->selectSlot(selected, ContainerID::Inventory);
+        mirror.state.selection.recordWrite(liveSelected, selected);
+    } else if (!mirror.state.selection.dirty && core::replay::isValidHotbarSlot(liveSelected)
+               && liveSelected == selected) {
+        mirror.state.selection.baseline    = liveSelected;
+        mirror.state.selection.hasBaseline = true;
     }
-    mirror.writtenSelected = selected;
+}
+
+void syncArmor(Player& observer, Player& subject, FollowedHudMirror& mirror) {
+    bool const forceWrite = mirror.state.forceWrite;
+    for (size_t i = 0; i < HudArmorSlots.size(); ++i) {
+        auto const slot      = HudArmorSlots[i];
+        auto&      slotState = mirror.state.armor[i];
+        auto const live      = observer.getArmor(slot);
+        auto const target    = subject.getArmor(slot);
+        auto const liveFp    = slotLiveFingerprint(slotState, mirror.writtenArmor[i], live);
+        auto const targetFp  = slotTargetFingerprint(slotState, mirror.writtenArmor[i], target);
+        if (!targetFp.isKnown()) continue;
+        if (!core::replay::shouldWriteSlot(slotState, liveFp, targetFp, forceWrite)) {
+            if (slotState.dirty && liveFp.isKnown()) {
+                mirror.writtenArmor[i] = live;
+                slotState.written      = liveFp;
+            }
+            continue;
+        }
+        if (core::replay::shouldRefreshBaselineOnExternalChange(slotState, liveFp)) {
+            mirror.savedArmor[i]  = live;
+            slotState.baseline    = liveFp;
+            slotState.hasBaseline = true;
+        } else if (!core::replay::hasRestorableBaseline(slotState)) {
+            continue;
+        }
+        observer.setArmor(slot, target);
+        mirror.writtenArmor[i] = target;
+        core::replay::recordSlotWrite(slotState, targetFp);
+    }
+}
+
+void syncOffhand(Player& observer, Player& subject, FollowedHudMirror& mirror) {
+    auto&      slotState = mirror.state.offhand;
+    auto const live      = observer.getOffhandSlot();
+    auto const target    = subject.getOffhandSlot();
+    auto const liveFp    = slotLiveFingerprint(slotState, mirror.writtenOffhand, live);
+    auto const targetFp  = slotTargetFingerprint(slotState, mirror.writtenOffhand, target);
+    if (!targetFp.isKnown()) return;
+    if (!core::replay::shouldWriteSlot(slotState, liveFp, targetFp, mirror.state.forceWrite)) {
+        if (slotState.dirty && liveFp.isKnown()) {
+            mirror.writtenOffhand = live;
+            slotState.written     = liveFp;
+        }
+        return;
+    }
+    if (core::replay::shouldRefreshBaselineOnExternalChange(slotState, liveFp)) {
+        mirror.savedOffhand   = live;
+        slotState.baseline    = liveFp;
+        slotState.hasBaseline = true;
+    } else if (!core::replay::hasRestorableBaseline(slotState)) {
+        return;
+    }
+    observer.setOffhandSlot(target);
+    mirror.writtenOffhand = target;
+    core::replay::recordSlotWrite(slotState, targetFp);
 }
 bool validateAndClampCameraPose(CameraPose& p) {
     auto const pitch = core::camera::validateCameraPitch(p.pitch);
@@ -386,6 +524,7 @@ struct MirrorRestore {
     void operator()(LocalPlayer& p) {
         auto const current = currentOwner(context, local());
         if (!owner.matches(current) || current.playerToken != reinterpret_cast<uintptr_t>(&p)) return;
+        if (hud) hud->state.active = false;
         for (auto step : core::replay::kObserverHudRestoreOrder) {
             if (!hud && step != ObserverHudStep::Mode && step != ObserverHudStep::Skin) continue;
             switch (step) {
@@ -398,28 +537,68 @@ struct MirrorRestore {
                 }
                 break;
             case ObserverHudStep::HotbarAndSelection:
-                hud->hotbars.clear();
                 if (recorder) {
                     (void)syncRecorderSelection(p, std::nullopt);
                 } else {
-                    for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
-                    if (p.mInventory && p.getSelectedItemSlot() == hud->writtenSelected
-                        && hud->savedSelected != hud->writtenSelected)
-                        (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
+                    auto& inventory = p.getInventory();
+                    for (int i = 0; i < core::replay::kHotbarSlotCount; ++i) {
+                        auto const index     = static_cast<size_t>(i);
+                        auto&      slotState = hud->state.hotbar[index];
+                        if (!slotState.dirty || !core::replay::hasRestorableBaseline(slotState)) continue;
+                        auto const& live   = inventory.getItem(i);
+                        auto const  liveFp = slotBaselineFingerprint(slotState, hud->savedHotbar[index], live);
+                        if (core::replay::shouldRestoreSlot(slotState, liveFp)) {
+                            inventory.setItem(i, hud->savedHotbar[index]);
+                        }
+                        core::replay::clearSlotDirty(slotState);
+                        hud->writtenHotbar[index] = {};
+                    }
+                    if (p.mInventory && hud->state.selection.shouldRestore(p.getSelectedItemSlot())) {
+                        (void)p.mInventory->selectSlot(hud->state.selection.baseline, ContainerID::Inventory);
+                    }
+                    hud->state.selection.clearDirty();
                 }
                 break;
-            case ObserverHudStep::Offhand:
-                p.setOffhandSlot(hud->savedOffhand);
+            case ObserverHudStep::Offhand: {
+                auto& slotState = hud->state.offhand;
+                if (slotState.dirty && core::replay::hasRestorableBaseline(slotState)) {
+                    auto const live   = p.getOffhandSlot();
+                    auto const liveFp = slotBaselineFingerprint(slotState, hud->savedOffhand, live);
+                    if (core::replay::shouldRestoreSlot(slotState, liveFp)) p.setOffhandSlot(hud->savedOffhand);
+                    core::replay::clearSlotDirty(slotState);
+                    hud->writtenOffhand = {};
+                }
                 break;
-            case ObserverHudStep::Armor:
-                for (size_t i = 0; i < HudArmorSlots.size(); ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
+            }
+            case ObserverHudStep::Armor: {
+                bool canRestoreAllArmor = true;
+                for (size_t i = 0; i < HudArmorSlots.size(); ++i) {
+                    if (hud->state.armor[i].dirty && !core::replay::hasRestorableBaseline(hud->state.armor[i])) {
+                        canRestoreAllArmor = false;
+                        break;
+                    }
+                }
+                if (canRestoreAllArmor) {
+                    for (size_t i = 0; i < HudArmorSlots.size(); ++i) {
+                        auto& slotState = hud->state.armor[i];
+                        if (!slotState.dirty) continue;
+                        auto const slot   = HudArmorSlots[i];
+                        auto const live   = p.getArmor(slot);
+                        auto const liveFp = slotBaselineFingerprint(slotState, hud->savedArmor[i], live);
+                        if (core::replay::shouldRestoreSlot(slotState, liveFp)) p.setArmor(slot, hud->savedArmor[i]);
+                        core::replay::clearSlotDirty(slotState);
+                        hud->writtenArmor[i] = {};
+                    }
+                }
                 break;
+            }
             case ObserverHudStep::Attributes:
                 for (auto const& attr : hud->savedAttributes)
-                    writeHudAttribute(p, attr, ObserverHudAttributeWriteMode::RestoreBaseline);
+                    if (!sameHudAttribute(p, attr, ObserverHudAttributeWriteMode::RestoreBaseline))
+                        writeHudAttribute(p, attr, ObserverHudAttributeWriteMode::RestoreBaseline);
                 break;
             case ObserverHudStep::Skin:
-                if (skin) {
+                if (skin && skin->mSkinImpl && (!p.mSkin || p.mSkin->mSkinImpl != skin->mSkinImpl)) {
                     p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
                     p.mFirstPersonAnimationComponent.reset();
                 }
@@ -445,7 +624,9 @@ bool ownsBaseline(Context const& c, core::replay::ObserverOwnerIdentity const& c
     });
 }
 
-bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
+bool mirror(
+    Context& c, ReplayHotbarStore& hotbars, LocalPlayer& observer, Player& subject, ObserverState const& state
+) {
     auto const current = currentOwner(c, local());
     if (!ownsBaseline(c, current) || current.playerToken != reinterpret_cast<uintptr_t>(&observer)) return false;
     auto* saved = c.undoMirror.target<MirrorRestore>();
@@ -456,17 +637,48 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             *restore.skin = *observer.mSkin;
         }
         if (state.mirrorHud) {
-            restore.hud = std::make_shared<FollowedHudMirror>();
-            auto& hud = restore.hud;
+            restore.hud       = std::make_shared<FollowedHudMirror>();
+            auto& hud         = restore.hud;
+            hud->state.active = !restore.recorder;
             if (!restore.recorder) {
-                hud->savedSelected = observer.getSelectedItemSlot();
-                for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
+                int const liveSelected = observer.getSelectedItemSlot();
+                if (core::replay::isValidHotbarSlot(liveSelected)) {
+                    hud->state.selection.baseline    = liveSelected;
+                    hud->state.selection.hasBaseline = true;
+                }
+                auto& inventory = observer.getInventory();
+                for (int i = 0; i < core::replay::kHotbarSlotCount; ++i) {
+                    auto const  index = static_cast<size_t>(i);
+                    auto const& item  = inventory.getItem(i);
+                    auto        fp    = hudItemFingerprint(item);
+                    if (fp.isKnown()) {
+                        hud->savedHotbar[index]              = item;
+                        hud->state.hotbar[index].baseline    = std::move(fp);
+                        hud->state.hotbar[index].hasBaseline = true;
+                    }
+                }
             }
-            for (size_t i = 0; i < HudArmorSlots.size(); ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
-            hud->savedOffhand = observer.getOffhandSlot();
+            for (size_t i = 0; i < HudArmorSlots.size(); ++i) {
+                auto const item = observer.getArmor(HudArmorSlots[i]);
+                auto       fp   = hudItemFingerprint(item);
+                if (fp.isKnown()) {
+                    hud->savedArmor[i]                = item;
+                    hud->state.armor[i].baseline      = std::move(fp);
+                    hud->state.armor[i].hasBaseline   = true;
+                }
+            }
+            {
+                auto const item = observer.getOffhandSlot();
+                auto       fp   = hudItemFingerprint(item);
+                if (fp.isKnown()) {
+                    hud->savedOffhand              = item;
+                    hud->state.offhand.baseline    = std::move(fp);
+                    hud->state.offhand.hasBaseline = true;
+                }
+            }
             for (auto* attr : hudAttributes())
                 if (auto value = readHudAttribute(observer, *attr)) hud->savedAttributes.push_back(*value);
-            hud->forceWrite = true;
+            hud->state.forceWrite = true;
         }
         c.undoMirror = std::move(restore);
         saved = c.undoMirror.target<MirrorRestore>();
@@ -489,7 +701,7 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             }
             break;
         case ObserverHudStep::Offhand:
-            observer.setOffhandSlot(subject.getOffhandSlot());
+            syncOffhand(observer, subject, *hud);
             break;
         case ObserverHudStep::Air:
             if (auto slots = HudAirSlots::find(observer)) {
@@ -514,16 +726,15 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             } else {
                 // Retain slots observed while following, even if the native remote inventory drops them.
                 if (plan.cacheHeld) {
-                    auto& bar = hud->hotbars.entries[subject.getRuntimeID().rawID];
+                    auto& bar = hotbars.cache.getOrCreate(subject.getRuntimeID().rawID);
                     bar.items[plan.selected] = subject.getCarriedItem();
                 }
-                syncHotbar(observer, subject, *hud, plan.selected);
+                syncHotbar(observer, subject, hotbars, *hud, plan.selected);
             }
-            hud->forceWrite = false;
             break;
         }
         case ObserverHudStep::Armor:
-            for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
+            syncArmor(observer, subject, *hud);
             break;
         case ObserverHudStep::Attributes:
             for (auto* attr : hudAttributes())
@@ -532,6 +743,7 @@ bool mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState co
             break;
         }
     }
+    if (hud) hud->state.forceWrite = false;
     return true;
 }
 
@@ -636,7 +848,37 @@ void restorePresentationImpl(Context& c, bool cancelObserverServer) {
         }
     }
 }
+std::mutex& hotbarRegistryMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+std::unordered_map<Context const*, ReplayHotbarStore*>& hotbarRegistry() {
+    static auto* registry = new std::unordered_map<Context const*, ReplayHotbarStore*>();
+    return *registry;
+}
+void registerHotbarStore(Context const& c, ReplayHotbarStore& store) {
+    std::lock_guard lock(hotbarRegistryMutex());
+    hotbarRegistry()[&c] = &store;
+}
+void unregisterHotbarStore(Context const& c, ReplayHotbarStore& store) noexcept {
+    std::lock_guard lock(hotbarRegistryMutex());
+    auto&           registry = hotbarRegistry();
+    if (auto it = registry.find(&c); it != registry.end() && it->second == &store) registry.erase(it);
+}
 } // namespace
+void clearFollowedHotbars(Context& c) noexcept {
+    std::lock_guard lock(hotbarRegistryMutex());
+    auto&           registry = hotbarRegistry();
+    if (auto it = registry.find(&c); it != registry.end() && it->second) it->second->reset();
+}
+std::shared_ptr<FollowedHudMirror> activeNonRecorderHudMirror(Context& c) noexcept {
+    if (!c.onOwner()) return {};
+    auto* player = local();
+    if (!player || !ownsBaseline(c, currentOwner(c, player))) return {};
+    auto* saved = c.undoMirror.target<MirrorRestore>();
+    if (!saved || saved->recorder || !saved->hud || !saved->hud->state.active) return {};
+    return saved->hud;
+}
 void restorePresentation(Context& c) {
     restorePresentationImpl(c, true);
 }
@@ -663,11 +905,18 @@ namespace {
 using namespace native;
 
 class WindowsViewDriver final : public game::ICameraPresentationCap {
-    game::Context& mContext;
+    game::Context&                                           mContext;
+    ReplayHotbarStore                                        mHotbars;
+    std::weak_ptr<core::replay::EntityRenderPoseStore const> mHotbarPoseStore;
+    uint64_t                                                 mHotbarPoseStoreToken{};
+    void   syncHotbarEpoch(WorldGuard);
     Status applyPresentation(WorldGuard, Presentation const&, bool replayingPrevious);
 
 public:
-    explicit WindowsViewDriver(game::Context& context) : mContext(context) {}
+    explicit WindowsViewDriver(game::Context& context) : mContext(context) {
+        registerHotbarStore(mContext, mHotbars);
+    }
+    ~WindowsViewDriver() override { unregisterHotbarStore(mContext, mHotbars); }
     Status applyPresentation(WorldGuard, Presentation const&) override;
     Result<PlayerPose> readPlayerPose(WorldGuard) override;
     Result<RenderedCamera> readRenderedCamera(WorldGuard) override;
@@ -831,9 +1080,12 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
             if (cam.clearMode == ClearCameraMode::RestoreAndCancel) c.undoCamera();
             else c.undoCamera.target<CameraRestore>()->undo.clear();
         } else if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
-        if ((o.mirrorHud || o.mirrorSkin) && !mirror(c, *p, *static_cast<Player*>(subject), o)) {
-            rollback();
-            return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
+        if (o.mirrorHud || o.mirrorSkin) {
+            syncHotbarEpoch(g);
+            if (!mirror(c, mHotbars, *p, *static_cast<Player*>(subject), o)) {
+                rollback();
+                return error(ErrorCode::Unavailable, "observerSkinHud", "Recorder hotbar selection failed");
+            }
         }
         bool const allowFreeCamThirdPerson = c.editorContext && c.editorContext->allowFreeCamThirdPerson();
         int const  currentPerspective      = options.getPlayerViewPerspective();
@@ -1001,9 +1253,29 @@ Status WindowsViewDriver::setInputAuthority(InputAuthorityState const& s) {
     if (!s.focused) c.ownedPointers.clear();
     return okStatus();
 }
+void WindowsViewDriver::syncHotbarEpoch(WorldGuard g) {
+    std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    {
+        std::lock_guard lock(mContext.mutex);
+        store = mContext.entityPoseSampler.store;
+    }
+    if (mHotbarPoseStore.lock() != store) {
+        ++mHotbarPoseStoreToken;
+        mHotbarPoseStore = store;
+    }
+    core::replay::ReplayHotbarCacheEpoch const epoch{
+        .worldSessionId    = g.sessionId,
+        .seekGeneration    = core::replay::ReplayCameraController::previewSeekFinishCount(),
+        .poseStoreToken    = mHotbarPoseStoreToken,
+        .lastCommittedTick = store ? store->lastCommittedTick() : -1,
+    };
+    (void)mHotbars.cache.syncEpoch(epoch);
+}
 Status WindowsViewDriver::clearParticles(WorldGuard g) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    // WorldDriver invokes clearParticles on snapshots, stale seeks, and dimension transitions.
+    clearFollowedHotbars(c);
     auto* renderer = clientInstance()->getLevelRenderer();
     if (!renderer) return unavailable(__func__);
     auto particles = renderer->mParticleEngine.get();

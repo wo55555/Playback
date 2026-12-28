@@ -6,6 +6,7 @@
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayAnimTickCoordinator.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
@@ -551,10 +552,10 @@ std::optional<visuals::EntityRenderKey> renderKey(Actor& a) {
 
 struct ReplayAnimations {
     std::weak_ptr<core::replay::EntityRenderPoseStore const> source;
-    WorldGuard                                  guard{};
-    int                                         committed{-1};
-    std::unordered_map<int64_t, AnimationTrack> tracks;
-    core::replay::ItemUseTickTracker            itemUse;
+    WorldGuard                                               guard{};
+    int                                                      committed{-1};
+    std::unordered_map<int64_t, AnimationTrack>              tracks;
+    core::replay::ItemUseTickTracker                         itemUse;
 
     void clear() {
         for (auto const& [id, track] : tracks) visuals::removeReplayEntityWalkAnimation(track.key);
@@ -563,9 +564,30 @@ struct ReplayAnimations {
         committed = -1;
     }
 
+    static std::optional<int64_t> subjectActorIdForGuard(Context const& c, WorldGuard g) {
+        if (!c.baseline || c.baseline->guard != g) return std::nullopt;
+        auto const presentation = c.presentation.load();
+        return presentation ? presentation->observer.subjectActorId : std::nullopt;
+    }
+
+    void syncItemUse(Actor& a, int64_t id, bool hold) {
+        auto&       ctx  = a.getEntityContext();
+        auto        use  = ctx.tryGetComponent<ItemInUseComponent>();
+        auto const* item = use ? use->mItem.get().get() : nullptr;
+        if (!use || !item || use->mDuration <= 0) {
+            itemUse.endUse(id);
+            return;
+        }
+        use->mDuration = hold
+            ? itemUse.holdBaseline(id, true, item, use->mDuration)
+            : itemUse.step(
+                  id, true, item, use->mDuration, ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
+              );
+    }
+
     // A late observation of a pose commit can invalidate stale baselines, but must never
     // decrement an item that may have started during the intervening native tick.
-    core::replay::ReplayAnimSyncDecision sync(
+    core::replay::ReplayAnimTickResult sync(
         Context& c, WorldGuard g, std::optional<bool> bulkCatchUp = {}, bool hold = false
     ) {
         core::replay::EntityPoseSampler sampler;
@@ -573,71 +595,98 @@ struct ReplayAnimations {
             std::lock_guard lock(c.mutex);
             sampler = c.entityPoseSampler;
         }
-        int const tick = sampler.store ? static_cast<int>(sampler.store->lastCommittedTick()) : -1;
-        auto const plan = core::replay::planReplayAnimSync(
-            guard != g, source.lock() != sampler.store, tick, committed, bulkCatchUp, hold
-        );
-        if (plan.resetTracks) {
-            clear();
-            source = sampler.store;
-            guard = g;
-        }
-        if (plan.beginTick) finish(tick, *bulkCatchUp, plan);
-        return plan;
-    }
-
-    void finish(int tick, bool bulkCatchUp, core::replay::ReplayAnimSyncDecision const& plan) {
-        itemUse.beginTick(bulkCatchUp);
-        auto& level = local()->getLevel();
+        int const  tick       = sampler.store ? static_cast<int>(sampler.store->lastCommittedTick()) : -1;
+        auto const subjectId  = subjectActorIdForGuard(c, g);
         bool const hasSubject = visuals::hasReplaySubject();
         bool const player     = hasSubject && visuals::isReplaySubjectPlayer();
-        auto const commitPlan = core::replay::planReplayAnimCommit(
-            plan.beginTick, hasSubject, player, player && visuals::isReplaySubjectRecorder(), bulkCatchUp, tick, committed
-        );
+        bool const recorder   = player && visuals::isReplaySubjectRecorder();
+        auto&      level      = local()->getLevel();
         visuals::ReplaySubjectPosture posture{};
-        for (auto it = tracks.begin(); it != tracks.end();) {
-            auto& [id, track] = *it;
-            auto* a = level.fetchEntity(ActorUniqueID{id}, false);
-            bool const resolved = a && a != local() && dimensionIdValue(a->getDimensionId()) == guard.dimensionId;
-            auto const action = core::replay::planReplayTrack(resolved, resolved && renderKey(*a) == track.key, false);
-            if (action == core::replay::ReplayTrackAction::Drop) {
+
+        struct Adapter {
+            ReplayAnimations&                                                 self;
+            WorldGuard                                                        g;
+            std::shared_ptr<core::replay::EntityRenderPoseStore const> const& store;
+            Level&                                                            level;
+            bool                                                              hasSubject;
+            visuals::ReplaySubjectPosture&                                    posture;
+
+            void onReset() {
+                self.clear();
+                self.source = store;
+                self.guard  = g;
+            }
+            core::replay::ReplayTrackResolution<Actor*> resolveTrack(int64_t id, AnimationTrack const& track) {
+                auto*      a        = level.fetchEntity(ActorUniqueID{id}, false);
+                bool const resolved = a && a != local() && dimensionIdValue(a->getDimensionId()) == g.dimensionId;
+                bool const sameId   = resolved && renderKey(*a) == track.key;
+                bool const isPlayer = resolved && a->isPlayer();
+                bool const isSubj   = isPlayer && hasSubject && visuals::isReplaySubject(track.key);
+                return {resolved ? a : nullptr, sameId, isPlayer, isSubj};
+            }
+            void removeWalk(int64_t, AnimationTrack const& track) {
                 visuals::removeReplayEntityWalkAnimation(track.key);
-                it = tracks.erase(it);
-                continue;
             }
-            ++it;
-            syncGround(*a, track.state.grounded);
-            bool const livePlayer = track.state.recordedPlayer && a->isPlayer();
-            bool const subject = livePlayer && commitPlan.captureFollower && visuals::isReplaySubject(track.key);
-            auto const result = core::replay::finishReplayTrack(
-                track.state, plan, tick, bulkCatchUp, livePlayer, subject,
-                /*allowSubjectSync=*/false, commitPlan.captureFollower
-            );
-            publishWalk(*a, track, result.walk);
-            // Sleeping and sneaking can change on ticks without a movement sample.
-            if (result.capturePosture) {
-                posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
-                posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
-                posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
-                posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
-                posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
-                posture.actorSleeping = a->isSleeping();
+            void onBeginTickTrack(
+                int64_t,
+                AnimationTrack const&                  track,
+                Actor*                                 a,
+                core::replay::ReplayTrackFinish const& finish,
+                bool                                   snap
+            ) {
+                syncGround(*a, track.state.grounded);
+                publishWalk(*a, track, finish.walk);
+                // Sleeping and sneaking can change on ticks without a movement sample.
+                if (finish.capturePosture) {
+                    posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
+                    posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
+                    posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
+                    posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
+                    posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
+                    posture.actorSleeping = a->isSleeping();
+                }
+                if (finish.stepGlide && track.state.recordedPlayer) stepGlide(*a, snap);
             }
-            if (result.stepGlide) stepGlide(*a, bulkCatchUp);
-            if (!result.runItemUse) continue;
-            auto& ctx = a->getEntityContext();
-            if (auto use = ctx.tryGetComponent<ItemInUseComponent>()) {
-                use->mDuration = itemUse.step(
-                    id, track.state.recordedPlayer, use->mItem.get().get(), use->mDuration,
-                    ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
-                );
+            void onSyncItemUse(int64_t id, Actor* a, bool holdUse) { self.syncItemUse(*a, id, holdUse); }
+            void onSyncSubjectFallback(int64_t id, bool holdUse) {
+                auto*      a = level.fetchEntity(ActorUniqueID{id}, false);
+                bool const resolved =
+                    a && a != local() && a->isPlayer() && dimensionIdValue(a->getDimensionId()) == g.dimensionId;
+                if (resolved) self.syncItemUse(*a, id, holdUse);
+                else self.itemUse.endUse(id);
             }
-        }
-        if (commitPlan.captureFollower) visuals::noteReplaySubjectPosture(tick, commitPlan.snapFollower, posture);
-        if (commitPlan.commit) {
-            visuals::commitReplayEntityPoses(tick);
-            committed = tick;
-        }
+            void onCommit(int commitTick, core::replay::ReplayAnimCommit const& commitPlan) {
+                if (commitPlan.captureFollower)
+                    visuals::noteReplaySubjectPosture(commitTick, commitPlan.snapFollower, posture);
+                visuals::commitReplayEntityPoses(commitTick);
+                self.committed = commitTick;
+            }
+        } adapter{*this, g, sampler.store, level, hasSubject, posture};
+
+        // Between ticks invalidate only the baseline; finish owns track removal.
+        core::replay::ReplayAnimTickInput const input{
+            .guardChanged       = guard != g,
+            .storeChanged       = source.lock() != sampler.store,
+            .tick               = tick,
+            .committedTick      = committed,
+            .bulkCatchUp        = bulkCatchUp,
+            .hold               = hold,
+            .itemUseReady       = true,
+            .subjectId          = subjectId,
+            .hasFollowerSubject = hasSubject,
+            .followerIsPlayer   = player,
+            .followerIsRecorder = recorder,
+            .allowSubjectSync   = true,
+            .dropOnHold         = false,
+        };
+        // coordinateReplayAnimTick invokes core::replay::finishReplayTrack for each active track.
+        static_assert(requires(
+            core::replay::ReplayTrackState&             trackState,
+            core::replay::ReplayAnimSyncDecision const& decision,
+            int                                         trackTick,
+            bool                                        flag
+        ) { core::replay::finishReplayTrack(trackState, decision, trackTick, flag, flag, flag, flag, flag); });
+        return core::replay::coordinateReplayAnimTick(tracks, itemUse, input, adapter);
     }
 };
 
@@ -712,29 +761,13 @@ Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim
 }
 Status finishReplayActorTick(Context& c, WorldGuard g, ReplayAnimations& anim, bool bulkCatchUp) {
     WORLD_GUARD();
-    anim.sync(c, g, bulkCatchUp);
+    if (!anim.sync(c, g, bulkCatchUp, false).ready) return unavailable(__func__);
     return okStatus();
 }
 
 Status holdItemUseBetweenTicks(Context& c, WorldGuard g, ReplayAnimations& anim) {
     WORLD_GUARD();
-    if (!anim.sync(c, g, std::nullopt, true).runItemUse) return okStatus();
-    for (auto const& [id, track] : anim.tracks) {
-        if (!track.state.recordedPlayer) continue;
-        auto* a = local()->getLevel().fetchEntity(ActorUniqueID{id}, false);
-        bool const resolved = a && a != local() && a->isPlayer() && a->getDimensionId() == local()->getDimensionId();
-        auto const action = core::replay::planReplayTrack(resolved, resolved && renderKey(*a) == track.key, false);
-        if (action == core::replay::ReplayTrackAction::Keep) {
-            if (auto use = a->getEntityContext().tryGetComponent<ItemInUseComponent>()) {
-                use->mDuration = anim.itemUse.holdBaseline(
-                    id, track.state.recordedPlayer, use->mItem.get().get(), use->mDuration
-                );
-                continue;
-            }
-        }
-        // Between ticks invalidate only the baseline; finish owns track removal.
-        anim.itemUse.endUse(id);
-    }
+    if (!anim.sync(c, g, std::nullopt, true).ready) return unavailable(__func__);
     return okStatus();
 }
 

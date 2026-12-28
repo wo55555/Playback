@@ -337,6 +337,7 @@ private:
     bool                              mPendingPauseOnLanding{true};
     bool                              mActivePauseOnLanding{true};
     bool                              mLastNotifiedPaused{false};
+    float                             mNotifiedTimeScale{1.0f};
     bool                              mClientTickSeekWindowEntered{false};
     bool                              mClientTickBulkCatchUpActive{false};
     bool                              mClientTickWorldReadyNotified{false};

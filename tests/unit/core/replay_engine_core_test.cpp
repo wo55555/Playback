@@ -1,3 +1,4 @@
+#include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
@@ -46,10 +47,13 @@
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/exporting/ExportSession.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/EditorContext.h"
+#include "playback/state/EditorController.h"
 #include "playback/state/editing/models/Track.h"
+#include "playback/utils/PathUtf8.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/replay_tick_driver.h"
 #include "testing/test_framework.h"
@@ -1205,6 +1209,605 @@ TEST(ReplayCameraControllerTest, PreviewParkNeverDeadlocksForeverOnUnreachablePo
     auto const next = f.frame();
     EXPECT_FALSE(next.applyOverride);
     EXPECT_FALSE(next.clearOverride);
+}
+
+namespace {
+
+[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator>
+makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode mode) {
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_person";
+    cameraTrack.name = "Person Camera";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode = mode;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+    return std::make_shared<playback::keyframe::CameraTimelineEvaluator>(project, std::string("cam_person"));
+}
+
+} // namespace
+
+TEST(ReplayCameraControllerTest, FirstPersonPauseSeekExitAndResume) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+    LivePose live{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+
+    auto eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_FALSE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(play.x, 10.0f);
+
+    // Pause keeps 1P active.
+    in.isPaused = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FALSE(paused.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(paused.x, 10.0f);
+
+    // Seek while paused and still in 1P stays in 1P at the seeked frame.
+    eye = {50.0f, 72.0f, -10.0f, 90.0f, -4.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedIn1P = eval();
+    EXPECT_TRUE(seekedIn1P.applyOverride);
+    EXPECT_FALSE(seekedIn1P.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(seekedIn1P.x, 50.0f);
+    EXPECT_FLOAT_EQ(seekedIn1P.yaw, 90.0f);
+
+    // Observer arrives at seeked eye: stays in 1P.
+    live = {50.0f, 72.0f, -10.0f, 90.0f, -4.0f, 70.0f, true, true, true};
+    auto const arrived = eval();
+    EXPECT_TRUE(arrived.applyOverride);
+    EXPECT_FALSE(arrived.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // User walks away to free-cam while paused: releases override.
+    live.x = 58.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 58.0f);
+
+    // Seeking while paused after exiting stays in free-cam.
+    eye = {120.0f, 80.0f, 40.0f, 180.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 58.0f);
+
+    // Resuming playback re-applies 1P at the current shot.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(resumed.x, 120.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, ThirdPersonPauseSeekExitAndResume) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::ThirdPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+    LivePose live{0.0f, 70.0f, 0.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+
+    auto eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_TRUE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pause keeps 3P active and at the pulled-back pose.
+    in.isPaused = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FALSE(paused.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(paused.x, play.x);
+    EXPECT_FLOAT_EQ(paused.z, play.z);
+
+    // Seek while paused and still in 3P stays in 3P at the seeked frame.
+    eye = {60.0f, 74.0f, 30.0f, 45.0f, 10.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedIn3P = eval();
+    EXPECT_TRUE(seekedIn3P.applyOverride);
+    EXPECT_FALSE(seekedIn3P.clearOverride);
+    EXPECT_FALSE(seekedIn3P.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_NE(seekedIn3P.x, paused.x);
+
+    // User turns away during park to exit 3P into free-cam while paused.
+    live = {seekedIn3P.x, seekedIn3P.y, seekedIn3P.z, seekedIn3P.yaw + 20.0f, seekedIn3P.pitch, 70.0f, true, true, true};
+    auto const waitTurn = eval();
+    EXPECT_TRUE(waitTurn.applyOverride);
+    EXPECT_FALSE(waitTurn.clearOverride);
+
+    live.yaw += 25.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, live.yaw);
+
+    // Seeking while paused after exiting keeps free-cam and third-person off.
+    eye = {150.0f, 80.0f, -50.0f, 120.0f, -5.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(seekedFree.setThirdPerson);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, live.yaw);
+
+    // Resuming playback re-applies 3P.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(resumed.setThirdPerson);
+    EXPECT_TRUE(resumed.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, CustomThirdPersonPauseExitSeekAndResume) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_custom_tp";
+    cameraTrack.name = "Custom Third Person";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kf.thirdPersonCustom        = true;
+    kf.thirdPersonDistance      = 6.0f;
+    kf.thirdPersonYaw           = 0.0f;
+    kf.thirdPersonPitch         = 10.0f;
+    kf.thirdPersonFov           = 70.0f;
+    kf.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_custom_tp"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 14.0f, 0.0f, 10.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_TRUE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pause holds custom 3P.
+    in.isPaused       = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Arrive at parked pose, then exit with pure rotation.
+    live              = {paused.x, paused.y, paused.z, paused.yaw, paused.pitch, 70.0f, true, true, true};
+    auto const parked = eval();
+    EXPECT_TRUE(parked.applyOverride);
+    EXPECT_FALSE(parked.clearOverride);
+
+    live.yaw += 18.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Seeking while paused after exiting keeps free-cam and third-person off.
+    eye = {90.0f, 75.0f, -30.0f, 45.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(seekedFree.setThirdPerson);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Resuming playback re-enters custom 3P.
+    in.isPaused        = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(resumed.setThirdPerson);
+    EXPECT_TRUE(resumed.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, PureRotationExitAfterParkArrival) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{20.0f, 70.0f, 30.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{20.0f, 70.0f, 30.0f, 90.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+
+    // Yaw converging toward target during park must NOT exit early.
+    live.yaw         = 45.0f;
+    auto const conv1 = eval();
+    EXPECT_TRUE(conv1.applyOverride);
+    EXPECT_FALSE(conv1.clearOverride);
+    live.yaw         = 10.0f;
+    auto const conv2 = eval();
+    EXPECT_TRUE(conv2.applyOverride);
+    EXPECT_FALSE(conv2.clearOverride);
+
+    // Full arrival clears mPreviewParkPending while staying in 1P.
+    live.yaw           = 0.0f;
+    auto const arrived = eval();
+    EXPECT_TRUE(arrived.applyOverride);
+    EXPECT_FALSE(arrived.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pure head-turn (position unchanged) after arrival exits into free-cam cleanly.
+    live.yaw          = 12.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, 12.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 20.0f);
+
+    // Also verify pure pitch exit after immediate arrival on a paused 1P shot.
+    in.isPaused = false;
+    ASSERT_TRUE(eval().applyOverride);
+    live = {20.0f, 70.0f, 30.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+    live.pitch             = -10.0f;
+    auto const pitchExited = eval();
+    EXPECT_TRUE(pitchExited.clearOverride);
+    EXPECT_TRUE(pitchExited.preserveLiveUserInput);
+    EXPECT_FALSE(pitchExited.applyOverride);
+    EXPECT_FLOAT_EQ(cam.freeCamera().pitch, -10.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, CrossShotSeekWhilePausedReleasedStaysFree) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 300;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_multi";
+    cameraTrack.name = "Multi Shot";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 180;
+    cameraTrack.clips.push_back(clip);
+
+    playback::state::editing::model::CameraKeyframe kf1p;
+    kf1p.mode = playback::state::editing::model::CameraKeyframeMode::FirstPerson;
+    cameraTrack.keysByTick.emplace(0, kf1p);
+
+    playback::state::editing::model::CameraKeyframe kf3p;
+    kf3p.mode = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    cameraTrack.keysByTick.emplace(40, kf3p);
+
+    playback::state::editing::model::CameraKeyframe kfCustom3p;
+    kfCustom3p.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kfCustom3p.thirdPersonCustom        = true;
+    kfCustom3p.thirdPersonDistance      = 6.0f;
+    kfCustom3p.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(80, kfCustom3p);
+
+    playback::state::editing::model::CameraKeyframe kfInterp;
+    kfInterp.mode     = playback::state::editing::model::CameraKeyframeMode::Interpolated;
+    kfInterp.position = {200.0f, 95.0f, -80.0f};
+    cameraTrack.keysByTick.emplace(120, kfInterp);
+    cameraTrack.keysByTick.emplace(160, kfInterp);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_multi"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               evalAt = [&](int tick) {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{tick, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(evalAt(10).applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(evalAt(10).applyOverride);
+    // Walk away to release 1P while paused.
+    live.x            = 16.0f;
+    auto const exited = evalAt(10);
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Seeking across 3P, custom 3P, Interpolated, and gap must stay in free-cam.
+    for (int tick : {50, 90, 140, 220}) {
+        ++in.seekFinishCount;
+        auto const seekOut = evalAt(tick);
+        EXPECT_FALSE(seekOut.applyOverride) << "tick=" << tick;
+        EXPECT_FALSE(seekOut.clearOverride) << "tick=" << tick;
+        EXPECT_FALSE(cam.timelinePreviewActive()) << "tick=" << tick;
+        EXPECT_FLOAT_EQ(cam.freeCamera().x, 16.0f) << "tick=" << tick;
+    }
+
+    // Resume re-enters the active shot.
+    in.isPaused        = false;
+    auto const resumed = evalAt(140);
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FLOAT_EQ(resumed.x, 200.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, DeferredResumeAfterSeekClearsPausedRelease) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = true};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    // Explicit follow exit while paused stays released across paused seek.
+    cam.setFollowRecordedPlayer(true);
+    ASSERT_TRUE(eval().applyOverride);
+    cam.setFollowRecordedPlayer(false);
+    auto const released = eval();
+    EXPECT_FALSE(released.applyOverride);
+
+    eye = {80.0f, 76.0f, -20.0f, 30.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedPaused = eval();
+    EXPECT_FALSE(seekedPaused.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Deferred resume after seek completes clears the released state and re-enters 1P.
+    in.isPaused        = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(resumed.x, 80.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, ExplicitReselectReentersPersonShotWhilePaused) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{30.0f, 72.0f, 10.0f, 15.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{30.0f, 72.0f, 10.0f, 15.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+
+    // Exit 1P via walk-away while paused.
+    live.x = 38.0f;
+    ASSERT_TRUE(eval().clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Toggling preview suppression while paused must not snap back into the released shot.
+    cam.setFullscreenNativeControl(true, true);
+    EXPECT_FALSE(eval().applyOverride);
+    cam.setFullscreenNativeControl(true, false);
+    EXPECT_FALSE(eval().applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Explicitly re-selecting / republishing a camera timeline while paused re-enters 1P.
+    auto const reselected = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, reselected);
+    auto const reentered = eval();
+    EXPECT_TRUE(reentered.applyOverride);
+    EXPECT_FALSE(reentered.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(reentered.x, 30.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, reselected);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, CustomThirdPersonNonZeroRollExitClearsOverride) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_custom_tp_roll";
+    cameraTrack.name = "Custom Third Person Roll";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kf.thirdPersonCustom        = true;
+    kf.thirdPersonDistance      = 6.0f;
+    kf.thirdPersonYaw           = 0.0f;
+    kf.thirdPersonPitch         = 10.0f;
+    kf.thirdPersonRoll          = 15.0f;
+    kf.thirdPersonFov           = 70.0f;
+    kf.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_custom_tp_roll"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 14.0f, 0.0f, 10.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FLOAT_EQ(play.roll, 15.0f);
+
+    // Pause holds custom 3P with its roll.
+    in.isPaused       = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FLOAT_EQ(paused.roll, 15.0f);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Arrive at parked pose, then exit via pure rotation.
+    live              = {paused.x, paused.y, paused.z, paused.yaw, paused.pitch, 70.0f, true, true, true};
+    auto const parked = eval();
+    EXPECT_TRUE(parked.applyOverride);
+    EXPECT_FALSE(parked.clearOverride);
+
+    live.yaw += 18.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    // Subsequent paused frame stays in native free-cam without re-engaging roll override.
+    live.yaw += 5.0f;
+    auto const nextFree = eval();
+    EXPECT_FALSE(nextFree.applyOverride);
+    EXPECT_FALSE(nextFree.clearOverride);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
 }
 
 TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) {
@@ -6658,6 +7261,181 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
     previewTimeline.reset();
     engine.requestStop();
+}
+
+TEST(ReplayCameraControllerTest, UnrelatedAudioEditPreservesPausedRelease) {
+    ReplaySession session;
+    auto&         activeCtx = game::activeContext();
+    auto const    previousStorageResult = game::system::storagePaths(activeCtx);
+    struct RestoreStorage {
+        game::Context&     ctx;
+        game::StoragePaths previous;
+        ~RestoreStorage() { fake::setStoragePaths(ctx, std::move(previous)); }
+    } restoreStorage{
+        activeCtx,
+        game::isOk(previousStorageResult) ? std::get<game::StoragePaths>(previousStorageResult) : game::StoragePaths{},
+    };
+    {
+        auto const root = util::pathToUtf8(session.dir.path());
+        fake::setStoragePaths(
+            activeCtx,
+            {
+                .root    = root,
+                .replays = root,
+                .cache   = util::pathToUtf8(session.dir.child("cache")),
+                .config  = util::pathToUtf8(session.dir.child("config")),
+                .exports = util::pathToUtf8(session.dir.child("exports")),
+            }
+        );
+    }
+    struct RestoreCatalog {
+        playback::i18n::Catalog& catalog;
+        explicit RestoreCatalog(playback::i18n::Catalog& c) : catalog(c) {
+            (void)catalog.loadLocaleJson(
+                "en_US",
+                R"({
+                    "playback": {
+                        "refactorEditor": {
+                            "defaults": {
+                                "camera": "Camera {}",
+                                "clip": "Clip {}",
+                                "scene": "Scene {}",
+                                "sceneCopy": "{} Copy"
+                            },
+                            "audio": {
+                                "defaultTrackName": "Audio {}"
+                            }
+                        }
+                    }
+                })"
+            );
+            catalog.setActiveLocale("en_US");
+        }
+        ~RestoreCatalog() { catalog.clear(); }
+    } restoreCatalog{playback::i18n::Catalog::instance()};
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+
+    exporting::ExportSession exports(session.env.ctx, engine);
+    state::EditorContext     context(engine);
+    state::EditorController  editor(context, engine, exports);
+
+    editor.tick(true);
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "Cam1";
+    context.submit(std::move(addCam));
+    editor.tick(true);
+    auto const camSnap = context.snapshot();
+    ASSERT_TRUE(camSnap.project);
+    ASSERT_FALSE(camSnap.project->cameras.empty());
+    auto const camId = camSnap.project->cameras.front().id;
+
+    state::EditorAction addKey{};
+    addKey.type = state::EditorActionType::AddCameraKeyframe;
+    addKey.id   = camId;
+    addKey.tick = 0;
+    state::editing::model::CameraKeyframe kf;
+    kf.mode         = state::editing::model::CameraKeyframeMode::FirstPerson;
+    addKey.keyframe = kf;
+    context.submit(std::move(addKey));
+    editor.tick(true);
+
+    auto const genAfterCamera = keyframe::previewTimelineGeneration();
+    ASSERT_GT(genAfterCamera, 0u);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{0, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+    live.x = 18.0f;
+    ASSERT_TRUE(eval().clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Audio track creation, mute, and volume edits must NOT republish the camera timeline or re-enter 1P.
+    state::EditorAction addAudio{};
+    addAudio.type = state::EditorActionType::AddAudioTrack;
+    addAudio.name = "BGM";
+    context.submit(std::move(addAudio));
+    editor.tick(true);
+    auto const audioSnap = context.snapshot();
+    ASSERT_TRUE(audioSnap.project);
+    ASSERT_FALSE(audioSnap.project->audioTracks.empty());
+    auto const audioId = audioSnap.project->audioTracks.front().id;
+
+    state::EditorAction muteAudio{};
+    muteAudio.type  = state::EditorActionType::SetAudioTrackMuted;
+    muteAudio.id    = audioId;
+    muteAudio.value = true;
+    context.submit(std::move(muteAudio));
+    editor.tick(true);
+
+    state::EditorAction volAudio{};
+    volAudio.type   = state::EditorActionType::SetAudioTrackVolume;
+    volAudio.id     = audioId;
+    volAudio.volume = 0.5f;
+    context.submit(std::move(volAudio));
+    editor.tick(true);
+
+    EXPECT_EQ(keyframe::previewTimelineGeneration(), genAfterCamera);
+    auto const stillFree = eval();
+    EXPECT_FALSE(stillFree.applyOverride);
+    EXPECT_FALSE(stillFree.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Explicit camera re-select republishes and re-engages 1P while paused.
+    state::EditorAction reselect{};
+    reselect.type = state::EditorActionType::SetPreviewCamera;
+    reselect.id   = camId;
+    context.submit(std::move(reselect));
+    editor.tick(true);
+
+    auto const genAfterReselect = keyframe::previewTimelineGeneration();
+    EXPECT_GT(genAfterReselect, genAfterCamera);
+    auto const reentered = eval();
+    EXPECT_TRUE(reentered.applyOverride);
+    EXPECT_FALSE(reentered.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Speed and timelapse track edits affect precomputed unscaled camera spans and must republish.
+    state::EditorAction addSpeed{};
+    addSpeed.type       = state::EditorActionType::AddSpeedKeyframe;
+    addSpeed.tick       = 0;
+    addSpeed.speedValue = 2.0f;
+    context.submit(std::move(addSpeed));
+    editor.tick(true);
+    auto const genAfterSpeed = keyframe::previewTimelineGeneration();
+    EXPECT_GT(genAfterSpeed, genAfterReselect);
+
+    state::EditorAction addTimelapseStart{};
+    addTimelapseStart.type          = state::EditorActionType::AddTimelapseKeyframe;
+    addTimelapseStart.tick          = 0;
+    addTimelapseStart.secondaryTick = 10;
+    context.submit(std::move(addTimelapseStart));
+    editor.tick(true);
+    state::EditorAction addTimelapseEnd{};
+    addTimelapseEnd.type          = state::EditorActionType::AddTimelapseKeyframe;
+    addTimelapseEnd.tick          = 2;
+    addTimelapseEnd.secondaryTick = 20;
+    context.submit(std::move(addTimelapseEnd));
+    editor.tick(true);
+    EXPECT_GT(keyframe::previewTimelineGeneration(), genAfterSpeed);
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    keyframe::setPreviewCameraApplied(false);
 }
 
 TEST(ReplayerTest, StagedReloadPropagatesPackAndScheduleFailures) {

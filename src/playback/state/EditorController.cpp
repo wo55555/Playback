@@ -250,6 +250,15 @@ void EditorController::tick(bool hudVisible) {
 
     auto& session = mSession;
 
+    auto const resumePlayback = [&] {
+        mResumePlaybackAfterSeek = false;
+        if (mPreviewFreeView) {
+            mPreviewFreeView = false;
+            publishCameraTimeline();
+        }
+        (void)session.setPaused(false);
+    };
+
     // A refresh earlier in the same action batch cannot retarget a queued delete or rename.
     auto const selectionRevision = mBrowserRevision;
     for (auto const& action : mContext.takeActions()) {
@@ -292,12 +301,7 @@ void EditorController::tick(bool hudVisible) {
             } else if (paused && seeking) {
                 mResumePlaybackAfterSeek = true;
             } else if (paused) {
-                mResumePlaybackAfterSeek = false;
-                if (mPreviewFreeView) {
-                    mPreviewFreeView = false;
-                    publishCameraTimeline();
-                }
-                (void)session.setPaused(false);
+                resumePlayback();
             }
             break;
         }
@@ -492,11 +496,16 @@ void EditorController::tick(bool hudVisible) {
         }
         case EditorActionType::SetFollowRecordedPlayer:
             if (action.value) {
-                if (mPreviewCameraId.has_value()) {
+                if (mPreviewCameraId.has_value() || mPreviewFreeView) {
                     mPreviewCameraId.reset();
+                    mPreviewFreeView = false;
                     publishCameraTimeline();
                 }
                 session.setReplaySubjectChoice(action.id);
+            } else if (session.isPaused() && !mPreviewFreeView) {
+                mPreviewCameraId.reset();
+                mPreviewFreeView = true;
+                publishCameraTimeline();
             }
             session.setFollowRecordedPlayer(action.value);
             break;
@@ -620,8 +629,7 @@ void EditorController::tick(bool hudVisible) {
     if (!session.isActive() || mExport.isExportActive()) {
         mResumePlaybackAfterSeek = false;
     } else if (mResumePlaybackAfterSeek && !session.isSeekPending()) {
-        mResumePlaybackAfterSeek = false;
-        (void)session.setPaused(false);
+        resumePlayback();
     }
     updateBlockOverrideListener(session.isActive() && !mExport.isExportActive());
     publishState(hudVisible);

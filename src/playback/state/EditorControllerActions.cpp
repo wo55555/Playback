@@ -1,5 +1,6 @@
 #include "EditorController.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/keyframe/CameraFollowMath.h"
@@ -39,12 +40,111 @@ void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, co
     key.thirdPersonFov            = orbit.fov;
 }
 
+bool sameVec2(state::editing::model::Vec2 const& a, state::editing::model::Vec2 const& b) noexcept {
+    return a.x == b.x && a.y == b.y;
+}
+
+bool sameVec3(state::editing::model::Vec3 const& a, state::editing::model::Vec3 const& b) noexcept {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+bool sameClip(state::editing::model::Clip const& a, state::editing::model::Clip const& b) noexcept {
+    return a.id == b.id && a.replayFile == b.replayFile && a.inTick == b.inTick && a.outTick == b.outTick
+        && a.trackTick == b.trackTick && a.exportEnabled == b.exportEnabled;
+}
+
+bool sameCameraKeyframe(
+    state::editing::model::CameraKeyframe const& a,
+    state::editing::model::CameraKeyframe const& b
+) noexcept {
+    return sameVec3(a.position, b.position) && a.yaw == b.yaw && a.pitch == b.pitch && a.roll == b.roll
+        && a.fov == b.fov && a.mode == b.mode && a.interpolationType == b.interpolationType
+        && sameVec2(a.bezierCtrl1, b.bezierCtrl1) && sameVec2(a.bezierCtrl2, b.bezierCtrl2)
+        && a.subject == b.subject && a.ignoreClipSpeed == b.ignoreClipSpeed
+        && a.thirdPersonCustom == b.thirdPersonCustom && a.thirdPersonDistance == b.thirdPersonDistance
+        && a.thirdPersonYaw == b.thirdPersonYaw && a.thirdPersonPitch == b.thirdPersonPitch
+        && a.thirdPersonRoll == b.thirdPersonRoll && a.thirdPersonFov == b.thirdPersonFov
+        && sameVec3(a.thirdPersonOffset, b.thirdPersonOffset)
+        && a.thirdPersonFollowRotation == b.thirdPersonFollowRotation
+        && a.thirdPersonCollideBlocks == b.thirdPersonCollideBlocks && a.lookAtEnabled == b.lookAtEnabled
+        && a.lookAtTarget == b.lookAtTarget && a.lookAtOffsetY == b.lookAtOffsetY;
+}
+
+bool sameCameraLimiter(
+    std::optional<state::editing::model::CameraLimiter> const& a,
+    std::optional<state::editing::model::CameraLimiter> const& b
+) noexcept {
+    if (a.has_value() != b.has_value()) return false;
+    if (!a.has_value()) return true;
+    return sameVec3(a->min, b->min) && sameVec3(a->max, b->max) && a->enabled == b->enabled;
+}
+
+bool sameCameraEntity(
+    state::editing::model::CameraEntity const& a,
+    state::editing::model::CameraEntity const& b
+) noexcept {
+    if (a.id != b.id || a.enabled != b.enabled || a.shake != b.shake || !sameCameraLimiter(a.limiter, b.limiter)
+        || a.keysByTick.size() != b.keysByTick.size() || a.clips.size() != b.clips.size()) {
+        return false;
+    }
+    for (auto itA = a.keysByTick.begin(), itB = b.keysByTick.begin(); itA != a.keysByTick.end(); ++itA, ++itB) {
+        if (itA->first != itB->first || !sameCameraKeyframe(itA->second, itB->second)) return false;
+    }
+    for (size_t i = 0; i < a.clips.size(); ++i) {
+        if (!sameClip(a.clips[i], b.clips[i])) return false;
+    }
+    return true;
+}
+
+bool sameSpeedKeyframe(
+    state::editing::model::SpeedKeyframe const& a,
+    state::editing::model::SpeedKeyframe const& b
+) noexcept {
+    return a.speed == b.speed && a.interpolationType == b.interpolationType
+        && sameVec2(a.bezierCtrl1, b.bezierCtrl1) && sameVec2(a.bezierCtrl2, b.bezierCtrl2);
+}
+
+bool sameSpeedTrack(
+    state::editing::model::SpeedTrack const& a,
+    state::editing::model::SpeedTrack const& b
+) noexcept {
+    if (a.enabled != b.enabled || a.keysByTick.size() != b.keysByTick.size()) return false;
+    for (auto itA = a.keysByTick.begin(), itB = b.keysByTick.begin(); itA != a.keysByTick.end(); ++itA, ++itB) {
+        if (itA->first != itB->first || !sameSpeedKeyframe(itA->second, itB->second)) return false;
+    }
+    return true;
+}
+
+bool sameTimelapseTrack(
+    state::editing::model::TimelapseTrack const& a,
+    state::editing::model::TimelapseTrack const& b
+) noexcept {
+    return a.enabled == b.enabled && a.keysByTick == b.keysByTick;
+}
+
+bool sameCameraTracks(
+    std::vector<state::editing::model::CameraEntity> const& a,
+    std::vector<state::editing::model::CameraEntity> const& b
+) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!sameCameraEntity(a[i], b[i])) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 void EditorController::applyEditorAction(EditorAction const& action) {
     using namespace state::editing::command;
 
-    std::string const previousSceneId = mProject.activeSceneId;
+    std::string const                previousSceneId         = mProject.activeSceneId;
+    int const                        previousTotalTicks      = mProject.totalTicks;
+    std::optional<std::string> const previousPreviewCameraId = mPreviewCameraId;
+    bool const                       previousPreviewFreeView = mPreviewFreeView;
+    auto const                       previousCameras         = mProject.cameras;
+    auto const                       previousSpeedTrack      = mProject.speedTrack;
+    auto const                       previousTimelapseTrack  = mProject.timelapseTrack;
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
 
     switch (action.type) {
@@ -233,7 +333,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 key.thirdPersonDistance = params.distance;
                 key.thirdPersonYaw      = params.yaw;
                 key.thirdPersonPitch    = params.pitch;
-                if (std::abs(params.roll) > 1e-3f) key.thirdPersonRoll = params.roll;
+                if (core::camera::hasSignificantRoll(params.roll)) key.thirdPersonRoll = params.roll;
                 key.thirdPersonFov = params.fov;
             }
             playback::log::debug(
@@ -519,7 +619,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             };
             updated.yaw   = freeCam->yaw;
             updated.pitch = freeCam->pitch;
-            if (std::abs(freeCam->roll) > 1e-3f) updated.roll = freeCam->roll;
+            if (core::camera::hasSignificantRoll(freeCam->roll)) updated.roll = freeCam->roll;
             updated.fov = freeCam->fov;
             mCommandStack.push(
                 CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
@@ -564,7 +664,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     updated.thirdPersonDistance = params.distance;
                     updated.thirdPersonYaw      = params.yaw;
                     updated.thirdPersonPitch    = params.pitch;
-                    if (std::abs(params.roll) > 1e-3f) updated.thirdPersonRoll = params.roll;
+                    if (core::camera::hasSignificantRoll(params.roll)) updated.thirdPersonRoll = params.roll;
                     updated.thirdPersonFov = params.fov;
                     mCommandStack.push(
                         CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
@@ -951,6 +1051,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         if (key == camera->keysByTick.end()) break;
         mSession.setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
+        if (mSession.isPaused()) mPreviewFreeView = true;
         auto const& pose       = key->second;
         auto const  sampleTime = mSession.getEntityRenderSampleTime().value_or(
             mSession.getCameraRenderSampleTime().value_or(core::replay::ReplaySampleTime{std::max(0, action.tick), 1})
@@ -1013,7 +1114,21 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         })) {
         mPreviewCameraId.reset();
     }
-    publishCameraTimeline();
+    bool const explicitCameraSelection = action.type == EditorActionType::SetPreviewCamera
+                                      || action.type == EditorActionType::ClearPreviewCamera
+                                      || action.type == EditorActionType::SwitchScene;
+    bool const cameraTimelineChanged = explicitCameraSelection || mProject.activeSceneId != previousSceneId
+                                    || mProject.totalTicks != previousTotalTicks
+                                    || mPreviewCameraId != previousPreviewCameraId
+                                    || mPreviewFreeView != previousPreviewFreeView
+                                    || !sameCameraTracks(previousCameras, mProject.cameras)
+                                    || !sameSpeedTrack(previousSpeedTrack, mProject.speedTrack)
+                                    || !sameTimelapseTrack(previousTimelapseTrack, mProject.timelapseTrack);
+    if (cameraTimelineChanged) {
+        publishCameraTimeline();
+    } else {
+        mSession.setPreviewFreezeTrack(mProject.freezeTrack);
+    }
 }
 
 } // namespace playback::state

@@ -16,6 +16,12 @@
 #include <string_view>
 #include <utility>
 
+namespace playback::platform::android::detail {
+enum class LevelSimPauseResult : uint8_t { Applied, NoLevel, Failed };
+LevelSimPauseResult trySetLevelSimPausedWithStatus(AndroidGameRuntime& rt, bool paused);
+bool                trySetReplaySimTimeScale(AndroidGameRuntime& rt, float scale);
+} // namespace playback::platform::android::detail
+
 namespace playback::platform::android::mc::detail {
 game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
     game::Context&                    ctx,
@@ -84,6 +90,12 @@ Status AndroidClientPacketDriver::uninstallEvents() {
     decltype(c.tasks)              pending;
     std::function<void(Status)>    observer;
     std::shared_ptr<std::atomic_bool> observerCancel;
+    bool                           wasGated = false;
+    bool                           wasLevelPaused = false;
+    bool                           wasSimPaused = false;
+    bool                           wasIsolated = false;
+    bool                           wasJoined = false;
+    bool                           resetTimeScale = false;
     {
         std::lock_guard lock(c.mutex);
         fence = c.fence;
@@ -93,11 +105,28 @@ Status AndroidClientPacketDriver::uninstallEvents() {
         if (fence->active) return failure(ErrorCode::Busy, "uninstallEvents", "Callbacks in flight");
         old.swap(c.events);
         c.seekPending.reset();
+        wasGated       = c.simulation.gateClientTicks;
+        wasLevelPaused = c.simulation.levelPaused;
+        wasSimPaused   = c.simulation.paused;
+        wasIsolated    = c.simulation.isolated;
+        wasJoined      = c.simulation.joined;
+        resetTimeScale = c.simulation.timeScale != 1.f;
+        c.simulation   = {};
+        c.claimedGrant.reset();
+        c.consumedGrant.reset();
         pending.swap(c.tasks);
         observerCancel.swap(c.observerCancel);
         observer = std::move(c.observerDone);
     }
-    runtime().cancelObserverServerTeleport(observerCancel);
+    auto& rt = runtime();
+    rt.cancelObserverServerTeleport(observerCancel);
+    if (wasGated) rt.endOfflineTickGate();
+    if (wasIsolated || wasJoined) rt.setReplayIsolation(false, false, false);
+    if (rt.isInitialized() && !rt.isStopping()) {
+        if (wasLevelPaused) rt.setLevelSimPaused(false);
+        if (wasSimPaused) rt.setSimPaused(false);
+        if (resetTimeScale) rt.setSimTimeScale(1.f);
+    }
     for (auto& [id, done] : pending)
         if (done) try {
                 done(TaskOutcome::Shutdown);
@@ -123,24 +152,71 @@ Status AndroidClientSessionDriver::setSimulationMode(SimulationMode const& next)
     return onGameThread(c, "setSimulationMode", {}, [&](Runtime& rt) -> Status {
         core::replay::SimulationModeTransition plan;
         bool wasGated;
+        bool prevLevelPaused;
+        bool timeScaleChanged;
         {
             std::lock_guard lock(c.mutex);
-            wasGated = c.simulation.gateClientTicks;
+            wasGated         = c.simulation.gateClientTicks;
+            prevLevelPaused  = c.simulation.levelPaused;
+            timeScaleChanged = c.simulation.timeScale != next.timeScale;
             plan = core::replay::planSimulationModeTransition(
-                c.simulation, next, c.claimedGrant, c.consumedGrant, /*allowZeroGrantTick=*/false
+                c.simulation, next, c.claimedGrant, c.consumedGrant, core::replay::kPlatformAllowZeroGrantTick
             );
         }
         if (plan.decision == core::replay::SimulationModeDecision::Invalid)
             return failure(ErrorCode::InvalidArgument, "setSimulationMode", "Invalid tick grant or scale");
         if (plan.decision == core::replay::SimulationModeDecision::Busy)
             return failure(ErrorCode::Busy, "setSimulationMode", "Tick grant pending");
-        if (next.gateClientTicks && !wasGated && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        bool const beganGate = next.gateClientTicks && !wasGated;
+        if (beganGate && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        bool appliedLevelPaused = false;
+        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession) {
+            static std::atomic<bool> sLoggedLevelPauseFail{false};
+            using platform::android::detail::LevelSimPauseResult;
+            auto const pauseResult = platform::android::detail::trySetLevelSimPausedWithStatus(rt, next.levelPaused);
+            auto const pauseApply  = pauseResult == LevelSimPauseResult::Applied
+                                       ? core::replay::LevelSimPauseApplyResult::Applied
+                                   : pauseResult == LevelSimPauseResult::NoLevel
+                                       ? core::replay::LevelSimPauseApplyResult::NoLevel
+                                       : core::replay::LevelSimPauseApplyResult::Failed;
+            bool const pauseOk = core::replay::shouldCommitLevelSimPause(pauseApply, next.levelPaused);
+            if (!pauseOk) {
+                if (beganGate) rt.endOfflineTickGate();
+                if (!sLoggedLevelPauseFail.exchange(true, std::memory_order_acq_rel)) {
+                    playback::log::error(
+                        c,
+                        "AndroidClientSessionDriver: setLevelSimPaused({}) failed; leaving simulation mode uncommitted for retry",
+                        next.levelPaused
+                    );
+                }
+                return failure(ErrorCode::Failed, "setSimulationMode", "setLevelSimPaused failed");
+            }
+            appliedLevelPaused = pauseApply == core::replay::LevelSimPauseApplyResult::Applied
+                              && next.levelPaused != prevLevelPaused;
+            sLoggedLevelPauseFail.store(false, std::memory_order_release);
+        }
+        if (timeScaleChanged || plan.startingSession) {
+            static std::atomic<bool> sLoggedTimeScaleFail{false};
+            bool const timeScaleOk = platform::android::detail::trySetReplaySimTimeScale(rt, next.timeScale);
+            if (!timeScaleOk) {
+                if (appliedLevelPaused) {
+                    (void)platform::android::detail::trySetLevelSimPausedWithStatus(rt, prevLevelPaused);
+                }
+                if (beganGate) rt.endOfflineTickGate();
+                if (!sLoggedTimeScaleFail.exchange(true, std::memory_order_acq_rel)) {
+                    playback::log::warn(
+                        c,
+                        "AndroidClientSessionDriver: setSimTimeScale({}) failed; leaving simulation mode uncommitted for retry",
+                        next.timeScale
+                    );
+                }
+                return failure(ErrorCode::Failed, "setSimulationMode", "setSimTimeScale failed");
+            }
+            sLoggedTimeScaleFail.store(false, std::memory_order_release);
+        }
         if (wasGated && !next.gateClientTicks) rt.endOfflineTickGate();
         rt.setReplayIsolation(next.isolated, next.joined, next.suppressServerSubTick);
-        rt.setSimTimeScale(next.timeScale);
         if (plan.simPausedChanged || plan.startingSession) rt.setSimPaused(next.paused);
-        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession)
-            rt.setLevelSimPaused(next.levelPaused);
         std::lock_guard lock(c.mutex);
         c.simulation    = plan.nextMode;
         c.claimedGrant  = plan.nextClaimedGrant;

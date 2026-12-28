@@ -50,6 +50,13 @@ std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std
     return header;
 }
 
+bool sameCameraPose(std::optional<game::CameraPose> const& current, game::CameraPose const& target) noexcept {
+    return current.has_value() && current->valid == target.valid
+        && current->position.x == target.position.x && current->position.y == target.position.y
+        && current->position.z == target.position.z && current->yaw == target.yaw
+        && current->pitch == target.pitch && current->roll == target.roll && current->fov == target.fov;
+}
+
 void notePreviewSkip(
     ReplayScreenPreviewState& state,
     game::ISystemCap&         system,
@@ -239,12 +246,15 @@ game::Presentation WorldDriver::pausedPreviewPresentation(
     keyframe::CameraRenderState const& pose, float frozenPartial
 ) const {
     auto next = mPresentation;
-    if (!next.observer.followActive || next.camera.thirdPerson) {
+    if (!next.observer.followActive) {
         next.observer                           = {};
         next.visibility.hideSubject             = false;
         next.visibility.firstPersonHandsVisible = true;
+        next.camera                             = {game::CameraMode::Override, cameraPose(pose), false};
+    } else {
+        auto const mode = next.camera.thirdPerson ? game::CameraMode::FollowThirdPerson : game::CameraMode::Override;
+        next.camera     = {mode, cameraPose(pose), next.camera.thirdPerson};
     }
-    next.camera                          = {game::CameraMode::Override, cameraPose(pose), false};
     next.environment.partialTickOverride = frozenPartial;
     return next;
 }
@@ -252,11 +262,18 @@ game::Presentation WorldDriver::pausedPreviewPresentation(
 bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force, bool* overrideCommitted) {
     if (overrideCommitted) *overrideCommitted = false;
     if (shouldInterruptCurrentTick()) return false;
+    auto const targetPose = cameraPose(pose);
+    auto const targetMode = mExportTimelineActive                                             ? game::CameraMode::ExportDriven
+                          : mPresentation.camera.thirdPerson && mPresentation.observer.followActive
+                              ? game::CameraMode::FollowThirdPerson
+                              : game::CameraMode::Override;
+    if (!force && mPresentation.camera.mode == targetMode && sameCameraPose(mPresentation.camera.pose, targetPose)) {
+        if (overrideCommitted) *overrideCommitted = true;
+        return syncObserver(false, false);
+    }
     auto next        = mPresentation;
-    next.camera.pose = cameraPose(pose);
-    next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
-                     : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
-                                                                             : game::CameraMode::Override;
+    next.camera.pose = targetPose;
+    next.camera.mode = targetMode;
     bool const committed = commit(std::move(next));
     if (overrideCommitted) *overrideCommitted = committed;
     return committed && syncObserver(force, false);

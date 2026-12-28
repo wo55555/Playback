@@ -1,6 +1,7 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayAnimTickCoordinator.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 
@@ -1359,52 +1360,42 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
     }
     auto const tick = store ? store->lastCommittedTick() : -1;
     auto const previousStore = mUseStore.lock();
-    // The pose store publishes the replay tick before this driver finishes its animation step.
-    auto const plan = core::replay::planReplayAnimSync(
-        mUseGuard != g, previousStore != store, static_cast<int>(tick), static_cast<int>(mUseTick), bulk, hold
-    );
-    if (plan.resetTracks) {
-        if (previousStore) {
-            for (auto const& entry : mTracks) previousStore->removeWalkAnimation(entry.first);
-        }
-        mTracks.clear();
-        mItemUse.beginTick(false);
-        mUseGuard = g;
-        mUseStore = store;
-        mUseTick = -1;
-    }
     auto const& a = rt.anchors();
     bool const ready = a.hasItemInUseComponentAnchors() && a.itemInUseTypeHash == fnv1a32("ItemInUseComponent")
         && a.itemInUseStride == sizeof(ItemUsePayload) && a.itemInUseItemOff == offsetof(ItemUsePayload, item)
         && a.itemInUseDurationOff == offsetof(ItemUsePayload, duration);
-    if (!plan.beginTick && !plan.runItemUse) return ready;
-    bool const snap = bulk.value_or(false);
-    if (plan.beginTick) mItemUse.beginTick(snap);
-    bool syncedSubject = false;
-    for (auto it = mTracks.begin(); it != mTracks.end();) {
-        auto& [id, track] = *it;
-        bool const isSubject = subjectId && id == *subjectId;
-        if (!plan.beginTick && !track.state.recordedPlayer && !isSubject) {
-            ++it;
-            continue;
+
+    struct Adapter {
+        AndroidWorldActorDriver&                                      self;
+        Runtime&                                                      rt;
+        decltype(rt.anchors())                                        a;
+        WorldGuard                                                    g;
+        std::shared_ptr<core::replay::EntityRenderPoseStore> const&   previousStore;
+        std::shared_ptr<core::replay::EntityRenderPoseStore> const&   store;
+        int64_t                                                       tick;
+
+        void onReset() {
+            if (previousStore) {
+                for (auto const& entry : self.mTracks) previousStore->removeWalkAnimation(entry.first);
+            }
+            self.mTracks.clear();
+            self.mUseGuard = g;
+            self.mUseStore = store;
+            self.mUseTick = -1;
         }
-        uint64_t rid{};
-        ProbeResult key{};
-        bool player{};
-        auto* actor = replayActor(rt, g, id, rid, key, player);
-        auto const action = core::replay::planReplayTrack(actor != nullptr, track.matches(rid, key), false);
-        if (action == core::replay::ReplayTrackAction::Drop) {
+        core::replay::ReplayTrackResolution<void*> resolveTrack(int64_t id, Track const& track) {
+            uint64_t rid{};
+            ProbeResult key{};
+            bool player{};
+            auto* actor = replayActor(rt, g, id, rid, key, player);
+            return {actor, actor != nullptr && track.matches(rid, key), player, false};
+        }
+        void removeWalk(int64_t id, Track const&) {
             if (store) store->removeWalkAnimation(id);
-            mItemUse.endUse(id);
-            it = mTracks.erase(it);
-            continue;
         }
-        ++it;
-        // Android syncs the subject directly; it has no separate follower posture capture here.
-        auto const finish = core::replay::finishReplayTrack(
-            track.state, plan, static_cast<int>(tick), snap, player, isSubject, true, false
-        );
-        if (plan.beginTick) {
+        void onBeginTickTrack(
+            int64_t id, Track& track, void* actor, core::replay::ReplayTrackFinish const& finish, bool snap
+        ) {
             if (finish.walk.publish) {
                 auto const& walk = track.state.walk;
                 mc::decayWalkDistPrev(actor, a);
@@ -1417,28 +1408,50 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
             }
             mc::syncReplayPoseFlags(actor, track.state.grounded, finish.stepGlide, snap);
         }
-        // A late observation of a commit invalidates the baseline, but never consumes a tick.
-        if (ready && finish.runItemUse) {
-            syncUse(rt, actor, id, hold);
-            if (isSubject) syncedSubject = true;
+        void onSyncItemUse(int64_t id, void* actor, bool holdUse) { self.syncUse(rt, actor, id, holdUse); }
+        void onSyncSubjectFallback(int64_t id, bool holdUse) {
+            uint64_t rid{};
+            ProbeResult key{};
+            bool player{};
+            auto* actor = replayActor(rt, g, id, rid, key, player);
+            if (actor && player) {
+                self.syncUse(rt, actor, id, holdUse);
+            } else {
+                self.mItemUse.endUse(id);
+            }
         }
-    }
-    if (core::replay::needsReplaySubjectUse(ready, plan.runItemUse, syncedSubject, subjectId)) {
-        uint64_t rid{};
-        ProbeResult key{};
-        bool player{};
-        auto* actor = replayActor(rt, g, *subjectId, rid, key, player);
-        if (actor && player) syncUse(rt, actor, *subjectId, hold);
-    }
-    auto const commit = core::replay::planReplayAnimCommit(
-        plan.beginTick, subjectId.has_value(), false, false, snap, static_cast<int>(tick), static_cast<int>(mUseTick)
-    );
-    if (commit.commit) {
-        // Idle decay runs after WorldDriver commits the movement samples for this tick.
-        if (store) store->commitTick(tick);
-        mUseTick = tick;
-    }
-    return ready;
+        void onCommit(int, core::replay::ReplayAnimCommit const&) {
+            // Idle decay runs after WorldDriver commits the movement samples for this tick.
+            if (store) store->commitTick(tick);
+            self.mUseTick = tick;
+        }
+    } adapter{*this, rt, a, g, previousStore, store, tick};
+
+    // The pose store publishes the replay tick before this driver finishes its animation step.
+    // Between ticks invalidate only the baseline; finish owns track removal.
+    core::replay::ReplayAnimTickInput const input{
+        .guardChanged       = mUseGuard != g,
+        .storeChanged       = previousStore != store,
+        .tick               = static_cast<int>(tick),
+        .committedTick      = static_cast<int>(mUseTick),
+        .bulkCatchUp        = bulk,
+        .hold               = hold,
+        .itemUseReady       = ready,
+        .subjectId          = subjectId,
+        .hasFollowerSubject = subjectId.has_value(),
+        .followerIsPlayer   = false,
+        .followerIsRecorder = false,
+        .allowSubjectSync   = true,
+        .dropOnHold         = false,
+    };
+    // coordinateReplayAnimTick invokes core::replay::finishReplayTrack for each active track.
+    static_assert(requires(
+        core::replay::ReplayTrackState&             trackState,
+        core::replay::ReplayAnimSyncDecision const& decision,
+        int                                         trackTick,
+        bool                                        flag
+    ) { core::replay::finishReplayTrack(trackState, decision, trackTick, flag, flag, flag, flag, flag); });
+    return core::replay::coordinateReplayAnimTick(mTracks, mItemUse, input, adapter).ready;
 }
 
 Status AndroidWorldActorDriver::finishReplayActorTick(WorldGuard g, bool bulkCatchUp) {

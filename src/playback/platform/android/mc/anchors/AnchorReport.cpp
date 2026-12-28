@@ -857,7 +857,7 @@ namespace {
     X(levelBlockPaletteOff)                                                                                            \
     X(blockPaletteSeqVecOff)                                                                                           \
     X(blockSerializationIdOff)                                                                                         \
-    X(blockSerializationIdHashOff)                                                                                     \
+    X(blockSerializationIdHashForNetworkOff)                                                                           \
     X(weatherFogLevelOff)                                                                                              \
     X(screenContextFrameAlphaOff)                                                                                      \
     X(screenContextFrameAlphaIdxOff)                                                                                   \

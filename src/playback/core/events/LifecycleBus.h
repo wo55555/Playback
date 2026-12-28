@@ -24,6 +24,16 @@ isClientWorldReady(game::SessionState const& state, ClientWorldReadyInputs const
         && in.dimensionValid;
 }
 
+[[nodiscard]] inline bool isClientWorldReadyForDimensionTransition(
+    game::SessionState const& state, ClientWorldReadyInputs const& in, bool allowPendingAck
+) noexcept {
+    if (allowPendingAck) {
+        return state.inWorld && state.playerAvailable && state.clientAvailable && state.readyToRender
+            && !state.loadingScreenVisible && in.identity && in.tickReady && in.chunkReady && in.dimensionValid;
+    }
+    return isClientWorldReady(state, in);
+}
+
 enum class ClientConnectionAction : std::uint8_t { Keep, Advance, Clear };
 
 struct ClientRefreshFacts {

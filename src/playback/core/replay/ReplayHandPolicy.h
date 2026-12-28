@@ -118,6 +118,21 @@ struct HandPassSelection {
     bool resetHandAnimation{};
 };
 
+[[nodiscard]] constexpr std::int32_t
+resolveHandPassGameType(std::int32_t subjectGameType, std::int32_t worldDefaultGameType = -1) noexcept {
+    constexpr std::int32_t survival    = 0;
+    constexpr std::int32_t creative    = 1;
+    constexpr std::int32_t adventure   = 2;
+    constexpr std::int32_t spectator   = 6;
+    constexpr std::int32_t gameDefault = 5;
+    auto const isExplicit = [](std::int32_t mode) noexcept {
+        return mode == survival || mode == creative || mode == adventure || mode == spectator;
+    };
+    std::int32_t const resolved =
+        subjectGameType == gameDefault && isExplicit(worldDefaultGameType) ? worldDefaultGameType : subjectGameType;
+    return isExplicit(resolved) ? resolved : survival;
+}
+
 [[nodiscard]] constexpr HandPassSelection evaluateHandPassSelection(HandPassSelectionInput const& in) noexcept {
     constexpr std::int32_t spectator = 6;
     bool const usingItem = in.subjectUsingItemFlag || (in.hasBorrowedUse && in.borrowedUseDuration > 0);

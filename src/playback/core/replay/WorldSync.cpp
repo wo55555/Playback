@@ -1,5 +1,6 @@
 #include "playback/core/replay/WorldSync.h"
 
+#include "playback/core/events/LifecycleBus.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/io/ReplayPackArchive.h"
@@ -173,6 +174,74 @@ char const* returnToStartActionName(ReturnToStartAction action) noexcept {
     return "Unknown";
 }
 
+struct PendingSimulationMode {
+    game::SimulationMode mode{};
+    std::string          lastError{};
+};
+
+std::mutex& pendingSimulationModeMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<WorldSync const*, PendingSimulationMode>& pendingSimulationModeMap() {
+    static std::unordered_map<WorldSync const*, PendingSimulationMode> map;
+    return map;
+}
+
+void clearPendingSimulationMode(WorldSync const* self) {
+    std::lock_guard lock(pendingSimulationModeMutex());
+    pendingSimulationModeMap().erase(self);
+}
+
+bool setPendingSimulationMode(WorldSync const* self, game::SimulationMode const& mode, std::string const& reason) {
+    std::lock_guard lock(pendingSimulationModeMutex());
+    auto&           entry = pendingSimulationModeMap()[self];
+    bool const      isNew = entry.lastError != reason;
+    entry.mode            = mode;
+    entry.lastError       = reason;
+    return isNew;
+}
+
+std::optional<game::SimulationMode> peekPendingSimulationMode(WorldSync const* self) {
+    std::lock_guard lock(pendingSimulationModeMutex());
+    auto const      it = pendingSimulationModeMap().find(self);
+    if (it == pendingSimulationModeMap().end()) return std::nullopt;
+    return it->second.mode;
+}
+
+struct AckFallbackReadyKey {
+    std::uint64_t sessionId{};
+    std::int32_t  dimensionId{-1};
+};
+
+std::mutex& ackFallbackReadyMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<WorldSync const*, AckFallbackReadyKey>& ackFallbackReadyMap() {
+    static std::unordered_map<WorldSync const*, AckFallbackReadyKey> map;
+    return map;
+}
+
+void clearAckFallbackReady(WorldSync const* self) {
+    std::lock_guard lock(ackFallbackReadyMutex());
+    ackFallbackReadyMap().erase(self);
+}
+
+void setAckFallbackReady(WorldSync const* self, std::uint64_t sessionId, std::int32_t dimensionId) {
+    std::lock_guard lock(ackFallbackReadyMutex());
+    ackFallbackReadyMap()[self] = AckFallbackReadyKey{.sessionId = sessionId, .dimensionId = dimensionId};
+}
+
+bool hasAckFallbackReady(WorldSync const* self, std::uint64_t sessionId, std::int32_t dimensionId) {
+    std::lock_guard lock(ackFallbackReadyMutex());
+    auto const      it = ackFallbackReadyMap().find(self);
+    return it != ackFallbackReadyMap().end() && it->second.sessionId == sessionId
+        && it->second.dimensionId == dimensionId;
+}
+
 } // namespace
 
 WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
@@ -180,6 +249,8 @@ WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
 WorldSync::WorldSync(game::IPlatformHost& host) : mHost(host) {}
 
 WorldSync::~WorldSync() {
+    clearAckFallbackReady(this);
+    clearPendingSimulationMode(this);
     clearReturnToStartTracking(this);
     clearLaunchConfig();
     if (isDimensionTransitionPending()) resetDimensionTracking();
@@ -203,7 +274,9 @@ void WorldSync::setPhase(Phase next) {
     publishReplayIsolation();
 }
 
-void WorldSync::publishReplayIsolation() { setSimulationMode(mSimulation); }
+void WorldSync::publishReplayIsolation() {
+    setSimulationMode(peekPendingSimulationMode(this).value_or(mSimulation));
+}
 void WorldSync::setSimulationMode(game::SimulationMode mode) {
     bool const dimTransition = isDimensionTransitionPending();
     auto const session         = mHost.clientSession().sessionState();
@@ -214,8 +287,15 @@ void WorldSync::setSimulationMode(game::SimulationMode mode) {
     mode.suppressServerSubTick      = mode.joined && !dimTransition && !allowLiveServer;
     if (allowLiveServer) mode.levelPaused = false;
     auto status                     = mHost.clientSession().setSimulationMode(mode);
-    if (game::isOk(status)) mSimulation = mode;
-    else report(status);
+    if (game::isOk(status)) {
+        mSimulation = mode;
+        clearPendingSimulationMode(this);
+    } else if (auto const* err = game::errorOf(status); err && err->code != game::ErrorCode::InvalidArgument) {
+        if (setPendingSimulationMode(this, mode, err->reason)) report(status);
+    } else {
+        clearPendingSimulationMode(this);
+        report(status);
+    }
 }
 
 bool WorldSync::matchesLaunch(game::SessionState const& session) const {
@@ -250,7 +330,19 @@ ReplayWorldState WorldSync::worldState() const {
     state.joined       = matchesActive(session);
     state.networkReady = session.networkReady;
     state.failed       = mSessionFailed || dimensionTransitionFailed() || current == Phase::Failed;
-    state.ready        = state.joined && session.worldReady && state.networkReady && !state.failed && !mBootstrap;
+    bool ackFallbackReady = false;
+    if (state.joined) {
+        if (session.worldReady) {
+            clearAckFallbackReady(this);
+        } else {
+            ackFallbackReady = session.guard.sessionId != 0 && session.guard.dimensionId >= 0
+                            && hasAckFallbackReady(this, session.guard.sessionId, session.guard.dimensionId)
+                            && session.inWorld && session.playerAvailable && session.clientAvailable
+                            && session.readyToRender && !session.loadingScreenVisible;
+        }
+    }
+    state.ready = state.joined && (session.worldReady || ackFallbackReady) && state.networkReady && !state.failed
+               && !mBootstrap;
     state.dimensionTransitionPending = isDimensionTransitionPending();
     state.transitioning              = state.active && (!state.ready || state.dimensionTransitionPending);
     if (current == Phase::Launching) state.statusBanner = "Opening replay world...";
@@ -817,6 +909,7 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
         log::warn(mHost.context(), "Replay cleanup timed out; deferring to orphan sweep");
         requestOrphanSweep();
     }
+    clearAckFallbackReady(this);
     clearLaunchConfig();
     releasePacks();
     mDeleteId.clear();
@@ -842,6 +935,9 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
     };
     if (!mCancelledLevelId.empty() && phase() == Phase::Idle) {
         leaveLateArrival(mHost.clientSession().sessionState());
+    }
+    if (auto pending = peekPendingSimulationMode(this); pending && phase() != Phase::Failed) {
+        setSimulationMode(*pending);
     }
     if (phase() == Phase::Idle) {
         if (!mOrphanSweepDone) sweepOrphanWorldsIfIdle();
@@ -1111,6 +1207,7 @@ WorldSync::DimensionEnsureOutcome WorldSync::ensureDimension(
     };
     if (pose && pose->positionValid()) change.spawnPos = {pose->x, pose->y, pose->z};
 
+    clearAckFallbackReady(this);
     mTracker.beginTransition(targetDimensionId, {}, mNowForTest.value_or(time));
     mDispatchGuard = session.guard;
     publishReplayIsolation();
@@ -1158,8 +1255,10 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
     }
     bool const waiting = session.waitingForDimensionAck || status.waitingForAck;
     bool const arrived = session.playerAvailable && session.guard.dimensionId == target;
+    bool const ackFallbackQueuedBeforePoll =
+        request->acknowledgmentFallbackQueued.load(std::memory_order_acquire);
     // A provider can keep completion pending until the loading screen and ACK gates clear.
-    if (arrived && waiting && !request->acknowledgmentFallbackQueued.load() && elapsed >= 1s
+    if (arrived && waiting && !ackFallbackQueuedBeforePoll && elapsed >= 1s
         && (!mLastAckAttempt || time - *mLastAckAttempt >= 1s)) {
         mLastAckAttempt = time;
         if (game::isOk(mHost.worldSession().retryDimensionChangeAck(session.guard))) {
@@ -1168,14 +1267,35 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
     }
     if (status.progress == game::NativeProgress::Ready) request->status = DimensionTransitionStatus::Succeeded;
     bool const dispatched = request->status.load() == DimensionTransitionStatus::Succeeded;
-    if (!arrived || !dispatched || !session.clientAvailable || waiting || !session.worldReady
+    bool const acknowledgmentGraceComplete = !waiting || ackFallbackQueuedBeforePoll;
+    bool const worldReady =
+        session.worldReady
+        || (ackFallbackQueuedBeforePoll && status.progress == game::NativeProgress::Ready
+            && session.inWorld && session.playerAvailable && session.clientAvailable
+            && session.readyToRender && !session.loadingScreenVisible
+            && session.guard.sessionId != 0 && session.guard.dimensionId >= 0);
+    if (!arrived || !dispatched || !session.clientAvailable || !acknowledgmentGraceComplete || !worldReady
         || session.loadingScreenVisible) {
         mTracker.setSettledUpdates(0);
         return DimensionPollOutcome::Pending;
     }
+    if (waiting && mTracker.settledUpdates() == 0) {
+        log::warn(
+            mHost.context(),
+            "Replay dimension transition generation " + std::to_string(request->generation) + " reached dimension "
+                + std::to_string(target)
+                + " but its client acknowledgment remains pending; continuing after the fallback grace period"
+        );
+    }
     mTracker.setSettledUpdates(mTracker.settledUpdates() + 1);
     if (mTracker.settledUpdates() < 2) return DimensionPollOutcome::Pending;
     mJoinedGuard = session.guard;
+    if (ackFallbackQueuedBeforePoll && !session.worldReady && session.guard.sessionId != 0
+        && session.guard.dimensionId >= 0) {
+        setAckFallbackReady(this, session.guard.sessionId, session.guard.dimensionId);
+    } else {
+        clearAckFallbackReady(this);
+    }
     mTracker.noteCompleted(request->generation);
     clearDispatch();
     publishReplayIsolation();
@@ -1183,6 +1303,7 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
 }
 
 void WorldSync::reset() {
+    clearAckFallbackReady(this);
     if (phase() != Phase::Idle && phase() != Phase::Failed) {
         // Replayer::shutdown resets the lifecycle even if stopOwned already requested a leave.
         mShutdownRequested = true;
@@ -1211,6 +1332,7 @@ void WorldSync::reset() {
     mReturnToStartStartedAt.reset();
     clearReturnToStartTracking(this);
     mPopAttemptedThisTick = false;
+    clearPendingSimulationMode(this);
     setPhase(Phase::Idle);
     resetDimensionTracking();
     releasePacks();

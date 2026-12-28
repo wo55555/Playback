@@ -247,8 +247,8 @@ struct AndroidGameAnchors {
     int       blockPaletteGetBlockSlot    = -1;
     int32_t   blockPaletteSeqVecOff       = -1;
     uintptr_t blockGetSerializationIdVa   = 0;
-    int32_t   blockSerializationIdOff     = -1;
-    int32_t   blockSerializationIdHashOff = -1;
+    int32_t   blockSerializationIdOff              = -1;
+    int32_t   blockSerializationIdHashForNetworkOff = -1;
     int       compoundTagWriteSlot      = -1;
     uintptr_t compoundTagWriteVa        = 0;
     uintptr_t nbtIoWriteVa              = 0;

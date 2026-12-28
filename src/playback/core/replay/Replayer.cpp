@@ -598,6 +598,7 @@ void Replayer::enterLiveSession() {
             mClientTickClock.freezePartial(0.0f);
             mPreviewPlayheadTick     = 0;
             mLastNotifiedPaused      = mClock.isPaused();
+            mNotifiedTimeScale       = 1.0f;
             mFullscreenNativeControl = false;
             mCamera.reset();
             mUserCameraTakeoverPending.store(false);
@@ -797,6 +798,7 @@ bool Replayer::startOwned(std::filesystem::path const& filePath) {
         mPreviewPlayheadTick          = 0;
         mActiveSeekTarget             = -1;
         mLastNotifiedPaused           = mClock.isPaused();
+        mNotifiedTimeScale            = 1.0f;
         mClientTickSeekWindowEntered  = false;
         mClientTickBulkCatchUpActive  = false;
         mClientTickWorldReadyNotified = false;
@@ -1095,6 +1097,30 @@ void Replayer::onClientUpdate(game::ClientUpdateSample const&) {
     // A seek starts a new settlement window. Discard excess stall time rather than carrying it forward.
     bool const reset = mLifecycleResetRequested.exchange(false, std::memory_order_relaxed);
     mDriver.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
+    if (mActive.load(std::memory_order_acquire)) {
+        bool  isPacketReplay = false;
+        float speed          = 1.0f;
+        {
+            std::lock_guard lock(mMutex);
+            isPacketReplay = mPublishedSnapshot->isOpen;
+            speed          = mClock.playbackSpeed();
+        }
+        float const targetScale = isPacketReplay ? 1.0f : speed;
+        if (mDriver.sync().simulationMode().timeScale != targetScale) {
+            mDriver.setSimulationTimeScale(targetScale);
+        }
+        bool notify = false;
+        if (mDriver.sync().simulationMode().timeScale == targetScale) {
+            std::lock_guard lock(mMutex);
+            if (mClock.playbackSpeed() == speed && mNotifiedTimeScale != speed) {
+                mNotifiedTimeScale = speed;
+                notify             = true;
+            }
+        }
+        if (notify) {
+            mDriver.onPlaybackSpeedChanged(speed);
+        }
+    }
     if (mDriver.sync().hasPendingReload()) {
         auto const session = mHost.clientSession().sessionState();
         PendingReloadInputs const menu{
@@ -1325,14 +1351,18 @@ void Replayer::evaluateCameraPresentationOwned() {
             } else {
                 bool const pausedNative = !manualFollow && mFullscreenNativeControl && mClock.isPaused();
                 auto const& parked = mObserverRenderSnapshot;
-                bool const atFirstPersonEye = pausedNative && effectiveMode == CameraMode::FirstPerson
-                    && (camOut.applyOverride || (parked.followViewActive && !parked.thirdPerson
+                bool const isPersonMode      = effectiveMode == CameraMode::FirstPerson
+                                            || effectiveMode == CameraMode::ThirdPerson;
+                bool const isThirdPersonMode = effectiveMode == CameraMode::ThirdPerson;
+                bool const atPersonShot      = pausedNative && !camOut.clearOverride && isPersonMode
+                    && (camOut.applyOverride || (parked.followViewActive && parked.thirdPerson == isThirdPersonMode
                         && parked.evaluatedCamera && stillAtParkedEye(controlPose, *parked.evaluatedCamera)));
-                if (atFirstPersonEye) {
+                if (atPersonShot) {
                     // Clearing the override hands input back to the user. Keep the eye position fixed
                     // for subsequent movement checks, including when only the view direction changes.
                     if (!camOut.applyOverride) render.evaluatedCamera = parked.evaluatedCamera;
-                    if (!render.effectiveSubjectId && parked.followViewActive && !parked.thirdPerson) {
+                    if (!render.effectiveSubjectId && parked.followViewActive
+                        && parked.thirdPerson == isThirdPersonMode) {
                         render.effectiveSubjectId = parked.effectiveSubjectId;
                         render.followingRecorder  = parked.followingRecorder;
                     }
@@ -1346,14 +1376,18 @@ void Replayer::evaluateCameraPresentationOwned() {
                     listener               = {camOut.x, camOut.y, camOut.z, true};
                     render.evaluatedCamera = mCamera.captureClientCamera(std::nullopt, {}).toRenderState();
                 }
+                bool const personViewChanged =
+                    !parked.followViewActive || parked.thirdPerson != isThirdPersonMode
+                    || render.evaluatedCamera != parked.evaluatedCamera;
                 if (!pausedNative) {
                     mPendingObserverPark.reset();
                 } else if (previewShot && camOut.applyOverride
-                           && (wasPreviewing || render.evaluatedCamera != mObserverRenderSnapshot.evaluatedCamera)) {
+                           && (atPersonShot ? personViewChanged
+                                            : (wasPreviewing || render.evaluatedCamera != parked.evaluatedCamera))) {
                     mPendingObserverPark = render.evaluatedCamera;
                 }
                 if (!camOut.clearOverride && mPendingObserverPark
-                    && (effectiveMode == CameraMode::Interpolated || atFirstPersonEye)) {
+                    && (effectiveMode == CameraMode::Interpolated || atPersonShot)) {
                     render.parkPending     = true;
                     render.evaluatedCamera = mPendingObserverPark;
                 }
@@ -1367,6 +1401,7 @@ void Replayer::evaluateCameraPresentationOwned() {
     publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
     // The offline sample owns the whole presentation. A client tick must not replace just its subject.
     if (exportActive) return;
+    bool const targetThirdPerson = render.followViewActive ? render.thirdPerson : camOut.thirdPersonValue;
     mDriver.syncNativeFollowPresentation(
         render.effectiveSubjectId,
         render.followViewActive,
@@ -1375,13 +1410,18 @@ void Replayer::evaluateCameraPresentationOwned() {
     );
     if (camOut.clearOverride) clearCameraOverrideOwned({.userTakeoverActive = camOut.preserveLiveUserInput});
     // Evaluator-driven orbits already include the pullback, but still need third-person visibility and hands.
-    if (camOut.setThirdPerson)
-        mDriver.setThirdPerson(render.followViewActive ? render.thirdPerson : camOut.thirdPersonValue);
+    if (camOut.setThirdPerson && mDriver.presentation().camera.thirdPerson != targetThirdPerson)
+        mDriver.setThirdPerson(targetThirdPerson);
     if (!nonSpectator && !camOut.clearOverride && !render.waitingForScreenClose
         && (render.parkPending || camOut.applyOverride) && render.evaluatedCamera) {
         // The override can be committed even if the subsequent observer move fails.
         bool       overrideCommitted = false;
-        bool const synced = mDriver.setObserverPose(*render.evaluatedCamera, render.parkPending, &overrideCommitted);
+        bool const takeoverPending   = mUserCameraTakeoverPending.load(std::memory_order_acquire);
+        bool const synced            = mDriver.setObserverPose(
+            *render.evaluatedCamera,
+            render.parkPending || takeoverPending,
+            &overrideCommitted
+        );
         if (overrideCommitted) mUserCameraTakeoverPending.store(false, std::memory_order_release);
         if (synced && render.parkPending) {
             std::lock_guard lock(mMutex);
@@ -1651,8 +1691,19 @@ void Replayer::adjustPlaybackSpeed(int direction) {
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
     }
-    if (changed) {
-        mDriver.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
+    float const targetScale = isPacketReplay ? 1.0f : newSpeed;
+    if (changed || mDriver.sync().simulationMode().timeScale != targetScale) {
+        mDriver.setSimulationTimeScale(targetScale);
+    }
+    bool notify = false;
+    if (mDriver.sync().simulationMode().timeScale == targetScale) {
+        std::lock_guard lock(mMutex);
+        if (mClock.playbackSpeed() == newSpeed && mNotifiedTimeScale != newSpeed) {
+            mNotifiedTimeScale = newSpeed;
+            notify             = true;
+        }
+    }
+    if (notify) {
         mDriver.onPlaybackSpeedChanged(newSpeed);
     }
 }
@@ -1670,8 +1721,19 @@ void Replayer::setPlaybackSpeed(float speed) {
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
     }
-    if (changed) {
-        mDriver.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
+    float const targetScale = isPacketReplay ? 1.0f : newSpeed;
+    if (changed || mDriver.sync().simulationMode().timeScale != targetScale) {
+        mDriver.setSimulationTimeScale(targetScale);
+    }
+    bool notify = false;
+    if (mDriver.sync().simulationMode().timeScale == targetScale) {
+        std::lock_guard lock(mMutex);
+        if (mClock.playbackSpeed() == newSpeed && mNotifiedTimeScale != newSpeed) {
+            mNotifiedTimeScale = newSpeed;
+            notify             = true;
+        }
+    }
+    if (notify) {
         mDriver.onPlaybackSpeedChanged(newSpeed);
     }
 }
@@ -2365,6 +2427,7 @@ void Replayer::clearSessionStateLocked() noexcept {
     mPendingPauseOnLanding        = true;
     mActivePauseOnLanding         = true;
     mLastNotifiedPaused           = mClock.isPaused();
+    mNotifiedTimeScale            = 1.0f;
     mClientTickSeekWindowEntered  = false;
     mClientTickBulkCatchUpActive  = false;
     mClientTickWorldReadyNotified = false;

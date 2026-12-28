@@ -48,6 +48,40 @@ shouldForceFreeCamFirstPerson(bool controlledCamera, bool following, bool allowF
     return controlledCamera && !following && !allowFreeCamThirdPerson;
 }
 
+struct TogglePerspectiveInput {
+    bool hooksInstalled{false};
+    bool following{false};
+    bool exportActive{false};
+    bool offlineRender{false};
+    bool cameraOverrideActive{false};
+    bool freeView{false};
+    bool allowFreeCamThirdPerson{false};
+    bool allowNativeCycle{false};
+};
+
+struct TogglePerspectiveDecision {
+    bool submitFollowThirdPersonToggle{false};
+    bool blockNativeToggle{false};
+};
+
+// Unifies perspective-toggle gating across platforms:
+// - While following, native toggle is blocked (unless allowNativeCycle) and editor follow
+//   perspective toggles only outside export and offline render.
+// - Otherwise, native toggle is blocked while the camera is controlled (override or free-view)
+//   unless third-person free-cam is explicitly allowed.
+[[nodiscard]] constexpr TogglePerspectiveDecision
+evaluateTogglePerspective(TogglePerspectiveInput const& in) noexcept {
+    if (!in.hooksInstalled) return {};
+    if (in.following) {
+        bool const block     = shouldBlockTogglePerspective(in.hooksInstalled, in.following, in.allowNativeCycle);
+        bool const exporting = in.exportActive || in.offlineRender;
+        return {block && !exporting, block};
+    }
+    bool const controlledCamera = in.cameraOverrideActive || in.freeView;
+    bool const block = shouldForceFreeCamFirstPerson(controlledCamera, in.following, in.allowFreeCamThirdPerson);
+    return {false, block};
+}
+
 [[nodiscard]] constexpr int nextFollowPerspective(int currentPerspective) noexcept {
     switch (currentPerspective) {
     case 0: return 1;

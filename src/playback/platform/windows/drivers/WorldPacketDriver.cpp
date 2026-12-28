@@ -27,7 +27,10 @@
 #include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
+#include "mc/network/packet/InventoryContentPacket.h"
+#include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
+#include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #include "mc/network/packet/PlayerListPacketType.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
@@ -36,20 +39,27 @@
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
 #include "mc/world/actor/player/TrustedSkinFlag.h"
+#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/world/ContainerID.h"
+#include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/ItemStack.h"
+#include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/RecordedHudDiversionPolicy.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
+#include "playback/utils/Log.h"
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <mutex>
@@ -203,7 +213,7 @@ std::unordered_map<std::string, std::string> legacyBlockTextures() {
 std::recursive_mutex gRegistryMutex;
 core::replay::ReplayBlockRegistration gBlocks;
 
-Status registerBlocks(Level& level, StartGamePacket const& start, bool& mutated) try {
+Status registerBlocks(Context& c, Level& level, StartGamePacket const& start, bool& mutated) try {
     auto const& properties = *start.mBlockProperties;
     if (properties.empty()) return okStatus();
     level.initializeBlockDefinitionGroup();
@@ -242,7 +252,10 @@ Status registerBlocks(Level& level, StartGamePacket const& start, bool& mutated)
         names.push_back(name);
         if (registry.lookupByName(HashedString{name}, false)) continue;
         auto const* definition = definitions->tryGetBlockDefinition(name);
-        if (!definition) return error(ErrorCode::Failed, __func__, "Missing recorded block definition: " + name);
+        if (!definition) {
+            log::warn(c, "Skipping missing recorded block definition: {}", name);
+            continue;
+        }
         // The native call can fail after modifying the registry. Never retry past this point.
         mutated = true;
         auto type = definitions->registerDataDrivenBlock(definition->mDescription);
@@ -257,7 +270,10 @@ Status registerBlocks(Level& level, StartGamePacket const& start, bool& mutated)
     for (auto const& name : names) {
         auto const* definition = definitions->tryGetBlockDefinition(name);
         auto type = registry.lookupByName(HashedString{name}, false);
-        if (!definition || !type) return error(ErrorCode::Failed, __func__, "Missing registered block: " + name);
+        if (!definition || !type) {
+            log::warn(c, "Skipping missing registered block during visual injection: {}", name);
+            continue;
+        }
         auto const legacy = textures.find(name);
         visuals.push_back({
             const_cast<BlockType*>(&*type),
@@ -325,7 +341,7 @@ Status applyRecordedCustomBlocks(Context& c, Level& level) {
         start = launch.startGame;
     }
     bool mutated = false;
-    auto status = registerBlocks(level, *start, mutated);
+    auto status = registerBlocks(c, level, *start, mutated);
     auto const* e = errorOf(status);
     if (!core::replay::finishReplayBlockRegistration(gBlocks, c.generation, generation, e == nullptr, mutated)) {
         return stale(__func__);
@@ -636,6 +652,277 @@ void evictHeldMaps(WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache
     if (skinCacheGuard == g && playerCache == cache) cache->heldMaps.erase(runtimeId);
 }
 
+// While another player's HUD is shown, the recorded local player's inventory packets describe the observer.
+// Keeping only hotbar/armor/offhand/selected updates in the mirror's saved slots lets restore put the
+// recorder's items back without dropping non-hotbar slots, other containers, or map backfill.
+bool readVarUInt32(std::string_view& bytes, uint32_t& out) noexcept {
+    out            = 0;
+    unsigned shift = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (bytes.empty()) return false;
+        auto const byte = static_cast<uint8_t>(bytes.front());
+        bytes.remove_prefix(1);
+        if (i == 4 && (byte & 0xF0u) != 0) return false;
+        out |= static_cast<uint32_t>(byte & 0x7Fu) << shift;
+        if ((byte & 0x80u) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+core::replay::HudDiversionOutcome divertRecordedHudPacket(
+    ::Packet& packet, std::string_view payload, Player& observer, platform::windows::replay::FollowedHudMirror& mirror
+) {
+    using core::replay::HudDiversionKind;
+    using core::replay::HudDiversionOutcome;
+    auto& palette = observer.getLevel().getBlockPalette();
+    auto  toItem  = [&](NetworkItemStackDescriptor const& descriptor) {
+        return game::compat::itemFromDescriptor(descriptor, palette);
+    };
+    auto divertSlot = [&](core::replay::HudSlotMirrorState& slotState,
+                          ItemStack&                        savedStack,
+                          ItemStack&                        writtenStack,
+                          ItemStack const&                  live,
+                          ItemStack                         item,
+                          core::replay::HudItemFingerprint  fp) -> bool {
+        if (!slotState.dirty) {
+            auto const liveFp = native::hudItemFingerprint(live);
+            if (!core::replay::recordDivertedBaseline(slotState, liveFp, std::move(fp))) return false;
+            if (liveFp.isKnown()) writtenStack = live;
+        } else {
+            if (!core::replay::recordDivertedBaseline(slotState, {}, std::move(fp))) return false;
+        }
+        savedStack = std::move(item);
+        return true;
+    };
+    constexpr std::array<SharedTypes::Legacy::ArmorSlot, core::replay::kArmorSlotCount> kArmorSlots{
+        SharedTypes::Legacy::ArmorSlot::Head,
+        SharedTypes::Legacy::ArmorSlot::Torso,
+        SharedTypes::Legacy::ArmorSlot::Legs,
+        SharedTypes::Legacy::ArmorSlot::Feet,
+    };
+
+    switch (packet.getId()) {
+    case MinecraftPacketIds::InventorySlot: {
+        auto const&    slotPacket  = static_cast<InventorySlotPacket const&>(packet);
+        uint32_t const containerId = static_cast<uint8_t>(slotPacket.mInventoryId);
+        uint32_t const slot        = static_cast<uint32_t>(slotPacket.mSlot);
+        switch (core::replay::classifyInventorySlotDiversion(containerId, slot)) {
+        case HudDiversionKind::None:
+            return HudDiversionOutcome::FallThrough;
+        case HudDiversionKind::Hotbar: {
+            auto item = toItem(*slotPacket.mItem);
+            auto fp   = native::hudItemFingerprint(item);
+            if (!fp.isKnown()) return HudDiversionOutcome::Failed;
+            auto const index = static_cast<size_t>(slot);
+            if (!divertSlot(
+                    mirror.state.hotbar[index],
+                    mirror.savedHotbar[index],
+                    mirror.writtenHotbar[index],
+                    observer.getInventory().getItem(static_cast<int>(slot)),
+                    std::move(item),
+                    std::move(fp)
+                )) {
+                return HudDiversionOutcome::Failed;
+            }
+            mirror.state.hotbarMirrored = true;
+            ++mirror.state.diverted;
+            return HudDiversionOutcome::Diverted;
+        }
+        case HudDiversionKind::Armor: {
+            auto item = toItem(*slotPacket.mItem);
+            auto fp   = native::hudItemFingerprint(item);
+            if (!fp.isKnown()) return HudDiversionOutcome::Failed;
+            auto const index = static_cast<size_t>(slot);
+            std::array<ItemStack, core::replay::kArmorSlotCount>                       liveArmor{};
+            std::array<core::replay::HudItemFingerprint, core::replay::kArmorSlotCount> liveArmorFps{};
+            if (!mirror.state.hasCompleteArmorBaseline()) {
+                for (size_t i = 0; i < kArmorSlots.size(); ++i) {
+                    liveArmor[i]    = observer.getArmor(kArmorSlots[i]);
+                    liveArmorFps[i] = native::hudItemFingerprint(liveArmor[i]);
+                }
+                if (!core::replay::canCaptureBaselineArray(
+                        mirror.state.armor, liveArmorFps, static_cast<int>(slot), fp.isKnown()
+                    )) {
+                    return HudDiversionOutcome::Failed;
+                }
+                for (size_t i = 0; i < kArmorSlots.size(); ++i) {
+                    if (i != index && !core::replay::hasRestorableBaseline(mirror.state.armor[i])) {
+                        mirror.savedArmor[i]              = liveArmor[i];
+                        mirror.state.armor[i].baseline    = liveArmorFps[i];
+                        mirror.state.armor[i].hasBaseline = true;
+                    }
+                }
+            } else {
+                liveArmor[index] = observer.getArmor(kArmorSlots[index]);
+            }
+            if (!divertSlot(
+                    mirror.state.armor[index],
+                    mirror.savedArmor[index],
+                    mirror.writtenArmor[index],
+                    liveArmor[index],
+                    std::move(item),
+                    std::move(fp)
+                )) {
+                return HudDiversionOutcome::Failed;
+            }
+            ++mirror.state.diverted;
+            return HudDiversionOutcome::Diverted;
+        }
+        case HudDiversionKind::Offhand: {
+            auto item = toItem(*slotPacket.mItem);
+            auto fp   = native::hudItemFingerprint(item);
+            if (!fp.isKnown()) return HudDiversionOutcome::Failed;
+            if (!divertSlot(
+                    mirror.state.offhand,
+                    mirror.savedOffhand,
+                    mirror.writtenOffhand,
+                    observer.getOffhandSlot(),
+                    std::move(item),
+                    std::move(fp)
+                )) {
+                return HudDiversionOutcome::Failed;
+            }
+            ++mirror.state.diverted;
+            return HudDiversionOutcome::Diverted;
+        }
+        }
+        return HudDiversionOutcome::FallThrough;
+    }
+    case MinecraftPacketIds::InventoryContent: {
+        auto&          content     = static_cast<InventoryContentPacket&>(packet);
+        auto&          slots       = *content.mSlots;
+        uint32_t const containerId = static_cast<uint8_t>(content.mInventoryId);
+        if (!core::replay::isHudDivertedContainer(containerId)) {
+            return HudDiversionOutcome::FallThrough;
+        }
+        if (slots.size() > core::replay::kHudMaxInventoryContentCount) {
+            return HudDiversionOutcome::Failed;
+        }
+        auto const plan = core::replay::planInventoryContentDiversion(
+            containerId, static_cast<uint32_t>(slots.size())
+        );
+        if (plan.outcome != HudDiversionOutcome::Diverted) return plan.outcome;
+
+        // Decode and validate the full diverted slice before mutating mirror state or packet slots.
+        std::vector<ItemStack>                       decodedItems;
+        std::vector<core::replay::HudItemFingerprint> decodedFps;
+        decodedItems.reserve(plan.divertedCount);
+        decodedFps.reserve(plan.divertedCount);
+        for (uint32_t slot = 0; slot < plan.divertedCount; ++slot) {
+            auto item = toItem(slots[static_cast<size_t>(slot)]);
+            auto fp   = native::hudItemFingerprint(item);
+            if (!fp.isKnown()) return HudDiversionOutcome::Failed;
+            decodedItems.push_back(std::move(item));
+            decodedFps.push_back(std::move(fp));
+        }
+
+        if (plan.hasForwardedSlots()) {
+            std::vector<NetworkItemStackDescriptor> preserved;
+            preserved.reserve(slots.size());
+            auto& inventory = observer.getInventory();
+            for (uint32_t slot = 0; slot < plan.divertedCount; ++slot) {
+                auto const index = static_cast<size_t>(slot);
+                switch (plan.kind) {
+                case HudDiversionKind::Hotbar: {
+                    auto const& live = mirror.state.hotbar[index].dirty ? mirror.writtenHotbar[index]
+                                                                        : inventory.getItem(static_cast<int>(slot));
+                    preserved.emplace_back(live);
+                    break;
+                }
+                case HudDiversionKind::Armor:
+                    preserved.emplace_back(
+                        mirror.state.armor[index].dirty ? mirror.writtenArmor[index]
+                                                        : observer.getArmor(kArmorSlots[index])
+                    );
+                    break;
+                case HudDiversionKind::Offhand:
+                    preserved.emplace_back(
+                        mirror.state.offhand.dirty ? mirror.writtenOffhand : observer.getOffhandSlot()
+                    );
+                    break;
+                case HudDiversionKind::None:
+                    return HudDiversionOutcome::Failed;
+                }
+            }
+            for (size_t slot = static_cast<size_t>(plan.forwardedBegin); slot < slots.size(); ++slot) {
+                preserved.emplace_back(slots[slot]);
+            }
+            slots.swap(preserved);
+        }
+
+        switch (plan.kind) {
+        case HudDiversionKind::Hotbar: {
+            auto& inventory = observer.getInventory();
+            for (uint32_t slot = 0; slot < plan.divertedCount; ++slot) {
+                auto const index = static_cast<size_t>(slot);
+                (void)divertSlot(
+                    mirror.state.hotbar[index],
+                    mirror.savedHotbar[index],
+                    mirror.writtenHotbar[index],
+                    inventory.getItem(static_cast<int>(slot)),
+                    std::move(decodedItems[index]),
+                    std::move(decodedFps[index])
+                );
+            }
+            mirror.state.hotbarMirrored = true;
+            break;
+        }
+        case HudDiversionKind::Armor:
+            for (uint32_t slot = 0; slot < plan.divertedCount; ++slot) {
+                auto const index = static_cast<size_t>(slot);
+                (void)divertSlot(
+                    mirror.state.armor[index],
+                    mirror.savedArmor[index],
+                    mirror.writtenArmor[index],
+                    observer.getArmor(kArmorSlots[index]),
+                    std::move(decodedItems[index]),
+                    std::move(decodedFps[index])
+                );
+            }
+            break;
+        case HudDiversionKind::Offhand:
+            (void)divertSlot(
+                mirror.state.offhand,
+                mirror.savedOffhand,
+                mirror.writtenOffhand,
+                observer.getOffhandSlot(),
+                std::move(decodedItems[0]),
+                std::move(decodedFps[0])
+            );
+            break;
+        case HudDiversionKind::None:
+            return HudDiversionOutcome::Failed;
+        }
+        ++mirror.state.diverted;
+        return plan.hasForwardedSlots() ? HudDiversionOutcome::FallThrough : HudDiversionOutcome::Diverted;
+    }
+    case MinecraftPacketIds::PlayerHotbar: {
+        std::string_view in = payload;
+        uint32_t         selectedSlot{};
+        if (!readVarUInt32(in, selectedSlot) || in.size() < 2) {
+            return HudDiversionOutcome::Failed;
+        }
+        auto const containerId      = static_cast<uint32_t>(static_cast<uint8_t>(in[0]));
+        auto const shouldSelectFlag = static_cast<uint8_t>(in[1]);
+        in.remove_prefix(2);
+        auto const plan = core::replay::evaluatePlayerHotbarDiversion(
+            containerId, shouldSelectFlag, static_cast<std::int64_t>(selectedSlot), in.empty()
+        );
+        if (plan.outcome != HudDiversionOutcome::Diverted) return plan.outcome;
+        int const liveSelected = !mirror.state.selection.dirty ? observer.getSelectedItemSlot() : -1;
+        if (!mirror.state.selection.recordDivertedBaseline(liveSelected, plan.clampedSelected)) {
+            return HudDiversionOutcome::Failed;
+        }
+        mirror.state.hotbarMirrored = true;
+        ++mirror.state.diverted;
+        return HudDiversionOutcome::Diverted;
+    }
+    default:
+        return HudDiversionOutcome::FallThrough;
+    }
+}
+
 void backfillHeldMaps(Context& c, WorldGuard g, std::shared_ptr<ReplayPlayerCache> const& cache, Player& player) {
     auto const runtimeId = player.getRuntimeID().rawID;
     auto const mainHand  = heldMapId(player.getCarriedItem());
@@ -700,6 +987,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     LocalPlayer*                       self     = nullptr;
     Status                             status   = okStatus();
     bool const keepPacketAfterDispatch = route == Route::PlayerSkin || route == Route::MapData;
+    bool       divertedHudPacket       = false;
 
     if (route == Route::SetActorData) {
         runtimeId = static_cast<SetActorDataPacket const&>(*packet).mId;
@@ -709,6 +997,14 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
     for (auto const step : steps) {
         switch (step) {
         case Step::ObserveHotbar:
+            if (type == MinecraftPacketIds::InventorySlot || type == MinecraftPacketIds::InventoryContent
+                || type == MinecraftPacketIds::PlayerHotbar) {
+                if (auto mirror = activeNonRecorderHudMirror(c)) {
+                    auto const outcome = divertRecordedHudPacket(*packet, payload, *local(), *mirror);
+                    if (outcome == core::replay::HudDiversionOutcome::Failed) return invalid(__func__);
+                    divertedHudPacket = (outcome == core::replay::HudDiversionOutcome::Diverted);
+                }
+            }
             cache = replayPlayers(g);
             if (type == MinecraftPacketIds::PlayerEquipment) {
                 auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
@@ -760,6 +1056,7 @@ Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view paylo
             restoreReplayMap(*mapLevel, static_cast<ClientboundMapItemDataPacket&>(*packet), false);
             break;
         case Step::Dispatch:
+            if (divertedHudPacket) break;
             status = keepPacketAfterDispatch ? dispatch(c, packet) : dispatch(c, std::move(packet));
             if (!isOk(status)) return status;
             break;

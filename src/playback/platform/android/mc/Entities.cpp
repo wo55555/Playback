@@ -9,7 +9,9 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/replay/SwingPinCache.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -31,6 +33,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -386,6 +389,19 @@ struct SavedComponent {
 
 Vec3Data nativePosition(core::replay::EntityRenderPosition pos) { return {pos.x, pos.y, pos.z}; }
 
+struct PinnedSwingValues {
+    bool    hasSwinging{};
+    uint8_t swinging{};
+    bool    hasSwingingHand{};
+    uint8_t swingingHand{};
+    bool    hasSwingTime{};
+    int32_t swingTime{};
+    bool    hasAttackAnim{};
+    float   attackAnim{};
+    bool    hasOAttackAnim{};
+    float   oAttackAnim{};
+};
+
 struct ActorMotion {
     SavedComponent<StateVectorData>          state;
     SavedComponent<Vec3Data>                 renderPosition;
@@ -394,6 +410,11 @@ struct ActorMotion {
     SavedComponent<HeadBodyRotData>          head, body;
     SavedComponent<MovementInterpolatorData> movement;
     SavedComponent<MobWalkAnimationData>     walkAnim;
+    SavedComponent<uint8_t>                  swinging;
+    SavedComponent<uint8_t>                  swingingHand;
+    SavedComponent<int32_t>                  swingTime;
+    SavedComponent<float>                    attackAnim;
+    SavedComponent<float>                    oAttackAnim;
 
     bool capture(uintptr_t actor, ActorTransform const& t) {
         state.address    = t.state;
@@ -426,6 +447,7 @@ struct ActorMotion {
     }
 
     void applyPose(core::replay::ActorPoseWrite const& plan) const {
+        if (!core::replay::isFiniteActorPoseWrite(plan)) return;
         if (plan.writePos) {
             auto const pos = nativePosition(plan.pos);
             *state.address = {pos, nativePosition(plan.posPrev), nativePosition(plan.posDelta)};
@@ -440,12 +462,12 @@ struct ActorMotion {
     void applyInterp(core::replay::InterpWrite const& plan) const {
         auto* m = movement.address;
         if (!m) return;
-        if (plan.writePos) {
+        if (plan.writePos && core::replay::isFinitePosition(plan.pos)) {
             *m = {};
             m->pos = nativePosition(plan.pos);
         }
-        m->rot     = {plan.rot.pitch, plan.rot.yaw};
-        m->headYaw = plan.headYaw;
+        if (core::replay::isFiniteRot(plan.rot)) m->rot = {plan.rot.pitch, plan.rot.yaw};
+        if (std::isfinite(plan.headYaw)) m->headYaw = plan.headYaw;
         if (plan.clearPosSteps) m->posSteps = 0;
         if (plan.clearRotAndHeadSteps) m->rotSteps = m->headYawSteps = 0;
         if (plan.clearActive) m->isActive = 0;
@@ -492,12 +514,83 @@ struct ActorMotion {
         applyInterp({true, true, plan.interpPos, plan.interpRot, plan.interpHeadYaw, true, true});
     }
 
+    void captureSwing(void* actorPtr, ActorTransform const& t, AndroidGameAnchors const& a) {
+        if (!isSanePtr(actorPtr)
+            || (a.mobSwingingOff < 0 && a.mobSwingingHandOff < 0 && a.mobSwingTimeOff < 0 && a.mobAttackAnimOff < 0
+                && a.mobOAttackAnimOff < 0)) {
+            return;
+        }
+        auto const rawActor = reinterpret_cast<uintptr_t>(actorPtr);
+        auto const actor    = mc::stripTag(rawActor);
+        bool isMob = t.vtable == mc::stripTag(a.vtableRemotePlayer);
+        if (!isMob && a.actorCategoriesOff >= 0) {
+            uint32_t categories{};
+            if (readActorMemory(actor + static_cast<size_t>(a.actorCategoriesOff), sizeof(categories), &categories)) {
+                isMob = (categories & core::replay::kActorCategoryMob) != 0;
+            }
+        } else if (!isMob) {
+            isMob = walkAnim.address != nullptr;
+        }
+        if (!isMob) return;
+        auto readMobField = [&]<class T>(SavedComponent<T>& slot, int32_t off) {
+            if (off < 0) return;
+            // Preserve the original MTE heap tag for in-place writes; strip only for alignment/reads.
+            auto const rawAddr = rawActor + static_cast<size_t>(off);
+            auto const addr    = mc::stripTag(rawAddr);
+            if (addr % alignof(T) == 0 && readActorMemory(addr, sizeof(T), &slot.value)) {
+                slot.address = reinterpret_cast<T*>(rawAddr);
+            }
+        };
+        readMobField(swinging, a.mobSwingingOff);
+        readMobField(swingingHand, a.mobSwingingHandOff);
+        readMobField(swingTime, a.mobSwingTimeOff);
+        readMobField(attackAnim, a.mobAttackAnimOff);
+        readMobField(oAttackAnim, a.mobOAttackAnimOff);
+    }
+
+    bool hasAnySwing() const noexcept {
+        return swinging.address || swingingHand.address || swingTime.address || attackAnim.address
+            || oAttackAnim.address;
+    }
+
+    PinnedSwingValues pinnedSnapshot() const noexcept {
+        return {
+            .hasSwinging     = swinging.address != nullptr,
+            .swinging        = swinging.value,
+            .hasSwingingHand = swingingHand.address != nullptr,
+            .swingingHand    = swingingHand.value,
+            .hasSwingTime    = swingTime.address != nullptr,
+            .swingTime       = swingTime.value,
+            .hasAttackAnim   = attackAnim.address != nullptr,
+            .attackAnim      = attackAnim.value,
+            .hasOAttackAnim  = oAttackAnim.address != nullptr,
+            .oAttackAnim     = oAttackAnim.value,
+        };
+    }
+
+    void applySwingFreeze(PinnedSwingValues const& pinned) const {
+        auto const anim = core::replay::makeSwingAttackAnimFreeze(
+            pinned.hasAttackAnim, pinned.attackAnim, pinned.hasOAttackAnim, pinned.oAttackAnim
+        );
+        if (anim.writeAttackAnim && attackAnim.address) *attackAnim.address = anim.attackAnim;
+        if (anim.writeOAttackAnim && oAttackAnim.address) *oAttackAnim.address = anim.oAttackAnim;
+        if (swinging.address && pinned.hasSwinging) *swinging.address = pinned.swinging;
+        if (swingingHand.address && pinned.hasSwingingHand) *swingingHand.address = pinned.swingingHand;
+        if (swingTime.address && pinned.hasSwingTime) *swingTime.address = pinned.swingTime;
+    }
+
     void applyWalkAnim(core::replay::WalkAnimWritePlan const& plan) const {
-        if (auto* anim = walkAnim.address)
+        if (auto* anim = walkAnim.address) {
             core::replay::applyWalkAnimPlan(anim->walkAnimSpeedO, anim->walkAnimSpeed, anim->walkAnimPos, plan);
+        }
     }
 
     void restore() const {
+        oAttackAnim.restore();
+        attackAnim.restore();
+        swingTime.restore();
+        swingingHand.restore();
+        swinging.restore();
         walkAnim.restore();
         movement.restore();
         body.restore();
@@ -509,7 +602,8 @@ struct ActorMotion {
     }
 };
 
-thread_local bool entityRenderPoseActive{};
+thread_local bool                                            entityRenderPoseActive{};
+thread_local core::replay::PinnedSwingCache<PinnedSwingValues> pinnedSwingCache{};
 
 template <class Visit>
 bool visitActorTransforms(void* level, AndroidGameAnchors const& a, void* deleteFn, int32_t dimension, Visit visit) {
@@ -696,24 +790,47 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
     bool                                                 paused,
     core::replay::EntityPoseSampler const&                sampler
 ) {
-    if (entityRenderPoseActive || !(paused || (entityTime && sampler)) || !rt.isOnGameThread()
-        || rt.isStopping() || !rt.isInWorld() || !isSanePtr(ci)) return;
+    if (entityRenderPoseActive || !rt.isOnGameThread()) return;
+    if (!paused || rt.isStopping() || !rt.isInWorld() || !isSanePtr(ci)) {
+        pinnedSwingCache.clear();
+        if (!(entityTime && sampler) || rt.isStopping() || !rt.isInWorld() || !isSanePtr(ci)) return;
+    }
     auto const& a = rt.mDetourAnchors;
-    if (!isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return;
+    if (!isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
+        if (paused) pinnedSwingCache.clear();
+        return;
+    }
     mSaved = std::make_unique<SavedPoses>();
     auto* localPlayer = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
-    if (!isSanePtr(localPlayer)) return;
-    std::unordered_set<int64_t>   seen;
+    if (!isSanePtr(localPlayer)) {
+        if (paused) pinnedSwingCache.clear();
+        return;
+    }
+    if (paused) {
+        core::replay::SwingPinEpoch const epoch{
+            .sessionId       = rt.worldSessionId(),
+            .seekGeneration  = core::replay::ReplayCameraController::previewSeekFinishCount(),
+            .hasEntityTime   = entityTime.has_value(),
+            .timeNumerator   = entityTime ? entityTime->numerator : 0,
+            .timeDenominator = entityTime ? entityTime->denominator : 0,
+        };
+        pinnedSwingCache.syncEpoch(epoch);
+    }
+    std::unordered_set<int64_t>  seen;
     std::unordered_set<uintptr_t> unidentified;
+    core::replay::SwingPinKeySet visitedSwingKeys;
     auto visit = [&](void* actor, uintptr_t addr, ActorTransform const& t) {
         if (!t.alive || addr == mc::stripTag(localPlayer) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return true;
-        if (mc::isActorRiding(actor, a) || mc::isActorSleeping(actor, a)) return true;
+        bool const skipPose = mc::isActorRiding(actor, a) || mc::isActorSleeping(actor, a);
+        if (skipPose && !paused) return true;
         int64_t uid{};
+        bool    hasUid = false;
         std::optional<core::replay::EntityRenderPose> pose;
         std::optional<core::replay::EntityWalkAnimationSample> walk;
         if (readComponent(addr, kActorUniqueIdComponentId, uid) && uid && uid != -1) {
+            hasUid = true;
             if (!seen.insert(uid).second) return true;
-            if (entityTime && sampler) {
+            if (!skipPose && entityTime && sampler) {
                 pose = sampler.sample(uid, *entityTime);
                 if (pose && !core::replay::EntityRenderPoseStore::isFinitePose(*pose)) pose.reset();
                 if (pose) walk = sampler.sampleWalkAnimation(uid, *entityTime);
@@ -723,8 +840,31 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         }
         if (!pose && !paused) return true;
         ActorMotion motion;
-        if (!motion.capture(addr, t)) return true;
+        bool const  hasPoseCapture = !skipPose && motion.capture(addr, t);
+        if (!hasPoseCapture) {
+            if (!paused) return true;
+            motion = {};
+        }
+        if (paused) {
+            if (!hasPoseCapture && a.actorCategoriesOff < 0) {
+                MobWalkAnimationData walkSaved{};
+                bool                 walkValid = true;
+                motion.walkAnim.address =
+                    probeEntityComponentAddress(addr, kMobWalkAnimationComponentId, walkSaved, walkValid);
+                motion.captureSwing(actor, t, a);
+                motion.walkAnim.address = nullptr;
+            } else {
+                motion.captureSwing(actor, t, a);
+            }
+            if (motion.hasAnySwing()) {
+                auto const  key = core::replay::makeSwingPinKey(hasUid ? uid : 0, addr);
+                auto const& pinned = pinnedSwingCache.pin(key, motion.pinnedSnapshot(), visitedSwingKeys);
+                motion.applySwingFreeze(pinned);
+            }
+        }
+        if (!hasPoseCapture && !motion.hasAnySwing()) return true;
         mSaved->actors.push_back(motion);
+        if (!hasPoseCapture) return true;
         // Render-only writes must not trigger simulation callbacks.
         auto const snap = motion.snapshot();
         if (pose) motion.applyRenderPose(core::replay::makeRenderPosePlan(true, *pose, snap.posDelta));
@@ -735,7 +875,9 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
         if (plan) motion.applyWalkAnim(*plan);
         return true;
     };
-    visitActorTransforms(clientLevel(ci, a), a, rt.mcDeleteFn(), rt.readLocalDimensionId(), visit);
+    bool const visitedOk =
+        visitActorTransforms(clientLevel(ci, a), a, rt.mcDeleteFn(), rt.readLocalDimensionId(), visit);
+    if (paused) pinnedSwingCache.pruneUnvisited(visitedSwingKeys, visitedOk);
 }
 
 AndroidGameRuntime::ScopedEntityRenderPose::~ScopedEntityRenderPose() = default;

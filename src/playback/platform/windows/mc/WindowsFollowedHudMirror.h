@@ -1,15 +1,16 @@
 #pragma once
 
+#include "playback/core/replay/FollowedHudMirrorState.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayHotbarCache.h"
 
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/world/item/ItemStack.h"
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <memory>
 #include <vector>
 
 namespace playback::platform::windows::replay {
@@ -21,25 +22,21 @@ struct ReplayHotbar {
 };
 
 struct ReplayHotbarStore {
-    std::unordered_map<uint64_t, ReplayHotbar> entries;
+    core::replay::ReplayHotbarCache<ReplayHotbar> cache{};
 
-    void clear() noexcept { entries.clear(); }
+    void clear() noexcept { cache.clear(); }
+    void reset() noexcept { cache.reset(); }
 };
 
 struct FollowedHudMirror {
-    ReplayHotbarStore                                       hotbars;
-    bool                                                    active{};
+    core::replay::FollowedHudMirrorState                    state{};
     ::ActorUniqueID                                         subjectId{};
-    int                                                     savedSelected{};
-    int                                                     writtenSelected{-1};
     std::array<::ItemStack, core::replay::kHotbarSlotCount> savedHotbar{};
     std::array<::ItemStack, core::replay::kHotbarSlotCount> writtenHotbar{};
     std::array<::ItemStack, core::replay::kArmorSlotCount>  savedArmor{};
     std::array<::ItemStack, core::replay::kArmorSlotCount>  writtenArmor{};
     ::ItemStack                                             savedOffhand{};
     ::ItemStack                                             writtenOffhand{};
-    // Recorded HUD packets arrive after the mirror has written, so they are kept here instead of applied.
-    size_t diverted{};
     // AttributeModifier's copy constructor is not exported. Save only the recorder's attribute values.
     struct SavedAttribute {
         ::HashedString name;
@@ -51,8 +48,15 @@ struct FollowedHudMirror {
         float          defaultMax{};
     };
     std::vector<SavedAttribute> savedAttributes;
-    // Set when the mirror starts or the followed player changes, so every slot is written once.
-    bool forceWrite{};
 };
 
 } // namespace playback::platform::windows::replay
+
+namespace playback::game {
+struct Context;
+namespace native {
+void clearFollowedHotbars(Context& c) noexcept;
+std::shared_ptr<platform::windows::replay::FollowedHudMirror> activeNonRecorderHudMirror(Context& c) noexcept;
+[[nodiscard]] core::replay::HudItemFingerprint                hudItemFingerprint(::ItemStack const& item);
+} // namespace native
+} // namespace playback::game

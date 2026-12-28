@@ -1,3 +1,4 @@
+#include "playback/core/events/LifecycleBus.h"
 #include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldSync.h"
@@ -124,10 +125,17 @@ core::replay::ReplaySessionFacts worldFacts(Runtime const& rt, LaunchStatus cons
 } // namespace
 
 class AndroidWorldSessionDriver final : public game::IWorldSessionCap {
+    struct AckFallbackState {
+        std::uint64_t sessionId{};
+        std::int32_t  targetDimensionId{-1};
+        bool          queued{};
+    };
+
     game::Context& mContext;
     // Protected by progress->mutex; a queued callback can outlive cancellation and an ID retry.
     std::shared_ptr<bool> mLaunchCancelled;
     std::string           mCancelledLevelId;
+    AckFallbackState      mAckFallback;
 
 public:
     explicit AndroidWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -517,6 +525,7 @@ Status AndroidWorldSessionDriver::changeDimension(WorldGuard g, DimensionChangeR
             if (progress->cancelled) progress->cancelled->store(true);
             progress->cancelled = cancel;
             progress->dimension = {NativeProgress::Pending, g.sessionId, request.targetDimensionId, false, {}};
+            mAckFallback        = {};
         }
         rt.requestDimensionTeleport(std::move(teleport), [cancel, progress](auto result) {
             std::lock_guard lock(progress->mutex);
@@ -530,23 +539,39 @@ Status AndroidWorldSessionDriver::changeDimension(WorldGuard g, DimensionChangeR
     });
 }
 Result<DimensionStatus> AndroidWorldSessionDriver::dimensionStatus() {
-    auto&           c     = mContext;
-    auto const      state = client::sessionState(c);
+    auto&           c                = mContext;
+    auto&           rt               = runtime();
+    auto const      state            = client::sessionState(c);
+    auto const      world            = rt.activeWorldIdentity();
+    bool const      hasWorldIdentity = state.guard.sessionId && world.worldSessionId == state.guard.sessionId;
+    bool const      tickReady        = rt.isClientTickReady();
     std::lock_guard lock(c.progress->mutex);
     auto&           d = c.progress->dimension;
     if (d.progress == NativeProgress::Pending) {
+        bool const allowPendingAck = mAckFallback.queued && mAckFallback.sessionId == d.sessionId
+                                  && mAckFallback.targetDimensionId == d.targetDimensionId;
+        bool const worldReady = core::events::isClientWorldReadyForDimensionTransition(
+            state,
+            {.identity       = hasWorldIdentity,
+             .tickReady      = tickReady,
+             .chunkReady     = true,
+             .dimensionValid = state.guard.dimensionId >= 0},
+            allowPendingAck
+        );
         d.progress = core::replay::pollReplayDimension({
             .progress      = d.progress,
             .targetSession = d.sessionId,
             .liveSession   = state.guard.sessionId,
             .targetId      = d.targetDimensionId,
             .liveId        = state.guard.dimensionId,
-            .worldReady    = state.worldReady,
+            .worldReady    = worldReady,
         });
         if (d.progress == NativeProgress::Failed) {
-            d.error = "Session changed";
+            d.error      = "Session changed";
+            mAckFallback = {};
         } else {
             d.waitingForAck = state.waitingForDimensionAck;
+            if (d.progress != NativeProgress::Pending) mAckFallback = {};
         }
     }
     return d;
@@ -565,7 +590,16 @@ Status AndroidWorldSessionDriver::retryDimensionChangeAck(WorldGuard g) {
         });
         if (decision != ReplayLifecycleDecision::Allow)
             return failure(ErrorCode::StaleSession, "retryDimensionChangeAck", "Transition changed");
-        return applied(rt.sendDimensionChangeAck(), "retryDimensionChangeAck");
+        auto const status = applied(rt.sendDimensionChangeAck(), "retryDimensionChangeAck");
+        if (isOk(status)) {
+            std::lock_guard lock(c.progress->mutex);
+            auto const&     dLive = c.progress->dimension;
+            if (dLive.progress == NativeProgress::Pending && dLive.sessionId == g.sessionId
+                && dLive.targetDimensionId == g.dimensionId) {
+                mAckFallback = {dLive.sessionId, dLive.targetDimensionId, true};
+            }
+        }
+        return status;
     });
 }
 

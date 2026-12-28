@@ -2330,95 +2330,34 @@ void resolvePalette(
             out.blockPaletteIsHashedSlot = 2;
         }
     }
-    if (paletteSlots.size() > 5) {
-        auto const emptyOffsets = [] {
-            ArgumentOffsets o(0);
-            o.off.fill(-1);
-            return o;
-        };
-        auto const scanHashStore = [&](uintptr_t fn, unsigned blockReg, unsigned idReg, size_t maxInsns,
-                                       bool idIsPtr = false) {
-            std::set<int32_t> hits;
-            auto const [size, p, n] = img.getFuncInsns(fn, maxInsns);
-            (void)size;
-            ArgumentOffsets block(blockReg);
-            ArgumentOffsets val   = idIsPtr ? emptyOffsets() : ArgumentOffsets(idReg);
-            ArgumentOffsets idPtr = idIsPtr ? ArgumentOffsets(idReg) : emptyOffsets();
-            auto const stepVal = [&](uint32_t w) {
-                if (auto mv = decMovWReg(w); mv && mv->dst != 31) val.off[mv->dst] = val.off[mv->src];
-                else val.step(w);
-            };
-            for (size_t i = 0; i < n; ++i) {
-                if (auto st = decStrWUimm(p[i]);
-                    st && st->off >= 0x80 && st->off <= 0x200 && (st->off % 4 == 0)
-                    && block.off[st->rn] == 0 && val.off[st->rt] == 0) {
-                    hits.insert(st->off);
-                }
-                if (idIsPtr) {
-                    if (auto ld = decLdrWUimm(p[i]);
-                        ld && ld->off == 0 && ld->rt != 31 && idPtr.off[ld->rn] == 0) {
-                        val.off[ld->rt] = 0;
-                    } else {
-                        stepVal(p[i]);
-                    }
-                    idPtr.step(p[i]);
-                } else {
-                    stepVal(p[i]);
-                }
-                block.step(p[i]);
+    auto const& hashPaletteSlots = ctx.getSlots("BlockHashPalette");
+    auto const isStubRet = [&](uintptr_t slotVa, uint32_t insn0) {
+        auto const [p, n] = img.getInsns(img.resolveVeneer(slotVa), 2);
+        return n == 2 && p[0] == insn0 && p[1] == kInsnRet;
+    };
+    if (paletteSlots.size() > 2 && hashPaletteSlots.size() == 6
+        && isStubRet(paletteSlots[2], 0x2a1f03e0u)
+        && isStubRet(hashPaletteSlots[2], 0x52800020u)) {
+        auto const fn = img.resolveVeneer(hashPaletteSlots[5]);
+        auto const [size, p, n] = img.getFuncInsns(fn, 16);
+        (void)size;
+        std::set<int32_t> hits;
+        ArgumentOffsets block(1);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t const w = p[i];
+            if (w == kInsnRet || decBBl(w, fn + i * 4) || decBrBlr(w)
+                || (w & 0xFF000010u) == 0x54000000u
+                || (w & 0x7E000000u) == 0x34000000u
+                || (w & 0x7E000000u) == 0x36000000u) {
+                break;
             }
-            return hits;
-        };
-        auto const fn = img.resolveVeneer(paletteSlots[5]);
-        auto hits = scanHashStore(fn, 1, 2, 64);
-        if (hits.empty()) {
-            auto const [size, p, n] = img.getFuncInsns(fn, 64);
-            std::set<std::pair<uintptr_t, bool>> targets;
-            ArgumentOffsets block(1), val(2);
-            ArgumentOffsets spPtr = emptyOffsets();
-            std::set<int32_t> spIdOffs;
-            auto const stepVal = [&](uint32_t w) {
-                if (auto mv = decMovWReg(w); mv && mv->dst != 31) val.off[mv->dst] = val.off[mv->src];
-                else val.step(w);
-            };
-            for (size_t i = 0; i < n; ++i) {
-                if (auto br = decBBl(p[i], fn + i * 4)) {
-                    bool const externalTail = !br->isBl && (br->target < fn || br->target >= fn + size);
-                    if ((br->isBl || externalTail) && block.off[0] == 0) {
-                        if (val.off[1] == 0) {
-                            targets.emplace(img.resolveVeneer(br->target), false);
-                        } else if (spPtr.off[1] >= 0 && spIdOffs.count(spPtr.off[1])) {
-                            targets.emplace(img.resolveVeneer(br->target), true);
-                        }
-                    }
-                }
-                if (auto st = decStrWUimm(p[i]); st && st->rn == 31) {
-                    if (val.off[st->rt] == 0) spIdOffs.insert(st->off);
-                    else spIdOffs.erase(st->off);
-                } else if (auto stx = decStrXUimm(p[i]); stx && stx->rn == 31) {
-                    spIdOffs.erase(stx->off);
-                    spIdOffs.erase(stx->off + 4);
-                }
-                if (auto add = decAddXUimm(p[i]); add && add->rn == 31 && add->rd != 31) {
-                    spPtr.off[add->rd] = add->imm;
-                } else if (auto addSp = decAddXUimm(p[i]); addSp && addSp->rd == 31) {
-                    spPtr = emptyOffsets();
-                    spIdOffs.clear();
-                } else if (auto subSp = decSubXUimm(p[i]); subSp && subSp->rd == 31) {
-                    spPtr = emptyOffsets();
-                    spIdOffs.clear();
-                } else {
-                    spPtr.step(p[i]);
-                }
-                block.step(p[i]);
-                stepVal(p[i]);
+            if (auto ld = decLdrWUimm(w);
+                ld && ld->off >= 0x80 && ld->off <= 0x200 && (ld->off % 4 == 0) && block.off[ld->rn] == 0) {
+                hits.insert(ld->off);
             }
-            for (auto [target, idIsPtr] : targets) {
-                auto const sub = scanHashStore(target, 0, 1, 32, idIsPtr);
-                hits.insert(sub.begin(), sub.end());
-            }
+            block.step(w);
         }
-        if (hits.size() == 1) out.blockSerializationIdHashOff = *hits.begin();
+        if (hits.size() == 1) out.blockSerializationIdHashForNetworkOff = *hits.begin();
     }
 
     std::map<int, int> getters;
@@ -2555,6 +2494,7 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
             names.emplace_back("Dispatcher_" + name, "31PacketHandlerDispatcherInstanceI" + type + suffix);
     }
     names.emplace_back("BlockPalette", "12BlockPalette");
+    names.emplace_back("BlockHashPalette", "16BlockHashPalette");
     names.emplace_back("StringByteOutput", "16StringByteOutput");
     constexpr std::string_view invalid = "Dimension '%s' from pack id '%s' was invalid and could not be created!";
     constexpr std::string_view literals[]{
@@ -2566,7 +2506,8 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
     // Linker suffix folding can remove the leading NUL. RTTI must still point at
     // the first byte of the requested type name, never the enclosing lambda.
     std::vector<std::string_view> missing;
-    for (auto key : {"12BlockPalette", "16StringByteOutput", "WasPickedUp", "Block", "minecraft:ocean"})
+    for (auto key :
+         {"12BlockPalette", "16BlockHashPalette", "16StringByteOutput", "WasPickedUp", "Block", "minecraft:ocean"})
         if (cache[key].empty()) missing.emplace_back(key);
     if (!missing.empty()) {
         auto tails = img.findRodataCstrTailBatch(missing);

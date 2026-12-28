@@ -1930,13 +1930,31 @@ TEST_F(PacketStreamerTest, HotbarObservationCommitsOnlyWhenAcceptedFreshAndSameW
     ASSERT_TRUE(staleEquip);
     observed.pumpOnGameThread();
     EXPECT_EQ(observed.packetTicketState(*staleEquip), Ticket::Stale);
-    // invalidateGeneration() clears pending queues and hotbar slots, so the staged write is discarded too.
-    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::nullopt);
+    // invalidateGeneration() discards the staged write while preserving already-committed slots.
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
 
     auto const staleBar = observed.injectGamePacket(kPlayerHotbar, hotbarPacket(7));
     ASSERT_TRUE(staleBar);
     observed.pumpOnGameThread();
     EXPECT_EQ(observed.packetTicketState(*staleBar), Ticket::Stale);
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+
+    // World/dimension reset clears committed hotbar slots.
+    observed.clearAcceptedNativeEntities();
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::nullopt);
+    EXPECT_EQ(observed.recordedHotbarSlot(), std::nullopt);
+
+    host.packets.onApply = [&](game::WorldGuard g, uint16_t id, std::string_view payload) {
+        if (id == ids::PlayerEquipment) PacketStreamer::observeEntityHotbarSlot(77, 2);
+        return host.packets.base.applyPacket(g, id, payload);
+    };
+    ASSERT_TRUE(observed.injectGamePacket(ids::PlayerEquipment, "reseed"));
+    ASSERT_TRUE(observed.injectGamePacket(kPlayerHotbar, hotbarPacket(3)));
+    observed.pumpOnGameThread();
+    ASSERT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
+    ASSERT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+    observed.resetDimensionScopedState(0);
+    EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::nullopt);
     EXPECT_EQ(observed.recordedHotbarSlot(), std::nullopt);
 }
 

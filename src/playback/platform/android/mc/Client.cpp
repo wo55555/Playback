@@ -1169,32 +1169,36 @@ void AndroidGameRuntime::HookOwner::togglePerspectiveDetour(void* client) {
     auto orig = reinterpret_cast<decltype(&togglePerspectiveDetour)>(loadOrigPtr(rt.mHookOwner->origTogglePerspective));
     if (!orig) return;
     if (!rt.isStopping()) {
-        auto const state                  = presentationHooks.overlayFollow.load(std::memory_order_acquire);
-        bool const controlledCamera       = rt.mCameraOverrideActive.load(std::memory_order_acquire);
-        bool       followThirdPerson      = false;
+        auto const state                   = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+        bool const cameraOverrideActive    = rt.mCameraOverrideActive.load(std::memory_order_acquire);
+        bool const exportActive            = exporting::isExportActivityActive();
+        bool const offlineRender           = exporting::isOfflineRenderActivityActive();
+        bool       freeView                = false;
+        bool       followThirdPerson       = false;
         bool       allowFreeCamThirdPerson = false;
-        bool const exportActive =
-            exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
-        if (state.following || controlledCamera) {
-            auto&           ctx = game::activeContext();
-            std::lock_guard lock(ctx.mutex);
-            if (auto* editor = ctx.editorContext) {
-                followThirdPerson       = editor->followThirdPerson();
-                allowFreeCamThirdPerson = editor->allowFreeCamThirdPerson();
-                if (state.following && !exportActive
-                    && core::replay::shouldBlockTogglePerspective(true, state.following)) {
-                    state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
-                    action.value = !followThirdPerson;
-                    editor->submit(std::move(action));
-                }
-            }
+        auto&      ctx                     = game::activeContext();
+        std::lock_guard lock(ctx.mutex);
+        auto* const editor = ctx.editorContext;
+        if (editor) {
+            freeView                = editor->previewFlags().previewFreeView;
+            followThirdPerson       = editor->followThirdPerson();
+            allowFreeCamThirdPerson = editor->allowFreeCamThirdPerson();
         }
-        if (core::replay::shouldBlockTogglePerspective(true, state.following)) return;
-        if (core::replay::shouldForceFreeCamFirstPerson(
-                controlledCamera, state.following, allowFreeCamThirdPerson
-            )) {
-            return;
+        auto const decision = core::replay::evaluateTogglePerspective({
+            .hooksInstalled          = true,
+            .following               = state.following,
+            .exportActive            = exportActive,
+            .offlineRender           = offlineRender,
+            .cameraOverrideActive    = cameraOverrideActive,
+            .freeView                = freeView,
+            .allowFreeCamThirdPerson = allowFreeCamThirdPerson,
+        });
+        if (decision.submitFollowThirdPersonToggle && editor) {
+            state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+            action.value = !followThirdPerson;
+            editor->submit(std::move(action));
         }
+        if (decision.blockNativeToggle) return;
     }
     orig(client);
 }

@@ -84,6 +84,107 @@ void appendWireString(std::string& out, std::string_view text) {
     out.append(text);
 }
 
+[[nodiscard]] bool skipVarUInt32(std::string_view& cursor) noexcept {
+    auto const v = core::protocol::readVarUInt(cursor);
+    return v.has_value() && *v <= UINT32_MAX;
+}
+
+[[nodiscard]] bool skipVarUInt64(std::string_view& cursor) noexcept {
+    return core::protocol::readVarUInt(cursor).has_value();
+}
+
+// Mirrors WindowsNetworkHooks::normalizeBlockPayload: when the live palette uses sequential
+// runtime IDs (!isHashed()), rewrite UpdateBlock/UpdateBlockSynced/UpdateSubChunkBlocks
+// runtime IDs to portable Block::mSerializationIdHashForNetwork values in the recording copy.
+[[nodiscard]] bool normalizeBlockPayload(
+    uint16_t                  packetId,
+    std::string_view          payload,
+    void*                     level,
+    AndroidGameAnchors const& a,
+    std::string&              out
+) {
+    bool const isBatch  = packetId == core::protocol::PacketIds::UpdateSubChunkBlocks;
+    bool const isSynced = packetId == core::protocol::PacketIds::UpdateBlockSynced;
+    if (packetId != core::protocol::PacketIds::UpdateBlock && !isSynced && !isBatch) return false;
+    if (!isSanePtr(level) || a.levelBlockPaletteOff < 0 || a.blockPaletteIsHashedSlot < 0
+        || a.blockPaletteSeqVecOff < 0 || a.blockSerializationIdHashForNetworkOff < 0) {
+        return false;
+    }
+
+    auto const* palette = readField<void const*>(level, a.levelBlockPaletteOff);
+    if (!isSanePtr(palette)) return false;
+
+    using IsHashedFn = bool (*)(void const*);
+    auto const isHashedFn = resolveInstanceVtableFn(palette, a.blockPaletteIsHashedSlot, 0, a);
+    if (!isHashedFn || reinterpret_cast<IsHashedFn>(isHashedFn)(palette)) return false;
+
+    auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+    auto const end =
+        mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t))));
+    if (!isSaneAddr(begin) || !isSaneAddr(end) || end <= begin || (end - begin) % sizeof(void*) != 0) return false;
+    auto const count = static_cast<size_t>((end - begin) / sizeof(void*));
+    if (count > (size_t{1} << 20)) return false;
+    auto const* const entries = reinterpret_cast<void const* const*>(begin);
+
+    auto const lookupHash = [&](uint32_t runtimeId) noexcept -> std::optional<uint32_t> {
+        if (runtimeId >= count) return std::nullopt;
+        auto const* block = entries[runtimeId];
+        if (!isSanePtr(block)) return std::nullopt;
+        auto const hash = readField<uint32_t>(block, a.blockSerializationIdHashForNetworkOff);
+        if (hash == 0 || hash == runtimeId) return std::nullopt;
+        return hash;
+    };
+
+    std::string_view cursor     = payload;
+    size_t           copiedUpTo = 0;
+    bool             rewritten  = false;
+    std::string      rebuilt;
+
+    auto const parseEntry = [&]() -> bool {
+        // x, y, z are all ULEB128 on the wire (y is zigzag >= 944 or unsigned < 944).
+        if (!skipVarUInt32(cursor) || !skipVarUInt32(cursor) || !skipVarUInt32(cursor)) return false;
+        auto const ridStart = payload.size() - cursor.size();
+        auto const rawRid   = core::protocol::readVarUInt(cursor);
+        if (!rawRid || *rawRid > UINT32_MAX) return false;
+        auto const ridEnd = payload.size() - cursor.size();
+
+        if (!skipVarUInt32(cursor)) return false;
+        if (!isBatch && !skipVarUInt32(cursor)) return false;
+        if ((isBatch || isSynced) && (!skipVarUInt64(cursor) || !skipVarUInt64(cursor))) return false;
+
+        if (auto const hash = lookupHash(static_cast<uint32_t>(*rawRid))) {
+            if (!rewritten) {
+                rebuilt.reserve(payload.size() + 16u);
+                rewritten = true;
+            }
+            rebuilt.append(payload.data() + copiedUpTo, ridStart - copiedUpTo);
+            appendVarUInt(rebuilt, *hash);
+            copiedUpTo = ridEnd;
+        }
+        return true;
+    };
+
+    if (isBatch) {
+        for (int i = 0; i < 3; ++i) {
+            if (!skipVarUInt32(cursor)) return false;
+        }
+        for (int layer = 0; layer < 2; ++layer) {
+            auto const n = core::protocol::readVarUInt(cursor);
+            if (!n || *n > 4096u || *n > cursor.size() / 7u) return false;
+            for (uint64_t i = 0; i < *n; ++i) {
+                if (!parseEntry()) return false;
+            }
+        }
+    } else {
+        if (!parseEntry()) return false;
+    }
+
+    if (!cursor.empty() || !rewritten) return false;
+    rebuilt.append(payload.data() + copiedUpTo, payload.size() - copiedUpTo);
+    out = std::move(rebuilt);
+    return true;
+}
+
 [[nodiscard]] std::optional<std::string_view> decodeCommandRequestCommand(std::string_view payload) noexcept {
     auto       bytes = payload;
     auto const len   = core::protocol::readVarUInt(bytes);
@@ -369,20 +470,22 @@ struct LiveReplayPlayer {
 };
 
 LiveReplayPlayer findLiveReplayRemotePlayer(
-    AndroidGameRuntime& rt, void* level, uint64_t runtimeId, AndroidGameAnchors const& a
+    AndroidGameRuntime& rt, void* level, void* ci, uint64_t runtimeId, AndroidGameAnchors const& a
 ) {
     if (!runtimeId || !isSanePtr(level) || !rt.isOnGameThread()) return {};
     auto get = resolveInstanceVtableFn(level, a.levelGetRuntimeEntitySlot, a.levelGetRuntimeEntityVa, a);
     if (!get) return {};
     auto player = reinterpret_cast<void* (*)(void*, uint64_t, bool)>(get)(level, runtimeId, false);
-    if (auto uuid = replayPlayerUuid(player, a)) return {player, *uuid, runtimeId};
-    return {};
+    auto uuid   = replayPlayerUuid(player, a);
+    if (!uuid || isLocalReplayPlayer(player, ci, a)) return {};
+    return {player, *uuid, runtimeId};
 }
 
 // Re-fetch live remote player by UUID from the client actor list so no raw Actor* is held across re-entrant calls.
 // levelForEachPlayerVa is only a raw vtable/VA anchor with no AndroidGameRuntime wrapper.
 LiveReplayPlayer findLiveReplayRemotePlayerByUuid(
-    AndroidGameRuntime& rt, void* level, PlayerUuid const& targetUuid, void* deleteFn, AndroidGameAnchors const& a
+    AndroidGameRuntime& rt, void* level, void* ci, PlayerUuid const& targetUuid, void* deleteFn,
+    AndroidGameAnchors const& a
 ) {
     if (core::protocol::isZeroPlayerUuid(targetUuid) || !isSanePtr(level) || !deleteFn || !rt.isOnGameThread()
         || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return {};
@@ -394,7 +497,7 @@ LiveReplayPlayer findLiveReplayRemotePlayerByUuid(
     for (size_t i = 0; i < (end - begin) / sizeof(void*); ++i) {
         auto*      player = actors.begin[i];
         auto const uuid   = replayPlayerUuid(player, a);
-        if (!uuid || *uuid != targetUuid) continue;
+        if (!uuid || *uuid != targetUuid || isLocalReplayPlayer(player, ci, a)) continue;
         auto const id = probeEnttActorComponent<uint64_t>(mc::stripTag(player), kRuntimeIdComponentId);
         return {player, *uuid, (id && *id && *id != UINT64_MAX) ? *id : 0};
     }
@@ -411,7 +514,7 @@ void finishPlayerSpawn(
     rememberReplayPlayerName(spawn.uuid, spawn.name);
     auto const& a = rt.anchors();
     {
-        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), spawn.runtimeId, a);
+        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), liveCi(), spawn.runtimeId, a);
         if (!live.player || live.uuid != spawn.uuid) return;
         bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
         auto const* skin         = skinCache.find(spawn.uuid);
@@ -423,7 +526,7 @@ void finishPlayerSpawn(
     if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
     // Re-fetch before restoring nametag (never hold raw Actor* across native calls).
     {
-        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), spawn.runtimeId, a);
+        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), liveCi(), spawn.runtimeId, a);
         if (!live.player || live.uuid != spawn.uuid) return;
         game::world::restoreReplayNametag(rt, live.player, spawn);
     }
@@ -448,7 +551,7 @@ void finishPlayerBatch(
         if (!name || name->empty()) continue;
         core::protocol::AddPlayerHeader repair{};
         repair.name = *name;
-        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), uuid, deleteFn, a);
+        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), liveCi(), uuid, deleteFn, a);
         if (!live.player || !live.runtimeId) continue;
         repair.runtimeId = live.runtimeId;
         repair.uuid      = live.uuid;
@@ -459,7 +562,7 @@ void finishPlayerBatch(
         if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
         auto const* skin = skinCache.find(uuid);
         if (!skin) continue;
-        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), uuid, deleteFn, a);
+        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), liveCi(), uuid, deleteFn, a);
         if (!live.player) continue;
         bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
         bool const isLivePersona = !isLocalPlayer ? isLivePersonaPlayer(rt, live.player) : false;
@@ -507,6 +610,16 @@ void AndroidGameRuntime::publishPacket(
         cb = mPacketRecordCallback;
     }
     if (!cb || !mRecordingPacketsActive.load(std::memory_order_acquire)) return;
+    std::string normalized;
+    if (direction == game::PacketDirection::Inbound
+        && (id == core::protocol::PacketIds::UpdateBlock || id == core::protocol::PacketIds::UpdateBlockSynced
+            || id == core::protocol::PacketIds::UpdateSubChunkBlocks)) {
+        if (normalizeBlockPayload(
+                id, payload, mClientLevel.load(std::memory_order_acquire), mDetourAnchors, normalized
+            )) {
+            payload = normalized;
+        }
+    }
     auto const guard = game::currentGuard(game::activeContext());
     cb({
         .guard             = guard,
@@ -932,7 +1045,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         }
     } else if (metadataRuntimeId) {
         if (!cacheStillCurrent(*this, startCacheGen, startSession)) return true;
-        auto const initial = findLiveReplayRemotePlayer(*this, liveLevel(), metadataRuntimeId, a);
+        auto const initial = findLiveReplayRemotePlayer(*this, liveLevel(), liveCi(), metadataRuntimeId, a);
         if (initial.player) {
             auto const targetUuid = initial.uuid;
             // SetActorData queues into AssignSynchedActorDataComponent, which stays stale while replay is paused.
@@ -987,7 +1100,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             }
             if (!cacheStillCurrent(*this, startCacheGen, startSession)) return true;
             // Re-fetch before restoring nametag (never hold raw Actor* across native calls).
-            auto const refreshed = findLiveReplayRemotePlayer(*this, liveLevel(), metadataRuntimeId, a);
+            auto const refreshed = findLiveReplayRemotePlayer(*this, liveLevel(), liveCi(), metadataRuntimeId, a);
             if (!refreshed.player || refreshed.uuid != targetUuid) return true;
             core::protocol::AddPlayerHeader repair{};
             repair.runtimeId = metadataRuntimeId;

@@ -1,4 +1,5 @@
 #include "playback/platform/windows/mc/Context.h"
+#include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
@@ -247,6 +248,7 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     bool change = refreshPlan.advanceEpoch;
     if (change) {
         restorePresentation(c);
+        clearFollowedHotbars(c);
         c.leases.clear();
         c.itemUse.clear();
         c.renderedFov.reset();
@@ -517,6 +519,7 @@ Status WindowsClientPacketDriver::uninstallEvents() {
         if (c.callbacks || c.serverPending) return busy(__func__);
     }
     restorePresentation(c);
+    clearFollowedHotbars(c);
     c.leases.clear();
     c.itemUse.clear();
     return client::setSimulationMode(c, {});
@@ -535,15 +538,25 @@ Status WindowsClientSessionDriver::setSimulationMode(SimulationMode const& mode)
     core::replay::SimulationModeTransition plan;
     {
         std::lock_guard l(c.mutex);
-        plan = core::replay::planSimulationModeTransition(c.simulation, mode, std::nullopt, c.consumedGrant, true);
-        if (plan.decision == core::replay::SimulationModeDecision::Invalid) return invalid(__func__);
-        if (plan.decision == core::replay::SimulationModeDecision::Busy) return busy(__func__);
-        c.simulation    = plan.nextMode;
-        if (!c.simulation.suppressServerSubTick) observerPulse.reset();
-        c.consumedGrant = plan.nextConsumedGrant;
+        plan = core::replay::planSimulationModeTransition(
+            c.simulation, mode, std::nullopt, c.consumedGrant, core::replay::kPlatformAllowZeroGrantTick
+        );
     }
-    if (plan.levelPausedChanged)
-        if (auto* p = local()) p->getLevel().setSimPaused(mode.levelPaused);
+    if (plan.decision == core::replay::SimulationModeDecision::Invalid) return invalid(__func__);
+    if (plan.decision == core::replay::SimulationModeDecision::Busy) return busy(__func__);
+    if (plan.levelPausedChanged || plan.startingSession) {
+        auto pauseResult = core::replay::LevelSimPauseApplyResult::NoLevel;
+        if (auto* p = local()) {
+            p->getLevel().setSimPaused(mode.levelPaused);
+            pauseResult = core::replay::LevelSimPauseApplyResult::Applied;
+        }
+        if (!core::replay::shouldCommitLevelSimPause(pauseResult, mode.levelPaused))
+            return error(ErrorCode::Failed, __func__, "setLevelSimPaused failed");
+    }
+    std::lock_guard l(c.mutex);
+    c.simulation = plan.nextMode;
+    if (!c.simulation.suppressServerSubTick) observerPulse.reset();
+    c.consumedGrant = plan.nextConsumedGrant;
     return okStatus();
 }
 Result<Ticket> WindowsClientSessionDriver::postToGameThread(

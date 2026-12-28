@@ -56,6 +56,7 @@
 #include "mc/world/item/HandSlot.h"
 #endif
 #include "mc/world/item/ItemStack.h"
+#include "mc/world/level/Level.h"
 
 
 #include <algorithm>
@@ -96,6 +97,28 @@ bool subjectSleepSuppressesHand() {
     if (!isReplayFirstPersonHandsInstalled()) return false;
     auto const signals = replaySubjectSleepInScope();
     return signals && signals->sleeping();
+}
+
+std::int32_t resolveSubjectHandGameType(Player& subject) {
+    static_assert(static_cast<std::int32_t>(GameType::Survival) == 0);
+    static_assert(static_cast<std::int32_t>(GameType::Creative) == 1);
+    static_assert(static_cast<std::int32_t>(GameType::Adventure) == 2);
+    static_assert(static_cast<std::int32_t>(GameType::Default) == 5);
+    static_assert(static_cast<std::int32_t>(GameType::Spectator) == 6);
+    auto const raw = static_cast<std::int32_t>(subject.getPlayerGameType());
+    auto const levelDefault =
+        raw == static_cast<std::int32_t>(GameType::Default)
+            ? static_cast<std::int32_t>(subject.getLevel().getDefaultGameType())
+            : -1;
+    return core::replay::resolveHandPassGameType(raw, levelDefault);
+}
+
+bool shouldHideSubjectHand(Player& subject) {
+    return core::replay::evaluateHandPassSelection({
+               .subjectSleeping = subjectSleepSuppressesHand(),
+               .subjectGameType = resolveSubjectHandGameType(subject),
+           })
+        .hideHand;
 }
 
 // The vanilla hand mesh only exists for the local player. The pass copies the subject's items onto the observer
@@ -319,9 +342,10 @@ LL_TYPE_INSTANCE_HOOK(HandGameTypeHook, ll::memory::HookPriority::High, Player, 
     if (gPassDepth > 0 && isLocalPlayer()) {
         auto* subject = subjectPlayer();
         if (subject && subject != this) {
-            auto const type = subject->getPlayerGameType();
-            if (type != GameType::Spectator && type != GameType::Default && type != GameType::Undefined) return type;
-            return GameType::Survival;
+            auto const mode = resolveSubjectHandGameType(*subject);
+            return core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand
+                     ? GameType::Spectator
+                     : static_cast<GameType>(mode);
         }
     }
     return origin();
@@ -334,11 +358,12 @@ public:
     ScopedObserverGameType(Player& observer, Player& subject)
     : mComponent(observer.getEntityContext().tryGetComponent<ActorGameTypeComponent>().as_ptr()) {
         if (!mComponent) return;
-        mSaved                = mComponent->mGameType;
-        auto const type       = subject.getPlayerGameType();
-        mComponent->mGameType = type != GameType::Spectator && type != GameType::Default && type != GameType::Undefined
-                                  ? type
-                                  : GameType::Survival;
+        mSaved          = mComponent->mGameType;
+        auto const mode = resolveSubjectHandGameType(subject);
+        mComponent->mGameType =
+            core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand
+                ? GameType::Spectator
+                : static_cast<GameType>(mode);
     }
 
     ~ScopedObserverGameType() {
@@ -462,7 +487,7 @@ LL_TYPE_INSTANCE_HOOK(
         origin(screenContext, player);
         return;
     }
-    if (subjectSleepSuppressesHand()) return;
+    if (shouldHideSubjectHand(*subject)) return;
     ScopedObserverItems    items(player, *subject);
     ScopedHandPass         pass(*subject);
     ScopedObserverGameType gameType(player, *subject);
@@ -534,7 +559,10 @@ private:
     bool    mSavedUpdateBonesAndEffects{};
 };
 
-bool hasSubjectPlayer() { return subjectPlayer() != nullptr; }
+bool hasSubjectPlayer() {
+    auto* subject = subjectPlayer();
+    return subject && !shouldHideSubjectHand(*subject);
+}
 
 template <typename OriginFn>
 void withRenderFirstPerson(
@@ -548,7 +576,7 @@ void withRenderFirstPerson(
         invokeOrigin();
         return;
     }
-    if (subjectSleepSuppressesHand()) return;
+    if (shouldHideSubjectHand(*subject)) return;
     syncRenderer(renderer, *subject);
     ScopedHandPass pass(*subject);
     if (auto* observer = context.mClientInstance.getLocalPlayer()) {
@@ -948,20 +976,27 @@ LL_TYPE_STATIC_HOOK(
         origin(client);
         return;
     }
-    bool const  following     = isReplaySubjectFollowed();
-    auto* const editorContext = game::activeContext().editorContext;
-    if (following) {
-        if (editorContext && !exporting::isExportActivityActive()) {
-            state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
-            action.value = !editorContext->followThirdPerson();
-            editorContext->submit(std::move(action));
-        }
-        if (core::replay::shouldBlockTogglePerspective(installed, following)) return;
-    } else if (core::replay::shouldForceFreeCamFirstPerson(
-                   true, false, editorContext && editorContext->allowFreeCamThirdPerson()
-               )) {
-        return;
+    auto&       ctx                  = game::activeContext();
+    auto const  view                 = ctx.presentation.load();
+    bool const  following            = isReplaySubjectFollowed();
+    auto* const editorContext        = ctx.editorContext;
+    bool const  cameraOverrideActive = view && view->camera.mode != game::CameraMode::NativeFree;
+    bool const  freeView             = editorContext && editorContext->previewFlags().previewFreeView;
+    auto const  decision             = core::replay::evaluateTogglePerspective({
+        .hooksInstalled          = installed,
+        .following               = following,
+        .exportActive            = exporting::isExportActivityActive(),
+        .offlineRender           = exporting::isOfflineRenderActivityActive(),
+        .cameraOverrideActive    = cameraOverrideActive,
+        .freeView                = freeView,
+        .allowFreeCamThirdPerson = editorContext && editorContext->allowFreeCamThirdPerson(),
+    });
+    if (decision.submitFollowThirdPersonToggle && editorContext) {
+        state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+        action.value = !editorContext->followThirdPerson();
+        editorContext->submit(std::move(action));
     }
+    if (decision.blockNativeToggle) return;
     origin(client);
 }
 

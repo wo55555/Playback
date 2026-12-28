@@ -29,6 +29,7 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -51,6 +52,28 @@ void addDrops(uint32_t& total, std::size_t count) {
     total += static_cast<uint32_t>(std::min<std::size_t>(std::numeric_limits<uint32_t>::max() - total, count));
 }
 
+[[nodiscard]] std::optional<bool> parseClientBiomeUpdateSupport(std::string_view version) noexcept {
+    if (version.empty()) return std::nullopt;
+    auto parsePart = [](std::string_view& sv, int& out) noexcept {
+        if (sv.empty()) return false;
+        auto const dot      = sv.find('.');
+        auto const token    = dot == std::string_view::npos ? sv : sv.substr(0, dot);
+        if (token.empty()) return false;
+        bool const wildcard  = token.size() >= 2 && (token.back() == 'x' || token.back() == 'X');
+        auto const num       = wildcard ? token.substr(0, token.size() - 1) : token;
+        auto const [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), out);
+        if (ec != std::errc{} || ptr != num.data() + num.size() || out < 0) return false;
+        sv = dot == std::string_view::npos ? std::string_view{} : sv.substr(dot + 1);
+        return true;
+    };
+    auto rest  = version;
+    int  major = 0;
+    int  minor = 0;
+    int  patch = 0;
+    if (!parsePart(rest, major) || !parsePart(rest, minor)) return std::nullopt;
+    if (major < 26 && !parsePart(rest, patch)) return std::nullopt;
+    return protocol::isGameVersionAtLeast(version, 60);
+}
 
 } // namespace
 
@@ -236,7 +259,6 @@ void WorldDriver::tickWorldLifecycle(float dtSeconds) {
     }
     if (!mStreamer.hasActiveStream() || !hasJoinedReplayWorld()) return;
     if (outcome.dimension == WorldSync::DimensionPollOutcome::Completed) {
-        mStreamer.resetDimensionScopedState(0);
         mStreamer.clearAcceptedNativeEntities();
         invalidateEntityVisibility();
     }
@@ -762,11 +784,16 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
     if (PacketStreamer::isChunkPacketId(packetId) && nativeChunksAvailable()) {
 
         std::optional<std::string> adapted;
-        if (mCrossVersionMode && packetId == ids::FullChunkData) {
-            adapted = protocol::adaptLevelChunkClientBiomeUpdate(
-                payload,
-                protocol::isGameVersionAtLeast(mHost.system().gameVersion(), 60)
-            );
+        if (packetId == ids::FullChunkData) {
+            auto const targetVersion = mHost.system().gameVersion();
+            if (mCrossVersionMode) {
+                adapted = protocol::adaptLevelChunkClientBiomeUpdate(
+                    payload,
+                    protocol::isGameVersionAtLeast(targetVersion, 60)
+                );
+            } else if (auto const targetHasBiomeUpdate = parseClientBiomeUpdateSupport(targetVersion)) {
+                adapted = protocol::adaptLevelChunkClientBiomeUpdate(payload, *targetHasBiomeUpdate);
+            }
         }
         std::vector<ChunkPacket> batch;
         batch.push_back({packetId, adapted ? std::move(*adapted) : std::string(payload)});

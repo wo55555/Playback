@@ -111,8 +111,10 @@ void ReplayCameraController::resetPreviewPark() noexcept {
 void ReplayCameraController::clearPausedPreview() noexcept {
     mPausedAppliedPose.reset();
     mPausedAppliedTickPose.reset();
-    mPausedFromPreviewLock = false;
-    mPausedAppliedSeekCount = 0;
+    mPausedFromPreviewLock       = false;
+    mPausedPreviewReleasedToFree = false;
+    mPausedReleasedTimelineGen   = 0;
+    mPausedAppliedSeekCount      = 0;
     if (mPreviewParkPending) {
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
@@ -154,12 +156,20 @@ void ReplayCameraController::seedFreeCamera(float x, float y, float z, float yaw
 ReplayCameraController::FreeCameraPose ReplayCameraController::freeCamera() const noexcept { return mFreePose; }
 
 void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
-    if (enabled != mFullscreenNativeControl || (enabled && suppressTimelinePreview) != mSuppressTimelinePreview) {
+    bool const suppress = enabled && suppressTimelinePreview;
+    if (enabled != mFullscreenNativeControl) {
         clearPausedPreview();
         mPreviewTimelineApplied = false;
+    } else if (suppress != mSuppressTimelinePreview) {
+        bool const     keepReleased    = mPausedPreviewReleasedToFree;
+        uint64_t const keepReleasedGen = mPausedReleasedTimelineGen;
+        clearPausedPreview();
+        mPausedPreviewReleasedToFree = keepReleased;
+        mPausedReleasedTimelineGen   = keepReleasedGen;
+        mPreviewTimelineApplied      = false;
     }
     mFullscreenNativeControl = enabled;
-    mSuppressTimelinePreview = enabled && suppressTimelinePreview;
+    mSuppressTimelinePreview = suppress;
 }
 
 bool ReplayCameraController::timelinePreviewActive() const noexcept { return mPreviewTimelineApplied; }
@@ -217,10 +227,17 @@ bool ReplayCameraController::isFollowingRecordedPlayer() const noexcept { return
 
 void ReplayCameraController::setFollowRecordedPlayer(bool follow) noexcept {
     if (!follow) {
+        bool const wasFollowing = mFollowingRecordedPlayer;
         endFollow();
+        if (wasFollowing && mWasPaused && mFullscreenNativeControl) {
+            mPausedPreviewReleasedToFree = true;
+            mPausedReleasedTimelineGen   = keyframe::previewTimelineGeneration();
+        }
         return;
     }
-    mFollowingRecordedPlayer = true;
+    mFollowingRecordedPlayer     = true;
+    mPausedPreviewReleasedToFree = false;
+    mPausedReleasedTimelineGen   = 0;
     if (!mFollowThirdPerson) {
         mFreePose.roll        = 0.0f;
         mLastAppliedPose.roll = 0.0f;
@@ -502,6 +519,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
 
     bool                        thirdPersonFlag = false;
     bool                        hasPreviewPose  = false;
+    bool                        isPersonShot    = false;
     keyframe::CameraRenderState cameraToApply{
         mFreePose.x,
         mFreePose.y,
@@ -531,15 +549,19 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     } else if (camSampleTime.has_value() && wantsPreviewTimelineSample()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
             if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
+                isPersonShot = (shot.mode == core::model::CameraKeyframeMode::FirstPerson
+                             || shot.mode == core::model::CameraKeyframeMode::ThirdPerson);
                 if (shot.isEvaluatorDriven()) {
                     if (preSampledPreview.sampled) {
                         if (preSampledPreview.state) {
-                            cameraToApply  = *preSampledPreview.state;
-                            hasPreviewPose = true;
+                            cameraToApply   = *preSampledPreview.state;
+                            hasPreviewPose  = true;
+                            thirdPersonFlag = (shot.mode == core::model::CameraKeyframeMode::ThirdPerson);
                         }
                     } else if (auto const eval = timeline->sample(*camSampleTime)) {
-                        cameraToApply  = eval->state;
-                        hasPreviewPose = true;
+                        cameraToApply   = eval->state;
+                        hasPreviewPose  = true;
+                        thirdPersonFlag = (shot.mode == core::model::CameraKeyframeMode::ThirdPerson);
                     }
                 } else {
                     if (sampleEntityFn) {
@@ -559,8 +581,39 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         }
     }
 
+    auto const didRotateAwayDuringPark = [&](LivePose const& pose) noexcept {
+        if (!mPreviewParkPending || !mParkWaitLivePose.has_value()) return false;
+        auto const& prev      = *mParkWaitLivePose;
+        bool const  finiteRot = std::isfinite(pose.yaw) && std::isfinite(pose.pitch)
+                             && std::isfinite(prev.yaw) && std::isfinite(prev.pitch)
+                             && std::isfinite(mFreePose.yaw) && std::isfinite(mFreePose.pitch);
+        if (!finiteRot) return false;
+        float const yawStep       = std::fabs(camera::wrapDegrees180(pose.yaw - prev.yaw));
+        float const curYawDist    = std::fabs(camera::wrapDegrees180(pose.yaw - mFreePose.yaw));
+        float const prevYawDist   = std::fabs(camera::wrapDegrees180(prev.yaw - mFreePose.yaw));
+        bool const  yawTurnedAway = yawStep > 0.5f && curYawDist > 0.5f && !(curYawDist + 0.25f < prevYawDist);
+
+        float const pitchStep       = std::fabs(pose.pitch - prev.pitch);
+        float const curPitchDist    = std::fabs(pose.pitch - mFreePose.pitch);
+        float const prevPitchDist   = std::fabs(prev.pitch - mFreePose.pitch);
+        bool const  pitchTurnedAway = pitchStep > 0.5f && curPitchDist > 0.5f
+                                   && !(curPitchDist + 0.25f < prevPitchDist);
+        return yawTurnedAway || pitchTurnedAway;
+    };
+
     bool const pausedPreview = mFullscreenNativeControl && in.isPaused && hasPreviewPose;
-    if (pausedPreview) {
+    auto const timelineGen   = keyframe::previewTimelineGeneration();
+    if (pausedPreview && mPausedPreviewReleasedToFree && timelineGen != mPausedReleasedTimelineGen) {
+        // Explicit timeline republish/camera selection while paused re-engages the preview camera.
+        clearPausedPreview();
+    }
+    bool holdPausedPersonView = false;
+    bool releasedPersonToFree = false;
+    if (pausedPreview && mPausedPreviewReleasedToFree) {
+        // Already exited into free-cam while paused: keep free-cam across all paused seeks until resume or re-select.
+        mPausedFromPreviewLock = false;
+        thirdPersonFlag        = false;
+    } else if (pausedPreview) {
         // The displayed frame and the paused timeline sample can be a fraction of a tick apart.
         if (!mWasPaused && mPausedFromPreviewLock) {
             mPausedAppliedTickPose  = cameraToApply;
@@ -576,18 +629,66 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 mPendingNativeSyncFrames = 0;
                 mPendingNativeSyncPushed = false;
                 resetPreviewPark();
+                if (isPersonShot) {
+                    syncFreeCameraFromLivePose(livePose);
+                    mParkPosArrived = true;
+                }
             } else {
                 parkObserver(*mPausedAppliedPose);
                 mPreviewParkPending = true;
             }
         }
         mPausedFromPreviewLock = false;
+        if (isPersonShot) {
+            bool const nativePose    = !mPreviewParkPending || (livePose.hasPosition && livePose.hasRotation);
+            bool const canCompare    = !in.observerSyncPending && nativePose && livePose.valid;
+            bool const posArrived    = canCompare && samePosition(livePose, mFreePose);
+            bool const rotArrived    = canCompare && sameRotation(livePose, mFreePose);
+            bool const hadPosArrived = mParkPosArrived;
+            if (posArrived) mParkPosArrived = true;
+            bool const walkedAwayAfterArrival  = canCompare && hadPosArrived && !posArrived;
+            bool const rotatedAwayDuringPark   = canCompare && didRotateAwayDuringPark(livePose);
+            bool const rotatedAwayAfterArrival = !mPreviewParkPending && canCompare && hadPosArrived && !rotArrived;
+            if (walkedAwayAfterArrival || rotatedAwayDuringPark || rotatedAwayAfterArrival) {
+                mPausedPreviewReleasedToFree = true;
+                mPausedReleasedTimelineGen   = timelineGen;
+                releasedPersonToFree         = true;
+                thirdPersonFlag              = false;
+                mFreePose.roll               = 0.0f;
+                mLastAppliedPose.roll        = 0.0f;
+                resetPreviewPark();
+                mPendingNativeSyncFrames = 0;
+                mPendingNativeSyncPushed = false;
+            } else {
+                holdPausedPersonView = true;
+                if (mPausedAppliedPose) cameraToApply = *mPausedAppliedPose;
+                if (mPreviewParkPending) {
+                    if (posArrived && rotArrived) {
+                        mPreviewParkPending      = false;
+                        mPendingNativeSyncFrames = 0;
+                        mPendingNativeSyncPushed = false;
+                        mParkWaitLivePose.reset();
+                    } else if (canCompare) {
+                        mParkWaitLivePose = livePose;
+                    } else {
+                        mParkWaitLivePose.reset();
+                    }
+                }
+            }
+        } else {
+            thirdPersonFlag = false;
+        }
+    } else if (!in.isPaused || !mFullscreenNativeControl) {
+        clearPausedPreview();
+    } else if (mPausedPreviewReleasedToFree) {
+        // Stay released across paused gaps until playback resumes or a camera is re-selected.
+        mPausedFromPreviewLock = false;
         thirdPersonFlag        = false;
     } else {
         clearPausedPreview();
     }
-    mWasPaused              = in.isPaused;
-    mPreviewTimelineApplied = hasPreviewPose && !pausedPreview;
+    mWasPaused                   = in.isPaused;
+    mPreviewTimelineApplied      = hasPreviewPose && (!pausedPreview || holdPausedPersonView);
     bool const nativeFreeControl = mFullscreenNativeControl && !mFollowingRecordedPlayer && !mPreviewTimelineApplied;
 
     if (nativeFreeControl) {
@@ -602,26 +703,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         // Position and rotation can land on different frames. Ignore drift until the position has landed.
         bool const walkedAwayAfterArrival = mPreviewParkPending && canCompare && hadPosArrived && !posArrived;
         // Interpolation on one axis must not hide a turn away on the other.
-        bool rotatedAwayDuringPark = false;
-        if (mPreviewParkPending && canCompare && mParkWaitLivePose.has_value()) {
-            auto const& prev = *mParkWaitLivePose;
-            bool const finiteRot = std::isfinite(livePose.yaw) && std::isfinite(livePose.pitch)
-                                && std::isfinite(prev.yaw) && std::isfinite(prev.pitch)
-                                && std::isfinite(mFreePose.yaw) && std::isfinite(mFreePose.pitch);
-            if (finiteRot) {
-                float const yawStep     = std::fabs(camera::wrapDegrees180(livePose.yaw - prev.yaw));
-                float const curYawDist  = std::fabs(camera::wrapDegrees180(livePose.yaw - mFreePose.yaw));
-                float const prevYawDist = std::fabs(camera::wrapDegrees180(prev.yaw - mFreePose.yaw));
-                bool const yawTurnedAway = yawStep > 0.5f && curYawDist > 0.5f && !(curYawDist + 0.25f < prevYawDist);
-
-                float const pitchStep     = std::fabs(livePose.pitch - prev.pitch);
-                float const curPitchDist  = std::fabs(livePose.pitch - mFreePose.pitch);
-                float const prevPitchDist = std::fabs(prev.pitch - mFreePose.pitch);
-                bool const pitchTurnedAway = pitchStep > 0.5f && curPitchDist > 0.5f
-                                          && !(curPitchDist + 0.25f < prevPitchDist);
-                rotatedAwayDuringPark = yawTurnedAway || pitchTurnedAway;
-            }
-        }
+        bool const rotatedAwayDuringPark = canCompare && didRotateAwayDuringPark(livePose);
         bool const arrived = (posArrived && rotArrived) || walkedAwayAfterArrival || rotatedAwayDuringPark;
         if (arrived && (mPreviewParkPending || mPendingNativeSyncPushed)) mPendingNativeSyncFrames = 0;
 
@@ -633,7 +715,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                            && (livePose.valid || in.observerSyncPending || !mPendingNativeSyncPushed);
         if (holdPark) ++mParkHoldFrames;
         // The native observer has no roll axis, so matching (x, y, z, yaw, pitch) must not drop an active tilt.
-        bool const holdRollOverride     = std::fabs(mFreePose.roll) > 1e-3f;
+        bool const holdRollOverride     = core::camera::hasSignificantRoll(mFreePose.roll);
         auto const emitFreePoseOverride = [&]() noexcept {
             mLastAppliedPose = {
                 mFreePose.x,
@@ -671,7 +753,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 emitFreePoseOverride();
             } else if (mWasApplyingOverride) {
                 out.clearOverride         = true;
-                out.preserveLiveUserInput = walkedAwayAfterArrival || rotatedAwayDuringPark;
+                out.preserveLiveUserInput = walkedAwayAfterArrival || rotatedAwayDuringPark || releasedPersonToFree;
                 confirmOverrideCleared();
             }
         }

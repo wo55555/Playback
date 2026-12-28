@@ -88,7 +88,7 @@ std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
     auto const plan = [&](size_t count, bool paletteTried, bool sequentialTried) {
         return core::format::planPersistentRuntimeLookup(
             hashed, a.blockPaletteIsHashedSlot >= 0, runtimeId, count, paletteTried, sequentialTried,
-            a.blockSerializationIdHashOff >= 0
+            a.blockSerializationIdHashForNetworkOff >= 0
         );
     };
     void const* block = nullptr;
@@ -98,8 +98,8 @@ std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
         if (fn) {
             auto const* candidate = reinterpret_cast<GetBlock>(fn)(palette, &runtimeId);
             if (isSanePtr(candidate)
-                && (a.blockSerializationIdHashOff < 0
-                    || readField<uint32_t>(candidate, a.blockSerializationIdHashOff) == runtimeId)) {
+                && (a.blockSerializationIdHashForNetworkOff < 0
+                    || readField<uint32_t>(candidate, a.blockSerializationIdHashForNetworkOff) == runtimeId)) {
                 block = candidate;
             }
         }
@@ -125,7 +125,8 @@ std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
         auto const* const entries = reinterpret_cast<void const* const*>(beginAddr);
         for (size_t i = 0; i < count; ++i) {
             auto const* candidate = entries[i];
-            if (isSanePtr(candidate) && readField<uint32_t>(candidate, a.blockSerializationIdHashOff) == runtimeId) {
+            if (isSanePtr(candidate)
+                && readField<uint32_t>(candidate, a.blockSerializationIdHashForNetworkOff) == runtimeId) {
                 block = candidate;
                 break;
             }

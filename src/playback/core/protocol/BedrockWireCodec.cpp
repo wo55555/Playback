@@ -356,8 +356,9 @@ std::optional<std::pair<int32_t, int32_t>> parseBlockUpdateColumn(uint16_t id, s
     int32_t  x, z;
     uint32_t y;
     if (!in.varInt(x) || !in.varUint(y) || !in.varInt(z)) return {};
-    if (id == ids::UpdateSubChunkBlocks) return std::pair{x, z};
-    if (id != ids::UpdateBlock && id != ids::UpdateBlockSynced && id != ids::BlockActorData) return {};
+    if (id != ids::UpdateBlock && id != ids::UpdateBlockSynced && id != ids::BlockActorData
+        && id != ids::UpdateSubChunkBlocks)
+        return {};
     return std::pair{x >> 4, z >> 4};
 }
 

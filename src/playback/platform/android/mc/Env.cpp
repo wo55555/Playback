@@ -198,14 +198,43 @@ void AndroidGameRuntime::applyWorldTimeAsync(
     );
 }
 
+namespace detail {
+enum class LevelSimPauseResult : uint8_t { Applied, NoLevel, Failed };
+} // namespace detail
+
+namespace {
+thread_local detail::LevelSimPauseResult gLastLevelSimPausedResult = detail::LevelSimPauseResult::Failed;
+} // namespace
+
 void AndroidGameRuntime::setLevelSimPaused(bool paused) {
-    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)
-        || !mDetourAnchors.hasLevelSimPauseHooks()) {
+    static std::atomic<bool> sLoggedMissing{false};
+    static std::atomic<bool> sLoggedVerifyFailed{false};
+    gLastLevelSimPausedResult = detail::LevelSimPauseResult::Failed;
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
         return;
     }
-    auto apply = [this, paused](void* ci) {
+    if (!mDetourAnchors.hasLevelSimPauseHooks()
+        || mDetourAnchors.levelSetSimPausedSlot + 1 >= mDetourAnchors.levelSlotCount) {
+        if (!sLoggedMissing.exchange(true, std::memory_order_acq_rel)) {
+            playback::log::warn(
+                game::activeContext(),
+                "AndroidGameRuntime: Level::setSimPaused hooks unresolved; setLevelSimPaused disabled"
+            );
+        }
+        return;
+    }
+    auto apply = [this, paused](void* ci) -> detail::LevelSimPauseResult {
         AndroidGameAnchors const& a = mDetourAnchors;
-        if (!isSanePtr(ci) || !a.hasLevelSimPauseHooks()) return;
+        if (!isSanePtr(ci)) return detail::LevelSimPauseResult::NoLevel;
+        if (!a.hasLevelSimPauseHooks() || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) {
+            if (!sLoggedMissing.exchange(true, std::memory_order_acq_rel)) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "AndroidGameRuntime: Level::setSimPaused hooks unresolved; setLevelSimPaused disabled"
+                );
+            }
+            return detail::LevelSimPauseResult::Failed;
+        }
         uintptr_t       getLevel = a.ciGetLevelVa;
         uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
         if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(a.vtableClientInstance)) {
@@ -213,24 +242,68 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
                 readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), a.ciGetLevelSlot * 8);
             if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
         }
-        if (!isCodePtrInImage(getLevel, a)) return;
+        if (!isCodePtrInImage(getLevel, a)) return detail::LevelSimPauseResult::Failed;
         void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
-        if (!isSanePtr(level)) return;
+        if (!isSanePtr(level)) return detail::LevelSimPauseResult::NoLevel;
 
-        uintptr_t       fn = a.levelSetSimPausedVa;
         uintptr_t const vt = readField<uintptr_t>(level, 0);
-        if (isSaneAddr(vt)) {
-            uintptr_t const slotFn =
-                readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(vt)), a.levelSetSimPausedSlot * 8);
-            if (isCodePtrInImage(slotFn, a)) fn = slotFn;
+        if (!isSaneAddr(vt)) {
+            if (!sLoggedVerifyFailed.exchange(true, std::memory_order_acq_rel)) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "AndroidGameRuntime: Level::setSimPaused vtable invalid; setLevelSimPaused disabled"
+                );
+            }
+            return detail::LevelSimPauseResult::Failed;
         }
-        if (!isCodePtrInImage(fn, a)) return;
+        auto const setFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot) * 8
+        ));
+        auto const getFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8
+        ));
+        uint32_t           setInsn[2]{}, getInsn[2]{};
+        constexpr uint32_t kRet = 0xD65F03C0u;
+        // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
+        bool const verified = isCodePtrInImage(setFn, a) && isCodePtrInImage(getFn, a)
+                           && readProcessMemory(setFn, sizeof(setInsn), setInsn)
+                           && readProcessMemory(getFn, sizeof(getInsn), getInsn)
+                           && setInsn[1] == kRet && getInsn[1] == kRet
+                           && (setInsn[0] & 0xFFC003FFu) == 0x39000001u
+                           && (getInsn[0] & 0xFFC003FFu) == 0x39400000u
+                           && ((setInsn[0] >> 10) & 0xFFFu) == ((getInsn[0] >> 10) & 0xFFFu);
+        if (!verified) {
+            if (!sLoggedVerifyFailed.exchange(true, std::memory_order_acq_rel)) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "AndroidGameRuntime: Level::setSimPaused STRB/LDRB verification failed; setLevelSimPaused disabled"
+                );
+            }
+            return detail::LevelSimPauseResult::Failed;
+        }
         using LevelSetSimPausedFn = void (*)(void*, bool);
-        reinterpret_cast<LevelSetSimPausedFn>(mc::stripTag(fn))(level, paused);
+        reinterpret_cast<LevelSetSimPausedFn>(setFn)(level, paused);
+        return detail::LevelSimPauseResult::Applied;
     };
-    if (isOnGameThread()) return apply(mClientInstance.load(std::memory_order_acquire));
-    enqueueGameTask(apply);
+    if (isOnGameThread()) {
+        gLastLevelSimPausedResult = apply(mClientInstance.load(std::memory_order_acquire));
+        return;
+    }
+    enqueueGameTask([apply = std::move(apply)](void* ci) { (void)apply(ci); });
 }
+
+namespace detail {
+LevelSimPauseResult trySetLevelSimPausedWithStatus(AndroidGameRuntime& rt, bool paused) {
+    gLastLevelSimPausedResult = LevelSimPauseResult::Failed;
+    if (!rt.isOnGameThread()) return LevelSimPauseResult::Failed;
+    rt.setLevelSimPaused(paused);
+    return gLastLevelSimPausedResult;
+}
+
+bool trySetLevelSimPaused(AndroidGameRuntime& rt, bool paused) {
+    return trySetLevelSimPausedWithStatus(rt, paused) == LevelSimPauseResult::Applied;
+}
+} // namespace detail
 
 void AndroidGameRuntime::pinWeatherAsync(
     float                   rain,
@@ -371,19 +444,41 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
     );
 }
 
+namespace {
+thread_local bool gLastSimTimeScaleResult = false;
+} // namespace
+
 void AndroidGameRuntime::setSimTimeScale(float scale) {
-    float const clamped = core::replay::clampReplaySimTimeScale(scale);
-    enqueueGameTask([this, clamped](void* ci) {
-        if (!isSanePtr(ci)) return;
+    gLastSimTimeScaleResult = false;
+    float const clamped     = core::replay::clampReplaySimTimeScale(scale);
+    auto        apply       = [this, clamped](void* ci) -> bool {
+        if (!isSanePtr(ci)) return false;
         AndroidGameAnchors const& a = mDetourAnchors;
-        if (a.ciMinecraftOff < 0 || !isCodePtrInImage(a.mcSetSimTimeScaleVa, a)) return;
+        if (a.ciMinecraftOff < 0 || !isCodePtrInImage(a.mcSetSimTimeScaleVa, a)) return false;
 
         void* mc = readField<void*>(ci, a.ciMinecraftOff);
-        if (!isSanePtr(mc)) return;
+        if (!isSanePtr(mc)) return false;
 
         reinterpret_cast<McSetSimTimeScaleFn>(mc::stripTag(a.mcSetSimTimeScaleVa))(mc, clamped);
-    });
+        return true;
+    };
+    if (mStopping.load(std::memory_order_acquire)) return;
+    if (isOnGameThread()) {
+        gLastSimTimeScaleResult = apply(mClientInstance.load(std::memory_order_acquire));
+        return;
+    }
+    if (!mUpdateHooked.load(std::memory_order_acquire)) return;
+    enqueueGameTask([apply = std::move(apply)](void* ci) { (void)apply(ci); });
 }
+
+namespace detail {
+bool trySetReplaySimTimeScale(AndroidGameRuntime& rt, float scale) {
+    gLastSimTimeScaleResult = false;
+    if (!rt.isOnGameThread()) return false;
+    rt.setSimTimeScale(scale);
+    return gLastSimTimeScaleResult;
+}
+} // namespace detail
 
 bool AndroidGameRuntime::onOptionsGetHideHud(void* self) {
     DetourDepthGuard depthGuard(mActiveDetours);

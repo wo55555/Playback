@@ -167,7 +167,7 @@ std::vector<game::Packet> AndroidGameRuntime::serializeLiveSubChunkPackets(int32
         auto* sub  = getLevelChunkSubChunk(level, absY);
         if (!sub || isSubChunkPlaceHolder(sub)) continue;
         SnapshotOutput out(a, mcDeleteFn());
-        reinterpret_cast<SubChunkSerializeFn>(mc::stripTag(a.subChunkSerializeVa))(sub, &out.output, true);
+        reinterpret_cast<SubChunkSerializeFn>(mc::stripTag(a.subChunkSerializeVa))(sub, &out.output, false);
         if (serializeEntities) {
             BlockPosData const pos{x, y, z};
             reinterpret_cast<

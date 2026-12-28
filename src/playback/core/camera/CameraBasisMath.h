@@ -25,6 +25,7 @@ inline constexpr float kMaxCameraPitchDegrees = 89.9f;
 inline constexpr float kDefaultCameraFov      = 70.0f;
 inline constexpr float kMinRuntimeCameraFov   = 5.0f;
 inline constexpr float kMaxRuntimeCameraFov   = 130.0f;
+inline constexpr float kCameraRollEpsilon     = 1e-3f;
 
 [[nodiscard]] constexpr float touchLookDegreesPerPixel(float dpiScale) noexcept {
     return 0.28f / (dpiScale > 1.0f ? dpiScale : 1.0f);
@@ -339,6 +340,10 @@ struct FreeCameraPose {
     float const safe    = std::isfinite(roll) ? roll : (std::isfinite(fallback) ? fallback : 0.0f);
     float const wrapped = wrapDegrees180(safe);
     return wrapped == 0.0f ? 0.0f : wrapped;
+}
+
+[[nodiscard]] inline bool hasSignificantRoll(float rollDegrees) noexcept {
+    return std::isfinite(rollDegrees) && std::abs(rollDegrees) > kCameraRollEpsilon;
 }
 
 [[nodiscard]] inline FreeCameraPose applyFreeCameraStep(

@@ -751,7 +751,12 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
                 if (initialScan.existingNames.contains(name)) continue;
                 auto const it = bdgDefs.find(name);
                 if (it == bdgDefs.end() || !isSanePtr(it->second)) {
-                    return {false, false, "Missing recorded block definition: " + name};
+                    log::warn(
+                        game::activeContext(),
+                        "AndroidGameRuntime: skipping missing recorded block definition: {}",
+                        name
+                    );
+                    continue;
                 }
                 added.push_back({name, it->second, nullptr});
             }
@@ -795,16 +800,37 @@ void AndroidGameRuntime::applyRecordedCustomBlocks(void* level) noexcept {
                     if (!ownsLevel()) return {false, false, "Replay Level changed before block initialization"};
                     initFromDef(bdg, item.def, level);
                 }
+                registeredCount = added.size();
+            }
+
 #if defined(__ANDROID__)
-                if (a.hasCustomBlockVisualSynthesisAnchors()) {
+            // Align with Windows/develop: inject visual components for all recorded custom blocks
+            // with both a BlockDefinition and a registered BlockType (not just newly added ones).
+            if (a.hasCustomBlockVisualSynthesisAnchors()) {
+                std::vector<AddedBlock> visualTargets;
+                visualTargets.reserve(uniqueRequestedNames.size());
+                for (auto const& name : uniqueRequestedNames) {
+                    auto const defIt = bdgDefs.find(name);
+                    auto const btIt  = blockTypesByName.find(name);
+                    if (defIt == bdgDefs.end() || !isSanePtr(defIt->second)
+                        || btIt == blockTypesByName.end() || !isSanePtr(btIt->second)) {
+                        log::warn(
+                            game::activeContext(),
+                            "AndroidGameRuntime: skipping missing registered block during visual injection: {}",
+                            name
+                        );
+                        continue;
+                    }
+                    visualTargets.push_back({name, defIt->second, btIt->second});
+                }
+                if (!visualTargets.empty()) {
                     if (!ownsLevel()) return {false, false, "Replay Level changed before texture lookup"};
                     auto const textures = legacyBlockTextures(mClientInstance.load(std::memory_order_acquire), a);
                     if (!ownsLevel()) return {false, false, "Replay Level changed before visual injection"};
-                    injectBlockVisualComponents(a, added, textures);
+                    injectBlockVisualComponents(a, visualTargets, textures);
                 }
-#endif
-                registeredCount = added.size();
             }
+#endif
 
             // 11. Finalize BlockTypeRegistry component storage.
             if (!ownsLevel()) return {false, false, "Replay Level changed before registry finalization"};

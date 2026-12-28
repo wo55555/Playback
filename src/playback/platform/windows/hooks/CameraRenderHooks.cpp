@@ -218,7 +218,9 @@ void writeLevelCameraPose(LevelRendererPlayer& level, ::glm::vec3 const& positio
 }
 
 // The export observer is teleported onto the sample and vanilla renders it; only roll needs the camera rewritten.
-bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept { return std::abs(state.roll) > 0.01f; }
+bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept {
+    return core::camera::hasSignificantRoll(state.roll);
+}
 
 bool vanillaViewReachedSample(LevelRendererPlayer& level, ::glm::vec3 const& position) noexcept {
     auto const& worldCamera = level.mWorldSpaceCamera.get();
@@ -619,7 +621,7 @@ LL_TYPE_INSTANCE_HOOK(
     setPreviewSubjectHidden(false);
     bool const  following    = inputs.source.following;
     auto const* unpausedRoll = !samples.cameraPaused && !following && inputs.parked
-                                    && std::fabs(view->camera.pose->roll) > 1e-3f
+                                    && core::camera::hasSignificantRoll(view->camera.pose->roll)
                                  ? &*view->camera.pose
                                  : nullptr;
     integration::setCompatReplayPartial(partialTick);

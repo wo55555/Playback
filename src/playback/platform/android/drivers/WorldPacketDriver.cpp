@@ -25,6 +25,10 @@ core::protocol::ActorSpawnIds resolveEquipmentRemoval(Context& c, WorldGuard gua
 }
 } // namespace playback::game
 
+namespace playback::platform::android::detail {
+std::optional<bool> divertRecordedHudPacket(game::Context& c, game::WorldGuard g, uint16_t id, std::string_view payload);
+}
+
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world::internal;
@@ -167,7 +171,13 @@ Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std
         if (!rt.isPacketReplayReady()) return unavailable("applyPacket");
         core::protocol::ActorSpawnIds removed{};
         if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
-        bool const injected = rt.injectPacketOnGameThread(id, data);
+        bool injected = false;
+        if (auto diverted = platform::android::detail::divertRecordedHudPacket(mContext, g, id, data)) {
+            if (!*diverted) return applied(false, "applyPacket");
+            injected = true;
+        } else {
+            injected = rt.injectPacketOnGameThread(id, data);
+        }
         auto const preview = core::replay::planReplayHeldMap(id, injected, true, true);
         if (preview.observe || preview.target != core::replay::ReplayHeldMapTarget::None) {
             bool const current = currentGuard(mContext) == g;

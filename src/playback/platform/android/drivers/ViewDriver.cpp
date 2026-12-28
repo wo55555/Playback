@@ -3,9 +3,14 @@
 #include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/FollowedHudMirrorState.h"
+#include "playback/core/replay/HandSimUnpauseGate.h"
 #include "playback/core/replay/ObserverStateLease.h"
+#include "playback/core/replay/RecordedHudDiversionPolicy.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/core/replay/ReplayHotbarCache.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
@@ -188,6 +193,7 @@ void applySkin(void* player, Anchors const& a, ScopedMcSharedPtr const& skin) {
 struct InventoryView {
     void *player{}, *supplies{}, *container{};
     void const* (*get)(void*, int){};
+    void (*setItem)(void*, int, void const*){};
     void (*setCarried)(void*, void const*){};
     void (*setOffhand)(void*, void const*){};
     void (*setArmor)(void*, int, void const*){};
@@ -201,7 +207,10 @@ struct InventoryView {
         if (!supplies) return false;
         container = readField<void*>(supplies, a.playerInventoryContainerOff);
         if (!matches(container, a.vtableInventory)) return false;
-        get      = reinterpret_cast<decltype(get)>(resolveInstanceVtableFn(container, a.inventoryGetItemSlot, 0, a));
+        get     = reinterpret_cast<decltype(get)>(resolveInstanceVtableFn(container, a.inventoryGetItemSlot, 0, a));
+        setItem = reinterpret_cast<decltype(setItem)>(
+            resolveInstanceVtableFn(container, a.inventorySetItemSlot, 0, a)
+        );
         // LocalPlayer's override enforces forced game types and sends a packet. Use Player's entry directly.
         uintptr_t modeFn{};
         if (a.playerSetGameTypeSlot >= 0 && a.playerSetGameTypeSlot < a.playerSlotCount
@@ -255,16 +264,33 @@ std::optional<int> subjectMode(void* subject, Anchors const& a, bool recorder, b
     return visuals::drivenReplayHudGameType(hideHotbar, mode, recorder);
 }
 
+int32_t subjectHandGameType(void* subject, Anchors const& a) {
+    int const raw = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(subject);
+    return core::replay::resolveHandPassGameType(raw, raw == 5 ? replayDefaultGameType() : -1);
+}
+
 McTagOwner saveStack(void const* item, Anchors const& a) {
     auto destroy = reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa));
     if (!isSanePtr(item)) return {nullptr, destroy};
+    auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(item));
+    uint8_t    valid = 0, count = 0;
+    void*      itemPtr = nullptr;
+    if (!isSaneAddr(addr) || !readProcessMemory(addr + 0x23, sizeof(valid), &valid)
+        || !readProcessMemory(addr + 0x08, sizeof(itemPtr), &itemPtr)
+        || !readProcessMemory(addr + 0x22, sizeof(count), &count))
+        return {nullptr, destroy};
     // World.cpp uses an empty compound for air; native save requires a live stack.
-    if (!readField<uint8_t>(item, 0x23) || (!readField<void*>(item, 8) && !readField<uint8_t>(item, 0x22)))
-        return readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4});
-    using Save              = McCompoundTagSret (*)(void const*, uint8_t const*);
-    constexpr uint8_t clone = 2;
-    auto tag = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(item, &clone);
-    return {isSanePtr(tag.ptr) ? tag.ptr : nullptr, destroy};
+    try {
+        if (!valid || (!itemPtr && !count))
+            return readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4});
+        if (!isCodePtrInImage(a.itemStackBaseSaveVa, a)) return {nullptr, destroy};
+        using Save              = McCompoundTagSret (*)(void const*, uint8_t const*);
+        constexpr uint8_t clone = 2;
+        auto tag = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(item, &clone);
+        return {isSanePtr(tag.ptr) ? tag.ptr : nullptr, destroy};
+    } catch (...) {
+        return {nullptr, destroy};
+    }
 }
 
 struct NativeStack {
@@ -361,6 +387,104 @@ namespace hudIds = core::protocol::PacketIds;
 constexpr std::string_view airTag{"\x0a\0\0\0", 4};
 using ArmorTags = std::array<McTagOwner, 4>;
 
+std::optional<bool> tryIsStackNull(void const* item, Anchors const& a) noexcept {
+    if (!isSanePtr(item)) return std::nullopt;
+    auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(item));
+    uint8_t    valid = 0;
+    if (!isSaneAddr(addr) || !readProcessMemory(addr + 0x23, sizeof(valid), &valid)) return std::nullopt;
+    if (isCodePtrInImage(a.itemStackIsNullVa, a))
+        return reinterpret_cast<bool (*)(void const*)>(mc::stripTag(a.itemStackIsNullVa))(item);
+    void*   itemPtr = nullptr;
+    uint8_t count   = 0;
+    if (!readProcessMemory(addr + 0x08, sizeof(itemPtr), &itemPtr)
+        || !readProcessMemory(addr + 0x22, sizeof(count), &count))
+        return std::nullopt;
+    return !valid || (!itemPtr && !count);
+}
+
+bool canSerializeTag(Anchors const& a) {
+    return isValidVtable(a.vtableCompoundTag, a)
+        && (isCodePtrInImage(a.compoundTagWriteVa, a) || isCodePtrInImage(a.nbtIoWriteVa, a));
+}
+
+using ItemFingerprintKind = core::replay::HudItemFingerprintKind;
+using ItemFingerprint     = core::replay::HudItemFingerprint;
+
+inline bool sameItemFingerprint(ItemFingerprint const& left, ItemFingerprint const& right) noexcept {
+    return core::replay::sameHudItemFingerprint(left, right);
+}
+
+ItemFingerprint fingerprintTag(McTagOwner const& tag, Anchors const& a) {
+    if (!tag || !canSerializeTag(a)) return {ItemFingerprintKind::Unknown, {}};
+    std::string bytes;
+    try {
+        bytes = world::internal::saveCompound(runtime(), tag.get());
+    } catch (...) {
+        return {ItemFingerprintKind::Unknown, {}};
+    }
+    if (bytes.empty()) return {ItemFingerprintKind::Unknown, {}};
+    if (bytes == airTag) return {ItemFingerprintKind::Air, {}};
+    return {ItemFingerprintKind::ValidItem, std::move(bytes)};
+}
+
+struct SavedItemTag {
+    McTagOwner          tag{nullptr, nullptr};
+    std::string         bytes;
+    ItemFingerprintKind kind{ItemFingerprintKind::Unknown};
+
+    bool isAir() const noexcept { return kind == ItemFingerprintKind::Air; }
+    bool isKnown() const noexcept { return kind != ItemFingerprintKind::Unknown; }
+    ItemFingerprint fingerprint() const { return {kind, bytes}; }
+};
+
+bool makeAirIfNull(SavedItemTag& item, Anchors const& a) {
+    if (item.tag) return true;
+    if (!item.isAir()) return false;
+    item.tag = readPersistentTag(a, airTag);
+    return bool(item.tag);
+}
+
+SavedItemTag saveItemTag(void const* item, Anchors const& a) {
+    auto const isNull = tryIsStackNull(item, a);
+    if (!isNull) return {};
+    if (*isNull) return {{nullptr, nullptr}, {}, ItemFingerprintKind::Air};
+    auto tag = saveStack(item, a);
+    if (!tag) return {};
+    auto fp = fingerprintTag(tag, a);
+    if (!fp.isKnown()) return {};
+    return {std::move(tag), std::move(fp.bytes), fp.kind};
+}
+
+// Bumped on pause/seek/reset transitions so bare-hand pose refreshes cleanly and remote hotbar cache invalidates.
+std::atomic<uint64_t> handSimUnpauseResetToken{1};
+
+// MobEquipment exposes only the remote player's held item and slot. Retain observed slots by runtime id.
+struct ReplayHotbar {
+    std::array<SavedItemTag, core::replay::kHotbarSlotCount> items{};
+    int                                                      selected{-1};
+};
+
+struct ReplayHotbarStore {
+    core::replay::ReplayHotbarCache<ReplayHotbar> cache{};
+
+    void syncEpoch(Context& c) {
+        std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+        {
+            std::lock_guard lock(c.mutex);
+            store = c.entityPoseSampler.store;
+        }
+        core::replay::ReplayHotbarCacheEpoch const epoch{
+            .worldSessionId    = runtime().worldSessionId(),
+            .seekGeneration    = core::replay::ReplayCameraController::previewSeekFinishCount(),
+            .poseStoreToken    = mc::stripTag(store.get()),
+            .lastCommittedTick = store ? store->lastCommittedTick() : -1,
+            .resetToken        = handSimUnpauseResetToken.load(std::memory_order_acquire),
+        };
+        (void)cache.syncEpoch(epoch);
+    }
+    void clear() noexcept { cache.clear(); }
+};
+
 std::optional<ArmorTags>
 observedArmor(Context& c, WorldGuard guard, uint64_t id, Anchors const& a, std::string_view payload) {
     auto decoded = world::readPersistentUpdates(c, guard, hudIds::MobArmorEquipment, payload);
@@ -381,6 +505,41 @@ observedArmor(Context& c, WorldGuard guard, uint64_t id, Anchors const& a, std::
     };
     for (auto const& tag : tags)
         if (!tag) return std::nullopt;
+    return tags;
+}
+
+std::optional<ArmorTags> captureLiveArmorBaseline(
+    void* player, Anchors const& a,
+    std::array<core::replay::HudSlotMirrorState, core::replay::kArmorSlotCount> const& armorState,
+    int overrideSlot = -1, McTagOwner overrideTag = {nullptr, nullptr}, ItemFingerprint const& overrideFp = {},
+    std::array<ItemFingerprint, core::replay::kArmorSlotCount>* outFps = nullptr
+) {
+    ArmorTags tags{
+        McTagOwner{nullptr, nullptr},
+        McTagOwner{nullptr, nullptr},
+        McTagOwner{nullptr, nullptr},
+        McTagOwner{nullptr, nullptr},
+    };
+    std::array<ItemFingerprint, core::replay::kArmorSlotCount> liveFps{};
+    for (int i = 0; i < core::replay::kArmorSlotCount; ++i) {
+        if (i == overrideSlot) {
+            if (!overrideTag) return std::nullopt;
+            liveFps[i] = overrideFp.isKnown() ? overrideFp : fingerprintTag(overrideTag, a);
+            if (!liveFps[i].isKnown()) return std::nullopt;
+            tags[i] = std::move(overrideTag);
+            continue;
+        }
+        // Never fabricate an air baseline for an already-dirty slot or read mirrored live state as baseline.
+        if (armorState[i].dirty) return std::nullopt;
+        auto const* livePtr = mc::readActorArmorSlotItem(player, i, a);
+        if (!livePtr) return std::nullopt;
+        auto savedItem = saveItemTag(livePtr, a);
+        if (!savedItem.isKnown() || !makeAirIfNull(savedItem, a)) return std::nullopt;
+        liveFps[i] = savedItem.fingerprint();
+        tags[i]    = std::move(savedItem.tag);
+    }
+    if (!core::replay::canCaptureBaselineArray(armorState, liveFps, overrideSlot, true)) return std::nullopt;
+    if (outFps) *outFps = std::move(liveFps);
     return tags;
 }
 
@@ -450,6 +609,7 @@ ActorAir liveAir(void* player) {
 struct AirMirror {
     ActorAir baseline, written;
     bool captured{};
+    bool dirty{};
     std::optional<bool> duplicateType;
     uint64_t subject{};
     int drivenMode{};
@@ -492,12 +652,22 @@ struct AirMirror {
     }
 
     bool restore(Context& c, void* player, uint64_t id) {
-        if (written == ActorAir{}) return true;
+        if (!dirty && written == ActorAir{}) return true;
+        if (!dirty) {
+            written = {};
+            subject = 0;
+            return true;
+        }
         auto original = baseline;
         if (!written.breathing) original.breathing.reset();
-        if (!inject(c, player, id, original)) return false;
+        auto const live = liveAir(player);
+        bool const differs = (original.airSupply && live.airSupply != original.airSupply)
+                          || (original.airSupplyMax && live.airSupplyMax != original.airSupplyMax)
+                          || (original.breathing && live.breathing != original.breathing);
+        if (differs && !inject(c, player, id, original)) return false;
         written = {};
         subject = 0;
+        dirty   = false;
         return true;
     }
 
@@ -528,10 +698,18 @@ struct AirMirror {
             }
             if (ok) {
                 // Publish ownership before dispatch so a failed write can also be rolled back.
+                bool const changedBaseline = (desired.airSupply && desired.airSupply != baseline.airSupply)
+                                          || (desired.airSupplyMax && desired.airSupplyMax != baseline.airSupplyMax)
+                                          || (desired.breathing && desired.breathing != baseline.breathing);
                 subject = id;
                 written = desired;
                 writtenMode = drivenMode;
-                ok = inject(c, player, localId, desired);
+                if (!dirty && !changedBaseline && !drifted(player)) {
+                    ok = true;
+                } else {
+                    dirty = true;
+                    ok = inject(c, player, localId, desired);
+                }
             }
         }
         // Keep diagnostics across failed apply/rollback retries. No native pointers or ownership here.
@@ -570,17 +748,147 @@ struct HudEquipment {
 };
 
 struct SavedHud {
-    AirMirror                            airMirror;
-    int                                  mode{};
-    core::replay::RecorderHotbarOverride selection;
-    std::optional<McTagOwner>            offhand;
-    std::optional<ArmorTags>             baselineArmor;
-    std::string                          baselineAttributes;
-    std::string                          lastArmorPayload, lastHudAttributesPayload;
-    uint64_t                             localId{}, attributeSubject{};
+    AirMirror                                                airMirror;
+    int                                                      mode{};
+    core::replay::RecorderHotbarOverride                     selection;
+    core::replay::FollowedHudMirrorState                     mirror{};
+    std::array<SavedItemTag, core::replay::kHotbarSlotCount> savedHotbar{};
+    std::optional<McTagOwner>                                offhand;
+    std::optional<ArmorTags>                                 baselineArmor;
+    std::string                                              baselineAttributes;
+    std::string                                              lastArmorPayload, lastHudAttributesPayload;
+    bool                                                     attributesDirty{};
+    uint64_t                                                 localId{}, attributeSubject{};
+
+    char const* mirrorHotbar(
+        Context& c, InventoryView const& local, void* subject, Anchors const& a,
+        ReplayHotbarStore& hotbars, std::optional<int> recordedHotbarSlot
+    ) {
+        if (!local.setItem) return "inventory: hotbar setter";
+        hotbars.syncEpoch(c);
+        mirror.hotbarMirrored = true;
+        uint64_t const subjectId = subject ? actorRuntimeId(subject) : 0;
+        InventoryView  remote;
+        bool const     hasRemote = subject && remote.resolve(subject, a) && remote.container != local.container;
+        int const      remoteSlot = !recordedHotbarSlot && hasRemote ? remote.selected : -1;
+        auto const     plan = core::replay::evaluateReplayHotbar(false, recordedHotbarSlot, remoteSlot);
+        int const      selected = plan.selected;
+        int const      liveSelected = readField<int>(local.supplies, a.playerInventorySelectedOff);
+        if (!mirror.selection.dirty || liveSelected != mirror.selection.written) {
+            mirror.selection.baseline    = liveSelected;
+            mirror.selection.hasBaseline = core::replay::isValidHotbarSlot(liveSelected);
+        }
+
+        std::optional<SavedItemTag> heldItem;
+        if (subject) {
+            if (auto obs = observedHand(c, subject, a, false)) {
+                auto fp  = fingerprintTag(*obs, a);
+                heldItem = SavedItemTag{std::move(*obs), std::move(fp.bytes), fp.kind};
+            } else if (hasRemote) {
+                heldItem = saveItemTag(remote.get(remote.container, remote.selected), a);
+            }
+        }
+        ReplayHotbar* hotbar = subjectId ? hotbars.cache.find(subjectId) : nullptr;
+        for (int slot = 0; slot < core::replay::kHotbarSlotCount; ++slot) {
+            auto const  index = static_cast<size_t>(slot);
+            auto&       slotState = mirror.hotbar[index];
+            auto        live  = saveItemTag(local.get(local.container, slot), a);
+            auto const  liveFp = live.fingerprint();
+            bool const  isSelected = (slot == selected);
+            std::optional<SavedItemTag> remoteItem;
+            bool remoteEmpty = true;
+            if (hasRemote && !isSelected) {
+                remoteItem  = saveItemTag(remote.get(remote.container, slot), a);
+                remoteEmpty = remoteItem->isAir();
+            }
+            auto const src = core::replay::resolveReplayHotbarItemSource(isSelected, remoteEmpty, hotbar != nullptr);
+            SavedItemTag* target = nullptr;
+            SavedItemTag  airFallback{{nullptr, nullptr}, {}, ItemFingerprintKind::Air};
+            if (src == core::replay::ReplayHotbarItemSource::HeldItem) {
+                if (!heldItem) continue;
+                target = &*heldItem;
+            } else if (src == core::replay::ReplayHotbarItemSource::EquipmentCache) {
+                if (!hotbar) continue;
+                target = hotbar->items[index].tag ? &hotbar->items[index] : &airFallback;
+            } else {
+                if (!hasRemote || !remoteItem) continue;
+                target = &*remoteItem;
+            }
+            if (!target->isKnown()) continue;
+            auto const targetFp = target->fingerprint();
+            if (sameItemFingerprint(liveFp, targetFp)) {
+                slotState.written = liveFp;
+                continue;
+            }
+            if (!live.isKnown()) continue;
+            if (core::replay::shouldRefreshBaselineOnExternalChange(slotState, liveFp)) {
+                if (!makeAirIfNull(live, a)) return "inventory: hotbar baseline";
+                savedHotbar[index]    = std::move(live);
+                slotState.baseline    = liveFp;
+                slotState.hasBaseline = true;
+            }
+            if (!makeAirIfNull(*target, a)) return "inventory: hotbar item";
+            NativeStack stack(a, target->tag);
+            local.setItem(local.container, slot, stack.stack.bytes);
+            core::replay::recordSlotWrite(slotState, targetFp);
+        }
+        if (plan.cacheHeld && subjectId && heldItem && heldItem->isKnown() && makeAirIfNull(*heldItem, a)) {
+            auto& bar = hotbars.cache.getOrCreate(subjectId);
+            bar.selected = selected;
+            bar.items[static_cast<size_t>(selected)] = std::move(*heldItem);
+        }
+        if (liveSelected != selected) {
+            if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return "inventory: selection rejected";
+            using Select = bool (*)(void*, int, int8_t);
+            (void)reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa))(local.supplies, selected, 0);
+            if (readField<int>(local.supplies, a.playerInventorySelectedOff) != selected)
+                return "inventory: selection rejected";
+        }
+        mirror.selection.written = selected;
+        mirror.selection.dirty   = true;
+        return nullptr;
+    }
+
+    bool restoreHotbar(InventoryView const& local, Anchors const& a) {
+        if (!mirror.hotbarMirrored) return local.syncSelection(a, selection, std::nullopt);
+        if (mirror.anyHotbarDirty() && !local.setItem) return false;
+        for (int slot = 0; slot < core::replay::kHotbarSlotCount; ++slot) {
+            auto const index = static_cast<size_t>(slot);
+            auto&      slotState = mirror.hotbar[index];
+            if (!slotState.dirty) continue;
+            auto const live = saveItemTag(local.get(local.container, slot), a);
+            if (!core::replay::shouldRestoreSlot(slotState, live.fingerprint())) {
+                core::replay::clearSlotDirty(slotState);
+                continue;
+            }
+            if (!savedHotbar[index].isKnown() || !makeAirIfNull(savedHotbar[index], a)) return false;
+            NativeStack stack(a, savedHotbar[index].tag);
+            local.setItem(local.container, slot, stack.stack.bytes);
+            core::replay::clearSlotDirty(slotState);
+        }
+        int const liveSelected = readField<int>(local.supplies, a.playerInventorySelectedOff);
+        if (mirror.selection.shouldRestore(liveSelected)) {
+            if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return false;
+            using Select = bool (*)(void*, int, int8_t);
+            (void)reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa))(
+                local.supplies, mirror.selection.baseline, 0
+            );
+            if (readField<int>(local.supplies, a.playerInventorySelectedOff) != mirror.selection.baseline) return false;
+        }
+        mirror.selection.clearDirty();
+        mirror.hotbarMirrored = false;
+        return true;
+    }
 
     bool restoreArmor(Context& c, InventoryView const& local, Anchors const& a) {
-        if (lastArmorPayload.empty()) return true;
+        bool const anyDirty = mirror.anyArmorDirty();
+        if (lastArmorPayload.empty() && !anyDirty) return true;
+        if (!anyDirty) {
+            lastArmorPayload.clear();
+            baselineArmor.reset();
+            for (auto& s : mirror.armor) s = {};
+            return true;
+        }
         if (!baselineArmor) {
             auto const      guard = currentGuard(c);
             std::lock_guard lock(c.mutex);
@@ -588,30 +896,55 @@ struct SavedHud {
             if (c.observed.session == guard.sessionId && it != c.observed.inventory.end() && (it->first >> 8) == 120) {
                 // Native armor inventory has taken over since the last mirrored write.
                 lastArmorPayload.clear();
+                for (auto& s : mirror.armor) s = {};
                 return true;
             }
         }
-        if (!local.setArmor) return false;
-        McTagOwner air{nullptr, nullptr};
-        if (!baselineArmor) air = readPersistentTag(a, airTag);
-        if (!baselineArmor && !air) return false;
-        for (int slot = 0; slot < 4; ++slot) {
-            NativeStack stack(a, baselineArmor ? (*baselineArmor)[slot] : air);
+        if (!local.setArmor || !baselineArmor) return false;
+        for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot)
+            if (mirror.armor[slot].dirty && !(*baselineArmor)[slot]) return false;
+        for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+            auto& slotState = mirror.armor[slot];
+            if (!slotState.dirty) continue;
+            auto const& targetTag = (*baselineArmor)[slot];
+            auto const  targetFp  = fingerprintTag(targetTag, a);
+            if (!slotState.hasBaseline && targetFp.isKnown()) {
+                slotState.baseline    = targetFp;
+                slotState.hasBaseline = true;
+            }
+            if (auto const* livePtr = mc::readActorArmorSlotItem(local.player, slot, a)) {
+                auto const liveFp = saveItemTag(livePtr, a).fingerprint();
+                if (sameItemFingerprint(liveFp, targetFp)) {
+                    core::replay::clearSlotDirty(slotState);
+                    continue;
+                }
+            }
+            NativeStack stack(a, targetTag);
             local.setArmor(local.player, slot, stack.stack.bytes);
+            core::replay::clearSlotDirty(slotState);
         }
         lastArmorPayload.clear();
         baselineArmor.reset();
+        for (auto& s : mirror.armor) s = {};
         return true;
     }
 
     bool resetAttributes() {
         if (lastHudAttributesPayload.empty()) return true;
+        if (!attributesDirty || baselineAttributes == lastHudAttributesPayload) {
+            attributeSubject = 0;
+            lastHudAttributesPayload.clear();
+            baselineAttributes.clear();
+            attributesDirty = false;
+            return true;
+        }
         if (baselineAttributes.empty()
             || !runtime().injectPacketOnGameThread(hudIds::UpdateAttributes, baselineAttributes))
             return false;
         attributeSubject = 0;
         lastHudAttributesPayload.clear();
         baselineAttributes.clear();
+        attributesDirty = false;
         return true;
     }
 
@@ -658,13 +991,44 @@ struct SavedHud {
             if (!local.setArmor) return "inventory: armor setter";
             auto items = observedArmor(c, guard, id, a, armor);
             if (!items) return "inventory: armor decode";
-            if (!ownArmor.empty()) {
-                baselineArmor = observedArmor(c, guard, localId, a, ownArmor);
+            if (!baselineArmor) {
+                if (ownArmor.empty()) {
+                    std::array<ItemFingerprint, core::replay::kArmorSlotCount> capturedFps{};
+                    baselineArmor = captureLiveArmorBaseline(
+                        local.player, a, mirror.armor, -1, {nullptr, nullptr}, {}, &capturedFps
+                    );
+                    if (baselineArmor) {
+                        for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                            mirror.armor[slot].baseline    = std::move(capturedFps[slot]);
+                            mirror.armor[slot].hasBaseline = mirror.armor[slot].baseline.isKnown();
+                        }
+                    }
+                } else {
+                    baselineArmor = observedArmor(c, guard, localId, a, ownArmor);
+                    if (baselineArmor) {
+                        for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                            auto fp                        = fingerprintTag((*baselineArmor)[slot], a);
+                            mirror.armor[slot].baseline    = std::move(fp);
+                            mirror.armor[slot].hasBaseline = mirror.armor[slot].baseline.isKnown();
+                        }
+                    }
+                }
                 if (!baselineArmor) return "inventory: armor baseline";
             }
-            for (int slot = 0; slot < 4; ++slot) {
+            for (auto const& baseTag : *baselineArmor)
+                if (!baseTag) return "inventory: armor baseline";
+            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                auto&      slotState = mirror.armor[slot];
+                auto const next      = fingerprintTag((*items)[slot], a);
+                if (!slotState.hasBaseline) {
+                    auto fp               = fingerprintTag((*baselineArmor)[slot], a);
+                    slotState.baseline    = std::move(fp);
+                    slotState.hasBaseline = slotState.baseline.isKnown();
+                }
+                if (!core::replay::shouldWriteSlot(slotState, {}, next)) continue;
                 NativeStack stack(a, (*items)[slot]);
                 local.setArmor(local.player, slot, stack.stack.bytes);
+                core::replay::recordSlotWrite(slotState, next);
             }
             lastArmorPayload = std::move(armor);
         }
@@ -686,8 +1050,11 @@ struct SavedHud {
                 baselineAttributes, snapshot.ownAttributes, *rewritten
             );
             if (!restore) return "inventory: attributes baseline";
-            if (!runtime().injectPacketOnGameThread(hudIds::UpdateAttributes, *rewritten))
-                return "inventory: attributes injection";
+            if (attributesDirty || *rewritten != *restore) {
+                if (!runtime().injectPacketOnGameThread(hudIds::UpdateAttributes, *rewritten))
+                    return "inventory: attributes injection";
+                attributesDirty = true;
+            }
             attributeSubject         = snapshot.subjectId;
             baselineAttributes       = std::move(*restore);
             lastHudAttributesPayload = std::move(*rewritten);
@@ -696,13 +1063,35 @@ struct SavedHud {
     }
 
     void mirrorOffhand(InventoryView const& local, Anchors const& a, std::optional<McTagOwner> const& target) {
+        auto& slotState = mirror.offhand;
         switch (core::replay::evaluateObserverOffhand(target.has_value(), offhand.has_value())) {
         case EquipmentAction::Keep: break;
-        case EquipmentAction::Apply: applyOffhand(local, a, *target); break;
-        case EquipmentAction::Restore:
-            applyOffhand(local, a, *offhand);
-            offhand.reset();
+        case EquipmentAction::Apply: {
+            auto const next = fingerprintTag(*target, a);
+            if (!slotState.hasBaseline && offhand) {
+                auto fp               = fingerprintTag(*offhand, a);
+                slotState.baseline    = std::move(fp);
+                slotState.hasBaseline = slotState.baseline.isKnown();
+            }
+            if (!core::replay::shouldWriteSlot(slotState, {}, next)) break;
+            applyOffhand(local, a, *target);
+            core::replay::recordSlotWrite(slotState, next);
             break;
+        }
+        case EquipmentAction::Restore: {
+            if (offhand && !slotState.hasBaseline) {
+                auto fp               = fingerprintTag(*offhand, a);
+                slotState.baseline    = std::move(fp);
+                slotState.hasBaseline = slotState.baseline.isKnown();
+            }
+            bool const needRestore = slotState.hasBaseline
+                                       ? core::replay::shouldRestoreSlot(slotState, slotState.written)
+                                       : slotState.dirty;
+            if (needRestore) applyOffhand(local, a, *offhand);
+            offhand.reset();
+            slotState = {};
+            break;
+        }
         }
     }
 };
@@ -718,12 +1107,14 @@ struct NativeBaseline {
     std::optional<int>                 perspective;
     std::unique_ptr<ScopedMcSharedPtr> skin;
     std::unique_ptr<SavedHud>          hud;
+    ReplayHotbarStore                  hotbars;
 
     void clearPlayer() {
         modeLease.reset();
         player = nullptr;
         skin.reset();
         hud.reset();
+        hotbars.clear();
         handMode.reset();
         handItem.reset();
     }
@@ -786,7 +1177,7 @@ struct NativeBaseline {
                 if (!hud->airMirror.restore(c, local.player, hud->localId)) return "inventory: air restore";
                 break;
             case HudStep::HotbarAndSelection:
-                if (!local.syncSelection(a, hud->selection, std::nullopt)) return "inventory: selection restore";
+                if (!hud->restoreHotbar(local, a)) return "inventory: hotbar restore";
                 break;
             case HudStep::Offhand: hud->mirrorOffhand(local, a, std::nullopt); break;
             case HudStep::Armor:
@@ -802,7 +1193,9 @@ struct NativeBaseline {
                     modeLease.endHud(true);
                 }
                 if (skin) {
-                    applySkin(live, a, *skin);
+                    auto current = playerField(live, a.playerGetSkinVa, a.playerSkinOff, a);
+                    if (!current || mc::stripTag(readField<void*>(current, 0)) != mc::stripTag(skin->sp.ptr))
+                        applySkin(live, a, *skin);
                     skin.reset();
                 }
                 break;
@@ -1699,26 +2092,38 @@ private:
 // dynamically via levelSetSimPausedSlot / slot+1 and verified as the exact 2-insn byte accessor pair.
 class ScopedLevelHandSimUnpause {
 public:
-    ScopedLevelHandSimUnpause(void* level, Anchors const& a) : mLevel(level) {
-        if (!isSanePtr(level) || !a.hasLevelSimPauseHooks() || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) return;
+    ScopedLevelHandSimUnpause(void* level, Anchors const& a, bool needed) : mLevel(level) {
+        if (!needed || !isSanePtr(level) || !a.hasLevelSimPauseHooks()
+            || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) return;
         uintptr_t const vt = readField<uintptr_t>(level, 0);
         if (!isSaneAddr(vt)) return;
-        auto const setFn = mc::stripTag(readField<uintptr_t>(
-            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot) * 8));
-        auto const getFn = mc::stripTag(readField<uintptr_t>(
-            reinterpret_cast<void const*>(mc::stripTag(vt)), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8));
-        if (!isCodePtrInImage(setFn, a) || !isCodePtrInImage(getFn, a)) return;
-        uint32_t setInsn[2]{}, getInsn[2]{};
-        if (!readProcessMemory(setFn, sizeof(setInsn), setInsn)
-            || !readProcessMemory(getFn, sizeof(getInsn), getInsn)) return;
-        constexpr uint32_t kRet = 0xD65F03C0u;
-        // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
-        if (setInsn[1] != kRet || getInsn[1] != kRet) return;
-        if ((setInsn[0] & 0xFFC003FFu) != 0x39000001u || (getInsn[0] & 0xFFC003FFu) != 0x39400000u) return;
-        if (((setInsn[0] >> 10) & 0xFFFu) != ((getInsn[0] >> 10) & 0xFFFu)) return;
-        auto const getter = reinterpret_cast<bool (*)(void const*)>(getFn);
+        uintptr_t const strippedVt = mc::stripTag(vt);
+        struct CachedAccessors {
+            uintptr_t vtable{};
+            int       slot{-1};
+            uintptr_t setFn{};
+            uintptr_t getFn{};
+        };
+        static thread_local CachedAccessors cached{};
+        if (cached.vtable != strippedVt || cached.slot != a.levelSetSimPausedSlot) {
+            auto const setFn = mc::stripTag(readField<uintptr_t>(
+                reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot) * 8));
+            auto const getFn = mc::stripTag(readField<uintptr_t>(
+                reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8));
+            if (!isCodePtrInImage(setFn, a) || !isCodePtrInImage(getFn, a)) return;
+            uint32_t setInsn[2]{}, getInsn[2]{};
+            if (!readProcessMemory(setFn, sizeof(setInsn), setInsn)
+                || !readProcessMemory(getFn, sizeof(getInsn), getInsn)) return;
+            constexpr uint32_t kRet = 0xD65F03C0u;
+            // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
+            if (setInsn[1] != kRet || getInsn[1] != kRet) return;
+            if ((setInsn[0] & 0xFFC003FFu) != 0x39000001u || (getInsn[0] & 0xFFC003FFu) != 0x39400000u) return;
+            if (((setInsn[0] >> 10) & 0xFFFu) != ((getInsn[0] >> 10) & 0xFFFu)) return;
+            cached = {strippedVt, a.levelSetSimPausedSlot, setFn, getFn};
+        }
+        auto const getter = reinterpret_cast<bool (*)(void const*)>(cached.getFn);
         if (!getter(level)) return;
-        mSetter = reinterpret_cast<void (*)(void*, bool)>(setFn);
+        mSetter = reinterpret_cast<void (*)(void*, bool)>(cached.setFn);
         mSetter(level, false);
     }
     ~ScopedLevelHandSimUnpause() {
@@ -1771,7 +2176,7 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     if (!subject) return fail("hand: subject identity");
     InventoryView local;
     if (!local.resolve(player, a)) return fail("hand: inventory");
-    auto mode = subjectMode(subject, a, o.followingRecorder, false).value_or(local.mode);
+    auto const mode = subjectHandGameType(subject, a);
     if (core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand) return nullptr;
     std::optional<NativeStack>    recordedHand;
     std::optional<ScopedHandPass> pass(std::in_place, c, local, a);
@@ -1804,7 +2209,51 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     ScopedObserverHandRenderer handRendererGuard(
         cachedActorRenderDispatcher(c.presentationGuard->sessionId), player, subject, a
     );
-    ScopedLevelHandSimUnpause simUnpauseGuard(level, a);
+    void const* const activeHand = carried ? carried : local.get(local.container, local.selected);
+    bool const bareHand = tryIsStackNull(activeHand, a).value_or(true);
+    static thread_local core::replay::HandSimUnpauseGate handSimUnpauseGate{};
+    bool needSimUnpause = false;
+    if (bareHand) {
+        bool simPaused = false, levelPaused = false, seekPending = false;
+        {
+            std::lock_guard lock(c.mutex);
+            if (auto* editor = c.editorContext) {
+                auto const flags = editor->previewFlags();
+                simPaused        = flags.paused;
+                seekPending      = flags.seekPending;
+            }
+            simPaused   = simPaused || c.simulation.paused;
+            levelPaused = c.simulation.levelPaused;
+            seekPending = seekPending || c.seekPending.value_or(false);
+        }
+        core::replay::HandSimUnpauseKey key{
+            .session     = c.presentationGuard->sessionId,
+            .resetToken  = handSimUnpauseResetToken.load(std::memory_order_acquire),
+            .player      = mc::stripTag(player),
+            .subject     = mc::stripTag(subject),
+            .bareHand    = true,
+            .usingItem   = pass->borrowedUse.item != 0 && pass->borrowedUse.duration > 0,
+            .paused      = simPaused,
+            .levelPaused = levelPaused,
+            .seekPending = seekPending,
+        };
+        if (a.playerSkinOff >= 0) {
+            if (auto ref = readField<void*>(player, a.playerSkinOff); isSanePtr(ref))
+                key.skin = mc::stripTag(readField<uintptr_t>(ref, 0));
+        }
+        if (a.mobSwingingOff >= 0 && a.mobSwingTimeOff >= 0 && a.mobAttackAnimOff >= 0 && a.mobOAttackAnimOff >= 0) {
+            if (auto swing = pass->readSwing(subject)) {
+                key.swinging  = swing->swinging;
+                key.hand      = swing->hand;
+                key.swingTime = swing->time;
+                key.attack    = swing->attack;
+            }
+        }
+        needSimUnpause = handSimUnpauseGate.shouldUnpause(key);
+    } else {
+        handSimUnpauseGate.reset();
+    }
+    ScopedLevelHandSimUnpause simUnpauseGuard(level, a, needSimUnpause);
     return orig(screen, context, arg2);
 }
 #endif
@@ -1910,7 +2359,8 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
             if (o.mirrorSkin) {
                 auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff, a);
                 if (!current) return "skin: observer reference";
-                if (readField<void*>(current, 0) != targetSkin.sp.ptr) applySkin(player, a, targetSkin);
+                if (mc::stripTag(readField<void*>(current, 0)) != mc::stripTag(targetSkin.sp.ptr))
+                    applySkin(player, a, targetSkin);
             }
             break;
         case HudStep::Offhand: saved.hud->mirrorOffhand(local, a, targetOffhand); break;
@@ -1918,8 +2368,14 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
             if (auto error = saved.hud->mirrorAir(c, local, subject, snapshot)) return error;
             break;
         case HudStep::HotbarAndSelection:
-            if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot))
-                return "inventory: selection rejected";
+            if (o.followingRecorder) {
+                if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot))
+                    return "inventory: selection rejected";
+            } else if (auto error = saved.hud->mirrorHotbar(
+                           c, local, subject, a, saved.hotbars, o.recordedHotbarSlot
+                       )) {
+                return error;
+            }
             break;
         case HudStep::Armor:
             if (auto error = saved.hud->mirrorArmor(c, local, a, snapshot)) return error;
@@ -1930,6 +2386,356 @@ char const* mirrorObserver(Context& c, ObserverState const& o, Anchors const& a)
         }
     }
     return nullptr;
+}
+
+bool usesCerealDescriptor(Runtime& rt) {
+    static std::atomic<int> cached{-1};
+    int const               val = cached.load(std::memory_order_acquire);
+    if (val >= 0) return val != 0;
+    ScopedMcSharedPtr sp(rt.createNativePacket(core::protocol::PacketIds::PlayerEquipment));
+    if (!isSanePtr(sp.sp.ptr)) return false;
+    auto const empty  = rt.writeNativePacket(sp.sp.ptr);
+    bool const cereal = empty.size() >= 12;
+    cached.store(cereal ? 1 : 0, std::memory_order_release);
+    return cereal;
+}
+
+std::optional<std::pair<bool, std::string>> inventorySlotLayout(Runtime& rt, bool cereal) {
+    static std::mutex                                  mutex;
+    static std::optional<std::pair<bool, std::string>> cached;
+    std::lock_guard                                    lock(mutex);
+    if (cached) return cached;
+    ScopedMcSharedPtr sp(rt.createNativePacket(50));
+    if (!isSanePtr(sp.sp.ptr)) return std::nullopt;
+    auto const             body = rt.writeNativePacket(sp.sp.ptr);
+    std::string_view const air  = cereal ? std::string_view("\0\0\0\0\0\0\0\0", 8) : std::string_view("\0", 1);
+    auto                   tryParse = [&](bool fixedContainerByte) -> std::optional<std::pair<bool, std::string>> {
+        try {
+            world::internal::UpdateReader in{body};
+            if (fixedContainerByte) (void)in.fixed<uint8_t>();
+            else (void)in.word();
+            (void)in.word();
+            if (!in.bytes.ends_with(air)) return std::nullopt;
+            in.bytes.remove_suffix(air.size());
+            return std::pair<bool, std::string>{fixedContainerByte, std::string(in.bytes)};
+        } catch (world::internal::BadUpdate const&) {
+            return std::nullopt;
+        }
+    };
+    cached = tryParse(false);
+    if (!cached) cached = tryParse(true);
+    return cached;
+}
+
+std::optional<std::string> inventoryContentTrailer(Runtime& rt, bool cereal) {
+    static std::mutex                                mutex;
+    static std::array<std::optional<std::string>, 2> cached{};
+    size_t const                                     idx = cereal ? 1u : 0u;
+    std::lock_guard                                  lock(mutex);
+    if (cached[idx]) return cached[idx];
+    ScopedMcSharedPtr sp(rt.createNativePacket(49));
+    if (!isSanePtr(sp.sp.ptr)) return std::nullopt;
+    auto const body = rt.writeNativePacket(sp.sp.ptr);
+    try {
+        world::internal::UpdateReader in{body};
+        (void)in.word();
+        if (in.word() != 0) return std::nullopt;
+        size_t const expected = cereal ? 10u : 3u;
+        if (in.bytes.size() != expected) return std::nullopt;
+        cached[idx] = std::string(in.bytes);
+    } catch (world::internal::BadUpdate const&) {
+        return std::nullopt;
+    }
+    return cached[idx];
+}
+
+SavedItemTag decodeDivertedDescriptor(
+    Context& c, WorldGuard g, Runtime& rt, void* level, world::internal::UpdateReader& in, bool cereal,
+    Anchors const& a
+) {
+    using world::internal::appendFixed;
+    using world::internal::appendNbtString;
+    using world::internal::BadUpdate;
+    using world::internal::compoundHeader;
+    using world::internal::transcodeTag;
+    int32_t                       id      = 0;
+    uint16_t                      count   = 0;
+    uint32_t                      damage  = 0;
+    uint32_t                      blockId = 0;
+    world::internal::UpdateReader extra{{}};
+    if (cereal) {
+        id                             = static_cast<int32_t>(in.fixed<int16_t>());
+        count                          = in.fixed<uint16_t>();
+        damage                         = in.word();
+        auto const hasStackNetworkId   = in.fixed<uint8_t>();
+        if (hasStackNetworkId > 1) throw BadUpdate{};
+        if (hasStackNetworkId) in.integer();
+        blockId = in.word();
+        extra   = world::internal::UpdateReader{in.take(in.word())};
+        if (!id) {
+            if (count || damage || hasStackNetworkId || blockId || !extra.bytes.empty()) throw BadUpdate{};
+            return {{nullptr, nullptr}, {}, ItemFingerprintKind::Air};
+        }
+    } else {
+        id = in.integer();
+        if (!id) return {{nullptr, nullptr}, {}, ItemFingerprintKind::Air};
+        count                        = in.fixed<uint16_t>();
+        damage                       = in.word();
+        auto const hasStackNetworkId = in.fixed<uint8_t>();
+        if (hasStackNetworkId > 1) throw BadUpdate{};
+        if (hasStackNetworkId) in.integer();
+        blockId = static_cast<uint32_t>(in.integer());
+        extra   = world::internal::UpdateReader{in.take(in.word())};
+    }
+    auto const name = world::internal::itemName(c, g, id);
+    if (name.empty() || !count || count > UINT8_MAX || damage > UINT16_MAX) throw BadUpdate{};
+    std::string bytes("\x0a\x00\x00", 3);
+    auto        field = [&](uint8_t type, std::string_view key) {
+        appendFixed(bytes, type);
+        appendNbtString(bytes, key);
+    };
+    field(8, "Name");
+    appendNbtString(bytes, name);
+    field(1, "Count");
+    appendFixed(bytes, static_cast<uint8_t>(count));
+    field(2, "Damage");
+    appendFixed(bytes, static_cast<uint16_t>(damage));
+    if (blockId) {
+        if (!isSanePtr(level)) throw BadUpdate{};
+        auto const block = world::internal::saveBlock(rt, level, blockId);
+        if (block.size() < 4) throw BadUpdate{};
+        field(10, "Block");
+        bytes.append(block, 3);
+    }
+    if (!extra.bytes.empty()) {
+        auto const marker = extra.fixed<uint16_t>();
+        if (marker) {
+            if (marker == UINT16_MAX && extra.fixed<uint8_t>() != 1) throw BadUpdate{};
+            compoundHeader(extra, false);
+            field(10, "tag");
+            transcodeTag(extra, bytes, 10, false);
+        }
+        for (auto const key : {"CanPlaceOn", "CanDestroy"}) {
+            auto n = extra.fixed<uint32_t>();
+            if (!n) continue;
+            if (n > extra.bytes.size() / 2) throw BadUpdate{};
+            field(9, key);
+            appendFixed(bytes, uint8_t{8});
+            appendFixed(bytes, n);
+            while (n--) appendNbtString(bytes, extra.take(extra.fixed<uint16_t>()));
+        }
+        if (name == "minecraft:shield" && extra.bytes.size() == 8) (void)extra.fixed<int64_t>();
+        if (!extra.bytes.empty()) throw BadUpdate{};
+    }
+    bytes.push_back('\0');
+    auto source = readPersistentTag(a, bytes);
+    if (!source) return {};
+    NativeStack stack(a, source);
+    if (auto const isNull = tryIsStackNull(stack.stack.bytes, a); !isNull || *isNull) return {};
+    auto tag = saveStack(stack.stack.bytes, a);
+    if (!tag) return {};
+    auto fp = fingerprintTag(tag, a);
+    if (!fp.isKnown()) return {};
+    return {std::move(tag), std::move(fp.bytes), fp.kind};
+}
+
+std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16_t id, std::string_view payload) {
+    constexpr uint16_t kPlayerHotbarId = 48, kInventoryContentId = 49, kInventorySlotId = 50;
+    if (id != kPlayerHotbarId && id != kInventoryContentId && id != kInventorySlotId) return std::nullopt;
+    auto& saved = nativeBaseline();
+    if (!saved.hud || !saved.player) return std::nullopt;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.presentationGuard != g || !c.presentation.observer.mirrorHud
+            || c.presentation.observer.followingRecorder)
+            return std::nullopt;
+    }
+    auto&       rt = runtime();
+    auto const& a  = rt.anchors();
+    if (!rt.isOnGameThread() || !observerBindingsReady(a)) return std::nullopt;
+    void* const player = localPlayer(c, a);
+    if (!player || mc::stripTag(player) != mc::stripTag(saved.player)) return std::nullopt;
+    auto& hud = *saved.hud;
+    if (hud.localId && actorRuntimeId(player) != hud.localId) return std::nullopt;
+
+    auto applyHotbarSlot = [&](int slot, SavedItemTag item) {
+        auto const      index     = static_cast<size_t>(slot);
+        auto&           slotState = hud.mirror.hotbar[index];
+        ItemFingerprint liveFp{};
+        if (!slotState.dirty) {
+            InventoryView local;
+            if (local.resolve(player, a))
+                liveFp = saveItemTag(local.get(local.container, slot), a).fingerprint();
+        }
+        auto targetFp             = item.fingerprint();
+        hud.savedHotbar[index]    = std::move(item);
+        hud.mirror.hotbarMirrored = true;
+        core::replay::recordDivertedBaseline(slotState, liveFp, std::move(targetFp));
+    };
+
+    auto markArmorDiverted = [&](int slot, ItemFingerprint baselineFp) {
+        auto&           slotState = hud.mirror.armor[slot];
+        ItemFingerprint liveFp{};
+        if (!slotState.dirty) {
+            if (auto const* livePtr = mc::readActorArmorSlotItem(player, slot, a))
+                liveFp = saveItemTag(livePtr, a).fingerprint();
+        }
+        core::replay::recordDivertedBaseline(slotState, liveFp, std::move(baselineFp));
+    };
+
+    auto captureArmorBaseline = [&](int targetSlot, McTagOwner&& tag, ItemFingerprint const& fp,
+                                    std::array<ItemFingerprint, core::replay::kArmorSlotCount>* outFps)
+        -> std::optional<ArmorTags> {
+        return captureLiveArmorBaseline(player, a, hud.mirror.armor, targetSlot, std::move(tag), fp, outFps);
+    };
+
+    auto appendWord = [](std::string& out, uint32_t value) {
+        do {
+            uint8_t byte = static_cast<uint8_t>(value & 0x7fu);
+            value >>= 7u;
+            if (value) byte |= 0x80u;
+            out.push_back(static_cast<char>(byte));
+        } while (value);
+    };
+
+    try {
+        world::internal::UpdateReader in{payload};
+        if (id == kPlayerHotbarId) {
+            auto const selected  = in.word();
+            auto const container = in.fixed<uint8_t>();
+            auto const shouldSel = in.fixed<uint8_t>();
+            auto const plan      = core::replay::evaluatePlayerHotbarDiversion(
+                container, shouldSel, static_cast<int64_t>(selected), in.bytes.empty()
+            );
+            if (plan.outcome == core::replay::HudDiversionOutcome::Failed) return false;
+            if (plan.outcome == core::replay::HudDiversionOutcome::FallThrough) return std::nullopt;
+            InventoryView local;
+            int const     liveSelected = local.resolve(player, a) ? local.selected : -1;
+            hud.mirror.selection.recordDivertedBaseline(liveSelected, plan.clampedSelected);
+            hud.mirror.hotbarMirrored = true;
+            return true;
+        }
+
+        bool const  cereal = usesCerealDescriptor(rt);
+        void* const level  = c.level.load();
+        if (id == kInventorySlotId) {
+            auto const layout = inventorySlotLayout(rt, cereal);
+            if (!layout) {
+                auto       peek = in;
+                auto const cid  = peek.word();
+                if (core::replay::isHudDivertedContainer(cid)) return false;
+                return std::nullopt;
+            }
+            auto const container = layout->first ? static_cast<uint32_t>(in.fixed<uint8_t>()) : in.word();
+            auto const slot      = in.word();
+            auto const kind      = core::replay::classifyInventorySlotDiversion(container, slot);
+            if (kind == core::replay::HudDiversionKind::None) return std::nullopt;
+            if (in.take(layout->second.size()) != layout->second) return false;
+            auto item = decodeDivertedDescriptor(c, g, rt, level, in, cereal, a);
+            if (!in.bytes.empty() || !item.isKnown() || !makeAirIfNull(item, a)) return false;
+            if (kind == core::replay::HudDiversionKind::Hotbar) {
+                applyHotbarSlot(static_cast<int>(slot), std::move(item));
+            } else if (kind == core::replay::HudDiversionKind::Armor) {
+                auto const armorSlot = static_cast<int>(slot);
+                auto       itemFp    = item.fingerprint();
+                if (!hud.baselineArmor) {
+                    std::array<ItemFingerprint, core::replay::kArmorSlotCount> capturedFps{};
+                    auto baseline = captureArmorBaseline(armorSlot, std::move(item.tag), itemFp, &capturedFps);
+                    if (!baseline) return false;
+                    for (int s = 0; s < core::replay::kArmorSlotCount; ++s) {
+                        if (s == armorSlot) {
+                            markArmorDiverted(s, std::move(capturedFps[s]));
+                        } else {
+                            hud.mirror.armor[s].baseline    = std::move(capturedFps[s]);
+                            hud.mirror.armor[s].hasBaseline = hud.mirror.armor[s].baseline.isKnown();
+                        }
+                    }
+                    hud.baselineArmor = std::move(*baseline);
+                } else {
+                    markArmorDiverted(armorSlot, std::move(itemFp));
+                    (*hud.baselineArmor)[slot] = std::move(item.tag);
+                }
+            } else {
+                auto itemFp = item.fingerprint();
+                hud.offhand = std::move(item.tag);
+                core::replay::recordDivertedBaseline(hud.mirror.offhand, {}, std::move(itemFp));
+            }
+            return true;
+        }
+
+        // InventoryContent (49): validate the entire batch before forwarding extra slots or mutating baseline.
+        auto const container = in.word();
+        if (!core::replay::isHudDivertedContainer(container)) return std::nullopt;
+        auto const count = in.word();
+        auto const split = core::replay::planInventoryContentDiversion(container, count);
+        if (split.outcome == core::replay::HudDiversionOutcome::FallThrough) return std::nullopt;
+        if (split.outcome == core::replay::HudDiversionOutcome::Failed) return false;
+        uint32_t const divertCount = split.divertedCount;
+        std::vector<SavedItemTag>                          divertedItems;
+        std::vector<std::pair<uint32_t, std::string_view>> forwardedSlots;
+        divertedItems.reserve(divertCount);
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            auto const slotStart = in.bytes;
+            auto       item      = decodeDivertedDescriptor(c, g, rt, level, in, cereal, a);
+            if (!item.isKnown()) return false;
+            if (slot < divertCount) {
+                if (!makeAirIfNull(item, a)) return false;
+                divertedItems.push_back(std::move(item));
+            } else {
+                forwardedSlots.emplace_back(slot, slotStart.substr(0, slotStart.size() - in.bytes.size()));
+            }
+        }
+        auto const trailer = inventoryContentTrailer(rt, cereal);
+        if (!trailer || in.bytes != *trailer) return false;
+        if (!forwardedSlots.empty()) {
+            auto const slotLayout = inventorySlotLayout(rt, cereal);
+            if (!slotLayout) return false;
+            std::vector<std::string> packets;
+            packets.reserve(forwardedSlots.size());
+            for (auto const& [slot, raw] : forwardedSlots) {
+                std::string pkt;
+                pkt.reserve(2 + slotLayout->second.size() + raw.size());
+                if (slotLayout->first) pkt.push_back(static_cast<char>(container));
+                else appendWord(pkt, container);
+                appendWord(pkt, slot);
+                pkt.append(slotLayout->second);
+                pkt.append(raw);
+                packets.push_back(std::move(pkt));
+            }
+            for (auto const& pkt : packets) {
+                if (!rt.injectPacketOnGameThread(kInventorySlotId, pkt)) return false;
+            }
+        }
+        if (split.kind == core::replay::HudDiversionKind::Hotbar) {
+            for (uint32_t slot = 0; slot < divertCount; ++slot)
+                applyHotbarSlot(static_cast<int>(slot), std::move(divertedItems[slot]));
+        } else if (split.kind == core::replay::HudDiversionKind::Armor) {
+            std::array<ItemFingerprint, core::replay::kArmorSlotCount> fps{
+                divertedItems[0].fingerprint(),
+                divertedItems[1].fingerprint(),
+                divertedItems[2].fingerprint(),
+                divertedItems[3].fingerprint(),
+            };
+            ArmorTags tags{
+                std::move(divertedItems[0].tag),
+                std::move(divertedItems[1].tag),
+                std::move(divertedItems[2].tag),
+                std::move(divertedItems[3].tag),
+            };
+            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot)
+                markArmorDiverted(slot, std::move(fps[slot]));
+            hud.baselineArmor = std::move(tags);
+        } else {
+            auto itemFp = divertedItems[0].fingerprint();
+            hud.offhand = std::move(divertedItems[0].tag);
+            core::replay::recordDivertedBaseline(hud.mirror.offhand, {}, std::move(itemFp));
+        }
+        return true;
+    } catch (world::internal::BadUpdate const&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool finite(Vec3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
@@ -2162,7 +2968,9 @@ void restorePresentationImpl(
         if (dimension.rebindGuard) {
             // Observer identity and fog are dimension-scoped; keep the other session baselines.
             if (dimension.discardPlayer) saved.clearPlayer();
+            saved.hotbars.clear();
             resetWorldEnvFrameCaches();
+            handSimUnpauseResetToken.fetch_add(1, std::memory_order_release);
             presentationHooks.overlayFollow.store({}, std::memory_order_release);
             presentationHooks.drivenHudGameType.store(-1, std::memory_order_release);
             {
@@ -2174,6 +2982,8 @@ void restorePresentationImpl(
                 return;
         }
     }
+    saved.hotbars.clear();
+    handSimUnpauseResetToken.fetch_add(1, std::memory_order_release);
     presentationHooks.reset();
     bool pending = false;
     if (sameSession && (saved.player || hasSavedWeatherFog(guard))) {
@@ -2746,6 +3556,8 @@ Status AndroidViewDriver::setInputAuthority(InputAuthorityState const& state) {
 Status AndroidViewDriver::clearParticles(WorldGuard g) {
     auto& c = mContext;
     return onGameThread(c, "clearParticles", g, [](Runtime& rt) -> Status {
+        handSimUnpauseResetToken.fetch_add(1, std::memory_order_release);
+        nativeBaseline().hotbars.clear();
         if (!rt.clearReplayParticlesOnGameThread())
             return unavailable("clearParticles", "Level renderer or particle clear unavailable");
         return okStatus();
@@ -2772,4 +3584,10 @@ AndroidGameRuntime::observerBaselineGameType(core::replay::ObserverOwnerIdentity
     auto const& saved = game::nativeBaseline();
     return saved.modeLease.logicalBaseline(current);
 }
+
+namespace detail {
+std::optional<bool> divertRecordedHudPacket(game::Context& c, game::WorldGuard g, uint16_t id, std::string_view payload) {
+    return game::divertRecordedHudPacketImpl(c, g, id, payload);
+}
+} // namespace detail
 } // namespace playback::platform::android

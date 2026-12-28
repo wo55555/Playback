@@ -182,6 +182,8 @@ private:
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;
     std::optional<keyframe::CameraRenderState> mPausedAppliedTickPose;
     bool                       mPausedFromPreviewLock{false};
+    bool                       mPausedPreviewReleasedToFree{false};
+    uint64_t                   mPausedReleasedTimelineGen{0};
     uint64_t                   mPausedAppliedSeekCount{0};
     bool                       mPreviewParkPending{false};
     bool                       mParkPosArrived{false};

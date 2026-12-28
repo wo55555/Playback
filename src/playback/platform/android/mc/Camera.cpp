@@ -46,7 +46,7 @@ void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
         orientation = ctx->sample->state;
     else orientation = mc::readCameraOverride(rt);
     float const degrees = presentationHooks.roll.load();
-    if (!orientation && (!degrees || !std::isfinite(degrees))) return;
+    if (!orientation && !core::camera::hasSignificantRoll(degrees)) return;
     auto const& a      = rt.anchors();
     auto        top    = reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.matrixStackGetTopVa));
     auto*       matrix = static_cast<float*>(top(camera));
