@@ -1,12 +1,10 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
-#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -93,7 +91,6 @@ Status AndroidClientPacketDriver::uninstallEvents() {
         if (fence->active) return failure(ErrorCode::Busy, "uninstallEvents", "Callbacks in flight");
         old.swap(c.events);
         c.seekPending.reset();
-        c.returnToStartScreenDeadline.reset();
         pending.swap(c.tasks);
         observerCancel.swap(c.observerCancel);
         observer = std::move(c.observerDone);
@@ -258,66 +255,15 @@ SessionState AndroidClientSessionDriver::sessionState() {
     state.clientAvailable        = dimension.clientAvailable;
     state.readyToRender          = dimension.readyToRender;
     bool const hasWorldIdentity  = state.guard.sessionId && world.worldSessionId == state.guard.sessionId;
-    constexpr auto                                              kPopCooldown = std::chrono::milliseconds(500);
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartPop;
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartDeadline;
-    bool                                                        checkReturnToStart = false;
-    {
-        std::string_view const activeLevelId =
-            hasWorldIdentity ? std::string_view(world.levelId) : std::string_view{};
-        std::lock_guard lock(ctx.mutex);
-        if (auto& deadline = ctx.returnToStartScreenDeadline; deadline) {
-            if (lastReturnToStartDeadline != deadline) {
-                lastReturnToStartDeadline = deadline;
-                lastReturnToStartPop.reset();
-            }
-            auto const now = std::chrono::steady_clock::now();
-            bool const arrivedStart =
-                !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
-            bool const isNormalWorld =
-                state.inWorld && !activeLevelId.empty() && !core::replay::isReplayWorldId(activeLevelId);
-            bool const isPlayOrOreUi = game::isReturnToStartPoppableScreen(state.screenName);
-            bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
-            if (arrivedStart || now >= *deadline || isNormalWorld) {
-                deadline.reset();
-                lastReturnToStartPop.reset();
-                lastReturnToStartDeadline.reset();
-            } else if (rt.isOnGameThread() && !state.inWorld && state.leaveDone && !state.loadingScreenVisible
-                       && isPlayOrOreUi && popReady) {
-                checkReturnToStart = true;
-            }
-        } else if (lastReturnToStartPop || lastReturnToStartDeadline) {
-            lastReturnToStartPop.reset();
-            lastReturnToStartDeadline.reset();
-        }
-    }
-    if (checkReturnToStart) {
-        bool const popped = rt.popTopScreenIfExpected(state.screenName);
-        auto refreshedScreen = rt.currentTopScreen();
-        if (refreshedScreen != state.screenName) {
-            state.screenName = std::move(refreshedScreen);
-            state.screenOpen = !state.screenName.empty() && state.screenName != "hud_screen";
-        }
-        bool const arrivedStart =
-            !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
-        std::lock_guard lock(ctx.mutex);
-        if (arrivedStart) {
-            ctx.returnToStartScreenDeadline.reset();
-            lastReturnToStartPop.reset();
-            lastReturnToStartDeadline.reset();
-        } else if (popped) {
-            lastReturnToStartPop = std::chrono::steady_clock::now();
-        }
-    }
-    state.screenModelReady = !rt.isStopping() && rt.capabilityFlags().hasScreenModel;
-    state.onStartMenu      = state.screenName == "start_screen";
+    state.screenModelReady       = !rt.isStopping() && rt.capabilityFlags().hasScreenModel;
+    state.onStartMenu            = state.screenName == "start_screen";
     // Android has no isOnSceneStack anchor. Only infer a covered start menu for the
     // same post-leave Play/Ore UI screens that the return path can safely pop.
     state.startMenuOnStack = state.onStartMenu
                           || (!state.inWorld && state.leaveDone && !state.loadingScreenVisible
                               && game::isReturnToStartPoppableScreen(state.screenName));
     // Unknown must not look like an idle queue to evaluatePendingReload. Only the
-    // game thread can dereference the live scene stack, including after a pop above.
+    // game thread can dereference the live scene stack.
     state.scheduledPopCount = -1;
     if (rt.isOnGameThread() && rt.hasScreenPreviewHooks()) {
         namespace detail = platform::android::detail;

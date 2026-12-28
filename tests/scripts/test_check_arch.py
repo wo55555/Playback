@@ -340,6 +340,45 @@ class ParityContractChecks(unittest.TestCase):
                 self.assertIn(rel, errors[0])
                 self.assertIn(diagnostic, errors[0])
 
+    def test_batch1_driver_purity(self):
+        android = 'src/playback/platform/android'
+        windows = 'src/playback/platform/windows'
+        persistent = f'{windows}/drivers/WorldPersistentDriver.cpp'
+        files = {
+            f'{android}/mc/Chunks.cpp': 'planBlockNbtVersion(inputs);',
+            persistent: ('auto& block = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos); '
+                         'planBlockNbtVersion(block.mSerializationId);'),
+        }
+        for base in (android, windows):
+            files[f'{base}/mc/Context.h'] = 'struct Context {};'
+            files[f'{base}/drivers/ClientDriver.cpp'] = (
+                'bool Driver::popTopScreenIfExpected() { return rt.popTopScreenIfExpected(top); } '
+                'SessionState Driver::sessionState() { return {}; }'
+            )
+            files[f'{base}/drivers/WorldSessionDriver.cpp'] = 'core::replay::isValidReplayLaunchTarget(target);'
+            files[f'{base}/drivers/ViewDriver.cpp'] = 'validateCameraPitch(pitch);'
+        files[f'{windows}/drivers/ViewDriver.cpp'] += 'overlayOwnsPointerDown(input);'
+        _write_files(self.root, files)
+        self.assertEqual(check_arch.check_batch1_driver_purity(self.root), [])
+
+        for rel, code, diagnostic in (
+            (f'{windows}/drivers/WorldSessionDriver.cpp', '// isValidReplayLaunchTarget(target);',
+             'isValidReplayLaunchTarget'),
+            (f'{android}/drivers/ClientDriver.cpp', 'void sessionState() { if (ready) { rt.popTopScreenIfExpected(top); } }',
+             'popTopScreenIfExpected'),
+            (f'{windows}/mc/Context.h', 'Time replayReturnToStartDeadline;', 'replayReturnToStartDeadline'),
+            (f'{windows}/drivers/ClientDriver.cpp', 'void refresh(Context& c) { static Time lastReturnToStartPop; }',
+             'lastReturnToStartPop'),
+            (persistent, 'planBlockNbtVersion(source.getBlock(pos).mSerializationId);', 'target block layer'),
+        ):
+            with self.subTest(rel=rel):
+                _write_files(self.root, {rel: code})
+                errors = check_arch.check_batch1_driver_purity(self.root)
+                _write_files(self.root, {rel: files[rel]})
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(rel, errors[0])
+                self.assertIn(diagnostic, errors[0])
+
     def test_required_behaviors_tokens(self):
         shared = 'src/playback/game/Shared.h'
         unit = 'tests/unit/test_behavior.cpp'

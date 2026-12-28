@@ -97,6 +97,25 @@ struct WorldSyncTest : ::testing::Test {
         ASSERT_TRUE(sync.tickWorldLifecycle(0.25f).justEnteredReplayWorld);
     }
 
+    void joinAndLeaveToIdle() {
+        join();
+        sync.leaveReplayWorld();
+        ASSERT_EQ(sync.phase(), Phase::Leaving);
+        for (int i = 0; i < 5 && sync.phase() != Phase::Idle; ++i) sync.tickWorldLifecycle(0.25f);
+        ASSERT_EQ(sync.phase(), Phase::Idle);
+        session = game::client::sessionState(ctx);
+    }
+
+    void showPlayScreen() {
+        session.screenName       = "play_screen";
+        session.screenOpen       = true;
+        session.startMenuOnStack = true;
+        session.onStartMenu      = false;
+        fake::setSessionState(ctx, session);
+    }
+
+    auto popAttempts() { return std::ranges::count(fake::traceSnapshot(ctx), "popTopScreenIfExpected"); }
+
     void arrive(bool waitingForAck) {
         session.guard.dimensionId = 1;
         fake::setSessionState(ctx, session);
@@ -552,6 +571,101 @@ TEST_F(WorldSyncTest, LaunchCancelTimeoutCancelsMatchingRequestAndRearmsOrphanSw
     sync.tickWorldLifecycle(0.05f);
     EXPECT_EQ(fake::replayState(ctx).deletedLevels, (std::vector<std::string>{id, id}));
     EXPECT_EQ(fake::replayState(ctx).cancelledLaunchIds.size(), 1u);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycleFailedLeaveDoesNotArm) {
+    auto const outside = session;
+    join();
+    fake::failNextCall(ctx, "leaveReplayWorld");
+    sync.leaveReplayWorld();
+    ASSERT_TRUE(game::client::sessionState(ctx).inWorld);
+
+    // The user leaves independently after the native request failed.
+    session = outside;
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 0);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycle) {
+    joinAndLeaveToIdle();
+    showPlayScreen();
+    fake::failNextCall(ctx, "popTopScreenIfExpected");
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 1);
+    EXPECT_EQ(game::client::sessionState(ctx).screenName, "play_screen");
+
+    at(1);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 2);
+    EXPECT_TRUE(game::client::sessionState(ctx).screenName.empty());
+
+    session.screenName  = "start_screen";
+    session.onStartMenu = true;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    at(501);
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 2);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycleTimeoutDisarms) {
+    joinAndLeaveToIdle();
+    showPlayScreen();
+    at(15000);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 0);
+
+    // Rewind the test clock to distinguish a cleared timer from one still reporting timeout.
+    at(14999);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 0);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycleResetDisarms) {
+    joinAndLeaveToIdle();
+    sync.reset();
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 0);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycleSharesPopCooldownAndAttemptWithReload) {
+    joinAndLeaveToIdle();
+    ASSERT_TRUE(sync.schedulePendingReload("archive", 42));
+    showPlayScreen();
+    fake::failNextCall(ctx, "popTopScreenIfExpected");
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 1);
+    EXPECT_FALSE(sync.takePendingReload());
+    EXPECT_EQ(popAttempts(), 1);
+
+    at(1);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 2);
+    showPlayScreen();
+    at(500);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_FALSE(sync.takePendingReload());
+    EXPECT_EQ(popAttempts(), 2);
+
+    // Let reload see the next screen first, then check the cooldown in the other direction.
+    at(501);
+    session.startMenuOnStack = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    showPlayScreen();
+    EXPECT_FALSE(sync.takePendingReload());
+    ASSERT_EQ(popAttempts(), 3);
+    showPlayScreen();
+    at(1000);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 3);
+    at(1001);
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 4);
+    EXPECT_TRUE(sync.hasPendingReload());
 }
 
 TEST_F(WorldSyncTest, PendingReloadRequiresActualStartMenuReadyModelAndNoScheduledPops) {

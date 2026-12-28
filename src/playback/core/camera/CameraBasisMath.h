@@ -40,6 +40,13 @@ struct CameraBasis {
     return std::isfinite(fov) && fov > 1.0f && fov < 179.0f;
 }
 
+[[nodiscard]] inline std::optional<float> validateCameraPitch(float pitchDegrees) noexcept {
+    if (!std::isfinite(pitchDegrees)) {
+        return std::nullopt;
+    }
+    return std::clamp(pitchDegrees, -90.0f, 90.0f);
+}
+
 [[nodiscard]] inline float sanitizeCameraPitch(float pitch, float fallback = 0.0f) noexcept {
     float const safe = std::isfinite(pitch) ? pitch : (std::isfinite(fallback) ? fallback : 0.0f);
     return std::clamp(safe, kMinCameraPitchDegrees, kMaxCameraPitchDegrees);

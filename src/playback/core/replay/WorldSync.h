@@ -71,7 +71,7 @@ public:
     [[nodiscard]] bool hasPendingReload() const noexcept;
     [[nodiscard]] bool
     schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error = nullptr);
-    // Hosts with menu stack access supply the actual menu gates and handle PopToStartMenu.
+    // WorldSync handles named screens. Hosts supplying menu gates handle any remaining PopToStartMenu action.
     [[nodiscard]] std::optional<PendingReload>
     takePendingReload(std::optional<PendingReloadInputs> menu = std::nullopt, PendingReloadAction* action = nullptr);
 
@@ -95,6 +95,9 @@ private:
     [[nodiscard]] bool      matchesLaunch(game::SessionState const& session) const;
     [[nodiscard]] bool      matchesActive(game::SessionState const& session) const;
     [[nodiscard]] bool      dispatchLaunch(std::string* error);
+    [[nodiscard]] game::Status requestLeaveReplayWorld(game::WorldGuard guard);
+    ReturnToStartAction     tickReturnToStart(game::SessionState const& session, TimePoint now);
+    void                    popToStartMenu(game::SessionState const& session, TimePoint now);
     void                    failLaunch(std::string reason, TickOutcome& outcome);
     void                    startCleanup(game::SessionState const& session);
     void                    finishCleanup(bool deferred, TickOutcome& outcome);
@@ -143,6 +146,8 @@ private:
     std::optional<PendingReload> mReload;
     std::optional<TimePoint>     mCleanupFinishedAt;
     std::optional<TimePoint>     mLastPopAt;
+    std::optional<TimePoint>     mReturnToStartStartedAt{};
+    bool                         mPopAttemptedThisTick{};
 
     ReplayDimensionTransitionTracker mTracker;
     std::atomic<bool>                mDimensionFailed{};

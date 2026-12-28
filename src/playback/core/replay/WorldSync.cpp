@@ -46,6 +46,16 @@ bool outsideWorld(game::SessionState const& session) { return !session.inWorld &
 
 bool canDelete(game::SessionState const& session) { return outsideWorld(session) && session.leaveDone; }
 
+PendingReloadInputs menuInputs(game::SessionState const& session) {
+    return {
+        .showingBlockingScreen = session.loadingScreenVisible,
+        .onStartMenu           = session.onStartMenu,
+        .startMenuOnStack      = session.startMenuOnStack,
+        .scheduledPopCount     = session.scheduledPopCount,
+        .screenModelReady      = session.screenModelReady,
+    };
+}
+
 bool reject(std::string* error, std::string_view reason) {
     if (error) *error = reason;
     return false;
@@ -454,6 +464,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     };
     auto checked = mConfig.buildReplayWorldSpec(launch, error);
     if (!checked) return false;
+    mReturnToStartStartedAt.reset();
     if (hasJoinedReplayWorld()) {
         mDeleteId = std::move(mLaunch.levelId);
         clearLaunchConfig();
@@ -479,11 +490,13 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     setPhase(Phase::Launching);
     resetDimensionTracking();
     if (!mLeavingExisting) return dispatchLaunch(error);
-    if (session.inWorld) report(mHost.worldSession().leaveReplayWorld(session.guard));
+    if (session.inWorld) report(requestLeaveReplayWorld(session.guard));
     return true;
 }
 
 bool WorldSync::dispatchLaunch(std::string* error) {
+    // Replacing a joined replay may have armed a return while leaving the old world.
+    mReturnToStartStartedAt.reset();
     mLeavingExisting = false;
     mElapsed         = 0.0f;
     mSettled         = 0.0f;
@@ -564,6 +577,39 @@ void WorldSync::startCleanup(game::SessionState const& session) {
     }
 }
 
+game::Status WorldSync::requestLeaveReplayWorld(game::WorldGuard guard) {
+    auto status = mHost.worldSession().leaveReplayWorld(guard);
+    if (game::isOk(status) && !mReturnToStartStartedAt) mReturnToStartStartedAt = now();
+    return status;
+}
+
+void WorldSync::popToStartMenu(game::SessionState const& session, TimePoint time) {
+    mPopAttemptedThisTick = true;
+    std::string_view const expected[]{session.screenName};
+    if (mHost.clientSession().popTopScreenIfExpected(expected)) mLastPopAt = time;
+}
+
+ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& session, TimePoint time) {
+    using namespace std::chrono;
+    if (!mReturnToStartStartedAt) return ReturnToStartAction::Wait;
+    ReturnToStartInputs inputs{
+        .menu                 = menuInputs(session),
+        .armed                = true,
+        .outsideWorld         = outsideWorld(session),
+        .leaveDone            = session.leaveDone,
+        .loadingScreenVisible = session.loadingScreenVisible,
+        .inNonReplayWorld     = session.inServer
+                            || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId)),
+        .canPopToStartMenu    = session.startMenuOnStack && game::isReturnToStartPoppableScreen(session.screenName),
+        .elapsedMs            = duration_cast<milliseconds>(time - *mReturnToStartStartedAt).count(),
+    };
+    if (mLastPopAt) inputs.sinceLastPopMs = duration_cast<milliseconds>(time - *mLastPopAt).count();
+    auto const action = evaluateReturnToStart(inputs);
+    if (action == ReturnToStartAction::Finish) mReturnToStartStartedAt.reset();
+    if (action == ReturnToStartAction::PopToStartMenu) popToStartMenu(session, time);
+    return action;
+}
+
 void WorldSync::leaveReplayWorld() {
     if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) return;
     auto const session   = mHost.clientSession().sessionState();
@@ -573,7 +619,7 @@ void WorldSync::leaveReplayWorld() {
     if (leave || (launching && mAwaitLaunch)) {
         setPhase(Phase::Leaving);
         if (leave) {
-            auto status  = mHost.worldSession().leaveReplayWorld(session.guard);
+            auto status  = requestLeaveReplayWorld(session.guard);
             mAwaitLaunch = false;
             report(status);
         }
@@ -623,10 +669,13 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
 WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
     TickOutcome outcome;
     float const dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, kMaxTickDtSec) : 0.0f;
+    mPopAttemptedThisTick = false;
+    // The native menu can settle after cleanup has already reached Idle.
+    if (mReturnToStartStartedAt) tickReturnToStart(mHost.clientSession().sessionState(), now());
     // Native entry can race cancellation even after cleanup has returned to Idle.
     auto leaveLateArrival = [this](game::SessionState const& late) {
         if (!late.inWorld || late.inServer || !late.guard.sessionId || late.levelId != mCancelledLevelId) return;
-        auto const status = mHost.worldSession().leaveReplayWorld(late.guard);
+        auto const status = requestLeaveReplayWorld(late.guard);
         if (game::isOk(status)) mCancelledLevelId.clear();
         else report(status);
         requestOrphanSweep();
@@ -731,7 +780,7 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         auto const timeout = mShutdownRequested ? kShutdownLaunchCancelTimeoutSec : kAwaitLaunchCancelTimeoutSec;
         if (mAwaitLaunch) {
             if (matchesLaunch(session)) {
-                auto status  = mHost.worldSession().leaveReplayWorld(session.guard);
+                auto status  = requestLeaveReplayWorld(session.guard);
                 mAwaitLaunch = false;
                 report(status);
             } else if (mElapsed >= timeout) {
@@ -750,7 +799,7 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
             if (canDelete(session)) startCleanup(session);
             else if (mElapsed >= kLeaveHardTimeoutSec) finishCleanup(true, outcome);
             else if (mElapsed >= kLeaveTimeoutSec && previousElapsed < kLeaveTimeoutSec && matchesLaunch(session))
-                report(mHost.worldSession().leaveReplayWorld(session.guard));
+                report(requestLeaveReplayWorld(session.guard));
         }
 
 
@@ -791,7 +840,6 @@ bool WorldSync::hasPendingReload() const noexcept { return mReload.has_value(); 
 bool WorldSync::schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error) {
     if (filePath.empty()) return reject(error, "Cannot schedule pending reload: replay file path is empty");
     mReload = PendingReload{filePath, std::max(0, restoreTick)};
-    mLastPopAt.reset();
     mCleanupFinishedAt.reset();
     if (phase() == Phase::Idle) mCleanupFinishedAt = now();
     if (error) error->clear();
@@ -806,19 +854,25 @@ WorldSync::takePendingReload(std::optional<PendingReloadInputs> menu, PendingRel
     auto const time = now();
     if (!mCleanupFinishedAt) mCleanupFinishedAt = time;
     auto const session = mHost.clientSession().sessionState();
-    auto inputs = menu.value_or(PendingReloadInputs{
-        .onStartMenu       = session.onStartMenu,
-        .startMenuOnStack  = session.startMenuOnStack,
-        .scheduledPopCount = session.scheduledPopCount,
-        .screenModelReady  = session.screenModelReady,
-    });
+    auto inputs = menu.value_or(menuInputs(session));
     inputs.showingBlockingScreen = inputs.showingBlockingScreen || session.loadingScreenVisible || !canDelete(session);
-    inputs.popRateLimited =
-        inputs.popRateLimited || (mLastPopAt && time - *mLastPopAt < milliseconds(kPendingReloadPopCooldownMs));
+    inputs.popRateLimited = inputs.popRateLimited || mPopAttemptedThisTick
+                         || (mLastPopAt && time - *mLastPopAt < milliseconds(kPendingReloadPopCooldownMs));
     inputs.elapsedMs    = duration_cast<milliseconds>(time - *mCleanupFinishedAt).count();
     auto const decision = evaluatePendingReload(inputs);
+    if (decision == PendingReloadAction::PopToStartMenu) {
+        if (session.scheduledPopCount != 0 || session.onStartMenu) return std::nullopt;
+        if (game::isReturnToStartPoppableScreen(session.screenName)) {
+            // Consume the request here so only a successful native pop starts the shared cooldown.
+            popToStartMenu(session, time);
+        } else if (menu && action && session.screenName.empty()) {
+            // A host with its own stack gates can still handle an unnamed screen.
+            mPopAttemptedThisTick = true;
+            *action = decision;
+        }
+        return std::nullopt;
+    }
     if (action) *action = decision;
-    if (decision == PendingReloadAction::PopToStartMenu) mLastPopAt = time;
     if (decision == PendingReloadAction::StartReplay) return std::exchange(mReload, std::nullopt);
     if (decision == PendingReloadAction::AbortTimeout) {
         log::error(mHost.context(), "Pending replay reload timed out");
@@ -994,6 +1048,8 @@ void WorldSync::reset() {
     mReload.reset();
     mCleanupFinishedAt.reset();
     mLastPopAt.reset();
+    mReturnToStartStartedAt.reset();
+    mPopAttemptedThisTick = false;
     setPhase(Phase::Idle);
     resetDimensionTracking();
     releasePacks();

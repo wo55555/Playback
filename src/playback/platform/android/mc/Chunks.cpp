@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/platform/android/abi/Structs.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
@@ -419,23 +420,30 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
         std::string_view nbtView = entry.blockNbt;
         std::string      patchedNbt;
         auto const       versionScan = scanCompoundVersion(nbtView);
-        if (!versionScan.valid || (versionScan.hasVersionKey && !versionScan.intVersion)) {
+        using core::format::BlockNbtVersionAction;
+        // Reject malformed NBT before native reads. Only a missing key needs runtime versions.
+        auto versionPlan = core::format::planBlockNbtVersion(
+            versionScan.valid, versionScan.hasVersionKey, versionScan.intVersion, std::nullopt, std::nullopt
+        );
+        if (versionPlan.action == BlockNbtVersionAction::Fail) {
             ++nbtDecodeFailed;
             return ApplyBlockStatus::Failed;
         }
         BlockPos const pos{entry.x, entry.y, entry.z};
         auto const* existing = (entry.layer == 0 ? getBlock : getExtraBlock)(source, &pos);
         if (!isSanePtr(existing)) return ApplyBlockStatus::Deferred;
-        if (!versionScan.hasVersionKey) {
+        if (versionPlan.action == BlockNbtVersionAction::Defer) {
             if (!isPacketCodecReady() || !mcDeleteFn()) return ApplyBlockStatus::Deferred;
-            auto version = readBlockVersion(*this, a, existing);
-            if (!version && !versionLookedUp) {
+            auto const existingVersion = readBlockVersion(*this, a, existing);
+            if (!existingVersion && !versionLookedUp) {
                 versionLookedUp     = true;
                 runtimeBlockVersion = readPaletteBlockVersion(*this, mClientInstance.load(), a);
             }
-            if (!version) version = runtimeBlockVersion;
-            if (!version) return ApplyBlockStatus::Deferred;
-            patchedNbt = patchCompoundVersion(nbtView, versionScan, *version);
+            versionPlan = core::format::planBlockNbtVersion(
+                versionScan.valid, versionScan.hasVersionKey, versionScan.intVersion, existingVersion, runtimeBlockVersion
+            );
+            if (versionPlan.action != BlockNbtVersionAction::Patch) return ApplyBlockStatus::Deferred;
+            patchedNbt = patchCompoundVersion(nbtView, versionScan, versionPlan.targetVersion);
             if (patchedNbt.empty()) return ApplyBlockStatus::Failed;
             nbtView = patchedNbt;
         }

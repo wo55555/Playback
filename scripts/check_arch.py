@@ -2726,6 +2726,57 @@ def check_observer_readback_isolation(repo_root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_batch1_driver_purity(repo_root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    label = '[batch1-driver-purity]'
+
+    def read(rel: str, *required_calls: str) -> str:
+        try:
+            code = _contract_code((repo_root / rel).read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            errors.append(f'{label} {rel}: {exc}')
+            return ''
+        for name in required_calls:
+            if not re.search(rf'\b{name}\s*\(', code):
+                errors.append(f'{label} {rel}: missing call to {name}')
+        return code
+
+    for platform in ('android', 'windows'):
+        base = f'src/playback/platform/{platform}'
+        context = f'{base}/mc/Context.h'
+        deadline = re.search(r'\b(?:replayReturnToStartDeadline|returnToStartScreenDeadline)\b', read(context))
+        if deadline:
+            errors.append(f'{label} {context}: remove {deadline[0]}')
+
+        # The explicit pop operation may delegate to the runtime; session reads must never pop.
+        client = f'{base}/drivers/ClientDriver.cpp'
+        code = read(client)
+        methods = ('sessionState', 'refresh') if platform == 'windows' else ('sessionState',)
+        for method in methods:
+            _, body = _render_body(code, rf'{method}\s*\([^;{{}}]*\)[\w\s]*')
+            if re.search(r'\bpopTopScreenIfExpected\s*\(', body):
+                errors.append(f'{label} {client}: {method} must not call popTopScreenIfExpected')
+            timer = re.search(r'\b\w*returnToStart\w*(?:Deadline|Timer|Cooldown|Pop(?:Time|At)?)\b', body, re.I)
+            if timer:
+                errors.append(f'{label} {client}: {method} must not keep a local pop timer ({timer[0]})')
+
+        read(f'{base}/drivers/WorldSessionDriver.cpp', 'isValidReplayLaunchTarget')
+        view_calls = ('validateCameraPitch', 'overlayOwnsPointerDown') if platform == 'windows' else ('validateCameraPitch',)
+        read(f'{base}/drivers/ViewDriver.cpp', *view_calls)
+        if platform == 'android':
+            read(f'{base}/mc/Chunks.cpp', 'planBlockNbtVersion')
+            continue
+
+        persistent = f'{base}/drivers/WorldPersistentDriver.cpp'
+        code = read(persistent, 'planBlockNbtVersion')
+        for statement in code.split(';'):
+            if (re.search(r'\bgetBlock\s*\(\s*\w+\s*\)\s*\.\s*mSerializationId\b', statement)
+                    and not re.search(r'\bgetExtraBlock\s*\(', statement)):
+                errors.append(f'{label} {persistent}: recover NBT version from the target block layer')
+                break
+    return errors
+
+
 def main() -> int:
     groups, errors = _load_source_manifest()
     errors.extend(check_source_manifest_and_build_parity(groups))
@@ -2738,6 +2789,7 @@ def main() -> int:
     errors.extend(check_android_anchor_predicate_closure())
     errors.extend(check_pose_write_discipline())
     errors.extend(check_observer_readback_isolation(ROOT))
+    errors.extend(check_batch1_driver_purity(ROOT))
     errors.extend(check_render_clock_discipline())
     errors.extend(check_replay_session_contract())
     check_no_game_defs_in_mc(errors)

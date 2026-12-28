@@ -1,11 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace playback::core::replay {
 
-inline constexpr int64_t kPendingReloadPopCooldownMs = 200;
+inline constexpr int64_t kPendingReloadPopCooldownMs = 500;
 inline constexpr int64_t kPendingReloadTimeoutMs     = 10000;
+inline constexpr int64_t kReturnToStartPopCooldownMs = kPendingReloadPopCooldownMs;
+inline constexpr int64_t kReturnToStartTimeoutMs     = 15000;
 
 enum class PendingReloadAction { Wait, PopToStartMenu, StartReplay, AbortTimeout };
 
@@ -35,6 +38,33 @@ struct PendingReloadInputs {
         return PendingReloadAction::PopToStartMenu;
     }
     return PendingReloadAction::Wait;
+}
+
+enum class ReturnToStartAction : std::uint8_t { Wait, PopToStartMenu, Finish };
+
+struct ReturnToStartInputs {
+    PendingReloadInputs         menu{};
+    bool                        armed{};
+    bool                        outsideWorld{};
+    bool                        leaveDone{};
+    bool                        loadingScreenVisible{};
+    bool                        inNonReplayWorld{};
+    bool                        canPopToStartMenu{};
+    std::int64_t                elapsedMs{};
+    std::optional<std::int64_t> sinceLastPopMs{};
+};
+
+[[nodiscard]] constexpr ReturnToStartAction evaluateReturnToStart(ReturnToStartInputs const& in) noexcept {
+    if (!in.armed) return ReturnToStartAction::Wait;
+    if (in.inNonReplayWorld || (in.outsideWorld && in.menu.onStartMenu) || in.elapsedMs >= kReturnToStartTimeoutMs) {
+        return ReturnToStartAction::Finish;
+    }
+    if (in.outsideWorld && in.leaveDone && !in.loadingScreenVisible && !in.menu.onStartMenu && in.canPopToStartMenu
+        && in.menu.scheduledPopCount == 0
+        && (!in.sinceLastPopMs.has_value() || *in.sinceLastPopMs >= kReturnToStartPopCooldownMs)) {
+        return ReturnToStartAction::PopToStartMenu;
+    }
+    return ReturnToStartAction::Wait;
 }
 
 } // namespace playback::core::replay

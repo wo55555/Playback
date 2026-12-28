@@ -1,3 +1,4 @@
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
 
 namespace playback::platform::android::mc {
@@ -386,12 +387,7 @@ Status AndroidWorldSessionDriver::clearReplayLaunchConfig() {
 Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& request) {
     auto& c = mContext;
     return onGameThread(c, "launchReplayWorld", {}, [&](Runtime& rt) -> Status {
-        {
-            std::lock_guard lock(c.mutex);
-            c.returnToStartScreenDeadline.reset();
-        }
-        if (!core::replay::isReplayWorldId(request.levelId) || request.initialDimensionId < 0
-            || request.initialDimensionId > 2)
+        if (!core::replay::isValidReplayLaunchTarget(request.levelId, request.initialDimensionId))
             return invalid("launchReplayWorld");
         // Launch precedes the live Level; only the native bindings can be checked here.
         if (!rt.canLaunchReplayWorld() || (request.usePersistentChunks && !mc::persistentChunksBound(rt)))
@@ -458,10 +454,6 @@ Status AndroidWorldSessionDriver::leaveReplayWorld(WorldGuard g) {
             c.progress->dimension = {};
         }
         restorePresentation(c);
-        {
-            std::lock_guard lock(c.mutex);
-            c.returnToStartScreenDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        }
         rt.requestLeaveGameAsync();
         return okStatus();
     });

@@ -10,13 +10,13 @@
 #include "mc/world/level/storage/GameRules.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/storage/ILevelListCache.h"
 #include "mc/world/level/storage/LevelData.h"
 #include <algorithm>
-#include <chrono>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -358,15 +358,13 @@ Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
 }
 Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     if (!c.onOwner()) return wrongThread(__func__);
-    c.replayReturnToStartDeadline.reset();
+    if (!core::replay::isValidReplayLaunchTarget(r.levelId, r.initialDimensionId)) return invalid(__func__);
     auto ci    = clientInstance();
     auto model = c.screenModel.lock();
     if (!ci || !model) return unavailable(__func__);
     if (ci->isWorldActive() || ci->hasLevel() || !ci->isLeaveGameDone()
         || ci->getMinecraftGame_DEPRECATED().getServerInstance())
         return busy(__func__);
-    auto id = r.levelId.empty() ? core::replay::createReplayWorldId() : r.levelId;
-    if (!core::replay::isReplayWorldId(id)) return invalid(__func__);
     LevelSettings settings;
     settings.mGameType                                = GameType::Spectator;
     settings.mForceGameType                           = false;
@@ -384,8 +382,8 @@ Status launchReplayWorld(Context& c, LaunchWorldRequest const& r) try {
     settings.mSeed->mValue                            = static_cast<uint64_t>(r.seed);
     settings.mDaylightCycle                           = DaylightCycle::LockTime;
     compat::lockReplayWorldGameRules(*settings.mGameRules);
-    c.launch = {NativeProgress::Pending, id, {}};
-    model->startLocalServerAsync(id, r.worldName.empty() ? "Playback Replay" : r.worldName, settings);
+    c.launch = {NativeProgress::Pending, r.levelId, {}};
+    model->startLocalServerAsync(r.levelId, r.worldName.empty() ? "Playback Replay" : r.worldName, settings);
     return okStatus();
 } catch (...) {
     c.launch.progress = NativeProgress::Failed;
@@ -413,7 +411,6 @@ Status leaveReplayWorld(Context& c, WorldGuard g, std::string& cancelledLevelId)
     auto id = local()->getLevel().getLevelId();
     if ((id != c.launch.levelId && id != cancelledLevelId) || !core::replay::isReplayWorldId(id)) return invalid(__func__);
     restorePresentation(c);
-    c.replayReturnToStartDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     clientInstance()->requestLeaveGameAsync();
     if (id == cancelledLevelId) cancelledLevelId.clear();
     return okStatus();

@@ -35,6 +35,29 @@ struct PersistentChunkColumn {
     bool operator==(PersistentChunkColumn const&) const = default;
 };
 
+enum class BlockNbtVersionAction : std::uint8_t { Keep, Patch, Defer, Fail };
+
+struct BlockNbtVersionPlan {
+    BlockNbtVersionAction action{BlockNbtVersionAction::Fail};
+    std::int32_t          targetVersion{};
+};
+
+[[nodiscard]] constexpr BlockNbtVersionPlan planBlockNbtVersion(
+    bool                        validCompound,
+    bool                        hasVersionKey,
+    std::optional<std::int32_t> encodedVersion,
+    std::optional<std::int32_t> existingVersion,
+    std::optional<std::int32_t> paletteVersion
+) noexcept {
+    if (!validCompound || (hasVersionKey && !encodedVersion)) {
+        return {BlockNbtVersionAction::Fail, 0};
+    }
+    if (hasVersionKey) return {BlockNbtVersionAction::Keep, *encodedVersion};
+    if (existingVersion) return {BlockNbtVersionAction::Patch, *existingVersion};
+    if (paletteVersion) return {BlockNbtVersionAction::Patch, *paletteVersion};
+    return {BlockNbtVersionAction::Defer, 0};
+}
+
 struct PersistentBlockUpdateEntry {
     int32_t     x{0};
     int32_t     y{0};

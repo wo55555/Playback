@@ -110,7 +110,6 @@ struct Context {
     inline static thread_local void const*                                  syntheticPacket{};
     LaunchStatus                                                            launch;
     ReplayLaunchConfig                                                      replayLaunch;
-    std::optional<std::chrono::steady_clock::time_point>                    replayReturnToStartDeadline;
     DimensionStatus                                                         transition;
     uint64_t                                                                transitionTargetSession{};
     std::filesystem::path                                                   worldsRoot;

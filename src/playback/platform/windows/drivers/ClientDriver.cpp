@@ -192,7 +192,6 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     s.guard.generation = c.generation;
     auto* player       = local();
     auto* level        = player ? &player->getLevel() : nullptr;
-    uint32_t topScene = 0;
     s.screenModelReady = !c.screenModel.expired();
     if (ci) {
         s.clientAvailable = true;
@@ -200,12 +199,12 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.leaveDone       = ci->isLeaveGameDone();
         s.loadingScreenVisible =
             ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen();
-        s.readyToRender = ci->isReadyToRender();
-        s.screenName    = ci->getTopScreenName();
-        s.screenOpen    = !ci->isInWorldAndNotShowingAnyMenuScreens();
-        topScene        = static_cast<uint32_t>(ci->getTopSceneType());
-        s.onStartMenu   = (topScene & static_cast<uint32_t>(::ui::SceneType::StartMenuScene)) != 0;
-        auto holder     = ci->getCurrentSceneStack();
+        s.readyToRender     = ci->isReadyToRender();
+        s.screenName        = ci->getTopScreenName();
+        s.screenOpen        = !ci->isInWorldAndNotShowingAnyMenuScreens();
+        auto const topScene = static_cast<uint32_t>(ci->getTopSceneType());
+        s.onStartMenu       = (topScene & static_cast<uint32_t>(::ui::SceneType::StartMenuScene)) != 0;
+        auto holder         = ci->getCurrentSceneStack();
         if (ISceneStack* stack = holder.get()) {
             s.startMenuOnStack  = stack->isOnSceneStack(::ui::SceneType::StartMenuScene);
             s.scheduledPopCount = stack->getScheduledPopCount();
@@ -241,43 +240,6 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
         s.localViewSampleRate    = 60;
         s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
                     && bool(player->getDimension().mChunkSource);
-    }
-    constexpr auto                                              kPopCooldown = std::chrono::milliseconds(500);
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartPop;
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartDeadline;
-    if (auto& deadline = c.replayReturnToStartDeadline; deadline) {
-        if (lastReturnToStartDeadline != deadline) {
-            lastReturnToStartDeadline = deadline;
-            lastReturnToStartPop.reset();
-        }
-        auto const now = std::chrono::steady_clock::now();
-        bool const arrivedStart =
-            !s.inWorld && s.leaveDone && !s.loadingScreenVisible && s.screenName == "start_screen";
-        bool const isNormalWorld = s.inWorld && !s.levelId.empty() && !core::replay::isReplayWorldId(s.levelId);
-        if (arrivedStart || now >= *deadline || isNormalWorld) {
-            deadline.reset();
-            lastReturnToStartPop.reset();
-            lastReturnToStartDeadline.reset();
-        } else if (ci && !s.inWorld && s.leaveDone && !s.loadingScreenVisible && s.screenName != "start_screen") {
-            bool const isPlayOrOreUi =
-                s.screenName == "play_screen" || s.screenName.starts_with("ui://")
-                || (topScene
-                    & (static_cast<uint32_t>(::ui::SceneType::PlayScreen)
-                       | static_cast<uint32_t>(::ui::SceneType::OreUi)))
-                       != 0;
-            bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
-            if (!s.onStartMenu && isPlayOrOreUi && popReady && s.startMenuOnStack && s.scheduledPopCount == 0) {
-                auto         holder = ci->getCurrentSceneStack();
-                ISceneStack* stack  = holder.get();
-                if (stack && stack->popScreensBackTo(::ui::SceneType::StartMenuScene)) {
-                    lastReturnToStartPop = now;
-                    s.scheduledPopCount = stack->getScheduledPopCount();
-                }
-            }
-        }
-    } else if (lastReturnToStartPop || lastReturnToStartDeadline) {
-        lastReturnToStartPop.reset();
-        lastReturnToStartDeadline.reset();
     }
     s.networkReady = c.networkHandler != nullptr;
     if (auto presentation = c.presentation.load()) s.replayPreview = presentation->visibility.screenPreview;
@@ -556,7 +518,6 @@ Status WindowsClientPacketDriver::installEvents(Events events) {
 Status WindowsClientPacketDriver::uninstallEvents() {
     auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
-    c.replayReturnToStartDeadline.reset();
     std::shared_ptr<const Events> old;
     {
         std::lock_guard l(c.mutex);

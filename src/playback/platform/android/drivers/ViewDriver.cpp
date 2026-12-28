@@ -2187,10 +2187,12 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             releaseCamera(c, rt, ClearCameraMode::RestoreAndCancel, /*cancelObserver=*/false);
             return invalid("camera.pose");
         }
+        std::optional<float> cameraPitch;
         if (!nativeFree) {
             auto const& pose = *camera.pose;
-            if (!pose.valid || !positionValid(pose.position, pose.yaw, pose.pitch) || !std::isfinite(pose.roll)
-                || !core::camera::isValidCameraFov(pose.fov))
+            cameraPitch      = core::camera::validateCameraPitch(pose.pitch);
+            if (!pose.valid || !finite(pose.position) || !std::isfinite(pose.yaw) || !cameraPitch
+                || !std::isfinite(pose.roll) || !core::camera::isValidCameraFov(pose.fov))
                 return invalid("camera.pose");
             if (pose.roll != 0 && !presentationHooks.setup) return unavailable("cameraRoll");
             if (!rt.isCameraRenderInstalled()) return unavailable("observerPose");
@@ -2331,8 +2333,9 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             if (!restoreBaseline) releaseCamera(c, rt, camera.clearMode, /*cancelObserver=*/false);
             copy.camera.pose.reset();
         } else {
-            auto& pose = *camera.pose;
-            auto  pos  = pose.position;
+            auto& pose = *copy.camera.pose;
+            pose.pitch = *cameraPitch;
+            auto const pos = pose.position;
             rt.setCameraOverride(true, pos.x, pos.y, pos.z, pose.yaw, pose.pitch, pose.fov);
             presentationHooks.roll = pose.roll;
         }

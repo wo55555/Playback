@@ -32,6 +32,7 @@
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ObserverStateLease.h"
 #include "playback/core/replay/PresentationTransitionPlan.h"
+#include "playback/core/ui/PointerOwnership.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
@@ -203,9 +204,13 @@ void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, in
     }
     mirror.writtenSelected = selected;
 }
-bool cameraValid(CameraPose const& p) {
-    return p.valid && finite(p.position) && std::isfinite(p.roll) && std::isfinite(p.pitch) && std::isfinite(p.yaw)
-        && p.fov > 1 && p.fov < 179;
+bool validateAndClampCameraPose(CameraPose& p) {
+    auto const pitch = core::camera::validateCameraPitch(p.pitch);
+    if (!pitch || !p.valid || !finite(p.position) || !std::isfinite(p.roll) || !std::isfinite(p.yaw)
+        || !core::camera::isValidCameraFov(p.fov))
+        return false;
+    p.pitch = *pitch;
+    return true;
 }
 
 core::replay::ObserverOwnerIdentity currentOwner(Context const& c, LocalPlayer* player) {
@@ -527,15 +532,18 @@ void restorePresentation(Context& c) {
 bool ownsPointer(Context& c, uint32_t id, float x, float y, bool down, bool released) {
     std::lock_guard l(c.mutex);
     if (!c.input.focused) return false;
-    auto hit = [&](ScreenRect const& r) { return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height; };
-    auto owned =
-        c.input.consumeAllInput
-        || (std::ranges::any_of(c.input.uiHitRects, hit) && !std::ranges::any_of(c.input.passthroughExclusions, hit));
-    if (down) c.ownedPointers.try_emplace(id, owned);
     if (auto it = c.ownedPointers.find(id); it != c.ownedPointers.end()) {
-        owned = it->second;
+        bool const owned = it->second;
         if (released) c.ownedPointers.erase(it);
+        return owned;
     }
+    auto hit = [&](ScreenRect const& r) { return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height; };
+    bool const owned = core::ui::overlayOwnsPointerDown(
+        c.input.consumeAllInput,
+        std::ranges::any_of(c.input.uiHitRects, hit),
+        std::ranges::any_of(c.input.passthroughExclusions, hit)
+    );
+    if (down && !released) c.ownedPointers.try_emplace(id, owned);
     return owned;
 }
 } // namespace native
@@ -566,7 +574,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s)
 Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s, bool replayingPrevious) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
-    auto const& cam    = s.camera;
+    auto        cam    = s.camera;
     auto const& v      = s.visibility;
     auto const& o      = s.observer;
     auto const& env    = s.environment;
@@ -574,7 +582,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
     auto        unit   = [](std::optional<float> n) { return !n || (*n >= 0 && *n <= 1); };
     auto        sorted = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
     if (cam.mode > CameraMode::ExportDriven || cam.clearMode > ClearCameraMode::RestoreAndCancel
-        || (cam.pose && !cameraValid(*cam.pose))
+        || (cam.pose && !validateAndClampCameraPose(*cam.pose))
         || ((cam.mode == CameraMode::Override || cam.mode == CameraMode::ExportDriven) && !cam.pose)
         || !sorted(v.hiddenRuntimeIds) || !sorted(v.scene.hiddenEntities)
         || (!v.hiddenRuntimeIds.empty() && !v.hiddenRuntimeIds.front()) || !unit(env.rainLevel)
@@ -646,7 +654,8 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
         if (!a || a->getDimensionId() != p->getDimensionId()) return stale(__func__);
         visible->hiddenUniqueIds.insert(a->getOrCreateUniqueID().rawID);
     }
-    auto next = std::make_shared<Presentation const>(s);
+    auto next    = std::make_shared<Presentation>(s);
+    next->camera = cam;
     if (c.baseline && !sameOwner) restorePresentationImpl(c, false);
     if (!c.baseline) {
         Context::Baseline base{
@@ -760,12 +769,14 @@ Result<PlayerPose> WindowsViewDriver::readPlayerPose(WorldGuard g) {
     auto  pos = p->getPosition();
     auto  r   = p->getRotation();
     auto  fov = c.renderedFov;
+    auto const pitch = core::camera::validateCameraPitch(r.x);
+    if (!pitch) return failed(__func__);
     return PlayerPose{
         pos.x,
         pos.y,
         pos.z,
         r.y,
-        r.x,
+        *pitch,
         fov.value_or(70),
         true,
         true,
@@ -788,7 +799,7 @@ Result<RenderedCamera> WindowsViewDriver::readRenderedCamera(WorldGuard g) {
         a && a != local(),
         c.frameIndex
     };
-    if (!cameraValid(result.pose)) return failed(__func__);
+    if (!validateAndClampCameraPose(result.pose)) return failed(__func__);
     if (local()->isSleeping() && !result.foreignCamera) result.sleepingView = result.pose;
     return result;
 }
@@ -804,9 +815,10 @@ Result<float> WindowsViewDriver::readRenderedFov(WorldGuard g, uint64_t index) {
 Status WindowsViewDriver::setObserverFeet(WorldGuard g, Vec3 feet, float yaw, float pitch) {
     auto& c = mContext;
     if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
-    if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
+    auto const validPitch = core::camera::validateCameraPitch(pitch);
+    if (!finite(feet) || !std::isfinite(yaw) || !validPitch) return invalid(__func__);
     auto* p = local();
-    p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{pitch, yaw});
+    p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{*validPitch, yaw});
     auto& state     = *p->mBuiltInComponents->mStateVectorComponent;
     state.mPosDelta = ::Vec3{};
     state.mPosPrev  = p->getPosition();
@@ -827,8 +839,11 @@ Result<Ticket> WindowsViewDriver::setServerObserverFeet(
     WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done
 ) {
     auto& c = mContext;
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto const validPitch = core::camera::validateCameraPitch(pitch);
+    if (!validPitch) return invalid(__func__);
     auto const expectedGen = cancelServerObserver(c);
-    return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done), expectedGen);
+    return teleportServer(c, g, g.dimensionId, feet, yaw, *validPitch, std::move(done), expectedGen);
 }
 Status WindowsViewDriver::resetMovementCorrection(WorldGuard g) {
     auto& c = mContext;

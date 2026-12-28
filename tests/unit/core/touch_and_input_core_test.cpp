@@ -778,6 +778,19 @@ TEST(TouchAndInputCoreTest, EvaluatesCameraBasisMathAndFreeCameraSteps) {
     EXPECT_NEAR(zeroNorm.z, 0.0f, 1e-6f);
 }
 
+TEST(TouchAndInputCoreTest, ValidateCameraPitch) {
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    float const inf = std::numeric_limits<float>::infinity();
+
+    EXPECT_EQ(camera::validateCameraPitch(-90.0f), -90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(90.0f), 90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(-91.0f), -90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(91.0f), 90.0f);
+    EXPECT_FALSE(camera::validateCameraPitch(nan));
+    EXPECT_FALSE(camera::validateCameraPitch(inf));
+    EXPECT_FALSE(camera::validateCameraPitch(-inf));
+}
+
 TEST(TouchAndInputCoreTest, SanitizesCameraPitchFovAndOverridePose) {
     float const nan = std::numeric_limits<float>::quiet_NaN();
     float const inf = std::numeric_limits<float>::infinity();
@@ -971,6 +984,18 @@ TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
 
     (void)playback::exporting::setExportActivityActive(true);
     EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+}
+
+TEST(TouchAndInputCoreTest, OverlayOwnsPointerDownPriority) {
+    EXPECT_FALSE(overlayOwnsPointerDown(false, false, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(false, true, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(true, false, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(true, true, false));
+
+    EXPECT_FALSE(overlayOwnsPointerDown(false, false, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(false, true, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(true, false, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(true, true, true));
 }
 
 TEST(TouchAndInputCoreTest, RoutesTouchWithPassthroughExclusionRectsOverConsumeAllOverlay) {

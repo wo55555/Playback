@@ -25,6 +25,10 @@ struct ReplayWorldSpec {
 [[nodiscard]] bool             isReplayWorldId(std::string_view levelId) noexcept;
 [[nodiscard]] std::string      createReplayWorldId();
 
+[[nodiscard]] inline bool isValidReplayLaunchTarget(std::string_view levelId, std::int32_t initialDimensionId) noexcept {
+    return isReplayWorldId(levelId) && initialDimensionId >= 0 && initialDimensionId <= 2;
+}
+
 // Lists existing directories in worldsRoot whose filename matches isReplayWorldId(...),
 // excluding activeLevelId if non-empty.
 [[nodiscard]] std::vector<std::string>

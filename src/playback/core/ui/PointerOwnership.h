@@ -95,6 +95,11 @@ enum class TouchPointerAction : uint8_t {
     Other,
 };
 
+[[nodiscard]] constexpr bool
+overlayOwnsPointerDown(bool consumeAll, bool hitOverlay, bool inPassthroughExclusion) noexcept {
+    return !inPassthroughExclusion && (consumeAll || hitOverlay);
+}
+
 class TouchPointerTracker {
 public:
     void setOverlayHitRects(std::span<RectF const> rects, bool consumeAll);

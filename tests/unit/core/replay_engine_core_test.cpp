@@ -1652,6 +1652,15 @@ TEST(ReplayWorldSpecTest, GeneratesReplayWorldIds) {
     EXPECT_FALSE(isReplayWorldId("MyWorld"));
 }
 
+TEST(ReplayWorldSpecTest, WorldLaunchAdmission) {
+    auto const id = createReplayWorldId();
+    for (int const dimension : {-1, 0, 1, 2, 3}) {
+        EXPECT_FALSE(isValidReplayLaunchTarget("", dimension));
+        EXPECT_FALSE(isValidReplayLaunchTarget("MyWorld", dimension));
+        EXPECT_EQ(isValidReplayLaunchTarget(id, dimension), dimension == 0 || dimension == 1 || dimension == 2);
+    }
+}
+
 TEST(ReplayWorldSpecTest, RequiresCanonicalUuidAfterReplayWorldPrefix) {
     EXPECT_TRUE(isReplayWorldId(createReplayWorldId()));
     EXPECT_FALSE(isReplayWorldId("__playback_replay_world__backup"));
@@ -2511,6 +2520,52 @@ TEST(ReplayReloadStateTest, EvaluatesBlockingScreenStartMenuAndTimeouts) {
         in.elapsedMs        = kPendingReloadTimeoutMs + 1;
         EXPECT_EQ(evaluatePendingReload(in), PendingReloadAction::AbortTimeout);
     }
+}
+
+TEST(ReplayReloadStateTest, ReturnToStart) {
+    ReturnToStartInputs in;
+    in.outsideWorld      = true;
+    in.leaveDone         = true;
+    in.canPopToStartMenu = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+
+    in.armed = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+    in.sinceLastPopMs = 499;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.sinceLastPopMs = 500;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+
+    in.menu.scheduledPopCount = -1;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.menu.scheduledPopCount = 1;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.menu.scheduledPopCount = 0;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+
+    in.loadingScreenVisible = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.loadingScreenVisible = false;
+    in.canPopToStartMenu    = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.canPopToStartMenu = true;
+    in.leaveDone         = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.leaveDone    = true;
+    in.outsideWorld = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.inNonReplayWorld = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+
+    in.inNonReplayWorld = false;
+    in.outsideWorld     = true;
+    in.menu.onStartMenu = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+    in.menu.onStartMenu = false;
+    in.elapsedMs        = 14999;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+    in.elapsedMs = 15000;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
 }
 
 TEST(ReplayWorldDriverTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {
@@ -4117,6 +4172,29 @@ TEST(PacketStreamerTest, FiltersAndSuppressesUpdateSubChunkBlocksPacket) {
     EXPECT_TRUE(streamer.isPacketTicketCompleted(*t1));
     EXPECT_TRUE(streamer.isPacketTicketCompleted(*t2));
     EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateSubChunkBlocks), std::vector<std::string>{expectedKept});
+}
+
+TEST(PersistentChunkCodecTest, PersistentBlockTargetLayerVersion) {
+    using format::BlockNbtVersionAction;
+    using format::planBlockNbtVersion;
+
+    EXPECT_EQ(planBlockNbtVersion(false, false, std::nullopt, 20, 30).action, BlockNbtVersionAction::Fail);
+    EXPECT_EQ(planBlockNbtVersion(true, true, std::nullopt, 20, 30).action, BlockNbtVersionAction::Fail);
+
+    auto const encoded = planBlockNbtVersion(true, true, 10, 20, 30);
+    EXPECT_EQ(encoded.action, BlockNbtVersionAction::Keep);
+    EXPECT_EQ(encoded.targetVersion, 10);
+
+    auto const existing = planBlockNbtVersion(true, false, std::nullopt, 20, 30);
+    EXPECT_EQ(existing.action, BlockNbtVersionAction::Patch);
+    EXPECT_EQ(existing.targetVersion, 20);
+
+    auto const palette = planBlockNbtVersion(true, false, std::nullopt, std::nullopt, 30);
+    EXPECT_EQ(palette.action, BlockNbtVersionAction::Patch);
+    EXPECT_EQ(palette.targetVersion, 30);
+
+    auto const missing = planBlockNbtVersion(true, false, std::nullopt, std::nullopt, std::nullopt);
+    EXPECT_EQ(missing.action, BlockNbtVersionAction::Defer);
 }
 
 TEST(WorldDriverTest, ApplyPersistentBlockUpdatesFiltersOverriddenEntries) {

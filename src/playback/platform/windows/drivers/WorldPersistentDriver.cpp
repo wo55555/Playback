@@ -4,6 +4,7 @@
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/dimension/Dimension.h"
+#include <optional>
 #include <span>
 #include <vector>
 #include "mc/world/actor/player/Player.h"
@@ -41,6 +42,12 @@ using namespace native;
 using namespace internal;
 
 namespace {
+std::optional<int32_t> blockVersion(CompoundTag const& tag) {
+    auto const it = tag.mTags.find(std::string_view{"version"});
+    if (it == tag.mTags.end() || !it->second.hold<IntTag>()) return std::nullopt;
+    return static_cast<int32_t>(it->second.get<IntTag>().data);
+}
+
 void appendPersistentBlockUpdates(
     ::Packet const&                                        packet,
     Level&                                                 level,
@@ -241,18 +248,30 @@ Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
             outcome.deferred.push_back(e);
             continue;
         }
-        auto tag = CompoundTag::fromBinaryNbt(e.blockNbt, true);
-        if (!tag) {
+        BlockPos    pos{e.x, e.y, e.z};
+        auto const& existing       = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
+        auto        tag            = CompoundTag::fromBinaryNbt(e.blockNbt, true);
+        bool const  validCompound  = bool(tag);
+        bool const  hasVersionKey  = validCompound && tag->contains("version");
+        auto const  encodedVersion = hasVersionKey ? blockVersion(*tag) : std::nullopt;
+        auto const  existingVersion =
+            validCompound && !hasVersionKey ? blockVersion(*existing.mSerializationId) : std::nullopt;
+        auto const plan = core::format::planBlockNbtVersion(
+            validCompound, hasVersionKey, encodedVersion, existingVersion, std::nullopt
+        );
+        using Action = core::format::BlockNbtVersionAction;
+        switch (plan.action) {
+        case Action::Fail:
             ++outcome.failed;
             continue;
-        }
-        BlockPos pos{e.x, e.y, e.z};
-        if (!tag->contains("version")) {
-            auto const& refTags = source.getBlock(pos).mSerializationId->mTags;
-            if (auto const it = refTags.find(std::string_view{"version"});
-                it != refTags.end() && it->second.hold<IntTag>()) {
-                tag->mTags.try_emplace("version", IntTag{it->second.get<IntTag>().data});
-            }
+        case Action::Defer:
+            outcome.deferred.push_back(e);
+            continue;
+        case Action::Patch:
+            tag->mTags.try_emplace("version", IntTag{plan.targetVersion});
+            break;
+        case Action::Keep:
+            break;
         }
         auto [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
         if (state != BlockSerializationUtils::NBTState::Success || !block) {
@@ -268,7 +287,6 @@ Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
             ++outcome.failed;
             continue;
         }
-        auto const& existing = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
         if (existing == *block) {
             ++outcome.applied;
             continue;
