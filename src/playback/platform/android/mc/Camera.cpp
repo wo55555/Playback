@@ -128,6 +128,42 @@ void* observerComponent(void* player, uint32_t componentId, uint8_t (&bytes)[N])
     return reinterpret_cast<void*>(component);
 }
 
+std::optional<bool> observerRidingState(void* player) noexcept {
+    if (!isSanePtr(player)) return std::nullopt;
+    // Stride-safe sparse membership check matching Entities.cpp::hasActorTag;
+    // returns std::nullopt on indeterminate probes so callers fail safe to teleport().
+    constexpr uint32_t kPassengerComponentId = 0x98E40C0Eu;
+    static_assert(fnv1a32("PassengerComponent") == kPassengerComponentId);
+    bool       entityIdRead = false, matched = false, slotRead = false;
+    auto const reader = [&](uintptr_t address, size_t bytes, void* out) noexcept {
+        if (slotRead) {
+            if (bytes != sizeof(uint64_t)) return false;
+            *static_cast<uint64_t*>(out) = 0; // Supply a null dense table for sparse-only membership probe.
+            return true;
+        }
+        address = mc::stripTag(address);
+        if (!isSanePtr(reinterpret_cast<void const*>(address)) || !readProcessMemory(address, bytes, out))
+            return false;
+        if (bytes == sizeof(uint32_t)) {
+            // probeEntityComponentBytes reads entityId before the first type key.
+            if (!entityIdRead) entityIdRead = true;
+            else if (matched) slotRead = true;
+            else matched = *static_cast<uint32_t*>(out) == kPassengerComponentId;
+        }
+        return true;
+    };
+    uint8_t    unused{};
+    auto const result =
+        probeEntityComponentBytes(reader, mc::stripTag(player), kPassengerComponentId, 1, 0, &unused, 1);
+    if (slotRead && result.stage == ProbeStage::denseNull) return true;
+    // pageOutOfRange conflates an out-of-range page index with null, inverted, or misaligned page bounds.
+    if (result.stage == ProbeStage::typeNotRegistered || result.stage == ProbeStage::pageNull
+        || result.stage == ProbeStage::versionMismatch) {
+        return false;
+    }
+    return std::nullopt;
+}
+
 template <class T>
 struct ObserverField {
     void*   address{};
@@ -296,12 +332,32 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
     auto const components = observerComponents(ci, a);
     if (!components) return false;
     auto* const player = components->player;
+    auto const prevState = readField<StateVectorData>(components->state, 0);
     auto const curRot = readField<ActorRotationData>(components->rotation, 0);
+    bool const fromSavedScope = AndroidGameRuntime::observerRenderScoped() && observerPinned
+        && renderFields.state.address == components->state;
+    Vec3Data const actualPos = fromSavedScope ? renderFields.state.saved().pos : prevState.pos;
     auto const teleport = resolveInstanceVtableFn(player, a.actorTeleportToSlot, 0, a);
+    Vec3Data const feet{eye.x, eye.y - core::camera::kPlayerEyeHeight, eye.z};
+    float distSq = std::numeric_limits<float>::infinity();
+    bool const hasActualPos = std::isfinite(actualPos.x) && std::isfinite(actualPos.y) && std::isfinite(actualPos.z);
+    bool const hasFeet      = std::isfinite(feet.x) && std::isfinite(feet.y) && std::isfinite(feet.z);
+    if (hasActualPos) {
+        float const dx = eye.x - actualPos.x;
+        float const dy = eye.y - actualPos.y;
+        float const dz = eye.z - actualPos.z;
+        distSq         = dx * dx + dy * dy + dz * dz;
+    }
+    bool shouldSkipTeleport = false;
+    if (hasActualPos && hasFeet && distSq < 1e-4f) {
+        auto const riding  = observerRidingState(player);
+        shouldSkipTeleport = riding.has_value() && !*riding;
+    }
     if (teleport) {
-        using TeleportFn = void (*)(void*, Vec3Data const*, bool, int32_t, int32_t, bool);
-        Vec3Data const feet{eye.x, eye.y - core::camera::kPlayerEyeHeight, eye.z};
-        reinterpret_cast<TeleportFn>(teleport)(player, &feet, true, 0, 1, false);
+        if (!shouldSkipTeleport) {
+            using TeleportFn = void (*)(void*, Vec3Data const*, bool, int32_t, int32_t, bool);
+            reinterpret_cast<TeleportFn>(teleport)(player, &feet, true, 0, 1, false);
+        }
     } else if (isCodePtrInImage(a.actorSetPosVa, a)) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eye, true);

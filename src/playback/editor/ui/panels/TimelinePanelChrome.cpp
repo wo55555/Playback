@@ -1917,7 +1917,7 @@ void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const
             drawList->AddRectFilled(
                 {listLeft, rowY},
                 {listLeft + listW, rowBottom},
-                lerpColor(theme::kTimelineSidebar, theme::kRowHighlight, highlight)
+                lerpColor(theme::withAlpha(theme::kRowHighlight, 0), theme::kRowHighlight, highlight)
             );
         }
         drawList->AddLine({listLeft, rowBottom}, {listLeft + listW, rowBottom}, theme::kBorderSubtle);

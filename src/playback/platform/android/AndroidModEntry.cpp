@@ -176,9 +176,9 @@ private:
             auto const now = mc::syncSessionBeforeUpdate(
                 mContext, mLastSession, session, mEglReady, mLaunchReady, mTickGuard, mTickStartNs
             );
-            updateHudOverlay(mPlayback, session);
             mLastSession = std::move(session);
             mc::dispatchClientUpdate(mContext, {now, mLastSession.guard});
+            updateHudOverlay(mPlayback, mLastSession);
             std::lock_guard contextLock(mContext.mutex);
             if (mContext.editorContext && mContext.simulation.joined)
                 mContext.seekPending = mContext.editorContext->previewFlags().seekPending;

@@ -445,7 +445,8 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
 }
 
 namespace {
-thread_local bool gLastSimTimeScaleResult = false;
+thread_local bool     gLastSimTimeScaleResult = false;
+std::atomic<uint64_t> gHudDriveEpoch{0};
 } // namespace
 
 void AndroidGameRuntime::setSimTimeScale(float scale) {
@@ -497,20 +498,51 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
     auto     orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
     uint32_t dirty = orig ? orig(ctrl) : 0u;
 
-    if (!mStopping.load(std::memory_order_acquire)) {
+    static thread_local struct {
+        void*    ctrl{nullptr};
+        void*    level{nullptr};
+        void*    screenModel{nullptr};
+        uint64_t worldSession{0};
+        uint64_t launchGen{0};
+        uint64_t epoch{0};
+        uint8_t  wantCreative{0};
+        uint8_t  wantSpectator{0};
+        bool     valid{false};
+    } sLastHudDrive;
+    if (mStopping.load(std::memory_order_acquire)) {
+        sLastHudDrive = {};
+    } else {
         int const                 mode = presentationHooks.drivenHudGameType.load(std::memory_order_acquire);
         AndroidGameAnchors const& a    = mDetourAnchors;
-        if (mode >= 0 && !visuals::isWholeHudHiddenNow() && isSanePtr(ctrl) && a.hscIsCreativeOff >= 0
-            && a.hscIsSpectatorOff >= 0) {
-            uint8_t const wantCreative  = (mode == 1) ? 1u : 0u;
-            uint8_t const wantSpectator = (mode == kGameTypeSpectator) ? 1u : 0u;
-            uint8_t const curCreative   = readField<uint8_t>(ctrl, a.hscIsCreativeOff);
-            uint8_t const curSpectator  = readField<uint8_t>(ctrl, a.hscIsSpectatorOff);
-            if (curCreative != wantCreative || curSpectator != wantSpectator) {
+        if (mode < 0 || visuals::isWholeHudHiddenNow() || !isSanePtr(ctrl)) {
+            sLastHudDrive = {};
+        } else if (a.hscIsCreativeOff >= 0 && a.hscIsSpectatorOff >= 0) {
+            void* const    level         = mClientLevel.load(std::memory_order_acquire);
+            void* const    screenModel   = mScreenModel.load(std::memory_order_acquire);
+            uint64_t const worldSession  = worldSessionId();
+            uint64_t const launchGen     = mLaunchGeneration.load(std::memory_order_acquire);
+            uint64_t const epoch         = gHudDriveEpoch.load(std::memory_order_acquire);
+            uint8_t const  wantCreative  = (mode == 1) ? 1u : 0u;
+            uint8_t const  wantSpectator = (mode == kGameTypeSpectator) ? 1u : 0u;
+            uint8_t const  curCreative   = readField<uint8_t>(ctrl, a.hscIsCreativeOff);
+            uint8_t const  curSpectator  = readField<uint8_t>(ctrl, a.hscIsSpectatorOff);
+            bool const     targetChanged = (!sLastHudDrive.valid || sLastHudDrive.ctrl != ctrl
+                                        || sLastHudDrive.level != level
+                                        || sLastHudDrive.screenModel != screenModel
+                                        || sLastHudDrive.worldSession != worldSession
+                                        || sLastHudDrive.launchGen != launchGen
+                                        || sLastHudDrive.epoch != epoch
+                                        || sLastHudDrive.wantCreative != wantCreative
+                                        || sLastHudDrive.wantSpectator != wantSpectator);
+            bool const     reverted      = (curCreative != wantCreative || curSpectator != wantSpectator);
+            if (reverted) {
                 writeField<uint8_t>(ctrl, a.hscIsCreativeOff, wantCreative);
                 writeField<uint8_t>(ctrl, a.hscIsSpectatorOff, wantSpectator);
+            }
+            if (targetChanged) {
                 dirty |= 0x1u;
             }
+            sLastHudDrive = {ctrl, level, screenModel, worldSession, launchGen, epoch, wantCreative, wantSpectator, true};
         }
         std::function<NativeUiSnapshot()> queryFn;
         {
@@ -700,6 +732,7 @@ bool isRainBiomeHooked() noexcept {
 
 namespace detail {
 void resetWorldEnvFrameCaches() noexcept {
+    gHudDriveEpoch.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard lock(sFogMutex);
     sSavedFogWeather = {};
     setCameraUnderLiquid(false);

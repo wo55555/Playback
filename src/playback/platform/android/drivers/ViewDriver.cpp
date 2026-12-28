@@ -3485,7 +3485,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         auto* subject = o.followActive ? subjectPlayer(c.level.load(), c.presentation.observer, a) : nullptr;
         std::optional<int> drivenHudMode;
         auto const visual = visualPlan(subject != nullptr, visuals::isWholeHudHiddenNow());
-        if (visual.driveHud && isCodePtrInImage(a.playerGetGameTypeVa, a)) {
+        if (o.followActive && o.mirrorHud && visual.driveHud && isCodePtrInImage(a.playerGetGameTypeVa, a)) {
             bool const hideHotbar = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
             drivenHudMode         = subjectMode(subject, a, o.followingRecorder, hideHotbar);
         }
