@@ -461,6 +461,7 @@ class ControlClient:
         try:
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -579,6 +580,7 @@ class ControlClient:
                     "--remove",
                     f"tcp:{local_port}",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=5.0,

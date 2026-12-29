@@ -7,6 +7,7 @@ import http.server
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -816,6 +817,26 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
         self.assertEqual(cmd, ["adb", "-s", "emulator-5554", "forward", "--remove", "tcp:54321"])
         self.assertIsNone(android_client._forwarded_local_port)
         self.assertFalse(android_client._connected)
+
+    def test_adb_subprocess_calls_devnull_stdin(self) -> None:
+        android_client = pb_client.ControlClient(
+            android_serial="emulator-5554",
+            probe_on_connect=False,
+        )
+        ok_proc = subprocess.CompletedProcess(
+            args=["adb"], returncode=0, stdout="ok\n", stderr=""
+        )
+        with mock.patch("client.subprocess.run", return_value=ok_proc) as mock_subproc:
+            out = android_client._run_adb(["shell", "echo ok"])
+        self.assertEqual(out, "ok\n")
+        mock_subproc.assert_called_once()
+        self.assertIs(mock_subproc.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+
+        android_client._forwarded_local_port = 54321
+        with mock.patch("client.subprocess.run", return_value=ok_proc) as mock_subproc:
+            android_client._remove_adb_forward_locked()
+        mock_subproc.assert_called_once()
+        self.assertIs(mock_subproc.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
 
     def test_resources_list_prunes_debug_only_when_debug_disabled(self) -> None:
         _, enabled_resp = self.bridge.handle_rpc_object(
