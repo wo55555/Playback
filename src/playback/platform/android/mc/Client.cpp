@@ -2194,6 +2194,12 @@ bool AndroidGameRuntime::HookOwner::actorIsOnFireDetour(void* actor) {
         bool const onFire     = flagOnFire ? *flagOnFire : orig(gOverlayActors.subject);
         return core::replay::shouldRenderFireOverlay(true, onFire);
     }
+    if (!rt.isStopping() && rt.isReplayIsolationActive()) {
+        // OnFireComponent is never cleared when SetActorData clears kActorFlagOnFire, so 3P
+        // actors in replay worlds also need the flag bit treated as authoritative when readable.
+        auto const flagOnFire = probeActorFlagOnFire(actor);
+        if (flagOnFire) return *flagOnFire;
+    }
     return orig(actor);
 }
 

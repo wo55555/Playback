@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -82,12 +83,148 @@ constexpr uint32_t kMobWalkAnimationComponentId     = 0xDA4B8EFDu;
 constexpr uint32_t kWalkDistComponentId             = 0xCF59BFCFu;
 constexpr uint32_t kPassengerComponentId            = 0x98E40C0Eu;
 constexpr uint32_t kPlayerIsSleepingFlagComponentId = 0xB13F037Au;
+constexpr uint32_t kOffsetsComponentId              = 0xDE21C316u;
+constexpr uint32_t kAabbShapeComponentId            = 0xBAC1B3CFu;
+constexpr size_t   kOffsetsComponentStride          = 0x44u;
+constexpr size_t   kOffsetsHeightOffsetOff          = 0x00u;
+constexpr size_t   kPlayerIsSleepingSlotOff         = 0x150u;
+constexpr size_t   kPlayerSetSleepingSlotOff        = 0x158u;
+constexpr float    kSleepingHeightOffset            = 0.2f;
+constexpr float    kDefaultStandingHeightOffset     = 1.62001f;
 
 static_assert(fnv1a32("ActorEquipmentComponent") == kActorEquipmentComponentId);
 static_assert(fnv1a32("MobWalkAnimationComponent") == kMobWalkAnimationComponentId);
 static_assert(fnv1a32("WalkDistComponent") == kWalkDistComponentId);
 static_assert(fnv1a32("PassengerComponent") == kPassengerComponentId);
 static_assert(fnv1a32("PlayerIsSleepingFlagComponent") == kPlayerIsSleepingFlagComponentId);
+static_assert(fnv1a32("OffsetsComponent") == kOffsetsComponentId);
+static_assert(fnv1a32("AABBShapeComponent") == kAabbShapeComponentId);
+
+struct AabbShapeData {
+    Vec3Data min;
+    Vec3Data max;
+    float    width;
+    float    height;
+};
+static_assert(sizeof(AabbShapeData) == 0x20 && offsetof(AabbShapeData, width) == 0x18
+              && offsetof(AabbShapeData, height) == 0x1C);
+
+struct PlayerSleepVtableFns {
+    uintptr_t isSleepingVa{};
+    uintptr_t setSleepingVa{};
+    bool      valid{};
+};
+
+std::optional<anchors_detail::MovzImm> decMovkW16(uint32_t w) noexcept {
+    if ((w & 0xFFE00000u) != 0x72A00000u) return std::nullopt;
+    return anchors_detail::MovzImm{
+        static_cast<uint8_t>(w & 0x1Fu),
+        static_cast<uint16_t>((w >> 5) & 0xFFFFu),
+    };
+}
+
+size_t readSleepFnInsns(uintptr_t fnVa, AndroidGameAnchors const& a, uint32_t* out, size_t maxCount) {
+    uintptr_t const clean = mc::stripTag(fnVa);
+    if (!isCodePtrInImage(clean, a) || (clean % alignof(uint32_t)) != 0) return 0;
+    size_t avail = maxCount;
+    if (a.textStart != 0 && a.textEnd > a.textStart) {
+        uintptr_t const end = mc::stripTag(a.textEnd);
+        if (clean >= end) return 0;
+        avail = std::min(avail, static_cast<size_t>((end - clean) / sizeof(uint32_t)));
+    }
+    return avail && readProcessMemory(clean, avail * sizeof(uint32_t), out) ? avail : 0;
+}
+
+bool sleepFnLoadsU32(uintptr_t fnVa, uint32_t target, std::optional<uint8_t> reqReg, AndroidGameAnchors const& a) {
+    uint32_t insns[24]{};
+    size_t const n = readSleepFnInsns(fnVa, a, insns, std::size(insns));
+    auto const lo  = static_cast<uint16_t>(target & 0xFFFFu);
+    auto const hi  = static_cast<uint16_t>((target >> 16) & 0xFFFFu);
+    for (size_t i = 0; i < n; ++i) {
+        auto const mz = anchors_detail::decMovzW(insns[i]);
+        if (!mz || mz->imm16 != lo || (reqReg && mz->rd != *reqReg)) continue;
+        size_t const limit = std::min(n, i + 5u);
+        for (size_t j = i + 1u; j < limit; ++j) {
+            auto const mk = decMovkW16(insns[j]);
+            if (mk && mk->rd == mz->rd && mk->imm16 == hi) return true;
+        }
+    }
+    return false;
+}
+
+PlayerSleepVtableFns resolvePlayerSleepFns(uintptr_t vt, AndroidGameAnchors const& a) {
+    static std::mutex                                    cacheMutex;
+    static std::unordered_map<uintptr_t, PlayerSleepVtableFns> cache;
+    {
+        std::lock_guard lock(cacheMutex);
+        if (auto it = cache.find(vt); it != cache.end()) return it->second;
+    }
+
+    PlayerSleepVtableFns fns{};
+    uintptr_t isFn{};
+    uintptr_t setFn{};
+    if (readActorMemory(vt + kPlayerIsSleepingSlotOff, sizeof(isFn), &isFn)
+        && readActorMemory(vt + kPlayerSetSleepingSlotOff, sizeof(setFn), &setFn)
+        && sleepFnLoadsU32(isFn, kPlayerIsSleepingFlagComponentId, std::nullopt, a)
+        && sleepFnLoadsU32(setFn, kPlayerIsSleepingFlagComponentId, uint8_t{1}, a)) {
+        fns.isSleepingVa  = mc::stripTag(isFn);
+        fns.setSleepingVa = mc::stripTag(setFn);
+        fns.valid         = true;
+    }
+    std::lock_guard lock(cacheMutex);
+    cache.emplace(vt, fns);
+    return fns;
+}
+
+struct SleepHeightKey {
+    uint64_t  sessionId{};
+    uintptr_t actorAddr{};
+    uint32_t  entityId{};
+    bool operator==(SleepHeightKey const&) const = default;
+};
+
+struct SleepHeightKeyHash {
+    size_t operator()(SleepHeightKey const& k) const noexcept {
+        return std::hash<uint64_t>{}(k.sessionId)
+             ^ (std::hash<uintptr_t>{}(k.actorAddr) * 0x9E3779B97F4A7C15ULL)
+             ^ (std::hash<uint32_t>{}(k.entityId) << 1);
+    }
+};
+
+std::mutex                                                      gSleepHeightMutex;
+uint64_t                                                        gSleepHeightSession{};
+std::unordered_map<SleepHeightKey, float, SleepHeightKeyHash>   gSavedStandingHeightOffsets;
+std::chrono::steady_clock::time_point                           gLastSleepStateLog{};
+
+bool validMotion(Vec3Data v);
+
+bool shiftActorAabbY(uintptr_t actorAddr, float deltaY) {
+    if (!std::isfinite(deltaY) || std::abs(deltaY) <= 0.001f) return false;
+    AabbShapeData  aabb{};
+    AabbShapeData* aabbPtr{};
+    auto           reader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (!readActorMemory(address, bytes, out)) return false;
+        if (out == &aabb) aabbPtr = reinterpret_cast<AabbShapeData*>(address);
+        return true;
+    };
+    auto const probe = probeEntityComponentBytes(
+        reader, actorAddr, kAabbShapeComponentId, sizeof(AabbShapeData), 0, &aabb, sizeof(aabb)
+    );
+    if (probe.stage != ProbeStage::ok || !isSanePtr(aabbPtr)
+        || mc::stripTag(aabbPtr) % alignof(float) != 0)
+        return false;
+    if (!validMotion(aabb.min) || !validMotion(aabb.max)
+        || !std::isfinite(aabb.width) || !std::isfinite(aabb.height)
+        || aabb.width <= 0.0f || aabb.width > 4.0f || aabb.height <= 0.0f || aabb.height > 4.0f)
+        return false;
+    if (std::abs((aabb.max.x - aabb.min.x) - aabb.width) > 0.02f
+        || std::abs((aabb.max.y - aabb.min.y) - aabb.height) > 0.02f
+        || std::abs((aabb.max.z - aabb.min.z) - aabb.width) > 0.02f)
+        return false;
+    aabbPtr->min.y += deltaY;
+    aabbPtr->max.y += deltaY;
+    return true;
+}
 
 struct MobWalkAnimationData {
     float pad0;           // +0x00
@@ -698,6 +835,130 @@ bool isActorSleeping(void* actor, AndroidGameAnchors const& a) {
     return reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa))(
         context, static_cast<int>(core::protocol::kActorFlagSleeping)
     );
+}
+
+void clearPlayerSleepingStateCache() noexcept {
+    std::lock_guard lock(gSleepHeightMutex);
+    gSavedStandingHeightOffsets.clear();
+    gSleepHeightSession = 0;
+}
+
+void syncPlayerSleepingState(AndroidGameRuntime& rt, void* actor, bool sleeping) {
+    if (!rt.isOnGameThread() || rt.isStopping() || !isSanePtr(actor)) return;
+    auto const& a = rt.anchors();
+    auto const  addr = mc::stripTag(actor);
+    uintptr_t   vt{};
+    if (!readActorMemory(addr, sizeof(vt), &vt)) return;
+    vt = mc::stripTag(vt);
+    bool const isPlayer = vt != 0
+                       && ((a.vtablePlayer != 0 && vt == mc::stripTag(a.vtablePlayer))
+                           || (a.vtableRemotePlayer != 0 && vt == mc::stripTag(a.vtableRemotePlayer))
+                           || (a.vtableLocalPlayer != 0 && vt == mc::stripTag(a.vtableLocalPlayer)));
+    if (!isPlayer || !isValidVtable(vt, a)) return;
+
+    auto const sleepFns = resolvePlayerSleepFns(vt, a);
+    using IsSleepingFn  = bool (*)(void const*);
+    using SetSleepingFn = void (*)(void*, bool);
+    bool const wasSleeping = sleepFns.valid
+                               ? reinterpret_cast<IsSleepingFn>(sleepFns.isSleepingVa)(actor)
+                               : hasActorTag(addr, kPlayerIsSleepingFlagComponentId).value_or(false);
+
+    float  curHeightOff{};
+    float* heightOffPtr{};
+    auto   heightReader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (!readActorMemory(address, bytes, out)) return false;
+        if (out == &curHeightOff) heightOffPtr = reinterpret_cast<float*>(address);
+        return true;
+    };
+    auto const heightProbe = probeEntityComponentBytes(
+        heightReader,
+        addr,
+        kOffsetsComponentId,
+        kOffsetsComponentStride,
+        kOffsetsHeightOffsetOff,
+        &curHeightOff,
+        sizeof(curHeightOff)
+    );
+    bool const heightOffValid = heightProbe.stage == ProbeStage::ok && isSanePtr(heightOffPtr)
+                             && mc::stripTag(heightOffPtr) % alignof(float) == 0
+                             && std::isfinite(curHeightOff) && curHeightOff >= 0.0f && curHeightOff <= 3.0f;
+
+    uint64_t const sessionId = rt.worldSessionId();
+    SleepHeightKey const key{sessionId, addr, heightProbe.entityId};
+    float newHeightOff = curHeightOff;
+    bool  heightChanged = false;
+    bool  aabbSynced    = false;
+
+    if (heightOffValid) {
+        std::optional<float> targetHeightOff;
+        {
+            std::lock_guard lock(gSleepHeightMutex);
+            if (sessionId != gSleepHeightSession) {
+                gSavedStandingHeightOffsets.clear();
+                gSleepHeightSession = sessionId;
+            }
+            if (sleeping) {
+                if (gSavedStandingHeightOffsets.find(key) == gSavedStandingHeightOffsets.end()) {
+                    float const standing =
+                        (curHeightOff > 0.5f) ? curHeightOff : kDefaultStandingHeightOffset;
+                    gSavedStandingHeightOffsets.emplace(key, standing);
+                }
+                targetHeightOff = kSleepingHeightOffset;
+            } else {
+                if (auto it = gSavedStandingHeightOffsets.find(key); it != gSavedStandingHeightOffsets.end()) {
+                    targetHeightOff = it->second;
+                    gSavedStandingHeightOffsets.erase(it);
+                } else if (std::abs(curHeightOff - kSleepingHeightOffset) <= 0.05f) {
+                    targetHeightOff = kDefaultStandingHeightOffset;
+                }
+            }
+        }
+        if (targetHeightOff && std::abs(curHeightOff - *targetHeightOff) > 0.001f) {
+            *heightOffPtr = *targetHeightOff;
+            newHeightOff  = *targetHeightOff;
+            heightChanged = true;
+            aabbSynced    = shiftActorAabbY(addr, curHeightOff - newHeightOff);
+        }
+    } else if (!sleeping) {
+        std::lock_guard lock(gSleepHeightMutex);
+        if (sessionId != gSleepHeightSession) {
+            gSavedStandingHeightOffsets.clear();
+            gSleepHeightSession = sessionId;
+        }
+        gSavedStandingHeightOffsets.erase(key);
+    }
+
+    bool calledSetSleeping = false;
+    if (wasSleeping != sleeping && sleepFns.valid) {
+        reinterpret_cast<SetSleepingFn>(sleepFns.setSleepingVa)(actor, sleeping);
+        calledSetSleeping = true;
+    }
+
+    if (wasSleeping != sleeping || heightChanged) {
+        bool shouldLog = false;
+        auto const now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(gSleepHeightMutex);
+            if (gLastSleepStateLog.time_since_epoch().count() == 0
+                || now - gLastSleepStateLog >= std::chrono::milliseconds(200)) {
+                gLastSleepStateLog = now;
+                shouldLog          = true;
+            }
+        }
+        if (shouldLog) {
+            playback::log::info(
+                game::activeContext(),
+                "sleepState actor=0x{:x} sleeping={} wasSleeping={} heightOff={:.3f}->{:.3f} aabb={} setFn={}",
+                addr,
+                sleeping ? 1 : 0,
+                wasSleeping ? 1 : 0,
+                curHeightOff,
+                newHeightOff,
+                aabbSynced ? 1 : 0,
+                calledSetSleeping ? 1 : 0
+            );
+        }
+    }
 }
 
 ActorPosture readActorPosture(void* actor, AndroidGameAnchors const& a, bool player) {

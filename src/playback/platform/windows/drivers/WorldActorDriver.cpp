@@ -54,7 +54,9 @@
 #include <bit>
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/ecs/strict/StrictEntityContext.h"
+#include "mc/deps/vanilla_components/OffsetsComponent.h"
 #include "mc/deps/vanilla_components/OnGroundFlagComponent.h"
+#include "mc/deps/vanilla_components/PlayerIsSleepingFlagComponent.h"
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
@@ -511,12 +513,71 @@ struct AnimationTrack {
     core::replay::ReplayTrackState state{};
 };
 
+constexpr float kSleepingHeightOffset        = 0.2f;
+constexpr float kDefaultStandingHeightOffset = 1.62001f;
+
 void syncGround(Actor& a, bool onGround) {
     auto& ctx = a.getEntityContext();
     if (onGround) {
         if (!ctx.hasComponent<OnGroundFlagComponent>()) ctx.getRegistry().emplace<OnGroundFlagComponent>(ctx.mEntity);
     } else {
         ctx.removeComponent<OnGroundFlagComponent>();
+    }
+}
+
+void restoreSleepingState(Actor& a, float restoreOffset) {
+    auto& ctx     = a.getEntityContext();
+    bool  changed = false;
+    if (auto* offsets = ctx.tryGetComponent<OffsetsComponent>().as_ptr()) {
+        float const current = static_cast<float>(offsets->mHeightOffset);
+        if (!std::isfinite(current) || std::abs(current - restoreOffset) > 1e-3f) {
+            offsets->mHeightOffset = restoreOffset;
+            changed                = true;
+        }
+    }
+    if (ctx.hasComponent<PlayerIsSleepingFlagComponent>()) {
+        ctx.removeComponent<PlayerIsSleepingFlagComponent>();
+        changed = true;
+    }
+    if (changed) {
+        auto const pos = a.getPosition();
+        visuals::syncReplayEntityBoundingBox(a, {pos.x, pos.y, pos.z});
+    }
+}
+
+void syncSleeping(Actor& a, int64_t id, std::unordered_map<int64_t, float>& savedStandingHeightOffsets) {
+    if (!a.isPlayer()) return;
+    auto&      ctx      = a.getEntityContext();
+    bool const sleeping = a.getStatusFlag(ActorFlags::Sleeping);
+    bool const hasTag   = ctx.hasComponent<PlayerIsSleepingFlagComponent>();
+    auto*      offsets  = ctx.tryGetComponent<OffsetsComponent>().as_ptr();
+    bool       changed  = false;
+    if (sleeping) {
+        if (offsets) {
+            float const current = static_cast<float>(offsets->mHeightOffset);
+            auto [it, inserted] = savedStandingHeightOffsets.try_emplace(id, kDefaultStandingHeightOffset);
+            if (inserted && std::isfinite(current) && std::abs(current - kSleepingHeightOffset) > 1e-3f) {
+                it->second = current;
+            }
+            if (!std::isfinite(current) || std::abs(current - kSleepingHeightOffset) > 1e-3f) {
+                offsets->mHeightOffset = kSleepingHeightOffset;
+                changed                = true;
+            }
+        }
+        if (!hasTag) {
+            ctx.getRegistry().emplace<PlayerIsSleepingFlagComponent>(ctx.mEntity);
+            changed = true;
+        }
+        if (changed) {
+            auto const pos = a.getPosition();
+            visuals::syncReplayEntityBoundingBox(a, {pos.x, pos.y, pos.z});
+        }
+    } else {
+        auto const  savedIt       = savedStandingHeightOffsets.find(id);
+        bool const  hadSaved      = savedIt != savedStandingHeightOffsets.end();
+        float const restoreOffset = hadSaved ? savedIt->second : kDefaultStandingHeightOffset;
+        if (hadSaved) savedStandingHeightOffsets.erase(savedIt);
+        if (hadSaved || hasTag) restoreSleepingState(a, restoreOffset);
     }
 }
 
@@ -558,11 +619,32 @@ struct ReplayAnimations {
     WorldGuard                                               guard{};
     int                                                      committed{-1};
     std::unordered_map<int64_t, AnimationTrack>              tracks;
+    std::unordered_map<int64_t, float>                       savedStandingHeightOffsets;
     core::replay::ItemUseTickTracker                         itemUse;
+
+    void syncSleeping(Actor& a, int64_t id) { actor::syncSleeping(a, id, savedStandingHeightOffsets); }
+
+    void restoreAndClearSleeping(Actor& a, int64_t id) {
+        auto const it = savedStandingHeightOffsets.find(id);
+        if (it == savedStandingHeightOffsets.end()) return;
+        float const restoreOffset = it->second;
+        savedStandingHeightOffsets.erase(it);
+        restoreSleepingState(a, restoreOffset);
+    }
+
+    void restoreAllSleeping(Level& level, WorldGuard g) {
+        for (auto const& [id, restoreOffset] : savedStandingHeightOffsets) {
+            auto* a = level.fetchEntity(ActorUniqueID{id}, false);
+            if (a && a != local() && a->isPlayer() && dimensionIdValue(a->getDimensionId()) == g.dimensionId) {
+                restoreSleepingState(*a, restoreOffset);
+            }
+        }
+    }
 
     void clear() {
         for (auto const& [id, track] : tracks) visuals::removeReplayEntityWalkAnimation(track.key);
         tracks.clear();
+        savedStandingHeightOffsets.clear();
         itemUse.beginTick(false);
         committed = -1;
     }
@@ -615,6 +697,7 @@ struct ReplayAnimations {
             visuals::ReplaySubjectPosture&                                    posture;
 
             void onReset() {
+                if (self.guard == g) self.restoreAllSleeping(level, g);
                 self.clear();
                 self.source = store;
                 self.guard  = g;
@@ -627,17 +710,19 @@ struct ReplayAnimations {
                 bool const isSubj   = isPlayer && hasSubject && visuals::isReplaySubject(track.key);
                 return {resolved ? a : nullptr, sameId, isPlayer, isSubj};
             }
-            void removeWalk(int64_t, AnimationTrack const& track) {
+            void removeWalk(int64_t id, AnimationTrack const& track) {
                 visuals::removeReplayEntityWalkAnimation(track.key);
+                self.savedStandingHeightOffsets.erase(id);
             }
             void onBeginTickTrack(
-                int64_t,
+                int64_t                                id,
                 AnimationTrack const&                  track,
                 Actor*                                 a,
                 core::replay::ReplayTrackFinish const& finish,
                 bool                                   snap
             ) {
                 syncGround(*a, track.state.grounded);
+                if (a->isPlayer()) self.syncSleeping(*a, id);
                 publishWalk(*a, track, finish.walk);
                 // Sleeping and sneaking can change on ticks without a movement sample.
                 if (finish.capturePosture) {
@@ -689,7 +774,24 @@ struct ReplayAnimations {
             int                                         trackTick,
             bool                                        flag
         ) { core::replay::finishReplayTrack(trackState, decision, trackTick, flag, flag, flag, flag, flag); });
-        return core::replay::coordinateReplayAnimTick(tracks, itemUse, input, adapter);
+        auto const result = core::replay::coordinateReplayAnimTick(tracks, itemUse, input, adapter);
+        if (result.plan.beginTick) {
+            level.forEachPlayer([&](Player& p) {
+                if (&p != local() && dimensionIdValue(p.getDimensionId()) == g.dimensionId) {
+                    syncSleeping(p, p.getOrCreateUniqueID().rawID);
+                }
+                return true;
+            });
+            for (auto it = savedStandingHeightOffsets.begin(); it != savedStandingHeightOffsets.end();) {
+                auto* a = level.fetchEntity(ActorUniqueID{it->first}, false);
+                if (!a || a == local() || !a->isPlayer() || dimensionIdValue(a->getDimensionId()) != g.dimensionId) {
+                    it = savedStandingHeightOffsets.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return result;
     }
 };
 
@@ -701,6 +803,7 @@ Status applyEntityMoveSample(Context& c, WorldGuard g, ReplayAnimations& anim, c
         return invalid(__func__);
     if (a == local()) return stale(__func__);
     anim.sync(c, g);
+    if (a->isPlayer()) anim.syncSleeping(*a, s.actorUniqueId);
     auto const prev = a->getPosition();
     bool const riding = compat::isActorRiding(*a);
     pinMotion(*a, {s.x, s.y, s.z}, prev, {s.pitch, s.yaw}, s.headYaw, s.bodyYaw, riding);
@@ -734,6 +837,7 @@ Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim
     auto entity = *strict.mEntity;
     if (!entity.isNull()) visuals::removeReplayEntityPose({strict.mRegistryId, entity.mRawId});
     auto const uid = a->getOrCreateUniqueID().rawID;
+    anim.restoreAndClearSleeping(*a, uid);
     anim.itemUse.endUse(uid);
     anim.tracks.erase(uid);
     constexpr auto plan = core::replay::makeResetClearPlan();

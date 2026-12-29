@@ -1,6 +1,7 @@
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 
+#include <cstdint>
 #include <utility>
 
 namespace playback::core::protocol {
@@ -47,6 +48,131 @@ struct ParsedActorData {
     std::optional<std::uint64_t> flags2;
 };
 
+constexpr std::uint8_t  kNbtTagEnd       = 0;
+constexpr std::uint8_t  kNbtTagByte      = 1;
+constexpr std::uint8_t  kNbtTagShort     = 2;
+constexpr std::uint8_t  kNbtTagInt       = 3;
+constexpr std::uint8_t  kNbtTagLong      = 4;
+constexpr std::uint8_t  kNbtTagFloat     = 5;
+constexpr std::uint8_t  kNbtTagDouble    = 6;
+constexpr std::uint8_t  kNbtTagByteArray = 7;
+constexpr std::uint8_t  kNbtTagString    = 8;
+constexpr std::uint8_t  kNbtTagList      = 9;
+constexpr std::uint8_t  kNbtTagCompound  = 10;
+constexpr std::uint8_t  kNbtTagIntArray  = 11;
+constexpr std::uint8_t  kNbtTagLongArray = 12;
+constexpr std::uint32_t kMaxNbtDepth     = 64;
+
+bool skipNbtBytes(std::string_view& bytes, std::size_t n) noexcept {
+    if (n > bytes.size()) return false;
+    bytes.remove_prefix(n);
+    return true;
+}
+
+std::optional<std::uint8_t> readNbtU8(std::string_view& bytes) noexcept {
+    if (bytes.empty()) return std::nullopt;
+    auto const value = static_cast<std::uint8_t>(bytes.front());
+    bytes.remove_prefix(1);
+    return value;
+}
+
+std::optional<std::uint32_t> readNbtUVarInt32(std::string_view& bytes) {
+    auto const n = readVarUInt(bytes);
+    if (!n || *n > UINT32_MAX) return std::nullopt;
+    return static_cast<std::uint32_t>(*n);
+}
+
+std::optional<std::int32_t> readNbtZigZag32(std::string_view& bytes) {
+    auto const n = readNbtUVarInt32(bytes);
+    if (!n) return std::nullopt;
+    auto const u = *n;
+    return static_cast<std::int32_t>((u >> 1) ^ (std::uint32_t{0} - (u & 1u)));
+}
+
+std::optional<std::int64_t> readNbtZigZag64(std::string_view& bytes) {
+    auto const n = readVarUInt(bytes);
+    if (!n) return std::nullopt;
+    auto const u = *n;
+    return static_cast<std::int64_t>((u >> 1) ^ (std::uint64_t{0} - (u & 1u)));
+}
+
+bool skipNetworkNbtString(std::string_view& bytes) {
+    auto const len = readNbtUVarInt32(bytes);
+    return len && skipNbtBytes(bytes, *len);
+}
+
+bool skipNetworkNbtPayload(std::string_view& bytes, std::uint8_t tagType, std::uint32_t depth) {
+    switch (tagType) {
+    case kNbtTagByte:
+        return skipNbtBytes(bytes, 1);
+    case kNbtTagShort:
+        return skipNbtBytes(bytes, 2);
+    case kNbtTagInt:
+        return readNbtZigZag32(bytes).has_value();
+    case kNbtTagLong:
+        return readNbtZigZag64(bytes).has_value();
+    case kNbtTagFloat:
+        return skipNbtBytes(bytes, 4);
+    case kNbtTagDouble:
+        return skipNbtBytes(bytes, 8);
+    case kNbtTagByteArray: {
+        auto const len = readNbtZigZag32(bytes);
+        return len && *len >= 0 && skipNbtBytes(bytes, static_cast<std::size_t>(*len));
+    }
+    case kNbtTagString:
+        return skipNetworkNbtString(bytes);
+    case kNbtTagList: {
+        if (depth >= kMaxNbtDepth) return false;
+        auto const elemType = readNbtU8(bytes);
+        auto const len      = readNbtZigZag32(bytes);
+        if (!elemType || !len || *len < 0) return false;
+        if (*elemType == kNbtTagEnd) return *len == 0;
+        if (*elemType > kNbtTagLongArray) return false;
+        if (static_cast<std::size_t>(*len) > bytes.size()) return false;
+        for (std::int32_t i = 0; i < *len; ++i) {
+            if (!skipNetworkNbtPayload(bytes, *elemType, depth + 1u)) return false;
+        }
+        return true;
+    }
+    case kNbtTagCompound: {
+        if (depth >= kMaxNbtDepth) return false;
+        while (true) {
+            auto const childType = readNbtU8(bytes);
+            if (!childType) return false;
+            if (*childType == kNbtTagEnd) return true;
+            if (*childType > kNbtTagLongArray) return false;
+            if (!skipNetworkNbtString(bytes)) return false;
+            if (!skipNetworkNbtPayload(bytes, *childType, depth + 1u)) return false;
+        }
+    }
+    case kNbtTagIntArray: {
+        auto const len = readNbtZigZag32(bytes);
+        if (!len || *len < 0 || static_cast<std::size_t>(*len) > bytes.size()) return false;
+        for (std::int32_t i = 0; i < *len; ++i) {
+            if (!readNbtZigZag32(bytes)) return false;
+        }
+        return true;
+    }
+    case kNbtTagLongArray: {
+        auto const len = readNbtZigZag32(bytes);
+        if (!len || *len < 0 || static_cast<std::size_t>(*len) > bytes.size()) return false;
+        for (std::int32_t i = 0; i < *len; ++i) {
+            if (!readNbtZigZag64(bytes)) return false;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+bool skipNetworkNbtCompound(std::string_view& bytes) {
+    auto const rootType = readNbtU8(bytes);
+    if (!rootType || *rootType != kNbtTagCompound) return false;
+    if (!skipNetworkNbtString(bytes)) return false;
+    return skipNetworkNbtPayload(bytes, kNbtTagCompound, 0u);
+}
+
 std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, bool duplicateDataItemType) {
     auto var32 = [&]() -> std::optional<std::uint32_t> {
         auto n = readVarUInt(bytes);
@@ -85,7 +211,9 @@ std::optional<ParsedActorData> parseSetActorDataFields(std::string_view bytes, b
             if (!length || !skip(*length)) return {};
             break;
         }
-        case ItemType::Compound: return {}; // No length prefix: never guess the next item boundary.
+        case ItemType::Compound:
+            if (!skipNetworkNbtCompound(bytes)) return {};
+            break;
         case ItemType::Pos: if (!var32() || !var32() || !var32()) return {}; break;
         case ItemType::Long: {
             auto encoded = readVarUInt(bytes);

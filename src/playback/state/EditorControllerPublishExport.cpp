@@ -216,10 +216,25 @@ void EditorController::publishState(bool hudVisible) {
         float vz = entity.z;
         if (sampleTime) {
             if (auto const eye = mSession.sampleEntityAnchor(*sampleTime, entity.choice)) {
-                float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
-                vx                    = eye->x;
-                vy                    = eye->y - eyeHeight;
-                vz                    = eye->z;
+                bool sleeping = false;
+                if (entity.player) {
+                    for (auto const& pv : state.replayPlayers) {
+                        bool const match = (pv.recorder && entity.recorder)
+                                        || (!pv.recorder && !entity.recorder && entity.choice == pv.uuid);
+                        if (match) {
+                            sleeping = pv.sleeping;
+                            break;
+                        }
+                    }
+                }
+                // Sleeping anchors come from the low bed camera rather than standing eye height.
+                constexpr float kPlayerSleepingEyeHeight = 0.2f;
+                float const     eyeHeight =
+                    entity.player ? std::min(sleeping ? kPlayerSleepingEyeHeight : 1.62f, entity.height)
+                                  : entity.height * 0.85f;
+                vx = eye->x;
+                vy = eye->y - eyeHeight;
+                vz = eye->z;
             }
         }
         state.viewportEntities.push_back({

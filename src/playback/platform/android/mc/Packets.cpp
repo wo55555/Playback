@@ -49,6 +49,9 @@
 
 namespace playback::game::world {
 void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn);
+namespace internal {
+bool duplicateDataItemType(Runtime& rt);
+}
 }
 
 namespace playback::platform::android {
@@ -1054,8 +1057,21 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             auto const targetUuid = initial.uuid;
             // SetActorData queues into AssignSynchedActorDataComponent, which stays stale while replay is paused.
             if (isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
-                bool const duplicate = core::protocol::isGameVersionAtLeast(a.majorLine, 60);
-                if (auto const flags = core::protocol::parseActorFlagsBoth(payload, duplicate)) {
+                auto const duplicate = [&]() noexcept -> std::optional<bool> {
+                    // 0 = unknown, 1 = false, 2 = true. Game wire format is fixed per process.
+                    static std::atomic<std::uint8_t> cached{0};
+                    auto const                       state = cached.load(std::memory_order_acquire);
+                    if (state != 0) return state == 2;
+                    try {
+                        bool const dup = game::world::internal::duplicateDataItemType(*this);
+                        cached.store(dup ? 2u : 1u, std::memory_order_release);
+                        return dup;
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                }();
+                if (auto const flags = duplicate ? core::protocol::parseActorFlagsBoth(payload, *duplicate)
+                                                 : std::nullopt) {
                     auto const setStatusFlag =
                         reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa));
                     auto* const entity = static_cast<std::byte*>(initial.player) + sizeof(void*);
@@ -1104,11 +1120,14 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
                             static_cast<int>(core::protocol::kActorFlagTransitionBlocking),
                             (high & (std::uint64_t{1} << (core::protocol::kActorFlagTransitionBlocking - 64))) != 0
                         );
+                        bool const sleeping =
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagSleeping - 64))) != 0;
                         setStatusFlag(
                             entity,
                             static_cast<int>(core::protocol::kActorFlagSleeping),
-                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagSleeping - 64))) != 0
+                            sleeping
                         );
+                        mc::syncPlayerSleepingState(*this, initial.player, sleeping);
                         setStatusFlag(
                             entity,
                             static_cast<int>(core::protocol::kActorFlagCrawling),
@@ -1353,6 +1372,7 @@ void AndroidGameRuntime::clearCapturedNetworkState() {
         mCapturedServerNetId.fill(0);
     }
     clearBlockPickState();
+    mc::clearPlayerSleepingStateCache();
 }
 
 AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId) {

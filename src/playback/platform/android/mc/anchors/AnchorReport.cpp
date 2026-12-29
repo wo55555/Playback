@@ -978,6 +978,17 @@ AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors) {
             --summary.total;
             continue;
         }
+        // Mutually-exclusive else-if fallback rows in ResolveEntitiesRender.cpp are only populated
+        // when their paired primary VA is unresolved.
+        if ((row.name == "playerFirstPersonAnimFlagOff" && anchors.playerSetFirstPersonAnimFlagVa != 0)
+            || (row.name == "itemStackIsNullVa" && anchors.playerIsUsingItemVa != 0)
+            || ((row.name == "suppliesGateOff" || row.name == "suppliesContainerOff"
+                 || row.name == "suppliesSelectedSlotOff" || row.name == "containerGetItemSlotOff")
+                && anchors.playerInvGetSelectedItemVa != 0)
+            || (row.name == "itemGetMaxUseDurationSlotOff" && anchors.itemStackGetMaxUseDurationVa != 0)) {
+            --summary.total;
+            continue;
+        }
         if (row.resolved(anchors)) {
             ++summary.resolved;
         } else {
