@@ -122,16 +122,25 @@ void SetFreezeKeyframe::execute(model::EditorStateExt& state) {
     mBefore.reset();
     if (state.freezeTrack.locked) return;
 
-    auto const it = state.freezeTrack.keysByTick.find(clampTick(mTick, state.totalTicks));
-    if (it == state.freezeTrack.keysByTick.end()) return;
-
+    int const tick         = clampTick(mTick, state.totalTicks);
     int const clampedDelay = model::clampFreezeDelayTicks(mFrozenDelay);
-    if (it->second.frozen == mFrozen && it->second.frozenDelay == clampedDelay) return;
+    if (auto const it = state.freezeTrack.keysByTick.find(tick);
+        it != state.freezeTrack.keysByTick.end() && it->second.frozen == mFrozen
+        && it->second.frozenDelay == clampedDelay) {
+        return;
+    }
 
     ClipOps::syncActiveSceneFromWorking(state);
-    mBefore                = state;
-    it->second.frozen      = mFrozen;
-    it->second.frozenDelay = clampedDelay;
+    mBefore = state;
+    model::FreezeKeyframe key;
+    if (auto const it = state.freezeTrack.keysByTick.find(tick); it != state.freezeTrack.keysByTick.end()) {
+        key = it->second;
+    } else {
+        state.freezeTrack.present = true;
+    }
+    key.frozen      = mFrozen;
+    key.frozenDelay = clampedDelay;
+    state.freezeTrack.keysByTick.insert_or_assign(tick, std::move(key));
     ClipOps::syncActiveSceneFromWorking(state);
 }
 

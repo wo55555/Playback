@@ -120,15 +120,23 @@ void SetSpeedKeyframeValue::execute(model::EditorStateExt& state) {
     mBefore.reset();
     if (state.speedTrack.locked) return;
 
-    auto const it = state.speedTrack.keysByTick.find(clampTick(mTick, state.totalTicks));
-    if (it == state.speedTrack.keysByTick.end()) return;
-
+    int const   tick    = clampTick(mTick, state.totalTicks);
     float const clamped = model::clampSpeedKeyframeValue(mSpeed);
-    if (std::abs(it->second.speed - clamped) < 1e-6f) return;
+    if (auto const it = state.speedTrack.keysByTick.find(tick);
+        it != state.speedTrack.keysByTick.end() && std::abs(it->second.speed - clamped) < 1e-6f) {
+        return;
+    }
 
     ClipOps::syncActiveSceneFromWorking(state);
-    mBefore          = state;
-    it->second.speed = clamped;
+    mBefore = state;
+    model::SpeedKeyframe key;
+    if (auto const it = state.speedTrack.keysByTick.find(tick); it != state.speedTrack.keysByTick.end()) {
+        key = it->second;
+    } else {
+        state.speedTrack.present = true;
+    }
+    key.speed = clamped;
+    state.speedTrack.keysByTick.insert_or_assign(tick, std::move(key));
     ClipOps::syncActiveSceneFromWorking(state);
 }
 
