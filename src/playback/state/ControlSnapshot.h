@@ -44,11 +44,17 @@ struct ControlAuditEntry {
 
 struct ControlSnapshot {
     std::uint64_t                      revision         = 0;
+    std::uint64_t                      frameSeq         = 0;
+    std::uint64_t                      seekGeneration   = 0;
     int                                pid              = 0;
     std::string                        platform;
+    std::string                        loadPhase        = "idle";
+    std::string                        cameraMode       = "free";
     bool                               replayActive     = false;
     bool                               replayPaused     = false;
     bool                               exportActive     = false;
+    bool                               editorVisible    = false;
+    bool                               browserVisible   = false;
     bool                               recordingVisible = false;
     EditorState                        editor;
     core::replay::WorldDriverTelemetry telemetry{};

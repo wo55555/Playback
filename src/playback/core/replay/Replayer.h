@@ -171,7 +171,9 @@ public:
     [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept;
     [[nodiscard]] bool                      isSeekDrainPending() const noexcept;
     // Game-thread only — copy into immutable ControlSnapshot before cross-thread reads.
-    [[nodiscard]] WorldDriverTelemetry      worldDriverTelemetry() const { return mDriver.telemetry(); }
+    [[nodiscard]] WorldDriverTelemetry worldDriverTelemetry() const { return mDriver.telemetry(); }
+    // Game-thread only.
+    [[nodiscard]] WorldSync::Phase worldSyncPhase() const noexcept { return mDriver.sync().phase(); }
 
     // Lifecycle
     [[nodiscard]] bool                              start(std::filesystem::path const& filePath);

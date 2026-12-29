@@ -909,37 +909,88 @@ void Playback::setAgentUiTreeReader(control::ControlHost::ReadUiTreeFn reader) {
 void Playback::publishControlSnapshot() {
     if (!mControlActive.load(std::memory_order_acquire)) return;
 
-    bool debugEnabled = false;
+    struct LastControlMeta {
+        Playback const* owner         = nullptr;
+        bool            replayActive  = false;
+        bool            replayPaused  = false;
+        bool            exportActive  = false;
+        bool            editorVisible = false;
+        bool            seekPending   = false;
+        char const*     loadPhase     = "idle";
+    };
+    static LastControlMeta sLastMeta{};
+
+    bool            debugEnabled = false;
+    LastControlMeta lastMeta{};
     {
         std::lock_guard lock(mControlMutex);
         if (!mControlHost || !mControlHost->isRunning()) return;
         debugEnabled = mControlHost->isDebugEnabled();
+        lastMeta     = sLastMeta;
     }
 
-    auto&      editorCtx    = mEditor->editorContext();
-    auto const rev          = editorCtx.revision();
-    auto const telemetry    = mReplayer->worldDriverTelemetry();
-    bool const replayActive = mReplayer->isActive();
-    bool const replayPaused = telemetry.paused;
-    auto const now          = std::chrono::steady_clock::now();
-    bool const force        = mControlSnapshotDirty.exchange(false, std::memory_order_acq_rel);
-    bool const revChanged   = (rev != mLastControlRevision);
-    bool const tickChanged  = replayActive && !replayPaused && (telemetry.currentTick != mLastControlTick);
-    bool const elapsed      = (mLastControlPublish.time_since_epoch().count() == 0)
-                           || ((now - mLastControlPublish) >= std::chrono::milliseconds(100));
-    if (!force && !revChanged && !tickChanged && !elapsed) return;
+    auto&             editorCtx     = mEditor->editorContext();
+    auto const        rev           = editorCtx.revision();
+    auto const        telemetry     = mReplayer->worldDriverTelemetry();
+    bool const        replayActive  = mReplayer->isActive();
+    bool const        replayPaused  = telemetry.paused;
+    bool const        exportActive  = mExport->isExportActive();
+    bool const        editorVisible = editorCtx.editorVisible();
+    bool const        seekPending   = editorCtx.previewFlags().seekPending;
+    auto const        syncPhase     = mReplayer->worldSyncPhase();
+    char const* const loadPhase     = [&]() -> char const* {
+        if (telemetry.sessionFailed) return "failed";
+        switch (syncPhase) {
+        case core::replay::WorldSync::Phase::Leaving:
+        case core::replay::WorldSync::Phase::CleaningUp:
+            return "closing";
+        case core::replay::WorldSync::Phase::Launching:
+            return "loading";
+        case core::replay::WorldSync::Phase::Active:
+            return mReplayer->isReplayWorldReady() ? "ready" : "loading";
+        case core::replay::WorldSync::Phase::Failed:
+            return "failed";
+        case core::replay::WorldSync::Phase::Idle:
+            return !replayActive ? "idle" : (mReplayer->isReplayWorldReady() ? "ready" : "loading");
+        }
+        return "idle";
+    }();
+    auto const        now           = std::chrono::steady_clock::now();
+    bool const        force         = mControlSnapshotDirty.exchange(false, std::memory_order_acq_rel);
+    bool const        firstPublish =
+        (mLastControlPublish.time_since_epoch().count() == 0) || (lastMeta.owner != this);
+    bool const stateChanged = (rev != mLastControlRevision) || (replayActive != lastMeta.replayActive)
+                           || (exportActive != lastMeta.exportActive)
+                           || (std::string_view(loadPhase) != std::string_view(lastMeta.loadPhase))
+                           || (replayPaused != lastMeta.replayPaused) || (editorVisible != lastMeta.editorVisible)
+                           || (seekPending != lastMeta.seekPending);
+    bool const tickChanged = replayActive && !replayPaused && (telemetry.currentTick != mLastControlTick);
+    bool const elapsed     = firstPublish || ((now - mLastControlPublish) >= std::chrono::milliseconds(100));
+    if (!force && !stateChanged && !tickChanged && !elapsed) return;
 
     auto snap              = std::make_shared<state::ControlSnapshot>();
     snap->revision         = rev;
+    snap->frameSeq         = editorCtx.frameSeq();
+    snap->seekGeneration   = mReplayer->seekFinishCount();
     snap->pid              = control::currentProcessId();
     snap->platform         = control::currentPlatformName();
+    snap->loadPhase        = loadPhase;
     snap->replayActive     = replayActive;
     snap->replayPaused     = replayPaused;
-    snap->exportActive     = mExport->isExportActive();
+    snap->exportActive     = exportActive;
     snap->recordingVisible = mEditor->binding().recordingVm.isDialogVisible();
     snap->editor           = editorCtx.snapshot();
-    snap->telemetry        = telemetry;
-    snap->scopes           = {"read", "edit", "export"};
+    snap->editorVisible    = snap->editor.editorVisible;
+    snap->browserVisible   = snap->editor.browser.visible;
+    if (snap->editor.followingRecordedPlayer) {
+        snap->cameraMode = snap->editor.followThirdPerson ? "3p" : "1p";
+    } else if (!snap->editor.previewFreeView && snap->editor.timelinePreviewActive) {
+        snap->cameraMode = "timeline";
+    } else {
+        snap->cameraMode = "free";
+    }
+    snap->telemetry = telemetry;
+    snap->scopes    = {"read", "edit", "export"};
     if (debugEnabled) snap->scopes.emplace_back("debug");
     snap->capturedAt = formatUtcIso8601(std::chrono::system_clock::now());
 
@@ -948,6 +999,15 @@ void Playback::publishControlSnapshot() {
     mLastControlPublish  = now;
 
     std::lock_guard lock(mControlMutex);
+    sLastMeta = LastControlMeta{
+        .owner         = this,
+        .replayActive  = replayActive,
+        .replayPaused  = replayPaused,
+        .exportActive  = exportActive,
+        .editorVisible = editorVisible,
+        .seekPending   = seekPending,
+        .loadPhase     = loadPhase,
+    };
     if (mControlHost && mControlHost->isRunning()) {
         mControlHost->publishSnapshot(std::move(snap));
     }

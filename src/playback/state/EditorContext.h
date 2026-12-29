@@ -49,6 +49,8 @@ public:
 
     [[nodiscard]] std::uint64_t revision() const;
 
+    [[nodiscard]] std::uint64_t frameSeq() const noexcept;
+
     void submit(EditorAction action);
 
     void submitCommand(CommandEnvelope envelope);
@@ -79,6 +81,8 @@ private:
     mutable std::mutex            mMutex;
     EditorState                   mState;
     std::uint64_t                 mRevision{0};
+    std::atomic<std::uint64_t>    mFrameSeq{0};
+    bool                          mHasPublished{false};
     CommandLedger                 mCommandLedger;
 };
 
