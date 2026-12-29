@@ -766,27 +766,33 @@ public:
 
 private:
     void run() {
+        bool retryAccept = false;
         while (!mStopRequested.load(std::memory_order_acquire)) {
-            WSAEVENT events[2]{mWakeEvent.get(), mListenEvent.get()};
-            DWORD const waitResult = WSAWaitForMultipleEvents(2, events, FALSE, kPollTimeoutMs, FALSE);
-            if (mStopRequested.load(std::memory_order_acquire)) break;
-            if (waitResult == WSA_WAIT_FAILED) break;
-            if (waitResult == WSA_WAIT_TIMEOUT) continue;
-            if (waitResult == WAIT_OBJECT_0) break;
-            if (waitResult != WAIT_OBJECT_0 + 1) continue;
+            if (!retryAccept) {
+                WSAEVENT    events[2]{mWakeEvent.get(), mListenEvent.get()};
+                DWORD const waitResult = WSAWaitForMultipleEvents(2, events, FALSE, kPollTimeoutMs, FALSE);
+                if (mStopRequested.load(std::memory_order_acquire)) break;
+                if (waitResult == WSA_WAIT_FAILED) break;
+                if (waitResult == WSA_WAIT_TIMEOUT) continue;
+                if (waitResult == WAIT_OBJECT_0) break;
+                if (waitResult != WAIT_OBJECT_0 + 1) continue;
 
-            WSANETWORKEVENTS netEvents{};
-            if (WSAEnumNetworkEvents(mListenSocket.get(), mListenEvent.get(), &netEvents) == SOCKET_ERROR) break;
-            if ((netEvents.lNetworkEvents & FD_CLOSE) != 0) break;
-            if ((netEvents.lNetworkEvents & FD_ACCEPT) == 0) continue;
+                WSANETWORKEVENTS netEvents{};
+                if (WSAEnumNetworkEvents(mListenSocket.get(), mListenEvent.get(), &netEvents) == SOCKET_ERROR) break;
+                if ((netEvents.lNetworkEvents & FD_CLOSE) != 0) break;
+                if ((netEvents.lNetworkEvents & FD_ACCEPT) == 0) continue;
 
-            if (netEvents.iErrorCode[FD_ACCEPT_BIT] != 0) {
-                int const acceptErr = netEvents.iErrorCode[FD_ACCEPT_BIT];
-                if (acceptErr == WSAEMFILE || acceptErr == WSAENOBUFS) {
-                    WSAEVENT wakeEv = mWakeEvent.get();
-                    (void)WSAWaitForMultipleEvents(1, &wakeEv, FALSE, kAcceptErrorBackoffMs, FALSE);
+                if (netEvents.iErrorCode[FD_ACCEPT_BIT] != 0) {
+                    int const acceptErr = netEvents.iErrorCode[FD_ACCEPT_BIT];
+                    retryAccept         = true;
+                    if (acceptErr == WSAEMFILE || acceptErr == WSAENOBUFS) {
+                        WSAEVENT    wakeEv = mWakeEvent.get();
+                        DWORD const backoffWait =
+                            WSAWaitForMultipleEvents(1, &wakeEv, FALSE, kAcceptErrorBackoffMs, FALSE);
+                        if (mStopRequested.load(std::memory_order_acquire) || backoffWait == WAIT_OBJECT_0) break;
+                    }
+                    continue;
                 }
-                continue;
             }
 
             while (!mStopRequested.load(std::memory_order_acquire)) {
@@ -795,13 +801,23 @@ private:
                 SOCKET      rawClient = accept(mListenSocket.get(), reinterpret_cast<sockaddr*>(&peer), &peerLen);
                 if (rawClient == INVALID_SOCKET) {
                     int const err = WSAGetLastError();
-                    if (err == WSAEWOULDBLOCK) break;
-                    if (err == WSAEMFILE || err == WSAENOBUFS) {
-                        WSAEVENT wakeEv = mWakeEvent.get();
-                        (void)WSAWaitForMultipleEvents(1, &wakeEv, FALSE, kAcceptErrorBackoffMs, FALSE);
+                    if (err == WSAEWOULDBLOCK) {
+                        retryAccept = false;
+                        break;
                     }
+                    if (err == WSAEMFILE || err == WSAENOBUFS) {
+                        retryAccept        = true;
+                        WSAEVENT    wakeEv = mWakeEvent.get();
+                        DWORD const backoffWait =
+                            WSAWaitForMultipleEvents(1, &wakeEv, FALSE, kAcceptErrorBackoffMs, FALSE);
+                        if (mStopRequested.load(std::memory_order_acquire) || backoffWait == WAIT_OBJECT_0) return;
+                        break;
+                    }
+                    retryAccept = false;
                     break;
                 }
+
+                retryAccept = false;
 
                 UniqueSocket client(rawClient);
                 (void)WSAEventSelect(client.get(), nullptr, 0);

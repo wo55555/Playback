@@ -20,6 +20,7 @@ namespace playback::control {
 struct ControlHost::RouterSlot {
     std::mutex                         mutex;
     std::shared_ptr<ControlHttpRouter> router;
+    bool                               shuttingDown = false;
 };
 
 namespace {
@@ -116,10 +117,18 @@ std::string serializeEndpointInfo(st::ControlEndpointInfo const& info) {
         {"transport", info.transport},
         {"updated_at", info.updatedAt},
     };
-    std::string dumped = payload.dump(2);
+    struct TokenWiper {
+        std::string* token = nullptr;
+        ~TokenWiper() noexcept {
+            if (token) {
+                wipeString(*token);
+            }
+        }
+    } tokenWiper{};
     if (auto it = payload.find("token"); it != payload.end() && it->is_string()) {
-        wipeString(it->get_ref<std::string&>());
+        tokenWiper.token = &it->get_ref<std::string&>();
     }
+    std::string dumped = payload.dump(2);
     dumped.push_back('\n');
     return dumped;
 }
@@ -154,23 +163,23 @@ st::CommandReceipt makeErrorReceipt(
     return receipt;
 }
 
-HttpResponse makeStartingResponse() {
+HttpResponse makeNotReadyResponse(char const* message) {
     json const payload = {
         {"jsonrpc", "2.0"},
         {"id", nullptr},
         {"error",
          {
              {"code", -32007},
-             {"message", "Control host is starting."},
+             {"message", message},
              {"data",
               {
                   {"type", "urn:playback:error:NOT_READY"},
                   {"title", "Not Ready"},
                   {"status", 409},
-                  {"detail", "Control host is starting."},
+                  {"detail", message},
                   {"instance", ""},
                   {"code", "NOT_READY"},
-                  {"reason", "Control host is starting."},
+                  {"reason", message},
                   {"valid_options", json::array({"control.snapshot"})},
                   {"next_action", "control.snapshot"},
                   {"hint", "control.snapshot"},
@@ -250,12 +259,16 @@ bool ControlHost::applyConfig(st::ControlConfig const& cfg, std::string& outErro
 
     HttpHandler handler = [slot](HttpRequest const& req) -> HttpResponse {
         std::shared_ptr<ControlHttpRouter> router;
+        bool                               shuttingDown = false;
         {
             std::lock_guard lock(slot->mutex);
-            router = slot->router;
+            router       = slot->router;
+            shuttingDown = slot->shuttingDown;
         }
         if (!router) {
-            return makeStartingResponse();
+            return makeNotReadyResponse(
+                shuttingDown ? "Control host is shutting down." : "Control host is starting."
+            );
         }
         return router->handle(req);
     };
@@ -442,6 +455,7 @@ void ControlHost::stopLocked() noexcept {
         std::shared_ptr<RouterSlot> slot = std::move(mActiveRouterSlot);
         if (slot) {
             std::lock_guard lock(slot->mutex);
+            slot->shuttingDown = true;
             slot->router.reset();
         }
 

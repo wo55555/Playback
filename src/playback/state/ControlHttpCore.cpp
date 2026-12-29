@@ -1896,7 +1896,7 @@ HttpResponse ControlHttpRouter::handle(HttpRequest const& req) {
 
         auto const startTime  = std::chrono::steady_clock::now();
         auto const deadline   = startTime + std::chrono::milliseconds(timeoutMs);
-        auto const isStopping = [&]() noexcept -> bool { return mCallbacks.isStopping && mCallbacks.isStopping(); };
+        auto const isStopping = [&]() -> bool { return mCallbacks.isStopping && mCallbacks.isStopping(); };
 
         std::shared_ptr<st::ControlSnapshot const> lastSnap;
         auto const makeStoppingResponse = [&]() {

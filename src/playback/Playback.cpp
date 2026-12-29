@@ -272,13 +272,11 @@ game::Status Playback::start() {
             int        cfgPort      = state::kDefaultControlPort;
             {
                 std::lock_guard lock(mControlMutex);
-                enabled      = mControlConfig.enabled;
+                enabled      = mPersistedControlConfig.enabled;
                 debugEnabled = st.running ? st.debugEnabled : mControlConfig.debugEnabled;
-                cfgPort      = mControlConfig.port;
+                cfgPort      = mPersistedControlConfig.port;
             }
-            int const port = (cfgPort >= 1024 && cfgPort <= 65535)
-                                 ? cfgPort
-                                 : ((st.port >= 1024 && st.port <= 65535) ? st.port : state::kDefaultControlPort);
+            int const port = (cfgPort >= 1024 && cfgPort <= 65535) ? cfgPort : state::kDefaultControlPort;
             return state::editor::AgentControlUiState{
                 .available    = true,
                 .enabled      = enabled,
