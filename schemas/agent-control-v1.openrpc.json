@@ -3,7 +3,7 @@
   "info": {
     "title": "Playback Agent Control API",
     "version": "1.0.0",
-    "description": "Default-OFF local loopback JSON-RPC 2.0 control contract for Playback debugging/testing (debug scope) and AI editing (edit/export scopes). Transport: POST /rpc over 127.0.0.1 with mandatory non-empty CSPRNG Bearer token and strict Origin + Host validation (localhost, 127.0.0.1, [::1]); literal 'Origin: null' MUST be hard-rejected with HTTP 403 (ORIGIN_FORBIDDEN) — only absent Origin from non-browser clients is allowed. Untrusted .playback data (filenames, player names, chat messages, metadata) MUST never be interpolated into tools/list descriptions or instructions; isolate in structuredContent, sanitize control characters, and bound lengths. MCP bridge targets MCP 2026-07-28 stateless core (no initialize handshake, no Mcp-Session-Id, no HTTP GET stream; requires MCP-Protocol-Version: 2026-07-28, Mcp-Method, and Mcp-Name for tools/call, resources/read, prompts/get; deterministic tools/list ordering scoped only by auth; SSE disconnect cancels in-flight request). Errors follow SEP-1303 dichotomy (business/param validation returns isError: true with self-correcting content and omitted/empty structuredContent; protocol/invalid-handle errors return JSON-RPC -32602 with RFC 9457 data). Long-running export.start and control.wait support io.modelcontextprotocol/tasks (SEP-2663: tasks/get, tasks/update, cooperative tasks/cancel; isError: true ends in task state 'completed'). Idempotency follows IETF Idempotency-Key draft-09 (400 missing -> 422 payload mismatch -> 409 in-flight -> replay deterministic Executed; never cache transient Rejected). RFC 7396 Merge Patch replaces arrays wholesale; keyframes/tracks/clips MUST use ID- or tick-addressed upsert/remove commands. Android connects directly via adb forward."
+    "description": "Default-OFF local loopback JSON-RPC 2.0 control contract for Playback debugging/testing (debug scope) and AI editing (edit/export scopes). Transport: POST /rpc over 127.0.0.1 (max body 256 KiB / 262144 bytes) with mandatory non-empty CSPRNG Bearer token and strict Origin + Host validation (localhost, 127.0.0.1, [::1]); literal 'Origin: null' MUST be hard-rejected with HTTP 403 (ORIGIN_FORBIDDEN) — only absent Origin from non-browser clients is allowed. Untrusted .playback data (filenames, player names, chat messages, metadata) MUST never be interpolated into tools/list descriptions or instructions; isolate in structuredContent, sanitize control characters, and bound lengths. MCP bridge targets MCP 2026-07-28 stateless core (no initialize handshake, no Mcp-Session-Id, no HTTP GET stream; requires MCP-Protocol-Version: 2026-07-28, Mcp-Method, and Mcp-Name for tools/call, resources/read, prompts/get; deterministic tools/list ordering scoped only by auth; SSE disconnect cancellation is future optional for streaming responses). Errors follow SEP-1303 dichotomy (business/param validation returns isError: true with self-correcting content and omitted/empty structuredContent; protocol/invalid-handle errors return JSON-RPC -32602 with RFC 9457 data). Long-running export.start and control.wait support io.modelcontextprotocol/tasks (SEP-2663: tasks/get, tasks/update, cooperative tasks/cancel; isError: true ends in task state 'completed'). Idempotency follows IETF Idempotency-Key draft-09 (400 missing -> 422 payload mismatch -> 409 in-flight -> replay deterministic Executed; never cache transient Rejected). RFC 7396 Merge Patch replaces arrays wholesale; keyframes/tracks/clips MUST use ID- or tick-addressed upsert/remove commands. Android connects directly via adb forward."
   },
   "x-mcp-transport": {
     "protocol_version": "2026-07-28",
@@ -27,7 +27,9 @@
       ]
     },
     "deterministic_tools_list": true,
-    "sse_disconnect_cancels_inflight": true,
+    "max_body_bytes": 262144,
+    "sse_disconnect_cancels_inflight": false,
+    "sse_disconnect_cancels_inflight_note": "Future optional; current HTTP bridge returns synchronous JSON responses.",
     "origin_null_policy": "reject_403_ORIGIN_FORBIDDEN",
     "untrusted_playback_data_isolation": {
       "sources": [
@@ -59,14 +61,14 @@
       }
     },
     {
-      "uri": "playback://features",
-      "description": "Platform, game version, replay, and export capability matrix.",
+      "uri": "playback://replays",
+      "description": "Sanitized replay browser entries from replay.list.",
       "scope": "read",
       "annotations": {
         "audience": [
           "assistant"
         ],
-        "priority": 0.8
+        "priority": 0.7
       }
     },
     {
@@ -94,8 +96,8 @@
     },
     {
       "uri": "playback://audit/recent",
-      "description": "Recent redacted control calls from the in-memory audit ring buffer.",
-      "scope": "read",
+      "description": "Recent redacted control calls from the in-memory audit ring buffer (debug scope).",
+      "scope": "debug",
       "annotations": {
         "audience": [
           "user",
@@ -217,8 +219,8 @@
       ]
     },
     {
-      "name": "control.audit_recent",
-      "summary": "Return recent redacted control calls from the in-memory audit ring buffer.",
+      "name": "control.snapshot",
+      "summary": "Read an immutable ControlSnapshot view (compact summary by default or a named section).",
       "tags": [
         {
           "name": "control"
@@ -233,12 +235,254 @@
       },
       "params": [
         {
+          "name": "section",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "all",
+              "editor",
+              "telemetry",
+              "players",
+              "cameras",
+              "export"
+            ],
+            "default": "summary"
+          }
+        }
+      ],
+      "result": {
+        "name": "snapshot",
+        "schema": {
+          "$ref": "#/components/schemas/SnapshotSectionResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/ORIGIN_FORBIDDEN"
+        },
+        {
+          "$ref": "#/components/errors/HOST_FORBIDDEN"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "control.dispatch",
+      "summary": "Dispatch a typed editor, replay, or export action with optional expected_revision and idempotency_key.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "action",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "toggle_pause",
+              "set_paused",
+              "seek",
+              "set_speed",
+              "stop_replay",
+              "toggle_editor_ui",
+              "set_editor_ui_hidden",
+              "undo",
+              "redo",
+              "add_camera",
+              "delete_camera",
+              "select_camera",
+              "set_follow_recorded_player",
+              "set_follow_third_person",
+              "set_free_camera",
+              "cancel_export",
+              "pause_export",
+              "resume_export",
+              "start_export",
+              "save_project",
+              "close_replay_browser",
+              "open_replay_browser",
+              "refresh_replay_browser",
+              "open_replay",
+              "teleport_to_recorded_player"
+            ]
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "request_id",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "control.receipt",
+      "summary": "Look up a previously dispatched command receipt by request_id.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt_lookup",
+        "schema": {
+          "$ref": "#/components/schemas/ReceiptLookupResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "recording.status",
+      "summary": "Read current recording UI visibility and replay/export activity flags.",
+      "tags": [
+        {
+          "name": "recording"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "recording_status",
+        "schema": {
+          "$ref": "#/components/schemas/RecordingStatus"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "control.audit",
+      "summary": "Return recent redacted control calls from the in-memory audit ring buffer (debug scope).",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "debug",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
           "name": "limit",
           "required": false,
           "schema": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 200,
+            "maximum": 128,
             "default": 50
           }
         }
@@ -255,6 +499,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
         },
         {
           "$ref": "#/components/errors/INVALID_PARAMS"
@@ -606,34 +853,6 @@
         },
         {
           "$ref": "#/components/errors/INVALID_PARAMS"
-        }
-      ]
-    },
-    {
-      "name": "state.summary",
-      "summary": "Get compact summary of replay playback, active scene, revision, undo stack, and export state.",
-      "tags": [
-        {
-          "name": "state"
-        }
-      ],
-      "x-playback-scope": "read",
-      "x-mcp-annotations": {
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-      },
-      "params": [],
-      "result": {
-        "name": "summary",
-        "schema": {
-          "$ref": "#/components/schemas/StateSummary"
-        }
-      },
-      "errors": [
-        {
-          "$ref": "#/components/errors/AUTH_REQUIRED"
         }
       ]
     },
@@ -3348,6 +3567,82 @@
           }
         }
       },
+      "SnapshotSectionResult": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "captured_at": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "ReceiptLookupResult": {
+        "type": "object",
+        "required": [
+          "found"
+        ],
+        "properties": {
+          "found": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/CommandReceipt"
+          }
+        }
+      },
+      "RecordingStatus": {
+        "type": "object",
+        "required": [
+          "revision",
+          "recording_visible",
+          "replay_active",
+          "export_active",
+          "captured_at"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "recording_visible": {
+            "type": "boolean"
+          },
+          "replay_active": {
+            "type": "boolean"
+          },
+          "export_active": {
+            "type": "boolean"
+          },
+          "captured_at": {
+            "type": "string"
+          }
+        }
+      },
       "AuditEntry": {
         "type": "object",
         "required": [
@@ -3435,7 +3730,7 @@
         "code": -32005,
         "message": "REVISION_CONFLICT",
         "x-http-status": 409,
-        "x-description": "expected_revision is stale; re-read state.summary.",
+        "x-description": "expected_revision is stale; re-read control.snapshot(section='summary').",
         "data": {
           "$ref": "#/components/schemas/ErrorDetail"
         }
@@ -3498,7 +3793,7 @@
         "code": -32010,
         "message": "PAYLOAD_TOO_LARGE",
         "x-http-status": 413,
-        "x-description": "Request body exceeded limit (default 1 MiB).",
+        "x-description": "Request body exceeded limit (default 256 KiB / 262144 bytes).",
         "data": {
           "$ref": "#/components/schemas/ErrorDetail"
         }

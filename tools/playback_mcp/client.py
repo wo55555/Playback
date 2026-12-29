@@ -29,10 +29,13 @@ from typing import Any
 
 DEFAULT_CONTROL_PORT = 25695
 DEFAULT_TIMEOUT_SECONDS = 10.0
-MAX_CONTROL_BODY_BYTES = 1024 * 1024
+MAX_CONTROL_BODY_BYTES = 256 * 1024
+DEFAULT_ANDROID_MINECRAFT_ROOT = (
+    "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft"
+)
+ANDROID_MOD_ENDPOINT_RELPATH = "mods/Playback/data/control-endpoint.json"
 DEFAULT_ANDROID_ENDPOINT_PATH = (
-    "/storage/emulated/0/Android/data/com.mojang.minecraftpe"
-    "/files/games/com.mojang/mods/Playback/data/control-endpoint.json"
+    f"{DEFAULT_ANDROID_MINECRAFT_ROOT}/<ver>/{ANDROID_MOD_ENDPOINT_RELPATH}"
 )
 ENDPOINT_FILENAME = "control-endpoint.json"
 
@@ -74,6 +77,7 @@ def sanitize_untrusted_text(value: str, max_bytes: int = 256) -> str:
         return ""
     out_chars: list[str] = []
     used = 0
+    truncated = False
     for ch in value:
         code = ord(ch)
         if ch in ("\r", "\n", "\t"):
@@ -85,9 +89,18 @@ def sanitize_untrusted_text(value: str, max_bytes: int = 256) -> str:
         if encoded_len == 0:
             continue
         if used + encoded_len > max_bytes:
+            truncated = True
             break
         out_chars.append(ch)
         used += encoded_len
+    if truncated:
+        marker = "...[truncated]" if max_bytes >= 32 else ("..." if max_bytes >= 4 else "")
+        if marker:
+            marker_len = len(marker.encode("utf-8"))
+            while out_chars and used + marker_len > max_bytes:
+                removed = out_chars.pop()
+                used -= len(removed.encode("utf-8", errors="ignore"))
+            out_chars.append(marker)
     return "".join(out_chars)
 
 
@@ -407,7 +420,7 @@ class ControlClient:
         self._android_remote_path = (
             android_remote_path
             or os.environ.get("PLAYBACK_ANDROID_ENDPOINT_PATH")
-            or DEFAULT_ANDROID_ENDPOINT_PATH
+            or None
         )
         self._host = host
         self._explicit_port = port
@@ -506,6 +519,33 @@ class ControlClient:
             )
         return proc.stdout
 
+    def _resolve_android_remote_path_locked(self) -> str:
+        if self._android_remote_path:
+            return self._android_remote_path
+        glob_pattern = f"{DEFAULT_ANDROID_MINECRAFT_ROOT}/*/{ANDROID_MOD_ENDPOINT_RELPATH}"
+        out = self._run_adb(["shell", f"ls -1t {glob_pattern} 2>/dev/null || true"])
+        candidates = [
+            line.strip()
+            for line in out.splitlines()
+            if line.strip().endswith(f"/{ANDROID_MOD_ENDPOINT_RELPATH}")
+        ]
+        if not candidates:
+            raise ControlRpcError(
+                code="NOT_READY",
+                reason=(
+                    "No Android control-endpoint.json found under "
+                    f"{DEFAULT_ANDROID_ENDPOINT_PATH}."
+                ),
+                valid_options=["enable_control_server", "pass_android_endpoint_path"],
+                next_action=(
+                    "Enable the control server in Playback settings or pass "
+                    "--android-endpoint-path / PLAYBACK_ANDROID_ENDPOINT_PATH."
+                ),
+                rpc_code=-32007,
+                http_status=409,
+            )
+        return candidates[0]
+
     def _load_endpoint_locked(self) -> ControlEndpoint:
         if self._explicit_port is not None and self._explicit_token is not None:
             return ControlEndpoint(
@@ -516,7 +556,7 @@ class ControlClient:
                 source="explicit",
             )
         if self._android_serial:
-            remote_path = self._android_remote_path
+            remote_path = self._resolve_android_remote_path_locked()
             raw = self._run_adb(["shell", f"cat {shlex.quote(remote_path)}"])
             return parse_endpoint_json(
                 raw, source=f"android:{self._android_serial}:{remote_path}"
@@ -616,7 +656,7 @@ class ControlClient:
         if len(body) > MAX_CONTROL_BODY_BYTES:
             raise ControlRpcError(
                 code="PAYLOAD_TOO_LARGE",
-                reason="Request body exceeds 1 MiB limit.",
+                reason="Request body exceeds 256 KiB (262144 bytes) limit.",
                 next_action="Reduce request payload size.",
                 rpc_code=-32010,
                 http_status=413,

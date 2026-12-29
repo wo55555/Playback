@@ -39,7 +39,7 @@
 | 发现文件 | `<playback_data_dir>/control-endpoint.json`，原子写入，仅属主可读（POSIX `0600` / Windows ACL 限当前用户）；服务关闭时删除或标记失效 |
 | 鉴权 Token | **强制非空 CSPRNG Bearer Token**（24–32 字节随机数 hex 编码，即 48–64 位十六进制字符）；使用常量时间比较；空 token 一律拒绝（`AUTH_REQUIRED`） |
 | 头校验 | **同时校验 `Origin` 与 `Host`**：仅允许 `localhost`、`127.0.0.1`、`[::1]`（含可选端口）；字面量 `Origin: null` **必须硬拒绝并返回 HTTP `403`（`ORIGIN_FORBIDDEN`）**，严禁继承 Vector3 的 `"null"` 放行策略（仅非浏览器客户端**完全缺失** `Origin` 头时允许通过）；`Host` 非法返回 `HOST_FORBIDDEN` |
-| 资源限流 | 请求体超限返回 HTTP `413` + `PAYLOAD_TOO_LARGE`（默认上限 1 MiB）；超频返回 HTTP `429` + `RATE_LIMITED`（令牌桶限流） |
+| 资源限流 | 请求体超限返回 HTTP `413` + `PAYLOAD_TOO_LARGE`（默认上限 256 KiB / `262144` 字节）；超频返回 HTTP `429` + `RATE_LIMITED`（令牌桶限流） |
 | 传输端点 | 单入口 `POST /rpc`（`Content-Type: application/json`，JSON-RPC 2.0）；MCP 桥接层遵循 **MCP `2026-07-28` 无状态核心**（无 `initialize` 握手、无 `Mcp-Session-Id`、无 HTTP `GET` 流） |
 
 `control-endpoint.json` 字段约定：
@@ -84,14 +84,14 @@ EditorContext / EditorController / CommandStack / RecordingViewModel / ExportSes
 2. **设置 UI 安全展示**：token 默认脱敏显示为 `********`；提供一键 **复制地址** / **复制 AI 指令** / **复制 MCP 添加命令**（仅在复制瞬间写入真实 token，不常驻明文渲染）。
 3. **MCP `2026-07-28` 无状态核心、Resources 与模板**：
    - **无状态核心**：移除对 `initialize` 握手、`Mcp-Session-Id` 与 HTTP `GET` 事件流的依赖；每个请求必须携带头 `MCP-Protocol-Version: 2026-07-28` 与 `Mcp-Method`，对 `tools/call`、`resources/read`、`prompts/get` 还必须携带 `Mcp-Name`。
-   - **确定性 `tools/list` 排序**：返回顺序严格确定且与连接状态无关，仅受当前 auth scope 裁剪。
-   - **断连即取消**：SSE 响应流断开时**必须**立即取消对应的在途请求（in-flight request）。
+   - **确定性 `tools/list` 排序**：返回顺序严格确定且与连接状态无关，仅受当前 auth scope 裁剪。为节省上下文 token，`tools/list` **默认省略 `outputSchema`**（工具响应仍保留完整 `structuredContent`）；需要 JSON Schema 输出校验的客户端可通过 `--include-output-schema` 显式开启。
+   - **断连即取消（未来可选）**：若后续 Streamable HTTP 桥接引入 SSE 响应流，建议在断连时取消对应的在途请求；当前桥接返回同步 JSON 响应，未实现 SSE 断连取消。
    - **只读 Resources + `resources/templates/list` + Annotations**：所有资源均附带 `audience`（`user` / `assistant`）与 `priority`（`0.0–1.0`）注解；静态资源包括：
      - `playback://guide`（操作指南、工作流与安全约束；`audience: ["assistant", "user"]`, `priority: 0.9`）
-     - `playback://features`（当前构建/平台/版本能力矩阵；`audience: ["assistant"]`, `priority: 0.8`）
+     - `playback://replays`（`replay.list` 回放浏览器条目列表，已脱敏；`audience: ["assistant"]`, `priority: 0.7`）
      - `playback://state/summary`（当前编辑器/回放/导出摘要；`audience: ["assistant"]`, `priority: 0.9`）
      - `playback://telemetry/streaming`（`debug` scope 原始流式遥测；`audience: ["assistant", "user"]`, `priority: 0.5`）
-     - `playback://audit/recent`（近期控制调用审计记录；`audience: ["user", "assistant"]`, `priority: 0.4`）
+     - `playback://audit/recent`（`debug` scope 近期控制调用审计记录，底层调用 `control.audit`；`audience: ["user", "assistant"]`, `priority: 0.4`）
      资源模板（经 `resources/templates/list` 暴露）：
      - `playback://keyframes/{camera_id}`（指定镜头关键帧只读快照；`audience: ["assistant"]`, `priority: 0.7`）
      - `playback://tracks/{track_id}`（指定轨道只读快照；`audience: ["assistant"]`, `priority: 0.6`）
@@ -120,7 +120,7 @@ EditorContext / EditorController / CommandStack / RecordingViewModel / ExportSes
 | 域动作枚举 | `src/playback/state/EditorAction.h:18-235`（`EditorActionType`）、`:243-287`（`EditorAction`） | 语义命令应映射到现有域动作或 `CommandStack` 命令，不绕开状态层 |
 | 域状态队列 | `src/playback/state/EditorContext.h:19-63`（`snapshot()` `:27`、`submit()` `:45`、`undo`/`redo` `:47-49`、`takeActions()` `:51`） | 控制线程投递动作、游戏线程 `EditorController::tick()` `:248` 消费 |
 | 导出静默丢弃点 | `src/playback/state/EditorController.cpp:264-269`；`src/playback/state/EditorControllerProject.cpp:160-163` | 导出激活时除 `CancelExport`/`PauseExport`/`ResumeExport`/`StopReplay` 外均 `continue`；控制层需前置拦截并返回 `EXPORT_ACTIVE` |
-| 编辑器状态快照 | `src/playback/state/EditorState.h:34-39`（`EditorCapabilities`）、`:81-128`（`EditorState`） | 映射至 `state.summary` 与 `control.features` |
+| 编辑器状态快照 | `src/playback/state/EditorState.h:34-39`（`EditorCapabilities`）、`:81-128`（`EditorState`） | 映射至 `control.snapshot(section="summary")` 与 `control.features` |
 | 撤销栈与单调修订 | `src/playback/state/editing/commands/CommandStack.h:14-56`（`revision()` `:39`）；`src/playback/state/EditorControllerActions.cpp:151-186` | `revision()` 每次生效变更递增（含 undo/redo），直接作为编辑修订基线 |
 | UI 动作变体 | `src/playback/state/editor/EditorUiAction.h:19-313`、`315-391` | 供少数视图偏好/UI 状态命令复用，不暴露纯渲染细节 |
 | 录制弹窗 ViewModel | `src/playback/state/RecordingViewModel.h:67-96`（`dispatch()` `:82`、`snapshotState()` `:87`） | 线程安全录制对话框控制入口 |
@@ -179,14 +179,14 @@ EditorContext / EditorController / CommandStack / RecordingViewModel / ExportSes
 | `HOST_FORBIDDEN` | `-32003` | 403 | `Host` 非 `localhost`/`127.0.0.1`/`[::1]`；修正请求目标 |
 | `SCOPE_DENIED` | `-32004` | 403 | 当前端点未启用该方法所需 scope（如 `debug` 未 opt-in） |
 | `INVALID_PARAMS` | `-32602` | 400 | 协议参数/类型/非法句柄或缺失必需 `Idempotency-Key`；提示调用对应 `schema.*` |
-| `REVISION_CONFLICT` | `-32005` | 409 | `expected_revision` 过期；先调 `state.summary` 重读最新 `revision` |
+| `REVISION_CONFLICT` | `-32005` | 409 | `expected_revision` 过期；先调 `control.snapshot(section="summary")` 重读最新 `revision` |
 | `EXPORT_ACTIVE` | `-32006` | 409 | 导出进行中拒绝非导出变更（修复 `EditorController.cpp:265-269` 静默丢弃） |
 | `NOT_READY` | `-32007` | 409 | 未打开回放、世界未就绪或仍处于跳转 drain 中；调用 `control.wait` |
 | `IDEMPOTENCY_PAYLOAD_MISMATCH` | `-32012` | 422 | 复用 `Idempotency-Key` 但请求方法或载荷指纹不一致；生成新键或核对原请求 |
 | `IDEMPOTENCY_CONFLICT` | `-32013` | 409 | 相同 `Idempotency-Key` 的首次请求仍在执行中（in-flight）；稍后重试查询结果 |
 | `UNSUPPORTED_CAPABILITY` | `-32008` | 501 | 当前平台/游戏版本/编码器不支持；查 `control.features` |
 | `RATE_LIMITED` | `-32009` | 429 | 超出令牌桶速率限制；按建议退避后重试 |
-| `PAYLOAD_TOO_LARGE` | `-32010` | 413 | 请求体超出限制（默认 1 MiB）；拆分批量操作 |
+| `PAYLOAD_TOO_LARGE` | `-32010` | 413 | 请求体超出限制（默认 256 KiB / `262144` 字节）；拆分批量操作 |
 | `WAIT_TIMEOUT` | `-32011` | 504 | `control.wait` 在超时内未达到目标条件；附当前状态摘要 |
 | `INTERNAL_ERROR` | `-32603` | 500 | 未预期内部错误；记录 `request_id` 与诊断日志 |
 
@@ -201,10 +201,10 @@ EditorContext / EditorController / CommandStack / RecordingViewModel / ExportSes
 
 | Scope | 覆盖能力 | 默认状态 |
 | --- | --- | --- |
-| `read` | `control.info`/`features`/`audit_recent`/`wait`、`schema.*`、`state.*`、`export.status` | 随服务启用自动开启 |
-| `edit` | `replay.*`、`edit.*`（含 `edit.batch`、撤销/重做、项目保存/加载） | 设置 UI 开关（默认关） |
-| `export` | `export.start`/`pause`/`resume`/`cancel` | 设置 UI 开关（默认关） |
-| `debug` | `telemetry.streaming`、`control.ui_tree` | 独立配置/环境变量/标志 opt-in（默认关） |
+| `read` | `control.info`/`features`/`wait`/`snapshot`/`receipt`、`recording.status`、`schema.*`、`state.*`、`export.status` | 随服务启用自动开启 |
+| `edit` | `control.dispatch`（编辑动作）、`replay.*`、`edit.*`（含 `edit.batch`、撤销/重做、项目保存/加载） | 设置 UI 开关（默认关） |
+| `export` | `control.dispatch`（导出动作）、`export.start`/`pause`/`resume`/`cancel` | 设置 UI 开关（默认关） |
+| `debug` | `telemetry.streaming`、`control.ui_tree`、`control.audit`（已移除冗余别名 `state.summary` 与 `control.audit_recent`） | 独立配置/环境变量/标志 opt-in（默认关） |
 
 所有工具在 OpenRPC 中通过 `x-mcp-annotations` 声明 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`，由 `tools/playback_mcp/` 透传给 MCP 客户端（所有本地工具 `openWorldHint: false`）。
 
@@ -218,7 +218,7 @@ EditorContext / EditorController / CommandStack / RecordingViewModel / ExportSes
 - **`src/playback/state/`**：`ControlDispatcher`（仅负责把语义命令翻译为 `EditorAction` / `CommandStack` 单步 `"AI: <summary>"` 事务，并前置 `EXPORT_ACTIVE` 拦截；游戏线程发布只读 `ControlSnapshot`，HTTP 线程严禁直调 `WorldDriver::telemetry()` / `ChunkInjectionQueue::dirtyColumnCount()`）。
 - **`src/playback/platform/{windows,android}/control/`**：最小 loopback HTTP/1.1 socket 实现（Winsock / POSIX），原子写入受权限保护的 `control-endpoint.json`。
 - **`src/playback/editor/ui/`**：设置 UI 开关 + 脱敏 token + 一键复制按钮；以及 `debug` 门控下按需采集的 `control.ui_tree`。
-- **`tools/playback_mcp/`**：外部薄桥接（Python/Node 或轻量脚本，零 DLL 依赖），实现 MCP **`2026-07-28` 无状态核心**（无 `initialize`/`Mcp-Session-Id`/HTTP `GET` 流、必带 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`、确定性 `tools/list` 排序、SSE 断连取消在途请求）、`io.modelcontextprotocol/tasks`（SEP-2663）、Resources + `resources/templates/list`（含 `audience`/`priority` 注解）与不可信 `.playback` 数据隔离。
+- **`tools/playback_mcp/`**：外部薄桥接（Python/Node 或轻量脚本，零 DLL 依赖），实现 MCP **`2026-07-28` 无状态核心**（无 `initialize`/`Mcp-Session-Id`/HTTP `GET` 流、必带 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`、确定性 `tools/list` 排序；SSE 断连取消在途请求为未来可选扩展，当前 HTTP 响应体上限 256 KiB）、`io.modelcontextprotocol/tasks`（SEP-2663）、Resources + `resources/templates/list`（含 `audience`/`priority` 注解）与不可信 `.playback` 数据隔离。
 
 | 阶段 | 交付内容 | 验收标准 |
 | --- | --- | --- |

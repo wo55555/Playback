@@ -37,6 +37,7 @@ class MockControlRpcState:
         self.export_message = "Encoding frame 12/100"
         self.export_cancel_next_state = "cancelled"
         self.export_cancel_override: dict[str, object] | None = None
+        self.last_export_cancel: dict[str, object] | None = None
         self.debug_enabled = True
         self.last_headers: dict[str, str] = {}
         self.last_dispatch: dict[str, object] | None = None
@@ -130,6 +131,7 @@ class _MockControlHandler(http.server.BaseHTTPRequestHandler):
                         "schema_version": "1.0.0",
                         "scopes": scopes,
                         "limits": {"max_body_bytes": 262144},
+                        "capabilities": {"camera_editing": True, "video_export": True},
                         "methods": [{"name": "rpc.discover", "scope": "read"}],
                     },
                 },
@@ -332,6 +334,7 @@ class _MockControlHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if method == "export.cancel":
+            state.last_export_cancel = dict(params)
             if state.export_cancel_override is not None:
                 self._reply(
                     200,
@@ -359,7 +362,7 @@ class _MockControlHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if method == "control.audit_recent":
+        if method == "control.audit":
             self._reply(
                 200,
                 {
@@ -368,6 +371,112 @@ class _MockControlHandler(http.server.BaseHTTPRequestHandler):
                     "result": {"entries": [], "total": 0, "max_entries": 128},
                 },
             )
+            return
+
+        if method == "replay.list":
+            self._reply(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "revision": state.revision,
+                        "browser_visible": True,
+                        "browser_busy": False,
+                        "browser_error": "",
+                        "snapshot_revision": 1,
+                        "total": 1,
+                        "truncated": False,
+                        "replays": [
+                            {
+                                "replay_id": "rep-1",
+                                "name": INJECTION_PAYLOAD,
+                                "world_name": "Demo",
+                                "total_ticks": 200,
+                                "can_open": True,
+                            }
+                        ],
+                    },
+                },
+            )
+            return
+
+        if method == "state.project":
+            cam_filter = params.get("camera_id", "") if isinstance(params, dict) else ""
+            all_cams = [
+                {
+                    "id": "cam-1",
+                    "name": INJECTION_PAYLOAD,
+                    "enabled": True,
+                    "locked": False,
+                    "keyframe_count": 2,
+                    "clip_count": 0,
+                    "has_shake": False,
+                }
+            ]
+            if cam_filter:
+                matched = []
+                for cam in all_cams:
+                    if cam["id"] == cam_filter:
+                        entry = dict(cam)
+                        entry["keyframes"] = [
+                            {"tick": 0, "mode": "free"},
+                            {"tick": 60, "mode": "free"},
+                        ]
+                        matched.append(entry)
+                cams_out = matched
+            else:
+                cams_out = all_cams
+            self._reply(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "revision": state.revision,
+                        "frame_seq": 10,
+                        "has_project": True,
+                        "project_name": "TestProj",
+                        "active_scene_id": "scene-1",
+                        "scene_count": 1,
+                        "total_ticks": 200,
+                        "cameras": cams_out,
+                        "tracks": {
+                            "speed": {
+                                "present": False,
+                                "enabled": False,
+                                "locked": False,
+                                "keyframe_count": 0,
+                            }
+                        },
+                    },
+                },
+            )
+            return
+
+        if method == "control.receipt":
+            req_q = params.get("request_id", "")
+            if req_q == "found-wait":
+                self._reply(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "found": True,
+                            "receipt": {"request_id": req_q, "ok": True, "applied": True, "revision": state.revision},
+                        },
+                    },
+                )
+            else:
+                self._reply(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {"found": False, "request_id": req_q},
+                    },
+                )
             return
 
         self._rpc_error(rpc_id, 404, -32601, "INVALID_PARAMS", f"Unknown method: {method}", ["rpc.discover"], "Use rpc.discover.")
@@ -640,7 +749,7 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
         self.assertEqual(cancelled["result"]["status"], "cancelled")
         self.assertEqual(self.state.export_state, "cancelled")
 
-        # Cancel while cooperative shutdown is still running -> cancelling
+        # Cancel while cooperative shutdown is still running -> working (SEP-2663)
         self.state.export_active = True
         self.state.export_state = "running"
         self.state.export_cancel_next_state = "cancelling"
@@ -648,7 +757,7 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "t3b", "method": "tasks/cancel", "params": {"taskId": "export"}}
         )
         assert cancelling is not None
-        self.assertEqual(cancelling["result"]["status"], "cancelling")
+        self.assertEqual(cancelling["result"]["status"], "working")
         self.assertEqual(self.state.export_state, "cancelling")
 
         # Cancel when no active export -> completed
@@ -667,7 +776,7 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "t3d", "method": "tasks/cancel", "params": {"taskId": "export"}}
         )
         assert direct_cancelling is not None
-        self.assertEqual(direct_cancelling["result"]["status"], "cancelling")
+        self.assertEqual(direct_cancelling["result"]["status"], "working")
         self.assertIn("Draining frames", direct_cancelling["result"]["statusMessage"])
 
         self.state.export_cancel_override = {"active": False, "status": "completed"}
@@ -677,6 +786,12 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
         assert direct_completed is not None
         self.assertEqual(direct_completed["result"]["status"], "completed")
         self.state.export_cancel_override = None
+
+        # Canonical error code on faulted export (no EXPORT_FAULTED / start_export)
+        faulted_text = faulted["result"]["result"]["content"][0]["text"]
+        self.assertIn("code: INTERNAL_ERROR", faulted_text)
+        self.assertNotIn("EXPORT_FAULTED", faulted_text)
+        self.assertNotIn("start_export", faulted_text)
 
         # Invalid task handle -> -32602
         _, invalid = self.bridge.handle_rpc_object(
@@ -772,6 +887,7 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
         raw_req = (
             b"POST /mcp HTTP/1.1\r\n"
             + f"Host: 127.0.0.1:{self.mcp_port}\r\n".encode("ascii")
+            + b"Content-Type: application/json\r\n"
             + b"MCP-Protocol-Version: 2026-07-28\r\n"
             + b"Mcp-Method: ping\r\n"
             + "Content-Length: ²\r\n\r\n".encode("latin-1")
@@ -844,8 +960,11 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
         )
         assert enabled_resp is not None
         enabled_uris = [r["uri"] for r in enabled_resp["result"]["resources"]]
+        self.assertEqual(len(enabled_uris), 5)
         self.assertIn("playback://telemetry/streaming", enabled_uris)
         self.assertIn("playback://audit/recent", enabled_uris)
+        self.assertIn("playback://replays", enabled_uris)
+        self.assertNotIn("playback://features", enabled_uris)
 
         self.state.debug_enabled = False
         no_debug_client = pb_client.ControlClient(endpoint_file=self.endpoint_path)
@@ -857,13 +976,377 @@ class PlaybackMcpBridgeTests(unittest.TestCase):
             )
             assert disabled_resp is not None
             disabled_uris = [r["uri"] for r in disabled_resp["result"]["resources"]]
+            self.assertEqual(len(disabled_uris), 3)
             self.assertNotIn("playback://telemetry/streaming", disabled_uris)
             self.assertNotIn("playback://audit/recent", disabled_uris)
+            self.assertNotIn("playback://features", disabled_uris)
             self.assertIn("playback://guide", disabled_uris)
-            self.assertIn("playback://features", disabled_uris)
+            self.assertIn("playback://replays", disabled_uris)
             self.assertIn("playback://state/summary", disabled_uris)
         finally:
             no_debug_client.close()
+
+    def test_limits_android_path_and_truncation(self) -> None:
+        self.assertEqual(pb_client.MAX_CONTROL_BODY_BYTES, 256 * 1024)
+        self.assertIn(
+            "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/",
+            pb_client.DEFAULT_ANDROID_ENDPOINT_PATH,
+        )
+        self.assertNotIn("com.mojang.minecraftpe", pb_client.DEFAULT_ANDROID_ENDPOINT_PATH)
+
+        # Auto-detect active <ver> dir when android_remote_path is omitted
+        android_client = pb_client.ControlClient(
+            android_serial="emulator-5554", probe_on_connect=False
+        )
+        fake_ls = (
+            "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/1.26.60/mods/Playback/data/control-endpoint.json\n"
+            "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/1.26.10/mods/Playback/data/control-endpoint.json\n"
+        )
+        with mock.patch.object(android_client, "_run_adb", return_value=fake_ls):
+            resolved = android_client._resolve_android_remote_path_locked()
+        self.assertEqual(
+            resolved,
+            "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/1.26.60/mods/Playback/data/control-endpoint.json",
+        )
+
+        # Truncation indicator at 512 bytes respects byte budget strictly
+        long_text = "x" * 700
+        truncated = pb_client.sanitize_untrusted_text(long_text, 512)
+        self.assertLessEqual(len(truncated.encode("utf-8")), 512)
+        self.assertIn("truncated", truncated)
+        self.assertEqual(pb_client.sanitize_untrusted_text("short", 512), "short")
+
+    def test_sep1303_protocol_errors_not_swallowed(self) -> None:
+        for code, http_status, rpc_code in (
+            ("AUTH_REQUIRED", 401, -32001),
+            ("SCOPE_DENIED", 403, -32004),
+            ("RATE_LIMITED", 429, -32009),
+            ("PAYLOAD_TOO_LARGE", 413, -32010),
+            ("INTERNAL_ERROR", 500, -32603),
+        ):
+            err = pb_client.ControlRpcError(
+                code=code,
+                reason=f"Simulated {code}",
+                rpc_code=rpc_code,
+                http_status=http_status,
+            )
+            with mock.patch.object(self.client, "call", side_effect=err):
+                status, resp = self.bridge.handle_rpc_object(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"se-{code}",
+                        "method": "tools/call",
+                        "params": {"name": "playback_snapshot", "arguments": {}},
+                    }
+                )
+                self.assertEqual(status, http_status, msg=code)
+                assert resp is not None
+                self.assertIn("error", resp, msg=code)
+                self.assertEqual(resp["error"]["data"]["code"], code)
+
+                t_status, t_resp = self.bridge.handle_rpc_object(
+                    {"jsonrpc": "2.0", "id": f"tg-{code}", "method": "tasks/get", "params": {"taskId": "export"}}
+                )
+                self.assertEqual(t_status, http_status, msg=code)
+                assert t_resp is not None
+                self.assertIn("error", t_resp, msg=code)
+
+                c_status, c_resp = self.bridge.handle_rpc_object(
+                    {"jsonrpc": "2.0", "id": f"tc-{code}", "method": "tasks/cancel", "params": {"taskId": "export"}}
+                )
+                self.assertEqual(c_status, http_status, msg=code)
+                assert c_resp is not None
+                self.assertIn("error", c_resp, msg=code)
+
+        # StaleEndpointError returns 503 JSON-RPC error in tools/call, tasks/get, tasks/cancel
+        stale = pb_client.StaleEndpointError("Server vanished")
+        with mock.patch.object(self.client, "call", side_effect=stale):
+            st_code, st_resp = self.bridge.handle_rpc_object(
+                {"jsonrpc": "2.0", "id": "tg-stale", "method": "tasks/get", "params": {"taskId": "export"}}
+            )
+            self.assertEqual(st_code, 503)
+            assert st_resp is not None
+            self.assertEqual(st_resp["error"]["data"]["code"], "STALE_ENDPOINT")
+
+    def test_tasks_update_wait_handle_and_cancel_forwarding(self) -> None:
+        self.state.export_active = True
+        self.state.export_state = "running"
+        status, upd = self.bridge.handle_rpc_object(
+            {"jsonrpc": "2.0", "id": "u1", "method": "tasks/update", "params": {"taskId": "export"}}
+        )
+        self.assertEqual(status, 200)
+        assert upd is not None
+        self.assertEqual(upd["result"]["status"], "working")
+
+        # Direct status mutation via tasks/update returns clean JSON-RPC error (not -32601)
+        mut_status, mut = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "u2",
+                "method": "tasks/update",
+                "params": {"taskId": "export", "status": "cancelled"},
+            }
+        )
+        self.assertEqual(mut_status, 400)
+        assert mut is not None
+        self.assertEqual(mut["error"]["code"], -32602)
+        self.assertEqual(mut["error"]["data"]["code"], "UNSUPPORTED_CAPABILITY")
+
+        # wait:<request_id> handle queries receipt honestly
+        w_status, w_found = self.bridge.handle_rpc_object(
+            {"jsonrpc": "2.0", "id": "w1", "method": "tasks/get", "params": {"taskId": "wait:found-wait"}}
+        )
+        self.assertEqual(w_status, 200)
+        assert w_found is not None
+        self.assertEqual(w_found["result"]["status"], "completed")
+        self.assertTrue(w_found["result"]["result"]["structuredContent"]["found"])
+
+        # Forward expected_revision / idempotency_key in tasks/cancel
+        idem = str(uuid.uuid4())
+        self.state.export_cancel_next_state = "cancelled"
+        c_status, _ = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "cf1",
+                "method": "tasks/cancel",
+                "params": {
+                    "taskId": "export",
+                    "expected_revision": 4,
+                    "idempotency_key": idem,
+                },
+            }
+        )
+        self.assertEqual(c_status, 200)
+        assert self.state.last_export_cancel is not None
+        self.assertEqual(self.state.last_export_cancel["expected_revision"], 4)
+        self.assertEqual(self.state.last_export_cancel["idempotency_key"], idem)
+
+    def test_output_schemas_wait_predicates_dispatch_and_audit_validation(self) -> None:
+        tools = self.bridge.list_tools()
+        self.assertEqual(len(tools), 12)
+        by_name = {t["name"]: t for t in tools}
+        for name, tool in by_name.items():
+            self.assertNotIn("outputSchema", tool, msg=name)
+
+        schema_bridge = pb_server.PlaybackMcpBridge(
+            self.client, include_output_schema=True
+        )
+        schema_tools = schema_bridge.list_tools()
+        self.assertEqual(len(schema_tools), 12)
+        schema_by_name = {t["name"]: t for t in schema_tools}
+        for name, tool in schema_by_name.items():
+            self.assertIn("outputSchema", tool, msg=name)
+            self.assertEqual(tool["outputSchema"]["$schema"], pb_server.JSON_SCHEMA_2020_12, msg=name)
+        tracks_type = schema_by_name["playback_snapshot"]["outputSchema"]["properties"]["tracks"]["type"]
+        self.assertEqual(tracks_type, ["array", "object"])
+
+        parser = pb_server.build_arg_parser()
+        self.assertFalse(parser.parse_args([]).include_output_schema)
+        self.assertTrue(parser.parse_args(["--include-output-schema"]).include_output_schema)
+
+        wait_props = by_name["playback_wait_until"]["inputSchema"]["properties"]
+        for pred in (
+            "editor_visible",
+            "load_phase",
+            "tick",
+            "max_tick",
+            "seek_pending",
+            "after_frame_seq",
+            "after_seek_generation",
+            "wait_for_request_id",
+        ):
+            self.assertIn(pred, wait_props)
+
+        self.assertIn("enum", by_name["playback_dispatch"]["inputSchema"]["properties"]["action"])
+
+        # Duplicate top-level vs params field is rejected (no silent overwrite)
+        dup_status, dup_resp = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "dp1",
+                "method": "tools/call",
+                "params": {
+                    "name": "playback_dispatch",
+                    "arguments": {"action": "seek", "tick": 10, "params": {"tick": 20}},
+                },
+            }
+        )
+        self.assertEqual(dup_status, 400)
+        assert dup_resp is not None
+        self.assertEqual(dup_resp["error"]["code"], -32602)
+
+        # request_id > 64 rejected
+        rid_status, _ = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "dp2",
+                "method": "tools/call",
+                "params": {
+                    "name": "playback_dispatch",
+                    "arguments": {"action": "toggle_pause", "request_id": "r" * 65},
+                },
+            }
+        )
+        self.assertEqual(rid_status, 400)
+
+        # audit limit out of range rejected
+        for bad_limit in (0, 129):
+            l_status, _ = self.bridge.handle_rpc_object(
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"al-{bad_limit}",
+                    "method": "tools/call",
+                    "params": {"name": "playback_audit_recent", "arguments": {"limit": bad_limit}},
+                }
+            )
+            self.assertEqual(l_status, 400, msg=str(bad_limit))
+
+    def test_resources_replays_audit_and_keyframes_via_canonical_rpcs(self) -> None:
+        # playback://features was removed (overlaps playback_discover)
+        feat_status, feat_resp = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "f1",
+                "method": "resources/read",
+                "params": {"uri": "playback://features"},
+            }
+        )
+        self.assertEqual(feat_status, 400)
+        assert feat_resp is not None
+        self.assertEqual(feat_resp["error"]["code"], -32602)
+
+        # playback://replays reads replay.list and sanitizes untrusted names
+        with mock.patch.object(self.client, "call", wraps=self.client.call) as spy:
+            r_status, r_resp = self.bridge.handle_rpc_object(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "rep1",
+                    "method": "resources/read",
+                    "params": {"uri": "playback://replays"},
+                }
+            )
+        self.assertEqual(r_status, 200)
+        assert r_resp is not None
+        self.assertEqual([c.args[0] for c in spy.call_args_list], ["replay.list"])
+        r_body = json.loads(r_resp["result"]["contents"][0]["text"])
+        self.assertEqual(r_body["total"], 1)
+        self.assertNotIn("\r", r_body["replays"][0]["name"])
+        self.assertNotIn("\x07", r_body["replays"][0]["name"])
+
+        # playback_audit_recent and playback://audit/recent both call control.audit
+        with mock.patch.object(self.client, "call", wraps=self.client.call) as spy:
+            t_status, t_resp = self.bridge.handle_rpc_object(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "aud1",
+                    "method": "tools/call",
+                    "params": {"name": "playback_audit_recent", "arguments": {"limit": 10}},
+                }
+            )
+            ar_status, ar_resp = self.bridge.handle_rpc_object(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "aud2",
+                    "method": "resources/read",
+                    "params": {"uri": "playback://audit/recent"},
+                }
+            )
+        self.assertEqual(t_status, 200)
+        self.assertEqual(ar_status, 200)
+        assert t_resp is not None and ar_resp is not None
+        self.assertFalse(t_resp["result"]["isError"])
+        self.assertEqual(
+            [c.args[0] for c in spy.call_args_list],
+            ["control.audit", "control.audit"],
+        )
+        self.assertEqual(spy.call_args_list[0].args[1], {"limit": 10})
+        self.assertEqual(spy.call_args_list[1].args[1], {"limit": 50})
+
+        # playback://keyframes/{camera_id} calls state.project(camera_id=...) and returns keyframes
+        with mock.patch.object(self.client, "call", wraps=self.client.call) as spy:
+            k_status, k_resp = self.bridge.handle_rpc_object(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "kf1",
+                    "method": "resources/read",
+                    "params": {"uri": "playback://keyframes/cam-1"},
+                }
+            )
+        self.assertEqual(k_status, 200)
+        assert k_resp is not None
+        self.assertEqual([c.args[0] for c in spy.call_args_list], ["state.project"])
+        self.assertEqual(spy.call_args_list[0].args[1], {"camera_id": "cam-1"})
+        k_body = json.loads(k_resp["result"]["contents"][0]["text"])
+        self.assertEqual(k_body["camera"]["id"], "cam-1")
+        self.assertEqual(
+            k_body["camera"]["keyframes"],
+            [{"tick": 0, "mode": "free"}, {"tick": 60, "mode": "free"}],
+        )
+
+        # Missing camera_id returns -32602 with valid_options populated from state.project({})
+        miss_status, miss_resp = self.bridge.handle_rpc_object(
+            {
+                "jsonrpc": "2.0",
+                "id": "kf2",
+                "method": "resources/read",
+                "params": {"uri": "playback://keyframes/cam-missing"},
+            }
+        )
+        self.assertEqual(miss_status, 400)
+        assert miss_resp is not None
+        self.assertEqual(miss_resp["error"]["code"], -32602)
+        self.assertEqual(miss_resp["error"]["data"]["valid_options"], ["cam-1"])
+
+    def test_http_content_type_and_short_read_and_stdio_diagnostic(self) -> None:
+        import socket
+
+        # Wrong Content-Type -> 415
+        bad_ct, ct_resp = self._http_mcp_post(
+            {"jsonrpc": "2.0", "id": "ct1", "method": "ping", "params": {}},
+            headers={
+                "Content-Type": "text/plain",
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "ping",
+            },
+        )
+        self.assertEqual(bad_ct, 415)
+        self.assertEqual(ct_resp["error"]["code"], -32600)
+
+        # Short body read -> 400
+        raw_short = (
+            b"POST /mcp HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{self.mcp_port}\r\n".encode("ascii")
+            + b"Content-Type: application/json\r\n"
+            + b"MCP-Protocol-Version: 2026-07-28\r\n"
+            + b"Mcp-Method: ping\r\n"
+            + b"Content-Length: 50\r\n\r\n{}"
+        )
+        with socket.create_connection(("127.0.0.1", self.mcp_port), timeout=2.0) as sock:
+            sock.sendall(raw_short)
+            sock.shutdown(socket.SHUT_WR)
+            resp_bytes = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                resp_bytes += chunk
+        status_line = resp_bytes.split(b"\r\n", 1)[0].decode("latin-1")
+        self.assertIn(" 400 ", status_line)
+
+        # Stdio eager probe emits clear stderr diagnostic when default endpoint missing
+        stderr_buf = io.StringIO()
+        empty_stdin = io.StringIO("")
+        with (
+            mock.patch.dict("os.environ", {}, clear=False),
+            mock.patch.object(sys, "stdin", empty_stdin),
+            mock.patch.object(sys, "stderr", stderr_buf),
+            mock.patch("client.Path.cwd", return_value=Path(self.tmpdir.name) / "missing_dir"),
+        ):
+            rc = pb_server.main(["--transport", "stdio"])
+        self.assertEqual(rc, 0)
+        diag = stderr_buf.getvalue()
+        self.assertIn("startup probe warning", diag)
+        self.assertIn("--endpoint-file", diag)
 
 
 if __name__ == "__main__":

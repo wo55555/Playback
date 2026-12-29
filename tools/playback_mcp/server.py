@@ -69,7 +69,48 @@ NON_CAMERA_TRACK_KINDS = ("speed", "freeze", "timelapse", "time_of_day", "weathe
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-TASK_ID_RE = re.compile(r"^export(?::[A-Za-z0-9._-]+)?$")
+TASK_ID_RE = re.compile(r"^(?:export|wait)(?::[A-Za-z0-9._-]+)?$")
+PROTOCOL_ERROR_CODES = frozenset(
+    {
+        "AUTH_REQUIRED",
+        "ORIGIN_FORBIDDEN",
+        "HOST_FORBIDDEN",
+        "SCOPE_DENIED",
+        "RATE_LIMITED",
+        "PAYLOAD_TOO_LARGE",
+        "INTERNAL_ERROR",
+        "STALE_ENDPOINT",
+        "UNREACHABLE",
+    }
+)
+DISPATCH_ACTIONS = (
+    "toggle_pause",
+    "set_paused",
+    "seek",
+    "set_speed",
+    "stop_replay",
+    "toggle_editor_ui",
+    "set_editor_ui_hidden",
+    "undo",
+    "redo",
+    "add_camera",
+    "delete_camera",
+    "select_camera",
+    "set_follow_recorded_player",
+    "set_follow_third_person",
+    "set_free_camera",
+    "cancel_export",
+    "pause_export",
+    "resume_export",
+    "start_export",
+    "save_project",
+    "close_replay_browser",
+    "open_replay_browser",
+    "refresh_replay_browser",
+    "open_replay",
+    "teleport_to_recorded_player",
+)
+DISPATCH_RESERVED_KEYS = ("action", "expected_revision", "idempotency_key", "request_id")
 
 # Static operational guide (replaces `initialize` instructions; zero untrusted data).
 GUIDE_MARKDOWN = """# Playback Agent Control Guide (MCP 2026-07-28)
@@ -108,6 +149,8 @@ class McpProtocolError(Exception):
         next_action: str = "",
         http_status: int = 400,
         request_id: str = "",
+        retryable: bool | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         self.rpc_code = rpc_code
         self.data = make_problem_data(
@@ -117,6 +160,8 @@ class McpProtocolError(Exception):
             next_action=next_action,
             http_status=http_status,
             request_id=request_id,
+            retryable=retryable,
+            extra=extra,
         )
         self.message = sanitize_untrusted_text(reason, 512)
         super().__init__(self.message)
@@ -129,16 +174,19 @@ def _tool_def(
     description: str,
     scope: str,
     input_schema: dict[str, Any],
+    output_schema: dict[str, Any],
     read_only: bool,
     destructive: bool,
     idempotent: bool,
 ) -> dict[str, Any]:
     schema = {"$schema": JSON_SCHEMA_2020_12, **input_schema}
+    out_schema = {"$schema": JSON_SCHEMA_2020_12, **output_schema}
     return {
         "name": name,
         "title": title,
         "description": description,
         "inputSchema": schema,
+        "outputSchema": out_schema,
         "annotations": {
             "title": title,
             "readOnlyHint": read_only,
@@ -159,6 +207,20 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
             description="List supported RPC methods, active auth scopes, and server limits.",
             scope="read",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "required": ["schema_version", "scopes"],
+                "properties": {
+                    "openrpc": {"type": "string"},
+                    "schema_version": {"type": "string"},
+                    "info": {"type": "object"},
+                    "scopes": {"type": "array", "items": {"type": "string"}},
+                    "methods": {"type": "array", "items": {"type": "object"}},
+                    "limits": {"type": "object"},
+                    "capabilities": {"type": ["object", "null"]},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -184,6 +246,26 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            output_schema={
+                "type": "object",
+                "required": ["revision"],
+                "properties": {
+                    "schema_version": {"type": "string"},
+                    "revision": {"type": "integer", "minimum": 0},
+                    "pid": {"type": "integer"},
+                    "platform": {"type": "string"},
+                    "captured_at": {"type": "string"},
+                    "scopes": {"type": "array", "items": {"type": "string"}},
+                    "replay": {"type": "object"},
+                    "export": {"type": "object"},
+                    "recording": {"type": "object"},
+                    "camera": {"type": "object"},
+                    "players": {"type": "array"},
+                    "tracks": {"type": ["array", "object"]},
+                    "player_count": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -201,7 +283,7 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "minLength": 1,
+                        "enum": list(DISPATCH_ACTIONS),
                         "description": "Typed action name supported by control.dispatch.",
                     },
                     "expected_revision": {
@@ -242,6 +324,19 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 "required": ["action"],
                 "additionalProperties": False,
             },
+            output_schema={
+                "type": "object",
+                "required": ["request_id", "ok", "applied", "revision"],
+                "properties": {
+                    "request_id": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
+                    "status": {"type": "string"},
+                    "ok": {"type": "boolean"},
+                    "applied": {"type": "boolean"},
+                    "revision": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": True,
+            },
             read_only=False,
             destructive=False,
             idempotent=False,
@@ -264,6 +359,16 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 "required": ["request_id"],
                 "additionalProperties": False,
             },
+            output_schema={
+                "type": "object",
+                "required": ["found"],
+                "properties": {
+                    "found": {"type": "boolean"},
+                    "request_id": {"type": "string"},
+                    "receipt": {"type": "object"},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -283,13 +388,31 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                     "poll_ms": {"type": "integer", "minimum": 5, "maximum": 500},
                     "min_revision": {"type": "integer", "minimum": 0},
                     "min_tick": {"type": "integer", "minimum": 0},
+                    "tick": {"type": "integer", "minimum": 0},
+                    "max_tick": {"type": "integer", "minimum": 0},
                     "paused": {"type": "boolean"},
                     "settled": {"type": "boolean"},
                     "export_active": {"type": "boolean"},
                     "replay_active": {"type": "boolean"},
+                    "editor_visible": {"type": "boolean"},
+                    "load_phase": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "seek_pending": {"type": "boolean"},
+                    "after_frame_seq": {"type": "integer", "minimum": 0},
+                    "after_seek_generation": {"type": "integer", "minimum": 0},
+                    "wait_for_request_id": {"type": "string", "minLength": 1, "maxLength": 64},
                     "screen_preview_closed": {"type": "boolean"},
                 },
                 "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "required": ["matched", "waited_ms"],
+                "properties": {
+                    "matched": {"type": "boolean"},
+                    "waited_ms": {"type": "integer", "minimum": 0},
+                    "snapshot": {"type": "object"},
+                },
+                "additionalProperties": True,
             },
             read_only=True,
             destructive=False,
@@ -301,6 +424,21 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
             description="Read the current export job state, progress counters, and error code.",
             scope="read",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "required": ["state"],
+                "properties": {
+                    "revision": {"type": "integer", "minimum": 0},
+                    "active": {"type": "boolean"},
+                    "state": {"type": "string"},
+                    "error": {"type": "string"},
+                    "message": {"type": "string"},
+                    "submitted_frames": {"type": "integer", "minimum": 0},
+                    "written_frames": {"type": "integer", "minimum": 0},
+                    "total_frames": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -318,6 +456,19 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            output_schema={
+                "type": "object",
+                "required": ["ok", "revision"],
+                "properties": {
+                    "request_id": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
+                    "status": {"type": "string"},
+                    "ok": {"type": "boolean"},
+                    "applied": {"type": "boolean"},
+                    "revision": {"type": "integer", "minimum": 0},
+                },
+                "additionalProperties": True,
+            },
             read_only=False,
             destructive=True,
             idempotent=True,
@@ -328,6 +479,18 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
             description="Read current recording UI visibility and replay/export activity flags.",
             scope="read",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "required": ["revision", "recording_visible", "replay_active", "export_active"],
+                "properties": {
+                    "revision": {"type": "integer", "minimum": 0},
+                    "recording_visible": {"type": "boolean"},
+                    "replay_active": {"type": "boolean"},
+                    "export_active": {"type": "boolean"},
+                    "captured_at": {"type": "string"},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -338,6 +501,14 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
             description="List all supported keyframe track types and Merge Patch support.",
             scope="read",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "required": ["types"],
+                "properties": {
+                    "types": {"type": "array", "items": {"type": "object"}},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -359,6 +530,16 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                 "required": ["type_id"],
                 "additionalProperties": False,
             },
+            output_schema={
+                "type": "object",
+                "required": ["type_id", "json_schema", "merge_patch_rules"],
+                "properties": {
+                    "type_id": {"type": "string"},
+                    "json_schema": {"type": "object"},
+                    "merge_patch_rules": {"type": "string"},
+                },
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -369,6 +550,10 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
             description="Read the on-demand semantic ImGui UI tree snapshot (requires debug scope).",
             scope="debug",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "additionalProperties": True,
+            },
             read_only=True,
             destructive=False,
             idempotent=True,
@@ -384,6 +569,16 @@ def _build_tool_registry() -> dict[str, dict[str, Any]]:
                     "limit": {"type": "integer", "minimum": 1, "maximum": 128}
                 },
                 "additionalProperties": False,
+            },
+            output_schema={
+                "type": "object",
+                "required": ["entries", "total", "max_entries"],
+                "properties": {
+                    "entries": {"type": "array", "items": {"type": "object"}},
+                    "total": {"type": "integer", "minimum": 0},
+                    "max_entries": {"type": "integer", "minimum": 1},
+                },
+                "additionalProperties": True,
             },
             read_only=True,
             destructive=False,
@@ -412,11 +607,11 @@ STATIC_RESOURCES: list[dict[str, Any]] = sorted(
             "annotations": {"audience": ["assistant", "user"], "priority": 0.9},
         },
         {
-            "uri": "playback://features",
-            "name": "features",
-            "description": "Platform, game version, replay, and export capability matrix.",
+            "uri": "playback://replays",
+            "name": "replays",
+            "description": "Sanitized replay browser entries from replay.list.",
             "mimeType": "application/json",
-            "annotations": {"audience": ["assistant"], "priority": 0.8},
+            "annotations": {"audience": ["assistant"], "priority": 0.7},
         },
         {
             "uri": "playback://state/summary",
@@ -541,9 +736,11 @@ class PlaybackMcpBridge:
         client: ControlClient,
         *,
         include_debug_tools: bool | None = None,
+        include_output_schema: bool = False,
     ) -> None:
         self._client = client
         self._include_debug_tools = include_debug_tools
+        self._include_output_schema = include_output_schema
 
     def _debug_enabled(self) -> bool:
         if self._include_debug_tools is not None:
@@ -563,15 +760,16 @@ class PlaybackMcpBridge:
             if scope == "debug" and not debug_on:
                 continue
             # Strip internal metadata; never inject runtime/untrusted strings.
-            items.append(
-                {
-                    "name": tool["name"],
-                    "title": tool["title"],
-                    "description": tool["description"],
-                    "inputSchema": tool["inputSchema"],
-                    "annotations": tool["annotations"],
-                }
-            )
+            entry: dict[str, Any] = {
+                "name": tool["name"],
+                "title": tool["title"],
+                "description": tool["description"],
+                "inputSchema": tool["inputSchema"],
+                "annotations": tool["annotations"],
+            }
+            if self._include_output_schema:
+                entry["outputSchema"] = tool["outputSchema"]
+            items.append(entry)
         return items
 
     def list_resources(self) -> list[dict[str, Any]]:
@@ -608,6 +806,21 @@ class PlaybackMcpBridge:
                 }
             ],
         }
+
+    @staticmethod
+    def _raise_if_protocol_error(err: ControlRpcError, req_id: str) -> None:
+        if isinstance(err, StaleEndpointError) or err.code in PROTOCOL_ERROR_CODES:
+            raise McpProtocolError(
+                rpc_code=err.rpc_code,
+                code=err.code,
+                reason=err.reason,
+                valid_options=err.valid_options,
+                next_action=err.next_action,
+                http_status=err.http_status,
+                request_id=err.request_id or req_id,
+                retryable=err.retryable,
+                extra=err.extra,
+            ) from err
 
     def _validate_uuid(self, value: Any, field_name: str, req_id: str) -> str:
         if not isinstance(value, str) or not UUID_RE.match(value):
@@ -682,10 +895,23 @@ class PlaybackMcpBridge:
                         rpc_code=-32602,
                         code="INVALID_PARAMS",
                         reason="Field 'action' is required and must be a non-empty string.",
+                        valid_options=list(DISPATCH_ACTIONS),
                         next_action="Provide a typed action name from playback_discover.",
                         request_id=req_id,
                     )
-                rpc_params: dict[str, Any] = {"action": args["action"].strip()}
+                action_name = args["action"].strip()
+                if action_name not in DISPATCH_ACTIONS:
+                    return self._tool_error(
+                        ControlRpcError(
+                            code="INVALID_PARAMS",
+                            reason=f"Unknown dispatch action: {action_name}",
+                            valid_options=list(DISPATCH_ACTIONS),
+                            next_action="Choose one of the supported dispatch action names.",
+                            rpc_code=-32602,
+                            http_status=400,
+                        )
+                    )
+                rpc_params: dict[str, Any] = {"action": action_name}
                 if "expected_revision" in args and args["expected_revision"] is not None:
                     rev = args["expected_revision"]
                     if not _is_strict_int(rev) or rev < 0:
@@ -702,15 +928,20 @@ class PlaybackMcpBridge:
                         args["idempotency_key"], "idempotency_key", req_id
                     )
                 if "request_id" in args and args["request_id"] is not None:
-                    if not isinstance(args["request_id"], str) or not args["request_id"].strip():
+                    raw_req_id = args["request_id"]
+                    if (
+                        not isinstance(raw_req_id, str)
+                        or not raw_req_id.strip()
+                        or len(raw_req_id.strip()) > 64
+                    ):
                         raise McpProtocolError(
                             rpc_code=-32602,
                             code="INVALID_PARAMS",
-                            reason="Field 'request_id' must be a non-empty string.",
-                            next_action="Pass a valid correlation ID string or omit it.",
+                            reason="Field 'request_id' must be a non-empty string up to 64 characters.",
+                            next_action="Pass a correlation ID string (1..64 chars) or omit it.",
                             request_id=req_id,
                         )
-                    rpc_params["request_id"] = args["request_id"].strip()
+                    rpc_params["request_id"] = raw_req_id.strip()
                 extra_params = args.get("params")
                 if extra_params is not None:
                     if not isinstance(extra_params, dict):
@@ -722,11 +953,33 @@ class PlaybackMcpBridge:
                             request_id=req_id,
                         )
                     for k, v in extra_params.items():
-                        if k not in rpc_params:
-                            rpc_params[k] = v
+                        if k in DISPATCH_RESERVED_KEYS:
+                            raise McpProtocolError(
+                                rpc_code=-32602,
+                                code="INVALID_PARAMS",
+                                reason=(
+                                    f"Reserved field '{sanitize_untrusted_text(str(k), 64)}' "
+                                    "must be passed at top level, not inside 'params'."
+                                ),
+                                valid_options=list(DISPATCH_RESERVED_KEYS),
+                                next_action="Move reserved envelope fields to top-level arguments.",
+                                request_id=req_id,
+                            )
+                        rpc_params[k] = v
                 for k, v in args.items():
-                    if k in ("action", "expected_revision", "idempotency_key", "request_id", "params"):
+                    if k in (*DISPATCH_RESERVED_KEYS, "params"):
                         continue
+                    if k in rpc_params:
+                        raise McpProtocolError(
+                            rpc_code=-32602,
+                            code="INVALID_PARAMS",
+                            reason=(
+                                f"Duplicate field '{sanitize_untrusted_text(k, 64)}' "
+                                "supplied both at top level and inside 'params'."
+                            ),
+                            next_action="Pass each action field only once (either top-level or inside 'params').",
+                            request_id=req_id,
+                        )
                     rpc_params[k] = v
                 return self._tool_ok(
                     self._client.call(
@@ -738,12 +991,16 @@ class PlaybackMcpBridge:
 
             if name == "playback_receipt":
                 q_req_id = args.get("request_id")
-                if not isinstance(q_req_id, str) or not q_req_id.strip():
+                if (
+                    not isinstance(q_req_id, str)
+                    or not q_req_id.strip()
+                    or len(q_req_id.strip()) > 64
+                ):
                     raise McpProtocolError(
                         rpc_code=-32602,
                         code="INVALID_PARAMS",
-                        reason="Field 'request_id' is required and must be a non-empty string.",
-                        next_action="Pass the request_id returned by playback_dispatch.",
+                        reason="Field 'request_id' is required and must be a non-empty string up to 64 characters.",
+                        next_action="Pass the request_id returned by playback_dispatch (1..64 chars).",
                         request_id=req_id,
                     )
                 return self._tool_ok(
@@ -806,7 +1063,7 @@ class PlaybackMcpBridge:
                 rpc_params = {}
                 if "limit" in args and args["limit"] is not None:
                     limit = args["limit"]
-                    if not _is_strict_int(limit):
+                    if not _is_strict_int(limit) or not (1 <= limit <= 128):
                         raise McpProtocolError(
                             rpc_code=-32602,
                             code="INVALID_PARAMS",
@@ -816,9 +1073,10 @@ class PlaybackMcpBridge:
                         )
                     rpc_params["limit"] = limit
                 return self._tool_ok(
-                    self._client.call("control.audit_recent", rpc_params)
+                    self._client.call("control.audit", rpc_params)
                 )
         except ControlRpcError as err:
+            self._raise_if_protocol_error(err, req_id)
             return self._tool_error(err)
 
         raise McpProtocolError(
@@ -864,26 +1122,9 @@ class PlaybackMcpBridge:
             }
 
         try:
-            if target == "playback://features":
-                discover = self._client.call("rpc.discover", {})
-                capabilities: dict[str, Any] = {}
-                try:
-                    editor = self._client.call(
-                        "control.snapshot", {"section": "editor"}
-                    )
-                    if isinstance(editor.get("capabilities"), dict):
-                        capabilities = editor["capabilities"]
-                except ControlRpcError:
-                    capabilities = {}
-                return _json_content(
-                    target,
-                    {
-                        "schema_version": discover.get("schema_version", "1.0.0"),
-                        "scopes": discover.get("scopes", []),
-                        "capabilities": capabilities,
-                        "limits": discover.get("limits", {}),
-                    },
-                )
+            if target == "playback://replays":
+                replays = self._client.call("replay.list", {})
+                return _json_content(target, replays)
 
             if target == "playback://state/summary":
                 snap = self._client.call("control.snapshot", {"section": "summary"})
@@ -894,7 +1135,7 @@ class PlaybackMcpBridge:
                 return _json_content(target, snap)
 
             if target == "playback://audit/recent":
-                audit = self._client.call("control.audit_recent", {"limit": 50})
+                audit = self._client.call("control.audit", {"limit": 50})
                 return _json_content(target, audit)
 
             if target.startswith("playback://keyframes/"):
@@ -908,27 +1149,42 @@ class PlaybackMcpBridge:
                         next_action="Use playback://keyframes/{camera_id} with a valid camera ID.",
                         request_id=req_id,
                     )
-                cameras = self._client.call("control.snapshot", {"section": "cameras"})
-                tracks = cameras.get("tracks") if isinstance(cameras.get("tracks"), list) else []
-                for track in tracks:
-                    if isinstance(track, dict) and track.get("id") == camera_id:
+                project = self._client.call("state.project", {"camera_id": camera_id})
+                cameras = (
+                    project.get("cameras")
+                    if isinstance(project.get("cameras"), list)
+                    else []
+                )
+                for cam in cameras:
+                    if isinstance(cam, dict) and cam.get("id") == camera_id:
                         return _json_content(
                             target,
                             {
-                                "revision": cameras.get("revision"),
-                                "camera": track,
+                                "revision": project.get("revision"),
+                                "camera": cam,
                             },
                         )
+                valid_ids: list[str] = []
+                try:
+                    all_project = self._client.call("state.project", {})
+                    all_cams = (
+                        all_project.get("cameras")
+                        if isinstance(all_project.get("cameras"), list)
+                        else []
+                    )
+                    valid_ids = [
+                        str(c.get("id"))
+                        for c in all_cams
+                        if isinstance(c, dict) and c.get("id")
+                    ]
+                except ControlRpcError:
+                    valid_ids = []
                 raise McpProtocolError(
                     rpc_code=-32602,
                     code="INVALID_PARAMS",
                     reason=f"Camera track not found: {sanitize_untrusted_text(camera_id, 64)}",
-                    valid_options=[
-                        str(t.get("id"))
-                        for t in tracks
-                        if isinstance(t, dict) and t.get("id")
-                    ],
-                    next_action="Read playback://state/summary or control.snapshot(section='cameras') to list camera IDs.",
+                    valid_options=valid_ids,
+                    next_action="Read playback://state/summary or state.project to list camera IDs.",
                     request_id=req_id,
                 )
 
@@ -1005,8 +1261,11 @@ class PlaybackMcpBridge:
                 rpc_code=-32602,
                 code="INVALID_PARAMS",
                 reason=f"Invalid taskId handle: {sanitize_untrusted_text(str(task_id), 64)}",
-                valid_options=["export", "export:current"],
-                next_action="Pass taskId 'export' (or 'export:<id>') for export tasks.",
+                valid_options=["export", "export:current", "wait:<request_id>"],
+                next_action=(
+                    "Pass taskId 'export' (or 'export:<id>') for export tasks, "
+                    "or 'wait:<request_id>' for control.wait queries."
+                ),
                 request_id=req_id,
             )
         return task_id
@@ -1038,9 +1297,9 @@ class PlaybackMcpBridge:
         if raw_state == "faulted":
             # SEP-2663: business error (isError: true) stays 'completed', never 'failed'.
             err = ControlRpcError(
-                code="EXPORT_FAULTED",
+                code="INTERNAL_ERROR",
                 reason=str(safe.get("message") or f"Export faulted ({raw_error})."),
-                valid_options=["playback_export_status", "start_export"],
+                valid_options=["playback_export_status", "playback_dispatch"],
                 next_action="Inspect export error details and fix settings before retrying.",
                 extra={"export_error": raw_error},
             )
@@ -1059,15 +1318,50 @@ class PlaybackMcpBridge:
 
     def _task_get(self, params: dict[str, Any], req_id: str) -> dict[str, Any]:
         task_id = self._validate_task_id(params, req_id)
-        try:
-            status_payload = self._client.call("export.status", {})
-        except StaleEndpointError as err:
+        if task_id == "wait" or task_id.startswith("wait:"):
+            suffix = task_id[5:] if task_id.startswith("wait:") else ""
+            if not suffix or len(suffix) > 64:
+                raise McpProtocolError(
+                    rpc_code=-32602,
+                    code="INVALID_PARAMS",
+                    reason="control.wait task handle must include a request_id (1..64 chars).",
+                    valid_options=["wait:<request_id>", "export"],
+                    next_action="Pass taskId 'wait:<request_id>' matching the wait request.",
+                    request_id=req_id,
+                )
+            try:
+                lookup = self._client.call("control.receipt", {"request_id": suffix})
+            except ControlRpcError as err:
+                self._raise_if_protocol_error(err, req_id)
+                return {
+                    "taskId": task_id,
+                    "status": "completed",
+                    "statusMessage": sanitize_untrusted_text(err.reason, 256),
+                    "result": self._tool_error(err),
+                }
+            if lookup.get("found"):
+                return {
+                    "taskId": task_id,
+                    "status": "completed",
+                    "statusMessage": f"Receipt found for wait task '{suffix}'.",
+                    "result": self._tool_ok(lookup),
+                }
+            missing = ControlRpcError(
+                code="NOT_READY",
+                reason=f"No receipt found for wait task '{suffix}'.",
+                valid_options=["playback_wait_until", "playback_snapshot"],
+                next_action="control.wait runs synchronously; call playback_wait_until directly if needed.",
+            )
             return {
                 "taskId": task_id,
-                "status": "failed",
-                "statusMessage": sanitize_untrusted_text(err.reason, 256),
+                "status": "completed",
+                "statusMessage": sanitize_untrusted_text(missing.reason, 256),
+                "result": self._tool_error(missing),
             }
+        try:
+            status_payload = self._client.call("export.status", {})
         except ControlRpcError as err:
+            self._raise_if_protocol_error(err, req_id)
             # Business errors stay 'completed' with isError: true per SEP-2663.
             return {
                 "taskId": task_id,
@@ -1077,17 +1371,57 @@ class PlaybackMcpBridge:
             }
         return self._map_export_to_task(task_id, status_payload)
 
+    def _task_update(self, params: dict[str, Any], req_id: str) -> dict[str, Any]:
+        task_id = self._validate_task_id(params, req_id)
+        if "status" in params and params["status"] is not None:
+            raise McpProtocolError(
+                rpc_code=-32602,
+                code="UNSUPPORTED_CAPABILITY",
+                reason=(
+                    f"Direct status mutation via tasks/update is not supported for '{task_id}'."
+                ),
+                valid_options=["tasks/get", "tasks/cancel"],
+                next_action=(
+                    "Omit 'status' to poll the current server-owned task state, "
+                    "or use tasks/cancel for cooperative cancellation."
+                ),
+                http_status=400,
+                request_id=req_id,
+            )
+        return self._task_get(params, req_id)
+
     def _task_cancel(self, params: dict[str, Any], req_id: str) -> dict[str, Any]:
         task_id = self._validate_task_id(params, req_id)
+        if task_id == "wait" or task_id.startswith("wait:"):
+            raise McpProtocolError(
+                rpc_code=-32602,
+                code="UNSUPPORTED_CAPABILITY",
+                reason="Synchronous control.wait tasks cannot be cancelled via tasks/cancel.",
+                valid_options=["export", "tasks/get"],
+                next_action="Use tasks/cancel only with 'export' task handles.",
+                http_status=400,
+                request_id=req_id,
+            )
+        cancel_params: dict[str, Any] = {}
+        if "expected_revision" in params and params["expected_revision"] is not None:
+            rev = params["expected_revision"]
+            if not _is_strict_int(rev) or rev < 0:
+                raise McpProtocolError(
+                    rpc_code=-32602,
+                    code="INVALID_PARAMS",
+                    reason="Field 'expected_revision' must be a non-negative integer.",
+                    next_action="Pass a non-negative integer revision.",
+                    request_id=req_id,
+                )
+            cancel_params["expected_revision"] = rev
+        if "idempotency_key" in params and params["idempotency_key"] is not None:
+            cancel_params["idempotency_key"] = self._validate_uuid(
+                params["idempotency_key"], "idempotency_key", req_id
+            )
         try:
-            receipt = self._client.call("export.cancel", {})
-        except StaleEndpointError as err:
-            return {
-                "taskId": task_id,
-                "status": "failed",
-                "statusMessage": sanitize_untrusted_text(err.reason, 256),
-            }
+            receipt = self._client.call("export.cancel", cancel_params)
         except ControlRpcError as err:
+            self._raise_if_protocol_error(err, req_id)
             return {
                 "taskId": task_id,
                 "status": "completed",
@@ -1138,8 +1472,8 @@ class PlaybackMcpBridge:
                         raw_state = st.strip().lower()
                     elif export_status.get("active") is False:
                         raw_state = "completed"
-            except ControlRpcError:
-                pass
+            except ControlRpcError as status_err:
+                self._raise_if_protocol_error(status_err, req_id)
 
         message_source = export_status if export_status is not None else safe_receipt
         if raw_state == "cancelled":
@@ -1177,7 +1511,7 @@ class PlaybackMcpBridge:
             "paused",
             "finalizing",
         ):
-            task_status = "cancelling"
+            task_status = "working"
             status_message = sanitize_untrusted_text(
                 str(
                     message_source.get("message")
@@ -1186,7 +1520,7 @@ class PlaybackMcpBridge:
                 256,
             )
         else:
-            task_status = "cancelling"
+            task_status = "working"
             status_message = "Cooperative export cancellation requested."
 
         response: dict[str, Any] = {
@@ -1195,6 +1529,8 @@ class PlaybackMcpBridge:
             "statusMessage": status_message,
             "result": self._tool_ok(receipt),
         }
+        if task_status == "working":
+            response["pollInterval"] = 250
         if export_status is not None:
             response["exportStatus"] = export_status
         return response
@@ -1262,6 +1598,8 @@ class PlaybackMcpBridge:
                 result = {"prompts": []}
             elif method == "tasks/get":
                 result = self._task_get(params, req_id)
+            elif method == "tasks/update":
+                result = self._task_update(params, req_id)
             elif method == "tasks/cancel":
                 result = self._task_cancel(params, req_id)
             elif method == "initialize":
@@ -1291,6 +1629,7 @@ class PlaybackMcpBridge:
                         "resources/read",
                         "prompts/list",
                         "tasks/get",
+                        "tasks/update",
                         "tasks/cancel",
                     ],
                     next_action="Use a supported stateless MCP 2026-07-28 method.",
@@ -1477,7 +1816,34 @@ class _McpHttpRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         header_method = mcp_methods[0].strip()
 
-        # 4. Read & parse JSON-RPC body with size cap.
+        # 4. Validate Content-Type and read JSON-RPC body with size cap and short-read guard.
+        ct_headers = self._header_values("Content-Type")
+        if len(ct_headers) != 1:
+            self._send_err(
+                McpProtocolError(
+                    rpc_code=-32600,
+                    code="INVALID_PARAMS",
+                    reason="Missing or duplicated Content-Type header; expected application/json.",
+                    valid_options=["application/json", "application/json; charset=utf-8"],
+                    next_action="Set header 'Content-Type: application/json'.",
+                    http_status=415,
+                )
+            )
+            return
+        media_type = ct_headers[0].split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            self._send_err(
+                McpProtocolError(
+                    rpc_code=-32600,
+                    code="INVALID_PARAMS",
+                    reason=f"Unsupported Content-Type '{sanitize_untrusted_text(media_type, 64)}'; expected application/json.",
+                    valid_options=["application/json", "application/json; charset=utf-8"],
+                    next_action="Set header 'Content-Type: application/json'.",
+                    http_status=415,
+                )
+            )
+            return
+
         cl_headers = self._header_values("Content-Length")
         cl_raw = cl_headers[0].strip() if len(cl_headers) == 1 else ""
         if len(cl_headers) != 1 or not (cl_raw.isascii() and cl_raw.isdigit()):
@@ -1497,14 +1863,36 @@ class _McpHttpRequestHandler(http.server.BaseHTTPRequestHandler):
                 McpProtocolError(
                     rpc_code=-32010,
                     code="PAYLOAD_TOO_LARGE",
-                    reason="Request body exceeds maximum allowed size (1 MiB).",
+                    reason="Request body exceeds maximum allowed size (256 KiB / 262144 bytes).",
                     next_action="Reduce request payload size.",
                     http_status=413,
                 )
             )
             return
 
-        raw_body = self.rfile.read(content_len)
+        chunks: list[bytes] = []
+        remaining = content_len
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining != 0:
+            self._send_err(
+                McpProtocolError(
+                    rpc_code=-32600,
+                    code="INVALID_PARAMS",
+                    reason=(
+                        f"Incomplete request body: expected {content_len} bytes, "
+                        f"received {content_len - remaining}."
+                    ),
+                    next_action="Ensure full request body matching Content-Length is sent.",
+                    http_status=400,
+                )
+            )
+            return
+        raw_body = b"".join(chunks)
         try:
             doc = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1667,6 +2055,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Expose debug-scope tool definitions in tools/list (server still enforces scope).",
     )
+    parser.add_argument(
+        "--include-output-schema",
+        action="store_true",
+        help="Include JSON Schema outputSchema in tools/list entries (opt-in; increases token usage).",
+    )
     return parser
 
 
@@ -1683,14 +2076,30 @@ def main(argv: list[str] | None = None) -> int:
         probe_on_connect=True,
     )
     include_debug = True if args.include_debug else None
-    bridge = PlaybackMcpBridge(client, include_debug_tools=include_debug)
+    bridge = PlaybackMcpBridge(
+        client,
+        include_debug_tools=include_debug,
+        include_output_schema=args.include_output_schema,
+    )
 
     try:
         if not args.no_probe:
             try:
                 client.connect()
-            except ControlRpcError as exc:
-                sys.stderr.write(f"[playback_mcp] startup probe warning:\n{exc}\n")
+            except (ControlRpcError, OSError) as exc:
+                hint = ""
+                if (
+                    args.transport == "stdio"
+                    and args.data_dir is None
+                    and args.endpoint_file is None
+                    and not args.android_serial
+                ):
+                    hint = (
+                        "\n[playback_mcp] No endpoint configured; pass --endpoint-file, "
+                        "--data-dir, --android-serial, or set PLAYBACK_CONTROL_ENDPOINT / "
+                        "PLAYBACK_DATA_DIR."
+                    )
+                sys.stderr.write(f"[playback_mcp] startup probe warning:\n{exc}{hint}\n")
                 sys.stderr.flush()
 
         if args.transport == "stdio":
