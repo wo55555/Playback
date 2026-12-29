@@ -37,9 +37,7 @@ public:
     [[nodiscard]] virtual Result<std::vector<ActorKey>> enumerateActors(WorldGuard) = 0;
     [[nodiscard]] virtual Result<std::optional<ActorState>> readActorState(WorldGuard, ActorKey, ActorDetail) = 0;
     [[nodiscard]] virtual Result<std::vector<Packet>> readInventoryAndHud(WorldGuard, ActorKey) = 0;
-    [[nodiscard]] virtual Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard guard, ActorKey key) {
-        return readInventoryAndHud(guard, key);
-    }
+    [[nodiscard]] virtual Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard, ActorKey) = 0;
     [[nodiscard]] virtual Result<std::string> serializeItemRegistry(WorldGuard) = 0;
     [[nodiscard]] virtual Status applyEntityMoveSample(WorldGuard, core::format::EntityMoveSample const&) = 0;
     [[nodiscard]] virtual Status resetEntityInterpolation(WorldGuard, std::uint64_t runtimeId) = 0;

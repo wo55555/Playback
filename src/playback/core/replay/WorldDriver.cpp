@@ -1397,6 +1397,42 @@ void WorldDriver::mergeCompatibilityStats(format::ReplayCompatibilityReport& rep
     addDrops(report.droppedItems, mDroppedItems);
 }
 
+// Game-thread only: reads non-atomic counters, containers, and screen preview state.
+// Not noexcept because isReplaySettled() is not noexcept.
+WorldDriverTelemetry WorldDriver::telemetry() const {
+    return WorldDriverTelemetry{
+        .currentTick                 = mCurrentTick,
+        .totalTicks                  = mTotalTicks,
+        .playbackSpeed               = mPlaybackSpeed,
+        .paused                      = mIsPaused,
+        .bulkSeekMode                = mBulkSeekMode,
+        .inSnapshot                  = mInSnapshot,
+        .seekDrainActive             = mSeekDrainActive.load(),
+        .seekTargetTick              = mSeekTargetTick,
+        .sessionFailed               = mSessionFailed,
+        .waitingForScreenClose       = mWaitingForScreenClose.load(std::memory_order_acquire),
+        .replaySettled               = isReplaySettled(),
+        .chunkInjectionHoldsReplay   = chunkInjectionHoldsReplay(),
+        .droppedPackets              = mDroppedPackets,
+        .droppedFrames               = mDroppedFrames,
+        .droppedBlocks               = mDroppedBlocks,
+        .droppedItems                = mDroppedItems,
+        .pendingPersistentOps        = mPendingPersistentOps.size(),
+        .deferredOverrides           = mDeferredOverrides.size(),
+        .blockOverrideRetries        = mBlockOverridesRetries,
+        .blockOverrideFailed         = mBlockOverridesFailed,
+        .blockOverrideExhausted      = mBlockOverridesExhausted,
+        .pendingChunkPackets         = mChunks.pendingPacketCount(),
+        .pendingChunkColumns         = mChunks.pendingColumnCount(),
+        .dirtyChunkColumns           = mChunks.dirtyColumnCount(),
+        .hasActiveScreenPreview      = mScreenPreviewState.active().has_value(),
+        .screenPreviewTicks          = mScreenPreviewState.previewTicks(),
+        .screenPreviewTriedOpenTick  = mScreenPreviewState.triedOpenTick(),
+        .screenPreviewCloseWaitTicks = mScreenPreviewState.closeWaitTicks(),
+        .recordedScreenCount         = mScreenPreviewState.recordedScreens().size(),
+    };
+}
+
 void WorldDriver::publishCompatSnapshot() const {
     integration::CompatSessionSnapshot snapshot{};
     if (mStreamer.hasActiveStream()) {

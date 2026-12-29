@@ -176,6 +176,10 @@ std::string nextClipId(model::EditorStateExt const& state) {
 std::string defaultClipName(model::EditorStateExt const& state) {
     for (size_t next = 1;; ++next) {
         auto candidate = "playback.refactorEditor.defaults.clip"_tr(next);
+        if (candidate == "playback.refactorEditor.defaults.clip" || candidate.empty()
+            || candidate == "playback.refactorEditor.defaults.clip"_tr(next + 1)) {
+            candidate = "Clip " + std::to_string(next);
+        }
         if (!clipNameExists(state, candidate)) return candidate;
     }
 }

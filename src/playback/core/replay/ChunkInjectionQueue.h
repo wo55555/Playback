@@ -147,6 +147,8 @@ public:
     [[nodiscard]] bool isSettled() const noexcept { return mPackets.empty() && mPending.empty() && mLanding.empty(); }
     [[nodiscard]] std::size_t pendingPacketCount() const noexcept { return mPackets.size(); }
     [[nodiscard]] std::size_t pendingColumnCount() const noexcept { return mPending.size(); }
+    // Game-thread only: reads non-atomic mDirtyColumns.size().
+    [[nodiscard]] std::size_t dirtyColumnCount() const noexcept { return mDirtyColumns.size(); }
     bool flushLanding(int32_t dimensionId, ChunkDispatchHooks const& hooks);
     void cancel() noexcept;
     void cancelPendingForSnapshot() noexcept;

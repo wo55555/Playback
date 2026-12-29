@@ -5,6 +5,7 @@
 #include "playback/core/replay/Replayer.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraRenderState.h"
+#include "playback/state/ControlContract.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/commands/CommandFactory.h"
 #include "playback/state/editing/models/CameraEntity.h"
@@ -135,8 +136,30 @@ bool sameCameraTracks(
 
 } // namespace
 
-void EditorController::applyEditorAction(EditorAction const& action) {
+std::optional<ControlError> EditorController::applyEditorAction(EditorAction const& action) {
     using namespace state::editing::command;
+
+    auto const failInvalid = [](std::string reason) -> ControlError {
+        return ControlError{
+            .code          = std::string(kInvalidParams),
+            .reason        = std::move(reason),
+            .valid_options = {},
+            .next_action   = "control.snapshot",
+        };
+    };
+    auto const failNotReady = [](std::string reason) -> ControlError {
+        return ControlError{
+            .code          = std::string(kNotReady),
+            .reason        = std::move(reason),
+            .valid_options = {},
+            .next_action   = "control.snapshot",
+        };
+    };
+    bool       commandFailed = false;
+    auto const pushCommand   = [&](std::unique_ptr<state::editing::model::IEditCommand> cmd,
+                                 state::editing::model::EditorStateExt&               project) {
+        if (!mCommandStack.push(std::move(cmd), project)) commandFailed = true;
+    };
 
     std::string const                previousSceneId         = mProject.activeSceneId;
     int const                        previousTotalTicks      = mProject.totalTicks;
@@ -158,12 +181,13 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             ++performed;
             lastLabel = std::move(stepLabel);
         }
-        if (performed > 0) {
-            ++mLastHistoryEvent.seq;
-            mLastHistoryEvent.kind  = EditorHistoryEventKind::Undo;
-            mLastHistoryEvent.label = std::move(lastLabel);
-            mLastHistoryEvent.steps = performed;
+        if (performed == 0) {
+            return failNotReady("Nothing to undo.");
         }
+        ++mLastHistoryEvent.seq;
+        mLastHistoryEvent.kind  = EditorHistoryEventKind::Undo;
+        mLastHistoryEvent.label = std::move(lastLabel);
+        mLastHistoryEvent.steps = performed;
         break;
     }
     case EditorActionType::RedoEditorEdit: {
@@ -176,20 +200,21 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             ++performed;
             lastLabel = std::move(stepLabel);
         }
-        if (performed > 0) {
-            ++mLastHistoryEvent.seq;
-            mLastHistoryEvent.kind  = EditorHistoryEventKind::Redo;
-            mLastHistoryEvent.label = std::move(lastLabel);
-            mLastHistoryEvent.steps = performed;
+        if (performed == 0) {
+            return failNotReady("Nothing to redo.");
         }
+        ++mLastHistoryEvent.seq;
+        mLastHistoryEvent.kind  = EditorHistoryEventKind::Redo;
+        mLastHistoryEvent.label = std::move(lastLabel);
+        mLastHistoryEvent.steps = performed;
         break;
     }
     case EditorActionType::AddFreeCamera:
-        mCommandStack.push(CommandFactory::createAddFreeCamera(action.name), mProject);
+        pushCommand(CommandFactory::createAddFreeCamera(action.name), mProject);
         break;
     case EditorActionType::AddCameraKeyframe: {
         if (action.keyframe) {
-            mCommandStack.push(
+            pushCommand(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, action.keyframe),
                 mProject
             );
@@ -258,7 +283,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             else if (auto captured = captureCameraKeyframe()) key = *captured;
             key.mode = *requestedMode;
             if (key.subject.empty()) key.subject = resolvePersonSubject();
-            mCommandStack.push(
+            pushCommand(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, std::move(key)),
                 mProject
             );
@@ -267,7 +292,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
 
         if (!requestedMode && session.isFollowingRecordedPlayer()) {
             if (session.isFollowThirdPerson()) {
-                mCommandStack.push(
+                pushCommand(
                     CommandFactory::createAddCameraKeyframe(action.id, clampedTick, buildThirdPersonOrbitKeyframe()),
                     mProject
                 );
@@ -277,7 +302,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 else if (auto captured = captureCameraKeyframe()) key = *captured;
                 key.mode    = state::editing::model::CameraKeyframeMode::FirstPerson;
                 key.subject = session.userReplaySubjectChoice();
-                mCommandStack.push(
+                pushCommand(
                     CommandFactory::createAddCameraKeyframe(action.id, clampedTick, std::move(key)),
                     mProject
                 );
@@ -342,7 +367,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 action.id,
                 action.tick
             );
-            mCommandStack.push(
+            pushCommand(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, std::move(key)),
                 mProject
             );
@@ -371,7 +396,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 captured->lookAtTarget  = prevKey->lookAtTarget;
                 captured->lookAtOffsetY = prevKey->lookAtOffsetY;
             }
-            mCommandStack.push(
+            pushCommand(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, std::move(captured)),
                 mProject
             );
@@ -382,21 +407,21 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 action.id,
                 action.tick
             );
-            mCommandStack.push(CommandFactory::createAddCameraKeyframe(action.id, action.tick), mProject);
+            pushCommand(CommandFactory::createAddCameraKeyframe(action.id, action.tick), mProject);
         }
         break;
     }
     case EditorActionType::MoveCameraKeyframe:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createMoveCameraKeyframe(action.id, action.tick, action.secondaryTick),
             mProject
         );
         break;
     case EditorActionType::DeleteCameraKeyframe:
-        mCommandStack.push(CommandFactory::createDeleteCameraKeyframe(action.id, action.tick), mProject);
+        pushCommand(CommandFactory::createDeleteCameraKeyframe(action.id, action.tick), mProject);
         break;
     case EditorActionType::SetKeyframeMode:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeMode(
                 action.id,
                 action.tick,
@@ -407,7 +432,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframeInterpolation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframeInterpolation(
                 action.id,
                 action.tick,
@@ -417,7 +442,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframeBezierControls:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeBezierControls(
                 action.id,
                 action.tick,
@@ -428,55 +453,55 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframePosition:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframePosition(action.id, action.tick, action.position),
             mProject
         );
         break;
     case EditorActionType::SetKeyframeRotation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeRotation(action.id, action.tick, action.position),
             mProject
         );
         break;
     case EditorActionType::SetKeyframeFov:
-        mCommandStack.push(CommandFactory::createSetCameraKeyframeFov(action.id, action.tick, action.speed), mProject);
+        pushCommand(CommandFactory::createSetCameraKeyframeFov(action.id, action.tick, action.speed), mProject);
         break;
     case EditorActionType::SetKeyframeSubject:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeSubject(action.id, action.tick, action.secondaryId),
             mProject
         );
         break;
     case EditorActionType::SetCameraEnabled:
-        mCommandStack.push(CommandFactory::createSetCameraEnabled(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetCameraEnabled(action.id, action.value), mProject);
         break;
     case EditorActionType::SetCameraLocked:
-        mCommandStack.push(CommandFactory::createSetCameraLocked(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetCameraLocked(action.id, action.value), mProject);
         break;
     case EditorActionType::SetCameraShake:
-        mCommandStack.push(CommandFactory::createSetCameraShake(action.id, action.shake), mProject);
+        pushCommand(CommandFactory::createSetCameraShake(action.id, action.shake), mProject);
         break;
     case EditorActionType::RenameCamera:
-        mCommandStack.push(CommandFactory::createRenameCamera(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createRenameCamera(action.id, action.name), mProject);
         break;
     case EditorActionType::MoveCamera:
-        mCommandStack.push(CommandFactory::createMoveCamera(action.id, action.kind), mProject);
+        pushCommand(CommandFactory::createMoveCamera(action.id, action.kind), mProject);
         break;
     case EditorActionType::ClearCameraKeyframes:
-        mCommandStack.push(CommandFactory::createClearCameraKeyframes(action.id), mProject);
+        pushCommand(CommandFactory::createClearCameraKeyframes(action.id), mProject);
         break;
     case EditorActionType::DeleteCamera:
-        mCommandStack.push(CommandFactory::createDeleteCamera(action.id), mProject);
+        pushCommand(CommandFactory::createDeleteCamera(action.id), mProject);
         break;
     case EditorActionType::MoveCameraKeyframes:
-        mCommandStack.push(CommandFactory::createMoveCameraKeyframes(action.keyframeRefs, action.tick), mProject);
+        pushCommand(CommandFactory::createMoveCameraKeyframes(action.keyframeRefs, action.tick), mProject);
         break;
     case EditorActionType::DeleteCameraKeyframes:
-        mCommandStack.push(CommandFactory::createDeleteCameraKeyframes(action.keyframeRefs), mProject);
+        pushCommand(CommandFactory::createDeleteCameraKeyframes(action.keyframeRefs), mProject);
         break;
     case EditorActionType::SetKeyframesMode:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesMode(
                 action.keyframeRefs,
                 static_cast<state::editing::model::CameraKeyframeMode>(action.kind),
@@ -486,7 +511,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframesInterpolation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesInterpolation(
                 action.keyframeRefs,
                 static_cast<state::editing::model::CameraInterpolationType>(action.kind)
@@ -495,40 +520,40 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframesSubject:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesSubject(action.keyframeRefs, action.secondaryId),
             mProject
         );
         break;
     case EditorActionType::AddCameraKeyframes:
-        mCommandStack.push(CommandFactory::createAddCameraKeyframes(action.keyframeRefs), mProject);
+        pushCommand(CommandFactory::createAddCameraKeyframes(action.keyframeRefs), mProject);
         break;
     case EditorActionType::AddMarker:
-        mCommandStack.push(CommandFactory::createAddMarker(action.id, action.tick, action.name), mProject);
+        pushCommand(CommandFactory::createAddMarker(action.id, action.tick, action.name), mProject);
         break;
     case EditorActionType::DeleteMarker:
-        mCommandStack.push(CommandFactory::createDeleteMarker(action.id), mProject);
+        pushCommand(CommandFactory::createDeleteMarker(action.id), mProject);
         break;
     case EditorActionType::MoveMarker:
-        mCommandStack.push(CommandFactory::createMoveMarker(action.id, action.tick), mProject);
+        pushCommand(CommandFactory::createMoveMarker(action.id, action.tick), mProject);
         break;
     case EditorActionType::RenameMarker:
-        mCommandStack.push(CommandFactory::createRenameMarker(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createRenameMarker(action.id, action.name), mProject);
         break;
     case EditorActionType::SetKeyframeIgnoreClipSpeed:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeIgnoreClipSpeed(action.id, action.tick, action.value),
             mProject
         );
         break;
     case EditorActionType::SetKeyframesIgnoreClipSpeed:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesIgnoreClipSpeed(action.keyframeRefs, action.value),
             mProject
         );
         break;
     case EditorActionType::SetKeyframeThirdPersonSettings: {
-        if (!action.keyframe) break;
+        if (!action.keyframe) return failInvalid("Missing keyframe payload for third-person settings.");
         auto settings = *action.keyframe;
         if (auto const camIt = std::ranges::find(mProject.cameras, action.id, &state::editing::model::CameraEntity::id);
             camIt != mProject.cameras.end()) {
@@ -568,20 +593,20 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 }
             }
         }
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeThirdPersonSettings(action.id, action.tick, std::move(settings)),
             mProject
         );
         break;
     }
     case EditorActionType::SetKeyframesThirdPersonCustom:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesThirdPersonCustom(action.keyframeRefs, action.value),
             mProject
         );
         break;
     case EditorActionType::SetKeyframeLookAt:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetCameraKeyframeLookAt(
                 action.id,
                 action.tick,
@@ -596,7 +621,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         std::optional<float> const offsetY = (action.secondaryTick == 0 && std::isfinite(action.speed))
                                                ? std::optional<float>{action.speed}
                                                : std::nullopt;
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetKeyframesLookAt(action.keyframeRefs, action.value, action.secondaryId, offsetY),
             mProject
         );
@@ -604,14 +629,14 @@ void EditorController::applyEditorAction(EditorAction const& action) {
     }
     case EditorActionType::CaptureKeyframeFromView: {
         auto const camIt = std::ranges::find(mProject.cameras, action.id, &state::editing::model::CameraEntity::id);
-        if (camIt == mProject.cameras.end()) break;
+        if (camIt == mProject.cameras.end()) return failInvalid("Camera track does not exist.");
         auto const keyIt = camIt->keysByTick.find(std::clamp(action.tick, 0, mProject.totalTicks));
-        if (keyIt == camIt->keysByTick.end()) break;
+        if (keyIt == camIt->keysByTick.end()) return failInvalid("Camera keyframe does not exist at target tick.");
         auto const freeCam = mSession.captureClientCamera();
 
         auto updated = keyIt->second;
         if (updated.mode == state::editing::model::CameraKeyframeMode::Interpolated) {
-            if (!freeCam) break;
+            if (!freeCam) return failNotReady("Client camera pose is unavailable.");
             updated.position = {
                 static_cast<float>(freeCam->x),
                 static_cast<float>(freeCam->y),
@@ -621,7 +646,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             updated.pitch = freeCam->pitch;
             if (core::camera::hasSignificantRoll(freeCam->roll)) updated.roll = freeCam->roll;
             updated.fov = freeCam->fov;
-            mCommandStack.push(
+            pushCommand(
                 CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
                 mProject
             );
@@ -645,7 +670,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     updated.pitch = freeCam->pitch;
                     updated.fov   = freeCam->fov;
                 }
-                mCommandStack.push(
+                pushCommand(
                     CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
                     mProject
                 );
@@ -654,109 +679,115 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     mSession.getEntityRenderSampleTime().value_or(mSession.getCameraRenderSampleTime().value_or(
                         core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
                     ));
-                if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, updated.subject)) {
-                    auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
-                        freeCam->toRenderState(),
-                        *subjectEye,
-                        updated.thirdPersonFollowRotation
-                    );
-                    updated.thirdPersonOffset   = params.offset;
-                    updated.thirdPersonDistance = params.distance;
-                    updated.thirdPersonYaw      = params.yaw;
-                    updated.thirdPersonPitch    = params.pitch;
-                    if (core::camera::hasSignificantRoll(params.roll)) updated.thirdPersonRoll = params.roll;
-                    updated.thirdPersonFov = params.fov;
-                    mCommandStack.push(
-                        CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
-                        mProject
-                    );
-                }
+                auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, updated.subject);
+                if (!subjectEye) return failNotReady("Target subject anchor is unavailable.");
+                auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
+                    freeCam->toRenderState(),
+                    *subjectEye,
+                    updated.thirdPersonFollowRotation
+                );
+                updated.thirdPersonOffset   = params.offset;
+                updated.thirdPersonDistance = params.distance;
+                updated.thirdPersonYaw      = params.yaw;
+                updated.thirdPersonPitch    = params.pitch;
+                if (core::camera::hasSignificantRoll(params.roll)) updated.thirdPersonRoll = params.roll;
+                updated.thirdPersonFov = params.fov;
+                pushCommand(
+                    CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
+                    mProject
+                );
+            } else {
+                return failNotReady("Client camera pose is unavailable.");
             }
+        } else {
+            return failInvalid("Keyframe mode does not support capturing pose from the current view.");
         }
         break;
     }
     case EditorActionType::AddClip:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createAddClip(action.id, action.tick, action.secondaryTick, action.name),
             mProject
         );
         break;
     case EditorActionType::SplitClip:
-        mCommandStack.push(CommandFactory::createSplitClip(action.id, action.tick, action.name), mProject);
+        pushCommand(CommandFactory::createSplitClip(action.id, action.tick, action.name), mProject);
         break;
     case EditorActionType::MoveAndTrimClip:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createMoveAndTrimClip(action.id, action.tick, action.secondaryTick),
             mProject
         );
         break;
     case EditorActionType::RenameClip:
-        mCommandStack.push(CommandFactory::createRenameClip(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createRenameClip(action.id, action.name), mProject);
         break;
     case EditorActionType::SetClipLocked:
-        mCommandStack.push(CommandFactory::createSetClipLocked(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetClipLocked(action.id, action.value), mProject);
         break;
     case EditorActionType::SetClipExportEnabled:
-        mCommandStack.push(CommandFactory::createSetClipExportEnabled(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetClipExportEnabled(action.id, action.value), mProject);
         break;
     case EditorActionType::SetAllClipsExportEnabled:
-        mCommandStack.push(CommandFactory::createSetAllClipsExportEnabled(action.value, action.id), mProject);
+        pushCommand(CommandFactory::createSetAllClipsExportEnabled(action.value, action.id), mProject);
         break;
     case EditorActionType::ResetClipsToFullRange:
-        mCommandStack.push(CommandFactory::createResetClipsToFullRange(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createResetClipsToFullRange(action.id, action.name), mProject);
         break;
     case EditorActionType::DeleteClip:
-        mCommandStack.push(CommandFactory::createDeleteClip(action.id), mProject);
+        pushCommand(CommandFactory::createDeleteClip(action.id), mProject);
         break;
     case EditorActionType::HealClipCuts:
-        mCommandStack.push(CommandFactory::createHealClipCuts(action.clipCuts, action.keyframeRefs), mProject);
+        pushCommand(CommandFactory::createHealClipCuts(action.clipCuts, action.keyframeRefs), mProject);
         break;
     case EditorActionType::AddScene:
-        mCommandStack.push(CommandFactory::createAddScene(action.name), mProject);
+        pushCommand(CommandFactory::createAddScene(action.name), mProject);
         break;
     case EditorActionType::DuplicateScene:
-        mCommandStack.push(CommandFactory::createDuplicateScene(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createDuplicateScene(action.id, action.name), mProject);
         break;
     case EditorActionType::RenameScene:
-        mCommandStack.push(CommandFactory::createRenameScene(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createRenameScene(action.id, action.name), mProject);
         break;
     case EditorActionType::MoveScene:
-        mCommandStack.push(CommandFactory::createMoveScene(action.id, action.kind), mProject);
+        pushCommand(CommandFactory::createMoveScene(action.id, action.kind), mProject);
         break;
     case EditorActionType::DeleteScene:
-        mCommandStack.push(CommandFactory::createDeleteScene(action.id), mProject);
+        pushCommand(CommandFactory::createDeleteScene(action.id), mProject);
         break;
     case EditorActionType::SwitchScene:
-        if (!action.id.empty() && action.id != mProject.activeSceneId
-            && state::editing::ClipOps::findScene(mProject, action.id) != nullptr) {
+        if (action.id.empty() || state::editing::ClipOps::findScene(mProject, action.id) == nullptr) {
+            return failInvalid("Target scene does not exist.");
+        }
+        if (action.id != mProject.activeSceneId) {
             state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
             mProject.activeSceneId = action.id;
             state::editing::ClipOps::loadWorkingFromActiveScene(mProject);
         }
         break;
     case EditorActionType::SetSceneExportRange:
-        mCommandStack.push(CommandFactory::createSetSceneExportRange(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createSetSceneExportRange(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::AddSpeedTrack:
-        mCommandStack.push(CommandFactory::createAddSpeedTrack(), mProject);
+        pushCommand(CommandFactory::createAddSpeedTrack(), mProject);
         break;
     case EditorActionType::RemoveSpeedTrack:
-        mCommandStack.push(CommandFactory::createRemoveSpeedTrack(), mProject);
+        pushCommand(CommandFactory::createRemoveSpeedTrack(), mProject);
         break;
     case EditorActionType::AddSpeedKeyframe:
-        mCommandStack.push(CommandFactory::createAddSpeedKeyframe(action.tick, action.speedValue), mProject);
+        pushCommand(CommandFactory::createAddSpeedKeyframe(action.tick, action.speedValue), mProject);
         break;
     case EditorActionType::MoveSpeedKeyframe:
-        mCommandStack.push(CommandFactory::createMoveSpeedKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveSpeedKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::DeleteSpeedKeyframe:
-        mCommandStack.push(CommandFactory::createDeleteSpeedKeyframe(action.tick), mProject);
+        pushCommand(CommandFactory::createDeleteSpeedKeyframe(action.tick), mProject);
         break;
     case EditorActionType::SetSpeedKeyframeValue:
-        mCommandStack.push(CommandFactory::createSetSpeedKeyframeValue(action.tick, action.speedValue), mProject);
+        pushCommand(CommandFactory::createSetSpeedKeyframeValue(action.tick, action.speedValue), mProject);
         break;
     case EditorActionType::SetSpeedKeyframeInterpolation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetSpeedKeyframeInterpolation(
                 action.tick,
                 static_cast<state::editing::model::CameraInterpolationType>(action.kind)
@@ -765,85 +796,85 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetSpeedKeyframeBezierControls:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetSpeedKeyframeBezierControls(action.tick, action.bezierCtrl1, action.bezierCtrl2),
             mProject
         );
         break;
     case EditorActionType::SetSpeedTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetSpeedTrackEnabled(action.value), mProject);
+        pushCommand(CommandFactory::createSetSpeedTrackEnabled(action.value), mProject);
         break;
     case EditorActionType::SetSpeedTrackLocked:
-        mCommandStack.push(CommandFactory::createSetSpeedTrackLocked(action.value), mProject);
+        pushCommand(CommandFactory::createSetSpeedTrackLocked(action.value), mProject);
         break;
     case EditorActionType::ClearSpeedKeyframes:
-        mCommandStack.push(CommandFactory::createClearSpeedKeyframes(), mProject);
+        pushCommand(CommandFactory::createClearSpeedKeyframes(), mProject);
         break;
     case EditorActionType::AddFreezeTrack:
-        mCommandStack.push(CommandFactory::createAddFreezeTrack(), mProject);
+        pushCommand(CommandFactory::createAddFreezeTrack(), mProject);
         break;
     case EditorActionType::RemoveFreezeTrack:
-        mCommandStack.push(CommandFactory::createRemoveFreezeTrack(), mProject);
+        pushCommand(CommandFactory::createRemoveFreezeTrack(), mProject);
         break;
     case EditorActionType::AddFreezeKeyframe:
-        mCommandStack.push(CommandFactory::createAddFreezeKeyframe(action.tick, action.value, action.kind), mProject);
+        pushCommand(CommandFactory::createAddFreezeKeyframe(action.tick, action.value, action.kind), mProject);
         break;
     case EditorActionType::MoveFreezeKeyframe:
-        mCommandStack.push(CommandFactory::createMoveFreezeKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveFreezeKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::DeleteFreezeKeyframe:
-        mCommandStack.push(CommandFactory::createDeleteFreezeKeyframe(action.tick), mProject);
+        pushCommand(CommandFactory::createDeleteFreezeKeyframe(action.tick), mProject);
         break;
     case EditorActionType::SetFreezeKeyframe:
-        mCommandStack.push(CommandFactory::createSetFreezeKeyframe(action.tick, action.value, action.kind), mProject);
+        pushCommand(CommandFactory::createSetFreezeKeyframe(action.tick, action.value, action.kind), mProject);
         break;
     case EditorActionType::SetFreezeTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetFreezeTrackEnabled(action.value), mProject);
+        pushCommand(CommandFactory::createSetFreezeTrackEnabled(action.value), mProject);
         break;
     case EditorActionType::SetFreezeTrackLocked:
-        mCommandStack.push(CommandFactory::createSetFreezeTrackLocked(action.value), mProject);
+        pushCommand(CommandFactory::createSetFreezeTrackLocked(action.value), mProject);
         break;
     case EditorActionType::ClearFreezeKeyframes:
-        mCommandStack.push(CommandFactory::createClearFreezeKeyframes(), mProject);
+        pushCommand(CommandFactory::createClearFreezeKeyframes(), mProject);
         break;
     case EditorActionType::AddTimelapseTrack:
-        mCommandStack.push(CommandFactory::createAddTimelapseTrack(), mProject);
+        pushCommand(CommandFactory::createAddTimelapseTrack(), mProject);
         break;
     case EditorActionType::RemoveTimelapseTrack:
-        mCommandStack.push(CommandFactory::createRemoveTimelapseTrack(), mProject);
+        pushCommand(CommandFactory::createRemoveTimelapseTrack(), mProject);
         break;
     case EditorActionType::AddTimelapseKeyframe:
-        mCommandStack.push(CommandFactory::createAddTimelapseKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createAddTimelapseKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::MoveTimelapseKeyframe:
-        mCommandStack.push(CommandFactory::createMoveTimelapseKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveTimelapseKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::DeleteTimelapseKeyframe:
-        mCommandStack.push(CommandFactory::createDeleteTimelapseKeyframe(action.tick), mProject);
+        pushCommand(CommandFactory::createDeleteTimelapseKeyframe(action.tick), mProject);
         break;
     case EditorActionType::SetTimelapseKeyframeOutputTicks:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetTimelapseKeyframeOutputTicks(action.tick, action.secondaryTick),
             mProject
         );
         break;
     case EditorActionType::SetTimelapseTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetTimelapseTrackEnabled(action.value), mProject);
+        pushCommand(CommandFactory::createSetTimelapseTrackEnabled(action.value), mProject);
         break;
     case EditorActionType::SetTimelapseTrackLocked:
-        mCommandStack.push(CommandFactory::createSetTimelapseTrackLocked(action.value), mProject);
+        pushCommand(CommandFactory::createSetTimelapseTrackLocked(action.value), mProject);
         break;
     case EditorActionType::ClearTimelapseKeyframes:
-        mCommandStack.push(CommandFactory::createClearTimelapseKeyframes(), mProject);
+        pushCommand(CommandFactory::createClearTimelapseKeyframes(), mProject);
         break;
     case EditorActionType::AddTimeOfDayTrack:
-        mCommandStack.push(CommandFactory::createAddTimeOfDayTrack(), mProject);
+        pushCommand(CommandFactory::createAddTimeOfDayTrack(), mProject);
         break;
     case EditorActionType::RemoveTimeOfDayTrack:
-        mCommandStack.push(CommandFactory::createRemoveTimeOfDayTrack(), mProject);
+        pushCommand(CommandFactory::createRemoveTimeOfDayTrack(), mProject);
         break;
     case EditorActionType::AddTimeOfDayKeyframe:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createAddTimeOfDayKeyframe(
                 action.tick,
                 action.secondaryTick,
@@ -853,25 +884,25 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::MoveTimeOfDayKeyframe:
-        mCommandStack.push(CommandFactory::createMoveTimeOfDayKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveTimeOfDayKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::MoveTimeOfDayKeyframes:
-        mCommandStack.push(CommandFactory::createMoveTimeOfDayKeyframes(action.ticks, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveTimeOfDayKeyframes(action.ticks, action.secondaryTick), mProject);
         break;
     case EditorActionType::RemoveTimeOfDayKeyframe:
-        mCommandStack.push(CommandFactory::createRemoveTimeOfDayKeyframe(action.tick), mProject);
+        pushCommand(CommandFactory::createRemoveTimeOfDayKeyframe(action.tick), mProject);
         break;
     case EditorActionType::RemoveTimeOfDayKeyframes:
-        mCommandStack.push(CommandFactory::createRemoveTimeOfDayKeyframes(action.ticks), mProject);
+        pushCommand(CommandFactory::createRemoveTimeOfDayKeyframes(action.ticks), mProject);
         break;
     case EditorActionType::SetTimeOfDayKeyframeValue:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetTimeOfDayKeyframeValue(action.tick, action.secondaryTick),
             mProject
         );
         break;
     case EditorActionType::SetTimeOfDayKeyframeInterpolation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetTimeOfDayKeyframeInterpolation(
                 action.tick,
                 static_cast<state::editing::model::CameraInterpolationType>(action.kind)
@@ -880,7 +911,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetTimeOfDayKeyframesInterpolation:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetTimeOfDayKeyframesInterpolation(
                 action.ticks,
                 static_cast<state::editing::model::CameraInterpolationType>(action.kind)
@@ -889,31 +920,31 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetTimeOfDayKeyframeBezier:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetTimeOfDayKeyframeBezier(action.tick, action.bezierCtrl1, action.bezierCtrl2),
             mProject
         );
         break;
     case EditorActionType::SetTimeOfDayTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetTimeOfDayTrackEnabled(action.value), mProject);
+        pushCommand(CommandFactory::createSetTimeOfDayTrackEnabled(action.value), mProject);
         break;
     case EditorActionType::SetTimeOfDayTrackLocked:
-        mCommandStack.push(CommandFactory::createSetTimeOfDayTrackLocked(action.value), mProject);
+        pushCommand(CommandFactory::createSetTimeOfDayTrackLocked(action.value), mProject);
         break;
     case EditorActionType::ClearTimeOfDayKeyframes:
-        mCommandStack.push(CommandFactory::createClearTimeOfDayKeyframes(), mProject);
+        pushCommand(CommandFactory::createClearTimeOfDayKeyframes(), mProject);
         break;
     case EditorActionType::SetDaytimeOverride:
-        mCommandStack.push(CommandFactory::createSetSceneDaytimeOverride(action.value, action.tick), mProject);
+        pushCommand(CommandFactory::createSetSceneDaytimeOverride(action.value, action.tick), mProject);
         break;
     case EditorActionType::SetSkyOverride:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetSceneSky(static_cast<state::editing::model::SkyMode>(action.kind), action.tick),
             mProject
         );
         break;
     case EditorActionType::SetWeatherOverride:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetSceneWeatherOverride(
                 static_cast<state::editing::model::WeatherOverride>(action.kind)
             ),
@@ -921,19 +952,19 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::AddWeatherTrack:
-        mCommandStack.push(CommandFactory::createAddWeatherTrack(), mProject);
+        pushCommand(CommandFactory::createAddWeatherTrack(), mProject);
         break;
     case EditorActionType::RemoveWeatherTrack:
-        mCommandStack.push(CommandFactory::createRemoveWeatherTrack(), mProject);
+        pushCommand(CommandFactory::createRemoveWeatherTrack(), mProject);
         break;
     case EditorActionType::SetWeatherTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetWeatherTrackEnabled(action.value), mProject);
+        pushCommand(CommandFactory::createSetWeatherTrackEnabled(action.value), mProject);
         break;
     case EditorActionType::SetWeatherTrackLocked:
-        mCommandStack.push(CommandFactory::createSetWeatherTrackLocked(action.value), mProject);
+        pushCommand(CommandFactory::createSetWeatherTrackLocked(action.value), mProject);
         break;
     case EditorActionType::AddWeatherKeyframe:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createAddWeatherKeyframe(
                 action.tick,
                 static_cast<state::editing::model::WeatherOverride>(action.kind)
@@ -942,19 +973,19 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::RemoveWeatherKeyframe:
-        mCommandStack.push(CommandFactory::createRemoveWeatherKeyframe(action.tick), mProject);
+        pushCommand(CommandFactory::createRemoveWeatherKeyframe(action.tick), mProject);
         break;
     case EditorActionType::RemoveWeatherKeyframes:
-        mCommandStack.push(CommandFactory::createRemoveWeatherKeyframes(action.ticks), mProject);
+        pushCommand(CommandFactory::createRemoveWeatherKeyframes(action.ticks), mProject);
         break;
     case EditorActionType::MoveWeatherKeyframe:
-        mCommandStack.push(CommandFactory::createMoveWeatherKeyframe(action.tick, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveWeatherKeyframe(action.tick, action.secondaryTick), mProject);
         break;
     case EditorActionType::MoveWeatherKeyframes:
-        mCommandStack.push(CommandFactory::createMoveWeatherKeyframes(action.ticks, action.secondaryTick), mProject);
+        pushCommand(CommandFactory::createMoveWeatherKeyframes(action.ticks, action.secondaryTick), mProject);
         break;
     case EditorActionType::SetWeatherKeyframeValue:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetWeatherKeyframeValue(
                 action.tick,
                 static_cast<state::editing::model::WeatherOverride>(action.kind)
@@ -963,7 +994,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetWeatherKeyframesValue:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetWeatherKeyframesValue(
                 action.ticks,
                 static_cast<state::editing::model::WeatherOverride>(action.kind)
@@ -972,51 +1003,52 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetEntityHidden:
-        mCommandStack.push(CommandFactory::createSetEntityHidden(action.entityKeys, action.value), mProject);
+        pushCommand(CommandFactory::createSetEntityHidden(action.entityKeys, action.value), mProject);
         break;
     case EditorActionType::SetVisibilityFilter:
-        if (action.visibility) {
-            mCommandStack.push(CommandFactory::createSetVisibilityFilter(*action.visibility), mProject);
+        if (!action.visibility) {
+            return failInvalid("Missing visibility filter payload.");
         }
+        pushCommand(CommandFactory::createSetVisibilityFilter(*action.visibility), mProject);
         break;
     case EditorActionType::ShowAllEntities:
-        mCommandStack.push(CommandFactory::createShowAllEntities(), mProject);
+        pushCommand(CommandFactory::createShowAllEntities(), mProject);
         break;
     case EditorActionType::AddAudioTrack:
-        mCommandStack.push(CommandFactory::createAddAudioTrack(action.name), mProject);
+        pushCommand(CommandFactory::createAddAudioTrack(action.name), mProject);
         break;
     case EditorActionType::RemoveAudioTrack:
-        mCommandStack.push(CommandFactory::createRemoveAudioTrack(action.id), mProject);
+        pushCommand(CommandFactory::createRemoveAudioTrack(action.id), mProject);
         break;
     case EditorActionType::RenameAudioTrack:
-        mCommandStack.push(CommandFactory::createRenameAudioTrack(action.id, action.name), mProject);
+        pushCommand(CommandFactory::createRenameAudioTrack(action.id, action.name), mProject);
         break;
     case EditorActionType::SetAudioTrackEnabled:
-        mCommandStack.push(CommandFactory::createSetAudioTrackEnabled(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetAudioTrackEnabled(action.id, action.value), mProject);
         break;
     case EditorActionType::SetAudioTrackMuted:
-        mCommandStack.push(CommandFactory::createSetAudioTrackMuted(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetAudioTrackMuted(action.id, action.value), mProject);
         break;
     case EditorActionType::SetAudioTrackLocked:
-        mCommandStack.push(CommandFactory::createSetAudioTrackLocked(action.id, action.value), mProject);
+        pushCommand(CommandFactory::createSetAudioTrackLocked(action.id, action.value), mProject);
         break;
     case EditorActionType::SetAudioTrackVolume:
-        mCommandStack.push(CommandFactory::createSetAudioTrackVolume(action.id, action.volume), mProject);
+        pushCommand(CommandFactory::createSetAudioTrackVolume(action.id, action.volume), mProject);
         break;
     case EditorActionType::AddAudioClip:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createAddAudioClip(action.id, pathToUtf8(action.path), action.tick, action.name),
             mProject
         );
         break;
     case EditorActionType::RemoveAudioClip:
-        mCommandStack.push(CommandFactory::createRemoveAudioClip(action.id, action.secondaryId), mProject);
+        pushCommand(CommandFactory::createRemoveAudioClip(action.id, action.secondaryId), mProject);
         break;
     case EditorActionType::MoveAudioClip:
-        mCommandStack.push(CommandFactory::createMoveAudioClip(action.id, action.secondaryId, action.tick), mProject);
+        pushCommand(CommandFactory::createMoveAudioClip(action.id, action.secondaryId, action.tick), mProject);
         break;
     case EditorActionType::SetAudioClipProps:
-        mCommandStack.push(
+        pushCommand(
             CommandFactory::createSetAudioClipProps(
                 action.id,
                 action.secondaryId,
@@ -1030,14 +1062,14 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetPreviewCamera:
-        mSession.setFollowRecordedPlayer(false);
-        mPreviewCameraId.reset();
-        mPreviewFreeView = false;
-        if (std::ranges::any_of(mProject.cameras, [&](auto const& camera) {
+        if (!std::ranges::any_of(mProject.cameras, [&](auto const& camera) {
                 return camera.id == action.id && state::editing::model::isCameraRenderable(camera);
             })) {
-            mPreviewCameraId = action.id;
+            return failInvalid("Preview camera does not exist or is not renderable.");
         }
+        mSession.setFollowRecordedPlayer(false);
+        mPreviewCameraId = action.id;
+        mPreviewFreeView = false;
         break;
     case EditorActionType::ClearPreviewCamera:
         mSession.setFollowRecordedPlayer(false);
@@ -1046,39 +1078,42 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         break;
     case EditorActionType::MoveViewToKeyframe: {
         auto const camera = std::ranges::find(mProject.cameras, action.id, &state::editing::model::CameraEntity::id);
-        if (camera == mProject.cameras.end()) break;
+        if (camera == mProject.cameras.end()) return failInvalid("Camera track does not exist.");
         auto const key = camera->keysByTick.find(action.tick);
-        if (key == camera->keysByTick.end()) break;
-        mSession.setFollowRecordedPlayer(false);
-        mPreviewCameraId.reset();
-        if (mSession.isPaused()) mPreviewFreeView = true;
+        if (key == camera->keysByTick.end()) return failInvalid("Camera keyframe does not exist at target tick.");
         auto const& pose       = key->second;
         auto const  sampleTime = mSession.getEntityRenderSampleTime().value_or(
             mSession.getCameraRenderSampleTime().value_or(core::replay::ReplaySampleTime{std::max(0, action.tick), 1})
         );
         if (pose.mode == state::editing::model::CameraKeyframeMode::ThirdPerson && pose.thirdPersonCustom) {
-            if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, pose.subject)) {
-                auto result = keyframe::computeCustomThirdPersonPose(
-                    *subjectEye,
-                    pose.thirdPersonOffset,
-                    pose.thirdPersonDistance,
-                    pose.thirdPersonYaw,
-                    pose.thirdPersonPitch,
-                    pose.thirdPersonRoll,
-                    pose.thirdPersonFov,
-                    pose.thirdPersonFollowRotation
-                );
-                if (pose.thirdPersonCollideBlocks && pose.thirdPersonDistance > 0.0f) {
-                    auto const clipped =
-                        mSession.clipCameraRay(result.anchor, {result.camera.x, result.camera.y, result.camera.z});
-                    result.camera.x = clipped.x;
-                    result.camera.y = clipped.y;
-                    result.camera.z = clipped.z;
-                }
-                mSession.requestParkObserver(result.camera);
+            auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, pose.subject);
+            if (!subjectEye) return failNotReady("Target subject anchor is unavailable.");
+            mSession.setFollowRecordedPlayer(false);
+            mPreviewCameraId.reset();
+            if (mSession.isPaused()) mPreviewFreeView = true;
+            auto result = keyframe::computeCustomThirdPersonPose(
+                *subjectEye,
+                pose.thirdPersonOffset,
+                pose.thirdPersonDistance,
+                pose.thirdPersonYaw,
+                pose.thirdPersonPitch,
+                pose.thirdPersonRoll,
+                pose.thirdPersonFov,
+                pose.thirdPersonFollowRotation
+            );
+            if (pose.thirdPersonCollideBlocks && pose.thirdPersonDistance > 0.0f) {
+                auto const clipped =
+                    mSession.clipCameraRay(result.anchor, {result.camera.x, result.camera.y, result.camera.z});
+                result.camera.x = clipped.x;
+                result.camera.y = clipped.y;
+                result.camera.z = clipped.z;
             }
+            mSession.requestParkObserver(result.camera);
             break;
         }
+        mSession.setFollowRecordedPlayer(false);
+        mPreviewCameraId.reset();
+        if (mSession.isPaused()) mPreviewFreeView = true;
         keyframe::CameraRenderState target{
             pose.position.x,
             pose.position.y,
@@ -1103,7 +1138,11 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         break;
     }
     default:
-        break;
+        return ControlError{std::string(kInvalidParams), "Unknown editor action", {}, "control.snapshot"};
+    }
+
+    if (commandFailed) {
+        return failInvalid("Editor command was rejected or produced no change.");
     }
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
@@ -1129,6 +1168,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
     } else {
         mSession.setPreviewFreezeTrack(mProject.freezeTrack);
     }
+    return std::nullopt;
 }
 
 } // namespace playback::state

@@ -133,12 +133,22 @@ std::optional<keyframe::CameraTimelineSample> EditorContext::sampleFollowCamera(
 void EditorContext::publish(EditorState state) {
     std::scoped_lock lock(mMutex);
     mState = std::move(state);
+    ++mRevision;
     publishPreviewFlagsLocked();
 }
 
-void EditorContext::submit(EditorAction action) {
+std::uint64_t EditorContext::revision() const {
     std::scoped_lock lock(mMutex);
-    mPendingActions.push_back(action);
+    return mRevision;
+}
+
+void EditorContext::submit(EditorAction action) {
+    submitCommand(CommandEnvelope{.action = std::move(action)});
+}
+
+void EditorContext::submitCommand(CommandEnvelope envelope) {
+    std::scoped_lock lock(mMutex);
+    mCommandLedger.submit(std::move(envelope), mRevision);
 }
 
 void EditorContext::undo(size_t steps) {
@@ -156,17 +166,43 @@ void EditorContext::redo(size_t steps) {
 }
 
 std::vector<EditorAction> EditorContext::takeActions() {
-    std::scoped_lock          lock(mMutex);
-    std::vector<EditorAction> actions;
-    actions.swap(mPendingActions);
-    return actions;
+    std::scoped_lock lock(mMutex);
+    return mCommandLedger.takeActions();
+}
+
+std::vector<CommandEnvelope> EditorContext::takeCommands() {
+    std::scoped_lock lock(mMutex);
+    return mCommandLedger.takeCommands();
+}
+
+void EditorContext::recordReceipt(CommandReceipt receipt, std::uint64_t payloadFingerprint) {
+    std::scoped_lock lock(mMutex);
+    mCommandLedger.recordReceipt(std::move(receipt), payloadFingerprint);
+}
+
+void EditorContext::releaseInFlight(std::string_view idempotencyKey) {
+    if (idempotencyKey.empty()) return;
+    std::scoped_lock lock(mMutex);
+    mCommandLedger.releaseInFlight(idempotencyKey);
+}
+
+std::optional<CommandReceipt> EditorContext::findReceipt(std::string_view requestId) const {
+    if (requestId.empty()) return std::nullopt;
+    std::scoped_lock lock(mMutex);
+    return mCommandLedger.findReceipt(requestId);
+}
+
+std::vector<CommandReceipt> EditorContext::takeReceipts() {
+    std::scoped_lock lock(mMutex);
+    return mCommandLedger.takeReceipts();
 }
 
 void EditorContext::reset() {
     std::scoped_lock lock(mMutex);
     mState = {};
+    ++mRevision;
     publishPreviewFlagsLocked();
-    mPendingActions.clear();
+    mCommandLedger.reset();
 }
 
 } // namespace playback::state

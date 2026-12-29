@@ -22,6 +22,7 @@
 #include <memory>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -32,6 +33,47 @@
 #include <vector>
 
 namespace playback::core::replay {
+
+struct WorldDriverTelemetry {
+    // Timing / playback.
+    int32_t currentTick{};
+    int32_t totalTicks{};
+    float   playbackSpeed{1.0f};
+    bool    paused{};
+    bool    bulkSeekMode{};
+    bool    inSnapshot{};
+    bool    seekDrainActive{};
+    int     seekTargetTick{-1};
+    bool    sessionFailed{};
+    bool    waitingForScreenClose{};
+    bool    replaySettled{};
+    bool    chunkInjectionHoldsReplay{};
+
+    // Dropped counters.
+    uint32_t droppedPackets{};
+    uint32_t droppedFrames{};
+    uint32_t droppedBlocks{};
+    uint32_t droppedItems{};
+
+    // Queue / override counters.
+    std::size_t pendingPersistentOps{};
+    std::size_t deferredOverrides{};
+    uint32_t    blockOverrideRetries{};
+    bool        blockOverrideFailed{};
+    bool        blockOverrideExhausted{};
+
+    // Chunk injection summary.
+    std::size_t pendingChunkPackets{};
+    std::size_t pendingChunkColumns{};
+    std::size_t dirtyChunkColumns{};
+
+    // Screen preview summary.
+    bool        hasActiveScreenPreview{};
+    int         screenPreviewTicks{};
+    int         screenPreviewTriedOpenTick{-1};
+    int         screenPreviewCloseWaitTicks{};
+    std::size_t recordedScreenCount{};
+};
 
 // The game thread owns world mutations. The context outlives the driver and its stream.
 class WorldDriver final {
@@ -139,6 +181,10 @@ public:
     [[nodiscard]] std::vector<WorldEntitySnapshot> queryWorldEntities() const;
     [[nodiscard]] uint64_t                         entityBindingRevision() const;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const;
+    // Game-thread only: reads non-atomic counters, containers, and screen preview state.
+    // Phase 2 HTTP must read an immutable value-copied CQRS ControlSnapshot published from
+    // the game thread, never call telemetry() directly from another thread.
+    [[nodiscard]] WorldDriverTelemetry telemetry() const;
     void publishCompatSnapshot() const;
 
     // WorldDriverPresentation.cpp: camera, follow, visibility and screen preview.

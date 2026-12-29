@@ -6281,6 +6281,93 @@ TEST(WorldDriverTest, CrossVersionDroppedBlockEditAndPersistentUpdatesInvalidate
     EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{1, 0}}));
 }
 
+TEST(WorldDriverTest, TelemetryReportsInitialAndUpdatedCountersReadOnly) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, true);
+
+    auto const initial = driver.telemetry();
+    EXPECT_EQ(initial.currentTick, 0);
+    EXPECT_EQ(initial.totalTicks, 0);
+    EXPECT_FLOAT_EQ(initial.playbackSpeed, 1.0f);
+    EXPECT_FALSE(initial.paused);
+    EXPECT_FALSE(initial.bulkSeekMode);
+    EXPECT_FALSE(initial.inSnapshot);
+    EXPECT_FALSE(initial.seekDrainActive);
+    EXPECT_EQ(initial.seekTargetTick, -1);
+    EXPECT_FALSE(initial.sessionFailed);
+    EXPECT_FALSE(initial.waitingForScreenClose);
+    EXPECT_TRUE(initial.replaySettled);
+    EXPECT_FALSE(initial.chunkInjectionHoldsReplay);
+    EXPECT_EQ(initial.droppedPackets, 0u);
+    EXPECT_EQ(initial.droppedFrames, 0u);
+    EXPECT_EQ(initial.droppedBlocks, 0u);
+    EXPECT_EQ(initial.droppedItems, 0u);
+    EXPECT_EQ(initial.pendingPersistentOps, 0u);
+    EXPECT_EQ(initial.deferredOverrides, 0u);
+    EXPECT_EQ(initial.blockOverrideRetries, 0u);
+    EXPECT_FALSE(initial.blockOverrideFailed);
+    EXPECT_FALSE(initial.blockOverrideExhausted);
+    EXPECT_EQ(initial.pendingChunkPackets, 0u);
+    EXPECT_EQ(initial.pendingChunkColumns, 0u);
+    EXPECT_EQ(initial.dirtyChunkColumns, 0u);
+    EXPECT_FALSE(initial.hasActiveScreenPreview);
+    EXPECT_EQ(initial.screenPreviewTicks, 0);
+    EXPECT_EQ(initial.screenPreviewTriedOpenTick, -1);
+    EXPECT_EQ(initial.screenPreviewCloseWaitTicks, 0);
+    EXPECT_EQ(initial.recordedScreenCount, 0u);
+
+    driver.injectGamePacket(PacketIds::UpdateBlock, "bad", true);
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {{16, 64, 0, 0u, "nbt"}, {32, 64, 0, 0u, "nbt"}},
+        }
+    );
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 99,
+            .entries     = {{0, 64, 0, 0u, "nbt"}},
+        }
+    );
+
+    auto const dirty = driver.telemetry();
+    auto const dirtyRepeat = driver.telemetry();
+    EXPECT_EQ(dirty.droppedPackets, 1u);
+    EXPECT_EQ(dirty.droppedBlocks, 1u);
+    EXPECT_EQ(dirty.droppedFrames, 0u);
+    EXPECT_EQ(dirty.droppedItems, 0u);
+    EXPECT_EQ(dirty.dirtyChunkColumns, 2u);
+    EXPECT_EQ(dirty.pendingPersistentOps, 1u);
+    EXPECT_FALSE(dirty.replaySettled);
+    EXPECT_EQ(dirtyRepeat.dirtyChunkColumns, dirty.dirtyChunkColumns);
+    EXPECT_EQ(dirtyRepeat.pendingPersistentOps, dirty.pendingPersistentOps);
+
+    driver.onPausedChanged(true);
+    driver.onPlaybackSpeedChanged(2.0f);
+    driver.setBulkSeekMode(true);
+    driver.onTickAdvanced(7, true);
+
+    auto const updated = driver.telemetry();
+    EXPECT_EQ(updated.currentTick, 7);
+    EXPECT_FLOAT_EQ(updated.playbackSpeed, 2.0f);
+    EXPECT_TRUE(updated.paused);
+    EXPECT_TRUE(updated.bulkSeekMode);
+    EXPECT_TRUE(updated.seekDrainActive);
+    EXPECT_EQ(updated.dirtyChunkColumns, 2u);
+    EXPECT_EQ(updated.droppedPackets, 1u);
+    EXPECT_EQ(updated.droppedBlocks, 1u);
+    EXPECT_EQ(updated.droppedFrames, 0u);
+    EXPECT_EQ(updated.droppedItems, 0u);
+
+    format::ReplayCompatibilityReport report;
+    driver.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedPackets, updated.droppedPackets);
+    EXPECT_EQ(report.droppedBlocks, updated.droppedBlocks);
+    EXPECT_EQ(report.droppedFrames, updated.droppedFrames);
+    EXPECT_EQ(report.droppedItems, updated.droppedItems);
+}
+
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
     namespace ActionNames = core::action::ActionNames;
     auto const                  native = protocol::encodePersistentChunkPackets(makeTerrainColumn(4));
@@ -8401,6 +8488,341 @@ TEST(ReplayCameraControllerTest, UnrelatedAudioEditPreservesPausedRelease) {
 
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
     keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayerTest, EditorContextRevisionAndSubmitBackCompat) {
+    ReplaySession        session;
+    state::EditorContext context(session.engine);
+
+    EXPECT_EQ(context.revision(), 0u);
+    context.publish(state::EditorState{});
+    EXPECT_EQ(context.revision(), 1u);
+    context.publish(state::EditorState{});
+    EXPECT_EQ(context.revision(), 2u);
+
+    state::EditorAction action{};
+    action.type = state::EditorActionType::ToggleEditorUi;
+    context.submit(action);
+    auto const actions = context.takeActions();
+    ASSERT_EQ(actions.size(), 1u);
+    EXPECT_EQ(actions.front().type, state::EditorActionType::ToggleEditorUi);
+
+    context.submit(action);
+    context.reset();
+    EXPECT_EQ(context.revision(), 3u);
+    EXPECT_TRUE(context.takeActions().empty());
+}
+
+namespace {
+
+struct ScopedActiveStoragePaths {
+    game::Context&     ctx;
+    game::StoragePaths previous;
+
+    explicit ScopedActiveStoragePaths(std::filesystem::path const& rootDir)
+        : ctx(game::activeContext()) {
+        auto const existing = game::system::storagePaths(ctx);
+        if (game::isOk(existing)) previous = std::get<game::StoragePaths>(existing);
+        auto const root = util::pathToUtf8(rootDir);
+        fake::setStoragePaths(
+            ctx,
+            {
+                .root    = root,
+                .replays = root,
+                .cache   = util::pathToUtf8(rootDir / "cache"),
+                .config  = util::pathToUtf8(rootDir / "config"),
+                .exports = util::pathToUtf8(rootDir / "exports"),
+            }
+        );
+    }
+
+    ~ScopedActiveStoragePaths() { fake::setStoragePaths(ctx, std::move(previous)); }
+};
+
+} // namespace
+
+TEST(ReplayerTest, EditorControllerEnforcesRevisionAndIdempotencyReceipts) {
+    ReplaySession            session;
+    ScopedActiveStoragePaths storageGuard(session.dir.path());
+    auto&                    engine = session.engine;
+    std::string              err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+
+    exporting::ExportSession exports(session.env.ctx, engine);
+    state::EditorContext     context(engine);
+    state::EditorController  editor(context, engine, exports);
+
+    editor.tick(true);
+    auto const initialRev = context.revision();
+    EXPECT_GT(initialRev, 0u);
+    ASSERT_TRUE(context.snapshot().project);
+    const std::size_t initialCameraCount = context.snapshot().project->cameras.size();
+
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "StaleCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action            = addCam,
+        .request_id        = "req-stale",
+        .expected_revision = initialRev + 99,
+        .idempotency_key   = "idem-rev-retry",
+    });
+    editor.tick(true);
+
+    auto const staleReceipt = context.findReceipt("req-stale");
+    ASSERT_TRUE(staleReceipt.has_value());
+    EXPECT_EQ(staleReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(staleReceipt->error.has_value());
+    EXPECT_EQ(staleReceipt->error->code, state::kRevisionConflict);
+    EXPECT_EQ(staleReceipt->error->next_action, "control.snapshot");
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount);
+
+    // Transient REVISION_CONFLICT must NOT be cached: retrying the same idempotency_key with a fresh revision succeeds.
+    context.submitCommand(state::CommandEnvelope{
+        .action            = addCam,
+        .request_id        = "req-rev-retry-ok",
+        .expected_revision = context.revision(),
+        .idempotency_key   = "idem-rev-retry",
+    });
+    editor.tick(true);
+    auto const retryOkReceipt = context.findReceipt("req-rev-retry-ok");
+    ASSERT_TRUE(retryOkReceipt.has_value());
+    EXPECT_EQ(retryOkReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(retryOkReceipt->error.has_value());
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 1u);
+
+    // Same-batch duplicate idempotency_key: same payload returns 409 conflict; different payload returns 422 mismatch.
+    state::EditorAction addOnce{};
+    addOnce.type = state::EditorActionType::AddFreeCamera;
+    addOnce.name = "IdemCam";
+    state::EditorAction addDifferent{};
+    addDifferent.type = state::EditorActionType::AddFreeCamera;
+    addDifferent.name = "DifferentCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-1",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-dup-batch",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addDifferent,
+        .request_id      = "req-idem-mismatch-inflight",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 2u);
+    auto const firstReceipt = context.findReceipt("req-idem-1");
+    ASSERT_TRUE(firstReceipt.has_value());
+    EXPECT_EQ(firstReceipt->status, state::CommandStatus::Executed);
+    auto const dupBatchReceipt = context.findReceipt("req-idem-dup-batch");
+    ASSERT_TRUE(dupBatchReceipt.has_value());
+    EXPECT_EQ(dupBatchReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(dupBatchReceipt->error.has_value());
+    EXPECT_EQ(dupBatchReceipt->error->code, state::kIdempotencyConflict);
+    auto const mismatchInflightReceipt = context.findReceipt("req-idem-mismatch-inflight");
+    ASSERT_TRUE(mismatchInflightReceipt.has_value());
+    EXPECT_EQ(mismatchInflightReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(mismatchInflightReceipt->error.has_value());
+    EXPECT_EQ(mismatchInflightReceipt->error->code, state::kIdempotencyPayloadMismatch);
+
+    // Post-execution duplicate idempotency_key replays cached receipt for matching payload,
+    // and rejects mismatched payload with kIdempotencyPayloadMismatch.
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-2",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addDifferent,
+        .request_id      = "req-idem-mismatch-cached",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 2u);
+    auto const replayReceipt = context.findReceipt("req-idem-2");
+    ASSERT_TRUE(replayReceipt.has_value());
+    EXPECT_EQ(replayReceipt->status, state::CommandStatus::Executed);
+    EXPECT_EQ(replayReceipt->revision, firstReceipt->revision);
+    EXPECT_FALSE(replayReceipt->error.has_value());
+    auto const mismatchCachedReceipt = context.findReceipt("req-idem-mismatch-cached");
+    ASSERT_TRUE(mismatchCachedReceipt.has_value());
+    EXPECT_EQ(mismatchCachedReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(mismatchCachedReceipt->error.has_value());
+    EXPECT_EQ(mismatchCachedReceipt->error->code, state::kIdempotencyPayloadMismatch);
+
+    // Failed EditorController actions must report Rejected, never fake Executed.
+    state::EditorAction missingTeleport{};
+    missingTeleport.type = state::EditorActionType::TeleportToEntity;
+    missingTeleport.id   = "entity:999999";
+    context.submitCommand(state::CommandEnvelope{
+        .action     = missingTeleport,
+        .request_id = "req-fail-teleport",
+    });
+    state::EditorAction openWhileActive{};
+    openWhileActive.type = state::EditorActionType::OpenReplayBrowser;
+    context.submitCommand(state::CommandEnvelope{
+        .action     = openWhileActive,
+        .request_id = "req-fail-browser",
+    });
+    state::EditorAction loadEmpty{};
+    loadEmpty.type = state::EditorActionType::LoadProject;
+    context.submitCommand(state::CommandEnvelope{
+        .action     = loadEmpty,
+        .request_id = "req-fail-load",
+    });
+    state::EditorAction badPreview{};
+    badPreview.type = state::EditorActionType::SetPreviewCamera;
+    badPreview.id   = "missing-preview-cam";
+    context.submitCommand(state::CommandEnvelope{
+        .action     = badPreview,
+        .request_id = "req-fail-preview",
+    });
+    editor.tick(true);
+
+    for (char const* reqId : {"req-fail-teleport", "req-fail-browser", "req-fail-load", "req-fail-preview"}) {
+        auto const r = context.findReceipt(reqId);
+        ASSERT_TRUE(r.has_value()) << reqId;
+        EXPECT_EQ(r->status, state::CommandStatus::Rejected) << reqId;
+        ASSERT_TRUE(r->error.has_value()) << reqId;
+        EXPECT_FALSE(r->error->code.empty()) << reqId;
+    }
+
+    // reset() clears receipts/idempotency cache and increments revision().
+    auto const revBeforeReset = context.revision();
+    context.reset();
+    EXPECT_GT(context.revision(), revBeforeReset);
+    EXPECT_FALSE(context.findReceipt("req-idem-1").has_value());
+    editor.tick(true);
+    auto const camsBeforeReexec = context.snapshot().project->cameras.size();
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-after-reset",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+    auto const afterResetReceipt = context.findReceipt("req-idem-after-reset");
+    ASSERT_TRUE(afterResetReceipt.has_value());
+    EXPECT_EQ(afterResetReceipt->status, state::CommandStatus::Executed);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), camsBeforeReexec + 1u);
+}
+
+TEST(ReplayerTest, EditorControllerRejectsNonWhitelistedActionsWhileExportActive) {
+    ReplaySession            session;
+    ScopedActiveStoragePaths storageGuard(session.dir.path());
+    auto&                    engine = session.engine;
+    auto&                    ctx    = session.env.ctx;
+    testing::ScopedTempDir   dir;
+    auto const               archivePath = dir.child("export_contract.playback");
+    PlaybackArchiveWriter    writer;
+    writer.begin({"ExportContract", "1.26.60", 944}, {.dimensionId = 0, .dimensionName = "overworld"});
+    for (int i = 0; i < 40; ++i) writer.recordTick();
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err)) << err;
+    fake::setSurfaceMetrics(ctx, {16, 16});
+    ASSERT_TRUE(engine.start(archivePath));
+    makeReadyReplayWorld(engine);
+    while (fake::runNextTask(ctx)) {}
+    for (int i = 0; i < 16 && !engine.isReadyForExport(); ++i) {
+        driveTick(engine);
+        driveUpdate(engine);
+        while (fake::runNextTask(ctx)) {}
+    }
+    ASSERT_TRUE(engine.isReadyForExport());
+
+    exporting::ExportSession              exports(ctx, engine);
+    exporting::ExportSettings             settings;
+    state::editing::model::EditorStateExt project;
+    project.totalTicks       = 40;
+    settings.outputDirectory = dir.path();
+    settings.container       = exporting::ExportContainer::PngSequence;
+    settings.videoCodec      = exporting::ExportVideoCodec::Png;
+    settings.rangeMode       = exporting::ExportRangeMode::SequenceInOut;
+    settings.endTick         = 40;
+    settings.frameRate       = {1, 1};
+    settings.audio           = false;
+    settings.externalAudio   = false;
+    ASSERT_TRUE(exports.startExport(settings, project));
+    ASSERT_TRUE(exports.isExportActive());
+
+    state::EditorContext    context(engine);
+    state::EditorController editor(context, engine, exports);
+    editor.tick(true);
+    ASSERT_TRUE(context.snapshot().project);
+    const std::size_t initialCameraCount = context.snapshot().project->cameras.size();
+
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "BlockedCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addCam,
+        .request_id      = "req-blocked",
+        .idempotency_key = "idem-export-retry",
+    });
+    editor.tick(true);
+
+    auto const blockedReceipt = context.findReceipt("req-blocked");
+    ASSERT_TRUE(blockedReceipt.has_value());
+    EXPECT_EQ(blockedReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(blockedReceipt->error.has_value());
+    EXPECT_EQ(blockedReceipt->error->code, state::kExportActive);
+    EXPECT_EQ(blockedReceipt->error->next_action, "export.status");
+    EXPECT_EQ(blockedReceipt->error->valid_options.size(), 4u);
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount);
+
+    context.submitCommand(state::CommandEnvelope{
+        .action     = {state::EditorActionType::PauseExport},
+        .request_id = "req-pause-export",
+    });
+    editor.tick(true);
+    auto const pauseReceipt = context.findReceipt("req-pause-export");
+    ASSERT_TRUE(pauseReceipt.has_value());
+    EXPECT_EQ(pauseReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(pauseReceipt->error.has_value());
+
+    context.submitCommand(state::CommandEnvelope{
+        .action     = {state::EditorActionType::CancelExport},
+        .request_id = "req-cancel-export",
+    });
+    editor.tick(true);
+    auto const cancelReceipt = context.findReceipt("req-cancel-export");
+    ASSERT_TRUE(cancelReceipt.has_value());
+    EXPECT_EQ(cancelReceipt->status, state::CommandStatus::Executed);
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (exports.isExportActive() && std::chrono::steady_clock::now() < deadline) {
+        while (fake::runNextTask(ctx)) {}
+        driveUpdate(engine);
+        exports.onClientUpdate({game::system::steadyNowNs(ctx), game::client::sessionState(ctx).guard});
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(exports.isExportActive());
+
+    // Transient EXPORT_ACTIVE must NOT be cached: retrying the same idempotency_key after export ends succeeds.
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addCam,
+        .request_id      = "req-after-export",
+        .idempotency_key = "idem-export-retry",
+    });
+    editor.tick(true);
+    auto const afterExportReceipt = context.findReceipt("req-after-export");
+    ASSERT_TRUE(afterExportReceipt.has_value());
+    EXPECT_EQ(afterExportReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(afterExportReceipt->error.has_value());
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 1u);
 }
 
 TEST(ReplayerTest, StagedReloadPropagatesPackAndScheduleFailures) {

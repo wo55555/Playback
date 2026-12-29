@@ -250,44 +250,107 @@ void EditorController::tick(bool hudVisible) {
 
     auto& session = mSession;
 
-    auto const resumePlayback = [&] {
+    auto const resumePlayback = [&]() -> bool {
         mResumePlaybackAfterSeek = false;
         if (mPreviewFreeView) {
             mPreviewFreeView = false;
             publishCameraTimeline();
         }
-        (void)session.setPaused(false);
+        return session.setPaused(false);
+    };
+
+    auto const makeError = [](std::string_view         code,
+                              std::string              reason,
+                              std::vector<std::string> validOptions = {},
+                              std::string              nextAction   = "control.snapshot") {
+        return ControlError{
+            .code          = std::string(code),
+            .reason        = std::move(reason),
+            .valid_options = std::move(validOptions),
+            .next_action   = std::move(nextAction),
+        };
+    };
+
+    struct InFlightGuard {
+        EditorContext&   context;
+        std::string_view key;
+        bool             active;
+        ~InFlightGuard() {
+            if (active && !key.empty()) context.releaseInFlight(key);
+        }
     };
 
     // A refresh earlier in the same action batch cannot retarget a queued delete or rename.
-    auto const selectionRevision = mBrowserRevision;
-    for (auto const& action : mContext.takeActions()) {
+    auto const selectionRevision    = mBrowserRevision;
+    auto const recordCommandReceipt = [&](CommandEnvelope const&      cmd,
+                                          CommandStatus               status,
+                                          std::optional<ControlError> error = std::nullopt) {
+        if (cmd.request_id.empty() && cmd.idempotency_key.empty()) return;
+        mContext.recordReceipt(
+            CommandReceipt{
+                .request_id      = cmd.request_id,
+                .idempotency_key = cmd.idempotency_key,
+                .status          = status,
+                .revision        = mContext.revision(),
+                .error           = std::move(error),
+            },
+            cmd.payload_fingerprint
+        );
+    };
+    for (auto const& cmd : mContext.takeCommands()) {
+        InFlightGuard inFlightGuard{mContext, cmd.idempotency_key, !cmd.idempotency_key.empty()};
+        auto const&   action = cmd.action;
+        if (cmd.expected_revision.has_value() && *cmd.expected_revision != mContext.revision()) {
+            recordCommandReceipt(
+                cmd,
+                CommandStatus::Rejected,
+                makeError(kRevisionConflict, "Expected revision does not match current editor revision.")
+            );
+            inFlightGuard.active = false;
+            continue;
+        }
         if (mExport.isExportActive() && action.type != EditorActionType::CancelExport
             && action.type != EditorActionType::PauseExport && action.type != EditorActionType::ResumeExport
             && action.type != EditorActionType::StopReplay) {
+            recordCommandReceipt(
+                cmd,
+                CommandStatus::Rejected,
+                makeError(
+                    kExportActive,
+                    "Cannot execute action while an export job is active.",
+                    {"CancelExport", "PauseExport", "ResumeExport", "StopReplay"},
+                    "export.status"
+                )
+            );
+            inFlightGuard.active = false;
             continue;
         }
+        CommandStatus               outcome = CommandStatus::Executed;
+        std::optional<ControlError> error;
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
             configuration::PreferencesStore store(session.context());
             auto                            prefs = store.loadReplayPreferences();
             prefs.disableServerResourcePacks      = action.value;
             store.saveReplayPreferences(prefs);
             mConfig.replay.disableServerResourcePacks = action.value;
-            continue;
-        }
-        if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
+        } else if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
             mResumePlaybackAfterSeek = false;
             mPendingReopenBrowser    = false;
             mPushedBlockOverrides.reset();
             flushProjectOnClose();
-            (void)session.requestReloadCurrentReplay(session.getCurrentTick());
-            continue;
-        }
-        if (action.type >= EditorActionType::UndoEditorEdit) {
-            applyEditorAction(action);
-            continue;
-        }
-        switch (action.type) {
+            if (session.requestReloadCurrentReplay(session.getCurrentTick())) {
+                outcome = CommandStatus::Accepted;
+            } else {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kNotReady, "Failed to reload replay at current tick.");
+            }
+        } else if (action.type >= EditorActionType::UndoEditorEdit) {
+            if (auto actionError = applyEditorAction(action)) {
+                outcome = CommandStatus::Rejected;
+                error   = std::move(actionError);
+            }
+        } else {
+            switch (action.type) {
         case EditorActionType::TogglePause:
         case EditorActionType::SetPaused: {
             bool const paused        = session.isPaused();
@@ -297,17 +360,25 @@ void EditorController::tick(bool hudVisible) {
             if (pause) {
                 mResumePlaybackAfterSeek = false;
                 if (!paused && action.preserveLiveCameraInput) session.noteUserCameraTakeover();
-                if (!paused || resumePending) (void)session.setPaused(true);
+                if ((!paused || resumePending) && !session.setPaused(true)) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(kNotReady, "Failed to pause replay playback.");
+                }
             } else if (paused && seeking) {
                 mResumePlaybackAfterSeek = true;
+                outcome                  = CommandStatus::Accepted;
             } else if (paused) {
-                resumePlayback();
+                if (!resumePlayback()) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(kNotReady, "Failed to resume replay playback.");
+                }
             }
             break;
         }
         case EditorActionType::Seek:
             mResumePlaybackAfterSeek = false;
             session.requestSeek(action.tick);
+            outcome = CommandStatus::Accepted;
             break;
         case EditorActionType::DecreaseSpeed:
             session.adjustPlaybackSpeed(-1);
@@ -330,6 +401,7 @@ void EditorController::tick(bool hudVisible) {
             }
             mPendingReopenBrowser = shouldReopen;
             session.requestStop();
+            outcome = CommandStatus::Accepted;
             break;
         }
         case EditorActionType::StartExport: {
@@ -344,7 +416,12 @@ void EditorController::tick(bool hudVisible) {
                 }
                 jobs.push_back(QueuedExportJob{std::move(settings), {}, {}});
             }
-            startExportBatch(std::move(jobs), hudVisible);
+            if (auto exportError = startExportBatch(std::move(jobs), hudVisible)) {
+                outcome = CommandStatus::Rejected;
+                error   = std::move(exportError);
+            } else {
+                outcome = CommandStatus::Accepted;
+            }
             break;
         }
         case EditorActionType::CancelExport:
@@ -352,17 +429,42 @@ void EditorController::tick(bool hudVisible) {
             mExport.cancelExport();
             break;
         case EditorActionType::PauseExport:
-            (void)mExport.pauseExport();
+            if (!mExport.pauseExport()) {
+                bool const active = mExport.isExportActive();
+                outcome           = CommandStatus::Rejected;
+                error             = makeError(
+                    active ? kNotReady : kInvalidParams,
+                    active ? "Export cannot be paused in its current state." : "No active export to pause.",
+                    {},
+                    "export.status"
+                );
+            }
             break;
         case EditorActionType::ResumeExport:
-            (void)mExport.resumeExport();
+            if (!mExport.resumeExport()) {
+                bool const active = mExport.isExportActive();
+                outcome           = CommandStatus::Rejected;
+                error             = makeError(
+                    active ? kNotReady : kInvalidParams,
+                    active ? "Export cannot be resumed in its current state." : "No active export to resume.",
+                    {},
+                    "export.status"
+                );
+            }
             break;
         case EditorActionType::OpenReplayBrowser:
-            if (!session.isActive()) {
-                mBrowserVisible = true;
-                mBrowserError.clear();
-                runBrowserOperation(ReplayBrowserOperation::Refreshing, hudVisible, [this] { refreshBrowser(); });
+            if (session.isActive()) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(
+                    kNotReady,
+                    "Cannot open replay browser while a replay is active.",
+                    {"StopReplay"}
+                );
+                break;
             }
+            mBrowserVisible = true;
+            mBrowserError.clear();
+            runBrowserOperation(ReplayBrowserOperation::Refreshing, hudVisible, [this] { refreshBrowser(); });
             break;
         case EditorActionType::CloseReplayBrowser:
             mPendingReopenBrowser = false;
@@ -374,6 +476,10 @@ void EditorController::tick(bool hudVisible) {
                 mBrowserError.clear();
                 refreshBrowser();
             });
+            if (!mBrowserError.empty()) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kInternalError, mBrowserError);
+            }
             break;
         case EditorActionType::OpenReplay:
             mPendingReopenBrowser = false;
@@ -384,11 +490,17 @@ void EditorController::tick(bool hudVisible) {
                     io::ReplayLibrary::findReplay(path.empty() ? action.replayId : core::util::pathToUtf8(path));
                 if (!replay || (path.empty() ? replay->replayId != action.replayId : replay->path != path)) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
+                    outcome       = CommandStatus::Rejected;
+                    error         = makeError(kInvalidParams, mBrowserError);
                 } else if (!replay->canOpen) {
                     mBrowserError =
                         replay->problem.empty() ? "playback.replayBrowser.error.invalidArchive"_tr() : replay->problem;
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(kInvalidParams, mBrowserError);
                 } else if (!session.start(replay->path)) {
                     mBrowserError = "playback.replayBrowser.error.openFailed"_tr();
+                    outcome       = CommandStatus::Rejected;
+                    error         = makeError(kNotReady, mBrowserError);
                 } else {
                     mResumePlaybackAfterSeek = false;
                     mPreExportTick.reset();
@@ -401,51 +513,105 @@ void EditorController::tick(bool hudVisible) {
                     mPushedBlockOverrides.reset();
                     mBrowserVisible   = false;
                     mBrowserError.clear();
+                    outcome = CommandStatus::Accepted;
                 }
             });
             break;
         case EditorActionType::ImportReplay:
             runBrowserOperation(ReplayBrowserOperation::ImportingReplay, hudVisible, [&] {
-                if (io::ReplayLibrary::importReplay(action.path, mBrowserError)) refreshBrowser();
+                mBrowserError.clear();
+                if (io::ReplayLibrary::importReplay(action.path, mBrowserError)) {
+                    refreshBrowser();
+                } else {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInvalidParams,
+                        mBrowserError.empty() ? "Failed to import replay." : mBrowserError
+                    );
+                }
             });
             break;
         case EditorActionType::DeleteReplays:
             runBrowserOperation(ReplayBrowserOperation::DeletingReplay, hudVisible, [&] {
                 mBrowserError.clear();
                 bool changed = false;
+                bool failed  = action.replayIds.empty();
+                if (failed) {
+                    mBrowserError = "No replay IDs specified for deletion.";
+                }
                 for (auto const& replayId : action.replayIds) {
                     auto const* entry = selectionRevision == mBrowserRevision ? findBrowserEntry(replayId) : nullptr;
                     if (entry && hasUnsavedProjectFor(entry->path)) {
                         mBrowserError = "Recover and save the unsaved project before deleting this replay.";
+                        failed        = true;
                         break;
                     }
                     auto const replay = browserReplay(entry, mBrowserError);
-                    if (!replay || !io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) break;
+                    if (!replay || !io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) {
+                        failed = true;
+                        break;
+                    }
                     changed = true;
                 }
                 if (changed) refreshBrowser();
+                if (failed) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInvalidParams,
+                        mBrowserError.empty() ? "Failed to delete replay." : mBrowserError
+                    );
+                } else {
+                    outcome = CommandStatus::Accepted;
+                }
             });
             break;
         case EditorActionType::RenameReplay:
             runBrowserOperation(ReplayBrowserOperation::RenamingReplay, hudVisible, [&] {
+                mBrowserError.clear();
                 auto const* entry = selectionRevision == mBrowserRevision ? findBrowserEntry(action.replayId) : nullptr;
                 auto const  replay = browserReplay(entry, mBrowserError);
-                if (!replay) return;
+                if (!replay) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInvalidParams,
+                        mBrowserError.empty() ? "Replay not found." : mBrowserError
+                    );
+                    return;
+                }
                 if (hasUnsavedProjectFor(replay->path)
                     || hasUnsavedProjectFor(renameDestination(replay->path, action.name))) {
                     mBrowserError =
                         "Recover and save the unsaved project at the source or destination before renaming.";
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(kNotReady, mBrowserError);
                 } else if (io::ReplayLibrary::renameReplay(*replay, action.name, mBrowserError)) {
                     refreshBrowser();
+                    outcome = CommandStatus::Accepted;
+                } else {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInvalidParams,
+                        mBrowserError.empty() ? "Failed to rename replay." : mBrowserError
+                    );
                 }
             });
             break;
         case EditorActionType::ShowReplayInFolder:
             runBrowserOperation(ReplayBrowserOperation::ShowingInFolder, hudVisible, [&] {
+                mBrowserError.clear();
                 auto const replay = browserReplay(findBrowserEntry(action.replayId), mBrowserError);
-                if (!replay) return;
+                if (!replay) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInvalidParams,
+                        mBrowserError.empty() ? "Replay not found." : mBrowserError
+                    );
+                    return;
+                }
                 if (!io::ReplayLibrary::showInFolder(*replay)) {
                     mBrowserError = "playback.replayBrowser.error.showInFolderFailed"_tr();
+                    outcome       = CommandStatus::Rejected;
+                    error         = makeError(kInternalError, mBrowserError);
                 } else {
                     mBrowserError.clear();
                 }
@@ -456,12 +622,27 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::SaveProject: {
             if (mProject.projectPath.empty() && mPendingUnsavedProject) {
-                retryPendingProject(action.path);
+                if (!retryPendingProject(action.path)) {
+                    outcome = CommandStatus::Rejected;
+                    error   = makeError(
+                        kInternalError,
+                        mProjectError.empty() ? "Failed to save pending project." : mProjectError
+                    );
+                }
                 break;
             }
             auto target = action.path.empty() ? mProjectFile : action.path;
             if (target.empty()) target = state::editing::ProjectStore::defaultProjectPath(mProject.projectPath);
-            if (!target.empty()) (void)saveProject(target);
+            if (target.empty()) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kInvalidParams, "No project path available to save.");
+            } else if (!saveProject(target)) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(
+                    kInternalError,
+                    mProjectError.empty() ? "Failed to save project." : mProjectError
+                );
+            }
             break;
         }
         case EditorActionType::TeleportToRecordedPlayer:
@@ -483,7 +664,11 @@ void EditorController::tick(bool hudVisible) {
                     break;
                 }
             }
-            if (!eye) break;
+            if (!eye) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kInvalidParams, "Target entity not found for teleport.");
+                break;
+            }
             session.setFollowRecordedPlayer(false);
             // Inside a clip the clip's camera would cover the parked one, so the preview switches to the free camera.
             mPreviewCameraId.reset();
@@ -567,6 +752,8 @@ void EditorController::tick(bool hudVisible) {
             }
             if (!legal) {
                 playback::log::debug(mSession.context(), "replay subject ignored uuid={}", action.id);
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kInvalidParams, "Replay subject is not present or invalid.");
                 break;
             }
             session.setReplaySubjectChoice(action.id);
@@ -574,12 +761,21 @@ void EditorController::tick(bool hudVisible) {
         }
         case EditorActionType::LoadProject: {
             auto const target = action.path.empty() ? mProjectFile : action.path;
-            if (target.empty()) break;
+            if (target.empty()) {
+                outcome = CommandStatus::Rejected;
+                error   = makeError(kInvalidParams, "No project path specified to load.");
+                break;
+            }
             state::editing::model::EditorStateExt loaded;
-            std::string                           error;
-            if (!state::editing::ProjectStore::load(target, loaded, error)) {
-                mProjectError = error;
+            std::string                           loadError;
+            if (!state::editing::ProjectStore::load(target, loaded, loadError)) {
+                mProjectError = loadError;
                 if (target == mProjectFile) mAutosaveBlocked = true;
+                outcome = CommandStatus::Rejected;
+                error   = makeError(
+                    kInvalidParams,
+                    loadError.empty() ? "Failed to load project." : loadError
+                );
                 break;
             }
             int const loadedTotalTicks = loaded.totalTicks;
@@ -602,8 +798,13 @@ void EditorController::tick(bool hudVisible) {
             break;
         }
         default:
+            outcome = CommandStatus::Rejected;
+            error   = makeError(kInvalidParams, "Unsupported or unknown editor action.");
             break;
         }
+        }
+        recordCommandReceipt(cmd, outcome, std::move(error));
+        inFlightGuard.active = false;
     }
 
     advanceExportBatchIfNeeded();

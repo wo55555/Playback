@@ -211,6 +211,9 @@ struct ActorSpy final : CountingCap<IActorAccessCap> {
     Result<std::vector<Packet>> readInventoryAndHud(WorldGuard guard, ActorKey key) override {
         return record().readInventoryAndHud(guard, key);
     }
+    Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard guard, ActorKey key) override {
+        return readInventoryAndHud(guard, key);
+    }
     Result<std::string> serializeItemRegistry(WorldGuard guard) override { return record().serializeItemRegistry(guard); }
     Status applyEntityMoveSample(WorldGuard guard, core::format::EntityMoveSample const& sample) override {
         return record().applyEntityMoveSample(guard, sample);

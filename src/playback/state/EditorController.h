@@ -53,7 +53,7 @@ private:
     void publishState(bool hudVisible);
     void publishCameraTimeline();
     void ensureProject(int totalTicks, std::string_view replayPath);
-    void applyEditorAction(EditorAction const& action);
+    std::optional<ControlError> applyEditorAction(EditorAction const& action);
     void loadProjectForReplay(std::string_view replayPath);
     bool saveProject(std::filesystem::path const& path);
     bool retryPendingProject(std::filesystem::path const& path);
@@ -62,7 +62,7 @@ private:
     void               autosaveIfDue();
     bool               flushProjectOnClose();
     void               clearExportBatch();
-    void               startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible);
+    std::optional<ControlError> startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible);
     void               advanceExportBatchIfNeeded();
     void               updateBlockOverrideListener(bool active);
     void               drainPendingBlockOverrides();

@@ -749,6 +749,9 @@ public:
         if (it == c.inputs.inventoryByRuntimeId.end()) return std::vector<Packet>{};
         return it->second;
     }
+    Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard guard, ActorKey key) override {
+        return readInventoryAndHud(guard, key);
+    }
     Result<std::string> serializeItemRegistry(WorldGuard g) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.serializeItemRegistry, g)) return *e;
