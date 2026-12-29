@@ -225,5 +225,43 @@ TEST(PlayerNametagCodecTest, ParsesLowAndHighActorFlagsInBothLayouts) {
     EXPECT_FALSE(parseActorFlagsBoth(buildFlags(7, kLowFlags, std::nullopt, false) + raw("\x00"), false).has_value());
 }
 
+TEST(PlayerNametagCodecTest, FailsClosedOnCompoundDataItemInBothLayouts) {
+    auto const appendVarUInt = [](std::string& bytes, std::uint64_t value) {
+        while (value >= 0x80) {
+            bytes.push_back(static_cast<char>((value & 0x7f) | 0x80));
+            value >>= 7;
+        }
+        bytes.push_back(static_cast<char>(value));
+    };
+    auto const buildCompoundFollowedByValidItems = [&](bool duplicate) {
+        std::string meta;
+        appendVarUInt(meta, 3); // 3 items: Compound, Flags, AirSupply
+        // Item 1: Compound (type 5) with an empty root TAG_Compound payload.
+        appendVarUInt(meta, 50);
+        appendVarUInt(meta, 5); // ItemType::Compound
+        if (duplicate) appendVarUInt(meta, 5);
+        meta.append(raw("\x0a\x00\x00")); // TAG_Compound "", TAG_End
+        // Item 2: Flags (Long = type 7) with non-zero bits.
+        constexpr std::uint64_t kFlags = std::uint64_t{1} << kActorFlagSneaking;
+        appendVarUInt(meta, kActorDataKeyFlags);
+        appendVarUInt(meta, 7);
+        if (duplicate) appendVarUInt(meta, 7);
+        appendVarUInt(meta, (kFlags << 1) ^ (std::uint64_t{0} - (kFlags >> 63)));
+        // Item 3: AirSupply (Short = type 1).
+        appendVarUInt(meta, kActorDataKeyAirSupply);
+        appendVarUInt(meta, 1);
+        if (duplicate) appendVarUInt(meta, 1);
+        meta.append(raw("\x2c\x01"));
+        return buildPlayerNametagSetActorData(7, meta);
+    };
+
+    for (bool duplicate : {false, true}) {
+        auto const payload = buildCompoundFollowedByValidItems(duplicate);
+        EXPECT_FALSE(parseActorAir(payload, duplicate).has_value());
+        EXPECT_FALSE(parseActorFlags(payload, duplicate).has_value());
+        EXPECT_FALSE(parseActorFlagsBoth(payload, duplicate).has_value());
+    }
+}
+
 } // namespace
 } // namespace playback::core::protocol

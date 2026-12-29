@@ -25,6 +25,11 @@ enum class ReplayExportTickState : uint8_t { Unavailable, Waiting, Ready, Invali
 struct ReplayPlayerInfo {
     std::string uuid, name;
     bool        recorder{}, present{};
+    bool        sneaking{false};
+    bool        blocking{false};
+    bool        usingItem{false};
+    bool        onFire{false};
+    bool        sleeping{false};
 };
 
 struct CapturedCameraPose {

@@ -190,7 +190,19 @@ void EditorController::publishState(bool hudVisible) {
     auto const replayPlayers      = mSession.replayPlayers();
     state.replayPlayers.reserve(replayPlayers.size());
     for (auto const& player : replayPlayers) {
-        state.replayPlayers.push_back({player.uuid, player.name, player.recorder, player.present});
+        state.replayPlayers.push_back(
+            ReplayPlayerView{
+                .uuid      = player.uuid,
+                .name      = player.name,
+                .recorder  = player.recorder,
+                .present   = player.present,
+                .sneaking  = player.sneaking,
+                .blocking  = player.blocking,
+                .usingItem = player.usingItem,
+                .onFire    = player.onFire,
+                .sleeping  = player.sleeping,
+            }
+        );
     }
     auto const replayEntities = mSession.replayEntities();
     auto const sampleTime     = mSession.getEntityRenderSampleTime();

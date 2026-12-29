@@ -1,11 +1,17 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
+#include "playback/core/replay/WorldDriver.h"
 #include "playback/core/replay/WorldSync.h"
 #include "playback/io/ZipArchive.h"
+#include "testing/replay_tick_driver.h"
 #include "testing/scoped_temp_dir.h"
 
 #include <algorithm>
@@ -2085,6 +2091,312 @@ TEST_F(PacketStreamerTest, HotbarObservationDiscardsStagedSlotOnRejectionFailure
     EXPECT_FALSE(observed.hotbarSlotForRuntimeId(88));
     EXPECT_EQ(observed.hotbarSlotForRuntimeId(77), std::optional<uint8_t>{2});
     EXPECT_EQ(observed.recordedHotbarSlot(), std::optional<int>{3});
+}
+
+namespace {
+
+std::string buildSetActorDataFlagsPayload(
+    uint64_t                runtimeId,
+    std::optional<uint64_t> lowFlags,
+    std::optional<uint64_t> highFlags,
+    bool                    duplicateDataItemType
+) {
+    auto const appendVarUInt = [](std::string& out, uint64_t value) {
+        while (value >= 0x80) {
+            out.push_back(static_cast<char>((value & 0x7f) | 0x80));
+            value >>= 7;
+        }
+        out.push_back(static_cast<char>(value));
+    };
+    std::string meta;
+    uint64_t const count = (lowFlags ? 1u : 0u) + (highFlags ? 1u : 0u);
+    appendVarUInt(meta, count);
+    auto const appendLong = [&](uint32_t key, uint64_t bits) {
+        appendVarUInt(meta, key);
+        appendVarUInt(meta, 7); // ItemType::Long
+        if (duplicateDataItemType) appendVarUInt(meta, 7);
+        appendVarUInt(meta, (bits << 1) ^ (uint64_t{0} - (bits >> 63)));
+    };
+    if (lowFlags) appendLong(protocol::kActorDataKeyFlags, *lowFlags);
+    if (highFlags) appendLong(protocol::kActorDataKeyFlags2, *highFlags);
+    return protocol::buildPlayerNametagSetActorData(runtimeId, meta);
+}
+
+std::string encodeRemoveActorPayload(int64_t uniqueId) {
+    format::ByteBuffer buf;
+    buf.writeVarInt64(uniqueId);
+    return std::string(buf.view());
+}
+
+ReplayPlayerInfo const* findPlayerByRecorder(std::vector<ReplayPlayerInfo> const& players, bool recorder) {
+    for (auto const& player : players) {
+        if (player.recorder == recorder) return &player;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST(ReplayArchiveDispatchStatusFlagsTest, DecodesPlayerFlagsForRecorderAndRemoteAndResetsOnSeekRemoveAndClose) {
+    constexpr uint64_t kLowOnFire    = uint64_t{1} << protocol::kActorFlagOnFire;
+    constexpr uint64_t kLowSneaking  = uint64_t{1} << protocol::kActorFlagSneaking;
+    constexpr uint64_t kLowUsingItem = protocol::kActorFlagUsingItemMask;
+    constexpr uint64_t kHighBlocking = uint64_t{1} << (protocol::kActorFlagBlocking - 64);
+    constexpr uint64_t kHighTransBlk = uint64_t{1} << (protocol::kActorFlagTransitionBlocking - 64);
+    constexpr uint64_t kHighSleeping = uint64_t{1} << (protocol::kActorFlagSleeping - 64);
+
+    struct LayoutCase {
+        char const* gameVersion;
+        int         protocolVersion;
+        bool        duplicateDataItemType;
+    };
+    LayoutCase const cases[] = {
+        {"1.26.50", 2193, false},
+        {"1.26.60", 2225, true },
+    };
+
+    for (auto const& tc : cases) {
+        SCOPED_TRACE(tc.gameVersion);
+        format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(format::PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+
+        protocol::MinimalAddPlayerSpec local{};
+        local.uuid[0]   = 1;
+        local.name      = "Recorder";
+        local.runtimeId = protocol::kRecordedPlayerRuntimeId;
+        local.uniqueId  = protocol::kRecordedPlayerUniqueId;
+
+        protocol::MinimalAddPlayerSpec remote{};
+        remote.uuid[0]   = 2;
+        remote.name      = "RemotePlayer";
+        remote.runtimeId = 5001;
+        remote.uniqueId  = 2001;
+
+        format::ByteBuffer list;
+        list.writeByte(0);
+        list.writeUnsignedVarInt(1);
+        list.write(remote.uuid.data(), remote.uuid.size());
+        list.writeVarInt64(remote.uniqueId);
+        list.writeString(remote.name);
+        writer.writeGamePacket(ids::PlayerList, list.view());
+        writer.writeCreateLocalPlayer(protocol::encodeMinimalAddPlayer(local));
+        writer.writeGamePacket(ids::AddPlayer, protocol::encodeMinimalAddPlayer(remote));
+
+        // Snapshot: recorder is on fire + sneaking + sleeping; remote is using item + transition-blocking.
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                protocol::kRecordedPlayerRuntimeId,
+                kLowOnFire | kLowSneaking,
+                kHighSleeping,
+                tc.duplicateDataItemType
+            )
+        );
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                remote.runtimeId,
+                kLowUsingItem,
+                kHighTransBlk,
+                tc.duplicateDataItemType
+            )
+        );
+        // Mismatched layout must be ignored without corrupting existing flags.
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                remote.runtimeId,
+                kLowOnFire | kLowSneaking,
+                kHighSleeping,
+                !tc.duplicateDataItemType
+            )
+        );
+        writer.endSnapshot();
+
+        // Tick 1: partial updates preserve untouched words.
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                protocol::kRecordedPlayerRuntimeId,
+                kLowUsingItem,
+                std::nullopt,
+                tc.duplicateDataItemType
+            )
+        );
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                remote.runtimeId,
+                std::nullopt,
+                kHighBlocking | kHighSleeping,
+                tc.duplicateDataItemType
+            )
+        );
+        writer.writeNextTick();
+
+        // Tick 2: clear recorder flags, remove remote, then re-spawn remote with same runtimeId.
+        writer.writeGamePacket(
+            ids::SetActorData,
+            buildSetActorDataFlagsPayload(
+                protocol::kRecordedPlayerRuntimeId,
+                uint64_t{0},
+                uint64_t{0},
+                tc.duplicateDataItemType
+            )
+        );
+        writer.writeGamePacket(ids::RemoveActor, encodeRemoveActorPayload(remote.uniqueId));
+        writer.writeGamePacket(ids::AddPlayer, protocol::encodeMinimalAddPlayer(remote));
+        writer.writeNextTick();
+
+        format::PlaybackMeta meta;
+        meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+        meta.replayUuid      = "status-flags";
+        meta.name            = "StatusFlags";
+        meta.worldName       = "TestWorld";
+        meta.totalTicks      = 2;
+        meta.gameVersion     = tc.gameVersion;
+        meta.protocolVersion = tc.protocolVersion;
+        meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{2, false});
+
+        playback::testing::ScopedTempDir dir;
+        auto const                         path     = dir.child("status_flags.playback");
+        auto const                         metadata = meta.toJson();
+        auto const                         chunk    = writer.popBuffer();
+        std::string                        error;
+        ASSERT_TRUE(
+            io::writeArchive(
+                path,
+                {
+                    {"metadata.json", {metadata.begin(), metadata.end()}},
+                    {"chunk_0.bin",   {chunk.begin(), chunk.end()}      },
+                },
+                error
+            )
+        ) << error;
+
+        playback::testing::ReplayTestContext world;
+        WorldDriver                          driver(world.ctx);
+        ASSERT_TRUE(driver.onArchiveOpened({.filePath = path}));
+        ASSERT_TRUE(driver.enterReplayWorld({}));
+        playback::testing::makeReadyReplayWorld(driver);
+
+        ReplayArchiveDispatch dispatch;
+        ASSERT_TRUE(dispatch.open(path, tc.gameVersion, tc.protocolVersion, &error)) << error;
+        ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
+
+        {
+            auto const players = dispatch.replayPlayers();
+            ASSERT_EQ(players.size(), 2u);
+            auto const* rec = findPlayerByRecorder(players, true);
+            auto const* rem = findPlayerByRecorder(players, false);
+            ASSERT_NE(rec, nullptr);
+            ASSERT_NE(rem, nullptr);
+            EXPECT_TRUE(rec->onFire);
+            EXPECT_TRUE(rec->sneaking);
+            EXPECT_FALSE(rec->usingItem);
+            EXPECT_FALSE(rec->blocking);
+            EXPECT_TRUE(rec->sleeping);
+
+            EXPECT_FALSE(rem->onFire);
+            EXPECT_FALSE(rem->sneaking);
+            EXPECT_TRUE(rem->usingItem);
+            EXPECT_TRUE(rem->blocking);
+            EXPECT_FALSE(rem->sleeping);
+        }
+
+        // Step tick 1: partial low/high word merges keep opposite words intact.
+        ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &error)) << error;
+        {
+            auto const players = dispatch.replayPlayers();
+            ASSERT_EQ(players.size(), 2u);
+            auto const* rec = findPlayerByRecorder(players, true);
+            auto const* rem = findPlayerByRecorder(players, false);
+            ASSERT_NE(rec, nullptr);
+            ASSERT_NE(rem, nullptr);
+            EXPECT_FALSE(rec->onFire);
+            EXPECT_FALSE(rec->sneaking);
+            EXPECT_TRUE(rec->usingItem);
+            EXPECT_FALSE(rec->blocking);
+            EXPECT_TRUE(rec->sleeping);
+
+            EXPECT_FALSE(rem->onFire);
+            EXPECT_FALSE(rem->sneaking);
+            EXPECT_TRUE(rem->usingItem);
+            EXPECT_TRUE(rem->blocking);
+            EXPECT_TRUE(rem->sleeping);
+        }
+
+        // Step tick 2: recorder cleared; remote removed and re-spawned with same runtimeId starts clean.
+        ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &error)) << error;
+        {
+            auto const players = dispatch.replayPlayers();
+            ASSERT_EQ(players.size(), 2u);
+            auto const* rec = findPlayerByRecorder(players, true);
+            auto const* rem = findPlayerByRecorder(players, false);
+            ASSERT_NE(rec, nullptr);
+            ASSERT_NE(rem, nullptr);
+            EXPECT_FALSE(rec->onFire);
+            EXPECT_FALSE(rec->sneaking);
+            EXPECT_FALSE(rec->usingItem);
+            EXPECT_FALSE(rec->blocking);
+            EXPECT_FALSE(rec->sleeping);
+
+            EXPECT_FALSE(rem->onFire);
+            EXPECT_FALSE(rem->sneaking);
+            EXPECT_FALSE(rem->usingItem);
+            EXPECT_FALSE(rem->blocking);
+            EXPECT_FALSE(rem->sleeping);
+        }
+
+        // Backward seek to tick 0 reloads snapshot and restores tick-0 flags with no stale state.
+        ASSERT_TRUE(dispatch.seekToTick(0, driver, &error)) << error;
+        {
+            auto const players = dispatch.replayPlayers();
+            ASSERT_EQ(players.size(), 2u);
+            auto const* rec = findPlayerByRecorder(players, true);
+            auto const* rem = findPlayerByRecorder(players, false);
+            ASSERT_NE(rec, nullptr);
+            ASSERT_NE(rem, nullptr);
+            EXPECT_TRUE(rec->onFire);
+            EXPECT_TRUE(rec->sneaking);
+            EXPECT_FALSE(rec->usingItem);
+            EXPECT_FALSE(rec->blocking);
+            EXPECT_TRUE(rec->sleeping);
+
+            EXPECT_FALSE(rem->onFire);
+            EXPECT_FALSE(rem->sneaking);
+            EXPECT_TRUE(rem->usingItem);
+            EXPECT_TRUE(rem->blocking);
+            EXPECT_FALSE(rem->sleeping);
+        }
+
+        // In-place forward seek to tick 1 applies tick-1 deltas cleanly.
+        ASSERT_TRUE(dispatch.seekToTick(1, driver, &error)) << error;
+        {
+            auto const players = dispatch.replayPlayers();
+            ASSERT_EQ(players.size(), 2u);
+            auto const* rec = findPlayerByRecorder(players, true);
+            auto const* rem = findPlayerByRecorder(players, false);
+            ASSERT_NE(rec, nullptr);
+            ASSERT_NE(rem, nullptr);
+            EXPECT_FALSE(rec->onFire);
+            EXPECT_FALSE(rec->sneaking);
+            EXPECT_TRUE(rec->usingItem);
+            EXPECT_FALSE(rec->blocking);
+            EXPECT_TRUE(rec->sleeping);
+
+            EXPECT_FALSE(rem->onFire);
+            EXPECT_FALSE(rem->sneaking);
+            EXPECT_TRUE(rem->usingItem);
+            EXPECT_TRUE(rem->blocking);
+            EXPECT_TRUE(rem->sleeping);
+        }
+
+        dispatch.close();
+        EXPECT_TRUE(dispatch.replayPlayers().empty());
+    }
 }
 
 } // namespace

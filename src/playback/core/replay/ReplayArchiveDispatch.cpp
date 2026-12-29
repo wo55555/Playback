@@ -2,8 +2,10 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayDimensionState.h"
@@ -58,6 +60,22 @@ bool dispatchCoveredTerrain(
     if (remaining.empty()) return false;
     driver.injectGamePacket(pkt.packetId, remaining);
     return true;
+}
+
+[[nodiscard]] bool archiveUsesDuplicateDataItemType(
+    format::PlaybackMeta const& meta,
+    std::string_view            runtimeGameVersion
+) noexcept {
+    if (!meta.gameVersion.empty()) {
+        return protocol::isGameVersionAtLeast(meta.gameVersion, 60);
+    }
+    if (meta.protocolVersion > 0) {
+        return meta.protocolVersion >= 2225;
+    }
+    if (!runtimeGameVersion.empty()) {
+        return protocol::isGameVersionAtLeast(runtimeGameVersion, 60);
+    }
+    return false;
 }
 
 [[nodiscard]] bool isNativeChunkPacket(format::ReplayPacketEvent const& pkt) noexcept {
@@ -211,6 +229,7 @@ bool ReplayArchiveDispatch::open(
     mReader.setUnknownFramePolicy(format::unknownFramePolicyFor(mCompatibilityReport.mode));
     mUsingPersistentChunks = (mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol)
                           && (archiveMeta.storageVersion > 0);
+    mDuplicateDataItemType = archiveUsesDuplicateDataItemType(archiveMeta, runtimeGameVersion);
 
     std::string      scanErr;
     std::vector<int> transitions        = mReader.scanDimensionTransitionTicks(&scanErr);
@@ -248,6 +267,7 @@ bool ReplayArchiveDispatch::open(
     clearRecordedPoses();
     mEntityPoses.clear();
     mPlayerUuidChoices.clear();
+    mActorStatusFlags.clear();
     applySnapshotContext(mReader.initialContext());
     return true;
 }
@@ -256,6 +276,7 @@ void ReplayArchiveDispatch::close() noexcept {
     mReader.close();
     mCompatibilityReport   = {};
     mUsingPersistentChunks = false;
+    mDuplicateDataItemType = false;
     mTerrainCoverage.reset();
     mSchedule.clear();
     mConfigFilter.reset();
@@ -275,6 +296,7 @@ void ReplayArchiveDispatch::close() noexcept {
     mRecordedCamera = {};
     mEntityPoses.clear();
     mPlayerUuidChoices.clear();
+    mActorStatusFlags.clear();
 }
 
 bool ReplayArchiveDispatch::isOpen() const noexcept { return mReader.isOpen(); }
@@ -699,6 +721,7 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
     mEntityPoses.clear();
     clearRecordedPoses();
     mPlayerUuidChoices.clear();
+    mActorStatusFlags.clear();
     mModRouter.resetChunkDictionary();
 
     mCurrentChunkIndex = static_cast<std::size_t>(std::max(0, chunkIndex));
@@ -844,7 +867,17 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
         mTerrainCoverage.emplace();
     }
 
+    if (!pkt.isConfiguration && pkt.packetId == protocol::PacketIds::RemoveActor) {
+        if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
+            if (auto const runtimeId = mRoster.resolveRuntimeId(*uid)) {
+                mActorStatusFlags.erase(*runtimeId);
+            }
+        }
+    }
     mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer, &mPlayerUuidChoices);
+    if (!pkt.isConfiguration && pkt.packetId == protocol::PacketIds::SetActorData) {
+        observeSetActorDataFlags(pkt.payload);
+    }
     if (pkt.packetId == protocol::PacketIds::RemoveActor) {
         if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
             if (mEntityPoses.erase(*uid)) mRoster.bumpBindingRevision();
@@ -1156,11 +1189,61 @@ std::optional<int64_t> ReplayArchiveDispatch::resolveSubjectRawId(std::string_vi
     return replay::resolveSubjectRawId(choice, mPlayerUuidChoices);
 }
 
+void ReplayArchiveDispatch::observeSetActorDataFlags(std::string_view payload) {
+    static_assert(protocol::kActorFlagOnFire < 64);
+    static_assert(protocol::kActorFlagSneaking < 64);
+    static_assert(protocol::kActorFlagUsingItem < 64);
+    static_assert(protocol::kActorFlagBlocking >= 64 && protocol::kActorFlagBlocking < 128);
+    static_assert(protocol::kActorFlagTransitionBlocking >= 64 && protocol::kActorFlagTransitionBlocking < 128);
+    static_assert(protocol::kActorFlagSleeping >= 64 && protocol::kActorFlagSleeping < 128);
+
+    auto const parsed = protocol::parseActorFlagsBoth(payload, mDuplicateDataItemType);
+    if (!parsed) return;
+    std::string_view runtimeIdView = payload;
+    auto const       runtimeId     = protocol::readVarUInt(runtimeIdView);
+    if (!runtimeId) return;
+
+    auto& flags = mActorStatusFlags[*runtimeId];
+    if (parsed->low) {
+        auto const low  = *parsed->low;
+        flags.onFire    = (low & (std::uint64_t{1} << protocol::kActorFlagOnFire)) != 0;
+        flags.sneaking  = (low & (std::uint64_t{1} << protocol::kActorFlagSneaking)) != 0;
+        flags.usingItem = (low & protocol::kActorFlagUsingItemMask) != 0;
+    }
+    if (parsed->high) {
+        auto const high = *parsed->high;
+        constexpr std::uint64_t kBlockingMask =
+            (std::uint64_t{1} << (protocol::kActorFlagBlocking - 64))
+            | (std::uint64_t{1} << (protocol::kActorFlagTransitionBlocking - 64));
+        flags.blocking = (high & kBlockingMask) != 0;
+        flags.sleeping = (high & (std::uint64_t{1} << (protocol::kActorFlagSleeping - 64))) != 0;
+    }
+}
+
 std::vector<ReplayPlayerInfo> ReplayArchiveDispatch::replayPlayers() const {
     if (!isOpen()) {
         return {};
     }
-    return buildReplayPlayers(mRoster.toWorldEntities(), mPlayerUuidChoices, mEntityPoses, mHasLatestPose);
+    auto players = buildReplayPlayers(mRoster.toWorldEntities(), mPlayerUuidChoices, mEntityPoses, mHasLatestPose);
+    for (auto& player : players) {
+        std::optional<int64_t> const rawId = player.recorder
+            ? std::optional<int64_t>{protocol::kRecordedPlayerUniqueId}
+            : replay::resolveSubjectRawId(player.uuid, mPlayerUuidChoices);
+        if (!rawId) continue;
+        auto runtimeId = mRoster.resolveRuntimeId(*rawId);
+        if (!runtimeId && player.recorder) {
+            runtimeId = protocol::kRecordedPlayerRuntimeId;
+        }
+        if (!runtimeId) continue;
+        if (auto const it = mActorStatusFlags.find(*runtimeId); it != mActorStatusFlags.end()) {
+            player.sneaking  = it->second.sneaking;
+            player.blocking  = it->second.blocking;
+            player.usingItem = it->second.usingItem;
+            player.onFire    = it->second.onFire;
+            player.sleeping  = it->second.sleeping;
+        }
+    }
+    return players;
 }
 
 std::vector<ReplayEntityInfo> ReplayArchiveDispatch::replayEntities() const {
