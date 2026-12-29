@@ -433,7 +433,9 @@ Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, Actor
     WORLD_GUARD();
     return readActorState(c, g, keyOf(*local()), d);
 }
-Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey k) try {
+Result<std::vector<Packet>> readInventoryAndHud(
+    Context& c, WorldGuard g, ActorKey k, bool includeOtherEquipment = true
+) try {
     WORLD_GUARD();
     auto* a = resolve(k);
     if (!a || !a->isPlayer()) return invalid(__func__);
@@ -474,6 +476,7 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
             appendEquipmentStage(out, p, stage);
             break;
         case ReplayHudStage::OtherEquipment: {
+            if (!includeOtherEquipment) break;
             bool const localSnapshot = &p == local();
             if (localSnapshot) {
                 // The snapshot appends this batch after all spawns and remaps local references together.
@@ -810,6 +813,9 @@ public:
     }
     game::Result<std::vector<game::Packet>> readInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
         return game::world::actor::readInventoryAndHud(mContext, guard, key);
+    }
+    game::Result<std::vector<game::Packet>> readLocalInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
+        return game::world::actor::readInventoryAndHud(mContext, guard, key, false);
     }
     game::Result<std::string> serializeItemRegistry(game::WorldGuard guard) override {
         return game::world::actor::serializeItemRegistry(mContext, guard);

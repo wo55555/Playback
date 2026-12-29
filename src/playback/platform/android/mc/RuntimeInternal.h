@@ -1322,10 +1322,20 @@ struct ActorPosture {
     bool actorSleeping{};
 };
 
-[[nodiscard]] bool         isActorRiding(void* actor, AndroidGameAnchors const& a);
-[[nodiscard]] bool         isActorSleeping(void* actor, AndroidGameAnchors const& a);
-[[nodiscard]] ActorPosture readActorPosture(void* actor, AndroidGameAnchors const& a, bool player);
-[[nodiscard]] void const*  readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+struct ActorOffhandGetter {
+    uintptr_t setOffhandVa{};
+    uintptr_t getHandContainerVa{};
+    int32_t   ctxOff{-1};
+    int32_t   getItemOff{-1};
+    bool      valid{};
+};
+
+[[nodiscard]] bool               isActorRiding(void* actor, AndroidGameAnchors const& a);
+[[nodiscard]] bool               isActorSleeping(void* actor, AndroidGameAnchors const& a);
+[[nodiscard]] ActorPosture       readActorPosture(void* actor, AndroidGameAnchors const& a, bool player);
+[[nodiscard]] void const*        readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+[[nodiscard]] ActorOffhandGetter resolveActorOffhandGetter(uintptr_t setOffhandVa, AndroidGameAnchors const& a);
+[[nodiscard]] void const*        readActorOffhandSlotItem(void* actor, AndroidGameAnchors const& a);
 void applyWalkAnimation(
     void*                     actor,
     AndroidGameAnchors const& a,

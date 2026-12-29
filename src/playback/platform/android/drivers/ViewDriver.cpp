@@ -521,8 +521,8 @@ std::string_view handPacket(
     return {};
 }
 
-// There is no native offhand getter. Only use a session-matched equipment observation,
-// including explicit air, and never hold the observation lock during native decoding.
+// Session-matched equipment observation fallback (including explicit air) when no live
+// getter is used; never hold the observation lock during native decoding.
 std::optional<McTagOwner>
 observedHand(Context& c, void* actor, Anchors const& a, bool offhand, uint64_t knownId = 0) {
     constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
@@ -1476,7 +1476,11 @@ struct SavedHud {
                 slotState.baseline    = std::move(fp);
                 slotState.hasBaseline = slotState.baseline.isKnown();
             }
-            if (!core::replay::shouldWriteSlot(slotState, {}, next)) break;
+            ItemFingerprint liveFp{};
+            if (auto const* livePtr = mc::readActorOffhandSlotItem(local.player, a)) {
+                liveFp = saveItemTag(livePtr, a).fingerprint();
+            }
+            if (!core::replay::shouldWriteSlot(slotState, liveFp, next)) break;
             applyOffhand(local, a, *target);
             core::replay::recordSlotWrite(slotState, next);
             break;
@@ -1487,8 +1491,14 @@ struct SavedHud {
                 slotState.baseline    = std::move(fp);
                 slotState.hasBaseline = slotState.baseline.isKnown();
             }
+            ItemFingerprint liveFp{};
+            if (auto const* livePtr = mc::readActorOffhandSlotItem(local.player, a)) {
+                liveFp = saveItemTag(livePtr, a).fingerprint();
+            }
             bool const needRestore = slotState.hasBaseline
-                                       ? core::replay::shouldRestoreSlot(slotState, slotState.written)
+                                       ? core::replay::shouldRestoreSlot(
+                                             slotState, liveFp.isKnown() ? liveFp : slotState.written
+                                         )
                                        : slotState.dirty;
             if (needRestore) applyOffhand(local, a, *offhand);
             offhand.reset();
@@ -2975,6 +2985,16 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
         return core::replay::recordDivertedBaseline(slotState, liveFp, std::move(baselineFp));
     };
 
+    auto markOffhandDiverted = [&](ItemFingerprint baselineFp) {
+        auto&           slotState = hud.mirror.offhand;
+        ItemFingerprint liveFp{};
+        if (!slotState.dirty) {
+            if (auto const* livePtr = mc::readActorOffhandSlotItem(player, a))
+                liveFp = saveItemTag(livePtr, a).fingerprint();
+        }
+        return core::replay::recordDivertedBaseline(slotState, liveFp, std::move(baselineFp));
+    };
+
     auto captureArmorBaseline = [&](int targetSlot, McTagOwner&& tag, ItemFingerprint const& fp,
                                     std::array<ItemFingerprint, core::replay::kArmorSlotCount>* outFps)
         -> std::optional<ArmorTags> {
@@ -3065,8 +3085,8 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
                 }
             } else {
                 auto itemFp = item.fingerprint();
+                if (!markOffhandDiverted(std::move(itemFp))) return false;
                 hud.offhand = std::move(item.tag);
-                core::replay::recordDivertedBaseline(hud.mirror.offhand, {}, std::move(itemFp));
             }
             return true;
         }
@@ -3144,8 +3164,8 @@ std::optional<bool> divertRecordedHudPacketImpl(Context& c, WorldGuard g, uint16
             hud.baselineArmor = std::move(tags);
         } else {
             auto itemFp = divertedItems[0].fingerprint();
+            if (!markOffhandDiverted(std::move(itemFp))) return false;
             hud.offhand = std::move(divertedItems[0].tag);
-            core::replay::recordDivertedBaseline(hud.mirror.offhand, {}, std::move(itemFp));
         }
         return true;
     } catch (world::internal::BadUpdate const&) {

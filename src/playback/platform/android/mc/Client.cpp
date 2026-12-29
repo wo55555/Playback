@@ -1698,6 +1698,7 @@ struct BaseRegTracker {
 
     for (size_t i = 0; i < insns.size(); ++i) {
         uint32_t const w = insns[i];
+        if (w == anchors_detail::kInsnRet) break;
         if (auto const cmp = decCmpWAnyImm(w)) {
             if ((w1Mask & (uint32_t{1} << cmp->first)) != 0 && cmp->second > abilityIdx && cmp->second <= 64u) {
                 sawBoundsCheck = true;

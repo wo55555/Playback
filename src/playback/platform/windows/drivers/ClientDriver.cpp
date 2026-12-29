@@ -36,6 +36,7 @@
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
@@ -126,7 +127,15 @@ CapabilitySnapshot probe(Context& c, SessionState const& s) {
     a.observerSkinHud    = leaf(live, "view.mirror");
     auto* levelRenderer  = live ? clientInstance()->getLevelRenderer() : nullptr;
     a.particleAging      = leaf(levelRenderer && levelRenderer->mParticleSystemEngine.get(), "view.particleAging");
-    (void)visuals::containerKeepOpen::prepareForPreview();
+    static bool warnedContainerKeepOpen = false;
+    if (!visuals::containerKeepOpen::prepareForPreview()) {
+        if (!warnedContainerKeepOpen) {
+            warnedContainerKeepOpen = true;
+            playback::log::warn(c, "Container keep-open hook unavailable; replay screen preview disabled");
+        }
+    } else {
+        warnedContainerKeepOpen = false;
+    }
     a.screenPreview      = leaf(visuals::containerKeepOpen::isAvailable(), "view.screenPreview");
     a.seekFreeze         = leaf(editor::graphics::isSeekFreezeHooked(), "view.seekFreeze");
     a.resourcePacks      = leaf(s.clientAvailable, "system.mountResourcePacks");

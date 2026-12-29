@@ -1729,7 +1729,8 @@ bool Replayer::setPaused(bool paused) {
             shouldEvaluate = !mClock.isPaused() && mExport.phase() == ReplayExportTimelinePhase::Inactive
                           && mActiveSeekTarget < 0 && !mPendingSeekTick
                           && !mSeekPending.load(std::memory_order_relaxed)
-                          && mCamera.wantsPreviewTimelineSample();
+                          && mCamera.wantsPreviewTimelineSample()
+                          && keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
         }
         if (shouldEvaluate) {
             auto const world = mDriver.worldState();

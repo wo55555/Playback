@@ -1637,7 +1637,7 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     }
     if (!fromSnapshot) {
         CaptureError hudError;
-        auto         hudPackets = hudError.read(mHost.actors().readInventoryAndHud(guard, localKey));
+        auto         hudPackets = hudError.read(mHost.actors().readLocalInventoryAndHud(guard, localKey));
         if (!hudError.first && !hudPackets.empty()) {
             auto const    armorMode = protocol::inferArmorWireModeForProtocol(mHost.system().protocolVersion());
             auto          parsed    = parseLocalHudPackets(hudPackets, local->runtimeId, armorMode);

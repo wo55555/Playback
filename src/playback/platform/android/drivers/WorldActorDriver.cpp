@@ -4,7 +4,6 @@
 #include "playback/core/replay/ReplayAnimTickCoordinator.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
-#include "playback/platform/android/mc/anchors/Arm64Decode.h"
 
 #include <mutex>
 
@@ -29,16 +28,26 @@ static_assert(
     kObservedHud[0] == ReplayHudStage::ObservedInventory && kObservedHud[1] == ReplayHudStage::ObservedEquipment
 );
 
-bool captureLocalMainHand(
+    bool captureLocalMainHand(
+        Context&,
+        WorldGuard,
+        Runtime&,
+        void*,
+        uint64_t,
+        ActorCaptureOptions const&,
+        ActorCaptureBatch&
+    );
+} // namespace
+bool appendLiveHudImpl(
     Context&,
     WorldGuard,
     Runtime&,
     void*,
-    uint64_t,
-    ActorCaptureOptions const&,
-    ActorCaptureBatch&
+    ActorState const&,
+    std::vector<Packet>&,
+    std::string* failStep,
+    bool         localOnly
 );
-}
 } // namespace playback::game::world::internal
 
 namespace playback::platform::android::drivers {
@@ -64,6 +73,7 @@ class AndroidWorldActorDriver final : public game::IActorAccessCap {
     std::unordered_map<int64_t, Track> mTracks;
     bool syncAnimations(Runtime&, WorldGuard, std::optional<bool> bulk, bool hold);
     void syncUse(Runtime&, void*, int64_t, bool hold);
+    Result<std::vector<Packet>> readInventoryAndHudImpl(WorldGuard, ActorKey, bool localOnly);
 
 public:
     explicit AndroidWorldActorDriver(game::Context& c) : mContext(c) {}
@@ -74,6 +84,7 @@ public:
     Result<std::vector<ActorKey>> enumerateActors(WorldGuard) override;
     Result<std::optional<ActorState>> readActorState(WorldGuard, ActorKey, ActorDetail) override;
     Result<std::vector<Packet>> readInventoryAndHud(WorldGuard, ActorKey) override;
+    Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard, ActorKey) override;
     Result<std::string> serializeItemRegistry(WorldGuard) override;
     Status applyEntityMoveSample(WorldGuard, core::format::EntityMoveSample const&) override;
     Status resetEntityInterpolation(WorldGuard, std::uint64_t runtimeId) override;
@@ -319,17 +330,25 @@ Result<std::optional<ActorState>> AndroidWorldActorDriver::readLocalActor(WorldG
     return readActorState(g, {state.localActorId, state.localRuntimeId}, detail);
 }
 Result<std::vector<Packet>> AndroidWorldActorDriver::readInventoryAndHud(WorldGuard g, ActorKey key) {
-    auto& c = mContext;
-    return onGameThread<std::vector<Packet>>(c, "readInventoryAndHud", g, [&](Runtime& rt) -> Result<std::vector<Packet>> {
+    return readInventoryAndHudImpl(g, key, false);
+}
+Result<std::vector<Packet>> AndroidWorldActorDriver::readLocalInventoryAndHud(WorldGuard g, ActorKey key) {
+    return readInventoryAndHudImpl(g, key, true);
+}
+Result<std::vector<Packet>>
+AndroidWorldActorDriver::readInventoryAndHudImpl(WorldGuard g, ActorKey key, bool localOnly) {
+    auto&              c  = mContext;
+    char const* const  op = localOnly ? "readLocalInventoryAndHud" : "readInventoryAndHud";
+    return onGameThread<std::vector<Packet>>(c, op, g, [&](Runtime& rt) -> Result<std::vector<Packet>> {
         auto actor = readActorState(g, key, ActorDetail::Pose);
         if (auto e = errorOf(actor)) return *e;
-        if (!std::get<0>(actor) || !std::get<0>(actor)->isPlayer) return invalid("readInventoryAndHud");
+        if (!std::get<0>(actor) || !std::get<0>(actor)->isPlayer) return invalid(op);
         std::vector<Packet> packets;
         auto local = rt.readLocalIdentity();
         auto raw = snapshotActor(rt, g, key);
         if (!raw) {
-            playback::log::warn(c, "readInventoryAndHud failed at step=snapshotActor");
-            return failure(ErrorCode::Failed, "readInventoryAndHud", "snapshotActor failed");
+            playback::log::warn(c, "{} failed at step=snapshotActor", op);
+            return failure(ErrorCode::Failed, op, "snapshotActor failed");
         }
         {
             // No native calls under the observation lock. Full container images precede slot overrides.
@@ -362,10 +381,10 @@ Result<std::vector<Packet>> AndroidWorldActorDriver::readInventoryAndHud(WorldGu
             }
         }
         std::string failStep;
-        if (!appendLiveHud(c, g, rt, raw, *std::get<0>(actor), packets, &failStep)) {
+        if (!appendLiveHudImpl(c, g, rt, raw, *std::get<0>(actor), packets, &failStep, localOnly)) {
             if (failStep.empty()) failStep = "appendLiveHud";
-            playback::log::warn(c, "readInventoryAndHud failed at step={}", failStep);
-            return failure(ErrorCode::Failed, "readInventoryAndHud", std::move(failStep));
+            playback::log::warn(c, "{} failed at step={}", op, failStep);
+            return failure(ErrorCode::Failed, op, std::move(failStep));
         }
         return packets;
     });
@@ -762,290 +781,6 @@ Packet offhandPacket(Runtime& rt, uint64_t runtimeId, std::string_view descripto
     return {ids::PlayerEquipment, std::move(wire.mBuffer)};
 }
 
-struct ActorOffhandGetter {
-    uintptr_t setOffhandVa{};
-    uintptr_t getHandContainerVa{};
-    int32_t   ctxOff{-1};
-    int32_t   getItemOff{-1};
-    bool      valid{};
-};
-
-// Derive Actor::getOffhandSlot dynamically from Actor::setOffhandSlot:
-//   mov w2, #1; b <combinedHandSetter>
-// Inside <combinedHandSetter>:
-//   add x0, <actor>, #ctxOff; bl <getHandContainer>; ldr xV, [x0]; ldr xF, [xV, #getItemOff]; mov w1, <hand>; blr xF
-ActorOffhandGetter resolveActorOffhandGetter(
-    uintptr_t setOffhandVa, platform::android::AndroidGameAnchors const& a
-) {
-    uintptr_t const entry = mc::stripTag(setOffhandVa);
-    if (a.inventoryGetItemSlot < 0 || !isCodePtrInImage(entry, a) || (entry % alignof(uint32_t)) != 0) return {};
-
-    static std::mutex          cacheMutex;
-    static ActorOffhandGetter  cached{};
-    std::lock_guard            lock(cacheMutex);
-    if (cached.setOffhandVa == entry) return cached;
-
-    ActorOffhandGetter result{};
-    result.setOffhandVa = entry;
-    auto const commit = [&] {
-        cached = result;
-        return cached;
-    };
-    auto const readInsns = [&](uintptr_t addr, uint32_t* out, size_t maxCount) -> size_t {
-        uintptr_t const clean = mc::stripTag(addr);
-        if (!isCodePtrInImage(clean, a) || (clean % alignof(uint32_t)) != 0) return 0;
-        size_t avail = maxCount;
-        if (a.textStart != 0 && a.textEnd > a.textStart) {
-            uintptr_t const end = mc::stripTag(a.textEnd);
-            if (clean >= end) return 0;
-            avail = std::min(avail, static_cast<size_t>((end - clean) / sizeof(uint32_t)));
-        }
-        return avail && readProcessMemory(clean, avail * sizeof(uint32_t), out) ? avail : 0;
-    };
-
-    uint32_t stub[2]{};
-    if (readInsns(entry, stub, 2) != 2) return commit();
-    if (platform::android::anchors_detail::decMovWImm1(stub[0]) != 2u) return commit();
-    auto const tail = platform::android::anchors_detail::decBBl(stub[1], entry + sizeof(uint32_t));
-    if (!tail || tail->isBl || !isCodePtrInImage(tail->target, a)) return commit();
-
-    uintptr_t target = mc::stripTag(tail->target);
-    for (int hop = 0; hop < 2; ++hop) {
-        uint32_t first{};
-        if (readInsns(target, &first, 1) != 1) return commit();
-        auto const hopB = platform::android::anchors_detail::decBBl(first, target);
-        if (!hopB || hopB->isBl) break;
-        if (!isCodePtrInImage(hopB->target, a)) return commit();
-        target = mc::stripTag(hopB->target);
-    }
-
-    uint32_t     code[32]{};
-    size_t const n = readInsns(target, code, std::size(code));
-    if (n < 5) return commit();
-
-    uint32_t               actorMask   = 1u << 0;
-    uint32_t               handArgMask = 1u << 2;
-    std::optional<int32_t> x0CtxOff;
-    bool                   x1Written   = false;
-    auto const clearReg = [&](uint8_t reg) {
-        if (reg < 31u) {
-            actorMask   &= ~(1u << reg);
-            handArgMask &= ~(1u << reg);
-            if (reg == 0u) x0CtxOff.reset();
-            if (reg == 1u) x1Written = true;
-        }
-    };
-    auto const isLdpGp = [](uint32_t insn) -> bool {
-        return (insn & 0x3C400000u) == 0x28400000u;
-    };
-    auto const writebackReg = [](uint32_t insn) -> std::optional<uint8_t> {
-        if ((insn & 0x3C400000u) == 0x28000000u || (insn & 0x3C400000u) == 0x28400000u) {
-            if ((insn & 0x00800000u) != 0u) return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
-            return std::nullopt;
-        }
-        if ((insn & 0x3F000000u) == 0x38000000u && (insn & 0x00200400u) == 0x00000400u) {
-            return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
-        }
-        return std::nullopt;
-    };
-    auto const writesNoGpReg = [](uint32_t insn) -> bool {
-        if ((insn & 0xFFFFE000u) == 0xD5032000u) return true; // hints, barriers, paciasp, bti
-        if ((insn & 0x7C000000u) == 0x14000000u) return true; // b, bl
-        if ((insn & 0xFF000000u) == 0x54000000u) return true; // b.cond
-        if ((insn & 0x7E000000u) == 0x34000000u) return true; // cbz, cbnz
-        if ((insn & 0x7E000000u) == 0x36000000u) return true; // tbz, tbnz
-        if ((insn & 0xFE000000u) == 0xD6000000u) return true; // br, blr, ret
-        if ((insn & 0x3C400000u) == 0x28000000u) return true; // stp/stnp (GP)
-        if ((insn & 0x3FC00000u) == 0x39000000u) return true; // str/strb/strh unsigned imm (GP)
-        if ((insn & 0x3FC00000u) == 0x38000000u) return true; // str/strb/strh/stur unscaled/pre/post/reg (GP)
-        if ((insn & 0x0E000000u) == 0x0C000000u) return true; // SIMD/FP loads & stores (V=1)
-        return false;
-    };
-
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t const  w  = code[i];
-        uintptr_t const pc = target + i * sizeof(uint32_t);
-        if (w == platform::android::anchors_detail::kInsnRet) break;
-        if (auto const mv = platform::android::anchors_detail::decMovXReg(w)) {
-            if (mv->dst < 31u) {
-                bool const isActor = mv->src < 31u && (actorMask & (1u << mv->src));
-                bool const isHand  = mv->src < 31u && (handArgMask & (1u << mv->src));
-                actorMask          = (actorMask & ~(1u << mv->dst)) | (isActor ? (1u << mv->dst) : 0u);
-                handArgMask        = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
-                if (mv->dst == 0u) x0CtxOff.reset();
-                if (mv->dst == 1u) x1Written = true;
-            }
-            continue;
-        }
-        if (auto const mv = platform::android::anchors_detail::decMovWReg(w)) {
-            if (mv->dst < 31u) {
-                bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
-                actorMask        &= ~(1u << mv->dst);
-                handArgMask       = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
-                if (mv->dst == 0u) x0CtxOff.reset();
-                if (mv->dst == 1u) x1Written = true;
-            }
-            continue;
-        }
-        if (auto const add = platform::android::anchors_detail::decAddXUimm(w)) {
-            if (add->rd == 0u && add->rn < 31u && (actorMask & (1u << add->rn)) && add->imm > 0 && add->imm <= 0x100
-                && (add->imm % static_cast<int32_t>(sizeof(void*))) == 0) {
-                x0CtxOff  = add->imm;
-                actorMask &= ~(1u << 0);
-            } else {
-                clearReg(add->rd);
-            }
-            continue;
-        }
-        if (auto const sub = platform::android::anchors_detail::decSubXUimm(w)) {
-            clearReg(sub->rd);
-            continue;
-        }
-        if (auto const ldr = platform::android::anchors_detail::decLdrXUimm(w)) {
-            clearReg(ldr->rt);
-            continue;
-        }
-        if (auto const ldrW = platform::android::anchors_detail::decLdrWUimm(w)) {
-            clearReg(ldrW->rt);
-            continue;
-        }
-        if (isLdpGp(w)) {
-            clearReg(static_cast<uint8_t>(w & 0x1Fu));
-            clearReg(static_cast<uint8_t>((w >> 10) & 0x1Fu));
-            if (auto const wb = writebackReg(w)) clearReg(*wb);
-            continue;
-        }
-        if (auto const br = platform::android::anchors_detail::decBBl(w, pc)) {
-            if (!br->isBl) break;
-            if (x0CtxOff && !x1Written && isCodePtrInImage(br->target, a)) {
-                std::optional<uint8_t> vtReg;
-                std::optional<uint8_t> fnReg;
-                int32_t                getItemOff = -1;
-                bool                   sawSlotArg = false;
-                auto const clobbersInner = [&](uint8_t reg) -> bool {
-                    if (reg >= 31u) return false;
-                    if (!vtReg && reg == 0u) return true;
-                    if (sawSlotArg && reg == 1u) return true;
-                    if ((vtReg && reg == *vtReg) || (fnReg && reg == *fnReg)) return true;
-                    return false;
-                };
-                size_t const           end        = std::min(n, i + 9);
-                for (size_t j = i + 1; j < end; ++j) {
-                    uint32_t const  nw  = code[j];
-                    uintptr_t const npc = target + j * sizeof(uint32_t);
-                    if (nw == platform::android::anchors_detail::kInsnRet
-                        || platform::android::anchors_detail::decBBl(nw, npc))
-                        break;
-                    if (auto const cbz = platform::android::anchors_detail::decCbzX(nw, npc)) {
-                        if (cbz->reg != 0u) break;
-                        continue;
-                    }
-                    if (auto const ldr = platform::android::anchors_detail::decLdrXUimm(nw)) {
-                        if (!vtReg && ldr->rn == 0u && ldr->off == 0 && ldr->rt != 0u && ldr->rt < 31u) {
-                            vtReg = ldr->rt;
-                            continue;
-                        }
-                        if (vtReg && !fnReg && ldr->rn == *vtReg && ldr->off > 0 && ldr->off <= 0x200
-                            && (ldr->off % static_cast<int32_t>(sizeof(uintptr_t))) == 0 && ldr->rt < 31u) {
-                            fnReg      = ldr->rt;
-                            getItemOff = ldr->off;
-                            continue;
-                        }
-                        if (clobbersInner(ldr->rt)) break;
-                        if (ldr->rt < 31u) handArgMask &= ~(1u << ldr->rt);
-                        continue;
-                    }
-                    if (auto const mv = platform::android::anchors_detail::decMovWReg(nw)) {
-                        if (mv->dst == 1u) {
-                            if (sawSlotArg || mv->src >= 31u || !(handArgMask & (1u << mv->src))) break;
-                            sawSlotArg = true;
-                            continue;
-                        }
-                        if (clobbersInner(mv->dst)) break;
-                        if (mv->dst < 31u) {
-                            bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
-                            handArgMask = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
-                        }
-                        continue;
-                    }
-                    if (auto const call = platform::android::anchors_detail::decBrBlr(nw)) {
-                        bool const slotMatches = getItemOff
-                            == static_cast<int64_t>(a.inventoryGetItemSlot)
-                                   * static_cast<int64_t>(sizeof(uintptr_t));
-                        if (call->isBlr && fnReg && call->rn == *fnReg && sawSlotArg && slotMatches) {
-                            result.getHandContainerVa = mc::stripTag(br->target);
-                            result.ctxOff             = *x0CtxOff;
-                            result.getItemOff         = getItemOff;
-                            result.valid              = true;
-                            return commit();
-                        }
-                        break;
-                    }
-                    if (isLdpGp(nw)) {
-                        auto const rt1 = static_cast<uint8_t>(nw & 0x1Fu);
-                        auto const rt2 = static_cast<uint8_t>((nw >> 10) & 0x1Fu);
-                        auto const wb  = writebackReg(nw);
-                        if (clobbersInner(rt1) || clobbersInner(rt2) || (wb && clobbersInner(*wb))) break;
-                        if (rt1 < 31u) handArgMask &= ~(1u << rt1);
-                        if (rt2 < 31u) handArgMask &= ~(1u << rt2);
-                        if (wb && *wb < 31u) handArgMask &= ~(1u << *wb);
-                        continue;
-                    }
-                    if (auto const wb = writebackReg(nw)) {
-                        if (clobbersInner(*wb)) break;
-                        if (*wb < 31u) handArgMask &= ~(1u << *wb);
-                    }
-                    if (!writesNoGpReg(nw)) {
-                        auto const rd = static_cast<uint8_t>(nw & 0x1Fu);
-                        if (clobbersInner(rd)) break;
-                        if (rd < 31u) handArgMask &= ~(1u << rd);
-                    }
-                }
-            }
-            x0CtxOff.reset();
-            x1Written    = false;
-            actorMask   &= ~0x4007FFFFu;
-            handArgMask &= ~0x4007FFFFu;
-            continue;
-        }
-        if (auto const br = platform::android::anchors_detail::decBrBlr(w); br && br->isBlr) {
-            x0CtxOff.reset();
-            x1Written    = false;
-            actorMask   &= ~0x4007FFFFu;
-            handArgMask &= ~0x4007FFFFu;
-            continue;
-        }
-        if (auto const wb = writebackReg(w)) clearReg(*wb);
-        if (!writesNoGpReg(w)) clearReg(static_cast<uint8_t>(w & 0x1Fu));
-    }
-    return commit();
-}
-
-void const* readActorOffhandSlotItem(void* actor, platform::android::AndroidGameAnchors const& a) {
-    if (!isSanePtr(actor) || a.inventoryGetItemSlot < 0 || !isCodePtrInImage(a.actorSetOffhandSlotVa, a))
-        return nullptr;
-    auto const getter = resolveActorOffhandGetter(a.actorSetOffhandSlotVa, a);
-    if (!getter.valid || getter.ctxOff <= 0 || getter.getItemOff <= 0) return nullptr;
-    auto* const ctx = static_cast<uint8_t*>(actor) + getter.ctxOff;
-    if (!isSanePtr(ctx)) return nullptr;
-    using GetHandContainerFn = void* (*)(void const*);
-    auto* const container = reinterpret_cast<GetHandContainerFn>(mc::stripTag(getter.getHandContainerVa))(ctx);
-    if (!isSanePtr(container)) return nullptr;
-    uintptr_t vt{};
-    if (!readProcessMemory(mc::stripTag(container), sizeof(vt), &vt)
-        || !isSanePtr(reinterpret_cast<void const*>(vt)) || !isValidVtable(vt, a))
-        return nullptr;
-    uintptr_t getItemFn{};
-    if (!readProcessMemory(
-            mc::stripTag(vt) + static_cast<size_t>(getter.getItemOff), sizeof(getItemFn), &getItemFn
-        )
-        || !isSanePtr(reinterpret_cast<void const*>(getItemFn)) || !isCodePtrInImage(getItemFn, a))
-        return nullptr;
-    using GetItemFn = void const* (*)(void const*, int);
-    auto const* const item = reinterpret_cast<GetItemFn>(mc::stripTag(getItemFn))(container, 1);
-    return isSanePtr(item) ? item : nullptr;
-}
-
 bool captureLocalMainHand(
     Context&                   c,
     WorldGuard                 g,
@@ -1180,14 +915,15 @@ bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& act
     return false;
 }
 
-bool appendLiveHud(
+bool appendLiveHudImpl(
     Context&             c,
     WorldGuard           g,
     Runtime&             rt,
     void*                raw,
     ActorState const&    actor,
     std::vector<Packet>& out,
-    std::string*         failStep
+    std::string*         failStep,
+    bool                 localOnly
 ) {
     auto const runtimeId = actor.runtimeId;
     std::string step = "inventory.resolve";
@@ -1326,7 +1062,7 @@ bool appendLiveHud(
                                 && slot < static_cast<uint32_t>(core::replay::kArmorSlotCount)
                                 && (liveSlotMask & (1u << slot)) != 0u;
                         }
-                        if (existing.packetId == ids::MobArmorEquipment && armorEquipPkt) {
+                        if (existing.packetId == ids::MobArmorEquipment && (armorEquipPkt || allArmorLive)) {
                             UpdateReader r{existing.payload};
                             return r.wide() == runtimeId;
                         }
@@ -1372,7 +1108,7 @@ bool appendLiveHud(
         bool const needSlot  = preferLive || !observed(kOffhandContainer, 0);
         bool const needEquip = preferLive || !hasOffhandPacket;
         if (!needSlot && !needEquip) return;
-        auto const* offhandPtr = readActorOffhandSlotItem(raw, rt.anchors());
+        auto const* offhandPtr = mc::readActorOffhandSlotItem(raw, rt.anchors());
         if (!offhandPtr) return;
         try {
             auto const offhandItem = readStack(c, g, rt, offhandPtr);
@@ -1474,7 +1210,7 @@ bool appendLiveHud(
             out.push_back(mainHandPacket(rt, runtimeId, inventory.selected, selectedItem));
             break;
         case ReplayHudStage::Metadata:
-            if (!appendMetadata()) return false;
+            if (!localOnly && !appendMetadata()) return false;
             break;
         default: return setFail("unexpected HUD stage");
         }
@@ -1484,6 +1220,18 @@ bool appendLiveHud(
         if (failStep && failStep->empty()) *failStep = step.empty() ? "BadUpdate" : step;
         return false;
     }
+}
+
+bool appendLiveHud(
+    Context&             c,
+    WorldGuard           g,
+    Runtime&             rt,
+    void*                raw,
+    ActorState const&    actor,
+    std::vector<Packet>& out,
+    std::string*         failStep
+) {
+    return appendLiveHudImpl(c, g, rt, raw, actor, out, failStep, false);
 }
 } // namespace playback::game::world::internal
 

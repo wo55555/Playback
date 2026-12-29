@@ -2,6 +2,7 @@
 
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
+#include "playback/platform/android/mc/anchors/Arm64Decode.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
@@ -734,6 +735,282 @@ void const* readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors con
         return nullptr;
     using GetItemFn = void const* (*)(void const*, int);
     auto const* item = reinterpret_cast<GetItemFn>(mc::stripTag(getFn))(armorContainer, slot);
+    return isSanePtr(item) ? item : nullptr;
+}
+
+// Derive Actor::getOffhandSlot dynamically from Actor::setOffhandSlot:
+//   mov w2, #1; b <combinedHandSetter>
+// Inside <combinedHandSetter>:
+//   add x0, <actor>, #ctxOff; bl <getHandContainer>; ldr xV, [x0]; ldr xF, [xV, #getItemOff]; mov w1, <hand>; blr xF
+ActorOffhandGetter resolveActorOffhandGetter(uintptr_t setOffhandVa, AndroidGameAnchors const& a) {
+    uintptr_t const entry = mc::stripTag(setOffhandVa);
+    if (a.inventoryGetItemSlot < 0 || !isCodePtrInImage(entry, a) || (entry % alignof(uint32_t)) != 0) return {};
+
+    static std::mutex         cacheMutex;
+    static ActorOffhandGetter cached{};
+    std::lock_guard           lock(cacheMutex);
+    if (cached.setOffhandVa == entry) return cached;
+
+    ActorOffhandGetter result{};
+    result.setOffhandVa = entry;
+    auto const commit = [&] {
+        cached = result;
+        return cached;
+    };
+    auto const readInsns = [&](uintptr_t addr, uint32_t* out, size_t maxCount) -> size_t {
+        uintptr_t const clean = mc::stripTag(addr);
+        if (!isCodePtrInImage(clean, a) || (clean % alignof(uint32_t)) != 0) return 0;
+        size_t avail = maxCount;
+        if (a.textStart != 0 && a.textEnd > a.textStart) {
+            uintptr_t const end = mc::stripTag(a.textEnd);
+            if (clean >= end) return 0;
+            avail = std::min(avail, static_cast<size_t>((end - clean) / sizeof(uint32_t)));
+        }
+        return avail && readProcessMemory(clean, avail * sizeof(uint32_t), out) ? avail : 0;
+    };
+
+    uint32_t stub[2]{};
+    if (readInsns(entry, stub, 2) != 2) return commit();
+    if (anchors_detail::decMovWImm1(stub[0]) != 2u) return commit();
+    auto const tail = anchors_detail::decBBl(stub[1], entry + sizeof(uint32_t));
+    if (!tail || tail->isBl || !isCodePtrInImage(tail->target, a)) return commit();
+
+    uintptr_t target = mc::stripTag(tail->target);
+    for (int hop = 0; hop < 2; ++hop) {
+        uint32_t first{};
+        if (readInsns(target, &first, 1) != 1) return commit();
+        auto const hopB = anchors_detail::decBBl(first, target);
+        if (!hopB || hopB->isBl) break;
+        if (!isCodePtrInImage(hopB->target, a)) return commit();
+        target = mc::stripTag(hopB->target);
+    }
+
+    uint32_t     code[32]{};
+    size_t const n = readInsns(target, code, std::size(code));
+    if (n < 5) return commit();
+
+    uint32_t               actorMask   = 1u << 0;
+    uint32_t               handArgMask = 1u << 2;
+    std::optional<int32_t> x0CtxOff;
+    bool                   x1Written   = false;
+    auto const clearReg = [&](uint8_t reg) {
+        if (reg < 31u) {
+            actorMask   &= ~(1u << reg);
+            handArgMask &= ~(1u << reg);
+            if (reg == 0u) x0CtxOff.reset();
+            if (reg == 1u) x1Written = true;
+        }
+    };
+    auto const isLdpGp = [](uint32_t insn) -> bool {
+        return (insn & 0x3C400000u) == 0x28400000u;
+    };
+    auto const isCondBranch = [](uint32_t insn) -> bool {
+        return (insn & 0xFF000000u) == 0x54000000u // b.cond
+            || (insn & 0x7E000000u) == 0x34000000u // cbz, cbnz
+            || (insn & 0x7E000000u) == 0x36000000u; // tbz, tbnz
+    };
+    auto const writebackReg = [](uint32_t insn) -> std::optional<uint8_t> {
+        if ((insn & 0x3C400000u) == 0x28000000u || (insn & 0x3C400000u) == 0x28400000u) {
+            if ((insn & 0x00800000u) != 0u) return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
+            return std::nullopt;
+        }
+        if ((insn & 0x3F000000u) == 0x38000000u && (insn & 0x00200400u) == 0x00000400u) {
+            return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
+        }
+        return std::nullopt;
+    };
+    auto const writesNoGpReg = [&](uint32_t insn) -> bool {
+        if ((insn & 0xFFFFE000u) == 0xD5032000u) return true; // hints, barriers, paciasp, bti
+        if ((insn & 0x7C000000u) == 0x14000000u) return true; // b, bl
+        if (isCondBranch(insn)) return true;                  // b.cond, cbz/cbnz, tbz/tbnz
+        if ((insn & 0xFE000000u) == 0xD6000000u) return true; // br, blr, ret
+        if ((insn & 0x3C400000u) == 0x28000000u) return true; // stp/stnp (GP)
+        if ((insn & 0x3FC00000u) == 0x39000000u) return true; // str/strb/strh unsigned imm (GP)
+        if ((insn & 0x3FC00000u) == 0x38000000u) return true; // str/strb/strh/stur unscaled/pre/post/reg (GP)
+        if ((insn & 0x0E000000u) == 0x0C000000u) return true; // SIMD/FP loads & stores (V=1)
+        return false;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t const  w  = code[i];
+        uintptr_t const pc = target + i * sizeof(uint32_t);
+        if (w == anchors_detail::kInsnRet) break;
+        if (auto const mv = anchors_detail::decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                bool const isActor = mv->src < 31u && (actorMask & (1u << mv->src));
+                bool const isHand  = mv->src < 31u && (handArgMask & (1u << mv->src));
+                actorMask          = (actorMask & ~(1u << mv->dst)) | (isActor ? (1u << mv->dst) : 0u);
+                handArgMask        = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                if (mv->dst == 0u) x0CtxOff.reset();
+                if (mv->dst == 1u) x1Written = true;
+            }
+            continue;
+        }
+        if (auto const mv = anchors_detail::decMovWReg(w)) {
+            if (mv->dst < 31u) {
+                bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
+                actorMask        &= ~(1u << mv->dst);
+                handArgMask       = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                if (mv->dst == 0u) x0CtxOff.reset();
+                if (mv->dst == 1u) x1Written = true;
+            }
+            continue;
+        }
+        if (auto const add = anchors_detail::decAddXUimm(w)) {
+            if (add->rd == 0u && add->rn < 31u && (actorMask & (1u << add->rn)) && add->imm > 0 && add->imm <= 0x100
+                && (add->imm % static_cast<int32_t>(sizeof(void*))) == 0) {
+                x0CtxOff   = add->imm;
+                actorMask &= ~(1u << 0);
+            } else {
+                clearReg(add->rd);
+            }
+            continue;
+        }
+        if (auto const sub = anchors_detail::decSubXUimm(w)) {
+            clearReg(sub->rd);
+            continue;
+        }
+        if (auto const ldr = anchors_detail::decLdrXUimm(w)) {
+            clearReg(ldr->rt);
+            continue;
+        }
+        if (auto const ldrW = anchors_detail::decLdrWUimm(w)) {
+            clearReg(ldrW->rt);
+            continue;
+        }
+        if (isLdpGp(w)) {
+            clearReg(static_cast<uint8_t>(w & 0x1Fu));
+            clearReg(static_cast<uint8_t>((w >> 10) & 0x1Fu));
+            if (auto const wb = writebackReg(w)) clearReg(*wb);
+            continue;
+        }
+        if (auto const br = anchors_detail::decBBl(w, pc)) {
+            if (!br->isBl) break;
+            if (x0CtxOff && !x1Written && isCodePtrInImage(br->target, a)) {
+                std::optional<uint8_t> vtReg;
+                std::optional<uint8_t> fnReg;
+                int32_t                getItemOff = -1;
+                bool                   sawSlotArg = false;
+                auto const clobbersInner = [&](uint8_t reg) -> bool {
+                    if (reg >= 31u) return false;
+                    if (!vtReg && reg == 0u) return true;
+                    if (sawSlotArg && reg == 1u) return true;
+                    if ((vtReg && reg == *vtReg) || (fnReg && reg == *fnReg)) return true;
+                    return false;
+                };
+                size_t const end = std::min(n, i + 9);
+                for (size_t j = i + 1; j < end; ++j) {
+                    uint32_t const  nw  = code[j];
+                    uintptr_t const npc = target + j * sizeof(uint32_t);
+                    if (nw == anchors_detail::kInsnRet || anchors_detail::decBBl(nw, npc)) break;
+                    if (auto const cbz = anchors_detail::decCbzX(nw, npc)) {
+                        if (cbz->reg != 0u) break;
+                        continue;
+                    }
+                    if (isCondBranch(nw)) break;
+                    if (auto const ldr = anchors_detail::decLdrXUimm(nw)) {
+                        if (!vtReg && ldr->rn == 0u && ldr->off == 0 && ldr->rt != 0u && ldr->rt < 31u) {
+                            vtReg = ldr->rt;
+                            continue;
+                        }
+                        if (vtReg && !fnReg && ldr->rn == *vtReg && ldr->off > 0 && ldr->off <= 0x200
+                            && (ldr->off % static_cast<int32_t>(sizeof(uintptr_t))) == 0 && ldr->rt < 31u) {
+                            fnReg      = ldr->rt;
+                            getItemOff = ldr->off;
+                            continue;
+                        }
+                        if (clobbersInner(ldr->rt)) break;
+                        if (ldr->rt < 31u) handArgMask &= ~(1u << ldr->rt);
+                        continue;
+                    }
+                    if (auto const mv = anchors_detail::decMovWReg(nw)) {
+                        if (mv->dst == 1u) {
+                            if (sawSlotArg || mv->src >= 31u || !(handArgMask & (1u << mv->src))) break;
+                            sawSlotArg = true;
+                            continue;
+                        }
+                        if (clobbersInner(mv->dst)) break;
+                        if (mv->dst < 31u) {
+                            bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
+                            handArgMask       = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                        }
+                        continue;
+                    }
+                    if (auto const call = anchors_detail::decBrBlr(nw)) {
+                        bool const slotMatches = getItemOff
+                            == static_cast<int64_t>(a.inventoryGetItemSlot)
+                                   * static_cast<int64_t>(sizeof(uintptr_t));
+                        if (call->isBlr && fnReg && call->rn == *fnReg && sawSlotArg && slotMatches) {
+                            result.getHandContainerVa = mc::stripTag(br->target);
+                            result.ctxOff             = *x0CtxOff;
+                            result.getItemOff         = getItemOff;
+                            result.valid              = true;
+                            return commit();
+                        }
+                        break;
+                    }
+                    if (isLdpGp(nw)) {
+                        auto const rt1 = static_cast<uint8_t>(nw & 0x1Fu);
+                        auto const rt2 = static_cast<uint8_t>((nw >> 10) & 0x1Fu);
+                        auto const wb  = writebackReg(nw);
+                        if (clobbersInner(rt1) || clobbersInner(rt2) || (wb && clobbersInner(*wb))) break;
+                        if (rt1 < 31u) handArgMask &= ~(1u << rt1);
+                        if (rt2 < 31u) handArgMask &= ~(1u << rt2);
+                        if (wb && *wb < 31u) handArgMask &= ~(1u << *wb);
+                        continue;
+                    }
+                    if (auto const wb = writebackReg(nw)) {
+                        if (clobbersInner(*wb)) break;
+                        if (*wb < 31u) handArgMask &= ~(1u << *wb);
+                    }
+                    if (!writesNoGpReg(nw)) {
+                        auto const rd = static_cast<uint8_t>(nw & 0x1Fu);
+                        if (clobbersInner(rd)) break;
+                        if (rd < 31u) handArgMask &= ~(1u << rd);
+                    }
+                }
+            }
+            x0CtxOff.reset();
+            x1Written    = false;
+            actorMask   &= ~0x4007FFFFu;
+            handArgMask &= ~0x4007FFFFu;
+            continue;
+        }
+        if (auto const br = anchors_detail::decBrBlr(w); br && br->isBlr) {
+            x0CtxOff.reset();
+            x1Written    = false;
+            actorMask   &= ~0x4007FFFFu;
+            handArgMask &= ~0x4007FFFFu;
+            continue;
+        }
+        if (auto const wb = writebackReg(w)) clearReg(*wb);
+        if (!writesNoGpReg(w)) clearReg(static_cast<uint8_t>(w & 0x1Fu));
+    }
+    return commit();
+}
+
+void const* readActorOffhandSlotItem(void* actor, AndroidGameAnchors const& a) {
+    if (!isSanePtr(actor) || a.inventoryGetItemSlot < 0 || !isCodePtrInImage(a.actorSetOffhandSlotVa, a))
+        return nullptr;
+    auto const getter = resolveActorOffhandGetter(a.actorSetOffhandSlotVa, a);
+    if (!getter.valid || getter.ctxOff <= 0 || getter.getItemOff <= 0) return nullptr;
+    auto* const ctx = static_cast<uint8_t*>(actor) + getter.ctxOff;
+    if (!isSanePtr(ctx)) return nullptr;
+    using GetHandContainerFn = void* (*)(void const*);
+    auto* const container = reinterpret_cast<GetHandContainerFn>(mc::stripTag(getter.getHandContainerVa))(ctx);
+    if (!isSanePtr(container)) return nullptr;
+    uintptr_t vt{};
+    if (!readProcessMemory(mc::stripTag(container), sizeof(vt), &vt)
+        || !isSanePtr(reinterpret_cast<void const*>(vt)) || !isValidVtable(vt, a))
+        return nullptr;
+    uintptr_t getItemFn{};
+    if (!readProcessMemory(
+            mc::stripTag(vt) + static_cast<size_t>(getter.getItemOff), sizeof(getItemFn), &getItemFn
+        )
+        || !isSanePtr(reinterpret_cast<void const*>(getItemFn)) || !isCodePtrInImage(getItemFn, a))
+        return nullptr;
+    using GetItemFn = void const* (*)(void const*, int);
+    auto const* const item = reinterpret_cast<GetItemFn>(mc::stripTag(getItemFn))(container, 1);
     return isSanePtr(item) ? item : nullptr;
 }
 
