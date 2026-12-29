@@ -1059,6 +1059,11 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
                         auto const low = *flags->low;
                         setStatusFlag(
                             entity,
+                            static_cast<int>(core::protocol::kActorFlagOnFire),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagOnFire)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
                             static_cast<int>(core::protocol::kActorFlagUsingItem),
                             (low & core::protocol::kActorFlagUsingItemMask) != 0
                         );

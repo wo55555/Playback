@@ -298,6 +298,9 @@ public:
     [[nodiscard]] bool                      canLaunchReplayWorld() const noexcept;
     [[nodiscard]] bool                      canChangeDimension() const noexcept;
     [[nodiscard]] bool                      isInServer() const noexcept;
+    // On the game thread, covers remote server, local integrated server, and startup/teardown;
+    // off-thread callers fall back to the cached remote-only flag.
+    [[nodiscard]] bool                      isAnyServerActive() const noexcept;
     [[nodiscard]] bool                      isLeaveGameDone() const noexcept;
     [[nodiscard]] bool                      isPacketCaptureReady() const noexcept;
     [[nodiscard]] bool                      isPacketReplayReady() const noexcept;

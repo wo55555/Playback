@@ -4,6 +4,9 @@
 #include "playback/core/replay/ReplayAnimTickCoordinator.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
+#include "playback/platform/android/mc/anchors/Arm64Decode.h"
+
+#include <mutex>
 
 namespace playback::platform::android::mc {
 void syncReplayPoseFlags(void* actor, std::optional<bool> grounded, bool stepGlide, bool snap);
@@ -748,6 +751,301 @@ Packet mainHandPacket(Runtime& rt, uint64_t runtimeId, int slot, std::string_vie
     return {ids::PlayerEquipment, std::move(wire.mBuffer)};
 }
 
+Packet offhandPacket(Runtime& rt, uint64_t runtimeId, std::string_view descriptor) {
+    core::format::ByteBuffer wire;
+    wire.writeUnsignedVarInt64(runtimeId);
+    wire.mBuffer.append(descriptor);
+    wire.writeByte(0);
+    wire.writeByte(0);
+    wire.writeByte(kOffhandContainer);
+    if (!validSnapshotPacket(rt, ids::PlayerEquipment, wire.mBuffer)) throw BadUpdate{};
+    return {ids::PlayerEquipment, std::move(wire.mBuffer)};
+}
+
+struct ActorOffhandGetter {
+    uintptr_t setOffhandVa{};
+    uintptr_t getHandContainerVa{};
+    int32_t   ctxOff{-1};
+    int32_t   getItemOff{-1};
+    bool      valid{};
+};
+
+// Derive Actor::getOffhandSlot dynamically from Actor::setOffhandSlot:
+//   mov w2, #1; b <combinedHandSetter>
+// Inside <combinedHandSetter>:
+//   add x0, <actor>, #ctxOff; bl <getHandContainer>; ldr xV, [x0]; ldr xF, [xV, #getItemOff]; mov w1, <hand>; blr xF
+ActorOffhandGetter resolveActorOffhandGetter(
+    uintptr_t setOffhandVa, platform::android::AndroidGameAnchors const& a
+) {
+    uintptr_t const entry = mc::stripTag(setOffhandVa);
+    if (a.inventoryGetItemSlot < 0 || !isCodePtrInImage(entry, a) || (entry % alignof(uint32_t)) != 0) return {};
+
+    static std::mutex          cacheMutex;
+    static ActorOffhandGetter  cached{};
+    std::lock_guard            lock(cacheMutex);
+    if (cached.setOffhandVa == entry) return cached;
+
+    ActorOffhandGetter result{};
+    result.setOffhandVa = entry;
+    auto const commit = [&] {
+        cached = result;
+        return cached;
+    };
+    auto const readInsns = [&](uintptr_t addr, uint32_t* out, size_t maxCount) -> size_t {
+        uintptr_t const clean = mc::stripTag(addr);
+        if (!isCodePtrInImage(clean, a) || (clean % alignof(uint32_t)) != 0) return 0;
+        size_t avail = maxCount;
+        if (a.textStart != 0 && a.textEnd > a.textStart) {
+            uintptr_t const end = mc::stripTag(a.textEnd);
+            if (clean >= end) return 0;
+            avail = std::min(avail, static_cast<size_t>((end - clean) / sizeof(uint32_t)));
+        }
+        return avail && readProcessMemory(clean, avail * sizeof(uint32_t), out) ? avail : 0;
+    };
+
+    uint32_t stub[2]{};
+    if (readInsns(entry, stub, 2) != 2) return commit();
+    if (platform::android::anchors_detail::decMovWImm1(stub[0]) != 2u) return commit();
+    auto const tail = platform::android::anchors_detail::decBBl(stub[1], entry + sizeof(uint32_t));
+    if (!tail || tail->isBl || !isCodePtrInImage(tail->target, a)) return commit();
+
+    uintptr_t target = mc::stripTag(tail->target);
+    for (int hop = 0; hop < 2; ++hop) {
+        uint32_t first{};
+        if (readInsns(target, &first, 1) != 1) return commit();
+        auto const hopB = platform::android::anchors_detail::decBBl(first, target);
+        if (!hopB || hopB->isBl) break;
+        if (!isCodePtrInImage(hopB->target, a)) return commit();
+        target = mc::stripTag(hopB->target);
+    }
+
+    uint32_t     code[32]{};
+    size_t const n = readInsns(target, code, std::size(code));
+    if (n < 5) return commit();
+
+    uint32_t               actorMask   = 1u << 0;
+    uint32_t               handArgMask = 1u << 2;
+    std::optional<int32_t> x0CtxOff;
+    bool                   x1Written   = false;
+    auto const clearReg = [&](uint8_t reg) {
+        if (reg < 31u) {
+            actorMask   &= ~(1u << reg);
+            handArgMask &= ~(1u << reg);
+            if (reg == 0u) x0CtxOff.reset();
+            if (reg == 1u) x1Written = true;
+        }
+    };
+    auto const isLdpGp = [](uint32_t insn) -> bool {
+        return (insn & 0x3C400000u) == 0x28400000u;
+    };
+    auto const writebackReg = [](uint32_t insn) -> std::optional<uint8_t> {
+        if ((insn & 0x3C400000u) == 0x28000000u || (insn & 0x3C400000u) == 0x28400000u) {
+            if ((insn & 0x00800000u) != 0u) return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
+            return std::nullopt;
+        }
+        if ((insn & 0x3F000000u) == 0x38000000u && (insn & 0x00200400u) == 0x00000400u) {
+            return static_cast<uint8_t>((insn >> 5) & 0x1Fu);
+        }
+        return std::nullopt;
+    };
+    auto const writesNoGpReg = [](uint32_t insn) -> bool {
+        if ((insn & 0xFFFFE000u) == 0xD5032000u) return true; // hints, barriers, paciasp, bti
+        if ((insn & 0x7C000000u) == 0x14000000u) return true; // b, bl
+        if ((insn & 0xFF000000u) == 0x54000000u) return true; // b.cond
+        if ((insn & 0x7E000000u) == 0x34000000u) return true; // cbz, cbnz
+        if ((insn & 0x7E000000u) == 0x36000000u) return true; // tbz, tbnz
+        if ((insn & 0xFE000000u) == 0xD6000000u) return true; // br, blr, ret
+        if ((insn & 0x3C400000u) == 0x28000000u) return true; // stp/stnp (GP)
+        if ((insn & 0x3FC00000u) == 0x39000000u) return true; // str/strb/strh unsigned imm (GP)
+        if ((insn & 0x3FC00000u) == 0x38000000u) return true; // str/strb/strh/stur unscaled/pre/post/reg (GP)
+        if ((insn & 0x0E000000u) == 0x0C000000u) return true; // SIMD/FP loads & stores (V=1)
+        return false;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t const  w  = code[i];
+        uintptr_t const pc = target + i * sizeof(uint32_t);
+        if (w == platform::android::anchors_detail::kInsnRet) break;
+        if (auto const mv = platform::android::anchors_detail::decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                bool const isActor = mv->src < 31u && (actorMask & (1u << mv->src));
+                bool const isHand  = mv->src < 31u && (handArgMask & (1u << mv->src));
+                actorMask          = (actorMask & ~(1u << mv->dst)) | (isActor ? (1u << mv->dst) : 0u);
+                handArgMask        = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                if (mv->dst == 0u) x0CtxOff.reset();
+                if (mv->dst == 1u) x1Written = true;
+            }
+            continue;
+        }
+        if (auto const mv = platform::android::anchors_detail::decMovWReg(w)) {
+            if (mv->dst < 31u) {
+                bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
+                actorMask        &= ~(1u << mv->dst);
+                handArgMask       = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                if (mv->dst == 0u) x0CtxOff.reset();
+                if (mv->dst == 1u) x1Written = true;
+            }
+            continue;
+        }
+        if (auto const add = platform::android::anchors_detail::decAddXUimm(w)) {
+            if (add->rd == 0u && add->rn < 31u && (actorMask & (1u << add->rn)) && add->imm > 0 && add->imm <= 0x100
+                && (add->imm % static_cast<int32_t>(sizeof(void*))) == 0) {
+                x0CtxOff  = add->imm;
+                actorMask &= ~(1u << 0);
+            } else {
+                clearReg(add->rd);
+            }
+            continue;
+        }
+        if (auto const sub = platform::android::anchors_detail::decSubXUimm(w)) {
+            clearReg(sub->rd);
+            continue;
+        }
+        if (auto const ldr = platform::android::anchors_detail::decLdrXUimm(w)) {
+            clearReg(ldr->rt);
+            continue;
+        }
+        if (auto const ldrW = platform::android::anchors_detail::decLdrWUimm(w)) {
+            clearReg(ldrW->rt);
+            continue;
+        }
+        if (isLdpGp(w)) {
+            clearReg(static_cast<uint8_t>(w & 0x1Fu));
+            clearReg(static_cast<uint8_t>((w >> 10) & 0x1Fu));
+            if (auto const wb = writebackReg(w)) clearReg(*wb);
+            continue;
+        }
+        if (auto const br = platform::android::anchors_detail::decBBl(w, pc)) {
+            if (!br->isBl) break;
+            if (x0CtxOff && !x1Written && isCodePtrInImage(br->target, a)) {
+                std::optional<uint8_t> vtReg;
+                std::optional<uint8_t> fnReg;
+                int32_t                getItemOff = -1;
+                bool                   sawSlotArg = false;
+                auto const clobbersInner = [&](uint8_t reg) -> bool {
+                    if (reg >= 31u) return false;
+                    if (!vtReg && reg == 0u) return true;
+                    if (sawSlotArg && reg == 1u) return true;
+                    if ((vtReg && reg == *vtReg) || (fnReg && reg == *fnReg)) return true;
+                    return false;
+                };
+                size_t const           end        = std::min(n, i + 9);
+                for (size_t j = i + 1; j < end; ++j) {
+                    uint32_t const  nw  = code[j];
+                    uintptr_t const npc = target + j * sizeof(uint32_t);
+                    if (nw == platform::android::anchors_detail::kInsnRet
+                        || platform::android::anchors_detail::decBBl(nw, npc))
+                        break;
+                    if (auto const cbz = platform::android::anchors_detail::decCbzX(nw, npc)) {
+                        if (cbz->reg != 0u) break;
+                        continue;
+                    }
+                    if (auto const ldr = platform::android::anchors_detail::decLdrXUimm(nw)) {
+                        if (!vtReg && ldr->rn == 0u && ldr->off == 0 && ldr->rt != 0u && ldr->rt < 31u) {
+                            vtReg = ldr->rt;
+                            continue;
+                        }
+                        if (vtReg && !fnReg && ldr->rn == *vtReg && ldr->off > 0 && ldr->off <= 0x200
+                            && (ldr->off % static_cast<int32_t>(sizeof(uintptr_t))) == 0 && ldr->rt < 31u) {
+                            fnReg      = ldr->rt;
+                            getItemOff = ldr->off;
+                            continue;
+                        }
+                        if (clobbersInner(ldr->rt)) break;
+                        if (ldr->rt < 31u) handArgMask &= ~(1u << ldr->rt);
+                        continue;
+                    }
+                    if (auto const mv = platform::android::anchors_detail::decMovWReg(nw)) {
+                        if (mv->dst == 1u) {
+                            if (sawSlotArg || mv->src >= 31u || !(handArgMask & (1u << mv->src))) break;
+                            sawSlotArg = true;
+                            continue;
+                        }
+                        if (clobbersInner(mv->dst)) break;
+                        if (mv->dst < 31u) {
+                            bool const isHand = mv->src < 31u && (handArgMask & (1u << mv->src));
+                            handArgMask = (handArgMask & ~(1u << mv->dst)) | (isHand ? (1u << mv->dst) : 0u);
+                        }
+                        continue;
+                    }
+                    if (auto const call = platform::android::anchors_detail::decBrBlr(nw)) {
+                        bool const slotMatches = getItemOff
+                            == static_cast<int64_t>(a.inventoryGetItemSlot)
+                                   * static_cast<int64_t>(sizeof(uintptr_t));
+                        if (call->isBlr && fnReg && call->rn == *fnReg && sawSlotArg && slotMatches) {
+                            result.getHandContainerVa = mc::stripTag(br->target);
+                            result.ctxOff             = *x0CtxOff;
+                            result.getItemOff         = getItemOff;
+                            result.valid              = true;
+                            return commit();
+                        }
+                        break;
+                    }
+                    if (isLdpGp(nw)) {
+                        auto const rt1 = static_cast<uint8_t>(nw & 0x1Fu);
+                        auto const rt2 = static_cast<uint8_t>((nw >> 10) & 0x1Fu);
+                        auto const wb  = writebackReg(nw);
+                        if (clobbersInner(rt1) || clobbersInner(rt2) || (wb && clobbersInner(*wb))) break;
+                        if (rt1 < 31u) handArgMask &= ~(1u << rt1);
+                        if (rt2 < 31u) handArgMask &= ~(1u << rt2);
+                        if (wb && *wb < 31u) handArgMask &= ~(1u << *wb);
+                        continue;
+                    }
+                    if (auto const wb = writebackReg(nw)) {
+                        if (clobbersInner(*wb)) break;
+                        if (*wb < 31u) handArgMask &= ~(1u << *wb);
+                    }
+                    if (!writesNoGpReg(nw)) {
+                        auto const rd = static_cast<uint8_t>(nw & 0x1Fu);
+                        if (clobbersInner(rd)) break;
+                        if (rd < 31u) handArgMask &= ~(1u << rd);
+                    }
+                }
+            }
+            x0CtxOff.reset();
+            x1Written    = false;
+            actorMask   &= ~0x4007FFFFu;
+            handArgMask &= ~0x4007FFFFu;
+            continue;
+        }
+        if (auto const br = platform::android::anchors_detail::decBrBlr(w); br && br->isBlr) {
+            x0CtxOff.reset();
+            x1Written    = false;
+            actorMask   &= ~0x4007FFFFu;
+            handArgMask &= ~0x4007FFFFu;
+            continue;
+        }
+        if (auto const wb = writebackReg(w)) clearReg(*wb);
+        if (!writesNoGpReg(w)) clearReg(static_cast<uint8_t>(w & 0x1Fu));
+    }
+    return commit();
+}
+
+void const* readActorOffhandSlotItem(void* actor, platform::android::AndroidGameAnchors const& a) {
+    if (!isSanePtr(actor) || a.inventoryGetItemSlot < 0 || !isCodePtrInImage(a.actorSetOffhandSlotVa, a))
+        return nullptr;
+    auto const getter = resolveActorOffhandGetter(a.actorSetOffhandSlotVa, a);
+    if (!getter.valid || getter.ctxOff <= 0 || getter.getItemOff <= 0) return nullptr;
+    auto* const ctx = static_cast<uint8_t*>(actor) + getter.ctxOff;
+    if (!isSanePtr(ctx)) return nullptr;
+    using GetHandContainerFn = void* (*)(void const*);
+    auto* const container = reinterpret_cast<GetHandContainerFn>(mc::stripTag(getter.getHandContainerVa))(ctx);
+    if (!isSanePtr(container)) return nullptr;
+    uintptr_t vt{};
+    if (!readProcessMemory(mc::stripTag(container), sizeof(vt), &vt)
+        || !isSanePtr(reinterpret_cast<void const*>(vt)) || !isValidVtable(vt, a))
+        return nullptr;
+    uintptr_t getItemFn{};
+    if (!readProcessMemory(
+            mc::stripTag(vt) + static_cast<size_t>(getter.getItemOff), sizeof(getItemFn), &getItemFn
+        )
+        || !isSanePtr(reinterpret_cast<void const*>(getItemFn)) || !isCodePtrInImage(getItemFn, a))
+        return nullptr;
+    using GetItemFn = void const* (*)(void const*, int);
+    auto const* const item = reinterpret_cast<GetItemFn>(mc::stripTag(getItemFn))(container, 1);
+    return isSanePtr(item) ? item : nullptr;
+}
+
 bool captureLocalMainHand(
     Context&                   c,
     WorldGuard                 g,
@@ -928,7 +1226,8 @@ bool appendLiveHud(
                 && (p.packetId == 49 || r.word() == static_cast<uint32_t>(slot));
         });
     };
-    bool hasArmorPacket = false;
+    bool hasArmorPacket   = false;
+    bool hasOffhandPacket = false;
     auto appendEquipmentSlots = [&] {
         std::vector<Packet> equipmentSlots;
         for (auto const& packet : out) {
@@ -940,6 +1239,7 @@ bool appendLiveHud(
             bool const offhand = !armor && r.bytes.size() >= 4 && r.bytes.back() == kOffhandContainer;
             if (!core::replay::shouldFillReplayHudSlot(sameActor, armor, offhand, false)) continue;
             if (armor) hasArmorPacket = true;
+            if (offhand) hasOffhandPacket = true;
             int const container = armor ? kArmorContainer : kOffhandContainer;
             for (int i = 0; i < (armor ? core::replay::kArmorSlotCount : 1); ++i) {
                 auto start = r.bytes;
@@ -965,7 +1265,8 @@ bool appendLiveHud(
                 covered |= 1u << slot;
             }
         }
-        if (!core::replay::planReplayArmor(hasArmorPacket, covered, 0).readLive) return;
+        bool const preferLive = localInventory;
+        if (!preferLive && !core::replay::planReplayArmor(hasArmorPacket, covered, 0).readLive) return;
         try {
             std::array<std::string, 5> armorDescriptors;
             uint8_t valid{};
@@ -976,34 +1277,137 @@ bool appendLiveHud(
                 armorDescriptors[static_cast<size_t>(slot)] = armorItem.encode(fixedId);
                 valid |= 1u << slot;
             }
-            // Probe only readable slots, preserving partial output if a later observation is malformed.
-            for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
-                auto const bit = 1u << slot;
-                if ((valid & bit) && observed(kArmorContainer, slot)) covered |= bit;
-                if (core::replay::planReplayArmor(hasArmorPacket, covered, valid).fillMask & bit)
-                    out.push_back(slotPacket(kArmorContainer, slot, armorDescriptors[static_cast<size_t>(slot)]));
-            }
-            auto const armor = core::replay::planReplayArmor(hasArmorPacket, covered, valid);
-            if (armor.emitEquipment) {
-                // Slot 4 (Body) is unused on players; encode an empty descriptor if absent.
-                if (armor.airBody) armorDescriptors[4] = SnapshotItem{}.encode(fixedId);
-                core::format::ByteBuffer armorWire;
-                armorWire.writeUnsignedVarInt64(runtimeId);
-                for (auto const& descriptor : armorDescriptors) armorWire.mBuffer.append(descriptor);
-                if (validSnapshotPacket(rt, ids::MobArmorEquipment, armorWire.mBuffer)) {
-                    out.push_back({ids::MobArmorEquipment, std::move(armorWire.mBuffer)});
-                } else {
-                    playback::log::warn(
-                        c,
-                        "appendLiveHud skipped MobArmorEquipment (validation failed, size={}, fixedId={})",
-                        armorWire.mBuffer.size(),
-                        fixedId ? 1 : 0
-                    );
+            if (preferLive) {
+                // Build all live slots and equipment before touching out so a BadUpdate keeps observed fallbacks intact.
+                constexpr uint8_t allArmorMask = static_cast<uint8_t>((1u << core::replay::kArmorSlotCount) - 1u);
+                uint8_t           liveSlotMask{};
+                std::vector<Packet> liveSlots;
+                liveSlots.reserve(core::replay::kArmorSlotCount);
+                for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                    auto const bit = static_cast<uint8_t>(1u << slot);
+                    if (valid & bit) {
+                        liveSlots.push_back(
+                            slotPacket(kArmorContainer, slot, armorDescriptors[static_cast<size_t>(slot)])
+                        );
+                        liveSlotMask |= bit;
+                    }
+                }
+                bool const            allArmorLive = (liveSlotMask & allArmorMask) == allArmorMask;
+                auto const            armor        = core::replay::planReplayArmor(false, 0, valid);
+                std::optional<Packet> armorEquipPkt;
+                if (armor.emitEquipment) {
+                    // Slot 4 (Body) is unused on players; encode an empty descriptor if absent.
+                    if (armor.airBody) armorDescriptors[4] = SnapshotItem{}.encode(fixedId);
+                    core::format::ByteBuffer armorWire;
+                    armorWire.writeUnsignedVarInt64(runtimeId);
+                    for (auto const& descriptor : armorDescriptors) armorWire.mBuffer.append(descriptor);
+                    if (validSnapshotPacket(rt, ids::MobArmorEquipment, armorWire.mBuffer)) {
+                        armorEquipPkt = Packet{ids::MobArmorEquipment, std::move(armorWire.mBuffer)};
+                    } else {
+                        playback::log::warn(
+                            c,
+                            "appendLiveHud skipped MobArmorEquipment (validation failed, size={}, fixedId={})",
+                            armorWire.mBuffer.size(),
+                            fixedId ? 1 : 0
+                        );
+                    }
+                }
+                std::erase_if(out, [&](Packet const& existing) {
+                    try {
+                        if (existing.packetId == 49 && allArmorLive) {
+                            UpdateReader r{existing.payload};
+                            return r.word() == static_cast<uint32_t>(kArmorContainer);
+                        }
+                        if (existing.packetId == slotId && liveSlotMask != 0u) {
+                            UpdateReader r{existing.payload};
+                            auto const   cid  = r.word();
+                            auto const   slot = r.word();
+                            return cid == static_cast<uint32_t>(kArmorContainer)
+                                && slot < static_cast<uint32_t>(core::replay::kArmorSlotCount)
+                                && (liveSlotMask & (1u << slot)) != 0u;
+                        }
+                        if (existing.packetId == ids::MobArmorEquipment && armorEquipPkt) {
+                            UpdateReader r{existing.payload};
+                            return r.wide() == runtimeId;
+                        }
+                    } catch (BadUpdate const&) {
+                    }
+                    return false;
+                });
+                for (auto& pkt : liveSlots) out.push_back(std::move(pkt));
+                if (armorEquipPkt) out.push_back(std::move(*armorEquipPkt));
+            } else {
+                // Probe only readable slots, preserving partial output if a later observation is malformed.
+                for (int slot = 0; slot < core::replay::kArmorSlotCount; ++slot) {
+                    auto const bit = 1u << slot;
+                    if ((valid & bit) && observed(kArmorContainer, slot)) covered |= bit;
+                    if (core::replay::planReplayArmor(hasArmorPacket, covered, valid).fillMask & bit)
+                        out.push_back(slotPacket(kArmorContainer, slot, armorDescriptors[static_cast<size_t>(slot)]));
+                }
+                auto const armor = core::replay::planReplayArmor(hasArmorPacket, covered, valid);
+                if (armor.emitEquipment) {
+                    // Slot 4 (Body) is unused on players; encode an empty descriptor if absent.
+                    if (armor.airBody) armorDescriptors[4] = SnapshotItem{}.encode(fixedId);
+                    core::format::ByteBuffer armorWire;
+                    armorWire.writeUnsignedVarInt64(runtimeId);
+                    for (auto const& descriptor : armorDescriptors) armorWire.mBuffer.append(descriptor);
+                    if (validSnapshotPacket(rt, ids::MobArmorEquipment, armorWire.mBuffer)) {
+                        out.push_back({ids::MobArmorEquipment, std::move(armorWire.mBuffer)});
+                    } else {
+                        playback::log::warn(
+                            c,
+                            "appendLiveHud skipped MobArmorEquipment (validation failed, size={}, fixedId={})",
+                            armorWire.mBuffer.size(),
+                            fixedId ? 1 : 0
+                        );
+                    }
                 }
             }
         } catch (BadUpdate const&) {
             if (!core::replay::canSkipReplayHudFailure(stage)) throw;
             playback::log::warn(c, "appendLiveHud skipped live armor snapshot (BadUpdate)");
+        }
+    };
+    auto appendLiveOffhand = [&](ReplayHudStage stage, bool preferLive) {
+        bool const needSlot  = preferLive || !observed(kOffhandContainer, 0);
+        bool const needEquip = preferLive || !hasOffhandPacket;
+        if (!needSlot && !needEquip) return;
+        auto const* offhandPtr = readActorOffhandSlotItem(raw, rt.anchors());
+        if (!offhandPtr) return;
+        try {
+            auto const offhandItem = readStack(c, g, rt, offhandPtr);
+            auto const descriptor  = offhandItem.encode(fixedId);
+            // Build and validate before touching out so a BadUpdate keeps observed fallbacks intact.
+            std::optional<Packet> slotPkt;
+            std::optional<Packet> equipPkt;
+            if (needSlot) slotPkt = slotPacket(kOffhandContainer, 0, descriptor);
+            if (needEquip) equipPkt = offhandPacket(rt, runtimeId, descriptor);
+            if (preferLive) {
+                std::erase_if(out, [&](Packet const& existing) {
+                    try {
+                        if (existing.packetId == 49 && slotPkt) {
+                            UpdateReader r{existing.payload};
+                            return r.word() == static_cast<uint32_t>(kOffhandContainer);
+                        }
+                        if (existing.packetId == slotId && slotPkt) {
+                            UpdateReader r{existing.payload};
+                            return r.word() == static_cast<uint32_t>(kOffhandContainer) && r.word() == 0u;
+                        }
+                        if (existing.packetId == ids::PlayerEquipment && equipPkt) {
+                            UpdateReader r{existing.payload};
+                            return r.wide() == runtimeId && r.bytes.size() >= 4
+                                && r.bytes.back() == kOffhandContainer;
+                        }
+                    } catch (BadUpdate const&) {
+                    }
+                    return false;
+                });
+            }
+            if (slotPkt) out.push_back(std::move(*slotPkt));
+            if (equipPkt) out.push_back(std::move(*equipPkt));
+        } catch (BadUpdate const&) {
+            if (!core::replay::canSkipReplayHudFailure(stage)) throw;
+            playback::log::warn(c, "appendLiveHud skipped live offhand snapshot (BadUpdate)");
         }
     };
     auto appendMetadata = [&] {
@@ -1046,6 +1450,7 @@ bool appendLiveHud(
             break;
         case ReplayHudStage::LiveArmor:
             appendLiveArmor(stage);
+            appendLiveOffhand(stage, localInventory);
             break;
         case ReplayHudStage::Inventory:
             for (int slot = 0; slot < core::replay::kInventorySlotCount; ++slot) {

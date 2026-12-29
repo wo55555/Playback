@@ -1695,31 +1695,52 @@ void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a, char con
     return level;
 }
 
-bool subjectSleeping(void* subject) {
-    constexpr uint16_t extendedFlags = 92;
-    constexpr uint64_t sleeping = uint64_t{1} << (76 - 64);
-    auto flags = SynchedItems(subject).read<uint64_t>(extendedFlags);
-    return flags && (*flags & sleeping);
+bool subjectSleeping(void* subject, Anchors const& a) {
+    return mc::isActorSleeping(subject, a);
 }
 
-void publishOverlayFollow(Context& c, void* subject, bool sleeping) {
+std::optional<core::replay::CameraOffsetSample> sampleRecorderCamera(Context& c) {
+    std::shared_ptr<core::replay::EntityRenderPoseStore const> store;
+    {
+        std::lock_guard lock(c.mutex);
+        store = c.entityPoseSampler.store;
+    }
+    if (!store) return std::nullopt;
+    auto const frame = keyframe::currentCameraTimelineRenderContext();
+    auto const time  = frame && frame->time.isValid()
+                         ? frame->time
+                         : core::replay::ReplaySampleTime{std::max<int64_t>(0, store->lastCommittedTick()), 1};
+    return store->sampleCameraOffset(time);
+}
+
+OverlayFollowState publishOverlayFollow(Context& c, void* subject, bool sleeping) {
     static thread_local core::replay::SubjectSleepFadeState fade;
     auto const& o = c.presentation.observer;
     OverlayFollowState state{};
     state.following = presentationHooks.active && o.followActive;
     state.thirdPersonFollow = o.followActive && c.presentation.camera.thirdPerson;
-    int64_t tick = -1;
-    if (state.following && subject && sleeping) {
-        tick = committedOverlayTick();
-        // A restore or dimension change can reset the published overlay between samples.
-        if (!presentationHooks.overlayFollow.load(std::memory_order_acquire).following) fade = {};
+    if (state.following && subject && o.followingRecorder) {
+        // Match Windows ReplayEntityInterpolator::sampleReplaySubjectViewWeight: prioritize recorded view.
+        fade = {};
+        auto const camera  = sampleRecorderCamera(c);
+        bool const hasView = camera && camera->view.has_value();
+        state.viewWeight   = hasView ? camera->viewWeight : 0.0f;
+        state.sleepTicks   = hasView ? camera->sleepTicks : 0.0f;
+    } else {
+        int64_t tick = -1;
+        if (state.following && subject && sleeping) {
+            tick = committedOverlayTick();
+            // A restore or dimension change can reset the published overlay between samples.
+            if (!presentationHooks.overlayFollow.load(std::memory_order_acquire).following) fade = {};
+        }
+        core::replay::stepSubjectSleepFade(
+            fade, subject, state.following, state.thirdPersonFollow, sleeping, /*allowSleepFade=*/sleeping, tick
+        );
+        state.viewWeight = fade.viewWeight;
+        state.sleepTicks = fade.sleepTicks;
     }
-    core::replay::stepSubjectSleepFade(
-        fade, subject, state.following, state.thirdPersonFollow, sleeping, /*allowSleepFade=*/true, tick
-    );
-    state.viewWeight = fade.viewWeight;
-    state.sleepTicks = fade.sleepTicks;
     presentationHooks.overlayFollow.store(state, std::memory_order_release);
+    return state;
 }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -2535,9 +2556,10 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     };
     void* const level = presentationLevel(c, *c.presentationGuard, a);
     auto subject = subjectPlayer(level, o, a);
-    bool const sleeping = subject && subjectSleeping(subject);
-    publishOverlayFollow(c, subject, sleeping);
-    if (core::replay::evaluateHandPassSelection({.subjectSleeping = sleeping}).hideHand) return nullptr;
+    bool const sleeping = subject && subjectSleeping(subject, a);
+    auto const overlay  = publishOverlayFollow(c, subject, sleeping);
+    if (core::replay::evaluateHandPassSelection({.subjectSleeping = sleeping || overlay.viewWeight > 0.0f}).hideHand)
+        return nullptr;
     if (!subject) return fail("hand: subject identity");
     InventoryView local;
     if (!local.resolve(player, a)) return fail("hand: inventory");
@@ -3791,7 +3813,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
             drivenHudMode         = subjectMode(subject, a, o.followingRecorder, hideHotbar);
         }
         presentationHooks.drivenHudGameType.store(drivenHudMode.value_or(-1), std::memory_order_release);
-        publishOverlayFollow(c, subject, subject && subjectSleeping(subject));
+        publishOverlayFollow(c, subject, subject && subjectSleeping(subject, a));
         if (cancelOnSuccess) cancelObserverTeleport(c);
         return okStatus();
     });

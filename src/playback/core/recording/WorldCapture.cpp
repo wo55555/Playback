@@ -76,7 +76,234 @@ bool conflicts(protocol::LocalPlayerRemapSpec const& spec, LocalIdentity const& 
 }
 
 namespace ids = protocol::PacketIds;
-constexpr uint16_t kPlayerHotbar = 48;
+constexpr uint16_t kPlayerHotbar     = 48;
+constexpr uint16_t kInventoryContent = 49;
+constexpr uint16_t kInventorySlot    = 50;
+constexpr uint32_t kContainerInv     = 0;
+constexpr uint32_t kContainerOffhand = 119;
+constexpr uint32_t kContainerArmor   = 120;
+constexpr size_t   kHudInvSlots      = 36;
+constexpr size_t   kHudArmorSlots    = 4;
+constexpr size_t   kHudOffhandKey    = kHudInvSlots + kHudArmorSlots;
+constexpr size_t   kHudSlotCount     = kHudOffhandKey + 1;
+
+std::optional<size_t> localHudSlotIndex(uint32_t containerId, uint32_t slot) noexcept {
+    if (containerId == kContainerInv && slot < kHudInvSlots) return static_cast<size_t>(slot);
+    if (containerId == kContainerArmor && slot < kHudArmorSlots) return kHudInvSlots + static_cast<size_t>(slot);
+    if (containerId == kContainerOffhand && slot == 0) return kHudOffhandKey;
+    return std::nullopt;
+}
+
+std::optional<size_t> localHudContentBucket(uint32_t containerId) noexcept {
+    switch (containerId) {
+    case kContainerInv: return 0;
+    case kContainerOffhand: return 1;
+    case kContainerArmor: return 2;
+    default: return std::nullopt;
+    }
+}
+
+std::optional<uint32_t> readLocalHudVarUInt32(std::string_view& bytes) noexcept {
+    auto const value = protocol::readVarUInt(bytes);
+    if (!value || *value > (std::numeric_limits<uint32_t>::max)()) return std::nullopt;
+    return static_cast<uint32_t>(*value);
+}
+
+std::optional<int32_t> readLocalHudZigZag32(std::string_view& bytes) noexcept {
+    auto const raw = readLocalHudVarUInt32(bytes);
+    if (!raw) return std::nullopt;
+    return static_cast<int32_t>((*raw >> 1) ^ (~(*raw & 1u) + 1u));
+}
+
+std::optional<std::string_view> readLocalHudDescriptor(std::string_view& bytes, protocol::ArmorWireMode mode) noexcept {
+    if (mode == protocol::ArmorWireMode::Unknown) return std::nullopt;
+    std::string_view const start = bytes;
+    if (mode == protocol::ArmorWireMode::ManualOnly) {
+        auto const itemId = readLocalHudZigZag32(bytes);
+        if (!itemId) return std::nullopt;
+        if (*itemId == 0) return start.substr(0, start.size() - bytes.size());
+    } else {
+        if (bytes.size() < 2) return std::nullopt;
+        bytes.remove_prefix(2);
+    }
+    if (bytes.size() < 2) return std::nullopt;
+    bytes.remove_prefix(2); // u16 count
+    if (!readLocalHudVarUInt32(bytes)) return std::nullopt; // aux
+    if (bytes.empty()) return std::nullopt;
+    auto const hasNetId = static_cast<uint8_t>(bytes.front());
+    bytes.remove_prefix(1);
+    if (hasNetId > 1u) return std::nullopt;
+    if (hasNetId == 1u && !readLocalHudZigZag32(bytes)) return std::nullopt;
+    if (!readLocalHudVarUInt32(bytes)) return std::nullopt; // blockRuntimeId
+    auto const extraLen = readLocalHudVarUInt32(bytes);
+    if (!extraLen || *extraLen > bytes.size()) return std::nullopt;
+    bytes.remove_prefix(*extraLen);
+    return start.substr(0, start.size() - bytes.size());
+}
+
+std::string buildInventorySlotPayload(uint32_t containerId, uint32_t slot, std::string_view descriptor) {
+    format::ByteBuffer wire;
+    wire.writeUnsignedVarInt(containerId);
+    wire.writeUnsignedVarInt(slot);
+    wire.writeByte(0); // hasFullContainerName = false
+    wire.writeByte(0); // hasStorageItem = false
+    wire.mBuffer.append(descriptor);
+    return std::move(wire.mBuffer);
+}
+
+bool parseInventoryContentIntoSlots(
+    uint32_t                                               containerId,
+    std::string_view                                       payload,
+    protocol::ArmorWireMode                                expectedMode,
+    std::array<std::optional<std::string>, kHudSlotCount>& outSlots
+) {
+    if (containerId == kContainerArmor) {
+        std::optional<std::array<std::string, 5>> parsed;
+        if (expectedMode != protocol::ArmorWireMode::Unknown) {
+            parsed = protocol::parseInventoryContentArmor(payload, expectedMode);
+        } else {
+            auto cereal = protocol::parseInventoryContentArmor(payload, protocol::ArmorWireMode::CerealOnly);
+            auto manual = protocol::parseInventoryContentArmor(payload, protocol::ArmorWireMode::ManualOnly);
+            if (cereal.has_value() == manual.has_value()) return false;
+            parsed = cereal ? std::move(cereal) : std::move(manual);
+        }
+        if (!parsed) return false;
+        for (uint32_t i = 0; i < kHudArmorSlots; ++i) {
+            if (auto idx = localHudSlotIndex(containerId, i)) {
+                outSlots[*idx] = buildInventorySlotPayload(containerId, i, (*parsed)[i]);
+            }
+        }
+        return true;
+    }
+    auto tryMode = [&](protocol::ArmorWireMode mode) -> std::optional<std::vector<std::string_view>> {
+        if (mode == protocol::ArmorWireMode::Unknown) return std::nullopt;
+        std::string_view bytes = payload;
+        auto const       cid   = readLocalHudVarUInt32(bytes);
+        auto const       count = readLocalHudVarUInt32(bytes);
+        if (!cid || *cid != containerId || !count || *count == 0 || *count > 256u) return std::nullopt;
+        std::vector<std::string_view> descriptors;
+        descriptors.reserve(*count);
+        for (uint32_t i = 0; i < *count; ++i) {
+            auto desc = readLocalHudDescriptor(bytes, mode);
+            if (!desc) return std::nullopt;
+            descriptors.push_back(*desc);
+        }
+        size_t const expectedTrailer = mode == protocol::ArmorWireMode::CerealOnly ? 10u : 3u;
+        if (bytes.size() != expectedTrailer) return std::nullopt;
+        for (char ch : bytes) {
+            if (ch != 0) return std::nullopt;
+        }
+        return descriptors;
+    };
+    std::optional<std::vector<std::string_view>> descriptors;
+    if (expectedMode != protocol::ArmorWireMode::Unknown) {
+        descriptors = tryMode(expectedMode);
+    } else {
+        auto cereal = tryMode(protocol::ArmorWireMode::CerealOnly);
+        auto manual = tryMode(protocol::ArmorWireMode::ManualOnly);
+        if (cereal.has_value() == manual.has_value()) return false;
+        descriptors = cereal ? std::move(cereal) : std::move(manual);
+    }
+    if (!descriptors) return false;
+    for (uint32_t i = 0; i < descriptors->size(); ++i) {
+        if (auto idx = localHudSlotIndex(containerId, i)) {
+            outSlots[*idx] = buildInventorySlotPayload(containerId, i, (*descriptors)[i]);
+        }
+    }
+    return true;
+}
+
+bool sameAfterRuntimeId(std::string_view lhs, uint64_t lhsId, std::string_view rhs, uint64_t rhsId) noexcept {
+    return protocol::readVarUInt(lhs) == lhsId && protocol::readVarUInt(rhs) == rhsId && lhs == rhs;
+}
+
+bool isLocalArmorEquipment(format::SerializedPacket const& packet, uint64_t runtimeId) noexcept {
+    if (packet.packetId != ids::MobArmorEquipment) return false;
+    std::string_view bytes = packet.payload;
+    return protocol::readVarUInt(bytes) == runtimeId;
+}
+
+bool isLocalOffhandEquipment(format::SerializedPacket const& packet, uint64_t runtimeId) noexcept {
+    if (packet.packetId != ids::PlayerEquipment) return false;
+    std::string_view bytes = packet.payload;
+    return protocol::readVarUInt(bytes) == runtimeId && bytes.size() >= 4
+        && static_cast<uint8_t>(bytes.back()) == kContainerOffhand;
+}
+
+void appendDistinctLocalPacket(
+    std::vector<format::SerializedPacket>& packets,
+    format::SerializedPacket               packet,
+    uint64_t                               runtimeId,
+    bool                                   offhand
+) {
+    auto const last = std::find_if(packets.rbegin(), packets.rend(), [&](auto const& existing) {
+        if (packet.packetId == ids::MobArmorEquipment) return isLocalArmorEquipment(existing, runtimeId);
+        if (packet.packetId == ids::PlayerEquipment && offhand) return isLocalOffhandEquipment(existing, runtimeId);
+        return false;
+    });
+    if (last == packets.rend() || last->payload != packet.payload) packets.push_back(std::move(packet));
+}
+
+struct ParsedLocalHudPackets {
+    std::array<std::optional<std::string>, kHudSlotCount> slots{};
+    std::array<std::optional<std::string>, 3>             rawContent{};
+    std::array<bool, 3>                                   clearRawContent{};
+    std::optional<format::SerializedPacket>               mainHandEquipment;
+    std::optional<format::SerializedPacket>               offhandEquipment;
+    std::optional<format::SerializedPacket>               armorEquipment;
+};
+
+ParsedLocalHudPackets parseLocalHudPackets(
+    std::vector<format::SerializedPacket> const& packets,
+    uint64_t                                     runtimeId,
+    protocol::ArmorWireMode                      expectedMode
+) {
+    auto effectiveMode = expectedMode;
+    if (effectiveMode == protocol::ArmorWireMode::Unknown) {
+        for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
+            if (!isLocalArmorEquipment(*it, runtimeId)) continue;
+            auto const detected = protocol::detectMobArmorEquipmentMode(it->payload);
+            if (detected != protocol::ArmorWireMode::Unknown) effectiveMode = detected;
+            break;
+        }
+    }
+    ParsedLocalHudPackets parsed;
+    for (auto const& packet : packets) {
+        if (packet.packetId == kInventorySlot) {
+            std::string_view bytes = packet.payload;
+            auto const       cid   = readLocalHudVarUInt32(bytes);
+            auto const       slot  = readLocalHudVarUInt32(bytes);
+            if (!cid || !slot) continue;
+            if (auto const idx = localHudSlotIndex(*cid, *slot)) {
+                parsed.slots[*idx] = packet.payload;
+            }
+        } else if (packet.packetId == kInventoryContent) {
+            std::string_view bytes = packet.payload;
+            auto const       cid   = readLocalHudVarUInt32(bytes);
+            if (!cid) continue;
+            auto const bucket = localHudContentBucket(*cid);
+            if (!bucket) continue;
+            if (parseInventoryContentIntoSlots(*cid, packet.payload, effectiveMode, parsed.slots)) {
+                parsed.rawContent[*bucket].reset();
+                parsed.clearRawContent[*bucket] = true;
+            } else {
+                parsed.rawContent[*bucket]      = packet.payload;
+                parsed.clearRawContent[*bucket] = false;
+            }
+        } else if (isLocalArmorEquipment(packet, runtimeId)) {
+            parsed.armorEquipment = packet;
+        } else if (isLocalOffhandEquipment(packet, runtimeId)) {
+            parsed.offhandEquipment = packet;
+        } else if (packet.packetId == ids::PlayerEquipment) {
+            std::string_view bytes = packet.payload;
+            if (protocol::readVarUInt(bytes) == runtimeId && bytes.size() >= 4
+                && static_cast<uint8_t>(bytes.back()) == kContainerInv) {
+                parsed.mainHandEquipment = packet;
+            }
+        }
+    }
+    return parsed;
+}
 
 // The native codec owns the variable-size descriptor (including the version-specific air encoding).
 // Local equipment always ends in matching inventory and hotbar slots followed by ContainerID::Inventory.
@@ -440,6 +667,7 @@ void WorldCapture::resetCaptureCachesLocked() {
     mTerrain.clear();
     mEntities.clear();
     mLocalSelection = {};
+    mLocalHud.reset();
     mLastLocalPlayerSwingTime.reset();
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
@@ -447,6 +675,27 @@ void WorldCapture::resetCaptureCachesLocked() {
     mReconstructedTerrain.clear();
     mStagedDimensionId.reset();
     mStagedColumns.clear();
+}
+
+void WorldCapture::seedLocalHudLocked(
+    game::WorldGuard                             guard,
+    game::ActorKey                               actor,
+    std::vector<format::SerializedPacket> const& packets,
+    uint64_t                                     targetRuntimeId
+) {
+    static_assert(kHudInvSlots == LocalHudState::kInventorySlots);
+    static_assert(kHudArmorSlots == LocalHudState::kArmorSlots);
+    static_assert(kHudSlotCount == LocalHudState::kSlotCount);
+    mLocalHud.reset();
+    mLocalHud.guard      = guard;
+    mLocalHud.actor      = actor;
+    auto const armorMode = protocol::inferArmorWireModeForProtocol(mHost.system().protocolVersion());
+    auto       parsed    = parseLocalHudPackets(packets, targetRuntimeId, armorMode);
+    mLocalHud.slots      = std::move(parsed.slots);
+    mLocalHud.rawContent = std::move(parsed.rawContent);
+    if (parsed.mainHandEquipment) mLocalHud.mainHandEquipment = std::move(parsed.mainHandEquipment->payload);
+    if (parsed.offhandEquipment) mLocalHud.offhandEquipment = std::move(parsed.offhandEquipment->payload);
+    if (parsed.armorEquipment) mLocalHud.armorEquipment = std::move(parsed.armorEquipment->payload);
 }
 
 void WorldCapture::syncWorldSessionLocked(game::WorldGuard guard) {
@@ -997,6 +1246,7 @@ void WorldCapture::onDimensionChanged(int32_t, int32_t newDimensionId) {
     mSnapshots.onDimensionChanged(newDimensionId);
     mCamera.resetCache();
     mLocalSelection = {};
+    mLocalHud.reset();
     mLastLocalPlayerSwingTime.reset();
     mTickActorBatchCache.reset();
     mKnownActorKeys.clear();
@@ -1300,6 +1550,8 @@ WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow
         if (rotation && snapshotHand != inventory.end() && snapshotSlot != mLocalSelection.previous(guard, key))
             batch.localMainHand = *snapshotHand;
         mLocalSelection = {guard, key, snapshotSlot};
+        if (!inventory.empty()) seedLocalHudLocked(guard, key, inventory, request.remapSpec.targetRuntimeId);
+        else mLocalHud.reset();
         batch.localActor->spawnPacket.reset();
         mTickActorBatchCache.emplace(TickActorBatch{guard, std::move(batch)});
         appendMoved(passive, result.entityPackets);
@@ -1363,6 +1615,7 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     if (!local || local->dimensionId != guard.dimensionId || local->runtimeId != spec.sourceRuntimeId
         || local->uniqueId != spec.sourceUniqueId)
         return;
+    std::optional<std::string> emittedSelectionHand;
     if (batch.localMainHand) {
         auto&     hand = *batch.localMainHand;
         int const slot = mainHandSlot(hand, fromSnapshot ? spec.targetRuntimeId : local->runtimeId);
@@ -1376,10 +1629,107 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
                 out.failure = error.first ? error.message() : "Local main hand remap mismatch";
                 return;
             }
+            emittedSelectionHand = hand.payload;
             appendLocalSelection(out.packets, slot, std::move(hand), spec.targetRuntimeId);
             std::lock_guard selectionLock(mMutex);
             mLocalSelection = {guard, localKey, slot};
         }
+    }
+    if (!fromSnapshot) {
+        CaptureError hudError;
+        auto         hudPackets = hudError.read(mHost.actors().readInventoryAndHud(guard, localKey));
+        if (!hudError.first && !hudPackets.empty()) {
+            auto const    armorMode = protocol::inferArmorWireModeForProtocol(mHost.system().protocolVersion());
+            auto          parsed    = parseLocalHudPackets(hudPackets, local->runtimeId, armorMode);
+            LocalHudState prev;
+            bool          sameDimension = true;
+            {
+                std::lock_guard hudLock(mMutex);
+                sameDimension = mCurrentDimensionId == guard.dimensionId;
+                if (sameDimension) {
+                    if (mLocalHud.matches(guard, localKey)) {
+                        prev = mLocalHud;
+                    } else {
+                        prev.guard = guard;
+                        prev.actor = localKey;
+                    }
+                }
+            }
+            if (sameDimension) {
+                LocalHudState next = prev;
+                for (size_t i = 0; i < kHudSlotCount; ++i) {
+                    if (!parsed.slots[i]) continue;
+                    if (!prev.slots[i] || *prev.slots[i] != *parsed.slots[i]) {
+                        out.packets.push_back({kInventorySlot, *parsed.slots[i]});
+                        next.slots[i] = std::move(parsed.slots[i]);
+                    }
+                }
+                for (size_t i = 0; i < parsed.rawContent.size(); ++i) {
+                    if (parsed.clearRawContent[i]) {
+                        next.rawContent[i].reset();
+                        continue;
+                    }
+                    if (!parsed.rawContent[i]) continue;
+                    if (!prev.rawContent[i] || *prev.rawContent[i] != *parsed.rawContent[i]) {
+                        out.packets.push_back({kInventoryContent, *parsed.rawContent[i]});
+                        next.rawContent[i] = std::move(parsed.rawContent[i]);
+                    }
+                }
+                if (emittedSelectionHand) {
+                    next.mainHandEquipment = std::move(emittedSelectionHand);
+                } else if (parsed.mainHandEquipment) {
+                    auto& hand = *parsed.mainHandEquipment;
+                    if (!prev.mainHandEquipment
+                        || !sameAfterRuntimeId(
+                            hand.payload, local->runtimeId, *prev.mainHandEquipment, spec.targetRuntimeId
+                        )) {
+                        CaptureError remapErr;
+                        if (remapActorPacket(mHost, hand, spec, remapErr)) {
+                            next.mainHandEquipment = hand.payload;
+                            auto const lastHand    = std::find_if(out.packets.rbegin(), out.packets.rend(), [&](auto const& p) {
+                                return mainHandSlot(p, spec.targetRuntimeId) >= 0;
+                            });
+                            if (lastHand == out.packets.rend() || lastHand->payload != hand.payload)
+                                out.packets.push_back(std::move(hand));
+                        }
+                    }
+                }
+                if (parsed.offhandEquipment) {
+                    auto& offhand = *parsed.offhandEquipment;
+                    if (!prev.offhandEquipment
+                        || !sameAfterRuntimeId(
+                            offhand.payload, local->runtimeId, *prev.offhandEquipment, spec.targetRuntimeId
+                        )) {
+                        CaptureError remapErr;
+                        if (remapActorPacket(mHost, offhand, spec, remapErr)) {
+                            next.offhandEquipment = offhand.payload;
+                            appendDistinctLocalPacket(out.packets, std::move(offhand), spec.targetRuntimeId, true);
+                        }
+                    }
+                }
+                if (parsed.armorEquipment) {
+                    auto& armor = *parsed.armorEquipment;
+                    if (!prev.armorEquipment
+                        || !sameAfterRuntimeId(
+                            armor.payload, local->runtimeId, *prev.armorEquipment, spec.targetRuntimeId
+                        )) {
+                        CaptureError remapErr;
+                        if (remapActorPacket(mHost, armor, spec, remapErr)) {
+                            next.armorEquipment = armor.payload;
+                            appendDistinctLocalPacket(out.packets, std::move(armor), spec.targetRuntimeId, false);
+                        }
+                    }
+                }
+                std::lock_guard hudLock(mMutex);
+                if (mCurrentDimensionId == guard.dimensionId) mLocalHud = std::move(next);
+            }
+        } else if (emittedSelectionHand) {
+            std::lock_guard hudLock(mMutex);
+            if (mLocalHud.matches(guard, localKey)) mLocalHud.mainHandEquipment = std::move(emittedSelectionHand);
+        }
+    } else if (emittedSelectionHand) {
+        std::lock_guard hudLock(mMutex);
+        if (mLocalHud.matches(guard, localKey)) mLocalHud.mainHandEquipment = std::move(emittedSelectionHand);
     }
     bool startedSwing = false;
     {

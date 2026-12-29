@@ -912,7 +912,7 @@ TEST_F(LocalSelectionTest, RecordsOnlyValidChangesWithoutInboundPacketsOrInvento
     tick(2, false);
     tick(0, true);
     EXPECT_EQ(encoded, 3);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(backend.ctx), "readInventoryAndHud"), 0);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(backend.ctx), "readInventoryAndHud"), 7);
     session.guard.dimensionId      = 1;
     inputs.localActor->dimensionId = 1;
     backend.session(session);
@@ -921,6 +921,48 @@ TEST_F(LocalSelectionTest, RecordsOnlyValidChangesWithoutInboundPacketsOrInvento
     capture.onDimensionChanged(0, 1);
     tick(0, true);
     tick(0, false);
+
+    auto slotPacket = [](uint32_t containerId, uint32_t slot, uint8_t itemId) {
+        core::format::ByteBuffer wire;
+        wire.writeUnsignedVarInt(containerId);
+        wire.writeUnsignedVarInt(slot);
+        wire.writeByte(0);
+        wire.writeByte(0);
+        wire.writeByte(itemId);
+        return Packet{50, std::move(wire.mBuffer)};
+    };
+    inputs.inventoryByRuntimeId[123] = {
+        slotPacket(0, 0, 1),
+        slotPacket(120, 1, 2),
+        {39, "ignored"}
+    };
+    fake::setRecordingInputs(backend.ctx, inputs);
+    core::recording::RecordingTickDelta initialHud;
+    capture.collectTickStateDelta(initialHud, nullptr);
+    ASSERT_TRUE(initialHud.failure.empty()) << initialHud.failure;
+    ASSERT_EQ(initialHud.packets.size(), 2u);
+    EXPECT_EQ(initialHud.packets[0].packetId, 50);
+    EXPECT_EQ(initialHud.packets[0].payload, slotPacket(0, 0, 1).payload);
+    EXPECT_EQ(initialHud.packets[1].packetId, 50);
+    EXPECT_EQ(initialHud.packets[1].payload, slotPacket(120, 1, 2).payload);
+
+    core::recording::RecordingTickDelta unchangedHud;
+    capture.collectTickStateDelta(unchangedHud, nullptr);
+    ASSERT_TRUE(unchangedHud.failure.empty()) << unchangedHud.failure;
+    EXPECT_TRUE(unchangedHud.packets.empty());
+
+    inputs.inventoryByRuntimeId[123] = {
+        slotPacket(0, 0, 1),
+        slotPacket(120, 1, 3),
+        {39, "ignored"}
+    };
+    fake::setRecordingInputs(backend.ctx, inputs);
+    core::recording::RecordingTickDelta changedArmor;
+    capture.collectTickStateDelta(changedArmor, nullptr);
+    ASSERT_TRUE(changedArmor.failure.empty()) << changedArmor.failure;
+    ASSERT_EQ(changedArmor.packets.size(), 1u);
+    EXPECT_EQ(changedArmor.packets[0].packetId, 50);
+    EXPECT_EQ(changedArmor.packets[0].payload, slotPacket(120, 1, 3).payload);
 }
 
 TEST_F(LocalSelectionTest, SnapshotSeedsSelectionAndRotationPreservesOneClosingDelta) {

@@ -158,6 +158,39 @@ private:
             return guard == world && actor == key ? slot : -1;
         }
     } mLocalSelection;
+    struct LocalHudState {
+        static constexpr std::size_t kInventorySlots = 36;
+        static constexpr std::size_t kArmorSlots     = 4;
+        static constexpr std::size_t kOffhandSlots   = 1;
+        static constexpr std::size_t kSlotCount      = kInventorySlots + kArmorSlots + kOffhandSlots;
+
+        game::WorldGuard                                    guard{};
+        game::ActorKey                                      actor{};
+        std::array<std::optional<std::string>, kSlotCount>  slots{};
+        std::array<std::optional<std::string>, 3>           rawContent{}; // fallback for unparsed InventoryContent(49): 0, 119, 120
+        std::optional<std::string>                          mainHandEquipment;
+        std::optional<std::string>                          offhandEquipment;
+        std::optional<std::string>                          armorEquipment;
+
+        void reset() noexcept {
+            guard = {};
+            actor = {};
+            slots.fill(std::nullopt);
+            rawContent.fill(std::nullopt);
+            mainHandEquipment.reset();
+            offhandEquipment.reset();
+            armorEquipment.reset();
+        }
+        [[nodiscard]] bool matches(game::WorldGuard world, game::ActorKey key) const noexcept {
+            return guard == world && actor == key;
+        }
+    } mLocalHud;
+    void seedLocalHudLocked(
+        game::WorldGuard                             guard,
+        game::ActorKey                               actor,
+        std::vector<format::SerializedPacket> const& packets,
+        uint64_t                                     targetRuntimeId
+    );
     std::optional<int> mLastLocalPlayerSwingTime;
     struct TickActorBatch {
         game::WorldGuard               guard;

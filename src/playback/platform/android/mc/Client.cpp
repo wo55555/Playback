@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/core/ui/InterruptionPolicy.h"
@@ -11,6 +12,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/anchors/Arm64Decode.h"
 #include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 
@@ -45,6 +47,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace playback::platform::android::detail {
 
@@ -1100,6 +1103,19 @@ bool insidePortal(void* subject) {
         && readProcessMemory(mc::stripTag(type) + 0xc8, sizeof(hash), &hash) && (hash == portal || hash == endPortal);
 }
 
+bool hasActorFlagOnFire(void* subject) {
+    static_assert(core::protocol::kActorFlagOnFire < 64);
+    if (!isSanePtr(subject)) return false;
+    using FlagWords = std::array<uint64_t, 3>; // ActorDataFlagComponent's 130/131-bit bitset
+    uint64_t   lowFlags{};
+    auto const probe = probeEntityComponentBytes(
+        [](uintptr_t addr, size_t size, void* out) { return readProcessMemory(mc::stripTag(addr), size, out); },
+        mc::stripTag(subject), fnv1a32("ActorDataFlagComponent"), sizeof(FlagWords), 0, &lowFlags, sizeof(lowFlags)
+    );
+    return probe.stage == ProbeStage::ok
+        && (lowFlags & (std::uint64_t{1} << core::protocol::kActorFlagOnFire)) != 0;
+}
+
 uintptr_t overlayVirtual(void* object, int32_t slot, AndroidGameAnchors const& a) {
     uintptr_t table{}, fn{};
     if (slot < 0 || !isSanePtr(object) || !readProcessMemory(mc::stripTag(object), sizeof(table), &table)
@@ -1164,6 +1180,805 @@ struct ScopedPortalTimes {
         writeField(local, current, savedCurrent);
         writeField(local, previous, savedPrevious);
     }
+};
+
+struct NoClipLayout {
+    bool     valid       = false;
+    uint32_t compSize    = 0;
+    uint32_t layerBase   = 0;
+    uint32_t layerStride = 0;
+    uint32_t layerCount  = 0;
+    uint32_t abilityOff  = 0;
+    uint32_t typeOff     = 0;
+    uint32_t boolOff     = 0;
+    uint32_t unsetType   = 0;
+};
+
+constexpr uint32_t kAbilitiesComponentHash = fnv1a32("AbilitiesComponent");
+static_assert(kAbilitiesComponentHash == 0x68b75d48u);
+constexpr uint32_t kExpectedNoClipLayers = 6u;
+constexpr uint32_t kMaxAbilitiesCompSize = 0x1000u;
+
+struct MovkImm {
+    uint8_t  rd    = 0;
+    uint16_t imm16 = 0;
+};
+
+[[nodiscard]] constexpr std::optional<MovkImm> decMovkWLsl16(uint32_t w) noexcept {
+    if ((w & 0xFFE00000u) == 0x72A00000u) {
+        return MovkImm{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint16_t>((w >> 5) & 0xFFFFu)};
+    }
+    return std::nullopt;
+}
+
+struct MaddOp {
+    uint8_t rd = 0;
+    uint8_t rn = 0;
+    uint8_t rm = 0;
+    uint8_t ra = 0;
+};
+
+// Matches `umaddl xD, wN, wM, xA` (0x9BA00000) and `madd xD, xN, xM, xA` (0x9B000000).
+[[nodiscard]] constexpr std::optional<MaddOp> decUmaddlOrMaddX(uint32_t w) noexcept {
+    uint32_t const masked = w & 0xFFE08000u;
+    if (masked == 0x9BA00000u || masked == 0x9B000000u) {
+        return MaddOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<uint8_t>((w >> 16) & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+        };
+    }
+    return std::nullopt;
+}
+
+// Extracts (rn, imm12) from unshifted `cmp wN, #imm12` (`subs wzr, wN, #imm12`).
+[[nodiscard]] constexpr std::optional<std::pair<uint8_t, uint16_t>> decCmpWAnyImm(uint32_t w) noexcept {
+    if ((w & 0xFFC0001Fu) == 0x7100001Fu) {
+        return std::pair{static_cast<uint8_t>((w >> 5) & 0x1Fu), static_cast<uint16_t>((w >> 10) & 0xFFFu)};
+    }
+    return std::nullopt;
+}
+
+struct AddRegOp {
+    uint8_t rd   = 0;
+    uint8_t rn   = 0;
+    uint8_t rm   = 0;
+    bool    uxtw = false;
+};
+
+// Matches unshifted `add xD, xN, xM` (0x8B000000) and `add xD, xN, wM, uxtw` (0x8B204000).
+[[nodiscard]] constexpr std::optional<AddRegOp> decAddXReg(uint32_t w) noexcept {
+    uint32_t const masked = w & 0xFFE0FC00u;
+    if (masked == 0x8B000000u || masked == 0x8B204000u) {
+        return AddRegOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<uint8_t>((w >> 16) & 0x1Fu),
+            masked == 0x8B204000u,
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr std::optional<uintptr_t> decBCond(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0xFF000010u) == 0x54000000u) {
+        int64_t const disp = anchors_detail::signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+        return static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr bool insnWritesRd(uint32_t w) noexcept {
+    uint32_t const top = w & 0xFC000000u;
+    if (top == 0x14000000u || top == 0x94000000u) return false; // B / BL
+    if ((w & 0xFF000010u) == 0x54000000u) return false;         // B.cond
+    if ((w & 0x7E000000u) == 0x34000000u) return false;         // CBZ/CBNZ
+    if ((w & 0x7E000000u) == 0x36000000u) return false;         // TBZ/TBNZ
+    if ((w & 0xBFC00000u) == 0xB9000000u) return false;         // STR W/X
+    if ((w & 0xBFC00000u) == 0x39000000u) return false;         // STRB/STRH
+    if ((w & 0x7FC00000u) == 0x29000000u) return false;         // STP W/X
+    if ((w & 0x3F80001Fu) == 0x3100001Fu) return false;         // CMP/CMN imm
+    if ((w & 0x7FE0001Fu) == 0x6B00001Fu) return false;         // CMP/CMN reg
+    return true;
+}
+
+struct WConstTracker {
+    uint32_t values[32]{};
+    uint32_t validMask = 0;
+
+    void set(uint8_t rd, uint32_t val) noexcept {
+        if (rd >= 31u) return;
+        values[rd] = val;
+        validMask |= (uint32_t{1} << rd);
+    }
+    void setMovkHi16(uint8_t rd, uint16_t imm16) noexcept {
+        if (rd >= 31u || (validMask & (uint32_t{1} << rd)) == 0) return;
+        values[rd] = (values[rd] & 0xFFFFu) | (static_cast<uint32_t>(imm16) << 16);
+    }
+    void clear(uint8_t rd) noexcept {
+        if (rd < 31u) validMask &= ~(uint32_t{1} << rd);
+    }
+    [[nodiscard]] std::optional<uint32_t> get(uint8_t reg) const noexcept {
+        if (reg >= 31u || (validMask & (uint32_t{1} << reg)) == 0) return std::nullopt;
+        return values[reg];
+    }
+    void step(uint32_t w) noexcept {
+        if (auto const mz = anchors_detail::decMovzW(w)) {
+            set(mz->rd, mz->imm16);
+            return;
+        }
+        if (auto const mk = decMovkWLsl16(w)) {
+            setMovkHi16(mk->rd, mk->imm16);
+            return;
+        }
+        if (auto const mv = anchors_detail::decMovWReg(w)) {
+            if (auto const v = get(mv->src)) set(mv->dst, *v);
+            else clear(mv->dst);
+            return;
+        }
+        if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+            validMask &= ~uint32_t{0x3FFFFu}; // BL / BLR clobbers caller-saved x0..x17
+            return;
+        }
+        if (auto const ldp = anchors_detail::decLdpXSigned(w)) {
+            clear(ldp->rt1);
+            clear(ldp->rt2);
+            return;
+        }
+        if (auto const ldp = anchors_detail::decLdpWSigned(w)) {
+            clear(ldp->rt1);
+            clear(ldp->rt2);
+            return;
+        }
+        if (insnWritesRd(w)) clear(static_cast<uint8_t>(w & 0x1Fu));
+    }
+};
+
+struct BaseRegTracker {
+    int64_t  offsets[32]{};
+    uint32_t validMask = 0;
+
+    void set(uint8_t rd, int64_t off) noexcept {
+        if (rd >= 31u) return;
+        offsets[rd] = off;
+        validMask |= (uint32_t{1} << rd);
+    }
+    void clear(uint8_t rd) noexcept {
+        if (rd < 31u) validMask &= ~(uint32_t{1} << rd);
+    }
+    [[nodiscard]] std::optional<int64_t> get(uint8_t reg) const noexcept {
+        if (reg >= 31u || (validMask & (uint32_t{1} << reg)) == 0) return std::nullopt;
+        return offsets[reg];
+    }
+};
+
+[[nodiscard]] bool readCodeWords(
+    uintptr_t                 startVa,
+    size_t                    maxInsns,
+    AndroidGameAnchors const& a,
+    std::vector<uint32_t>&    out
+) {
+    out.clear();
+    uintptr_t const clean = mc::stripTag(startVa);
+    if (!isCodePtrInImage(clean, a) || (clean & 3u) != 0u || maxInsns == 0) return false;
+    size_t availInsns = maxInsns;
+    if (a.textEnd > a.textStart) {
+        uintptr_t const textEnd = mc::stripTag(a.textEnd);
+        if (clean >= textEnd) return false;
+        availInsns = std::min(availInsns, static_cast<size_t>((textEnd - clean) / sizeof(uint32_t)));
+    }
+    if (availInsns == 0) return false;
+    out.resize(availInsns);
+    if (readProcessMemory(clean, availInsns * sizeof(uint32_t), out.data())) return true;
+    size_t const pageBytes = 0x1000u - static_cast<size_t>(clean & 0xFFFu);
+    size_t const pageInsns = std::min(availInsns, pageBytes / sizeof(uint32_t));
+    if (pageInsns > 0) {
+        out.resize(pageInsns);
+        if (readProcessMemory(clean, pageInsns * sizeof(uint32_t), out.data())) return true;
+    }
+    out.clear();
+    return false;
+}
+
+[[nodiscard]] uintptr_t followBranchVeneer(uintptr_t va, AndroidGameAnchors const& a) noexcept {
+    uintptr_t cur = mc::stripTag(va);
+    for (int hop = 0; hop < 2; ++hop) {
+        if (!isCodePtrInImage(cur, a) || (cur & 3u) != 0u) return 0;
+        uint32_t insn = 0;
+        if (!readProcessMemory(cur, sizeof(insn), &insn)) return 0;
+        auto const br = anchors_detail::decBBl(insn, cur);
+        if (br && !br->isBl && isCodePtrInImage(br->target, a)) {
+            cur = mc::stripTag(br->target);
+            continue;
+        }
+        return cur;
+    }
+    return cur;
+}
+
+[[nodiscard]] NoClipLayout extractLayerLayout(
+    std::vector<uint32_t> const& insns,
+    size_t                       startIdx,
+    uint8_t                      baseReg,
+    uint32_t                     abilityOff,
+    uint32_t                     compSize,
+    size_t                       maxSpan
+) {
+    struct TypeProbe {
+        int64_t  off = 0;
+        uint16_t imm = 0;
+    };
+    struct LayerScanState {
+        BaseRegTracker bases{};
+        WConstTracker  consts{};
+
+        [[nodiscard]] bool operator==(LayerScanState const& o) const noexcept {
+            if (bases.validMask != o.bases.validMask || consts.validMask != o.consts.validMask) return false;
+            for (uint8_t r = 0; r < 31u; ++r) {
+                uint32_t const bit = uint32_t{1} << r;
+                if ((bases.validMask & bit) != 0 && bases.offsets[r] != o.bases.offsets[r]) return false;
+                if ((consts.validMask & bit) != 0 && consts.values[r] != o.consts.values[r]) return false;
+            }
+            return true;
+        }
+    };
+    struct SeenState {
+        size_t         idx = 0;
+        LayerScanState state{};
+    };
+    struct TargetState {
+        size_t         idx     = 0;
+        LayerScanState state{};
+        bool           visited = false;
+    };
+
+    if (startIdx >= insns.size() || compSize == 0 || abilityOff >= compSize) return {};
+    size_t const endIdx   = std::min(insns.size(), startIdx + maxSpan);
+    size_t const maxSteps = std::min<size_t>(maxSpan * 3u, 384u);
+
+    LayerScanState           state;
+    state.bases.set(baseReg, 0);
+    std::vector<TypeProbe>   typeProbes;
+    std::vector<int64_t>     allLoads;
+    std::vector<TargetState> targets;
+    std::vector<SeenState>   seenStates;
+    seenStates.reserve(maxSteps);
+
+    auto const alreadySeen = [&](size_t tgtIdx, LayerScanState const& st) noexcept -> bool {
+        for (auto const& s : seenStates) {
+            if (s.idx == tgtIdx && s.state == st) return true;
+        }
+        return false;
+    };
+    auto const recordTarget = [&](size_t tgtIdx, LayerScanState const& st) {
+        if (tgtIdx <= startIdx || tgtIdx >= endIdx || alreadySeen(tgtIdx, st)) return;
+        for (auto const& t : targets) {
+            if (t.idx == tgtIdx && t.state == st) return;
+        }
+        if (targets.size() < 32u) targets.push_back(TargetState{tgtIdx, st, false});
+    };
+    auto const nextUnvisitedTarget = [&](size_t& outIdx, LayerScanState& outState) -> bool {
+        size_t best = targets.size();
+        for (size_t t = 0; t < targets.size(); ++t) {
+            if (targets[t].visited) continue;
+            if (alreadySeen(targets[t].idx, targets[t].state)) {
+                targets[t].visited = true;
+                continue;
+            }
+            if (best == targets.size() || targets[t].idx < targets[best].idx) best = t;
+        }
+        if (best == targets.size()) return false;
+        targets[best].visited = true;
+        outIdx                = targets[best].idx;
+        outState              = targets[best].state;
+        return true;
+    };
+    auto const addUniqueLoad = [&](int64_t off) {
+        if (off < 0 || static_cast<uint64_t>(off) >= compSize) return;
+        if (std::find(allLoads.begin(), allLoads.end(), off) == allLoads.end()) allLoads.push_back(off);
+    };
+    auto const addUniqueProbe = [&](int64_t off, uint16_t imm) {
+        if (off < 0 || static_cast<uint64_t>(off) >= compSize) return;
+        for (auto const& p : typeProbes) {
+            if (p.off == off && p.imm == imm) return;
+        }
+        typeProbes.push_back(TypeProbe{off, imm});
+    };
+
+    size_t idx = startIdx;
+    for (size_t steps = 0; steps < maxSteps && idx < endIdx; ++steps) {
+        if (alreadySeen(idx, state)) {
+            if (!nextUnvisitedTarget(idx, state)) break;
+            continue;
+        }
+        seenStates.push_back(SeenState{idx, state});
+        uint32_t const w        = insns[idx];
+        uintptr_t const pc      = static_cast<uintptr_t>(idx) * sizeof(uint32_t);
+
+        if (auto const br = anchors_detail::decBBl(w, pc)) {
+            if (br->isBl) {
+                if (!nextUnvisitedTarget(idx, state)) break;
+                continue;
+            }
+            size_t const tgtIdx = static_cast<size_t>(br->target / sizeof(uint32_t));
+            if (tgtIdx > idx && tgtIdx < endIdx) recordTarget(tgtIdx, state);
+            if (!nextUnvisitedTarget(idx, state)) break;
+            continue;
+        }
+        if (auto const rb = anchors_detail::decBrBlr(w); rb || w == anchors_detail::kInsnRet) {
+            if (!nextUnvisitedTarget(idx, state)) break;
+            continue;
+        }
+        if (auto const bc = decBCond(w, pc)) {
+            size_t const tgtIdx = static_cast<size_t>(*bc / sizeof(uint32_t));
+            if (tgtIdx > idx && tgtIdx < endIdx) recordTarget(tgtIdx, state);
+            ++idx;
+            continue;
+        }
+        if (auto const mv = anchors_detail::decMovXReg(w)) {
+            if (auto const off = state.bases.get(mv->src)) state.bases.set(mv->dst, *off);
+            else state.bases.clear(mv->dst);
+            if (auto const c = state.consts.get(mv->src)) state.consts.set(mv->dst, *c);
+            else state.consts.clear(mv->dst);
+            ++idx;
+            continue;
+        }
+        if (auto const ad = anchors_detail::decAddXUimm(w)) {
+            if (auto const off = state.bases.get(ad->rn)) state.bases.set(ad->rd, *off + ad->imm);
+            else state.bases.clear(ad->rd);
+            state.consts.clear(ad->rd);
+            ++idx;
+            continue;
+        }
+        if (auto const ar = decAddXReg(w)) {
+            if (auto const off = state.bases.get(ar->rn); off && state.consts.get(ar->rm)) {
+                state.bases.set(ar->rd, *off + static_cast<int64_t>(*state.consts.get(ar->rm)));
+            } else if (!ar->uxtw) {
+                if (auto const off2 = state.bases.get(ar->rm); off2 && state.consts.get(ar->rn)) {
+                    state.bases.set(ar->rd, *off2 + static_cast<int64_t>(*state.consts.get(ar->rn)));
+                } else {
+                    state.bases.clear(ar->rd);
+                }
+            } else {
+                state.bases.clear(ar->rd);
+            }
+            state.consts.clear(ar->rd);
+            ++idx;
+            continue;
+        }
+        if (auto const ld = anchors_detail::decLdrbUimm(w)) {
+            if (auto const baseOff = state.bases.get(ld->rn)) {
+                int64_t const totalOff = *baseOff + ld->off;
+                addUniqueLoad(totalOff);
+                size_t const lookEnd = std::min(endIdx, idx + 5u);
+                for (size_t k = idx + 1u; k < lookEnd; ++k) {
+                    uint32_t const nw = insns[k];
+                    if (nw == anchors_detail::kInsnRet || anchors_detail::decBrBlr(nw)) break;
+                    if (auto const nbr = anchors_detail::decBBl(nw, static_cast<uintptr_t>(k) * 4u);
+                        nbr && nbr->isBl) {
+                        break;
+                    }
+                    if (auto const cmp = decCmpWAnyImm(nw); cmp && cmp->first == ld->rt) {
+                        addUniqueProbe(totalOff, cmp->second);
+                        break;
+                    }
+                    if (insnWritesRd(nw) && (nw & 0x1Fu) == ld->rt) break;
+                }
+            }
+            state.bases.clear(ld->rt);
+            state.consts.clear(ld->rt);
+            ++idx;
+            continue;
+        }
+        state.consts.step(w);
+        if (auto const ldp = anchors_detail::decLdpXSigned(w)) {
+            state.bases.clear(ldp->rt1);
+            state.bases.clear(ldp->rt2);
+        } else if (auto const ldp = anchors_detail::decLdpWSigned(w)) {
+            state.bases.clear(ldp->rt1);
+            state.bases.clear(ldp->rt2);
+        } else if (insnWritesRd(w)) {
+            state.bases.clear(static_cast<uint8_t>(w & 0x1Fu));
+        }
+        if (state.bases.validMask == 0) {
+            if (!nextUnvisitedTarget(idx, state)) break;
+            continue;
+        }
+        ++idx;
+    }
+
+    // Group layer type checks by unsetType immediate and require a unique group of exactly 6 layers.
+    std::vector<uint16_t> imms;
+    for (auto const& p : typeProbes) {
+        if (std::find(imms.begin(), imms.end(), p.imm) == imms.end()) imms.push_back(p.imm);
+    }
+    NoClipLayout result{};
+    for (uint16_t const imm : imms) {
+        std::vector<int64_t> offs;
+        for (auto const& p : typeProbes) {
+            if (p.imm == imm) offs.push_back(p.off);
+        }
+        if (offs.size() != kExpectedNoClipLayers) continue;
+        std::sort(offs.begin(), offs.end());
+        int64_t const stride = offs[1] - offs[0];
+        if (stride <= 0 || stride > 0x400) continue;
+        bool arithmetic = true;
+        for (size_t i = 2; i < offs.size(); ++i) {
+            if (offs[i] - offs[i - 1] != stride) {
+                arithmetic = false;
+                break;
+            }
+        }
+        if (!arithmetic) continue;
+
+        int64_t foundBoolRel = -1;
+        bool    ambiguous    = false;
+        for (int64_t cand = 1; cand < stride; ++cand) {
+            bool allPresent = true;
+            for (int64_t const baseOff : offs) {
+                if (std::find(allLoads.begin(), allLoads.end(), baseOff + cand) == allLoads.end()) {
+                    allPresent = false;
+                    break;
+                }
+            }
+            if (allPresent) {
+                if (foundBoolRel >= 0) {
+                    ambiguous = true;
+                    break;
+                }
+                foundBoolRel = cand;
+            }
+        }
+        if (ambiguous || foundBoolRel < 0) continue;
+
+        uint64_t const layerBase   = static_cast<uint64_t>(offs.front());
+        uint64_t const layerStride = static_cast<uint64_t>(stride);
+        uint64_t const boolOff     = static_cast<uint64_t>(foundBoolRel);
+        uint64_t const maxLayer    = uint64_t{kExpectedNoClipLayers - 1u};
+        if (uint64_t{abilityOff} + layerBase + maxLayer * layerStride + boolOff >= compSize) continue;
+        if (result.valid) return {}; // ambiguous across multiple unset immediates
+
+        result = NoClipLayout{
+            .valid       = true,
+            .compSize    = compSize,
+            .layerBase   = static_cast<uint32_t>(layerBase),
+            .layerStride = static_cast<uint32_t>(layerStride),
+            .layerCount  = kExpectedNoClipLayers,
+            .abilityOff  = abilityOff,
+            .typeOff     = 0u,
+            .boolOff     = static_cast<uint32_t>(boolOff),
+            .unsetType   = imm,
+        };
+    }
+    return result;
+}
+
+[[nodiscard]] uint32_t decodeAbilitiesCompSize(uintptr_t tryGetVa, AndroidGameAnchors const& a) {
+    std::vector<uint32_t> insns;
+    if (!readCodeWords(tryGetVa, 128u, a, insns)) return 0;
+    WConstTracker wRegs;
+    bool          sawHash  = false;
+    uint32_t      compSize = 0;
+    for (uint32_t const w : insns) {
+        if (w == anchors_detail::kInsnRet) break;
+        if (auto const m = decUmaddlOrMaddX(w)) {
+            auto const checkReg = [&](uint8_t reg) {
+                auto const val = wRegs.get(reg);
+                if (!val || *val < 0x100u || *val > kMaxAbilitiesCompSize || (*val % 8u) != 0u) return true;
+                if (compSize != 0 && compSize != *val) return false;
+                compSize = *val;
+                return true;
+            };
+            if (!checkReg(m->rn) || !checkReg(m->rm)) return 0;
+        }
+        wRegs.step(w);
+        if (auto const mz = anchors_detail::decMovzW(w)) {
+            if (wRegs.get(mz->rd) == kAbilitiesComponentHash) sawHash = true;
+        } else if (auto const mk = decMovkWLsl16(w)) {
+            if (wRegs.get(mk->rd) == kAbilitiesComponentHash) sawHash = true;
+        }
+    }
+    return (sawHash && compSize != 0) ? compSize : 0;
+}
+
+[[nodiscard]] NoClipLayout decodeLayeredAbilitiesGetBool(
+    uintptr_t                 getBoolVa,
+    uint32_t                  abilityIdx,
+    uint32_t                  compSize,
+    AndroidGameAnchors const& a
+) {
+    std::vector<uint32_t> insns;
+    if (!readCodeWords(getBoolVa, 128u, a, insns)) return {};
+
+    WConstTracker wRegs;
+    uint32_t      x0Mask         = uint32_t{1} << 0;
+    uint32_t      w1Mask         = uint32_t{1} << 1;
+    bool          sawBoundsCheck = false;
+
+    for (size_t i = 0; i < insns.size(); ++i) {
+        uint32_t const w = insns[i];
+        if (auto const cmp = decCmpWAnyImm(w)) {
+            if ((w1Mask & (uint32_t{1} << cmp->first)) != 0 && cmp->second > abilityIdx && cmp->second <= 64u) {
+                sawBoundsCheck = true;
+            }
+        } else if (auto const m = decUmaddlOrMaddX(w); m && sawBoundsCheck) {
+            if (m->ra < 31u && (x0Mask & (uint32_t{1} << m->ra)) != 0) {
+                uint32_t elemSize = 0;
+                if ((w1Mask & (uint32_t{1} << m->rn)) != 0) {
+                    if (auto const v = wRegs.get(m->rm)) elemSize = *v;
+                } else if ((w1Mask & (uint32_t{1} << m->rm)) != 0) {
+                    if (auto const v = wRegs.get(m->rn)) elemSize = *v;
+                }
+                if (elemSize >= 4u && elemSize <= 64u
+                    && static_cast<uint64_t>(abilityIdx) * elemSize < compSize) {
+                    uint32_t const abilityOff = abilityIdx * elemSize;
+                    auto const     layout     = extractLayerLayout(insns, i + 1u, m->rd, abilityOff, compSize, 120u);
+                    if (layout.valid) return layout;
+                }
+            }
+        }
+
+        if (auto const mv = anchors_detail::decMovXReg(w)) {
+            if (mv->dst < 31u) {
+                uint32_t const bit = uint32_t{1} << mv->dst;
+                if (mv->src < 31u && (x0Mask & (uint32_t{1} << mv->src)) != 0) x0Mask |= bit;
+                else x0Mask &= ~bit;
+                if (mv->src < 31u && (w1Mask & (uint32_t{1} << mv->src)) != 0) w1Mask |= bit;
+                else w1Mask &= ~bit;
+            }
+        } else if (auto const mv = anchors_detail::decMovWReg(w)) {
+            if (mv->dst < 31u) {
+                uint32_t const bit = uint32_t{1} << mv->dst;
+                x0Mask &= ~bit;
+                if (mv->src < 31u && (w1Mask & (uint32_t{1} << mv->src)) != 0) w1Mask |= bit;
+                else w1Mask &= ~bit;
+            }
+        } else if ((w & 0xFFFFFC00u) == 0xD3407C00u || (w & 0xFFFFFC00u) == 0x93407C00u
+                   || (w & 0xFFFFFC00u) == 0x12001C00u || (w & 0xFFFFFC00u) == 0x92401C00u) {
+            // Preserve tracked abilityIdx through ubfx/sbfx 32-bit or `and wD/xD, wN/xN, #0xff`.
+            uint8_t const rd  = static_cast<uint8_t>(w & 0x1Fu);
+            uint8_t const rn  = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+            if (rd < 31u) {
+                uint32_t const bit = uint32_t{1} << rd;
+                x0Mask &= ~bit;
+                if (rn < 31u && (w1Mask & (uint32_t{1} << rn)) != 0) w1Mask |= bit;
+                else w1Mask &= ~bit;
+            }
+        } else if (insnWritesRd(w)) {
+            uint8_t const rd = static_cast<uint8_t>(w & 0x1Fu);
+            if (rd < 31u) {
+                uint32_t const bit = uint32_t{1} << rd;
+                x0Mask &= ~bit;
+                w1Mask &= ~bit;
+            }
+        }
+        wRegs.step(w);
+    }
+    return {};
+}
+
+[[nodiscard]] NoClipLayout decodeNoClipLayout(uintptr_t overlayVa, AndroidGameAnchors const& a) {
+    std::vector<uint32_t> insns;
+    if (!readCodeWords(overlayVa, 1536u, a, insns)) return {};
+    uintptr_t const base = mc::stripTag(overlayVa);
+
+    // 1) 1.26.45.1-1.26.66.1 outlined form:
+    //    bl tryGetComponent<AbilitiesComponent>; [cbz x0, ...]; mov w1, #NoClip; bl LayeredAbilities::getBool
+    for (size_t i = 0; i < insns.size(); ++i) {
+        auto const call = anchors_detail::decBBl(insns[i], base + i * sizeof(uint32_t));
+        if (!call || !call->isBl) continue;
+        uintptr_t const tryGetVa = followBranchVeneer(call->target, a);
+        uint32_t const  compSize = tryGetVa ? decodeAbilitiesCompSize(tryGetVa, a) : 0u;
+        if (!compSize) continue;
+
+        size_t const               winEnd = std::min(insns.size(), i + 8u);
+        std::optional<uint32_t>    abilityIdx;
+        for (size_t j = i + 1u; j < winEnd; ++j) {
+            uint32_t const w = insns[j];
+            if (auto const mz = anchors_detail::decMovzW(w); mz && mz->rd == 1u) {
+                abilityIdx = mz->imm16;
+                continue;
+            }
+            if (auto const rb = anchors_detail::decBrBlr(w); rb && rb->isBlr) break;
+            auto const call2 = anchors_detail::decBBl(w, base + j * sizeof(uint32_t));
+            if (!call2 || !call2->isBl) continue;
+            if (!abilityIdx) break;
+            uintptr_t const getBoolVa = followBranchVeneer(call2->target, a);
+            if (!getBoolVa) break;
+            auto const layout = decodeLayeredAbilitiesGetBool(getBoolVa, *abilityIdx, compSize, a);
+            if (layout.valid) return layout;
+            break;
+        }
+    }
+
+    // 2) 1.26.10.4-1.26.30.5 inlined form:
+    //    0x68b75d48 -> umaddl xC, wI, #0x5b8, xG -> add xB, xC, #abilityOff -> 6x ldrb/cmp/ldrb
+    WConstTracker wRegs;
+    for (size_t i = 0; i < insns.size(); ++i) {
+        uint32_t const w = insns[i];
+        wRegs.step(w);
+        bool matchedHash = false;
+        if (auto const mz = anchors_detail::decMovzW(w)) {
+            matchedHash = (wRegs.get(mz->rd) == kAbilitiesComponentHash);
+        } else if (auto const mk = decMovkWLsl16(w)) {
+            matchedHash = (wRegs.get(mk->rd) == kAbilitiesComponentHash);
+        }
+        if (!matchedHash) continue;
+
+        WConstTracker innerRegs = wRegs;
+        size_t const  maddEnd   = std::min(insns.size(), i + 96u);
+        for (size_t j = i + 1u; j < maddEnd; ++j) {
+            uint32_t const jw = insns[j];
+            if (auto const m = decUmaddlOrMaddX(jw)) {
+                uint32_t compSize = 0;
+                if (auto const v = innerRegs.get(m->rn); v && *v >= 0x100u && *v <= kMaxAbilitiesCompSize && (*v % 8u) == 0u) {
+                    compSize = *v;
+                } else if (auto const v2 = innerRegs.get(m->rm);
+                           v2 && *v2 >= 0x100u && *v2 <= kMaxAbilitiesCompSize && (*v2 % 8u) == 0u) {
+                    compSize = *v2;
+                }
+                if (compSize != 0) {
+                    BaseRegTracker compBases;
+                    compBases.set(m->rd, 0);
+                    size_t const addEnd = std::min(insns.size(), j + 32u);
+                    for (size_t k = j + 1u; k < addEnd; ++k) {
+                        uint32_t const kw = insns[k];
+                        if (auto const ad = anchors_detail::decAddXUimm(kw)) {
+                            if (auto const cOff = compBases.get(ad->rn)) {
+                                int64_t const abilityOff = *cOff + ad->imm;
+                                if (abilityOff > 0 && static_cast<uint64_t>(abilityOff) < compSize) {
+                                    auto const layout = extractLayerLayout(
+                                        insns,
+                                        k + 1u,
+                                        ad->rd,
+                                        static_cast<uint32_t>(abilityOff),
+                                        compSize,
+                                        128u
+                                    );
+                                    if (layout.valid) return layout;
+                                }
+                                compBases.set(ad->rd, abilityOff);
+                                continue;
+                            }
+                            compBases.clear(ad->rd);
+                            continue;
+                        }
+                        if (auto const mv = anchors_detail::decMovXReg(kw)) {
+                            if (auto const cOff = compBases.get(mv->src)) compBases.set(mv->dst, *cOff);
+                            else compBases.clear(mv->dst);
+                            continue;
+                        }
+                        if (auto const br = anchors_detail::decBBl(kw, base + k * sizeof(uint32_t)); br && br->isBl) break;
+                        if (auto const rb = anchors_detail::decBrBlr(kw); rb && rb->isBlr) break;
+                        if (auto const ldp = anchors_detail::decLdpXSigned(kw)) {
+                            compBases.clear(ldp->rt1);
+                            compBases.clear(ldp->rt2);
+                        } else if (auto const ldp = anchors_detail::decLdpWSigned(kw)) {
+                            compBases.clear(ldp->rt1);
+                            compBases.clear(ldp->rt2);
+                        } else if (insnWritesRd(kw)) {
+                            compBases.clear(static_cast<uint8_t>(kw & 0x1Fu));
+                        }
+                    }
+                }
+            }
+            innerRegs.step(jw);
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] NoClipLayout getOrResolveNoClipLayout(uintptr_t overlayVa, AndroidGameAnchors const& a) {
+    struct Cache {
+        std::mutex   mutex;
+        uintptr_t    overlayVa = 0;
+        NoClipLayout layout{};
+    };
+    static Cache& cache = *new Cache;
+
+    uintptr_t const cleanVa = mc::stripTag(overlayVa);
+    if (!cleanVa) return {};
+
+    std::lock_guard lock(cache.mutex);
+    if (cache.overlayVa == cleanVa) return cache.layout;
+
+    NoClipLayout const layout = decodeNoClipLayout(cleanVa, a);
+    cache.overlayVa           = cleanVa;
+    cache.layout              = layout;
+    if (layout.valid) {
+        playback::log::debug(
+            game::activeContext(),
+            "AndroidGameRuntime: NoClip layout validated (compSize=0x{:x}, layerBase=0x{:x}, stride=0x{:x}, layers={}, abilityOff=0x{:x}, boolOff=0x{:x}, unset={})",
+            layout.compSize,
+            layout.layerBase,
+            layout.layerStride,
+            layout.layerCount,
+            layout.abilityOff,
+            layout.boolOff,
+            layout.unsetType
+        );
+    } else {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: failed to validate NoClip layout from ItemInHandRenderer::overlayRender; suffocation suppression disabled"
+        );
+    }
+    return layout;
+}
+
+[[nodiscard]] uintptr_t probeAbilitiesComponent(void* actor, uint32_t compSize, uint8_t* outBytes) noexcept {
+    if (!isSanePtr(actor) || compSize == 0 || compSize > kMaxAbilitiesCompSize) return 0;
+    uint8_t   dummy{};
+    void*     dst      = outBytes ? static_cast<void*>(outBytes) : static_cast<void*>(&dummy);
+    size_t    readSize = outBytes ? static_cast<size_t>(compSize) : size_t{1};
+    uintptr_t captured = 0;
+    auto const reader  = [&](uintptr_t address, size_t size, void* out) noexcept {
+        if (!readProcessMemory(address, size, out)) return false;
+        if (out == dst && size == readSize) captured = mc::stripTag(address);
+        return true;
+    };
+    auto const probe = probeEntityComponentBytes(
+        reader, mc::stripTag(actor), kAbilitiesComponentHash, compSize, 0, dst, readSize
+    );
+    return (probe.stage == ProbeStage::ok && isSaneAddr(captured)) ? captured : 0;
+}
+
+struct ScopedObserverNoClip {
+    struct SavedByte {
+        uint8_t layerIdx = 0;
+        uint8_t value    = 0;
+    };
+
+    void*                    localActor = nullptr;
+    NoClipLayout             layout{};
+    std::array<SavedByte, 8> saved{};
+    size_t                   savedCount = 0;
+
+    ScopedObserverNoClip(void* local, AndroidGameAnchors const& a) : localActor(local) {
+        if (!gOverlayActors.subject || !isSanePtr(local)) return;
+        layout = getOrResolveNoClipLayout(a.itemInHandRendererOverlayRenderVa, a);
+        if (!layout.valid || layout.compSize == 0 || layout.compSize > kMaxAbilitiesCompSize
+            || layout.layerCount == 0 || layout.layerCount > saved.size()) {
+            return;
+        }
+        uint64_t const maxLayer = uint64_t{layout.layerCount - 1u};
+        if (uint64_t{layout.abilityOff} + layout.layerBase + maxLayer * layout.layerStride + layout.typeOff
+                >= layout.compSize
+            || uint64_t{layout.abilityOff} + layout.layerBase + maxLayer * layout.layerStride + layout.boolOff
+                   >= layout.compSize) {
+            return;
+        }
+
+        std::array<uint8_t, kMaxAbilitiesCompSize> bytes{};
+        uintptr_t const compAddr = probeAbilitiesComponent(local, layout.compSize, bytes.data());
+        if (!compAddr) return;
+
+        for (uint32_t i = 0; i < layout.layerCount; ++i) {
+            size_t const base = static_cast<size_t>(layout.abilityOff) + layout.layerBase
+                              + static_cast<size_t>(i) * layout.layerStride;
+            uint8_t const typeByte = bytes[base + layout.typeOff];
+            uint8_t const boolByte = bytes[base + layout.boolOff];
+            if (typeByte != layout.unsetType && boolByte != 0u) {
+                saved[savedCount++] = SavedByte{static_cast<uint8_t>(i), boolByte};
+                writeField<uint8_t>(reinterpret_cast<void*>(compAddr), static_cast<int32_t>(base + layout.boolOff), 0u);
+            }
+        }
+    }
+
+    ~ScopedObserverNoClip() noexcept {
+        if (!savedCount || !isSanePtr(localActor)) return;
+        uintptr_t const compAddr = probeAbilitiesComponent(localActor, layout.compSize, nullptr);
+        if (!compAddr) return;
+        for (size_t i = 0; i < savedCount; ++i) {
+            size_t const off = static_cast<size_t>(layout.abilityOff) + layout.layerBase
+                             + static_cast<size_t>(saved[i].layerIdx) * layout.layerStride + layout.boolOff;
+            writeField<uint8_t>(reinterpret_cast<void*>(compAddr), static_cast<int32_t>(off), saved[i].value);
+        }
+    }
+
+    ScopedObserverNoClip(ScopedObserverNoClip const&)            = delete;
+    ScopedObserverNoClip& operator=(ScopedObserverNoClip const&) = delete;
 };
 } // namespace
 
@@ -1343,7 +2158,8 @@ bool AndroidGameRuntime::HookOwner::actorIsOnFireDetour(void* actor) {
                         && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local)
                         && mc::stripTag(gOverlayActors.subject) != mc::stripTag(actor);
     if (following) {
-        return core::replay::shouldRenderFireOverlay(true, orig(gOverlayActors.subject));
+        bool const onFire = orig(gOverlayActors.subject) || hasActorFlagOnFire(gOverlayActors.subject);
+        return core::replay::shouldRenderFireOverlay(true, onFire);
     }
     return orig(actor);
 }
@@ -1367,6 +2183,7 @@ void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
     float const portal = sample ? gPortalWarp.advancePortal(sample->tick, sample->nauseaPresent, sample->insidePortal) : 0.f;
     ScopedOverlayActors scope(actor, subject);
     ScopedPortalTimes times(actor, rt.mDetourAnchors, portal);
+    ScopedObserverNoClip noClip(actor, rt.mDetourAnchors);
     orig(self, screenCtx, arg2, actor, arg4, alpha);
 }
 
@@ -1919,7 +2736,8 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->actorIsOnFireHooked,
             "Actor::isOnFire"
         );
-    if (viewAnchors.itemInHandRendererOverlayRenderVa)
+    if (viewAnchors.itemInHandRendererOverlayRenderVa) {
+        (void)getOrResolveNoClipLayout(viewAnchors.itemInHandRendererOverlayRenderVa, viewAnchors);
         installDetour(
             viewAnchors.itemInHandRendererOverlayRenderVa,
             viewAnchors,
@@ -1929,6 +2747,7 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->itemInHandRendererOverlayHooked,
             "ItemInHandRenderer::overlayRender"
         );
+    }
     if (viewAnchors.togglePerspectiveVa)
         installDetour(
             viewAnchors.togglePerspectiveVa,

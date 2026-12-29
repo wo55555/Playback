@@ -8,6 +8,7 @@
 
 namespace playback::core::protocol {
 
+inline constexpr std::uint32_t kActorFlagOnFire              = 0;
 inline constexpr std::uint32_t kActorFlagSneaking            = 1;
 inline constexpr std::uint32_t kActorFlagSprinting           = 3;
 inline constexpr std::uint32_t kActorFlagCanShowNametag    = 14;

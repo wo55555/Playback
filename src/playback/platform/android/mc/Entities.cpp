@@ -821,7 +821,7 @@ AndroidGameRuntime::ScopedEntityRenderPose::ScopedEntityRenderPose(
     core::replay::SwingPinKeySet visitedSwingKeys;
     auto visit = [&](void* actor, uintptr_t addr, ActorTransform const& t) {
         if (!t.alive || addr == mc::stripTag(localPlayer) || t.vtable == mc::stripTag(a.vtableLocalPlayer)) return true;
-        bool const skipPose = mc::isActorRiding(actor, a) || mc::isActorSleeping(actor, a);
+        bool const skipPose = mc::isActorRiding(actor, a);
         if (skipPose && !paused) return true;
         int64_t uid{};
         bool    hasUid = false;
@@ -956,9 +956,7 @@ bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityM
     auto const prevSnap = motion.snapshot();
     auto const previous = prevSnap.pos;
     if (!validMotion(Vec3Data{pos.x - previous.x, pos.y - previous.y, pos.z - previous.z})) return false;
-    bool const riding   = mc::isActorRiding(actor, a);
-    bool const sleeping = mc::isActorSleeping(actor, a);
-    bool const skipPos  = riding || sleeping;
+    bool const skipPos = mc::isActorRiding(actor, a);
     if (!skipPos) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
         if (isCodePtrInImage(a.actorSetPosVa, a)) {

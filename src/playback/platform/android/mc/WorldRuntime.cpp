@@ -167,6 +167,20 @@ bool AndroidGameRuntime::canLaunchReplayWorld() const noexcept {
         && isSanePtr(mScreenModel.load(std::memory_order_acquire));
 }
 
+bool AndroidGameRuntime::isAnyServerActive() const noexcept {
+    if (isOnGameThread()) {
+        void* const ci = mClientInstance.load(std::memory_order_acquire);
+        if (isSanePtr(ci)) {
+            AndroidGameAnchors const& a  = mDetourAnchors;
+            void* const               mg = getMinecraftGamePtr(ci, a);
+            if (isSanePtr(mg)) {
+                return detail::isAnyServerActive(mg, a);
+            }
+        }
+    }
+    return mInServer.load(std::memory_order_acquire);
+}
+
 bool AndroidGameRuntime::isLeaveGameDone() const noexcept { return mIsLeaveGameDone.load(std::memory_order_acquire); }
 
 std::filesystem::path AndroidGameRuntime::worldsRootPath() const {
@@ -319,7 +333,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         void* mg          = getMinecraftGamePtr(ci, a);
         bool  inServerNow = mInServer.load(std::memory_order_acquire);
         if (isSanePtr(mg)) {
-            inServerNow = isAnyServerActive(mg, a);
+            inServerNow = detail::isAnyServerActive(mg, a);
         }
         if (inGameNow || inServerNow) {
             finish(false, "Cannot launch while in world/server");
@@ -475,7 +489,7 @@ void AndroidGameRuntime::deleteWorldAsync(
         if (!isSanePtr(ci)) return;
         {
             void* mg = getMinecraftGamePtr(ci, a);
-            if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
+            if (isSanePtr(mg) && detail::isAnyServerActive(mg, a)) {
                 {
                     game::system::log(
                         game::activeContext(),
