@@ -376,6 +376,7 @@ struct ImGuiRenderer::Impl {
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
     bool                                 recordDialogActive{};
     bool                                 wasPauseScreenOpen{};
+    bool                                 wasNativeMenuOpen{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -1721,8 +1722,15 @@ bool ImGuiRenderer::renderInternal(
         auto const session = game::client::sessionState(game::activeContext());
         bool const pauseScreenOpen =
             state.editorVisible && session.inWorld && session.screenName == "pause_screen";
-        nativeMenuOpen = session.inWorld && !state.browser.visible && !recordDialogVisible && session.screenOpen
-                      && !session.screenName.empty() && session.screenName != "hud_screen";
+        nativeMenuOpen = core::ui::evaluateNativeMenuOpen({
+            .inWorld             = session.inWorld,
+            .browserVisible      = state.browser.visible,
+            .recordDialogVisible = recordDialogVisible,
+            .screenOpen          = session.screenOpen,
+            .screenName          = session.screenName,
+            .scheduledPopCount   = session.scheduledPopCount,
+            .prevNativeMenuOpen  = p.wasNativeMenuOpen,
+        });
         nonSpectatorMode = state.editorVisible && playback::core::replay::isNonSpectatorSession(session);
         if (pauseScreenOpen && !p.wasPauseScreenOpen && !exportActive && !state.paused && p.editorContext) {
             EditorAction pauseAction{};
@@ -1731,8 +1739,10 @@ bool ImGuiRenderer::renderInternal(
             p.editorContext->submit(std::move(pauseAction));
         }
         p.wasPauseScreenOpen = pauseScreenOpen;
+        p.wasNativeMenuOpen  = nativeMenuOpen;
     } else if (allowUi) {
         p.wasPauseScreenOpen = false;
+        p.wasNativeMenuOpen  = false;
     }
     core::ui::OverlayFrameInputs frameInputs{};
     frameInputs.allowUi             = allowUi && p.editorContext;

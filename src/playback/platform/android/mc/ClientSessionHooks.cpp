@@ -33,6 +33,14 @@
 
 namespace playback::platform::android {
 
+void refreshHudOverlayScreenSuppression(
+    bool             inWorld,
+    std::string_view topScreen,
+    bool             screenOpen,
+    int32_t          scheduledPopCount,
+    uint64_t         sessionId
+);
+
 using namespace detail;
 
 bool detail::hudTouchControlsVisibleDetour(void* self) {
@@ -86,6 +94,18 @@ struct ActiveSceneStackSample {
         if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
     }
     return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
+}
+
+[[nodiscard]] int32_t readStackScheduledPopCount(AndroidGameAnchors const& a, void* stack) noexcept {
+    if (!isSanePtr(stack)) {
+        return -1;
+    }
+    uintptr_t const fn =
+        resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
+    if (!fn) {
+        return -1;
+    }
+    return static_cast<int32_t>(reinterpret_cast<uint32_t (*)(void*)>(fn)(stack));
 }
 
 [[nodiscard]] ActiveSceneStackSample readActiveSceneStack(
@@ -211,7 +231,8 @@ bool AndroidGameRuntime::isOnGameThread() const noexcept {
 }
 
 bool AndroidGameRuntime::hasScreenPreviewHooks() const noexcept {
-    return !mStopping.load() && mUpdateHooked.load() && mCiSceneStackOff >= 0 && mDetourAnchors.hasScreenPreviewHooks();
+    return !mStopping.load() && mUpdateHooked.load() && (mCiSceneStackOff >= 0 || mgMainSceneStackOff() >= 0)
+        && mDetourAnchors.hasScreenPreviewHooks();
 }
 
 bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
@@ -464,13 +485,22 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
         return nullptr;
     }
 
-    std::string& name  = sample.topScreenName;
-    uint8_t      flags = 0;
+    std::string&  name      = sample.topScreenName;
+    uint8_t const prevFlags = mTopScreenFlags.load(std::memory_order_acquire);
+    uint8_t       flags     = 0;
     if (!name.empty()) {
         flags |= kTopScreenFlagNonEmpty;
         if (name == "pause_screen") flags |= kTopScreenFlagPause;
-        if (name != "hud_screen") flags |= kTopScreenFlagNonHud;
+        if (name != "hud_screen" && name != "start_screen") flags |= kTopScreenFlagNonHud;
         if (core::replay::isReplayPoppableScreen(name)) flags |= kTopScreenFlagReplayPoppable;
+    } else {
+        bool holdNonHud = (prevFlags & kTopScreenFlagNonHud) != 0;
+        if (!holdNonHud && isOnGameThread()) {
+            holdNonHud = readStackScheduledPopCount(mDetourAnchors, sample.stack) > 0;
+        }
+        if (holdNonHud) {
+            flags |= kTopScreenFlagNonHud;
+        }
     }
 
     std::lock_guard lock(mScreenMutex);
@@ -492,12 +522,7 @@ int32_t detail::readScheduledPopCount(AndroidGameRuntime const& rt, void* ci) {
     if (!sample.stack) {
         return -1;
     }
-    uintptr_t const fn =
-        resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
-    if (!fn) {
-        return -1;
-    }
-    return static_cast<int32_t>(reinterpret_cast<uint32_t (*)(void*)>(fn)(sample.stack));
+    return readStackScheduledPopCount(a, sample.stack);
 }
 
 // Client and server ticks
@@ -747,8 +772,35 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
 
     // Menu transitions must reach overlay input routing on the next in-world update.
-    if (inGame || mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
-        pollTopScreenName(ci);
+    // Also poll every frame while leaving a world or sitting on a non-start screen outside world.
+    bool shouldPollScreen = inGame || mReplayIsolationActive.load(std::memory_order_acquire)
+                         || !mIsLeaveGameDone.load(std::memory_order_acquire) || (tick % 15u) == 1u;
+    if (!shouldPollScreen) {
+        std::lock_guard lock(mScreenMutex);
+        shouldPollScreen = !mTopScreen.empty() && mTopScreen != "start_screen";
+    }
+    if (shouldPollScreen) {
+        std::string prevTopScreen;
+        uint8_t     prevTopFlags = 0;
+        {
+            std::lock_guard lock(mScreenMutex);
+            prevTopScreen = mTopScreen;
+            prevTopFlags  = mTopScreenFlags.load(std::memory_order_relaxed);
+        }
+        if (void* const stack = pollTopScreenName(ci)) {
+            std::string curTopScreen;
+            uint8_t     curTopFlags = 0;
+            {
+                std::lock_guard lock(mScreenMutex);
+                curTopScreen = mTopScreen;
+                curTopFlags  = mTopScreenFlags.load(std::memory_order_relaxed);
+            }
+            if (curTopScreen != prevTopScreen || curTopFlags != prevTopFlags) {
+                int32_t const popCount = readStackScheduledPopCount(anchors, stack);
+                bool const    screenOpen = popCount > 0 || (curTopFlags & kTopScreenFlagNonHud) != 0;
+                refreshHudOverlayScreenSuppression(inGame, curTopScreen, screenOpen, popCount, worldSessionId());
+            }
+        }
     }
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
         recoverEcoModeAfterInterruptedExport();

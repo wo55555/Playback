@@ -22,6 +22,7 @@
 namespace playback::platform::android {
 [[nodiscard]] bool suppressOverlayForGameScreen();
 [[nodiscard]] bool suppressEditorOverlayForPolicy();
+[[nodiscard]] bool suppressHudOverlayForNativeMenu();
 namespace mc {
 [[nodiscard]] std::string resolveStartupLocale(game::Context&);
 bool dispatchClientTickWithSync(game::Context&, int delta, game::WorldGuard& tickGuard, int64_t& tickStartNs);
@@ -208,7 +209,9 @@ private:
         if (!suppressEditorOverlayForPolicy()) {
             mPlayback.draw({static_cast<uint32_t>(width), static_cast<uint32_t>(height), scale}, ImGui::GetIO().DeltaTime);
         }
-        drawHudOverlay(width, height, scale);
+        if (!suppressHudOverlayForNativeMenu()) {
+            drawHudOverlay(width, height, scale);
+        }
         filePickerOverlay().draw(width, height, scale);
         auto rects = collectOverlayHitRects();
         bool const modal = isOverlayModalActive();

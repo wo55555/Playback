@@ -23,12 +23,31 @@
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::editor {
 namespace {
 
 using namespace playback::i18n::literals;
+
+std::mutex                                  gNativeMenuStateMutex;
+std::unordered_set<EditorRuntimeHost const*> gNativeMenuOpenHosts;
+
+bool loadPrevNativeMenuOpen(EditorRuntimeHost const* host) {
+    std::lock_guard lock(gNativeMenuStateMutex);
+    return gNativeMenuOpenHosts.contains(host);
+}
+
+void storePrevNativeMenuOpen(EditorRuntimeHost const* host, bool open) {
+    std::lock_guard lock(gNativeMenuStateMutex);
+    if (open) {
+        gNativeMenuOpenHosts.insert(host);
+    } else {
+        gNativeMenuOpenHosts.erase(host);
+    }
+}
 
 state::editor::EditorViewModel::RuntimeCallbacks runtimeCallbacks(EditorRuntimeHost::AgentControlHooks const& agent) {
     state::editor::EditorViewModel::RuntimeCallbacks callbacks{};
@@ -310,10 +329,19 @@ void EditorRuntimeHost::publish() {
             .exportActive        = exportActive,
         })) {
         auto const session = mHost.clientSession().sessionState();
-        bool const nonHudScreen = session.inWorld && !model.browser.visible && !recordDialogVisible && session.screenOpen
-                               && !session.screenName.empty() && session.screenName != "hud_screen";
-        nativeMenuOpen   = nonHudScreen;
+        nativeMenuOpen = core::ui::evaluateNativeMenuOpen({
+            .inWorld             = session.inWorld,
+            .browserVisible      = model.browser.visible,
+            .recordDialogVisible = recordDialogVisible,
+            .screenOpen          = session.screenOpen,
+            .screenName          = session.screenName,
+            .scheduledPopCount   = session.scheduledPopCount,
+            .prevNativeMenuOpen  = loadPrevNativeMenuOpen(this),
+        });
+        storePrevNativeMenuOpen(this, nativeMenuOpen);
         nonSpectatorMode = model.editorVisible && playback::core::replay::isNonSpectatorSession(session);
+    } else {
+        storePrevNativeMenuOpen(this, false);
     }
     auto const frame = core::ui::evaluateOverlayFramePolicy({
         .transitioning       = mReplayer.isReplayWorldTransitioning(),

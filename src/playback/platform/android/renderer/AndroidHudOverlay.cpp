@@ -47,6 +47,8 @@ struct HudFrame {
     bool inWorld{}, showPill{}, browserVisible{};
     bool dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
     bool suppressEditorDraw{};
+    bool nativeMenuOpen{}, exportingNow{};
+    bool baseSuppressEditorDraw{}, baseShowEditorUiRecovery{};
     std::string banner;
 };
 
@@ -60,6 +62,7 @@ struct OverlaySurfaces {
 };
 OverlaySurfaces renderedSurfaces;
 bool wasPauseScreenOpen = false;
+bool wasNativeMenuOpen = false;
 bool pendingRestoreEditorUi = false;
 std::vector<Action> pending;
 
@@ -405,6 +408,7 @@ void resetHudOverlay() {
         published = {};
         renderedSurfaces = {};
         wasPauseScreenOpen = false;
+        wasNativeMenuOpen = false;
         pendingRestoreEditorUi = false;
     }
     setKeyRouteFlags(false, false, false);
@@ -492,14 +496,27 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
     auto&                  runtime   = AndroidGameRuntime::instance();
     std::string_view const topScreen = session.screenName;
-    bool const nonHudGameScreen = replay && session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
-    bool const nativeMenuOpen = nonHudGameScreen && !snap.browser.visible && !frame.dialogVisible;
+    bool                   prevNativeMenu = false;
+    {
+        std::lock_guard lock(hudMutex);
+        prevNativeMenu = wasNativeMenuOpen;
+    }
+    bool const nativeMenuOpen = core::ui::evaluateNativeMenuOpen({
+        .inWorld             = session.inWorld,
+        .browserVisible      = snap.browser.visible,
+        .recordDialogVisible = frame.dialogVisible,
+        .screenOpen          = session.screenOpen,
+        .screenName          = topScreen,
+        .scheduledPopCount   = session.scheduledPopCount,
+        .prevNativeMenuOpen  = prevNativeMenu,
+    });
     bool const pauseScreenOpen = replay && session.inWorld && topScreen == "pause_screen";
     bool pauseEdge = false;
     {
         std::lock_guard lock(hudMutex);
         pauseEdge = pauseScreenOpen && !wasPauseScreenOpen && !exportingNow;
         wasPauseScreenOpen = pauseScreenOpen;
+        wasNativeMenuOpen  = nativeMenuOpen;
     }
     if (pauseEdge && replayer && !replayer->isPaused()) {
         (void)replayer->setPaused(true);
@@ -524,10 +541,15 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .nonSpectatorMode    = nonSpectatorMode,
     });
     frame.consumeAllInput = decision.consumeAllInput;
+    frame.nativeMenuOpen = nativeMenuOpen;
+    frame.exportingNow = exportingNow;
+    frame.baseSuppressEditorDraw = decision.editorUiHiddenYield || decision.nonSpectatorYield;
+    frame.baseShowEditorUiRecovery =
+        decision.editorUiHiddenYield && !decision.nonSpectatorYield && !exportingNow;
     frame.suppressEditorDraw =
-        decision.nativeMenuYield || decision.editorUiHiddenYield || decision.nonSpectatorYield;
+        decision.nativeMenuYield || frame.baseSuppressEditorDraw;
     frame.showEditorUiRecovery =
-        decision.editorUiHiddenYield && !decision.nonSpectatorYield && !nativeMenuOpen && !exportingNow;
+        frame.baseShowEditorUiRecovery && !nativeMenuOpen;
     bool const editorConsumesEscape =
         !nativeMenuOpen && (surfaces.modalOpen || frame.dialogVisible || decision.browserOpen);
     setKeyRouteFlags(editorConsumesEscape, exportingNow, nativeMenuOpen);
@@ -596,15 +618,66 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     published = std::move(frame);
 }
 
+void refreshHudOverlayScreenSuppression(
+    bool             inWorld,
+    std::string_view topScreen,
+    bool             screenOpen,
+    int32_t          scheduledPopCount,
+    uint64_t         sessionId
+) {
+    bool updateKeyRoute = false;
+    bool editorConsumesEscape = false;
+    bool exportingNow = false;
+    bool nextNativeMenu = false;
+    {
+        std::lock_guard lock(hudMutex);
+        if (published.guard.sessionId != sessionId) return;
+        nextNativeMenu = core::ui::evaluateNativeMenuOpen({
+            .inWorld             = inWorld,
+            .browserVisible      = published.browserVisible,
+            .recordDialogVisible = published.dialogVisible,
+            .screenOpen          = screenOpen,
+            .screenName          = topScreen,
+            .scheduledPopCount   = scheduledPopCount,
+            .prevNativeMenuOpen  = wasNativeMenuOpen,
+        });
+        wasNativeMenuOpen = nextNativeMenu;
+        published.inWorld = inWorld;
+        published.nativeMenuOpen = nextNativeMenu;
+        published.suppressEditorDraw =
+            (nextNativeMenu && !published.exportingNow) || published.baseSuppressEditorDraw;
+        published.showEditorUiRecovery = published.baseShowEditorUiRecovery && !nextNativeMenu;
+        if (nextNativeMenu && !published.exportingNow) {
+            published.consumeAllInput = false;
+        }
+        updateKeyRoute = true;
+        exportingNow = published.exportingNow;
+        editorConsumesEscape = !nextNativeMenu
+                            && (renderedSurfaces.modalOpen || published.dialogVisible
+                                || (published.browserVisible && !published.suppressEditorDraw));
+    }
+    if (updateKeyRoute) {
+        setKeyRouteFlags(editorConsumesEscape, exportingNow, nextNativeMenu);
+    }
+}
+
+bool suppressHudOverlayForNativeMenu() {
+    auto const sessionId = AndroidGameRuntime::instance().worldSessionId();
+    std::lock_guard lock(hudMutex);
+    return published.inWorld && published.nativeMenuOpen && !published.exportingNow
+        && published.guard.sessionId == sessionId;
+}
+
 bool suppressOverlayForGameScreen() {
     auto const& runtime = AndroidGameRuntime::instance();
     if (!runtime.isInWorld()) return false;
     uint8_t const flags = runtime.topScreenFlags();
-    if ((flags & AndroidGameRuntime::kTopScreenFlagNonHud) == 0) return false;
+    bool const nonHudFlag = (flags & AndroidGameRuntime::kTopScreenFlagNonHud) != 0;
     if (exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive()) return false;
 
     auto const sessionId = runtime.worldSessionId();
     std::lock_guard lock(hudMutex);
+    if (!nonHudFlag && !(published.nativeMenuOpen && published.guard.sessionId == sessionId)) return false;
     if (published.guard.sessionId != sessionId) return true;
     if (published.dialogVisible || published.browserVisible) return false;
     return true;
@@ -621,6 +694,8 @@ void drawHudOverlay(int width, int height, float scale) {
         std::lock_guard lock(hudMutex);
         frame = published;
     }
+    bool const hideForNativeMenu = frame.inWorld && frame.nativeMenuOpen && !frame.exportingNow;
+    if (hideForNativeMenu) return;
     if (!frame.banner.empty()) {
         drawReplayWorldTransitionToast(width, height, scale, frame.banner);
     } else if (frame.showPill && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {

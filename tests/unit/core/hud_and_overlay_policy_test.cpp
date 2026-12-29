@@ -604,7 +604,7 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenEditorUiHiddenUnlessForcedE
     nativeMenuHidden.exportActive       = true;
     nativeMenuHidden.forceExportOverlay = false;
     auto const paused                   = evaluateOverlayFramePolicy(nativeMenuHidden);
-    EXPECT_FALSE(paused.editorUiHiddenYield);
+    EXPECT_TRUE(paused.editorUiHiddenYield);
     EXPECT_TRUE(paused.nativeMenuYield);
     EXPECT_FALSE(paused.browserOpen);
     EXPECT_FALSE(paused.editorOpen);
@@ -688,7 +688,7 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
     nativeMenu.exportActive       = true;
     nativeMenu.forceExportOverlay = false;
     auto const paused             = evaluateOverlayFramePolicy(nativeMenu);
-    EXPECT_FALSE(paused.nonSpectatorYield);
+    EXPECT_TRUE(paused.nonSpectatorYield);
     EXPECT_TRUE(paused.nativeMenuYield);
     EXPECT_FALSE(paused.browserOpen);
     EXPECT_FALSE(paused.editorOpen);
@@ -751,6 +751,94 @@ TEST(HudAndOverlayPolicyTest, ReplayWorldPauseScreenWithBrowserVisibleDoesNotYie
     EXPECT_TRUE(containerDecision.nativeMenuYield);
     EXPECT_FALSE(containerDecision.editorOpen);
     EXPECT_FALSE(containerDecision.uiActive);
+}
+
+TEST(HudAndOverlayPolicyTest, EvaluateNativeMenuOpenHoldsThroughEmptyCloseTransition) {
+    // Opening a chest screen sets nativeMenuOpen = true.
+    bool const chestOpen = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = true,
+        .screenName          = "chest_screen",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = false,
+    });
+    EXPECT_TRUE(chestOpen);
+
+    // Transient empty screen name right after a non-HUD screen holds true.
+    bool const closingTransition = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = chestOpen,
+    });
+    EXPECT_TRUE(closingTransition);
+
+    // Returning to hud_screen with no scheduled pops clears to false.
+    bool const backToHud = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = false,
+        .screenName          = "hud_screen",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = closingTransition,
+    });
+    EXPECT_FALSE(backToHud);
+
+    // Empty screen name without prior native menu stays false.
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = false,
+    }));
+
+    // Pending scheduled pops keep nativeMenuOpen true even on hud_screen or empty name.
+    EXPECT_TRUE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "hud_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = false,
+    }));
+    EXPECT_TRUE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 2,
+        .prevNativeMenuOpen  = false,
+    }));
+
+    // Out of world, browser visible, or record dialog visible always returns false.
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = false,
+        .screenOpen          = true,
+        .screenName          = "chest_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = true,
+        .screenOpen          = true,
+        .screenName          = "pause_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .recordDialogVisible = true,
+        .screenOpen          = true,
+        .screenName          = "pause_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
 }
 
 TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurface) {

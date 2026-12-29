@@ -323,8 +323,17 @@ SessionState AndroidClientSessionDriver::sessionState() {
         state.guard         = {ctx.generation, sessionId, dimension.localDimensionId};
         state.replayPreview = ctx.presentationGuard == state.guard && ctx.presentation.visibility.screenPreview;
     }
-    state.screenName             = rt.currentTopScreen();
-    state.screenOpen             = !state.screenName.empty() && state.screenName != "hud_screen";
+    state.screenName = rt.currentTopScreen();
+    // Unknown must not look like an idle queue to evaluatePendingReload. Only the
+    // game thread can dereference the live scene stack.
+    state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
+        rt, ctx.clientInstance.load(std::memory_order_acquire)
+    );
+    bool const prevNonHud =
+        (rt.topScreenFlags() & platform::android::AndroidGameRuntime::kTopScreenFlagNonHud) != 0;
+    state.screenOpen = state.scheduledPopCount > 0
+                    || (!state.screenName.empty() && state.screenName != "hud_screen")
+                    || (state.screenName.empty() && prevNonHud);
     state.localViewSampleRate    = rt.localViewSampleRate();
     state.connectionId           = rt.connectionId();
     state.loadingScreenVisible   = dimension.loadingScreenVisible;
@@ -339,11 +348,6 @@ SessionState AndroidClientSessionDriver::sessionState() {
     // same post-leave Play/Ore UI screens that the return path can safely pop.
     state.startMenuOnStack = core::replay::inferClientStartMenuOnStack(
         state.onStartMenu, state.inWorld, state.leaveDone, state.loadingScreenVisible, state.screenName
-    );
-    // Unknown must not look like an idle queue to evaluatePendingReload. Only the
-    // game thread can dereference the live scene stack.
-    state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
-        rt, ctx.clientInstance.load(std::memory_order_acquire)
     );
     state.gameType = -1;
     if (!hasWorldIdentity) {
