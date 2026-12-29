@@ -660,7 +660,7 @@ target("playback")
     if pb_os == "windows" then
         add_rules("@levibuildscript/linkrule")
         add_packages("levilamina")
-        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm", "delayimp")
+        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm", "delayimp", "ws2_32", "bcrypt", "advapi32")
     elseif pb_os == "android" then
         set_basename("playback_android")
         add_syslinks("EGL", "GLESv3", "aaudio", "log", "android")
@@ -810,7 +810,7 @@ target("playback_unit_tests")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
     if is_plat("windows") then
-        add_syslinks("shell32")
+        add_syslinks("shell32", "ws2_32", "bcrypt", "advapi32")
     end
     on_load(function (target)
         import("core.base.json")
@@ -844,7 +844,7 @@ target("playback_integration_tests")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
     if is_plat("windows") then
-        add_syslinks("d3d11", "d3dcompiler", "winmm", "shell32")
+        add_syslinks("d3d11", "d3dcompiler", "winmm", "shell32", "ws2_32", "bcrypt", "advapi32")
     end
     on_load(function (target)
         import("core.base.json")

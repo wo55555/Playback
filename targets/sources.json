@@ -132,6 +132,8 @@
     "src/playback/media/ImageCodec.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/screen/RecordIndicatorState.cpp",
+    "src/playback/state/ControlHost.cpp",
+    "src/playback/state/ControlHttpCore.cpp",
     "src/playback/state/EditorContext.cpp",
     "src/playback/state/RecordingViewModel.cpp",
     "src/playback/state/ReplayBrowserViewModel.cpp",
@@ -163,10 +165,12 @@
   ],
   "core_platform": {
     "windows": [
+      "src/playback/platform/windows/ControlTransportWin.cpp",
       "src/playback/platform/windows/io/FilePublicationWindows.cpp",
       "src/playback/platform/windows/utils/TimeUtilsWindows.cpp"
     ],
     "android": [
+      "src/playback/platform/android/ControlTransportAndroid.cpp",
       "src/playback/platform/android/io/FilePublicationAndroid.cpp",
       "src/playback/platform/android/utils/TimeUtilsAndroid.cpp"
     ]
@@ -397,6 +401,7 @@
       "tests/unit/core/camera_projection_queue_test.cpp",
       "tests/unit/core/compat_api_test.cpp",
       "tests/unit/core/configuration_packet_store_test.cpp",
+      "tests/unit/core/control_host_test.cpp",
       "tests/unit/core/entity_pose_interpolation_test.cpp",
       "tests/unit/core/event_bus_test.cpp",
       "tests/unit/core/export_audio_ledger_test.cpp",
