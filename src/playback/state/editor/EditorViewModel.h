@@ -30,6 +30,17 @@ struct BlockPickResult {
     std::array<int, 3> blockPos{};
 };
 
+struct AgentControlUiState {
+    bool        available    = false;
+    bool        enabled      = false;
+    bool        running      = false;
+    bool        debugEnabled = false;
+    int         port         = 25695;
+    std::string address;
+    std::string maskedToken;
+    std::string lastError;
+};
+
 class EditorViewModel {
 public:
     using SubmitDomainAction    = std::function<void(state::EditorAction)>;
@@ -54,6 +65,10 @@ public:
         std::function<void(bool, int)>                                 onMarkExportPoint;
         std::function<void()>                                          onClearExportRange;
         std::function<std::string(state::EditorHistoryEvent const&)>   formatHistoryToast;
+        std::function<AgentControlUiState()>                           queryAgentControl;
+        std::function<AgentControlUiState(bool enabled, int port)>     applyAgentControl;
+        std::function<std::string()>                                   copyAgentControlAiInstructions;
+        std::function<std::string()>                                   copyAgentControlMcpCommand;
     };
 
     explicit EditorViewModel(
@@ -73,6 +88,20 @@ public:
     void setDomainSubmitter(SubmitDomainAction submitDomainAction);
     void setTimelineActionHandler(TimelineActionHandler handler);
     void setRuntimeCallbacks(RuntimeCallbacks callbacks);
+
+    [[nodiscard]] bool hasAgentControl() const noexcept { return static_cast<bool>(mCallbacks.queryAgentControl); }
+    [[nodiscard]] AgentControlUiState queryAgentControl() const {
+        return mCallbacks.queryAgentControl ? mCallbacks.queryAgentControl() : AgentControlUiState{};
+    }
+    [[nodiscard]] AgentControlUiState applyAgentControl(bool enabled, int port) const {
+        return mCallbacks.applyAgentControl ? mCallbacks.applyAgentControl(enabled, port) : AgentControlUiState{};
+    }
+    [[nodiscard]] std::string copyAgentControlAiInstructions() const {
+        return mCallbacks.copyAgentControlAiInstructions ? mCallbacks.copyAgentControlAiInstructions() : std::string{};
+    }
+    [[nodiscard]] std::string copyAgentControlMcpCommand() const {
+        return mCallbacks.copyAgentControlMcpCommand ? mCallbacks.copyAgentControlMcpCommand() : std::string{};
+    }
 
     void initialize();
     void savePreferences();

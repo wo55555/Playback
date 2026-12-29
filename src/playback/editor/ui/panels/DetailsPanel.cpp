@@ -1235,6 +1235,150 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
         drawWrappedHint("playback.recordControls.indicatorPositionHint"_tr());
         property::endCard();
     }
+
+    if (ctx.vm.hasAgentControl()
+        && property::beginCard("##card-settings-agent-control", "Agent Control (MCP)")) {
+        struct AgentControlCardCache {
+            state::editor::EditorViewModel const* vm{nullptr};
+            state::editor::AgentControlUiState    state{};
+            int                                   portDraft{25695};
+            bool                                  portDirty{false};
+            double                                lastRefreshTime{-1.0};
+            std::string                           copiedHint;
+            double                                copiedUntil{0.0};
+            bool                                  initialized{false};
+        };
+        static auto& cache = *new AgentControlCardCache();
+
+        double const now = ImGui::GetTime();
+        if (!cache.initialized || cache.vm != &ctx.vm || now < cache.lastRefreshTime
+            || (now - cache.lastRefreshTime) >= 0.5) {
+            bool const vmChanged = (cache.vm != &ctx.vm);
+            cache.vm             = &ctx.vm;
+            cache.state          = ctx.vm.queryAgentControl();
+            cache.lastRefreshTime = now;
+            if (vmChanged || !cache.portDirty) {
+                cache.portDraft = (cache.state.port >= 1024 && cache.state.port <= 65535)
+                                    ? cache.state.port
+                                    : 25695;
+                cache.portDirty = false;
+            }
+            if (vmChanged) {
+                cache.copiedHint.clear();
+                cache.copiedUntil = 0.0;
+            }
+            cache.initialized = true;
+        }
+
+        auto applyNow = [&](bool enabled, int port) {
+            int const clampedPort = std::clamp(port, 1024, 65535);
+            cache.state           = ctx.vm.applyAgentControl(enabled, clampedPort);
+            cache.portDraft       = (cache.state.port >= 1024 && cache.state.port <= 65535)
+                                      ? cache.state.port
+                                      : clampedPort;
+            cache.portDirty       = false;
+            cache.lastRefreshTime = ImGui::GetTime();
+        };
+
+        bool enabled = cache.state.enabled;
+        if (ImGui::Checkbox("Enable Agent Control (edit/export)##agent-control-enabled", &enabled)) {
+            applyNow(enabled, cache.portDraft);
+        }
+
+        float const scale = metrics::scale();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Preferred Port");
+        ImGui::SameLine(0.0f, 8.0f * scale);
+        float const applyBtnW = std::max(56.0f * scale, ImGui::CalcTextSize("Apply").x + 16.0f * scale);
+        float const inputW    = std::max(72.0f * scale, ImGui::GetContentRegionAvail().x - applyBtnW - 6.0f * scale);
+        ImGui::SetNextItemWidth(inputW);
+        int  portVal = cache.portDraft;
+        bool commit  = ImGui::InputInt(
+            "##agent-control-port",
+            &portVal,
+            0,
+            0,
+            ImGuiInputTextFlags_EnterReturnsTrue
+        );
+        if (portVal != cache.portDraft) {
+            cache.portDraft = portVal;
+            cache.portDirty = (cache.portDraft != cache.state.port);
+        }
+        ImGui::SameLine(0.0f, 6.0f * scale);
+        if (ImGui::Button("Apply##agent-control-port-apply", {applyBtnW, 0.0f})) {
+            commit = true;
+        }
+        if (commit) {
+            applyNow(cache.state.enabled, cache.portDraft);
+        }
+
+        property::separator();
+        property::textRow("Debug Scope", cache.state.debugEnabled ? "ON (config/env)" : "OFF");
+        std::string const statusText =
+            cache.state.running
+                ? (cache.state.address.empty() ? std::string("Running") : ("Running (" + cache.state.address + ")"))
+                : std::string("Stopped");
+        property::textRow("Status", statusText.c_str());
+        if (!cache.state.lastError.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::kError), "%s", cache.state.lastError.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (cache.state.running && !cache.state.maskedToken.empty()) {
+            property::textRow("Token", cache.state.maskedToken.c_str());
+        } else {
+            property::textRow("Token", cache.state.running ? "(hidden)" : "-");
+        }
+
+        if (cache.state.running) {
+            property::separator();
+            auto markCopied = [&](char const* what) {
+                cache.copiedHint  = std::string("Copied ") + what;
+                cache.copiedUntil = ImGui::GetTime() + 1.8;
+            };
+            if (property::actionButton(
+                    "Copy Address",
+                    !cache.state.address.empty(),
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                ImGui::SetClipboardText(cache.state.address.c_str());
+                markCopied("address");
+            }
+            if (property::actionButton(
+                    "Copy Instructions",
+                    true,
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                std::string const instructions = ctx.vm.copyAgentControlAiInstructions();
+                if (!instructions.empty()) {
+                    ImGui::SetClipboardText(instructions.c_str());
+                    markCopied("AI instructions");
+                }
+            }
+            if (property::actionButton(
+                    "Copy Claude Code Command",
+                    true,
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                std::string const mcpCommand = ctx.vm.copyAgentControlMcpCommand();
+                if (!mcpCommand.empty()) {
+                    ImGui::SetClipboardText(mcpCommand.c_str());
+                    markCopied("MCP command");
+                }
+            }
+            if (!cache.copiedHint.empty() && ImGui::GetTime() < cache.copiedUntil) {
+                ImGui::TextDisabled("%s", cache.copiedHint.c_str());
+            }
+        }
+
+        drawWrappedHint(
+            "Default OFF. Exposes loopback edit/export control when enabled; falls back to an ephemeral port on conflict. Debug scope is controlled only via config/env."
+        );
+        property::endCard();
+    }
 }
 
 } // namespace playback::editor::ui
