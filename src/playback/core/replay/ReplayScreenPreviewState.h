@@ -79,7 +79,7 @@ struct OpenScreenTrackResult {
 class ReplayScreenPreviewState {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto     kNativeOpenGraceDuration = std::chrono::seconds(3);
+    static constexpr auto     kNativeOpenGraceDuration = std::chrono::seconds(8);
     static constexpr auto     kChunkLoadWaitMax        = std::chrono::seconds(5);
     static constexpr int      kMaxCloseWaitTicks       = 20;
     static constexpr int      kMaxPopAttempts          = 3;

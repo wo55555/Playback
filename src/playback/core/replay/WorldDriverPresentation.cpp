@@ -595,9 +595,13 @@ void WorldDriver::trackScreenPacket(uint16_t packetId, std::string_view payload)
 }
 
 bool WorldDriver::canOpenScreenPreview(game::SessionState const& top) const {
-    return mFollowingRecorder && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
-        && !mScreenPreviewState.closing() && !mScreenPreviewState.active() && !isSeekDrainPending() && isReplaySettled()
-        && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
+    if (!mFollowingRecorder || mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot || mExportInitializing
+        || mScreenPreviewState.closing() || mScreenPreviewState.active() || isSeekDrainPending())
+        return false;
+    // Ordinary packets can be pumped synchronously before the opener, even during continuous playback.
+    bool const ready = !shouldInterruptCurrentTick() && !chunkInjectionHoldsReplay() && mChunks.isSettled()
+                    && mPendingPersistentOps.empty() && !observerPending();
+    return ready && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
         && top.inWorld && !top.screenOpen && top.scheduledPopCount <= 0 && !isReplayPoppableScreen(top.screenName);
 }
 
@@ -611,7 +615,9 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen, game::SessionS
         if (mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot) return skip("skip:seeking");
         if (mExportInitializing) return skip("skip:exportInit");
         if (isSeekDrainPending()) return skip("skip:drainPending", false);
-        if (!isReplaySettled()) return skip("skip:notSettled", false);
+        bool const ready = !shouldInterruptCurrentTick() && !chunkInjectionHoldsReplay() && mChunks.isSettled()
+                        && mPendingPersistentOps.empty() && !observerPending();
+        if (!ready) return skip("skip:notSettled", false);
         if (mScreenPreviewState.active()) return skip("skip:alreadyOpen");
         if (mScreenPreviewState.closing() || top.screenOpen || top.scheduledPopCount > 0) return skip("skip:screenBusy");
         return skip("skip:notReady");

@@ -1061,7 +1061,10 @@ std::optional<ControlError> EditorController::applyEditorAction(EditorAction con
         if (!std::ranges::any_of(mProject.cameras, [&](auto const& camera) {
                 return camera.id == action.id && state::editing::model::isCameraRenderable(camera);
             })) {
-            return failInvalid("Preview camera does not exist or is not renderable.");
+            return failInvalid(
+                "Preview camera does not exist or is not renderable "
+                "(camera must be enabled and have at least one keyframe)."
+            );
         }
         mSession.setFollowRecordedPlayer(false);
         mPreviewCameraId = action.id;

@@ -2266,8 +2266,8 @@ TEST_F(ChestPreviewTest, DelayedNativePushSurvivesFastReplayTicks) {
     }
 }
 
-TEST_F(ChestPreviewTest, ThreeSecondDeadlineStartsLatePushWatch) {
-    auto const deadline = start + std::chrono::seconds(3);
+TEST_F(ChestPreviewTest, NativeOpenGraceDeadlineStartsLatePushWatch) {
+    auto const deadline = start + ReplayScreenPreviewState::kNativeOpenGraceDuration;
     EXPECT_EQ(state.advanceActive(hud, false, deadline - std::chrono::milliseconds(1)), PreviewTransition::Unchanged);
     EXPECT_EQ(state.advanceActive(hud, false, deadline), PreviewTransition::TimedOut);
     EXPECT_FALSE(state.active());

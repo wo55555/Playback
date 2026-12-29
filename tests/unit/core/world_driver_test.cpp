@@ -2323,6 +2323,38 @@ std::vector<std::string> containerClosePayloads(game::Context& ctx) {
     return payloads;
 }
 
+TEST_F(ScreenPreviewOrderTest, ContinuousPlaybackPumpsPendingInventoryBeforeOpeningChest) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onTickAdvanced(1, false);
+    ASSERT_TRUE(driver.isReplaySettled());
+    driver.injectGamePacket(ReplayScreenPreviewState::kInventorySlotId, "\003slot");
+    ASSERT_FALSE(driver.isSeekDrainPending());
+    ASSERT_FALSE(driver.chunkInjectionHoldsReplay());
+    ASSERT_FALSE(driver.streamer().isSettled());
+
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    EXPECT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"50:\003slot", "screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(WorldDriverTest, RecordedCloseImmediatelyCancelsUnobservedChestDuringOpenGrace) {
+    EXPECT_EQ(ReplayScreenPreviewState::kNativeOpenGraceDuration, std::chrono::seconds(8));
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    driver.onTickAdvanced(2, false);
+    ASSERT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    ASSERT_FALSE(game::client::sessionState(ctx).screenOpen);
+
+    auto const close = protocol::encodeContainerClose(2, 0, true);
+    driver.injectGamePacket(ids::ContainerClose, close);
+    EXPECT_FALSE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(containerClosePayloads(ctx), (std::vector<std::string>{close}));
+}
+
 TEST_F(WorldDriverTest, ChestCloseWaitsForIdleHudAndAcknowledgesOnceEvenAfterWaitExpires) {
     join();
     driver.setFollowingRecorder(true);

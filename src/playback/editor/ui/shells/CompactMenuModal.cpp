@@ -1,6 +1,7 @@
 #include "playback/editor/ui/shells/CompactMenuModal.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorFrameContext.h"
@@ -518,7 +519,8 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
             } else if (mSubpage == Subpage::Speed) {
-                static constexpr std::array<float, 5> kSpeeds{0.25f, 0.5f, 1.0f, 2.0f, 4.0f};
+                static constexpr std::array<float, 5> kSpeeds{0.2f, 0.5f, 1.0f, 2.0f, 5.0f};
+                static_assert(std::ranges::includes(core::replay::PlaybackSpeeds, kSpeeds));
                 float const                           gap  = 10.0f * s;
                 float const                           btnW = std::max(
                     1.0f,
