@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/model/PacketIds.h"
 
@@ -96,7 +96,34 @@ readMovementPacketRuntimeId(uint16_t packetId, std::string_view payload) noexcep
 
 namespace playback::core::protocol {
 
-// Plain booleans only: callers translate their own session and transport state into this.
+// A chunk can arrive before the client's own dimension changes. Check the requested destination,
+// allowing either the original session or the session bound to the destination by the client.
+struct ReplayTransitionChunkTarget {
+    std::optional<int32_t> dimension;
+
+    [[nodiscard]] constexpr bool allows(std::optional<int32_t> packetDimension) const noexcept {
+        return dimension && dimension == packetDimension;
+    }
+};
+
+template <typename DimensionStatus>
+[[nodiscard]] constexpr ReplayTransitionChunkTarget replayTransitionChunkTarget(
+    DimensionStatus const& transition,
+    uint64_t               liveSession,
+    bool                   simulationPending,
+    bool                   waitingForAck,
+    uint64_t               targetSession = 0
+) noexcept {
+    using Progress = decltype(transition.progress);
+    if ((!simulationPending && !waitingForAck) || !liveSession
+        || (transition.progress != Progress::Pending && transition.progress != Progress::Ready)
+        || (liveSession != transition.sessionId && liveSession != targetSession)) {
+        return {};
+    }
+    return {transition.targetDimensionId};
+}
+
+// Callers translate their own session and transport state into this.
 struct ReplayPacketIsolationContext {
     bool replayActive{false};
     bool worldJoined{false};
@@ -107,6 +134,10 @@ struct ReplayPacketIsolationContext {
     bool recordedItemRegistryAvailable{false};
     bool filterMovementPackets{true};
     bool dropLocalServerWorldPackets{false};
+    bool containerCloseIsAck = false;
+    // Native chunk adapters supply a decision even on decode failure. Other callers may already
+    // have qualified dimensionTransitionPending for the specific packet.
+    std::optional<bool> transitionChunkAllowed;
 };
 
 enum class ReplayPacketIsolation : uint8_t {
@@ -150,7 +181,7 @@ enum class ReplayPacketIsolation : uint8_t {
 // dropped through a dimension change when movement filtering is enabled, while the move itself is kept until the
 // replay world has joined and during that change so the client can finish the transition. Local server world packets
 // are dropped only when the caller asks for full world-packet suppression rather than delegating to downstream hooks,
-// except chunk streams while a dimension transition is pending so the native switch handshake can complete.
+// except container close acknowledgments and chunk streams needed to complete a dimension transition.
 [[nodiscard]] constexpr ReplayPacketIsolation
 decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_t id) noexcept {
     if (!context.replayActive || context.injected) return ReplayPacketIsolation::Forward;
@@ -172,8 +203,9 @@ decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_
         return ReplayPacketIsolation::Forward;
     }
     if (context.dropLocalServerWorldPackets && isNativeServerPacketReplacedByReplay(id)) {
-        if (context.dimensionTransitionPending
-            && (id == PacketIds::FullChunkData || id == PacketIds::SubChunkPacket)) {
+        if (id == PacketIds::ContainerClose && context.containerCloseIsAck) return ReplayPacketIsolation::Forward;
+        if ((id == PacketIds::FullChunkData || id == PacketIds::SubChunkPacket)
+            && context.transitionChunkAllowed.value_or(context.dimensionTransitionPending)) {
             return ReplayPacketIsolation::Forward;
         }
         return ReplayPacketIsolation::Drop;
@@ -181,8 +213,27 @@ decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_
     return ReplayPacketIsolation::Forward;
 }
 
+// ID-only classification for callers that already know the request is served by replay.
 [[nodiscard]] constexpr bool shouldDropClientToServerPacketDuringReplay(uint16_t id) noexcept {
     return id == PacketIds::SubChunkRequestPacket;
+}
+
+enum class ReplayRequestDelivery : uint8_t { ObserveAndForward, ServedByReplay };
+
+struct ReplayOutboundContext {
+    bool                  replayActive{};
+    bool                  worldJoined{};
+    bool                  matchesReplayWorld{};
+    bool                  dimensionTransitionPending{};
+    bool                  waitingForDimensionAck{};
+    ReplayRequestDelivery delivery{ReplayRequestDelivery::ObserveAndForward};
+};
+
+[[nodiscard]] constexpr bool
+shouldDropClientToServerPacketDuringReplay(uint16_t id, ReplayOutboundContext const& context) noexcept {
+    return shouldDropClientToServerPacketDuringReplay(id) && context.replayActive && context.worldJoined
+        && context.matchesReplayWorld && !context.dimensionTransitionPending && !context.waitingForDimensionAck
+        && context.delivery == ReplayRequestDelivery::ServedByReplay;
 }
 
 } // namespace playback::core::protocol

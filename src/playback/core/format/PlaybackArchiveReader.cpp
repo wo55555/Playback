@@ -592,9 +592,8 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
             if (!openChunk(nextIndex, error)) {
                 return false;
             }
-            auto dict                    = mChunkReader.readSnapshotModChannelDict();
             outBatch.resetModChannelDict = true;
-            outBatch.modChannelDict      = std::move(dict);
+            outBatch.modChannelDict      = mChunkReader.readSnapshotModChannelDict(&outBatch.modStateBaselines);
             continue;
         }
 

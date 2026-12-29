@@ -8,8 +8,10 @@
 namespace playback::game {
 enum class SubChunkResidency { Unknown, Resident, Missing };
 struct SubChunkPresence {
-    SubChunkResidency state{SubChunkResidency::Unknown};
-    bool              columnMissing{}; // Only true for a successful lookup returning no column.
+    SubChunkResidency   state{SubChunkResidency::Unknown};
+    bool                columnMissing{}; // Only true for a successful lookup returning no column.
+    std::optional<bool> sectionReady{}; // Opening requires a settled section; residency alone allows NeedsRequest.
+    bool                needsRequest{}; // True when native subchunk state is NeedsRequest (2), even if blocks are resident.
 };
 
 class ITerrainAccessCap {
@@ -30,6 +32,7 @@ public:
     [[nodiscard]] virtual Status releaseColumn(ColumnLease const&) = 0;
     // nullopt means unknown or unsupported; false confirms absence.
     [[nodiscard]] virtual std::optional<bool> hasBlockEntity(WorldGuard, int /*x*/, int /*y*/, int /*z*/) = 0;
+    [[nodiscard]] virtual std::optional<bool> hasPendingChunkLoads(WorldGuard) = 0;
 };
 
 [[nodiscard]] ITerrainAccessCap& terrainAccessCap(Context&) noexcept;
@@ -37,6 +40,9 @@ public:
 namespace world {
 [[nodiscard]] inline std::optional<bool> hasBlockEntity(Context& ctx, WorldGuard guard, int x, int y, int z) {
     return terrainAccessCap(ctx).hasBlockEntity(guard, x, y, z);
+}
+[[nodiscard]] inline std::optional<bool> hasPendingChunkLoads(Context& ctx, WorldGuard guard) {
+    return terrainAccessCap(ctx).hasPendingChunkLoads(guard);
 }
 [[nodiscard]] inline Result<WorldSample> sampleWorld(Context& ctx, WorldGuard guard) {
     return terrainAccessCap(ctx).sampleWorld(guard);

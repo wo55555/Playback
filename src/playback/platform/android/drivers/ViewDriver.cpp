@@ -40,6 +40,71 @@ bool vacantReplaySlot(void* storage, uint32_t id, AndroidGameAnchors const& a);
 
 namespace playback::platform::android::detail {
 bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float pitch, float yaw) noexcept;
+bool readFreshCapturedSetupCamera(
+    uint64_t sessionId,
+    float&   outYaw,
+    float&   outPitch,
+    float&   outRoll,
+    float&   outX,
+    float&   outY,
+    float&   outZ,
+    bool&    outHasPos
+) noexcept;
+
+namespace {
+thread_local std::optional<core::replay::ReplaySampleTime> gOverlayEntityTimeOverride;
+} // namespace
+
+void setOverlayEntityTimeOverride(std::optional<core::replay::ReplaySampleTime> const& entityTime) noexcept {
+    gOverlayEntityTimeOverride = entityTime;
+}
+
+bool tryBeginLevelSimUnpause(
+    void* level, AndroidGameAnchors const& a, void (**outSetter)(void*, bool)
+) noexcept {
+    if (!outSetter) return false;
+    *outSetter = nullptr;
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (!isSanePtr(level) || !a.hasLevelSimPauseHooks()
+        || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) return false;
+    uintptr_t const vt = readField<uintptr_t>(level, 0);
+    if (!isSaneAddr(vt)) return false;
+    uintptr_t const strippedVt = mc::stripTag(vt);
+    struct CachedAccessors {
+        uintptr_t vtable{};
+        int       slot{-1};
+        uintptr_t setFn{};
+        uintptr_t getFn{};
+    };
+    static thread_local CachedAccessors cached{};
+    if (cached.vtable != strippedVt || cached.slot != a.levelSetSimPausedSlot) {
+        auto const setFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot) * 8));
+        auto const getFn = mc::stripTag(readField<uintptr_t>(
+            reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8));
+        if (!isCodePtrInImage(setFn, a) || !isCodePtrInImage(getFn, a)) return false;
+        uint32_t setInsn[2]{}, getInsn[2]{};
+        if (!readProcessMemory(setFn, sizeof(setInsn), setInsn)
+            || !readProcessMemory(getFn, sizeof(getInsn), getInsn)) return false;
+        constexpr uint32_t kRet = 0xD65F03C0u;
+        // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
+        if (setInsn[1] != kRet || getInsn[1] != kRet) return false;
+        if ((setInsn[0] & 0xFFC003FFu) != 0x39000001u || (getInsn[0] & 0xFFC003FFu) != 0x39400000u) return false;
+        if (((setInsn[0] >> 10) & 0xFFFu) != ((getInsn[0] >> 10) & 0xFFFu)) return false;
+        cached = {strippedVt, a.levelSetSimPausedSlot, setFn, getFn};
+    }
+    auto const getter = reinterpret_cast<bool (*)(void const*)>(cached.getFn);
+    if (!getter(level)) return false;
+    auto const setter = reinterpret_cast<void (*)(void*, bool)>(cached.setFn);
+    setter(level, false);
+    *outSetter = setter;
+    return true;
+#else
+    (void)level;
+    (void)a;
+    return false;
+#endif
+}
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 // Only the owner of ItemInHandRenderer::tick may publish its receiver, after the native tick.
@@ -363,15 +428,23 @@ struct InventoryView {
         mode     = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(p);
         return get && selected >= 0 && selected < 9;
     }
-    bool syncSelection(Anchors const& a, core::replay::RecorderHotbarOverride& selection, std::optional<int> slot) const {
+    bool syncSelection(
+        Anchors const& a, core::replay::RecorderHotbarOverride& selection, std::optional<int> slot,
+        bool restoreWhenUnset = true
+    ) const {
         auto current = [&] { return readField<int>(supplies, a.playerInventorySelectedOff); };
-        return selection.sync(current(), slot, [&](int target) {
-            if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return false;
-            using Select    = bool (*)(void*, int, int8_t);
-            auto selectSlot = reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa));
-            (void)selectSlot(supplies, target, 0);
-            return current() == target;
-        });
+        return selection.sync(
+            current(),
+            slot,
+            [&](int target) {
+                if (!isCodePtrInImage(a.playerInventorySelectSlotVa, a)) return false;
+                using Select    = bool (*)(void*, int, int8_t);
+                auto selectSlot = reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa));
+                (void)selectSlot(supplies, target, 0);
+                return current() == target;
+            },
+            restoreWhenUnset
+        );
     }
 };
 
@@ -1725,9 +1798,12 @@ std::optional<core::replay::CameraOffsetSample> sampleRecorderCamera(Context& c)
     }
     if (!store) return std::nullopt;
     auto const frame = keyframe::currentCameraTimelineRenderContext();
-    auto const time  = frame && frame->time.isValid()
-                         ? frame->time
-                         : core::replay::ReplaySampleTime{std::max<int64_t>(0, store->lastCommittedTick()), 1};
+    auto const& overrideTime = platform::android::detail::gOverlayEntityTimeOverride;
+    auto const time  = overrideTime && overrideTime->isValid()
+                         ? *overrideTime
+                         : (frame && frame->time.isValid()
+                                ? frame->time
+                                : core::replay::ReplaySampleTime{std::max<int64_t>(0, store->lastCommittedTick()), 1});
     return store->sampleCameraOffset(time);
 }
 
@@ -1764,8 +1840,9 @@ OverlayFollowState publishOverlayFollow(Context& c, void* subject, bool sleeping
 }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-// The hook is installed on first follow and drained by HookOwner via gDispatch.installed.
+// The hooks are installed on first follow and drained by HookOwner via gDispatch.installed.
 void* handRenderOriginal{};
+void* bobViewOriginal{};
 
 using platform::android::ProbeResult;
 using platform::android::ProbeStage;
@@ -2529,43 +2606,11 @@ private:
 
 // Bare-handed AnimationComponent updates early-return in 1.26.66.1 when Level::isSimPaused() is true,
 // leaving a freshly rebound player skin invisible until playback resumes and freezing mid-swing poses.
-// Temporarily clear mSimPaused only across _renderItemInHand; Level's setter/getter pair is resolved
-// dynamically via levelSetSimPausedSlot / slot+1 and verified as the exact 2-insn byte accessor pair.
+// Temporarily clear mSimPaused only across _renderItemInHand via the shared verified accessor helper.
 class ScopedLevelHandSimUnpause {
 public:
     ScopedLevelHandSimUnpause(void* level, Anchors const& a, bool needed) : mLevel(level) {
-        if (!needed || !isSanePtr(level) || !a.hasLevelSimPauseHooks()
-            || a.levelSetSimPausedSlot + 1 >= a.levelSlotCount) return;
-        uintptr_t const vt = readField<uintptr_t>(level, 0);
-        if (!isSaneAddr(vt)) return;
-        uintptr_t const strippedVt = mc::stripTag(vt);
-        struct CachedAccessors {
-            uintptr_t vtable{};
-            int       slot{-1};
-            uintptr_t setFn{};
-            uintptr_t getFn{};
-        };
-        static thread_local CachedAccessors cached{};
-        if (cached.vtable != strippedVt || cached.slot != a.levelSetSimPausedSlot) {
-            auto const setFn = mc::stripTag(readField<uintptr_t>(
-                reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot) * 8));
-            auto const getFn = mc::stripTag(readField<uintptr_t>(
-                reinterpret_cast<void const*>(strippedVt), static_cast<size_t>(a.levelSetSimPausedSlot + 1) * 8));
-            if (!isCodePtrInImage(setFn, a) || !isCodePtrInImage(getFn, a)) return;
-            uint32_t setInsn[2]{}, getInsn[2]{};
-            if (!readProcessMemory(setFn, sizeof(setInsn), setInsn)
-                || !readProcessMemory(getFn, sizeof(getInsn), getInsn)) return;
-            constexpr uint32_t kRet = 0xD65F03C0u;
-            // STRB w1, [x0, #imm12]; RET  and  LDRB w0, [x0, #imm12]; RET on the same byte offset.
-            if (setInsn[1] != kRet || getInsn[1] != kRet) return;
-            if ((setInsn[0] & 0xFFC003FFu) != 0x39000001u || (getInsn[0] & 0xFFC003FFu) != 0x39400000u) return;
-            if (((setInsn[0] >> 10) & 0xFFFu) != ((getInsn[0] >> 10) & 0xFFFu)) return;
-            cached = {strippedVt, a.levelSetSimPausedSlot, setFn, getFn};
-        }
-        auto const getter = reinterpret_cast<bool (*)(void const*)>(cached.getFn);
-        if (!getter(level)) return;
-        mSetter = reinterpret_cast<void (*)(void*, bool)>(cached.setFn);
-        mSetter(level, false);
+        if (needed) (void)platform::android::detail::tryBeginLevelSimUnpause(level, a, &mSetter);
     }
     ~ScopedLevelHandSimUnpause() {
         if (mSetter && mLevel) mSetter(mLevel, true);
@@ -2577,6 +2622,159 @@ private:
     void* mLevel{};
     void (*mSetter)(void*, bool){};
 };
+
+// Temporarily set the observer's ActorGameTypeComponent to Spectator (6) so native
+// _renderItemInHand skips the observer hand while still running ItemInHandRenderer::overlayRender
+// and FullScreenEffectRenderer::render (matching Windows).
+class ScopedObserverSpectatorGameType {
+public:
+    explicit ScopedObserverSpectatorGameType(void* player) noexcept : mPlayer(player) {
+        if (!isSanePtr(player)) return;
+        auto const snap = gameTypeComponent(player);
+        if (!snap.valid()) return;
+        mSaved = snap;
+        mValid = true;
+        if (snap.value != platform::android::detail::kGameTypeSpectator) {
+            writeField(snap.component, 0, platform::android::detail::kGameTypeSpectator);
+        }
+    }
+    ~ScopedObserverSpectatorGameType() noexcept {
+        if (!mValid || mSaved.value == platform::android::detail::kGameTypeSpectator) return;
+        auto const cur = gameTypeComponent(mPlayer);
+        if (cur.valid() && mSaved.sameEntity(cur)) {
+            writeField(cur.component, 0, mSaved.value);
+        }
+    }
+    [[nodiscard]] bool valid() const noexcept { return mValid; }
+
+    ScopedObserverSpectatorGameType(ScopedObserverSpectatorGameType const&)            = delete;
+    ScopedObserverSpectatorGameType& operator=(ScopedObserverSpectatorGameType const&) = delete;
+
+private:
+    void*                     mPlayer{};
+    GameTypeComponentSnapshot mSaved{};
+    bool                      mValid{};
+};
+
+// Mirrors Windows ReplayFirstPersonHandHooks.cpp::ScopedObserverBob: swap WalkDistComponent,
+// PlayerBobComponent, and Mob::mOTilt / mTilt from subject onto observer for one bobView call.
+class ScopedObserverBob {
+public:
+    struct PairData {
+        float a{};
+        float b{};
+    };
+    static_assert(sizeof(PairData) == 8);
+    static constexpr uint32_t kWalkDistComponentId  = 0xCF59BFCFu;
+    static constexpr uint32_t kPlayerBobComponentId = 0x21AB4526u;
+    static_assert(fnv1a32("WalkDistComponent") == kWalkDistComponentId);
+    static_assert(fnv1a32("PlayerBobComponent") == kPlayerBobComponentId);
+
+    ScopedObserverBob(void* observer, void* subject, Anchors const& a) noexcept
+    : mObserver(observer), mOTiltOff(a.mobOTiltOff), mTiltOff(a.mobTiltOff) {
+        if (!isSanePtr(observer) || !isSanePtr(subject) || mOTiltOff < 0 || mTiltOff < 0) return;
+        PairData obsWalk{}, obsBob{}, subWalk{}, subBob{};
+        void* const obsWalkPtr = probePair(observer, kWalkDistComponentId, obsWalk);
+        void* const obsBobPtr  = probePair(observer, kPlayerBobComponentId, obsBob);
+        if (!obsWalkPtr || !obsBobPtr) return;
+        if (!probePair(subject, kWalkDistComponentId, subWalk)
+            || !probePair(subject, kPlayerBobComponentId, subBob)) return;
+        if (!validPair(obsWalk) || !validPair(obsBob) || !validPair(subWalk) || !validPair(subBob)) return;
+        float obsOTilt{}, obsTilt{}, subOTilt{}, subTilt{};
+        if (!readComponentMemory(mc::stripTag(observer) + static_cast<uintptr_t>(mOTiltOff), sizeof(float), &obsOTilt)
+            || !readComponentMemory(mc::stripTag(observer) + static_cast<uintptr_t>(mTiltOff), sizeof(float), &obsTilt)
+            || !readComponentMemory(mc::stripTag(subject) + static_cast<uintptr_t>(mOTiltOff), sizeof(float), &subOTilt)
+            || !readComponentMemory(mc::stripTag(subject) + static_cast<uintptr_t>(mTiltOff), sizeof(float), &subTilt))
+            return;
+        if (!std::isfinite(obsOTilt) || !std::isfinite(obsTilt) || !std::isfinite(subOTilt)
+            || !std::isfinite(subTilt)) return;
+        mSavedWalk  = obsWalk;
+        mSavedBob   = obsBob;
+        mSavedOTilt = obsOTilt;
+        mSavedTilt  = obsTilt;
+        mActive     = true;
+        writeField(obsWalkPtr, 0, subWalk);
+        writeField(obsBobPtr, 0, subBob);
+        writeField(observer, mOTiltOff, subOTilt);
+        writeField(observer, mTiltOff, subTilt);
+    }
+
+    ~ScopedObserverBob() noexcept {
+        if (!mActive || !isSanePtr(mObserver)) return;
+        PairData unused{};
+        if (void* obsWalkPtr = probePair(mObserver, kWalkDistComponentId, unused))
+            writeField(obsWalkPtr, 0, mSavedWalk);
+        if (void* obsBobPtr = probePair(mObserver, kPlayerBobComponentId, unused))
+            writeField(obsBobPtr, 0, mSavedBob);
+        writeField(mObserver, mOTiltOff, mSavedOTilt);
+        writeField(mObserver, mTiltOff, mSavedTilt);
+    }
+
+    ScopedObserverBob(ScopedObserverBob const&)            = delete;
+    ScopedObserverBob& operator=(ScopedObserverBob const&) = delete;
+
+private:
+    static bool validPair(PairData const& p) noexcept {
+        return std::isfinite(p.a) && std::isfinite(p.b);
+    }
+    static void* probePair(void* actor, uint32_t id, PairData& out) noexcept {
+        void* ptr{};
+        auto const reader = [&](uintptr_t address, size_t size, void* dst) {
+            if (!readComponentMemory(address, size, dst)) return false;
+            if (dst == &out && mc::stripTag(address) % alignof(float) == 0)
+                ptr = reinterpret_cast<void*>(address);
+            return true;
+        };
+        auto const probe = platform::android::probeEntityComponentBytes(
+            reader, mc::stripTag(actor), id, sizeof(PairData), 0, &out, sizeof(PairData)
+        );
+        return probe.stage == ProbeStage::ok ? ptr : nullptr;
+    }
+
+    void*    mObserver{};
+    int32_t  mOTiltOff{-1};
+    int32_t  mTiltOff{-1};
+    PairData mSavedWalk{};
+    PairData mSavedBob{};
+    float    mSavedOTilt{};
+    float    mSavedTilt{};
+    bool     mActive{};
+};
+
+void bobViewDetour(void* lrp, void* view, float alpha) {
+    auto orig = reinterpret_cast<decltype(&bobViewDetour)>(loadOrigPtr(bobViewOriginal));
+    if (!orig) return;
+    auto& rt = runtime();
+    if (!presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
+        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()) {
+        orig(lrp, view, alpha);
+        return;
+    }
+    auto&       c      = activeContext();
+    auto const& a      = rt.anchors();
+    auto const& o      = c.presentation.observer;
+    if (!c.presentationGuard || !o.followActive || c.presentation.camera.thirdPerson
+        || *c.presentationGuard != currentGuard(c) || a.mobOTiltOff < 0 || a.mobTiltOff < 0) {
+        orig(lrp, view, alpha);
+        return;
+    }
+    void* const player  = localPlayer(c, a);
+    void* const level   = presentationLevel(c, *c.presentationGuard, a);
+    void* const subject = level ? subjectPlayer(level, o, a) : nullptr;
+    if (!isSanePtr(player) || !isSanePtr(subject) || mc::stripTag(player) == mc::stripTag(subject)) {
+        orig(lrp, view, alpha);
+        return;
+    }
+    // The subject's walk distance advances per replay tick; native alpha only matches replay at 1x.
+    if (auto const context = keyframe::currentCameraTimelineRenderContext(); context && context->time.isValid()) {
+        auto const tick = context->time.requiredAppliedTick();
+        alpha = std::clamp(
+            static_cast<float>(context->time.value() - static_cast<long double>(tick - 1)), 0.0f, 1.0f
+        );
+    }
+    ScopedObserverBob swap(player, subject, a);
+    orig(lrp, view, alpha);
+}
 
 void* renderHandsDetour(void* screen, void* context, void* arg2) {
     auto orig = reinterpret_cast<decltype(&renderHandsDetour)>(loadOrigPtr(handRenderOriginal));
@@ -2595,11 +2793,16 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
         || !isSanePtr(player) || *c.presentationGuard != currentGuard(c)) {
         return orig(screen, context, arg2);
     }
-    if (presentationHooks.mHideFirstPersonHands) return nullptr;
     struct RenderGuard {
         RenderGuard() { mInFirstPersonHandPass = true; }
         ~RenderGuard() { mInFirstPersonHandPass = false; }
     } guard;
+    auto hideHandKeepOverlays = [&]() -> void* {
+        ScopedObserverSpectatorGameType spectator(player);
+        if (!spectator.valid()) return nullptr;
+        return orig(screen, context, arg2);
+    };
+    if (presentationHooks.mHideFirstPersonHands) return hideHandKeepOverlays();
     auto fail = [&](char const* reason) -> void* {
         static thread_local std::chrono::steady_clock::time_point nextWarning{};
         auto const now = std::chrono::steady_clock::now();
@@ -2614,12 +2817,13 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     bool const sleeping = subject && subjectSleeping(subject, a);
     auto const overlay  = publishOverlayFollow(c, subject, sleeping);
     if (core::replay::evaluateHandPassSelection({.subjectSleeping = sleeping || overlay.viewWeight > 0.0f}).hideHand)
-        return nullptr;
+        return hideHandKeepOverlays();
     if (!subject) return fail("hand: subject identity");
     InventoryView local;
     if (!local.resolve(player, a)) return fail("hand: inventory");
     auto const mode = subjectHandGameType(subject, a);
-    if (core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand) return nullptr;
+    if (core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand)
+        return hideHandKeepOverlays();
     std::optional<NativeStack>    recordedHand;
     std::optional<ScopedHandPass> pass(std::in_place, c, local, a);
     void const*                   carried{};
@@ -2716,6 +2920,13 @@ bool ensureHandRenderHook(Anchors const& a) {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     static HookHandle hook;
     static std::atomic_bool installed{};
+    static HookHandle bobHook;
+    static std::atomic_bool bobInstalled{};
+    if (isCodePtrInImage(a.levelRendererPlayerBobViewVa, a) && a.mobOTiltOff >= 0 && a.mobTiltOff >= 0
+        && !loadOrigPtr(bobViewOriginal)) {
+        (void)installDetour(a.levelRendererPlayerBobViewVa, a, hookEntry<&bobViewDetour>(),
+                            bobViewOriginal, bobHook, bobInstalled, "LevelRendererPlayer::bobView");
+    }
     if (!isCodePtrInImage(a.inGamePlayScreenRenderItemInHandVa, a)
         || a.inGamePlayScreenRenderItemInHandVa == a.inGamePlayScreenShouldRenderItemInHandVa) return false;
     if (loadOrigPtr(handRenderOriginal)) return true;
@@ -2830,7 +3041,7 @@ char const* mirrorObserver(
             break;
         case HudStep::HotbarAndSelection:
             if (o.followingRecorder) {
-                if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot))
+                if (!local.syncSelection(a, saved.hud->selection, o.recordedHotbarSlot, false))
                     return "inventory: selection rejected";
             } else if (auto error = saved.hud->mirrorHotbar(
                            c, local, subject, subjectId, a, saved.hotbars, o.recordedHotbarSlot
@@ -3962,8 +4173,36 @@ Result<RenderedCamera> AndroidViewDriver::readRenderedCamera(WorldGuard g) {
             frame
         };
         bool const sleeping = player && !result.foreignCamera && playerSleeping(player, a);
-        if (core::replay::shouldCaptureReplaySleepingView(sleeping, result.foreignCamera))
-            result.sleepingView = result.pose;
+        if (core::replay::shouldCaptureReplaySleepingView(sleeping, result.foreignCamera)) {
+            float capYaw = 0.0f, capPitch = 0.0f, capRoll = 0.0f, capX = 0.0f, capY = 0.0f, capZ = 0.0f;
+            bool  capHasPos = false;
+            if (platform::android::detail::readFreshCapturedSetupCamera(
+                    rt.worldSessionId(), capYaw, capPitch, capRoll, capX, capY, capZ, capHasPos
+                )) {
+                result.sleepingView = CameraPose{
+                    capHasPos ? Vec3{capX, capY, capZ} : result.pose.position,
+                    capYaw,
+                    capPitch,
+                    capRoll,
+                    fov,
+                    true,
+                };
+            } else {
+                static std::atomic<int64_t> lastSleepCamWarnMs{0};
+                auto const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()
+                ).count();
+                int64_t prev = lastSleepCamWarnMs.load(std::memory_order_relaxed);
+                if ((prev == 0 || (nowMs - prev) >= 5000)
+                    && lastSleepCamWarnMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
+                    __android_log_write(
+                        ANDROID_LOG_WARN,
+                        "Playback",
+                        "readRenderedCamera: real camera orientation unavailable/stale while sleeping; omitting sleepingView"
+                    );
+                }
+            }
+        }
         if (frame != overlay.frameCount()) return failure(ErrorCode::Busy, "readRenderedCamera", "Frame changed");
         return result;
     });

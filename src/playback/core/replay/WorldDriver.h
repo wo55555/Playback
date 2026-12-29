@@ -68,6 +68,10 @@ struct WorldDriverTelemetry {
     std::size_t dirtyChunkColumns{};
 
     // Screen preview summary.
+    std::string topScreen;
+    bool        screenOpen{false};
+    int         scheduledPopCount{-1};
+    bool        replayPreview{false};
     bool        hasActiveScreenPreview{};
     int         screenPreviewTicks{};
     int         screenPreviewTriedOpenTick{-1};
@@ -128,8 +132,8 @@ public:
     void               setBulkSeekMode(bool active);
     void               clearPendingDispatches();
     [[nodiscard]] MutationGateStatus prepareMutationForSnapshot();
-    [[nodiscard]] MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward);
-    [[nodiscard]] bool               canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const;
+    [[nodiscard]] MutationGateStatus prepareMutationForSeek(int targetTick, bool inPlace);
+    [[nodiscard]] bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection, bool inPlacePlan = true) const;
     void                             onSeekRedirectedInPlace(int newTargetTick);
     void               beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp);
     [[nodiscard]] bool flushSeekLandingChunks();
@@ -237,9 +241,10 @@ private:
     );
     void               resetScreenPreview();
     void               trackScreenPacket(uint16_t packetId, std::string_view payload);
-    [[nodiscard]] bool canOpenScreenPreview() const;
-    void               openScreenPreview(RecordedScreen const& screen);
+    [[nodiscard]] bool canOpenScreenPreview(game::SessionState const& top) const;
+    void               openScreenPreview(RecordedScreen const& screen, game::SessionState const& top, bool reopen);
     bool               closeScreenPreview();
+    bool               closeScreenPreview(game::SessionState const& top);
     void               tickScreenPreview();
 
     // WorldDriverEnvironment.cpp: restore provider overrides before leaving the world.

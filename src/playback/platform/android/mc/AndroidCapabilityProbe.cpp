@@ -219,7 +219,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     add(snapshot.fmodCapture, "startCapture", p.hasFmodCaptureAnchors, audio, p.fmodCaptureBound, mixer);
     add(snapshot.exportClock, "setExportClockOverride", p.hasExportClockAnchors, clock, p.exportClockBound, egl);
     add(snapshot.screenPreview,
-        "requestFrameCapture",
+        "view.screenPreview",
         p.hasScreenPreviewAnchors,
         preview,
         p.screenPreviewBound,

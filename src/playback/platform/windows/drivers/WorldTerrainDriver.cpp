@@ -9,6 +9,7 @@
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/game_refs/OwnerPtr.h"
 #include "mc/network/MinecraftPackets.h"
+#include "mc/network/NetworkIdentifier.h"
 #include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/util/VarIntDataOutput.h"
@@ -182,6 +183,8 @@ std::optional<bool> hasBlockEntity(Context& c, WorldGuard g, int x, int y, int z
     if (check(c, g, __func__).code != ErrorCode::None) return std::nullopt;
     auto* player = local();
     if (!player || !player->hasDimension()) return std::nullopt;
+    auto const chunk = column({x >> 4, z >> 4});
+    if (!columnReady(chunk)) return std::nullopt;
     BlockSource const* source = player->getDimension().mBlockSource->get();
     if (!source) return std::nullopt;
     return source->getBlockEntity({x, y, z}) != nullptr;
@@ -189,19 +192,44 @@ std::optional<bool> hasBlockEntity(Context& c, WorldGuard g, int x, int y, int z
     return std::nullopt;
 }
 
+std::optional<bool> hasPendingChunkLoads(Context& c, WorldGuard g) try {
+    if (check(c, g, __func__).code != ErrorCode::None) return std::nullopt;
+    auto* handler = c.networkHandler;
+    if (!handler) return std::nullopt;
+    return !handler->mPendingChunks->empty() || !handler->mConnectionPausedCallbacks->empty();
+} catch (...) {
+    return std::nullopt;
+}
+
 SubChunkPresence readSubChunkPresence(Context& c, WorldGuard g, ColumnKey key, int8_t y) try {
     if (check(c, g, __func__).code != ErrorCode::None || !local()->getDimension().mChunkSource) return {};
     auto chunk = column(key);
-    SubChunkPresence result{SubChunkResidency::Missing, true};
+    SubChunkPresence result{SubChunkResidency::Missing, true, false};
     if (chunk) {
-        if (!columnReady(chunk)) return {};
+        auto const initial = stateOf(chunk);
+        if (!initial.loaded) return {};
+        result = {SubChunkResidency::Unknown, false, false};
         auto* sub = chunk->getSubChunk(short(y));
-        if (!sub) return {};
-        using S = SubChunk::SubChunkState;
-        auto state = static_cast<S>(sub->mSubChunkState);
-        if (!core::replay::terrainSectionReadable(sectionState(state))) return {};
-        result = {sub->isPlaceHolderSubChunk() ? SubChunkResidency::Missing : SubChunkResidency::Resident};
-        if (!columnReady(chunk) || state != static_cast<S>(sub->mSubChunkState)) return {};
+        auto const stable = [&] {
+            auto const current = stateOf(chunk);
+            return current.loaded && current.empty == initial.empty && chunk->getSubChunk(short(y)) == sub;
+        };
+        if (sub) {
+            using S = SubChunk::SubChunkState;
+            auto const state   = static_cast<S>(sub->mSubChunkState);
+            auto const section = sectionState(state);
+            if (core::replay::terrainSectionReadable(section)) {
+                bool const placeholder = sub->isPlaceHolderSubChunk();
+                if (!stable() || state != static_cast<S>(sub->mSubChunkState)
+                    || placeholder != sub->isPlaceHolderSubChunk())
+                    return {};
+                // Keep request recovery unknown for empty client columns, as before.
+                if (!initial.empty) result.state = placeholder ? SubChunkResidency::Missing : SubChunkResidency::Resident;
+                result.sectionReady = !placeholder && core::replay::terrainSectionOpenReady(section);
+                result.needsRequest = (section == core::replay::TerrainSectionState::NeedsRequest);
+            }
+            if (!stable() || state != static_cast<S>(sub->mSubChunkState)) return {};
+        } else if (!stable()) return {};
     }
     return check(c, g, __func__).code == ErrorCode::None ? result : SubChunkPresence{};
 } catch (...) {
@@ -534,6 +562,9 @@ public:
     }
     std::optional<bool> hasBlockEntity(game::WorldGuard guard, int x, int y, int z) override {
         return game::world::terrain::hasBlockEntity(mContext, guard, x, y, z);
+    }
+    std::optional<bool> hasPendingChunkLoads(game::WorldGuard guard) override {
+        return game::world::terrain::hasPendingChunkLoads(mContext, guard);
     }
     game::Result<game::BlockPickResult> pickBlock(game::WorldGuard guard, game::Vec3 start, game::Vec3 end) override {
         return game::world::terrain::pickBlock(mContext, guard, start, end);

@@ -68,7 +68,7 @@ constexpr CapabilityCase kCases[] = {
      &Input::resourcePacksBound                                                                                                      },
     {"startCapture",                &Snapshot::fmodCapture,        &Input::hasFmodCaptureAnchors,     &Input::fmodCaptureBound       },
     {"setExportClockOverride",      &Snapshot::exportClock,        &Input::hasExportClockAnchors,     &Input::exportClockBound       },
-    {"requestFrameCapture",         &Snapshot::screenPreview,      &Input::hasScreenPreviewAnchors,   &Input::screenPreviewBound     },
+    {"view.screenPreview",          &Snapshot::screenPreview,      &Input::hasScreenPreviewAnchors,   &Input::screenPreviewBound     },
     {"requestBlockPick",            &Snapshot::blockRaycast,       &Input::hasBlockRaycastAnchors,    &Input::blockRaycastBound      },
     {"packetCapture",               &Snapshot::packetCapture,      &Input::hasPacketCaptureAnchors,   &Input::packetCaptureBound     },
     {"packetCodec",                 &Snapshot::packetCodec,        &Input::hasPacketCodecAnchors,     &Input::packetCodecBound       },
@@ -88,6 +88,7 @@ constexpr CapabilityCase kCases[] = {
     {"setParticleAgingPaused",      &Snapshot::particleAging,      &Input::hasParticleAgingAnchors,   &Input::particleAgingBound     },
 };
 static_assert(std::size(kCases) == 40);
+static_assert(AndroidGameRuntime::kMaxContainerKeepOpenHooks == 32);
 
 using Field = game::CapabilityState Snapshot::*;
 struct Dependency {

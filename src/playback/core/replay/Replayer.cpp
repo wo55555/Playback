@@ -2335,10 +2335,12 @@ bool Replayer::beginExportTimeline(int startTick) {
 bool Replayer::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     std::lock_guard     owner(mArchiveOwnerMutex);
     std::optional<bool> pauseNotify;
+    bool                notifyExportInit = false;
     auto const          world            = mDriver.worldState();
     bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mDriver.isReplaySettled();
     {
         std::lock_guard lock(mMutex);
+        notifyExportInit = mExport.phase() == ReplayExportTimelinePhase::Continuous;
         if (!mExport.beginCutSeek(targetTick, exportTimelineSettleLocked(world, injectionPending), forceSnapshot)) {
             return false;
         }
@@ -2348,6 +2350,7 @@ bool Replayer::beginExportCutSeek(int targetTick, bool forceSnapshot) {
         queueExportSeekLocked(targetTick, forceSnapshot);
     }
     if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
+    if (notifyExportInit) mDriver.onExportTimeline(true);
     notifyPendingSeekOwned();
     return true;
 }

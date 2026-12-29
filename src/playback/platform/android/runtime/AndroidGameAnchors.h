@@ -545,6 +545,10 @@ struct AndroidGameAnchors {
     uintptr_t cnhHandleAddPlayerVa   = 0;
     int       necPlayerAuthInputSlot = -1;
 
+    // Optional libc++ map sizes in LegacyClientNetworkHandler.
+    int32_t lcnhPendingChunksSizeOff     = -1;
+    int32_t lcnhDeferredCallbacksSizeOff = -1;
+
     // Native Bedrock JSON UI anchors (optional)
     uintptr_t vtableScreenController      = 0;
     size_t    scSlotCount                 = 0;
@@ -659,6 +663,18 @@ struct AndroidGameAnchors {
     int       playerPortalEffectTimeOff         = -1;
     int       playerOPortalEffectTimeOff        = -1;
     uintptr_t hudVignetteRendererRenderVa       = 0;
+    int32_t   hudVignetteBrightnessOff          = -1; // Optional: HudVignetteRenderer brightness float offset
+    uintptr_t uiControlGetPropertyBagVa         = 0;  // Optional: UIControl::getPropertyBag()
+    uintptr_t jsonValueIsNullVa                 = 0;  // Optional: Json::Value::isNull() const
+    uintptr_t jsonValueIsObjectVa               = 0;  // Optional: Json::Value::isObject() const
+    uintptr_t jsonValueIsMemberVa               = 0;  // Optional: Json::Value::isMember(char const*) const
+    uintptr_t jsonValueIndexVa                  = 0;  // Optional: Json::Value::operator[](char const*)
+    uintptr_t jsonValueIsNumericVa              = 0;  // Optional: Json::Value::isNumeric() const
+    uintptr_t jsonValueAsFloatVa                = 0;  // Optional: Json::Value::asFloat(float) const
+    uintptr_t jsonValueCtorDoubleVa             = 0;  // Optional: Json::Value::Value(double)
+    uintptr_t jsonValueMoveAssignVa             = 0;  // Optional: Json::Value::operator=(Json::Value&&)
+    uintptr_t jsonValueDtorVa                   = 0;  // Optional: Json::Value::~Value()
+    uintptr_t jsonValueRemoveMemberVa           = 0;  // Optional: Json::Value::removeMember(char const*)
     uintptr_t mapItemGetMapIdVa                 = 0;
     uintptr_t onScreenEffectRenderVa            = 0;
     uintptr_t itemInHandRendererOverlayRenderVa = 0;

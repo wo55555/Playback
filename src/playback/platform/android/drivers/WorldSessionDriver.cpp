@@ -96,6 +96,10 @@ Status applied(bool result, char const* name) {
 
 } // namespace playback::game::world
 
+namespace playback::platform::android::detail {
+[[nodiscard]] std::string formatServerBusyReason(AndroidGameRuntime const& rt, void* ci);
+} // namespace playback::platform::android::detail
+
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world;
@@ -116,11 +120,40 @@ core::replay::ReplaySessionFacts launchFacts(LaunchStatus const& launch) {
 }
 
 core::replay::ReplaySessionFacts worldFacts(Runtime const& rt, LaunchStatus const& launch, bool serverActive) {
-    auto facts      = launchFacts(launch);
-    facts.inWorld   = rt.isInWorld();
-    facts.inServer  = serverActive;
-    facts.leaveDone = rt.isLeaveGameDone();
+    auto facts            = launchFacts(launch);
+    facts.inWorld         = rt.isInWorld();
+    facts.inServer        = rt.isInServer();
+    facts.localServerBusy = serverActive;
+    facts.leaveDone       = rt.isLeaveGameDone();
     return facts;
+}
+
+std::string buildLifecycleRejectDetail(
+    core::replay::ReplaySessionFacts const& facts,
+    std::string_view                        id,
+    bool                                    checkDeleteIds,
+    std::string_view                        serverDetail
+) {
+    std::string detail;
+    auto        append = [&](std::string_view flag) {
+        if (!detail.empty()) detail += ',';
+        detail += flag;
+    };
+    if (facts.inWorld) append("inWorld");
+    if (facts.inServer) append("reportsInServer");
+    if (facts.localServerBusy) {
+        if (!serverDetail.empty()) append(serverDetail);
+        else append("localServer");
+    }
+    if (!facts.leaveDone) append("!leaveDone");
+    if (checkDeleteIds) {
+        if (facts.activeId == id) append("activeId==id");
+        if (facts.launchPending && facts.launchId == id) append("launchPending");
+    } else if (facts.launchPending) {
+        append("launchPending");
+    }
+    if (detail.empty()) detail = "busy";
+    return detail;
 }
 } // namespace
 
@@ -141,6 +174,18 @@ class AndroidWorldSessionDriver final : public game::IWorldSessionCap {
     // Shared so async delete callbacks cannot outlive the driver; guarded by progress->mutex.
     std::shared_ptr<std::unordered_map<std::string, DeleteProgress>> mDeleteStates =
         std::make_shared<std::unordered_map<std::string, DeleteProgress>>();
+    std::string                                                      mLastDeleteRejectLog;
+    std::chrono::steady_clock::time_point                            mLastDeleteRejectLogAt{};
+
+    bool shouldLogDeleteReject(std::string const& key) {
+        auto const now = std::chrono::steady_clock::now();
+        if (mLastDeleteRejectLog != key || now - mLastDeleteRejectLogAt >= std::chrono::seconds(2)) {
+            mLastDeleteRejectLog   = key;
+            mLastDeleteRejectLogAt = now;
+            return true;
+        }
+        return false;
+    }
 
 public:
     explicit AndroidWorldSessionDriver(game::Context& c) : mContext(c) {}
@@ -416,17 +461,35 @@ Status AndroidWorldSessionDriver::launchReplayWorld(LaunchWorldRequest const& re
         // Launch precedes the live Level; only the native bindings can be checked here.
         if (!rt.canLaunchReplayWorld() || (request.usePersistentChunks && !mc::persistentChunksBound(rt)))
             return unavailable("launchReplayWorld");
-        bool const serverActive = rt.isAnyServerActive();
-        auto       progress     = c.progress;
+        bool const  serverActive = rt.isAnyServerActive();
+        auto        progress     = c.progress;
+        std::string busyDetail;
         {
             std::lock_guard lock(progress->mutex);
+            auto const facts    = worldFacts(rt, progress->launch, serverActive);
             auto const decision = core::replay::decideReplayLaunch(
-                worldFacts(rt, progress->launch, serverActive), request.levelId, request.initialDimensionId
+                facts, request.levelId, request.initialDimensionId
             );
-            if (decision != ReplayLifecycleDecision::Allow)
-                return failure(ErrorCode::Busy, "launchReplayWorld", "World active");
-            mLaunchCancelled = std::make_shared<bool>(false);
-            progress->launch = {NativeProgress::Pending, request.levelId, {}};
+            if (decision != ReplayLifecycleDecision::Allow) {
+                busyDetail = buildLifecycleRejectDetail(
+                    facts,
+                    request.levelId,
+                    /*checkDeleteIds=*/false,
+                    serverActive ? platform::android::detail::formatServerBusyReason(
+                                       rt, c.clientInstance.load(std::memory_order_acquire)
+                                   )
+                                 : std::string{}
+                );
+            } else {
+                mLaunchCancelled = std::make_shared<bool>(false);
+                progress->launch = {NativeProgress::Pending, request.levelId, {}};
+            }
+        }
+        if (!busyDetail.empty()) {
+            log::warn(
+                c, "AndroidWorldSessionDriver::launchReplayWorld busy id={} reason={}", request.levelId, busyDetail
+            );
+            return failure(ErrorCode::Busy, "launchReplayWorld", busyDetail);
         }
         auto spec = core::protocol::makeReplayLaunchSpec(
             request,
@@ -489,29 +552,65 @@ Status AndroidWorldSessionDriver::deleteReplayWorld(std::string_view id) {
     return onGameThread(c, "deleteReplayWorld", {}, [&](Runtime& rt) -> Status {
         if (!core::replay::isReplayWorldId(id) || std::filesystem::path(id).has_parent_path())
             return invalid("deleteReplayWorld");
-        bool const serverActive = rt.isAnyServerActive();
-        if (serverActive) return failure(ErrorCode::Busy, "deleteReplayWorld", "Server active");
-        auto const        world = rt.activeWorldIdentity();
+        bool const        serverActive = rt.isAnyServerActive();
         std::string const levelId(id);
         auto              progress = c.progress;
         auto              states   = mDeleteStates;
+        if (serverActive) {
+            auto const serverDetail = platform::android::detail::formatServerBusyReason(
+                rt, c.clientInstance.load(std::memory_order_acquire)
+            );
+            bool logNow = false;
+            {
+                std::lock_guard lock(progress->mutex);
+                logNow = shouldLogDeleteReject(levelId + ":server:" + serverDetail);
+            }
+            if (logNow) {
+                log::warn(
+                    c,
+                    "AndroidWorldSessionDriver::deleteReplayWorld rejected id={} reason=Server active ({})",
+                    levelId,
+                    serverDetail
+                );
+            }
+            return failure(ErrorCode::Busy, "deleteReplayWorld", "Server active: " + serverDetail);
+        }
+        auto const  world = rt.activeWorldIdentity();
+        std::string busyDetail;
+        bool        shouldLogBusy = false;
         {
             std::lock_guard lock(progress->mutex);
             auto            facts = worldFacts(rt, progress->launch, serverActive);
             facts.activeId        = world.levelId;
             auto const decision   = core::replay::decideReplayDelete(facts, id);
             if (decision == ReplayLifecycleDecision::Invalid) return invalid("deleteReplayWorld");
-            if (decision != ReplayLifecycleDecision::Allow)
-                return failure(ErrorCode::Busy, "deleteReplayWorld", "World active or leave pending");
-            if (auto it = states->find(levelId); it != states->end()) {
+            if (decision != ReplayLifecycleDecision::Allow) {
+                busyDetail    = buildLifecycleRejectDetail(facts, id, /*checkDeleteIds=*/true, {});
+                shouldLogBusy = shouldLogDeleteReject(levelId + ":busy:" + busyDetail);
+            } else if (auto it = states->find(levelId); it != states->end()) {
                 if (it->second == DeleteProgress::Pending)
                     return failure(ErrorCode::Busy, "deleteReplayWorld", "Delete pending");
                 auto const state = it->second;
                 states->erase(it);
-                if (state == DeleteProgress::Succeeded) return okStatus();
+                if (state == DeleteProgress::Succeeded) {
+                    if (progress->launch.levelId == id) progress->launch = {};
+                    return okStatus();
+                }
                 return failure(ErrorCode::Failed, "deleteReplayWorld", "Async delete failed");
+            } else {
+                (*states)[levelId] = DeleteProgress::Pending;
             }
-            (*states)[levelId] = DeleteProgress::Pending;
+        }
+        if (!busyDetail.empty()) {
+            if (shouldLogBusy) {
+                log::warn(
+                    c,
+                    "AndroidWorldSessionDriver::deleteReplayWorld rejected id={} reason={}",
+                    levelId,
+                    busyDetail
+                );
+            }
+            return failure(ErrorCode::Busy, "deleteReplayWorld", "World active or leave pending: " + busyDetail);
         }
         auto root        = rt.worldsRootPath();
         auto const& a    = rt.anchors();

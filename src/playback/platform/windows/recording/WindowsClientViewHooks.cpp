@@ -1,5 +1,6 @@
 #include "WindowsRecordingHooksInternal.h"
 
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/platform/windows/mc/Context.h"
@@ -17,8 +18,13 @@
 #include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
+
+namespace playback::platform::windows::mc {
+core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet const&, game::SimulationMode const&);
+}
 
 namespace playback::platform::windows::recording {
 namespace {
@@ -43,8 +49,10 @@ struct ClientViewHookState {
 
 // The replay world's own server keeps resyncing the observer's inventory, which overwrites the HUD the replay shows.
 // Only recorded (injected) inventory packets may reach the observer while the replay world is isolated.
-bool dropLocalHudPacket(Packet const* packet) {
-    return mc::isolate(packet);
+bool dropLocalHudPacket(::Packet const& packet) {
+    auto const context = mc::replayIsolationContext(packet, mc::simulationMode());
+    auto const id      = static_cast<uint16_t>(packet.getId());
+    return core::protocol::decideReplayPacketIsolation(context, id) == core::protocol::ReplayPacketIsolation::Drop;
 }
 
 } // namespace
@@ -58,7 +66,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&   source,
     InventorySlotPacket const& packet
 ) {
-    if (dropLocalHudPacket(&packet)) return;
+    if (dropLocalHudPacket(packet)) return;
     origin(source, packet);
 }
 
@@ -71,7 +79,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&      source,
     InventoryContentPacket const& packet
 ) {
-    if (dropLocalHudPacket(&packet)) return;
+    if (dropLocalHudPacket(packet)) return;
     origin(source, packet);
 }
 
@@ -84,7 +92,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&  source,
     PlayerHotbarPacket const& packet
 ) {
-    if (dropLocalHudPacket(&packet)) return;
+    if (dropLocalHudPacket(packet)) return;
     origin(source, packet);
 }
 
@@ -97,7 +105,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&            source,
     std::shared_ptr<MobEquipmentPacket> packet // NOLINT
 ) {
-    if (packet && dropLocalHudPacket(packet.get())) return;
+    if (packet && dropLocalHudPacket(*packet)) return;
     origin(source, std::move(packet));
 }
 

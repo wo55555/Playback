@@ -182,6 +182,10 @@ bool EditorContext::followingRecordedPlayer() const noexcept {
     return mReplayer.isFollowingRecordedPlayer();
 }
 
+bool EditorContext::isWaitingForScreenClose() const noexcept {
+    return mReplayer.isWaitingForScreenClose();
+}
+
 void EditorContext::publishPreviewFlagsLocked() noexcept {
     std::uint8_t bits{};
     if (mState.paused) bits |= Paused;

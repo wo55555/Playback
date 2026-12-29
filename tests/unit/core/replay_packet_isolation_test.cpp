@@ -1,5 +1,6 @@
 #include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/game/caps/WorldTypes.h"
 
 #include "testing/test_framework.h"
 
@@ -34,6 +35,18 @@ TEST(ReplayPacketIsolationTest, DropsRecordedWorldPacketsAfterJoin) {
         decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
         ReplayPacketIsolation::Drop
     );
+}
+
+TEST(ReplayPacketIsolationTest, ForwardsContainerCloseAcksAndInjectedClosesOnly) {
+    auto context                        = joinedReplay();
+    context.dropLocalServerWorldPackets = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ContainerClose), ReplayPacketIsolation::Drop);
+    context.containerCloseIsAck = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ContainerClose), ReplayPacketIsolation::Forward);
+    context.containerCloseIsAck = false;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ContainerClose), ReplayPacketIsolation::Drop);
+    context.injected = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ContainerClose), ReplayPacketIsolation::Forward);
 }
 
 TEST(ReplayPacketIsolationTest, ForwardsPacketsTheReplayDoesNotReplace) {
@@ -240,6 +253,69 @@ TEST(ReplayPacketIsolationTest, DimensionTransitionAllowsTerrainChunksOnly) {
     context.dimensionTransitionPending = false;
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
     EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Drop);
+}
+
+TEST(ReplayPacketIsolationTest, TransitionTerrainRequiresTheTargetDimensionAndALiveSession) {
+    auto context                        = joinedReplay();
+    context.dropLocalServerWorldPackets = true;
+    context.dimensionTransitionPending  = true;
+    game::DimensionStatus transition{game::NativeProgress::Pending, 17, 1, false, {}};
+    auto checkTerrain = [&](ReplayTransitionChunkTarget target, std::optional<int32_t> dimension,
+                            ReplayPacketIsolation expected) {
+        context.transitionChunkAllowed = target.allows(dimension);
+        EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), expected);
+        EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), expected);
+        EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+        EXPECT_EQ(
+            decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+            ReplayPacketIsolation::Drop
+        );
+    };
+    auto const target = replayTransitionChunkTarget(transition, 17, false, true);
+    checkTerrain(target, 1, ReplayPacketIsolation::Forward);
+    checkTerrain(target, 0, ReplayPacketIsolation::Drop);
+    checkTerrain(target, std::nullopt, ReplayPacketIsolation::Drop);
+    checkTerrain(replayTransitionChunkTarget(transition, 0, true, true), 1, ReplayPacketIsolation::Drop);
+    checkTerrain(replayTransitionChunkTarget(transition, 18, true, true), 1, ReplayPacketIsolation::Drop);
+    checkTerrain(replayTransitionChunkTarget(transition, 17, false, false), 1, ReplayPacketIsolation::Drop);
+
+    context.dimensionTransitionPending = false;
+    context.transitionChunkAllowed     = replayTransitionChunkTarget(transition, 17, true, false).allows(1);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Drop);
+
+    // Windows can bind a new session at the destination before the acknowledgment clears.
+    context.dimensionTransitionPending = true;
+    transition.progress                = game::NativeProgress::Ready;
+    checkTerrain(replayTransitionChunkTarget(transition, 18, false, true, 18), 1, ReplayPacketIsolation::Forward);
+    transition.progress = game::NativeProgress::Failed;
+    checkTerrain(replayTransitionChunkTarget(transition, 17, true, true), 1, ReplayPacketIsolation::Drop);
+}
+
+TEST(ReplayPacketIsolationTest, OnlySuppressesServedSubChunkRequestsInTheJoinedReplayWorld) {
+    ReplayOutboundContext context{.replayActive = true, .worldJoined = true, .matchesReplayWorld = true};
+    auto dropsRequest = [&] {
+        return shouldDropClientToServerPacketDuringReplay(PacketIds::SubChunkRequestPacket, context);
+    };
+    EXPECT_FALSE(dropsRequest());
+    context.delivery = ReplayRequestDelivery::ServedByReplay;
+    EXPECT_TRUE(dropsRequest());
+    EXPECT_FALSE(shouldDropClientToServerPacketDuringReplay(PacketIds::CommandRequest, context));
+
+    context.dimensionTransitionPending = true;
+    EXPECT_FALSE(dropsRequest());
+    context.dimensionTransitionPending = false;
+    context.waitingForDimensionAck     = true;
+    EXPECT_FALSE(dropsRequest());
+    context.waitingForDimensionAck = false;
+    context.matchesReplayWorld     = false;
+    EXPECT_FALSE(dropsRequest());
+    context.matchesReplayWorld = true;
+    context.worldJoined        = false;
+    EXPECT_FALSE(dropsRequest());
+    context.worldJoined  = true;
+    context.replayActive = false;
+    EXPECT_FALSE(dropsRequest());
 }
 
 TEST(ReplayPacketIsolationTest, ItemRegistryReplacesWithRecordedWhenAvailable) {

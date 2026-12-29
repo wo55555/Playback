@@ -13,7 +13,7 @@
 namespace playback::game {
 struct SessionState {
     WorldGuard guard{};
-    bool inWorld{}, worldReady{}, networkReady{}, inServer{};
+    bool inWorld{}, worldReady{}, networkReady{}, inServer{}, localServerBusy{};
     bool loadingScreenVisible{}, waitingForDimensionAck{}, playerAvailable{}, clientAvailable{};
     bool readyToRender{}, leaveDone{}, localIdentityTrusted{}, screenOpen{}, replayPreview{};
     std::uint64_t connectionId{};

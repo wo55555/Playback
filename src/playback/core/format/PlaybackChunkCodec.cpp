@@ -1227,8 +1227,10 @@ PlaybackChunkReader::readConfigurationPackets(std::optional<uint16_t> filterPack
     return packets;
 }
 
-std::vector<ModChannelDictEntry> PlaybackChunkReader::readSnapshotModChannelDict() const {
+std::vector<ModChannelDictEntry>
+PlaybackChunkReader::readSnapshotModChannelDict(std::vector<ModDataEntry>* outBaselines) const {
     std::vector<ModChannelDictEntry> entries;
+    if (outBaselines) outBaselines->clear();
     if (!mIsOpen || mSnapshotOffset >= mActionsOffset) {
         return entries;
     }
@@ -1237,20 +1239,25 @@ std::vector<ModChannelDictEntry> PlaybackChunkReader::readSnapshotModChannelDict
         mStream.view().substr(static_cast<std::size_t>(mSnapshotOffset), mSnapshotSize);
     bool const ok =
         scanRegionFrames(snapshotBytes, mActionTable, [&](std::string_view actionName, std::string_view payload) {
-            if (actionName != core::action::ActionNames::ModChannelDict) {
-                return;
-            }
-            ByteBuffer dictBuf(payload);
-            if (auto decoded = readModChannelDict(dictBuf); decoded && dictBuf.mReadPointer == dictBuf.view().size()) {
-                entries.insert(
-                    entries.end(),
-                    std::make_move_iterator(decoded->begin()),
-                    std::make_move_iterator(decoded->end())
-                );
+            auto append = [&](auto decode, auto& dest) {
+                ByteBuffer buf(payload);
+                if (auto decoded = decode(buf); decoded && buf.mReadPointer == buf.view().size()) {
+                    dest.insert(
+                        dest.end(),
+                        std::make_move_iterator(decoded->begin()),
+                        std::make_move_iterator(decoded->end())
+                    );
+                }
+            };
+            if (actionName == core::action::ActionNames::ModChannelDict) {
+                append(readModChannelDict, entries);
+            } else if (outBaselines && actionName == core::action::ActionNames::ModStateBaseline) {
+                append(readModStateBaseline, *outBaselines);
             }
         });
     if (!ok) {
         entries.clear();
+        if (outBaselines) outBaselines->clear();
     }
     return entries;
 }

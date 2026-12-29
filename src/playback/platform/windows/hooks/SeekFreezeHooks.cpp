@@ -39,7 +39,8 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto& c = game::activeContext();
     auto const mode = platform::windows::mc::simulationMode();
-    bool const seeking = mode.joined && c.onOwner() && c.editorContext && c.editorContext->snapshot().seekPending;
+    auto const* ctx = mode.joined && c.onOwner() ? c.editorContext : nullptr;
+    bool const seeking = ctx && ctx->snapshot().seekPending;
     auto const session = game::client::sessionState(c);
     auto const step    = gController.evaluateGraphicsUpdate(
         core::replay::SeekFreezeInputs{
@@ -49,7 +50,8 @@ LL_TYPE_INSTANCE_HOOK(
                                         || exporting::isOfflineRenderActivityActive(),
             .seekPending                = seeking,
             .dimensionTransitionPending = (mode.joined && mode.dimensionTransitionPending) || session.waitingForDimensionAck,
-            .waitingForScreenClose      = session.screenOpen || session.loadingScreenVisible,
+            .waitingForScreenClose      = session.screenOpen || session.loadingScreenVisible
+                                        || (ctx && ctx->isWaitingForScreenClose()),
         },
         std::chrono::steady_clock::now()
     );

@@ -233,6 +233,7 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     std::optional<bool> hasBlockEntity(WorldGuard guard, int x, int y, int z) override {
         return record().hasBlockEntity(guard, x, y, z);
     }
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
     Result<WorldSample> sampleWorld(WorldGuard guard) override { return record().sampleWorld(guard); }
     Result<BlockPickResult> pickBlock(WorldGuard guard, Vec3 start, Vec3 end) override {
         return record().pickBlock(guard, start, end);

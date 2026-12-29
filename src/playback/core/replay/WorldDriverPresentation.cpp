@@ -526,10 +526,12 @@ void WorldDriver::setFollowingRecorder(bool following, bool firstPerson) {
     publishCompatSnapshot();
     if (!changed) return;
     if (following) {
-        if (auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick)) openScreenPreview(*wanted);
+        mScreenPreviewState.resetTriedOpenTick();
+        auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
+        if (wanted && !mScreenPreviewState.closing())
+            openScreenPreview(*wanted, mHost.clientSession().sessionState(), true);
     } else {
-        if (mScreenPreviewState.active()) closeScreenPreview();
-        else if (mPresentation.visibility.screenPreview) setScreenPreview(false);
+        closeScreenPreview();
         mScreenPreviewState.resetTriedOpenTick();
     }
 }
@@ -539,9 +541,9 @@ void WorldDriver::syncPreviewAfterSeek() {
     enforceReplayWorldTime();
     if (!capabilities().supportsScreenPreview || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;
     auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
-    if (mScreenPreviewState.active() || !wanted) closeScreenPreview();
     mScreenPreviewState.resetTriedOpenTick();
-    if (wanted) openScreenPreview(*wanted);
+    if (closeScreenPreview() || !wanted || !mFollowingRecorder) return;
+    openScreenPreview(*wanted, mHost.clientSession().sessionState(), true);
 }
 
 void WorldDriver::resetScreenPreview() {
@@ -582,30 +584,38 @@ void WorldDriver::trackScreenPacket(uint16_t packetId, std::string_view payload)
         }
         return;
     }
-    if (tracked.shouldReplaceActive) closeScreenPreview();
-    if (tracked.shouldOpenNow && tracked.screen) openScreenPreview(*tracked.screen);
+    if (tracked.shouldReplaceActive) {
+        closeScreenPreview();
+        mScreenPreviewState.resetTriedOpenTick();
+    }
+    if (tracked.shouldOpenNow && tracked.screen && !mScreenPreviewState.closing()
+        && tracked.screen->openTick != mScreenPreviewState.triedOpenTick()) {
+        openScreenPreview(*tracked.screen, mHost.clientSession().sessionState(), false);
+    }
 }
 
-bool WorldDriver::canOpenScreenPreview() const {
+bool WorldDriver::canOpenScreenPreview(game::SessionState const& top) const {
     return mFollowingRecorder && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
-        && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !shouldInterruptCurrentTick()
+        && !mScreenPreviewState.closing() && !mScreenPreviewState.active() && !isSeekDrainPending() && isReplaySettled()
         && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
-        && mHost.clientSession().sessionState().inWorld && !mHost.clientSession().sessionState().screenOpen;
+        && top.inWorld && !top.screenOpen && top.scheduledPopCount <= 0 && !isReplayPoppableScreen(top.screenName);
 }
 
-void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
+void WorldDriver::openScreenPreview(RecordedScreen const& screen, game::SessionState const& top, bool reopen) {
+    auto const header = screenHeader(screen.packetId, screen.payload);
     auto const skip = [&](std::string_view action, bool markTried = false) {
         notePreviewSkip(mScreenPreviewState, mHost.system(), screen.packetId, screen.openTick, action, markTried);
     };
-    if (!canOpenScreenPreview()) {
+    if (!canOpenScreenPreview(top)) {
         if (!mFollowingRecorder) return skip("skip:notFollowing");
         if (mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot) return skip("skip:seeking");
         if (mExportInitializing) return skip("skip:exportInit");
+        if (isSeekDrainPending()) return skip("skip:drainPending", false);
+        if (!isReplaySettled()) return skip("skip:notSettled", false);
         if (mScreenPreviewState.active()) return skip("skip:alreadyOpen");
-        if (isWaitingForScreenClose() || mHost.clientSession().sessionState().screenOpen) return skip("skip:screenBusy");
+        if (mScreenPreviewState.closing() || top.screenOpen || top.scheduledPopCount > 0) return skip("skip:screenBusy");
         return skip("skip:notReady");
     }
-    auto const header = screenHeader(screen.packetId, screen.payload);
     if (!header) return skip("skip:invalidHeader", true);
     if (screen.packetId == protocol::PacketIds::ContainerOpen && header->containerType == -1)
         return skip("skip:inventory", true);
@@ -625,8 +635,17 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
             return skip("skip:entityMissing");
     } else if (screen.packetId == protocol::PacketIds::ContainerOpen
                && containerTypeNeedsBlockEntity(header->containerType)) {
+        auto const presence = mHost.terrain().readSubChunkPresence(
+            guard, {header->blockX >> 4, header->blockZ >> 4}, static_cast<int8_t>(header->blockY >> 4)
+        );
         auto const present = mHost.terrain().hasBlockEntity(guard, header->blockX, header->blockY, header->blockZ);
+        auto const pendingLoads = mHost.terrain().hasPendingChunkLoads(guard);
+        if (presence.sectionReady == false) return skip("skip:subChunkNotReady", false);
         if (present == false) return skip("skip:blockEntityMissing");
+        if (pendingLoads == true
+            && mScreenPreviewState.shouldWaitForChunkLoads(screen.openTick, ReplayScreenPreviewState::Clock::now())) {
+            return skip("skip:pendingChunkLoads", false);
+        }
     }
     setScreenPreview(true);
     if (!mPresentation.visibility.screenPreview) return skip("skip:presentationFailed");
@@ -637,72 +656,114 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
     }
     mStreamer.pumpOnGameThread(guard);
     if (!mStreamer.isPacketTicketCompleted(*ticket)) {
-        closeScreenPreview();
+        setScreenPreview(false);
         return skip("skip:deliveryIncomplete");
     }
-    mScreenPreviewState.setActive(preview);
+    mScreenPreviewState.setActive(preview, ReplayScreenPreviewState::Clock::now());
+    if (reopen && isContainerScreenOpener(screen.packetId)) {
+        auto const contents = mScreenPreviewState.containerContentsForInterval(screen.openTick, mCurrentTick);
+        std::size_t queued = 0;
+        for (auto const& packet : contents) {
+            if (!mStreamer.injectGamePacket(packet.packetId, packet.payload)) break;
+            if (++queued % PacketStreamer::kDefaultMaxNormalBatch == 0) mStreamer.pumpOnGameThread(guard);
+        }
+        if (queued % PacketStreamer::kDefaultMaxNormalBatch != 0) mStreamer.pumpOnGameThread(guard);
+    }
 }
 
 bool WorldDriver::closeScreenPreview() {
-    auto const top    = mHost.clientSession().sessionState();
-    auto const active = mScreenPreviewState.active();
-    mScreenPreviewState.clearActive();
+    if (!mScreenPreviewState.active() && !mScreenPreviewState.closing()) {
+        if (mPresentation.visibility.screenPreview) setScreenPreview(false);
+        return false;
+    }
+    return closeScreenPreview(mHost.clientSession().sessionState());
+}
+
+bool WorldDriver::closeScreenPreview(game::SessionState const& top) {
+    mScreenPreviewState.beginClose();
     setScreenPreview(false);
-    if (active) {
+    auto const& closing = mScreenPreviewState.closing();
+    auto const deliver = [&](uint16_t id, std::string_view payload) {
+        if (!hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) return false;
+        auto const guard = activeGuard();
+        // A snapshot or pending seek may discard the stream queue before the next pump.
+        if (mInSnapshot || mStreamer.drainState().injectionQueuePending) {
+            auto const status = mHost.worldPackets().applyPacket(guard, id, payload);
+            report(status);
+            return game::isOk(status);
+        }
+        auto const ticket = mStreamer.injectGamePacket(id, payload);
+        if (!ticket) return false;
+        mStreamer.pumpOnGameThread(guard);
+        return mStreamer.isPacketTicketCompleted(*ticket);
+    };
+    if (mScreenPreviewState.takeClosePacket()) {
         uint16_t    id = protocol::PacketIds::ClientboundCloseScreen;
         std::string payload;
-        if (isContainerScreenOpener(active->packetId)) {
+        if (isContainerScreenOpener(closing->packetId)) {
             id      = protocol::PacketIds::ContainerClose;
             payload = protocol::encodeContainerClose(
-                static_cast<int8_t>(active->id),
-                static_cast<int8_t>(active->type),
+                static_cast<int8_t>(closing->id),
+                static_cast<int8_t>(closing->type),
                 true
             );
         }
-        bool delivered = false;
-        if (hasJoinedReplayWorld() && mStreamer.hasActiveStream()) {
-            auto const guard = activeGuard();
-            // A snapshot or pending seek may discard the stream queue before the next pump.
-            if (mInSnapshot || mStreamer.drainState().injectionQueuePending) {
-                auto const status = mHost.worldPackets().applyPacket(guard, id, payload);
-                report(status);
-                delivered = game::isOk(status);
-            } else if (auto const ticket = mStreamer.injectGamePacket(id, payload)) {
-                mStreamer.pumpOnGameThread(guard);
-                delivered = mStreamer.isPacketTicketCompleted(*ticket);
-            }
-        }
+        bool const delivered = deliver(id, payload);
         if (!delivered) {
-            notePreviewSkip(mScreenPreviewState, mHost.system(), active->packetId, active->openTick, "skip:closeFailed");
+            notePreviewSkip(mScreenPreviewState, mHost.system(), closing->packetId, closing->openTick, "skip:closeFailed");
         }
     }
-    bool const previewActive = active.has_value() || top.replayPreview;
-    bool const poppable      = top.screenOpen && isReplayPoppableScreen(top.screenName);
-    if (previewActive && poppable) {
-        // The close packet may already have exposed a different screen.
-        std::string_view const expected[]{top.screenName};
-        (void)mHost.clientSession().popTopScreenIfExpected(expected);
+    if (mScreenPreviewState.takeCloseAck(top)) {
+        auto const payload = protocol::encodeContainerClose(
+            static_cast<int8_t>(closing->id), static_cast<int8_t>(-9), false
+        );
+        deliver(protocol::PacketIds::ContainerClose, payload);
     }
-    return top.replayPreview || poppable;
+    if (mScreenPreviewState.shouldPopClosingScreen(top)) {
+        // A synthetic close may already have exposed a user screen. Recheck the owned family natively.
+        (void)mHost.clientSession().popTopScreenIfExpected(closing->expectedScreenNames);
+    }
+    if (!closing) mWaitingForScreenClose = false;
+    return mScreenPreviewState.waitingForClose();
 }
 
 void WorldDriver::tickScreenPreview() {
+    auto const top = mHost.clientSession().sessionState();
+    bool const gated = isWaitingForScreenClose();
+    auto const& closing = mScreenPreviewState.closing();
+    if (closing || gated) {
+        if (closing) closeScreenPreview(top);
+        auto const& active = mScreenPreviewState.active();
+        bool const blocked = gated && mScreenPreviewState.blocksMutation(top);
+        // Only this client-tick boundary spends the wait budget and permits another pop.
+        bool const expired = mScreenPreviewState.endCloseTick(blocked);
+        // The final watch tick can make an ack due even when the native screen never appeared.
+        if (expired && closing && isConfirmedIdleHud(top)) closeScreenPreview(top);
+        mWaitingForScreenClose = gated && !expired && (closing || blocked);
+        if (closing || (gated && !active)) return;
+    } else if (mScreenPreviewState.closeWaitTicks() && !mScreenPreviewState.blocksMutation(top)) {
+        mScreenPreviewState.resetCloseWaitTicks();
+    }
     if (!mScreenPreviewState.active()) {
         if (mPresentation.visibility.screenPreview) {
             setScreenPreview(false);
             if (mPresentation.visibility.screenPreview) return;
         }
-        if (!canOpenScreenPreview()) return;
+        if (!canOpenScreenPreview(top)) return;
         auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
-        if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted);
+        if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted, top, true);
         return;
     }
     if (!mFollowingRecorder || shouldInterruptCurrentTick()) {
-        closeScreenPreview();
-    } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
-               && !mHost.clientSession().sessionState().screenOpen) {
+        closeScreenPreview(top);
+        return;
+    }
+    bool const seeking = mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot || mSeekDrainActive;
+    auto const transition = mScreenPreviewState.advanceActive(top, seeking, ReplayScreenPreviewState::Clock::now());
+    if (transition == PreviewTransition::TimedOut) {
+        closeScreenPreview(top);
+    } else if (transition == PreviewTransition::Dismissed) {
         setScreenPreview(false);
-        mScreenPreviewState.clearActive();
     }
 }
 

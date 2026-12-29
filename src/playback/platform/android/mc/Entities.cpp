@@ -195,6 +195,7 @@ std::mutex                                                      gSleepHeightMute
 uint64_t                                                        gSleepHeightSession{};
 std::unordered_map<SleepHeightKey, float, SleepHeightKeyHash>   gSavedStandingHeightOffsets;
 std::chrono::steady_clock::time_point                           gLastSleepStateLog{};
+std::chrono::steady_clock::time_point                           gLastSleepSetFnWarn{};
 
 bool validMotion(Vec3Data v);
 
@@ -265,6 +266,11 @@ bool validMotion(MobWalkAnimationData const& v) {
 bool validMotion(WalkDistData const& v) { return std::isfinite(v.current) && std::isfinite(v.previous); }
 bool validMotion(MovementInterpolatorData const& v) {
     return validMotion(v.pos) && validMotion(v.rot) && std::isfinite(v.headYaw) && v.isActive <= 1;
+}
+bool validMotion(AabbShapeData const& v) {
+    return validMotion(v.min) && validMotion(v.max)
+        && std::isfinite(v.width) && std::isfinite(v.height)
+        && v.width >= 0.0f && v.height >= 0.0f;
 }
 
 template <class T>
@@ -549,6 +555,8 @@ struct ActorMotion {
     SavedComponent<HeadBodyRotData>          head, body;
     SavedComponent<MovementInterpolatorData> movement;
     SavedComponent<MobWalkAnimationData>     walkAnim;
+    SavedComponent<AabbShapeData>            aabb;
+    float                                    heightOffset{};
     SavedComponent<uint8_t>                  swinging;
     SavedComponent<uint8_t>                  swingingHand;
     SavedComponent<int32_t>                  swingTime;
@@ -575,6 +583,14 @@ struct ActorMotion {
         probe(movement, kMovementInterpolatorComponentId);
         bool walkValid = true;
         walkAnim.address = probeEntityComponentAddress(actor, kMobWalkAnimationComponentId, walkAnim.value, walkValid);
+        bool aabbValid = true;
+        aabb.address = probeEntityComponentAddress(actor, kAabbShapeComponentId, aabb.value, aabbValid);
+        float offVal = 0.0f;
+        auto const offProbe = probeEntityComponentBytes(
+            readActorMemory, actor, kOffsetsComponentId, kOffsetsComponentStride, kOffsetsHeightOffsetOff,
+            &offVal, sizeof(offVal)
+        );
+        heightOffset = (offProbe.stage == ProbeStage::ok && std::isfinite(offVal)) ? offVal : 0.0f;
         return valid;
     }
 
@@ -612,9 +628,27 @@ struct ActorMotion {
         if (plan.clearActive) m->isActive = 0;
     }
 
+    void syncAabb(core::replay::EntityRenderPosition const& position) const {
+        if (!aabb.address || !core::replay::isFinitePosition(position)) return;
+        float const width  = std::max(0.0f, aabb.value.width);
+        float const height = std::max(0.0f, aabb.value.height);
+        float const half   = width * 0.5f;
+        float const lift   = std::isfinite(heightOffset) ? heightOffset : 0.0f;
+        aabb.address->min  = Vec3Data{position.x - half, position.y - lift,          position.z - half};
+        aabb.address->max  = Vec3Data{position.x + half, position.y - lift + height, position.z + half};
+    }
+
     void applyRenderPose(core::replay::RenderPoseWritePlan const& plan) const {
         applyPose(plan);
         applyInterp(plan.interp);
+        // Keep AABBShapeComponent aligned with the drawn pose (fire overlay, culling, picking),
+        // restoring the saved box when ScopedEntityRenderPose exits.
+        if (aabb.address) {
+            auto const position = plan.syncAabb
+                ? plan.pos
+                : core::replay::EntityRenderPosition{state.address->pos.x, state.address->pos.y, state.address->pos.z};
+            syncAabb(position);
+        }
     }
 
     void applyRenderFreeze(core::replay::RenderFreezeWritePlan const& plan) const {
@@ -644,6 +678,7 @@ struct ActorMotion {
         applyPose(plan);
         if (plan.interp.clearActive) stopInterpolator(a);
         applyInterp(plan.interp);
+        if (plan.syncAabb) syncAabb(plan.pos);
     }
 
     void applyReset(AndroidGameAnchors const& a, core::replay::ResetWritePlan const& plan) const {
@@ -731,6 +766,7 @@ struct ActorMotion {
         swingingHand.restore();
         swinging.restore();
         walkAnim.restore();
+        aabb.restore();
         movement.restore();
         body.restore();
         head.restore();
@@ -929,9 +965,32 @@ void syncPlayerSleepingState(AndroidGameRuntime& rt, void* actor, bool sleeping)
     }
 
     bool calledSetSleeping = false;
-    if (wasSleeping != sleeping && sleepFns.valid) {
-        reinterpret_cast<SetSleepingFn>(sleepFns.setSleepingVa)(actor, sleeping);
-        calledSetSleeping = true;
+    if (wasSleeping != sleeping) {
+        if (sleepFns.valid) {
+            reinterpret_cast<SetSleepingFn>(sleepFns.setSleepingVa)(actor, sleeping);
+            calledSetSleeping = true;
+        } else {
+            bool shouldWarn = false;
+            auto const now  = std::chrono::steady_clock::now();
+            {
+                std::lock_guard lock(gSleepHeightMutex);
+                if (gLastSleepSetFnWarn.time_since_epoch().count() == 0
+                    || now - gLastSleepSetFnWarn >= std::chrono::seconds(5)) {
+                    gLastSleepSetFnWarn = now;
+                    shouldWarn          = true;
+                }
+            }
+            if (shouldWarn) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "sleepState: Player::setSleeping anchor unavailable actor=0x{:x} vtable=0x{:x} sleeping={} wasSleeping={}",
+                    addr,
+                    vt,
+                    sleeping ? 1 : 0,
+                    wasSleeping ? 1 : 0
+                );
+            }
+        }
     }
 
     if (wasSleeping != sleeping || heightChanged) {
@@ -2048,6 +2107,93 @@ void* detail::cachedActorRenderDispatcher(uint64_t session) noexcept {
     return gActorRenderDispatcherSample.session == session ? gActorRenderDispatcherSample.dispatcher : nullptr;
 }
 
+namespace detail {
+bool tryBeginLevelSimUnpause(
+    void* level, AndroidGameAnchors const& a, void (**outSetter)(void*, bool)
+) noexcept;
+} // namespace detail
+
+namespace {
+struct PausedActorInitKey {
+    uintptr_t actor{};
+    int64_t   uniqueId{};
+    bool operator==(PausedActorInitKey const&) const = default;
+};
+
+struct PausedActorInitKeyHash {
+    size_t operator()(PausedActorInitKey const& k) const noexcept {
+        return std::hash<uintptr_t>{}(k.actor)
+             ^ (std::hash<int64_t>{}(k.uniqueId) * 0x9E3779B97F4A7C15ULL);
+    }
+};
+
+class ScopedColdPausedActorInit {
+public:
+    ScopedColdPausedActorInit(
+        AndroidGameRuntime const& rt,
+        void*                     ci,
+        void*                     actor,
+        bool                      stopping,
+        bool                      inWorld,
+        uint64_t                  session
+    ) noexcept {
+        static thread_local uint64_t lastSession{};
+        static thread_local uint64_t lastSeekGen{};
+        static thread_local std::unordered_set<PausedActorInitKey, PausedActorInitKeyHash> pausedInitDone;
+
+        if (!inWorld || stopping || !rt.isOnGameThread()) {
+            if (!inWorld) {
+                pausedInitDone.clear();
+                lastSession = 0;
+                lastSeekGen = 0;
+            }
+            return;
+        }
+        uint64_t const seekGen = core::replay::ReplayCameraController::previewSeekFinishCount();
+        if (session != lastSession || seekGen != lastSeekGen) {
+            pausedInitDone.clear();
+            lastSession = session;
+            lastSeekGen = seekGen;
+        }
+        if (!rt.isReplayIsolationActive() || !isSanePtr(actor)) return;
+        auto const& a = rt.anchors();
+        uintptr_t   vt{};
+        if (!readActorMemory(mc::stripTag(actor), sizeof(vt), &vt)) return;
+        vt = mc::stripTag(vt);
+        bool const isLocalPlayer = a.vtableLocalPlayer != 0 && vt == mc::stripTag(a.vtableLocalPlayer);
+        bool const isPlayer = vt != 0 && !isLocalPlayer
+                           && ((a.vtableRemotePlayer != 0 && vt == mc::stripTag(a.vtableRemotePlayer))
+                               || (a.vtablePlayer != 0 && vt == mc::stripTag(a.vtablePlayer)));
+        if (!isPlayer) return;
+
+        auto const addr = mc::stripTag(actor);
+        int64_t    uid  = 0;
+        (void)readComponent(addr, kActorUniqueIdComponentId, uid);
+        PausedActorInitKey const key{addr, uid};
+        if (pausedInitDone.contains(key)) return;
+        if (pausedInitDone.size() > 512u) pausedInitDone.clear();
+        pausedInitDone.insert(key);
+
+        void* const level = clientLevel(ci, a);
+        if (!level) return;
+        if (detail::tryBeginLevelSimUnpause(level, a, &mSetter)) {
+            mLevel = level;
+        }
+    }
+
+    ~ScopedColdPausedActorInit() noexcept {
+        if (mSetter && mLevel) mSetter(mLevel, true);
+    }
+
+    ScopedColdPausedActorInit(ScopedColdPausedActorInit const&)            = delete;
+    ScopedColdPausedActorInit& operator=(ScopedColdPausedActorInit const&) = delete;
+
+private:
+    void* mLevel{};
+    void (*mSetter)(void*, bool){};
+};
+} // namespace
+
 void AndroidGameRuntime::onActorRenderDispatcherRender6(
     void*       self,
     void*       ctx,
@@ -2059,14 +2205,18 @@ void AndroidGameRuntime::onActorRenderDispatcherRender6(
 ) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    bool const stopping = mStopping.load(std::memory_order_acquire);
-    bool const inWorld  = isInWorld();
-    recordActorRenderDispatcher(self, stopping, inWorld, inWorld ? worldSessionId() : 0);
-    bool const filt     = !stopping && isActorFilteredOut(actor);
+    bool const     stopping = mStopping.load(std::memory_order_acquire);
+    bool const     inWorld  = isInWorld();
+    uint64_t const session  = inWorld ? worldSessionId() : 0;
+    recordActorRenderDispatcher(self, stopping, inWorld, session);
+    bool const     filt     = !stopping && isActorFilteredOut(actor);
     if (filt) {
         return;
     }
 
+    ScopedColdPausedActorInit coldInit(
+        *this, mClientInstance.load(std::memory_order_acquire), actor, stopping, inWorld, session
+    );
     auto orig = reinterpret_cast<ActorRenderDispatcherRender6Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender6));
     if (orig) {
         orig(self, ctx, actor, cameraTargetPos, pos, rot, ignoreLighting);
@@ -2083,14 +2233,18 @@ void AndroidGameRuntime::onActorRenderDispatcherRender5(
 ) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    bool const stopping = mStopping.load(std::memory_order_acquire);
-    bool const inWorld  = isInWorld();
-    recordActorRenderDispatcher(self, stopping, inWorld, inWorld ? worldSessionId() : 0);
-    bool const filt     = !stopping && isActorFilteredOut(actor);
+    bool const     stopping = mStopping.load(std::memory_order_acquire);
+    bool const     inWorld  = isInWorld();
+    uint64_t const session  = inWorld ? worldSessionId() : 0;
+    recordActorRenderDispatcher(self, stopping, inWorld, session);
+    bool const     filt     = !stopping && isActorFilteredOut(actor);
     if (filt) {
         return;
     }
 
+    ScopedColdPausedActorInit coldInit(
+        *this, mClientInstance.load(std::memory_order_acquire), actor, stopping, inWorld, session
+    );
     auto orig = reinterpret_cast<ActorRenderDispatcherRender5Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender5));
     if (orig) {
         orig(self, ctx, actor, pos, rot, ignoreLighting);
@@ -2100,10 +2254,15 @@ void AndroidGameRuntime::onActorRenderDispatcherRender5(
 void AndroidGameRuntime::onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+    bool const stopping = mStopping.load(std::memory_order_acquire);
+    bool const inWorld  = isInWorld();
+    if (!stopping && isActorFilteredOut(actor)) {
         return;
     }
 
+    ScopedColdPausedActorInit coldInit(
+        *this, mClientInstance.load(std::memory_order_acquire), actor, stopping, inWorld, inWorld ? worldSessionId() : 0
+    );
     auto orig = reinterpret_cast<ActorRenderDispatcherRender3Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender3));
     if (orig) {
         orig(self, ctx, actor, ignoreLighting);

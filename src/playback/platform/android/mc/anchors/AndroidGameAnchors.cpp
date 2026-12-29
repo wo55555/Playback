@@ -173,9 +173,12 @@ bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
 bool AndroidGameAnchors::hasSeekFreezeHooks() const noexcept { return mcpeFound && mcUpdateGraphicsVa != 0; }
 
 bool AndroidGameAnchors::hasScreenPreviewHooks() const noexcept {
+    // The offline verifier cannot include AndroidGameRuntime.h. Mirror its hook capacity here.
+    constexpr auto kMaxContainerKeepOpenHooks = 32u;
     return mcpeFound && ciGetCurrentSceneStackVa && sceneStackGetTopScreenNameVa && sceneStackSchedulePopVa
         && sceneStackGetScheduledPopCountVa && sceneStackSchedulePopSlot >= 0
-        && sceneStackGetScheduledPopCountSlot >= 0;
+        && sceneStackGetScheduledPopCountSlot >= 0 && !containerIsStillValidVas.empty()
+        && containerIsStillValidVas.size() <= kMaxContainerKeepOpenHooks;
 }
 
 bool AndroidGameAnchors::hasBlockRaycastHooks() const noexcept {

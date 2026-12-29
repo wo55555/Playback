@@ -2,6 +2,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
@@ -915,6 +916,16 @@ TEST(HudAndOverlayPolicyTest, StepUiScaleFactorStepsCoarselyAndClampsToRange) {
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.80f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.75f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.50f, 0, kUiScaleStepCoarse), 1.50f);
+}
+
+TEST(HudAndOverlayPolicyTest, ComputeSleepVignetteBoostClampsAndRampsLinearly) {
+    using playback::core::replay::computeSleepVignetteBoost;
+
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(-10.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(30.0f), 0.35f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(60.0f), 0.7f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(120.0f), 0.7f);
 }
 
 } // namespace

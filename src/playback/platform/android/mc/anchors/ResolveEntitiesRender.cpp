@@ -3,6 +3,10 @@
 
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 
+#if !defined(PLAYBACK_OFFLINE_ELF_LOADER) && __has_include(<dlfcn.h>)
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -3793,6 +3797,185 @@ bool isClientVirtualCall(uint32_t const* code, size_t at, uint32_t clientMask) n
     return false;
 }
 
+void resolveHudVignetteBoostAnchors(ResolveContext& ctx) {
+    auto const& img               = ctx.img;
+    auto&       out               = ctx.out;
+    out.hudVignetteBrightnessOff  = -1;
+    out.uiControlGetPropertyBagVa = 0;
+    out.jsonValueIsNullVa         = 0;
+    out.jsonValueIsObjectVa       = 0;
+    out.jsonValueIsMemberVa       = 0;
+    out.jsonValueIndexVa          = 0;
+    out.jsonValueIsNumericVa      = 0;
+    out.jsonValueAsFloatVa        = 0;
+    out.jsonValueCtorDoubleVa     = 0;
+    out.jsonValueMoveAssignVa     = 0;
+    out.jsonValueDtorVa           = 0;
+    out.jsonValueRemoveMemberVa   = 0;
+    if (!out.hudVignetteRendererRenderVa) {
+        out.notes.emplace_back("hudVignetteBoost: hudVignetteRendererRenderVa unresolved");
+        return;
+    }
+
+    auto const [size, code, count] = img.getFuncInsns(out.hudVignetteRendererRenderVa, 0x1000u / 4u);
+    (void)size;
+    if (!code || count == 0) {
+        out.notes.emplace_back("hudVignetteBoost: unable to read hudVignetteRendererRenderVa");
+        return;
+    }
+
+    // Match the 0.95f EMA update: movz wD,#0x3333 + movk wD,#0x3f73,lsl #16, followed by
+    // str s?,[xThis,#off] and the UIControl::getPropertyBag() BL (with mov x0, xOwner -> bl -> add x0, x?, #8).
+    std::set<std::pair<int32_t, uintptr_t>> hits;
+    for (size_t i = 0; i < count; ++i) {
+        auto const mz = decMovzW(code[i]);
+        if (!mz || mz->imm16 != 0x3333u) continue;
+        uint32_t const movkHi = 0x72A00000u | (0x3F73u << 5) | mz->rd;
+        size_t         movkIdx = count;
+        for (size_t k = i + 1u; k < std::min(count, i + 4u); ++k) {
+            if (arm64decode::isBl(code[k]) || decBrBlr(code[k])) break;
+            if (code[k] == movkHi) {
+                movkIdx = k;
+                break;
+            }
+        }
+        if (movkIdx == count) continue;
+
+        size_t const strEnd = std::min(count, movkIdx + 12u);
+        for (size_t s = movkIdx + 1u; s < strEnd; ++s) {
+            if (code[s] == kInsnRet || arm64decode::isBl(code[s]) || decBrBlr(code[s])) break;
+            auto const st = decStrSUimm(code[s]);
+            if (!st || st->rn < 19u || st->rn > 28u || st->off <= 0 || st->off > 0x40) continue;
+
+            size_t const blEnd = std::min(count, s + 4u);
+            for (size_t b = s + 1u; b < blEnd; ++b) {
+                if (code[b] == kInsnRet) break;
+                auto const br = decBBl(code[b], out.hudVignetteRendererRenderVa + b * 4u);
+                if (!br || !br->isBl) continue;
+
+                bool hasOwnerArg = false;
+                size_t const argStart = (i > 4u) ? (i - 4u) : 0u;
+                for (size_t m = b; m > argStart;) {
+                    --m;
+                    if (arm64decode::isBl(code[m]) || decBrBlr(code[m]) || code[m] == kInsnRet) break;
+                    if (auto const mv = decMovXReg(code[m]); mv && mv->dst == 0u) {
+                        hasOwnerArg = (mv->src >= 19u && mv->src <= 28u);
+                        break;
+                    }
+                    if (overwritesReg(code[m], 0u)) break;
+                }
+                if (!hasOwnerArg) break;
+
+                bool hasBagPlus8 = false;
+                size_t const addEnd = std::min(count, b + 8u);
+                for (size_t a = b + 1u; a < addEnd; ++a) {
+                    if (code[a] == kInsnRet || arm64decode::isBl(code[a]) || decBrBlr(code[a])) break;
+                    if (auto const add = decAddXUimm(code[a]); add && add->rd == 0u && add->imm == 8) {
+                        hasBagPlus8 = true;
+                        break;
+                    }
+                }
+                if (!hasBagPlus8) break;
+
+                uintptr_t const tgt = img.resolveVeneer(br->target);
+                if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                    hits.emplace(st->off, tgt);
+                }
+                break;
+            }
+            break;
+        }
+    }
+
+    if (hits.size() != 1u) {
+        out.notes.push_back(
+            "hudVignetteBoost: expected 1 brightness/getPropertyBag hit, got " + std::to_string(hits.size())
+        );
+        return;
+    }
+
+    auto resolveJsonSym = [&](char const* name) -> uintptr_t {
+#ifdef PLAYBACK_OFFLINE_ELF_LOADER
+        if (img.dynsymAddr == 0 || img.dynstrRange.start == 0 || img.jmprelRange.start == 0) return 0;
+        std::string_view const target(name);
+        for (uintptr_t p  = img.jmprelRange.start; p + sizeof(Elf64_Rela) <= img.jmprelRange.end;
+             p           += sizeof(Elf64_Rela)) {
+            Elf64_Rela r{};
+            std::memcpy(&r, reinterpret_cast<void const*>(p), sizeof(r));
+            uint32_t const symIdx = static_cast<uint32_t>(r.r_info >> 32);
+            Elf64_Sym      sym{};
+            std::memcpy(
+                &sym,
+                reinterpret_cast<void const*>(img.dynsymAddr + static_cast<size_t>(symIdx) * sizeof(Elf64_Sym)),
+                sizeof(sym)
+            );
+            uintptr_t const strOff = img.dynstrRange.start + sym.st_name;
+            if (strOff >= img.dynstrRange.end) continue;
+            auto const*  s     = reinterpret_cast<char const*>(strOff);
+            size_t const avail = static_cast<size_t>(img.dynstrRange.end - strOff);
+            if (avail > target.size() && std::memcmp(s, target.data(), target.size()) == 0
+                && s[target.size()] == '\0') {
+                if (sym.st_shndx != SHN_UNDEF) {
+                    uintptr_t const base = (sym.st_shndx == SHN_ABS) ? 0u : img.loadBias;
+                    return mc::stripTag(base + static_cast<uintptr_t>(sym.st_value));
+                }
+                uintptr_t const gotVa = img.loadBias + static_cast<uintptr_t>(r.r_offset);
+                if (img.isReadableAddr(gotVa, sizeof(uintptr_t))) {
+                    return mc::stripTag(img.readRelroU64(gotVa));
+                }
+            }
+        }
+        return 0;
+#elif __has_include(<dlfcn.h>)
+        if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
+            return mc::stripTag(reinterpret_cast<uintptr_t>(sym));
+        }
+        for (char const* lib : {"libminecraftpe.so", "libc++_shared.so"}) {
+            if (void* h = ::dlopen(lib, RTLD_NOLOAD | RTLD_NOW)) {
+                void* sym = ::dlsym(h, name);
+                ::dlclose(h);
+                if (sym) return mc::stripTag(reinterpret_cast<uintptr_t>(sym));
+            }
+        }
+        return 0;
+#else
+        (void)name;
+        return 0;
+#endif
+    };
+
+    uintptr_t const isNullVa       = resolveJsonSym("_ZNK4Json5Value6isNullEv");
+    uintptr_t const isObjectVa     = resolveJsonSym("_ZNK4Json5Value8isObjectEv");
+    uintptr_t const isMemberVa     = resolveJsonSym("_ZNK4Json5Value8isMemberEPKc");
+    uintptr_t const indexVa        = resolveJsonSym("_ZN4Json5ValueixEPKc");
+    uintptr_t const isNumericVa    = resolveJsonSym("_ZNK4Json5Value9isNumericEv");
+    uintptr_t const asFloatVa      = resolveJsonSym("_ZNK4Json5Value7asFloatEf");
+    uintptr_t const ctorDoubleVa   = resolveJsonSym("_ZN4Json5ValueC1Ed");
+    uintptr_t const moveAssignVa   = resolveJsonSym("_ZN4Json5ValueaSEOS0_");
+    uintptr_t const dtorVa         = resolveJsonSym("_ZN4Json5ValueD1Ev");
+    uintptr_t const removeMemberVa = resolveJsonSym("_ZN4Json5Value12removeMemberEPKc");
+
+    if (!isNullVa || !isObjectVa || !isMemberVa || !indexVa || !isNumericVa || !asFloatVa || !ctorDoubleVa
+        || !moveAssignVa || !dtorVa || !removeMemberVa) {
+        out.notes.emplace_back("hudVignetteBoost: missing one or more Json::Value dynsym exports");
+        return;
+    }
+
+    auto const [brightnessOff, getBagVa] = *hits.begin();
+    out.hudVignetteBrightnessOff         = brightnessOff;
+    out.uiControlGetPropertyBagVa        = getBagVa;
+    out.jsonValueIsNullVa                = isNullVa;
+    out.jsonValueIsObjectVa              = isObjectVa;
+    out.jsonValueIsMemberVa              = isMemberVa;
+    out.jsonValueIndexVa                 = indexVa;
+    out.jsonValueIsNumericVa             = isNumericVa;
+    out.jsonValueAsFloatVa               = asFloatVa;
+    out.jsonValueCtorDoubleVa            = ctorDoubleVa;
+    out.jsonValueMoveAssignVa            = moveAssignVa;
+    out.jsonValueDtorVa                  = dtorVa;
+    out.jsonValueRemoveMemberVa          = removeMemberVa;
+}
+
 void resolveClientScreenMetrics(ResolveContext& ctx) {
     auto const& img            = ctx.img;
     auto&       out            = ctx.out;
@@ -5533,6 +5716,7 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
         std::erase_if(hud, [&](uintptr_t fn) { return std::find(slots.begin(), slots.end(), fn) == slots.end(); });
     }
     unique("hudVignetteRendererRenderVa", hud, out.hudVignetteRendererRenderVa);
+    resolveHudVignetteBoostAnchors(ctx);
     resolveClientScreenMetrics(ctx);
     resolveUiRenderContextFillRectSlot(ctx, cache);
     {

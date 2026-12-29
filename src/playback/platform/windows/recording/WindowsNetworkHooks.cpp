@@ -28,6 +28,7 @@
 #include "mc/network/Packet.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
+#include "mc/network/packet/ContainerClosePacket.h"
 #include "mc/network/packet/ItemData.h"
 #include "mc/network/packet/ItemRegistryPacket.h"
 #include "mc/network/packet/LevelChunkPacket.h"
@@ -85,15 +86,22 @@ core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet con
     result.dimensionTransitionPending = session.waitingForDimensionAck;
     result.dropLocalServerWorldPackets = true;
     auto const id = static_cast<uint32_t>(packet.getId());
+    if (id == core::protocol::PacketIds::ContainerClose) {
+        result.containerCloseIsAck = !static_cast<ContainerClosePacket const&>(packet).mServerInitiatedClose;
+    }
     if (id == core::protocol::PacketIds::FullChunkData || id == core::protocol::PacketIds::SubChunkPacket) {
-        auto const& transition = c.transition;
         auto const dimension = id == core::protocol::PacketIds::FullChunkData
             ? static_cast<DimensionType const&>(static_cast<LevelChunkPacket const&>(packet).mDimensionId)
             : static_cast<DimensionType const&>(static_cast<SubChunkPacket const&>(packet).mDimensionType);
-        result.dimensionTransitionPending = (mode.dimensionTransitionPending || session.waitingForDimensionAck)
-            && (transition.progress == game::NativeProgress::Pending || transition.progress == game::NativeProgress::Ready)
-            && (transition.sessionId == session.guard.sessionId || c.transitionTargetSession == session.guard.sessionId)
-            && transition.targetDimensionId == game::compat::dimensionIdValue(dimension);
+        std::lock_guard lock(c.mutex);
+        auto const target = core::protocol::replayTransitionChunkTarget(
+            c.transition,
+            c.session.guard.sessionId,
+            mode.dimensionTransitionPending,
+            session.waitingForDimensionAck,
+            c.transitionTargetSession
+        );
+        result.transitionChunkAllowed = target.allows(game::compat::dimensionIdValue(dimension));
     }
     return result;
 }
@@ -368,8 +376,26 @@ void dispatchPacket(
     std::string payload;
     if (packet && gReadPacket.packet == packet.get()) payload = std::move(gReadPacket.bytes);
     gReadPacket.packet = nullptr;
-    if (!packet || isIntegratedServer(callback)) {
-        if (packet) observe(*packet, payload, game::PacketDirection::Outbound);
+    if (!packet) return original(dispatcher, source, callback, packet);
+    if (isIntegratedServer(callback)) {
+        observe(*packet, payload, game::PacketDirection::Outbound);
+        constexpr auto requestId = core::protocol::PacketIds::SubChunkRequestPacket;
+        if (packet.get() != game::Context::syntheticPacket && static_cast<uint32_t>(packet->getId()) == requestId) {
+            // The integrated server can dispatch on a different thread. Only the client owner can verify the launch.
+            auto& c = game::activeContext();
+            core::protocol::ReplayOutboundContext context;
+            {
+                std::lock_guard lock(c.mutex);
+                context.replayActive               = c.simulation.isolated;
+                context.worldJoined                = c.simulation.joined;
+                context.dimensionTransitionPending = c.simulation.dimensionTransitionPending;
+                context.waitingForDimensionAck     = c.session.waitingForDimensionAck;
+            }
+            context.matchesReplayWorld = context.replayActive && context.worldJoined && c.onOwner()
+                                      && mc::matchesReplayWorld(c, context.worldJoined);
+            // dispatchPacket publishes a void event; the replay queue may reject this request later.
+            if (core::protocol::shouldDropClientToServerPacketDuringReplay(requestId, context)) return;
+        }
         original(dispatcher, source, callback, packet);
         return;
     }

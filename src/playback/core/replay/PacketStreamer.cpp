@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <format>
@@ -624,9 +625,7 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
         auto const coord = requestCoord(request, off);
         if (!std::in_range<int8_t>(coord.y)) continue;
         auto const y = static_cast<int8_t>(coord.y);
-        if (mNativeTerrain) {
-            if (!mNativeTerrain->canReload(coord.dimension, coord.x, coord.z, y)) continue;
-        } else {
+        if (!mNativeTerrain) {
             std::lock_guard lock(streamerLifetimeMutex);
             if (guard != mAnsweredGuard) return;
             if (!mSubChunkIndex.contains(coord) || !mAnsweredSubChunks.contains(coord) || mPendingSubChunks.contains(coord))
@@ -636,10 +635,16 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
         game::ColumnKey key{coord.x, coord.z};
         auto presence = mPresenceProbe ? mPresenceProbe(guard, key, y) : mHost.terrain().readSubChunkPresence(guard, key, y);
         if (generation != currentStreamGeneration() || mHost.clientSession().sessionState().guard != guard) return;
-        if (presence.state != game::SubChunkResidency::Missing) continue;
+        bool const needsRecovery =
+            presence.state == game::SubChunkResidency::Missing || presence.needsRequest;
+        if (!needsRecovery) continue;
         if (mNativeTerrain) {
-            if (mNativeTerrainGuard == guard)
-                mNativeTerrain->reloadMissing(coord.dimension, coord.x, coord.z, y, presence.columnMissing);
+            if (mNativeTerrainGuard != guard) return;
+            bool const allowUnreceipted = presence.needsRequest;
+            if (!mNativeTerrain->canReload(coord.dimension, coord.x, coord.z, y, allowUnreceipted)) continue;
+            mNativeTerrain->reloadMissing(
+                coord.dimension, coord.x, coord.z, y, presence.columnMissing, allowUnreceipted
+            );
         } else {
             std::lock_guard lock(streamerLifetimeMutex);
             if (generation == currentStreamGeneration() && mSubChunkIndex.contains(coord) && !mPendingSubChunks.contains(coord))

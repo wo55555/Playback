@@ -53,6 +53,7 @@ TEST(WorldSyncLifecycleTest, ReplayLaunchCancelLateCompletion) {
     EXPECT_EQ(decideReplayLaunch({}, kReplayId, 0), Decision::Busy);
     EXPECT_EQ(decideReplayLaunch({.inWorld = true, .leaveDone = true}, kReplayId, 0), Decision::Busy);
     EXPECT_EQ(decideReplayLaunch({.inServer = true, .leaveDone = true}, kReplayId, 0), Decision::Busy);
+    EXPECT_EQ(decideReplayLaunch({.localServerBusy = true, .leaveDone = true}, kReplayId, 0), Decision::Busy);
 
     facts.launchId      = kReplayId;
     facts.launchPending = true;
@@ -90,6 +91,7 @@ TEST(WorldSyncLifecycleTest, ReplayLeaveDeleteGuards) {
     EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Busy);
     EXPECT_EQ(decideReplayDelete({.inWorld = true, .leaveDone = true}, kReplayId), Decision::Busy);
     EXPECT_EQ(decideReplayDelete({.inServer = true, .leaveDone = true}, kReplayId), Decision::Busy);
+    EXPECT_EQ(decideReplayDelete({.localServerBusy = true, .leaveDone = true}, kReplayId), Decision::Busy);
     facts.activeId  = {};
     facts.leaveDone = false;
     EXPECT_EQ(decideReplayDelete(facts, kReplayId), Decision::Busy);
@@ -293,7 +295,12 @@ TEST_F(WorldSyncTest, JoinsOnlyAfterMatchingReadySessionSettlesAndDefersBlockedC
     auto outside      = game::client::sessionState(ctx);
     outside.leaveDone = false;
     fake::setSessionState(ctx, outside);
-    for (int i = 0; i < 119; ++i) ASSERT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    for (int i = 0; i < 120; ++i) ASSERT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::CleaningUp);
+    EXPECT_TRUE(sync.worldState().active);
+    outside.leaveDone = true;
+    fake::setSessionState(ctx, outside);
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
     EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
     EXPECT_EQ(sync.phase(), Phase::Idle);
     EXPECT_FALSE(sync.worldState().active);
@@ -965,8 +972,8 @@ TEST_F(WorldSyncTest, LeavingTimeoutForAwaitLaunchAndHardTimeoutForStuckLeave) {
             return message.find(needle) != std::string::npos;
         });
     };
-    constexpr char kCancelTimeoutLog[] = "Timed out waiting for cancelled replay launch";
-    constexpr char kHardTimeoutLog[]   = "Replay cleanup timed out; deferring to orphan sweep";
+    constexpr char kCancelTimeoutLog[]   = "Timed out waiting for cancelled replay launch";
+    constexpr char kRetainOwnershipLog[] = "retaining teardown ownership";
 
     // Normal kAwaitLaunchCancelTimeoutSec (10s).
     ASSERT_TRUE(sync.enterReplayWorld({}));
@@ -1013,10 +1020,11 @@ TEST_F(WorldSyncTest, LeavingTimeoutForAwaitLaunchAndHardTimeoutForStuckLeave) {
     EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
     EXPECT_EQ(fake::replayState(ctx).deletedLevels.back(), secondId);
 
-    // Stuck !canDelete finishes deferred cleanup at kLeaveHardTimeoutSec (35s).
+    // Stuck !canDelete retains teardown ownership in CleaningUp at kLeaveHardTimeoutSec (35s).
     sync.reset();
     session = game::client::sessionState(ctx);
     join();
+    auto const stuckLevelId = session.levelId;
     fake::clearTrace(ctx);
     auto const stuckSession = session;
     sync.leaveReplayWorld();
@@ -1029,12 +1037,69 @@ TEST_F(WorldSyncTest, LeavingTimeoutForAwaitLaunchAndHardTimeoutForStuckLeave) {
         EXPECT_EQ(sync.phase(), Phase::Leaving);
     }
     auto const hard = sync.tickWorldLifecycle(0.25f);
-    EXPECT_TRUE(hard.justFinishedCleanup);
+    EXPECT_FALSE(hard.justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::CleaningUp);
+    EXPECT_TRUE(sync.worldState().active);
+    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
+    EXPECT_EQ(countLogs(kRetainOwnershipLog), 1);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 2);
+    std::string relaunchErr;
+    EXPECT_FALSE(sync.enterReplayWorld({}, &relaunchErr));
+
+    // Once native teardown actually finishes, retained ownership completes deletion and returns to Idle.
+    session                 = stuckSession;
+    session.inWorld         = false;
+    session.inServer        = false;
+    session.localServerBusy = false;
+    session.leaveDone       = true;
+    fake::setSessionState(ctx, session);
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
     EXPECT_EQ(sync.phase(), Phase::Idle);
     EXPECT_FALSE(sync.worldState().active);
-    EXPECT_TRUE(fake::replayState(ctx).launchConfigCleared);
-    EXPECT_EQ(countLogs(kHardTimeoutLog), 1);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 2);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels.back(), stuckLevelId);
+}
+
+TEST_F(WorldSyncTest, LocalServerBusyBlocksRelaunchAndCleanupUntilIdle) {
+    session                 = game::client::sessionState(ctx);
+    session.inWorld         = false;
+    session.inServer        = false;
+    session.leaveDone       = true;
+    session.localServerBusy = true;
+    fake::setSessionState(ctx, session);
+
+    std::string error;
+    EXPECT_FALSE(sync.enterReplayWorld({}, &error));
+    EXPECT_EQ(error, "local server teardown pending");
+
+    session.localServerBusy = false;
+    fake::setSessionState(ctx, session);
+    join();
+    auto const levelId = session.levelId;
+    sync.leaveReplayWorld();
+    session                 = game::client::sessionState(ctx);
+    session.inWorld         = false;
+    session.inServer        = false;
+    session.leaveDone       = true;
+    session.localServerBusy = true;
+    fake::setSessionState(ctx, session);
+    fake::clearTrace(ctx);
+
+    for (int i = 0; i < 125; ++i) {
+        EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+        EXPECT_EQ(sync.phase(), Phase::Leaving);
+    }
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "deleteReplayWorld"), 0);
+    EXPECT_FALSE(sync.enterReplayWorld({}, &error));
+
+    session.localServerBusy = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.25f);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_TRUE(sync.tickWorldLifecycle(0.25f).justFinishedCleanup);
+    EXPECT_EQ(sync.phase(), Phase::Idle);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{levelId});
 }
 
 TEST_F(WorldSyncTest, MissingPackIndexFallsBackWhileCorruptIndexFailsLaunch) {
@@ -1604,6 +1669,90 @@ TEST_F(PacketStreamerTest, NativeReloadUsesExactReceiptAndRestoresMissingBaseOnc
     EXPECT_FALSE(queue.reloadMissing(0, 0, 0, 4, true)); // No cached base in this generation.
     EXPECT_TRUE(queue.canReload(0, 0, 0, 4));
     EXPECT_TRUE(queue.isSettled());
+}
+
+struct NativeSubChunkRequestTest : PacketStreamerTest {
+    ChunkInjectionQueue queue;
+    ChunkDispatchHooks  hooks;
+
+    void SetUp() override {
+        PacketStreamerTest::SetUp();
+        format::PersistentChunkColumn column;
+        column.dimensionId      = 0;
+        column.minimumSubChunkY = 4;
+        column.chunkX = column.chunkZ = 0;
+        column.biomesAndBorders = "biomes";
+        column.subChunks.push_back({.serializedSubChunk = "stone"});
+        column.subChunks.push_back({.offsetY = 1, .allAir = true});
+        auto const encoded = protocol::encodePersistentChunkPackets(column);
+        ASSERT_TRUE(queue.enqueue(0, {{ids::SubChunkPacket, encoded.subChunkPayload}}, false));
+        hooks.isColumnReady        = [](int, int, int) { return true; };
+        hooks.applySubChunk        = [](std::string_view) { return SubChunkApplyResult::Applied; };
+        hooks.notifySubChunkLoaded = [](int, int, int, int8_t) { return true; };
+        hooks.markChunkDirty       = [](int, int, int) { return true; };
+        ASSERT_EQ(queue.drain({}, false, 0, hooks), ChunkDrainStatus::Completed);
+        stream.bindNativeTerrain(&queue, guard);
+    }
+
+    void removeReceipt() {
+        ASSERT_TRUE(queue.invalidateReceipt(0, 0, 0, 4));
+        ASSERT_FALSE(queue.canReload(0, 0, 0, 4));
+        ASSERT_TRUE(queue.canReload(0, 0, 0, 4, true));
+    }
+};
+
+TEST_F(NativeSubChunkRequestTest, ResidentNeedsRequestReloadsCachedSectionWithoutReceipt) {
+    removeReceipt();
+    presence = {.state = game::SubChunkResidency::Resident, .sectionReady = false, .needsRequest = true};
+    requestTerrain(0, 0, 0);
+    ASSERT_EQ(queue.pendingPacketCount(), 1u);
+    hooks.applySubChunk = [](std::string_view bytes) {
+        std::vector<protocol::SubChunkEntryData> entries;
+        if (!protocol::parseSubChunkPacketEntries(bytes, entries) || entries.size() != 1) {
+            return SubChunkApplyResult::Failed;
+        }
+        EXPECT_EQ(entries.front().coord, (protocol::SubChunkCoord{0, 0, 4, 0}));
+        EXPECT_EQ(entries.front().serializedSubChunk, "stone");
+        return SubChunkApplyResult::Applied;
+    };
+    ASSERT_EQ(queue.drain({}, false, 0, hooks), ChunkDrainStatus::Completed);
+    EXPECT_TRUE(queue.canReload(0, 0, 0, 4));
+}
+
+TEST_F(NativeSubChunkRequestTest, MissingSectionStillRequiresReceipt) {
+    removeReceipt();
+    presence = {.state = game::SubChunkResidency::Missing, .sectionReady = false};
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(probes, 1);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_FALSE(queue.canReload(0, 0, 0, 4));
+}
+
+TEST_F(NativeSubChunkRequestTest, InProgressSectionDoesNotReloadEvenWithReceipt) {
+    ASSERT_TRUE(queue.canReload(0, 0, 0, 4));
+    presence = {.state = game::SubChunkResidency::Unknown, .sectionReady = std::nullopt, .needsRequest = false};
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(probes, 1);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_TRUE(queue.canReload(0, 0, 0, 4));
+}
+
+TEST_F(NativeSubChunkRequestTest, BusyColumnBlocksUnreceiptedReloadOfAnotherSection) {
+    removeReceipt();
+    // Only Y=5 is queued, so a duplicate-packet check cannot account for blocking Y=4.
+    ASSERT_TRUE(queue.reloadMissing(0, 0, 0, 5, false));
+    ASSERT_TRUE(queue.canReload(0, 0, 0, 4, true));
+    hooks.applySubChunk = [](std::string_view) { return SubChunkApplyResult::Busy; };
+    ASSERT_EQ(queue.drain({}, false, 0, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_FALSE(queue.canReload(0, 0, 0, 4, true));
+    EXPECT_FALSE(queue.reloadMissing(0, 0, 0, 4, false, true));
+    presence = {.state = game::SubChunkResidency::Resident, .sectionReady = false, .needsRequest = true};
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(probes, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    hooks.applySubChunk = [](std::string_view) { return SubChunkApplyResult::Applied; };
+    ASSERT_EQ(queue.drain({}, false, 1, hooks), ChunkDrainStatus::Completed);
+    EXPECT_TRUE(queue.canReload(0, 0, 0, 4, true));
 }
 
 TEST_F(PacketStreamerTest, FailedSubChunkSendReleasesCoordinateForRetry) {
@@ -2539,7 +2688,7 @@ TEST(ItemStackResponseClearTest, ReplayArchiveDispatchSynthesizesEmptyInventoryS
 }
 
 TEST(ItemStackResponseClearTest, PacketLifecycleIsolatesNativeContainerAndInventoryPackets) {
-    constexpr uint16_t kReplaced[] = {17, 31, 32, 46, 47, 48, 49, 50, 56, 310};
+    constexpr uint16_t kReplaced[] = {17, 31, 32, 46, 48, 49, 50, 56, 310};
     protocol::ReplayPacketIsolationContext dropNative{
         .replayActive = true, .worldJoined = true, .dropLocalServerWorldPackets = true
     };
@@ -2550,6 +2699,19 @@ TEST(ItemStackResponseClearTest, PacketLifecycleIsolatesNativeContainerAndInvent
         EXPECT_TRUE(protocol::isNativeServerPacketReplacedByReplay(id));
         EXPECT_EQ(protocol::decideReplayPacketIsolation(dropNative, id), protocol::ReplayPacketIsolation::Drop);
         EXPECT_EQ(protocol::decideReplayPacketIsolation(injected, id), protocol::ReplayPacketIsolation::Forward);
+    }
+
+    constexpr auto kClose = protocol::PacketIds::ContainerClose;
+    EXPECT_TRUE(protocol::isNativeServerPacketReplacedByReplay(kClose));
+    EXPECT_EQ(protocol::decideReplayPacketIsolation(injected, kClose), protocol::ReplayPacketIsolation::Forward);
+    for (bool serverInitiated : {true, false}) {
+        auto const close = protocol::parseContainerCloseHeader(protocol::encodeContainerClose(1, 0, serverInitiated));
+        ASSERT_TRUE(close.has_value());
+        dropNative.containerCloseIsAck = !close->serverInitiatedClose;
+        EXPECT_EQ(
+            protocol::decideReplayPacketIsolation(dropNative, kClose),
+            serverInitiated ? protocol::ReplayPacketIsolation::Drop : protocol::ReplayPacketIsolation::Forward
+        );
     }
 }
 

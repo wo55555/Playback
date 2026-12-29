@@ -64,6 +64,10 @@ struct TerrainSectionPosition {
     return s == State::Normal || s == State::NeedsRequest || s == State::Finished;
 }
 
+[[nodiscard]] constexpr bool terrainSectionOpenReady(TerrainSectionState s) noexcept {
+    return s == TerrainSectionState::Normal || s == TerrainSectionState::Finished;
+}
+
 [[nodiscard]] constexpr TerrainSerializeAction planTerrainSerialization(bool placeholder, TerrainSectionState s) noexcept {
     using State = TerrainSectionState;
     if (placeholder) return TerrainSerializeAction::SkipPlaceholder;
@@ -132,8 +136,10 @@ public:
         bool                        isSnapshot,
         ColumnResidencyCheck const& isColumnResident = {}
     );
-    [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const;
-    bool reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing);
+    [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y, bool allowUnreceipted = false) const;
+    bool reloadMissing(
+        int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing, bool allowUnreceipted = false
+    );
     void invalidateColumn(int32_t dimensionId, int32_t chunkX, int32_t chunkZ);
     void invalidateDimension(int32_t dimensionId) noexcept;
     bool invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y);
@@ -161,6 +167,7 @@ private:
     struct Packet {
         ChunkPacket data;
         Columns     columns;
+        bool        streaming{};
     };
     struct CachedColumn {
         ChunkPacket                   base;
@@ -176,6 +183,7 @@ private:
     using Index = std::map<Column, CachedColumn>;
     static bool parse(int32_t dimensionId, Packet& packet, Index& index);
     static ColumnSignature computeColumnSignature(Column const& column, CachedColumn const& cached) noexcept;
+    void invalidateStreamingReceipts(Column const& column, std::set<int8_t> const& sections);
     void promoteAppliedColumns();
     Index                             mIndex;
     std::set<Column>                  mReloadingBases;

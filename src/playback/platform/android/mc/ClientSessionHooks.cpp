@@ -113,7 +113,8 @@ struct ActiveSceneStackSample {
     AndroidGameAnchors const& a,
     int32_t                   ciOff,
     int32_t                   mgMainOff,
-    void*                     deleteFn
+    void*                     deleteFn,
+    bool                      inGame
 ) {
     if (!isSanePtr(ci) || !isCodePtrInImage(a.sceneStackGetTopScreenNameVa, a) || !isSaneAddr(a.vtableSceneStack)) {
         return {};
@@ -130,8 +131,29 @@ struct ActiveSceneStackSample {
         if (!isSanePtr(ss)) return false;
         uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
         if (mc::stripTag(ssVt) != expectedVt) return false;
-        McLibcxxString raw = getTopName(ss);
-        outName            = decodeAndFreeMcString(raw, deleteFn);
+        McLibcxxString raw    = getTopName(ss);
+        bool const     isLong = (raw.words[0] & 1ULL) != 0ULL;
+        size_t const   rawLen = isLong ? static_cast<size_t>(raw.words[1]) : 0u;
+        uintptr_t const rawPtr = isLong ? static_cast<uintptr_t>(raw.words[2]) : 0u;
+        outName               = decodeAndFreeMcString(raw, deleteFn);
+        if (isLong && !inGame) {
+            static std::atomic<int64_t> lastLogMs{0};
+            auto const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+            int64_t prev = lastLogMs.load(std::memory_order_relaxed);
+            if ((prev == 0 || (nowMs - prev) >= 2000)
+                && lastLogMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "SceneStack: freed long topScreen string while !inGame len={} ptr=0x{:x} deleteFn=0x{:x} name='{}'",
+                    rawLen,
+                    rawPtr,
+                    reinterpret_cast<uintptr_t>(deleteFn),
+                    outName
+                );
+            }
+        }
         return true;
     };
 
@@ -479,7 +501,8 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
         mDetourAnchors,
         mCiSceneStackOff,
         mgMainSceneStackOff(),
-        mMcDeleteFn.load(std::memory_order_acquire)
+        mMcDeleteFn.load(std::memory_order_acquire),
+        isInWorld()
     );
     if (!sample.stack) {
         return nullptr;
@@ -518,7 +541,8 @@ int32_t detail::readScheduledPopCount(AndroidGameRuntime const& rt, void* ci) {
         return -1;
     }
     auto const& a      = rt.anchors();
-    auto const  sample = readActiveSceneStack(ci, a, cachedCiSceneStackOff(), mgMainSceneStackOff(), rt.mcDeleteFn());
+    auto const  sample =
+        readActiveSceneStack(ci, a, cachedCiSceneStackOff(), mgMainSceneStackOff(), rt.mcDeleteFn(), rt.isInWorld());
     if (!sample.stack) {
         return -1;
     }
@@ -777,7 +801,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
                          || !mIsLeaveGameDone.load(std::memory_order_acquire) || (tick % 15u) == 1u;
     if (!shouldPollScreen) {
         std::lock_guard lock(mScreenMutex);
-        shouldPollScreen = !mTopScreen.empty() && mTopScreen != "start_screen";
+        shouldPollScreen = !mTopScreen.empty() && mTopScreen != "start_screen" && mTopScreen != "toast_screen";
     }
     if (shouldPollScreen) {
         std::string prevTopScreen;

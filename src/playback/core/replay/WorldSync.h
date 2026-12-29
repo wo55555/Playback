@@ -25,7 +25,7 @@ enum class ReplayLifecycleDecision : std::uint8_t { Allow, Ignore, Invalid, Busy
 
 struct ReplaySessionFacts {
     std::string_view activeId, launchId, cancelledId;
-    bool             inWorld{}, inServer{}, leaveDone{}, launchPending{}, worldReady{};
+    bool             inWorld{}, inServer{}, localServerBusy{}, leaveDone{}, launchPending{}, worldReady{};
 };
 
 [[nodiscard]] inline ReplayLifecycleDecision decideReplayLaunch(
@@ -34,7 +34,8 @@ struct ReplaySessionFacts {
     std::int32_t              initialDimension
 ) noexcept {
     if (!isValidReplayLaunchTarget(id, initialDimension)) return ReplayLifecycleDecision::Invalid;
-    if (facts.inWorld || facts.inServer || !facts.leaveDone || facts.launchPending) return ReplayLifecycleDecision::Busy;
+    if (facts.inWorld || facts.inServer || facts.localServerBusy || !facts.leaveDone || facts.launchPending)
+        return ReplayLifecycleDecision::Busy;
     return ReplayLifecycleDecision::Allow;
 }
 
@@ -58,7 +59,7 @@ acceptReplayLaunchCompletion(ReplaySessionFacts const& facts, std::string_view i
 [[nodiscard]] inline ReplayLifecycleDecision
 decideReplayDelete(ReplaySessionFacts const& facts, std::string_view id) noexcept {
     if (!isReplayWorldId(id) || id.find("..") != std::string_view::npos) return ReplayLifecycleDecision::Invalid;
-    if (facts.inWorld || facts.inServer || !facts.leaveDone || facts.activeId == id
+    if (facts.inWorld || facts.inServer || facts.localServerBusy || !facts.leaveDone || facts.activeId == id
         || (facts.launchPending && facts.launchId == id))
         return ReplayLifecycleDecision::Busy;
     return ReplayLifecycleDecision::Allow;

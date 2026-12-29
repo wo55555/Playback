@@ -16,7 +16,7 @@ namespace {
 namespace Id = protocol::PacketIds;
 using Status = ChunkDrainStatus;
 constexpr size_t kPacketLimit = 32u * 1024u * 1024u;
-constexpr uint64_t kWaitLimitNs = 10'000'000'000ull;
+constexpr uint64_t kWaitLimitNs = 30'000'000'000ull;
 
 bool validColumn(int64_t x, int64_t z) {
     constexpr auto low  = INT32_MIN / 16;
@@ -458,9 +458,21 @@ bool ChunkInjectionQueue::enqueue(
             if (cached.base.packetId) target.base = std::move(cached.base);
             for (auto& [y, entry] : cached.sections) target.sections[y] = std::move(entry);
         }
-        for (auto& packet : staged) mPackets.push_back(std::move(packet));
+        for (auto& packet : staged) {
+            packet.streaming = true;
+            for (auto const& [column, sections] : packet.columns) invalidateStreamingReceipts(column, sections);
+            mPackets.push_back(std::move(packet));
+        }
     }
     return true;
+}
+
+void ChunkInjectionQueue::invalidateStreamingReceipts(Column const& column, std::set<int8_t> const& sections) {
+    auto it = mReceipts.find(column);
+    if (it == mReceipts.end()) return;
+    // A base packet has no section coordinates and supersedes the entire column.
+    for (auto y : sections) it->second.erase(y);
+    if (sections.empty() || it->second.empty()) mReceipts.erase(it);
 }
 
 void ChunkInjectionQueue::invalidateColumn(int32_t dim, int32_t x, int32_t z) {
@@ -487,10 +499,13 @@ bool ChunkInjectionQueue::invalidateReceipt(int32_t dim, int32_t x, int32_t z, i
     return true;
 }
 
-bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const {
+bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y, bool allowUnreceipted) const {
     Column column{dim, x, z};
-    auto receipt = mReceipts.find(column);
-    if (receipt == mReceipts.end() || !receipt->second.contains(y)) return false;
+    if (mSubChunkBusySince.contains(column)) return false;
+    if (!allowUnreceipted) {
+        auto receipt = mReceipts.find(column);
+        if (receipt == mReceipts.end() || !receipt->second.contains(y)) return false;
+    }
     auto cached = mIndex.find(column);
     if (cached == mIndex.end() || !cached->second.sections.contains(y)) return false;
     auto pending = mPending.find(column);
@@ -502,8 +517,10 @@ bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y)
     });
 }
 
-bool ChunkInjectionQueue::reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing) {
-    if (!canReload(dim, x, z, y)) return false;
+bool ChunkInjectionQueue::reloadMissing(
+    int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing, bool allowUnreceipted
+) {
+    if (!canReload(dim, x, z, y, allowUnreceipted)) return false;
     Column column{dim, x, z};
     auto const& cached = mIndex.at(column);
     if (columnMissing && !mReloadingBases.contains(column)) {
@@ -544,9 +561,16 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
     };
     try {
         if (mPackets.empty() && mPending.empty() && (mBulk || mLanding.empty())) return Status::Idle;
-        for (auto const& [column, since] : mWaitingSince) {
+        for (auto it = mWaitingSince.begin(); it != mWaitingSince.end();) {
+            auto const& [column, since] = *it;
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
                 auto const [dim, x, z] = column;
+                bool const loaded = hooks.isColumnReady(dim, x, z);
+                if (generation != mGeneration) return fail();
+                if (loaded) {
+                    it = mWaitingSince.erase(it);
+                    continue;
+                }
                 auto const waitedMs    = (uint64_t(now) - uint64_t(since)) / 1'000'000ull;
                 playback::log::error(
                     game::activeContext(),
@@ -558,6 +582,7 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
                 );
                 return fail();
             }
+            ++it;
         }
         for (auto const& [column, since] : mSubChunkBusySince) {
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
@@ -608,7 +633,15 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
             } else {
                 if (!hooks.dispatchPacket(data.packetId, data.payload) || generation != mGeneration) return fail();
             }
-            for (auto& [column, sections] : packet.columns) mPending[column].merge(sections);
+            for (auto& [column, sections] : packet.columns) {
+                auto& pending = mPending[column];
+                if (packet.streaming) {
+                    // An older packet may have been notified since enqueue (budget limit or Busy retry).
+                    invalidateStreamingReceipts(column, sections);
+                    if (!sub) pending.clear();
+                }
+                pending.merge(sections);
+            }
             --budget;
         }
         for (auto it = mPending.begin(); it != mPending.end() && !expired();) {

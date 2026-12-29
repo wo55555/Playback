@@ -9,6 +9,7 @@
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayReloadState.h"
@@ -5639,7 +5640,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
 
     constexpr int64_t kNowNs = 1'000'000'000LL;
-    constexpr int64_t kWaitLimitNs = 10'000'000'000LL;
+    constexpr int64_t kWaitLimitNs = 30'000'000'000LL;
     ChunkInjectionQueue queue;
     ASSERT_TRUE(queue.enqueue(
         0,
@@ -5664,6 +5665,26 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs, hooks), ChunkDrainStatus::Failed);
     EXPECT_EQ(applyCalls, callsBeforeTimeout);
     EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+}
+
+TEST(ChunkInjectionQueueTest, ColumnReadyAtWaitLimitCompletesOnSameDrain) {
+    auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    bool ready = false;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady  = [&](int32_t, int32_t, int32_t) { return ready; };
+    hooks.dispatchPacket = [](uint16_t, std::string_view) { return true; };
+    hooks.markChunkDirty = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    constexpr int64_t kWaitLimitNs = 30'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, {{PacketIds::FullChunkData, encoded.levelChunkPayload}}, false));
+    ASSERT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    ASSERT_EQ(queue.pendingColumnCount(), 1u);
+
+    ready = true;
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs, hooks), ChunkDrainStatus::Completed);
     EXPECT_TRUE(queue.isSettled());
 }
 
@@ -7171,6 +7192,210 @@ TEST(ReplayerTest, ExportCapturesCommittedBoundaryBeforeNextChunkSnapshotIsReady
     EXPECT_EQ(engine.prepareExportTick(3), TickState::Ready);
     EXPECT_EQ(engine.appliedTick(), 3);
     EXPECT_FALSE(engine.hasPendingChunkBoundary());
+    engine.endExportTimeline();
+}
+
+struct ReplayerChestSeekTest : ::testing::Test {
+    ReplaySession session;
+    Replayer&     engine = session.engine;
+    game::Context& ctx   = session.env.ctx;
+
+    void top(std::string name, bool open) {
+        auto state              = game::client::sessionState(ctx);
+        state.screenName        = std::move(name);
+        state.screenOpen        = open;
+        state.scheduledPopCount = 0;
+        fake::setSessionState(ctx, state);
+    }
+
+    enum class MiddleChunk { Ordinary, ForcedSnapshot, DifferentDimension, MissingContext, TimelineTransition };
+
+    void startChest(MiddleChunk middle = MiddleChunk::Ordinary) {
+        ByteBuffer chest;
+        chest.writeByte(2);
+        chest.writeByte(0);
+        chest.writeVarInt(1);
+        chest.writeVarInt(64);
+        chest.writeVarInt(3);
+        chest.writeVarInt64(-1);
+
+        constexpr int ticksPerChunk = 8;
+        constexpr int chunkCount    = 3;
+        format::PlaybackMeta meta;
+        meta.replayUuid      = "chest-seek";
+        meta.name            = "Chest";
+        meta.gameVersion     = "1.26.60";
+        meta.protocolVersion = 944;
+        meta.totalTicks      = ticksPerChunk * chunkCount;
+        std::vector<playback::io::ZipWriteEntry> entries;
+        for (int chunk = 0; chunk < chunkCount; ++chunk) {
+            format::PlaybackChunkWriter writer;
+            writer.startSnapshot();
+            if (chunk != 1 || middle != MiddleChunk::MissingContext) {
+                writer.writeSnapshotContext(PlaybackSnapshotContext{
+                    .dimensionId = chunk == 1 && middle == MiddleChunk::DifferentDimension ? 1 : 0,
+                    .y           = 64.0f,
+                    .hasView     = true,
+                    .viewY       = 65.62f,
+                });
+            }
+            writer.endSnapshot();
+            for (int tick = 0; tick < ticksPerChunk; ++tick) {
+                if (chunk == 0 && tick == 1) writer.writeGamePacket(PacketIds::ContainerOpen, chest.mBuffer);
+                if (chunk == 1 && tick == 1 && middle == MiddleChunk::TimelineTransition) {
+                    writer.writeGamePacket(PacketIds::ChangeDimension, dimensionPacket(1));
+                }
+                writer.writeNextTick();
+            }
+            auto const name  = "chunk_" + std::to_string(chunk) + ".bin";
+            bool const force = chunk == 1 && middle == MiddleChunk::ForcedSnapshot;
+            meta.chunks.insert(name, format::PlaybackChunkMeta{ticksPerChunk, force});
+            entries.push_back({name, toByteVector(writer.popBuffer())});
+        }
+        entries.push_back({"metadata.json", toByteVector(meta.toJson())});
+        std::string error;
+        ASSERT_TRUE(playback::io::writeArchive(session.path, entries, error)) << error;
+        ASSERT_TRUE(engine.start(session.path));
+        makeReadyReplayWorld(engine);
+        top("hud_screen", false);
+    }
+
+    void openInPreview(MiddleChunk middle = MiddleChunk::Ordinary) {
+        startChest(middle);
+        engine.setFollowRecordedPlayer(true);
+        driveTick(engine);
+        engine.requestSeek(3);
+        settleSeek(engine);
+        ASSERT_EQ(engine.appliedTick(), 3);
+        observeChest();
+    }
+
+    void openInExport() {
+        startChest();
+        ASSERT_TRUE(engine.beginExportTimeline(3));
+        engine.setExportCompatCamera(model::CameraKeyframeMode::FirstPerson, std::nullopt);
+        settleSeek(engine);
+        ASSERT_TRUE(engine.finishExportTimelineInitialization());
+        observeChest();
+    }
+
+    void observeChest() {
+        ASSERT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        ASSERT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+        top("small_chest_screen", true);
+        driveTick(engine);
+    }
+
+    void expectReload(int target) {
+        auto const revision = engine.entityBindingRevision();
+        driveTick(engine);
+        ASSERT_TRUE(engine.isWaitingForScreenClose());
+        EXPECT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerClose).size(), 1u);
+        EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 1);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+        top("hud_screen", false);
+        settleSeek(engine);
+        EXPECT_EQ(engine.appliedTick(), target);
+        EXPECT_GT(engine.entityBindingRevision(), revision);
+        EXPECT_FALSE(engine.isWaitingForScreenClose());
+        if (engine.exportPhase() == ReplayExportTimelinePhase::Initializing) {
+            EXPECT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+            EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+            ASSERT_TRUE(engine.finishExportTimelineInitialization());
+        }
+        EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        std::vector<std::string> const closes{
+            protocol::encodeContainerClose(2, 0, true), protocol::encodeContainerClose(2, -9, false)
+        };
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerClose), closes);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 2u);
+    }
+};
+
+TEST_F(ReplayerChestSeekTest, NoOpSeekResyncsDismissedPreviewWithoutReplayingArchive) {
+    openInPreview();
+    top("hud_screen", false);
+    driveTicks(engine, 2);
+    ASSERT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    ASSERT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    auto const finishes = engine.seekFinishCount();
+    engine.requestSeek(3);
+    driveTick(engine);
+    EXPECT_EQ(engine.seekFinishCount(), finishes + 1);
+    EXPECT_EQ(engine.appliedTick(), 3);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 2u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekRetainsMatchingPreviewWithinLoadedChunk) {
+    openInPreview();
+    engine.requestSeek(6);
+    settleSeek(engine);
+    EXPECT_EQ(engine.appliedTick(), 6);
+    EXPECT_EQ(engine.currentChunkIndex(), 0);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+    EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 0);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossOrdinaryChunksRetainsMatchingPreviewWithoutReload) {
+    openInPreview();
+    auto const revision = engine.entityBindingRevision();
+    engine.requestSeek(19);
+    settleSeek(engine);
+    EXPECT_EQ(engine.appliedTick(), 19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+    EXPECT_EQ(engine.entityBindingRevision(), revision);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+    EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 0);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossIntermediateForcedSnapshotClosesAndReopensMatchingPreview) {
+    openInPreview(MiddleChunk::ForcedSnapshot);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossDifferentDimensionReloadsEvenWhenLandingDimensionMatches) {
+    openInPreview(MiddleChunk::DifferentDimension);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossUnknownDimensionReloads) {
+    openInPreview(MiddleChunk::MissingContext);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossTimelineDimensionChangeReloads) {
+    openInPreview(MiddleChunk::TimelineTransition);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForcedSameChunkExportCutClosesAndReopensMatchingPreview) {
+    openInExport();
+    ASSERT_TRUE(engine.beginExportCutSeek(6, true));
+    expectReload(6);
+    EXPECT_EQ(engine.currentChunkIndex(), 0);
+    engine.endExportTimeline();
+}
+
+TEST_F(ReplayerChestSeekTest, ForcedCrossChunkExportCutClosesAndReopensMatchingPreview) {
+    openInExport();
+    ASSERT_TRUE(engine.beginExportCutSeek(11, true));
+    expectReload(11);
+    EXPECT_EQ(engine.currentChunkIndex(), 1);
     engine.endExportTimeline();
 }
 
@@ -9579,6 +9804,58 @@ TEST(HandSimUnpauseGateTest, TriggersOnActiveBlockingOrUsingWhenHoldingItem) {
 
     EXPECT_FALSE(gate.shouldUnpause(idle));
     EXPECT_TRUE(gate.shouldUnpause(blocking));
+}
+
+TEST(WorldDriverTest, PausedWorldStaysUnfrozenUntilSeekDrainSettles) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, false);
+    driver.beginSnapshot(0, {});
+    driver.endSnapshot(0);
+    (void)driver.drainPendingInjection(std::nullopt, false);
+    driver.onPausedChanged(true);
+    EXPECT_TRUE(driver.sync().simulationMode().levelPaused);
+
+    // Hold settlement open by queuing a persistent block update that has not been flushed yet.
+    driver.applyPersistentBlockUpdate({4, 64, 4, 0, "sand"});
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    driver.onSeekFinished(5, false);
+    EXPECT_TRUE(driver.isSeekDrainPending());
+    EXPECT_FALSE(driver.sync().simulationMode().levelPaused);
+
+    // Even if paused is re-notified while draining, simulation must stay unfrozen.
+    driver.onPausedChanged(true);
+    EXPECT_FALSE(driver.sync().simulationMode().levelPaused);
+
+    // Once drainPendingInjection flushes ops and settles, finishSeekDrainIfSettled freezes the paused world.
+    (void)driver.drainPendingInjection(std::nullopt, false);
+    EXPECT_TRUE(driver.isReplaySettled());
+    EXPECT_FALSE(driver.isSeekDrainPending());
+    EXPECT_TRUE(driver.sync().simulationMode().levelPaused);
+}
+
+TEST(RecorderHotbarOverrideTest, SuppressesRestoreWhileActiveThenRestoresOnExit) {
+    RecorderHotbarOverride selection;
+    int                    live = 2;
+    std::vector<int>       writes;
+    auto                   select = [&](int slot) {
+        writes.push_back(slot);
+        live = slot;
+        return true;
+    };
+
+    EXPECT_TRUE(selection.sync(live, 5, select, false));
+    EXPECT_EQ(live, 5);
+    // Transient unset (e.g. snapshot reset during active replay) must not bounce back to slot 2.
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select, false));
+    EXPECT_EQ(live, 5);
+    EXPECT_EQ(writes, (std::vector<int>{5}));
+
+    // Real exit (default restoreWhenUnset = true) restores the original saved slot.
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(live, 2);
+    EXPECT_EQ(writes, (std::vector<int>{5, 2}));
 }
 
 } // namespace

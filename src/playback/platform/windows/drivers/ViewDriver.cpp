@@ -513,12 +513,17 @@ struct MirrorRestore {
     core::replay::RecorderHotbarOverride selection;
     std::optional<HudAir>              savedAir;
 
-    bool syncRecorderSelection(LocalPlayer& player, std::optional<int> slot) {
-        return selection.sync(player.getSelectedItemSlot(), slot, [&](int target) {
-            if (!player.mInventory) return false;
-            (void)player.mInventory->selectSlot(target, ContainerID::Inventory);
-            return player.getSelectedItemSlot() == target;
-        });
+    bool syncRecorderSelection(LocalPlayer& player, std::optional<int> slot, bool restoreWhenUnset = true) {
+        return selection.sync(
+            player.getSelectedItemSlot(),
+            slot,
+            [&](int target) {
+                if (!player.mInventory) return false;
+                (void)player.mInventory->selectSlot(target, ContainerID::Inventory);
+                return player.getSelectedItemSlot() == target;
+            },
+            restoreWhenUnset
+        );
     }
 
     void operator()(LocalPlayer& p) {
@@ -722,7 +727,7 @@ bool mirror(
             auto const plan = core::replay::evaluateReplayHotbar(saved->recorder, state.recordedHotbarSlot, remoteSlot);
             // Recorder inventory packets target the observer. The hand pass borrows the held item separately.
             if (plan.selectionOnly) {
-                if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot)) return false;
+                if (!saved->syncRecorderSelection(observer, state.recordedHotbarSlot, false)) return false;
             } else {
                 // Retain slots observed while following, even if the native remote inventory drops them.
                 if (plan.cacheHeld) {

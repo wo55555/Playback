@@ -361,7 +361,7 @@ TEST(ReplayerTest, FullArchiveRoundTripDispatchesAllV1Actions) {
     ASSERT_FALSE(event.records.empty());
     EXPECT_EQ(state.records.front().payload, (std::vector<uint8_t>{0x10, 0x20, 0x30}));
     EXPECT_EQ(event.records.front().payload, (std::vector<uint8_t>{0xAA, 0xBB}));
-    EXPECT_TRUE(fake::tracePersistentBlocks(world.ctx).empty());
+    EXPECT_FALSE(fake::tracePersistentBlocks(world.ctx).empty());
     EXPECT_TRUE(fake::tracePersistentItems(world.ctx).empty());
     world.seek(1);
     world.seek(totalTicks - 1);
@@ -380,6 +380,12 @@ TEST(ReplayerTest, FullArchiveRoundTripDispatchesAllV1Actions) {
     upgraded.playTo(totalTicks - 1);
     EXPECT_EQ(upgraded.replay.compatibilityReport().mode, core::format::ReplayCompatibilityMode::Upgrade);
     EXPECT_GE(fake::actions(upgraded.ctx).levelChunks.size(), 2u);
+    EXPECT_EQ(
+        std::ranges::count(
+            fake::traceSentPackets(upgraded.ctx), PacketIds::UpdateBlock, &fake::SentPacket::packetId
+        ),
+        0
+    );
     EXPECT_FALSE(fake::tracePersistentBlocks(upgraded.ctx).empty());
     EXPECT_FALSE(fake::tracePersistentItems(upgraded.ctx).empty());
     upgraded.replay.requestStop();

@@ -357,7 +357,11 @@ bool WorldDriver::beginClientTick() {
     return true;
 }
 
-void WorldDriver::endClientTick(bool freezeLevel) { syncLevelSimPause(freezeLevel); }
+void WorldDriver::endClientTick(bool freezeLevel) {
+    syncLevelSimPause(freezeLevel);
+    if (capabilities().supportsScreenPreview || mScreenPreviewState.closing() || isWaitingForScreenClose()
+        || mScreenPreviewState.closeWaitTicks() > 0) tickScreenPreview();
+}
 
 void WorldDriver::onWorldReady() { publishCompatSnapshot(); }
 
@@ -593,8 +597,10 @@ void WorldDriver::resetSeekState() {
 }
 
 void WorldDriver::finishSeekDrainIfSettled() {
-    if (isSeekDrainPending() && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && isReplaySettled())
+    if (isSeekDrainPending() && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && isReplaySettled()) {
         mSeekDrainActive = false;
+        syncLevelSimPause(shouldFreezeLevel());
+    }
 }
 
 bool WorldDriver::isSeekDrainPending() const noexcept { return mSeekDrainActive.load(); }
@@ -620,24 +626,29 @@ void WorldDriver::setBulkSeekMode(bool active) {
 
 MutationGateStatus WorldDriver::prepareMutationForSnapshot() { return prepareMutationForSeek(0, false); }
 
-MutationGateStatus WorldDriver::prepareMutationForSeek(int targetTick, bool fastForward) {
+MutationGateStatus WorldDriver::prepareMutationForSeek(int targetTick, bool inPlace) {
     if (mSessionFailed || dimensionTransitionFailed()) return MutationGateStatus::Failed;
     if (mSync.isDimensionTransitionPending()) return MutationGateStatus::Wait;
     // ExportSession owns the capture receipt barrier before admitting a cut.
 
-    bool const keep = fastForward && mScreenPreviewState.activeMatchesLanding(targetTick);
-    if (!keep && capabilities().supportsScreenPreview && closeScreenPreview()
-        && mScreenPreviewState.tryBeginCloseWaitTick()) {
+    auto const top  = mHost.clientSession().sessionState();
+    bool const keep = inPlace && targetTick >= mCurrentTick && mScreenPreviewState.activeMatchesLanding(targetTick);
+    bool const closing = !keep && (mScreenPreviewState.active() || mScreenPreviewState.closing())
+                      && closeScreenPreview(top);
+    bool const blocked = mScreenPreviewState.blocksMutation(top);
+    if (closing || (blocked && mScreenPreviewState.closeWaitTicks() < ReplayScreenPreviewState::kMaxCloseWaitTicks)) {
         mWaitingForScreenClose = true;
         return MutationGateStatus::Wait;
     }
-    mScreenPreviewState.resetCloseWaitTicks();
+    if (!blocked) mScreenPreviewState.resetCloseWaitTicks();
     mWaitingForScreenClose = false;
     return MutationGateStatus::Ready;
 }
 
-bool WorldDriver::canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const {
+bool WorldDriver::canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection, bool inPlacePlan) const {
     return mSeekTargetTick >= 0 && newTargetTick >= mCurrentTick && !mSeekIsExport && !mExportTimelineActive
+        && !mScreenPreviewState.closing()
+        && (!mScreenPreviewState.active() || (inPlacePlan && mScreenPreviewState.activeMatchesLanding(newTargetTick)))
         && !mInSnapshot && !shouldInterruptCurrentTick() && (!duringChunkInjection || !chunkInjectionHoldsReplay());
 }
 
@@ -673,7 +684,6 @@ void WorldDriver::afterReplayTickAdvanced(bool bulkCatchUp) {
     report(mHost.actors().finishReplayActorTick(activeGuard(), bulkCatchUp));
     if (bulkCatchUp) return;
     syncLevelSimPause(shouldFreezeLevel());
-    if (!mBulkSeekMode && !mInSnapshot && capabilities().supportsScreenPreview) tickScreenPreview();
 }
 
 void WorldDriver::holdItemUseBetweenTicks() {
@@ -683,7 +693,7 @@ void WorldDriver::holdItemUseBetweenTicks() {
 
 bool WorldDriver::shouldFreezeLevel() const noexcept {
     return mIsPaused && !mExportTimelineActive && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot
-        && hasJoinedReplayWorld();
+        && !mSeekDrainActive && hasJoinedReplayWorld();
 }
 
 void WorldDriver::syncLevelSimPause(bool freeze) {
@@ -857,6 +867,10 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
     if (isScreenPreviewPacket(packetId)) {
         if (capabilities().supportsScreenPreview) trackScreenPacket(packetId, payload);
         return;
+    }
+    if (packetId == ReplayScreenPreviewState::kInventoryContentId
+        || packetId == ReplayScreenPreviewState::kInventorySlotId) {
+        mScreenPreviewState.recordContainerContents(packetId, payload, mCurrentTick);
     }
     if (packetId == ids::RemoveActor && mScreenPreviewState.active()) {
         auto const actor = protocol::parseRemoveActorUniqueId(payload);
@@ -1115,7 +1129,7 @@ std::vector<format::PersistentBlockUpdateEntry> WorldDriver::filterPersistentBlo
 }
 
 void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {
-    if (!mCrossVersionMode || batch.entries.empty()) return;
+    if (batch.entries.empty()) return;
     auto const guard = activeGuard();
     auto const dim   = batch.dimensionId >= 0 ? batch.dimensionId : guard.dimensionId;
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
@@ -1401,6 +1415,7 @@ void WorldDriver::mergeCompatibilityStats(format::ReplayCompatibilityReport& rep
 // Game-thread only: reads non-atomic counters, containers, and screen preview state.
 // Not noexcept because isReplaySettled() is not noexcept.
 WorldDriverTelemetry WorldDriver::telemetry() const {
+    auto const session = mHost.clientSession().sessionState();
     return WorldDriverTelemetry{
         .currentTick                 = mCurrentTick,
         .totalTicks                  = mTotalTicks,
@@ -1426,6 +1441,10 @@ WorldDriverTelemetry WorldDriver::telemetry() const {
         .pendingChunkPackets         = mChunks.pendingPacketCount(),
         .pendingChunkColumns         = mChunks.pendingColumnCount(),
         .dirtyChunkColumns           = mChunks.dirtyColumnCount(),
+        .topScreen                   = session.screenName,
+        .screenOpen                  = session.screenOpen,
+        .scheduledPopCount           = session.scheduledPopCount,
+        .replayPreview               = session.replayPreview,
         .hasActiveScreenPreview      = mScreenPreviewState.active().has_value(),
         .screenPreviewTicks          = mScreenPreviewState.previewTicks(),
         .screenPreviewTriedOpenTick  = mScreenPreviewState.triedOpenTick(),

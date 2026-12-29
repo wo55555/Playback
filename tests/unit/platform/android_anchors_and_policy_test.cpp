@@ -110,6 +110,25 @@ TEST(AndroidAnchorsTest, EmptyImageResolvesNothing) {
     EXPECT_EQ(summary.missing.size(), summary.total);
 }
 
+TEST(AndroidAnchorsTest, ScreenPreviewChecksKeepOpenTargetCount) {
+    Anchors a;
+    a.mcpeFound                          = true;
+    a.ciGetCurrentSceneStackVa           = 0x1000;
+    a.sceneStackGetTopScreenNameVa       = 0x2000;
+    a.sceneStackSchedulePopVa            = 0x3000;
+    a.sceneStackGetScheduledPopCountVa   = 0x4000;
+    a.sceneStackSchedulePopSlot          = 0;
+    a.sceneStackGetScheduledPopCountSlot = 1;
+
+    EXPECT_FALSE(a.hasScreenPreviewHooks());
+    a.containerIsStillValidVas.push_back(0x5000);
+    EXPECT_TRUE(a.hasScreenPreviewHooks());
+    a.containerIsStillValidVas.resize(32, 0x6000);
+    EXPECT_TRUE(a.hasScreenPreviewHooks());
+    a.containerIsStillValidVas.push_back(0x7000);
+    EXPECT_FALSE(a.hasScreenPreviewHooks());
+}
+
 // Use zero for every valid slot/offset to catch accidental truthiness checks.
 struct Requirement {
     char const* name;

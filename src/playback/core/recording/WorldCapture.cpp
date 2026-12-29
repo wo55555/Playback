@@ -1615,7 +1615,12 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     if (!local || local->dimensionId != guard.dimensionId || local->runtimeId != spec.sourceRuntimeId
         || local->uniqueId != spec.sourceUniqueId)
         return;
-    std::optional<std::string> emittedSelectionHand;
+    struct PendingSelection {
+        int                      slot{};
+        format::SerializedPacket hand;
+    };
+    std::optional<PendingSelection> pendingSelection;
+    std::optional<std::string>      emittedSelectionHand;
     if (batch.localMainHand) {
         auto&     hand = *batch.localMainHand;
         int const slot = mainHandSlot(hand, fromSnapshot ? spec.targetRuntimeId : local->runtimeId);
@@ -1630,7 +1635,7 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
                 return;
             }
             emittedSelectionHand = hand.payload;
-            appendLocalSelection(out.packets, slot, std::move(hand), spec.targetRuntimeId);
+            pendingSelection.emplace(PendingSelection{slot, std::move(hand)});
             std::lock_guard selectionLock(mMutex);
             mLocalSelection = {guard, localKey, slot};
         }
@@ -1674,6 +1679,13 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
                         out.packets.push_back({kInventoryContent, *parsed.rawContent[i]});
                         next.rawContent[i] = std::move(parsed.rawContent[i]);
                     }
+                }
+                // Emit selection/hand after inventory deltas so replayers resolve the new slot against updated items.
+                if (pendingSelection) {
+                    appendLocalSelection(
+                        out.packets, pendingSelection->slot, std::move(pendingSelection->hand), spec.targetRuntimeId
+                    );
+                    pendingSelection.reset();
                 }
                 if (emittedSelectionHand) {
                     next.mainHandEquipment = std::move(emittedSelectionHand);
@@ -1730,6 +1742,11 @@ void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample
     } else if (emittedSelectionHand) {
         std::lock_guard hudLock(mMutex);
         if (mLocalHud.matches(guard, localKey)) mLocalHud.mainHandEquipment = std::move(emittedSelectionHand);
+    }
+    if (pendingSelection) {
+        appendLocalSelection(
+            out.packets, pendingSelection->slot, std::move(pendingSelection->hand), spec.targetRuntimeId
+        );
     }
     bool startedSwing = false;
     {

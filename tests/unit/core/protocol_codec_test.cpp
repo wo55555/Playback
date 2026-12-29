@@ -18,6 +18,7 @@
 #include "playback/game/caps/SessionCap.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -2228,6 +2229,237 @@ TEST(ReplayScreenPreviewStateTest, TracksScreenPreviewIntervalsAndPoppableScreen
     EXPECT_EQ(state.closeWaitTicks(), 0);
     EXPECT_EQ(state.previewTicks(), 0);
     EXPECT_TRUE(state.shouldLogSkip(51, "blocked"));
+}
+
+using replay::PreviewTransition;
+using replay::ReplayScreenPreviewState;
+
+game::SessionState previewTop(std::string name, bool open, int pops = 0) {
+    game::SessionState top;
+    top.inWorld           = true;
+    top.screenName        = std::move(name);
+    top.screenOpen        = open;
+    top.scheduledPopCount = pops;
+    return top;
+}
+
+struct ChestPreviewTest : ::testing::Test {
+    ReplayScreenPreviewState state;
+    ReplayScreenPreviewState::Clock::time_point const start{};
+    game::SessionState const hud   = previewTop("hud_screen", false);
+    game::SessionState const chest = previewTop("small_chest_screen", true);
+
+    void SetUp() override { state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start); }
+};
+
+TEST_F(ChestPreviewTest, DelayedNativePushSurvivesFastReplayTicks) {
+    using std::chrono::milliseconds;
+    for (int delay : {430, 477}) {
+        state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start);
+        for (int tick = 1; tick <= 8; ++tick) {
+            EXPECT_EQ(state.advanceActive(hud, false, start + milliseconds(50 * tick)), PreviewTransition::Unchanged);
+        }
+        ASSERT_TRUE(state.active());
+        EXPECT_FALSE(state.active()->nativeOpenObserved);
+        EXPECT_EQ(state.advanceActive(chest, false, start + milliseconds(delay)), PreviewTransition::Observed);
+        EXPECT_TRUE(state.active()->nativeOpenObserved);
+    }
+}
+
+TEST_F(ChestPreviewTest, ThreeSecondDeadlineStartsLatePushWatch) {
+    auto const deadline = start + std::chrono::seconds(3);
+    EXPECT_EQ(state.advanceActive(hud, false, deadline - std::chrono::milliseconds(1)), PreviewTransition::Unchanged);
+    EXPECT_EQ(state.advanceActive(hud, false, deadline), PreviewTransition::TimedOut);
+    EXPECT_FALSE(state.active());
+    ASSERT_TRUE(state.closing());
+    EXPECT_TRUE(state.closing()->latePushWatch);
+    EXPECT_TRUE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.endCloseTick());
+    EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("trade_screen", true)));
+    EXPECT_TRUE(state.shouldPopClosingScreen(chest));
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.closing()->latePushWatch);
+    EXPECT_FALSE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(chest));
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+}
+
+TEST_F(ChestPreviewTest, CloseAckRequiresClosePacketAndConfirmedIdleHud) {
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    ASSERT_TRUE(state.takeClosePacket());
+    auto outside = hud;
+    outside.inWorld = false;
+    for (auto const& top : {chest, outside, previewTop("", false), previewTop("hud_screen", true),
+                            previewTop("hud_screen", false, -1), previewTop("hud_screen", false, 1)}) {
+        EXPECT_FALSE(state.takeCloseAck(top));
+    }
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.closing()->closeAckSent);
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_TRUE(state.closing()->closeAckSent);
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+}
+
+TEST_F(ChestPreviewTest, ModalCloseFinishesWithoutContainerAck) {
+    state.setActive({PacketIds::ShowModalForm, 7, -1, 11}, start);
+    auto const form = previewTop("third_party_server_screen", true);
+    ASSERT_EQ(state.advanceActive(form, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    ASSERT_TRUE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+}
+
+TEST_F(ChestPreviewTest, OnlyUnnamedOpenScreenWithoutPendingPopCanSubstituteForChest) {
+    for (auto const& top : {previewTop("inventory_screen", true), previewTop("pause_screen", true),
+                            previewTop("hud_screen", true), previewTop("", false), previewTop("", true, 1)}) {
+        EXPECT_EQ(state.advanceActive(top, false, start), PreviewTransition::Unchanged);
+        ASSERT_TRUE(state.active());
+        EXPECT_FALSE(state.active()->nativeOpenObserved);
+    }
+    EXPECT_EQ(state.advanceActive(previewTop("", true), false, start), PreviewTransition::Observed);
+    state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start);
+    EXPECT_EQ(state.advanceActive(previewTop("", true, -1), false, start), PreviewTransition::Observed);
+}
+
+TEST_F(ChestPreviewTest, ObservedRequiresConfirmedIdleHudOutsideSeekToDismiss) {
+    auto const later = start + std::chrono::seconds(4);
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    auto outside = hud;
+    outside.inWorld = false;
+    for (auto const& top : {outside, previewTop("", false), previewTop("hud_screen", true),
+                            previewTop("hud_screen", false, -1), previewTop("hud_screen", false, 1)}) {
+        EXPECT_EQ(state.advanceActive(top, false, later), PreviewTransition::Unchanged);
+        ASSERT_TRUE(state.active());
+        EXPECT_TRUE(state.active()->nativeOpenObserved);
+    }
+    EXPECT_EQ(state.advanceActive(hud, true, later), PreviewTransition::Unchanged);
+    EXPECT_EQ(state.advanceActive(hud, false, later), PreviewTransition::Dismissed);
+    EXPECT_FALSE(state.active());
+    EXPECT_FALSE(state.closing());
+}
+
+TEST_F(ChestPreviewTest, CloseTimeoutStopsPopsButKeepsAckUntilIdleHud) {
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    EXPECT_TRUE(state.takeClosePacket());
+    state.setActive({PacketIds::ContainerOpen, 3, 1, 12}, start);
+    EXPECT_FALSE(state.active());
+    for (int tick = 0; tick < 20; ++tick) {
+        state.beginClose();
+        ASSERT_TRUE(state.closing());
+        EXPECT_EQ(state.closing()->id, 2);
+        EXPECT_FALSE(state.takeClosePacket());
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("inventory_screen", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("trade_screen", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("hud_screen", false, -1)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("small_chest_screen", true, 1)));
+        EXPECT_EQ(state.shouldPopClosingScreen(chest), tick < 3);
+        EXPECT_FALSE(state.shouldPopClosingScreen(chest));
+        EXPECT_EQ(state.endCloseTick(), tick == 19);
+    }
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.waitingForClose());
+    EXPECT_FALSE(state.takeCloseAck(chest));
+    EXPECT_FALSE(state.shouldPopClosingScreen(chest));
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+}
+
+TEST(ReplayScreenPreviewStateTest, DynamicContentsUseExclusiveCursorAndDeduplicateBackwardReads) {
+    ReplayScreenPreviewState state;
+    for (int id : {0, 119, 120}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, id, 10, "open", true).screen);
+        std::string const payload(2, static_cast<char>(id));
+        state.recordContainerContents(49, payload, 10);
+        state.recordContainerContents(50, payload, 15);
+        EXPECT_TRUE(state.containerContentsForInterval(10, 16).empty());
+        state.reset();
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+        state.recordContainerContents(49, "\002base", 10);
+        state.recordContainerContents(50, "\003other", 11);
+        state.recordContainerContents(50, "\002slot", 15);
+        state.recordContainerContents(49, "\002replacement", 18);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(10, 10).empty());
+    auto const before = state.containerContentsForInterval(10, 15);
+    ASSERT_EQ(before.size(), 1u);
+    EXPECT_EQ(before.front().payload, "\002base");
+    auto const after = state.containerContentsForInterval(10, 16);
+    ASSERT_EQ(after.size(), 2u);
+    EXPECT_EQ(after.back().payload, "\002slot");
+    auto const latest = state.containerContentsForInterval(10, 19);
+    ASSERT_EQ(latest.size(), 1u);
+    EXPECT_EQ(latest.front().payload, "\002replacement");
+}
+
+TEST(ReplayScreenPreviewStateTest, CacheBoundsPacketsBytesAndIntervalsWhilePreservingLatestBaseline) {
+    ReplayScreenPreviewState state;
+    for (int tick : {0, 200, 400}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, "\002base", tick);
+        for (int i = 1; i <= 128; ++i) state.recordContainerContents(50, "\002slot", tick + i);
+        auto const contents = state.containerContentsForInterval(tick, tick + 129);
+        ASSERT_EQ(contents.size(), 128u);
+        EXPECT_EQ(contents.front().packetId, 49);
+        EXPECT_EQ(contents[1].tick, tick + 2);
+        EXPECT_EQ(contents.back().tick, tick + 128);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 129).empty());
+    EXPECT_EQ(state.containerContentsForInterval(200, 329).size(), 128u);
+    state.reset();
+    std::string const large(128 * 1024, '\002');
+    for (int tick : {0, 10, 20}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, large, tick);
+        state.recordContainerContents(50, large, tick + 1);
+        state.recordContainerContents(50, large, tick + 2);
+        auto const contents = state.containerContentsForInterval(tick, tick + 3);
+        ASSERT_EQ(contents.size(), 2u);
+        EXPECT_EQ(contents.back().tick, tick + 2);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 3).empty());
+    EXPECT_EQ(state.containerContentsForInterval(10, 13).size(), 2u);
+    state.reset();
+    for (int tick = 0; tick <= 64; ++tick) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, "\002base", tick);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 1).empty());
+    EXPECT_EQ(state.containerContentsForInterval(1, 2).size(), 1u);
+    EXPECT_EQ(state.containerContentsForInterval(64, 65).size(), 1u);
+}
+
+TEST_F(ChestPreviewTest, ResetDropsClosingAndCachedContentsEvenWhenIntervalIdentityIsReused) {
+    ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+    state.recordContainerContents(49, "\002base", 10);
+    ASSERT_EQ(state.containerContentsForInterval(10, 11).size(), 1u);
+    state.beginClose();
+    ASSERT_TRUE(state.closing());
+    state.reset();
+    EXPECT_FALSE(state.closing());
+    EXPECT_FALSE(state.takeClosePacket());
+    ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+    state.recordContainerContents(50, "\002slot", 11);
+    EXPECT_TRUE(state.containerContentsForInterval(10, 12).empty());
 }
 
 TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAction) {

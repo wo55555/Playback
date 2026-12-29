@@ -112,6 +112,14 @@ evaluateTogglePerspective(TogglePerspectiveInput const& in) noexcept {
     return 0.863f * std::clamp(sleepTicks / (5.0f * 20.0f), 0.0f, 1.0f);
 }
 
+inline constexpr float kSleepVignetteMaxBoost = 0.7f;
+inline constexpr float kSleepVignetteRampTicks = 60.0f;
+
+inline constexpr float computeSleepVignetteBoost(float sleepTicks) noexcept {
+    return kSleepVignetteMaxBoost
+        * std::clamp(sleepTicks / kSleepVignetteRampTicks, 0.0f, 1.0f);
+}
+
 class PortalDistortionState {
 public:
     struct Result {

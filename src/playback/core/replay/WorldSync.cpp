@@ -36,6 +36,9 @@ constexpr float kShutdownLaunchCancelTimeoutSec = 3.0f;
 constexpr float kLeaveHardTimeoutSec = 35.0f;
 constexpr float kLaunchTimeoutSec = 120.0f;
 constexpr float kDeleteTimeoutSec               = 30.0f;
+constexpr float kDeleteFailedBackoffSec         = 1.0f;
+constexpr float kCleanupWaitLogIntervalSec      = 5.0f;
+constexpr int   kMaxDeleteFailedAttempts        = 5;
 constexpr float kMaxTickDtSec                   = 0.25f;
 constexpr auto  kOrphanSweepBusyRetryInterval   = 500ms;
 constexpr auto  kOrphanSweepFailedRetryInterval = 1000ms;
@@ -51,7 +54,9 @@ bool inNonReplayWorld(game::SessionState const& session) {
     return session.inServer || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId));
 }
 
-bool canDelete(game::SessionState const& session) { return outsideWorld(session) && session.leaveDone; }
+bool canDelete(game::SessionState const& session) {
+    return outsideWorld(session) && session.leaveDone && !session.localServerBusy;
+}
 
 PendingReloadInputs menuInputs(game::SessionState const& session) {
     return {
@@ -207,6 +212,43 @@ bool setPendingSimulationMode(WorldSync const* self, game::SimulationMode const&
     return isNew;
 }
 
+enum class CleanupDeleteState : std::uint8_t {
+    None,
+    Pending,
+    ActiveGuard,
+    Unavailable,
+    Failed,
+};
+
+struct CleanupTracking {
+    float              nextDeleteAttemptAt{};
+    float              nextLogAt{};
+    int                failedAttempts{};
+    bool               loggedTimeout{};
+    std::string        lastError;
+    CleanupDeleteState lastState{CleanupDeleteState::None};
+};
+
+std::mutex& cleanupTrackingMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<WorldSync const*, CleanupTracking>& cleanupTrackingMap() {
+    static std::unordered_map<WorldSync const*, CleanupTracking> map;
+    return map;
+}
+
+void clearCleanupTracking(WorldSync const* self) {
+    std::lock_guard lock(cleanupTrackingMutex());
+    cleanupTrackingMap().erase(self);
+}
+
+CleanupTracking& cleanupTrackingForTick(WorldSync const* self) {
+    std::lock_guard lock(cleanupTrackingMutex());
+    return cleanupTrackingMap()[self];
+}
+
 std::optional<game::SimulationMode> peekPendingSimulationMode(WorldSync const* self) {
     std::lock_guard lock(pendingSimulationModeMutex());
     auto const      it = pendingSimulationModeMap().find(self);
@@ -289,6 +331,7 @@ WorldSync::~WorldSync() {
     clearAckFallbackReady(this);
     clearPendingSimulationMode(this);
     clearReturnToStartTracking(this);
+    clearCleanupTracking(this);
     clearFailureOnIdle(this);
     clearLaunchConfig();
     if (isDimensionTransitionPending()) resetDimensionTracking();
@@ -570,7 +613,7 @@ void WorldSync::requestOrphanSweep() {
 }
 
 void WorldSync::sweepOrphanWorldsIfIdle() {
-    if (phase() != Phase::Idle || hasPendingReload() || !outsideWorld(mHost.clientSession().sessionState())) return;
+    if (phase() != Phase::Idle || hasPendingReload() || !canDelete(mHost.clientSession().sessionState())) return;
     auto const time = now();
     if (mOrphanSweepRetryAt && time < *mOrphanSweepRetryAt) return;
     auto const paths = mHost.system().storagePaths();
@@ -622,6 +665,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     }
     auto const session = mHost.clientSession().sessionState();
     if (!outsideWorld(session) && !matchesActive(session)) return reject(error, "Another world is active");
+    if (session.localServerBusy && !matchesActive(session)) return reject(error, "local server teardown pending");
 
 
     game::LaunchWorldRequest launch{
@@ -754,6 +798,7 @@ void WorldSync::startCleanup(game::SessionState const& session) {
     if (!mDeleteId.empty()) requestOrphanSweep();
     mDeleteId = std::move(mLaunch.levelId);
     mLaunch   = {};
+    clearCleanupTracking(this);
     setPhase(Phase::CleaningUp);
     if (canDelete(session) && !mDeleteId.empty()) {
         mDeleteDispatched = game::isOk(mHost.worldSession().deleteReplayWorld(mDeleteId));
@@ -966,6 +1011,7 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
     }
     if (takeClearFailureOnIdle(this)) mSessionFailed = false;
     clearAckFallbackReady(this);
+    clearCleanupTracking(this);
     clearLaunchConfig();
     releasePacks();
     mDeleteId.clear();
@@ -1109,8 +1155,21 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         }
         if (!mAwaitLaunch) {
             if (canDelete(session)) startCleanup(session);
-            else if (mElapsed >= kLeaveHardTimeoutSec) finishCleanup(true, outcome);
-            else if (mElapsed >= kLeaveTimeoutSec && previousElapsed < kLeaveTimeoutSec && matchesLaunch(session))
+            else if (mElapsed >= kLeaveHardTimeoutSec) {
+                log::warn(
+                    mHost.context(),
+                    "Replay leave timed out; retaining teardown ownership while waiting for native exit "
+                    "id={} inWorld={} inServer={} localServerBusy={} leaveDone={}",
+                    mLaunch.levelId,
+                    session.inWorld,
+                    session.inServer,
+                    session.localServerBusy,
+                    session.leaveDone
+                );
+                clearLaunchConfig();
+                releasePacks();
+                startCleanup(session);
+            } else if (mElapsed >= kLeaveTimeoutSec && previousElapsed < kLeaveTimeoutSec && matchesLaunch(session))
                 report(requestLeaveReplayWorld(session.guard));
         }
 
@@ -1125,27 +1184,61 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
             std::error_code existsEc;
             if (ec || std::filesystem::exists(target, existsEc) || existsEc) requestOrphanSweep();
         };
-        bool deleteUnavailable = false;
-        if (canDelete(session) && !mDeleteDispatched && !mDeleteId.empty()) {
+        auto&      tracking          = cleanupTrackingForTick(this);
+        bool const idleForDelete     = canDelete(session);
+        bool       deleteUnavailable = false;
+        bool       deleteBusy        = false;
+        if (idleForDelete && !mDeleteDispatched && !mDeleteId.empty() && mElapsed >= tracking.nextDeleteAttemptAt
+            && tracking.failedAttempts < kMaxDeleteFailedAttempts) {
             auto const status = mHost.worldSession().deleteReplayWorld(mDeleteId);
             if (game::isOk(status)) {
-                mDeleteDispatched = true;
-            } else if (auto const* err = game::errorOf(status); err && err->code == game::ErrorCode::Unavailable) {
-                deleteUnavailable = true;
+                mDeleteDispatched       = true;
+                tracking.lastState      = CleanupDeleteState::None;
+                tracking.failedAttempts = 0;
+                tracking.lastError.clear();
+            } else if (auto const* err = game::errorOf(status)) {
+                if (err->code == game::ErrorCode::Unavailable) {
+                    deleteUnavailable  = true;
+                    tracking.lastState = CleanupDeleteState::Unavailable;
+                    tracking.lastError = err->reason;
+                } else if (err->code == game::ErrorCode::Busy) {
+                    deleteBusy = true;
+                    bool const isActiveGuard = err->reason.starts_with("Server active")
+                                            || err->reason.starts_with("World active or leave pending");
+                    tracking.lastState =
+                        isActiveGuard ? CleanupDeleteState::ActiveGuard : CleanupDeleteState::Pending;
+                    if (tracking.lastError != err->reason || mElapsed >= tracking.nextLogAt) {
+                        tracking.lastError = err->reason;
+                        tracking.nextLogAt = mElapsed + kCleanupWaitLogIntervalSec;
+                        report(status);
+                    }
+                } else {
+                    ++tracking.failedAttempts;
+                    tracking.lastState           = CleanupDeleteState::Failed;
+                    tracking.nextDeleteAttemptAt = mElapsed + kDeleteFailedBackoffSec;
+                    if (tracking.lastError != err->reason || mElapsed >= tracking.nextLogAt) {
+                        tracking.lastError = err->reason;
+                        tracking.nextLogAt = mElapsed + kCleanupWaitLogIntervalSec;
+                        report(status);
+                    }
+                }
             }
+        } else if (idleForDelete && !mDeleteDispatched && !mDeleteId.empty()) {
+            deleteBusy = tracking.lastState == CleanupDeleteState::Pending
+                      || tracking.lastState == CleanupDeleteState::ActiveGuard;
         }
         bool deletedOnDisk = false;
-        if (canDelete(session) && mDeleteDispatched && !mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
+        if (idleForDelete && mDeleteDispatched && !mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
             std::error_code rootEc;
             if (std::filesystem::exists(mWorldsRoot, rootEc) && !rootEc) {
                 std::error_code ec;
                 deletedOnDisk = !std::filesystem::exists(mWorldsRoot / util::utf8ToPath(mDeleteId), ec) && !ec;
             }
         }
-        mSettled = canDelete(session) && (mDeleteDispatched || mDeleteId.empty()) ? mSettled + dt : 0.0f;
+        mSettled = idleForDelete && (mDeleteDispatched || mDeleteId.empty()) ? mSettled + dt : 0.0f;
         if (deletedOnDisk) {
             finishCleanup(false, outcome);
-        } else if (deleteUnavailable) {
+        } else if (deleteUnavailable && idleForDelete) {
             removeDirFallback();
             finishCleanup(false, outcome);
         } else if (mSettled >= kDeleteGraceSec) {
@@ -1159,9 +1252,75 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
                 }
             }
             finishCleanup(false, outcome);
-        } else if (mElapsed >= kDeleteTimeoutSec) {
-            if (canDelete(session)) removeDirFallback();
+        } else if (idleForDelete && tracking.lastState == CleanupDeleteState::Failed
+                   && tracking.failedAttempts >= kMaxDeleteFailedAttempts) {
+            // Bounded retries exhausted while verified idle: defer to orphan sweep without raw remove_all.
+            log::warn(
+                mHost.context(),
+                "Replay cleanup exhausted failed delete retries; deferring to orphan sweep id={} reason={}",
+                mDeleteId,
+                tracking.lastError
+            );
             finishCleanup(true, outcome);
+        } else if (mElapsed >= kDeleteTimeoutSec) {
+            if (!idleForDelete) {
+                if (!tracking.loggedTimeout || mElapsed >= tracking.nextLogAt) {
+                    tracking.loggedTimeout = true;
+                    tracking.nextLogAt     = mElapsed + kCleanupWaitLogIntervalSec;
+                    log::warn(
+                        mHost.context(),
+                        "Replay cleanup waiting for native teardown id={} inWorld={} inServer={} localServerBusy={} leaveDone={}",
+                        mDeleteId,
+                        session.inWorld,
+                        session.inServer,
+                        session.localServerBusy,
+                        session.leaveDone
+                    );
+                }
+            } else if (deleteBusy || tracking.lastState == CleanupDeleteState::Pending
+                       || tracking.lastState == CleanupDeleteState::ActiveGuard) {
+                if (!tracking.loggedTimeout || mElapsed >= tracking.nextLogAt) {
+                    tracking.loggedTimeout = true;
+                    tracking.nextLogAt     = mElapsed + kCleanupWaitLogIntervalSec;
+                    log::warn(
+                        mHost.context(),
+                        "Replay cleanup retaining ownership while native delete is busy id={} reason={}",
+                        mDeleteId,
+                        tracking.lastError
+                    );
+                }
+            } else if (tracking.lastState == CleanupDeleteState::Failed) {
+                if (!tracking.loggedTimeout || mElapsed >= tracking.nextLogAt) {
+                    tracking.loggedTimeout = true;
+                    tracking.nextLogAt     = mElapsed + kCleanupWaitLogIntervalSec;
+                    log::warn(
+                        mHost.context(),
+                        "Replay cleanup retrying failed native delete id={} attempt={}/{} reason={}",
+                        mDeleteId,
+                        tracking.failedAttempts,
+                        kMaxDeleteFailedAttempts,
+                        tracking.lastError
+                    );
+                }
+            } else if (mDeleteDispatched) {
+                if (!tracking.loggedTimeout || mElapsed >= tracking.nextLogAt) {
+                    tracking.loggedTimeout = true;
+                    tracking.nextLogAt     = mElapsed + kCleanupWaitLogIntervalSec;
+                    log::warn(
+                        mHost.context(),
+                        "Replay cleanup retaining ownership while delete settles id={}",
+                        mDeleteId
+                    );
+                }
+            } else if (!tracking.loggedTimeout || mElapsed >= tracking.nextLogAt) {
+                tracking.loggedTimeout = true;
+                tracking.nextLogAt     = mElapsed + kCleanupWaitLogIntervalSec;
+                log::warn(
+                    mHost.context(),
+                    "Replay cleanup retaining ownership before delete dispatch id={}",
+                    mDeleteId
+                );
+            }
         }
     }
     return outcome;
@@ -1408,6 +1567,7 @@ void WorldSync::reset() {
     mLastPopAt.reset();
     mReturnToStartStartedAt.reset();
     clearReturnToStartTracking(this);
+    clearCleanupTracking(this);
     mPopAttemptedThisTick = false;
     clearPendingSimulationMode(this);
     setPhase(Phase::Idle);

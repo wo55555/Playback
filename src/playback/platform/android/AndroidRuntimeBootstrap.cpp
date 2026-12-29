@@ -18,6 +18,7 @@
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 #include "playback/platform/android/runtime/AndroidBlockOverrideHooks.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -109,7 +110,9 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
             inputs.seekPending = mode.joined && context.seekPending.value_or(false);
             inputs.dimensionTransitionPending =
                 (mode.joined && mode.dimensionTransitionPending) || session.waitingForDimensionAck;
-            inputs.waitingForScreenClose = session.screenOpen || session.loadingScreenVisible;
+            auto const* ctx = context.editorContext;
+            inputs.waitingForScreenClose = session.screenOpen || session.loadingScreenVisible
+                                        || (ctx && ctx->isWaitingForScreenClose());
         }
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(inputs.joinedReplayWorld && !inputs.exportActive);
         return inputs;

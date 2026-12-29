@@ -183,7 +183,7 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     exporting::flushPendingNativePauseMenu();
     auto         ci  = clientInstance();
     auto         old = client::sessionState(c);
-    SessionState s;
+    SessionState s{.scheduledPopCount = -1};
     s.guard.generation = c.generation;
     auto* player       = local();
     auto* level        = player ? &player->getLevel() : nullptr;
@@ -191,6 +191,8 @@ void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe)
     if (ci) {
         s.clientAvailable = true;
         s.inServer        = ci->getMinecraftGame_DEPRECATED().isInServer();
+        s.localServerBusy = ci->isWorldActive() || ci->hasLevel()
+                         || ci->getMinecraftGame_DEPRECATED().getServerInstance() != nullptr;
         s.leaveDone       = ci->isLeaveGameDone();
         s.loadingScreenVisible =
             ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen();
@@ -488,7 +490,9 @@ class WindowsClientSessionDriver final : public game::IClientSessionCap {
     game::Context& mContext;
 
 public:
-    explicit WindowsClientSessionDriver(game::Context& context) : mContext(context) {}
+    explicit WindowsClientSessionDriver(game::Context& context) : mContext(context) {
+        mContext.session.scheduledPopCount = -1;
+    }
     Status setSimulationMode(SimulationMode const&) override;
     Result<Ticket> postToGameThread(WorldGuard, std::function<void()>, std::function<void(TaskOutcome)>) override;
     CapabilityBits capabilityBits() noexcept override;

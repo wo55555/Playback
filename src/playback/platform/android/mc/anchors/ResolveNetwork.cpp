@@ -15,6 +15,50 @@
 
 namespace playback::platform::android::anchors_detail {
 
+namespace {
+void resolvePendingChunkLoads(ResolveContext& ctx, std::vector<uintptr_t> const& slots) {
+    constexpr size_t containerOpenSlot = 79;
+    if (ctx.out.clientNetworkHandlerRttiClass != "26LegacyClientNetworkHandler" || slots.size() <= containerOpenSlot)
+        return;
+
+    auto const& img = ctx.img;
+    auto const handler = img.resolveVeneer(slots[containerOpenSlot]);
+    if (!ctx.concreteEntry(handler)) return;
+    auto const [handlerSize, code, count] = img.getFuncInsns(handler);
+    std::set<int32_t> matches;
+    // Identify queueHandleWorldChangePacket by both libc++ maps in the same direct callee.
+    for (size_t i = 0; i < count; ++i) {
+        auto const call = decBBl(code[i], handler + i * 4);
+        if (!call || !call->isBl) continue;
+        auto const fn = img.resolveVeneer(call->target);
+        if (!ctx.concreteEntry(fn)) continue;
+        auto const [size, p, n] = img.getFuncInsns(fn);
+        auto const reads = [&](int reg, int32_t off) {
+            return std::any_of(p, p + n, [&](uint32_t word) {
+                auto const load = decLdrXUimm(word);
+                return load && load->rn == 20 && load->rt == reg && load->off == off;
+            });
+        };
+        for (size_t j = 0; j < n; ++j) {
+            auto const load = decLdrXUimm(p[j]);
+            if (!load || load->rn != 20 || load->rt != 8) continue;
+            for (size_t k = j + 1; k < n && k <= j + 3; ++k) {
+                auto const cbz = decCbzX(p[k], fn + k * 4);
+                if (!cbz || cbz->reg != 8) continue;
+                // x8 holds pending.bucket_count_; verify its bucket list and a deferred map load.
+                auto const imm = load->off;
+                if (reads(11, imm - 0x08) && (reads(26, imm + 0x28) || reads(8, imm + 0x38)))
+                    matches.insert(imm);
+                break;
+            }
+        }
+    }
+    if (matches.size() != 1) return;
+    ctx.out.lcnhPendingChunksSizeOff     = *matches.begin() + 0x10;
+    ctx.out.lcnhDeferredCallbacksSizeOff = *matches.begin() + 0x38;
+}
+} // namespace
+
 void resolveNetworkAnchors(ResolveContext& ctx) {
     auto&       img               = ctx.img;
     auto&       out               = ctx.out;
@@ -512,6 +556,7 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
         resolveDispatcherNecSlot("Dispatcher_MobArmorEquipmentPacket", armorSlot, &armorHandler, false);
         resolveDispatcherNecSlot("Dispatcher_MobEquipmentPacket", equipmentSlot, &equipmentHandler, false);
         resolveEquipment(img, out, acSlots, armorHandler, equipmentHandler);
+        resolvePendingChunkLoads(ctx, cnhSlots);
 
         // Level::setTime(int): the SetTime handler loads packet+0x2c between two Level calls.
         // On 1.26.60.4 the getter blr (slot N) sits a few instructions before the load and the

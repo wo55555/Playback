@@ -806,6 +806,8 @@ public:
         return it->second;
     }
 
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
+
     Result<WorldSample> sampleWorld(WorldGuard g) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, nullptr, g)) return *e;

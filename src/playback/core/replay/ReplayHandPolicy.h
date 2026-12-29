@@ -262,9 +262,10 @@ class RecorderHotbarOverride {
 
 public:
     template <class Select>
-    bool sync(int live, std::optional<int> requested, Select select) {
+    bool sync(int live, std::optional<int> requested, Select select, bool restoreWhenUnset = true) {
         if (live != mWritten) mWritten = -1;
         if (!requested) {
+            if (!restoreWhenUnset) return true;
             if (mWritten >= 0 && live != mSaved && !select(mSaved)) return false;
             mWritten = -1;
             return true;

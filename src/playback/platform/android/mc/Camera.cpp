@@ -32,11 +32,115 @@ namespace playback::platform::android {
 
 using namespace detail;
 
+namespace {
+struct CapturedSetupCameraState {
+    bool                                  valid{};
+    uint64_t                              sessionId{};
+    std::chrono::steady_clock::time_point capturedAt{};
+    bool                                  hasPos{};
+    float                                 x{}, y{}, z{};
+    float                                 yaw{}, pitch{}, roll{};
+};
+
+std::mutex               gCapturedSetupCameraMutex;
+CapturedSetupCameraState gCapturedSetupCamera{};
+constexpr auto           kCapturedSetupCameraMaxAge = std::chrono::milliseconds(500);
+
+void captureNativeSetupCamera(void* lrp, void* camera, AndroidGameRuntime const& rt) noexcept {
+    if (rt.isStopping() || !rt.isInWorld() || !isSanePtr(camera)) {
+        std::lock_guard lock(gCapturedSetupCameraMutex);
+        gCapturedSetupCamera = {};
+        return;
+    }
+    auto const& a = rt.anchors();
+    std::optional<core::camera::CameraBasis> basis;
+    glm::mat4x4 viewMat{};
+    if (isSanePtr(lrp) && a.lrpViewMatrixOff >= 0
+        && readProcessMemory(
+            mc::stripTag(lrp) + static_cast<uintptr_t>(a.lrpViewMatrixOff), sizeof(viewMat), &viewMat
+        )) {
+        basis = core::camera::basisFromModelView(viewMat);
+    }
+    if (!basis && isCodePtrInImage(a.matrixStackGetTopVa, a)) {
+        auto        top    = reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.matrixStackGetTopVa));
+        auto const* matrix = static_cast<float const*>(top(camera));
+        if (isSanePtr(matrix) && readProcessMemory(mc::stripTag(matrix), sizeof(viewMat), &viewMat)) {
+            basis = core::camera::basisFromModelView(viewMat);
+        }
+    }
+    if (!basis && isSanePtr(lrp) && a.lrpCameraForwardOff >= 0 && a.lrpCameraUpOff >= 0) {
+        Vec3Data fwd{}, up{};
+        if (readProcessMemory(mc::stripTag(lrp) + static_cast<uintptr_t>(a.lrpCameraForwardOff), sizeof(fwd), &fwd)
+            && readProcessMemory(mc::stripTag(lrp) + static_cast<uintptr_t>(a.lrpCameraUpOff), sizeof(up), &up)) {
+            glm::vec3 const f{fwd.x, fwd.y, fwd.z};
+            glm::vec3 const u{up.x, up.y, up.z};
+            // Left-handed Bedrock basis: right = forward x up (yaw=0 -> fwd=(0,0,1), up=(0,1,0), right=(-1,0,0)).
+            glm::vec3 const r{f.y * u.z - f.z * u.y, f.z * u.x - f.x * u.z, f.x * u.y - f.y * u.x};
+            basis = core::camera::basisFromAxes(r, u, f);
+        }
+    }
+    if (!basis) return;
+    auto const angles = core::camera::anglesFromBasis(*basis);
+    if (!std::isfinite(angles.yaw) || !std::isfinite(angles.pitch) || !std::isfinite(angles.roll)) return;
+
+    CapturedSetupCameraState next{};
+    next.valid      = true;
+    next.sessionId  = rt.worldSessionId();
+    next.capturedAt = std::chrono::steady_clock::now();
+    next.yaw        = angles.yaw;
+    next.pitch      = angles.pitch;
+    next.roll       = angles.roll;
+    Vec3Data eye{};
+    if (isSanePtr(lrp) && a.lrpCameraPosOff >= 0
+        && readProcessMemory(mc::stripTag(lrp) + static_cast<uintptr_t>(a.lrpCameraPosOff), sizeof(eye), &eye)
+        && std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z)) {
+        next.hasPos = true;
+        next.x      = eye.x;
+        next.y      = eye.y;
+        next.z      = eye.z;
+    }
+    std::lock_guard lock(gCapturedSetupCameraMutex);
+    gCapturedSetupCamera = next;
+}
+} // namespace
+
+namespace detail {
+bool readFreshCapturedSetupCamera(
+    uint64_t sessionId,
+    float&   outYaw,
+    float&   outPitch,
+    float&   outRoll,
+    float&   outX,
+    float&   outY,
+    float&   outZ,
+    bool&    outHasPos
+) noexcept {
+    auto const now = std::chrono::steady_clock::now();
+    std::lock_guard lock(gCapturedSetupCameraMutex);
+    if (!gCapturedSetupCamera.valid || gCapturedSetupCamera.sessionId != sessionId) return false;
+    if (now < gCapturedSetupCamera.capturedAt
+        || (now - gCapturedSetupCamera.capturedAt) > kCapturedSetupCameraMaxAge) {
+        return false;
+    }
+    outYaw    = gCapturedSetupCamera.yaw;
+    outPitch  = gCapturedSetupCamera.pitch;
+    outRoll   = gCapturedSetupCamera.roll;
+    outX      = gCapturedSetupCamera.x;
+    outY      = gCapturedSetupCamera.y;
+    outZ      = gCapturedSetupCamera.z;
+    outHasPos = gCapturedSetupCamera.hasPos;
+    return true;
+}
+} // namespace detail
+
 void detail::setupCameraDetour(void* lrp, void* camera, float alpha) {
     auto original = reinterpret_cast<decltype(&setupCameraDetour)>(loadOrigPtr(presentationHooks.setupOriginal));
     if (!original) return;
     original(lrp, camera, alpha);
     auto& rt = AndroidGameRuntime::instance();
+    // Capture the real native camera pose (including bed/sleeping rotation) before the
+    // non-spectator early return, while keeping all camera override writes guarded below.
+    captureNativeSetupCamera(lrp, camera, rt);
     if (!isSanePtr(camera) || rt.isStopping() || !rt.isInWorld() || !rt.isCameraRenderInstalled()) return;
     auto const ctx      = keyframe::currentCameraTimelineRenderContext();
     bool const isExport = ctx && ctx->source == keyframe::CameraTimelineSource::Export;
@@ -309,7 +413,14 @@ AndroidGameRuntime::ScopedObserverRenderPose::~ScopedObserverRenderPose() {
 namespace detail {
 bool shouldRenderHandsDetour(void* self) {
     auto& rt = AndroidGameRuntime::instance();
-    if (presentationHooks.mHideFirstPersonHands && !rt.isStopping() && rt.isInWorld()) return false;
+    if (presentationHooks.mHideFirstPersonHands && !rt.isStopping() && rt.isInWorld()) {
+        // In 1P follow mode keep the hand pass alive so renderHandsDetour can hide only
+        // the observer hand (via Spectator game type) while preserving 1P overlays.
+        auto const& c = game::activeContext();
+        bool const  inFirstPersonFollow =
+            c.presentationGuard && c.presentation.observer.followActive && !c.presentation.camera.thirdPerson;
+        if (!inFirstPersonFollow) return false;
+    }
     auto orig = reinterpret_cast<decltype(&shouldRenderHandsDetour)>(loadOrigPtr(presentationHooks.handsOriginal));
     return orig && orig(self);
 }
@@ -711,7 +822,12 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
     }
 
     auto const  livePose    = readLivePose();
-    if (!ov.active && !(livePose.valid && livePose.hasRotation)) return;
+    float       capYaw = 0.0f, capPitch = 0.0f, capRoll = 0.0f, capX = 0.0f, capY = 0.0f, capZ = 0.0f;
+    bool        capHasPos = false;
+    bool const  hasCaptured =
+        !sampled && !ov.active
+        && detail::readFreshCapturedSetupCamera(worldSessionId(), capYaw, capPitch, capRoll, capX, capY, capZ, capHasPos);
+    if (!ov.active && !(livePose.valid && livePose.hasRotation) && !(hasCaptured && capHasPos)) return;
     float const lastFov     = mLastEffectiveFov.load(std::memory_order_acquire);
     float const fallbackFov = core::camera::sanitizeCameraFov(
         lastFov,
@@ -744,12 +860,28 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         state.pitch = ov.pitch;
         state.roll  = presentationHooks.roll.load();
         state.fov   = core::camera::clampRuntimeCameraFov(ov.fov).value_or(fallbackFov);
-    } else if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
-        Vec3Data const eye = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);
-        if (std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z)) {
-            state.x = eye.x;
-            state.y = eye.y;
-            state.z = eye.z;
+    } else {
+        bool appliedLrcPos = false;
+        if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
+            Vec3Data const eye = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);
+            if (std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z)) {
+                state.x       = eye.x;
+                state.y       = eye.y;
+                state.z       = eye.z;
+                appliedLrcPos = true;
+            }
+        }
+        // Prefer real rendered camera orientation captured in setupCameraDetour so sleeping/bed
+        // camera rotation is never clobbered by entity ActorRotationData.
+        if (hasCaptured) {
+            state.yaw   = capYaw;
+            state.pitch = capPitch;
+            state.roll  = capRoll;
+            if (!appliedLrcPos && capHasPos) {
+                state.x = capX;
+                state.y = capY;
+                state.z = capZ;
+            }
         }
     }
 

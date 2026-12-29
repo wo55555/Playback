@@ -36,6 +36,7 @@ public:
     [[nodiscard]] bool                               followThirdPerson() const noexcept;
     [[nodiscard]] bool                               allowFreeCamThirdPerson() const noexcept;
     [[nodiscard]] bool                               followingRecordedPlayer() const noexcept;
+    [[nodiscard]] bool                               isWaitingForScreenClose() const noexcept;
     [[nodiscard]] float previewPartialTick() const noexcept;
     [[nodiscard]] core::replay::LiveRenderClockState liveRenderClock() const noexcept;
     // Owner thread only: third-person samples may query terrain. Pass the subject and mode already presented.

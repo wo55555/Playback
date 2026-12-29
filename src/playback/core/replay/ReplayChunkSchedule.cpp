@@ -109,10 +109,11 @@ ChunkLocation ReplayChunkSchedule::locateTick(int globalTick) const noexcept {
 }
 
 SeekPlan ReplayChunkSchedule::planSeek(
-    std::size_t currentChunkIndex,
-    int         currentGlobalTick,
-    int         targetGlobalTick,
-    bool        chunkCurrentlyLoaded
+    std::size_t                                      currentChunkIndex,
+    int                                              currentGlobalTick,
+    int                                              targetGlobalTick,
+    bool                                             chunkCurrentlyLoaded,
+    std::span<format::PlaybackSnapshotContext const> contexts
 ) const noexcept {
     int const clampedTarget = std::clamp(targetGlobalTick, 0, mTotalTicks);
     if (mChunks.empty()) {
@@ -136,7 +137,29 @@ SeekPlan ReplayChunkSchedule::planSeek(
         };
     }
 
-    if (chunkCurrentlyLoaded && clampedTarget > currentGlobalTick && loc.chunkIndex == currentChunkIndex) {
+    auto const canAdvance = [&] {
+        if (loc.chunkIndex < currentChunkIndex) return false;
+        int firstTick = currentGlobalTick;
+        if (loc.chunkIndex != currentChunkIndex) {
+            if (loc.chunkIndex >= contexts.size()) return false;
+            // An earlier timeline change can make the current snapshot's dimension stale.
+            firstTick = mChunks[currentChunkIndex].startTick;
+            // The reader leaves a default context when a chunk has no readable snapshot context.
+            auto const& current = contexts[currentChunkIndex];
+            if (current == format::PlaybackSnapshotContext{}) return false;
+            for (auto i = currentChunkIndex + 1; i <= loc.chunkIndex; ++i) {
+                if (mChunks[i].forcePlaySnapshot || contexts[i] == format::PlaybackSnapshotContext{}
+                    || contexts[i].dimensionId != current.dimensionId) {
+                    return false;
+                }
+            }
+        }
+        // Tick batches are indexed before advancing the playhead. Also catch timeline-only changes.
+        return std::none_of(mDimensionTransitionTicks.begin(), mDimensionTransitionTicks.end(), [&](int tick) {
+            return tick >= firstTick && tick < clampedTarget;
+        });
+    };
+    if (chunkCurrentlyLoaded && clampedTarget > currentGlobalTick && canAdvance()) {
         return SeekPlan{
             .strategy          = SeekStrategy::InPlaceForward,
             .targetChunkIndex  = loc.chunkIndex,

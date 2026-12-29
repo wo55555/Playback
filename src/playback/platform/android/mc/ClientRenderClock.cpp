@@ -559,6 +559,10 @@ keyframe::CameraTimelineRenderContextHandle previewFrame(
 }
 } // namespace
 
+namespace detail {
+void setOverlayEntityTimeOverride(std::optional<core::replay::ReplaySampleTime> const& entityTime) noexcept;
+} // namespace detail
+
 void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partialTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
@@ -660,6 +664,14 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
                 entityPoseScope(*this, ci, samples.entityTime, samples.worldPaused, entityPoseSampler);
             ScopedObserverRenderPose observerPoseScope(*this, ci, renderCameraPose);
             ScopedHiddenSubjectFlags hiddenSubjectScope(*this, ci);
+            struct ScopedOverlayEntityTime {
+                explicit ScopedOverlayEntityTime(std::optional<core::replay::ReplaySampleTime> const& t) noexcept {
+                    detail::setOverlayEntityTimeOverride(t);
+                }
+                ~ScopedOverlayEntityTime() { detail::setOverlayEntityTimeOverride(std::nullopt); }
+                ScopedOverlayEntityTime(ScopedOverlayEntityTime const&)            = delete;
+                ScopedOverlayEntityTime& operator=(ScopedOverlayEntityTime const&) = delete;
+            } overlayEntityTimeScope(samples.entityTime);
             if (active && onGame) game::world::internal::publishOverlayFollowForRender(*this, ci);
             bool const captureProjection = active && onGame && mCameraRenderEnabled.load(std::memory_order_acquire);
             if (captureProjection) {

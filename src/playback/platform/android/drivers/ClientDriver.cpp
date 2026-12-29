@@ -313,9 +313,10 @@ SessionState AndroidClientSessionDriver::sessionState() {
     const auto   identity  = rt.readLocalIdentity();
     const auto   dimension = rt.readDimensionTransitionSnapshot();
     SessionState state;
-    state.inWorld        = rt.isInWorld();
-    state.inServer       = rt.isInServer();
-    state.leaveDone      = rt.isLeaveGameDone();
+    state.inWorld         = rt.isInWorld();
+    state.inServer        = rt.isInServer();
+    state.localServerBusy = rt.isAnyServerActive();
+    state.leaveDone       = rt.isLeaveGameDone();
     state.networkReady   = rt.isPacketReplayReady() && !rt.isStopping();
     const auto sessionId = rt.worldSessionId();
     {

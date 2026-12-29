@@ -784,6 +784,16 @@ bool matchesReplayLaunch(std::mutex& dimensionMutex, std::string const& observed
     return (launch.progress == game::NativeProgress::Pending || launch.progress == game::NativeProgress::Ready)
         && core::replay::isReplayWorldId(observedLevelId) && observedLevelId == launch.levelId;
 }
+
+std::optional<int32_t> chunkDimension(uint16_t packetId, std::string_view bytes) {
+    if (packetId == core::protocol::PacketIds::FullChunkData) {
+        if (auto header = core::protocol::parseLevelChunkHeader(bytes)) return header->dimension;
+    } else {
+        core::protocol::DecodedSubChunkPacket decoded;
+        if (core::protocol::parseSubChunkPacket(bytes, decoded)) return decoded.dimension;
+    }
+    return std::nullopt;
+}
 } // namespace
 
 void AndroidGameRuntime::captureItemRegistryOnGameThread() noexcept {
@@ -1161,8 +1171,10 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);
 
-        if (mReplayIsolationActive.load(std::memory_order_acquire) && isSanePtr(packet)
-            && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {
+        bool const isolating   = mReplayIsolationActive.load(std::memory_order_acquire);
+        bool const replayWorld = isolating && isSanePtr(packet)
+                              && matchesReplayLaunch(mDimensionMutex, mObservedLevelId);
+        if (replayWorld) {
             int const rawPacketId = getPacketId(packet, mDetourAnchors);
             if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
@@ -1177,9 +1189,7 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                     );
                     if (oversized) {
                         warnOversizedPacket(packetId);
-                        return;
-                    }
-                    if (!payload.empty()) {
+                    } else if (!payload.empty()) {
                         if (!mLoggedFirstSubChunkReqBytes.exchange(true, std::memory_order_acq_rel)) {
                             static constexpr char kHex[]     = "0123456789abcdef";
                             std::size_t const     previewLen = std::min<std::size_t>(payload.size(), 20u);
@@ -1209,7 +1219,20 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                             n
                         );
                     }
-                    return;
+                    auto& ctx = game::activeContext();
+                    core::protocol::ReplayOutboundContext context;
+                    context.replayActive           = isolating;
+                    context.worldJoined            = mReplayWorldJoined.load(std::memory_order_acquire);
+                    context.matchesReplayWorld     = replayWorld;
+                    context.waitingForDimensionAck = mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
+                    {
+                        std::lock_guard lock(ctx.mutex);
+                        context.dimensionTransitionPending = ctx.simulation.dimensionTransitionPending;
+                    }
+                    // Android drops native terrain replies during stable replay, so replay owns these requests.
+                    // The shared policy still forwards them during join and dimension changes.
+                    context.delivery = core::protocol::ReplayRequestDelivery::ServedByReplay;
+                    if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId, context)) return;
                 }
                 if (packetId == core::protocol::PacketIds::CommandRequest) {
                     bool        oversized = false;
@@ -1265,9 +1288,6 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                             }
                         }
                     }
-                }
-                if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId)) {
-                    return;
                 }
             }
         }
@@ -1611,6 +1631,38 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                 context.recordedItemRegistryAvailable = hasRecordedItemRegistry();
                 context.filterMovementPackets         = !nonSpectator;
                 context.dropLocalServerWorldPackets   = true;
+                if (packetId == core::protocol::PacketIds::FullChunkData
+                    || packetId == core::protocol::PacketIds::SubChunkPacket) {
+                    auto& ctx = game::activeContext();
+                    auto const liveSession = worldSessionId();
+                    core::protocol::ReplayTransitionChunkTarget target;
+                    {
+                        std::scoped_lock lock(ctx.mutex, ctx.progress->mutex);
+                        target = core::protocol::replayTransitionChunkTarget(
+                            ctx.progress->dimension,
+                            liveSession,
+                            ctx.simulation.dimensionTransitionPending,
+                            context.dimensionTransitionPending
+                        );
+                    }
+                    // Decode outside the state locks and only while a matching transition needs terrain.
+                    if (target.dimension && !read.valid && !read.oversized && !read.decodedWithoutCapture) {
+                        read.bytes =
+                            serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &read.oversized);
+                        read.valid = !read.bytes.empty() && !read.oversized;
+                    }
+                    context.transitionChunkAllowed = target.dimension && read.valid && !read.oversized
+                        && target.allows(chunkDimension(packetId, read.bytes)) && worldSessionId() == liveSession;
+                }
+                if (packetId == core::protocol::PacketIds::ContainerClose) {
+                    if (a.packets.hasContainerClosePacketLayout()) {
+                        context.containerCloseIsAck =
+                            readField<uint8_t>(pkt, a.packets.containerCloseServerInitiatedOff) == 0;
+                    } else if (read.valid && !read.oversized) {
+                        auto const close = core::protocol::parseContainerCloseHeader(read.bytes);
+                        context.containerCloseIsAck = close && !close->serverInitiatedClose;
+                    }
+                }
                 auto const decision = core::protocol::decideReplayPacketIsolation(context, packetId);
                 if (decision == core::protocol::ReplayPacketIsolation::ReplaceWithRecorded) {
                     auto warnOnce = [&](std::string_view reason) {

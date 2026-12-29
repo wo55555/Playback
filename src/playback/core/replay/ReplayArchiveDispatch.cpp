@@ -143,22 +143,29 @@ toDriverModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool cat
     };
 }
 
-void dispatchPersistentUpdates(auto const& batch, WorldDriver& driver, bool allowCrossVersionEdits) {
-    // Falling back to native terrain does not disable cross-version block and item edits.
-    if (!allowCrossVersionEdits) {
-        return;
-    }
-    if (!batch.persistentBlockUpdateBatches.empty()) {
-        for (auto const& blockBatch : batch.persistentBlockUpdateBatches) {
-            driver.applyPersistentBlockUpdates(blockBatch);
+void dispatchPersistentUpdates(
+    auto const&   batch,
+    WorldDriver&  driver,
+    bool          allowPersistentBlockEdits,
+    bool          allowCrossVersionEdits
+) {
+    // Same-protocol replays apply persistent block updates idempotently as a fallback for dropped
+    // raw block updates (e.g. sand falling on paused seek), while item updates stay cross-version only.
+    if (allowPersistentBlockEdits) {
+        if (!batch.persistentBlockUpdateBatches.empty()) {
+            for (auto const& blockBatch : batch.persistentBlockUpdateBatches) {
+                driver.applyPersistentBlockUpdates(blockBatch);
+            }
+        } else {
+            for (auto const& blockUpdate : batch.persistentBlockUpdates) {
+                driver.applyPersistentBlockUpdate(blockUpdate);
+            }
         }
-    } else {
-        for (auto const& blockUpdate : batch.persistentBlockUpdates) {
-            driver.applyPersistentBlockUpdate(blockUpdate);
-        }
     }
-    for (auto const& itemUpdate : batch.persistentItemUpdates) {
-        driver.applyPersistentItemUpdate(itemUpdate);
+    if (allowCrossVersionEdits) {
+        for (auto const& itemUpdate : batch.persistentItemUpdates) {
+            driver.applyPersistentItemUpdate(itemUpdate);
+        }
     }
 }
 
@@ -522,6 +529,15 @@ bool ReplayArchiveDispatch::stepOneTick(WorldDriver& driver, bool bulkSeek, bool
     if (auto const loc = mSchedule.locateTick(batch.tickIndex); loc.valid) {
         mCurrentChunkIndex = loc.chunkIndex;
     }
+    // Ordinary boundaries skip the world snapshot. Restore mod state once, before the first
+    // timeline packet, so an interrupted tick resumes without delivering the baseline twice.
+    if (batch.resetModChannelDict) {
+        mModRouter.resetChunkDictionary();
+        auto const startTick = mSchedule.chunkStartTick(static_cast<std::size_t>(mReader.currentChunkIndex()));
+        dispatchModDataBatch(batch.modChannelDict, batch.modStateBaselines, {}, startTick, bulkSeek, driver);
+        batch.modChannelDict.clear();
+        batch.modStateBaselines.clear();
+    }
     dispatchTickBatch(batch, driver, bulkSeek, 0, mReader.currentTick());
     return true;
 }
@@ -758,7 +774,9 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
 
     supplyTerrain(snap.persistentChunks, driver);
     mTerrainCoverage.reset();
-    dispatchPersistentUpdates(snap, driver, mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol);
+    bool const allowCrossVersionEdits = mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
+    bool const allowPersistentBlockEdits = allowCrossVersionEdits || mReader.meta().storageVersion > 0;
+    dispatchPersistentUpdates(snap, driver, allowPersistentBlockEdits, allowCrossVersionEdits);
 
     driver.endSnapshot(chunkIndex);
 }
@@ -833,9 +851,6 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         }
     }
 
-    if (batch.resetModChannelDict) {
-        mModRouter.resetChunkDictionary();
-    }
     dispatchModDataBatch(
         batch.modChannelDict,
         batch.modStateBaselines,
@@ -847,11 +862,9 @@ void ReplayArchiveDispatch::dispatchTickBatch(
 
     supplyTerrain(batch.persistentChunks, driver);
     mTerrainCoverage.reset();
-    dispatchPersistentUpdates(
-        batch,
-        driver,
-        mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
-    );
+    bool const allowCrossVersionEdits = mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
+    bool const allowPersistentBlockEdits = allowCrossVersionEdits || mReader.meta().storageVersion > 0;
+    dispatchPersistentUpdates(batch, driver, allowPersistentBlockEdits, allowCrossVersionEdits);
 
     driver.onTickAdvanced(mCurrentTick, bulkSeek);
 }

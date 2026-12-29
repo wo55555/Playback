@@ -160,6 +160,7 @@ public:
     Result<ColumnLease> retainColumn(WorldGuard, ColumnKey) override;
     Status releaseColumn(ColumnLease const&) override;
     std::optional<bool> hasBlockEntity(WorldGuard, int x, int y, int z) override;
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override;
 };
 
 std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int x, int y, int z) try {
@@ -188,6 +189,23 @@ std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int 
         auto entity = reinterpret_cast<GetBlockEntity>(fn)(source, &pos);
         if (entity && !isSanePtr(entity)) return failed("hasBlockEntity");
         return entity != nullptr;
+    });
+    if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return std::nullopt;
+    return std::get<bool>(result);
+} catch (...) {
+    return std::nullopt;
+}
+
+std::optional<bool> AndroidWorldTerrainDriver::hasPendingChunkLoads(WorldGuard g) try {
+    auto result = onGameThread<bool>(mContext, __func__, g, [&](Runtime& rt) -> Result<bool> {
+        auto const& a = rt.anchors();
+        auto* lcnh = mContext.networkHandler.load(std::memory_order_acquire);
+        if (g.dimensionId < 0 || a.lcnhPendingChunksSizeOff < 0 || !isSanePtr(lcnh))
+            return unavailable("hasPendingChunkLoads");
+        uint64_t const pending = readField<uint64_t>(lcnh, a.lcnhPendingChunksSizeOff);
+        uint64_t const deferred = a.lcnhDeferredCallbacksSizeOff >= 0
+            ? readField<uint64_t>(lcnh, a.lcnhDeferredCallbacksSizeOff) : 0;
+        return pending != 0 || deferred != 0;
     });
     if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return std::nullopt;
     return std::get<bool>(result);
@@ -242,7 +260,7 @@ SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, C
         auto pin = fetch(g, key);
         if (auto e = errorOf(pin)) return *e;
         auto* ptr = static_cast<uint8_t*>(std::get<Pin>(pin)->sp.ptr);
-        if (!ptr) return SubChunkPresence{SubChunkResidency::Missing, true};
+        if (!ptr) return SubChunkPresence{SubChunkResidency::Missing, true, false};
         auto const& a = rt.anchors();
         if (!isSanePtr(ptr) || !columnStateReady(rt) || !subChunkAccessReady(a) || a.subChunkStateOff < 0)
             return SubChunkPresence{};
@@ -251,11 +269,27 @@ SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, C
         };
         if (!loaded()) return SubChunkPresence{};
         auto* sub = rt.getLevelChunkSubChunk(ptr, y);
-        if (!sub) return SubChunkPresence{};
-        auto state = readField<int32_t>(sub, a.subChunkStateOff);
-        if (!core::replay::terrainSectionReadable(sectionState(state))) return SubChunkPresence{};
-        auto presence = inspectSection(rt, sub);
-        if (!loaded() || readField<int32_t>(sub, a.subChunkStateOff) != state) return SubChunkPresence{};
+        SubChunkPresence presence{SubChunkResidency::Unknown, false, false};
+        if (!sub) {
+            if (!loaded() || rt.getLevelChunkSubChunk(ptr, y)) return SubChunkPresence{};
+            return presence;
+        }
+        auto const state   = readField<int32_t>(sub, a.subChunkStateOff);
+        auto const section = sectionState(state);
+        auto const stable  = [&] {
+            return loaded() && rt.getLevelChunkSubChunk(ptr, y) == sub
+                && readField<int32_t>(sub, a.subChunkStateOff) == state;
+        };
+        if (core::replay::terrainSectionReadable(section)) {
+            presence = inspectSection(rt, sub);
+            if (presence.state == SubChunkResidency::Unknown || !stable()
+                || inspectSection(rt, sub).state != presence.state)
+                return SubChunkPresence{};
+            presence.sectionReady = presence.state == SubChunkResidency::Resident
+                && core::replay::terrainSectionOpenReady(section);
+            presence.needsRequest = (section == core::replay::TerrainSectionState::NeedsRequest);
+        }
+        if (!stable()) return SubChunkPresence{};
         return presence;
     });
     if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return {};

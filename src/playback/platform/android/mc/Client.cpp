@@ -2040,11 +2040,13 @@ void AndroidGameRuntime::HookOwner::hudVignetteRendererRenderDetour(
     auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
     char const* status = "idle";
     float       alpha  = 0.f;
+    float       boost  = 0.f;
     float       w      = 0.f;
     float       h      = 0.f;
     if (!rt.isStopping() && core::replay::shouldRenderSleepVignette(
             state.following, state.thirdPersonFollow, state.viewWeight)) {
         alpha = core::replay::computeSleepVignetteAlpha(state.sleepTicks);
+        boost = core::replay::computeSleepVignetteBoost(state.sleepTicks);
         if (alpha > 0.f) status = drawSleepVignette(uiRenderContext, client, rt.mDetourAnchors, alpha, &w, &h);
         else status = "alpha-zero";
     }
@@ -2056,9 +2058,10 @@ void AndroidGameRuntime::HookOwner::hudVignetteRendererRenderDetour(
     if (!prevStatus || std::strcmp(prevStatus, status) != 0 || prevActive != active) {
         playback::log::info(
             game::activeContext(),
-            "AndroidGameRuntime: sleepVignette status={} alpha={:.3f} follow={} tp={} weight={:.3f} ticks={:.1f} size={}x{}",
+            "AndroidGameRuntime: sleepVignette status={} alpha={:.3f} boost={:.3f} follow={} tp={} weight={:.3f} ticks={:.1f} size={}x{}",
             status,
             alpha,
+            boost,
             state.following,
             state.thirdPersonFollow,
             state.viewWeight,
@@ -2067,6 +2070,127 @@ void AndroidGameRuntime::HookOwner::hudVignetteRendererRenderDetour(
             h
         );
     }
+    // Temporarily lower UIPropertyBag's "opacity_override" around native HudVignetteRenderer::render
+    // so vanilla draws the darker radial black-edge vignette without guessing internal fields.
+    static constexpr char const* kKey = "opacity_override";
+    struct ScopedVignetteOpacityOverride {
+        struct JsonValueStorage {
+            alignas(8) uint8_t bytes[64]{};
+            // User-declared destructor ensures AAPCS64 indirect result (x8) for removeMember.
+            ~JsonValueStorage() noexcept {}
+        };
+        using GetPropertyBagFn = void* (*)(void*);
+        using IsNullFn         = bool (*)(void const*);
+        using IsObjectFn       = bool (*)(void const*);
+        using IsMemberFn       = bool (*)(void const*, char const*);
+        using IndexFn          = void* (*)(void*, char const*);
+        using IsNumericFn      = bool (*)(void const*);
+        using AsFloatFn        = float (*)(void const*, float);
+        using CtorDoubleFn     = void (*)(void*, double);
+        using MoveAssignFn     = void* (*)(void*, void*);
+        using DtorFn           = void (*)(void*);
+        using RemoveMemberFn   = JsonValueStorage (*)(void*, char const*);
+
+        void*        targetVal    = nullptr;
+        IndexFn      indexFn      = nullptr;
+        CtorDoubleFn ctorDoubleFn = nullptr;
+        MoveAssignFn moveAssignFn = nullptr;
+        DtorFn       dtorFn       = nullptr;
+        RemoveMemberFn removeFn   = nullptr;
+        float        prevVal      = 0.0f;
+        bool         hadPrev      = false;
+        bool         applied      = false;
+
+        static bool hasAnchors(AndroidGameAnchors const& a) noexcept {
+            return a.hudVignetteBrightnessOff > 0 && a.hudVignetteBrightnessOff <= 0x40
+                && isCodePtrInImage(a.uiControlGetPropertyBagVa, a)
+                && isCodePtrInImage(a.jsonValueIsNullVa, a)
+                && isCodePtrInImage(a.jsonValueIsObjectVa, a)
+                && isCodePtrInImage(a.jsonValueIsMemberVa, a)
+                && isCodePtrInImage(a.jsonValueIndexVa, a)
+                && isCodePtrInImage(a.jsonValueIsNumericVa, a)
+                && isCodePtrInImage(a.jsonValueAsFloatVa, a)
+                && isCodePtrInImage(a.jsonValueCtorDoubleVa, a)
+                && isCodePtrInImage(a.jsonValueMoveAssignVa, a)
+                && isCodePtrInImage(a.jsonValueDtorVa, a)
+                && isCodePtrInImage(a.jsonValueRemoveMemberVa, a);
+        }
+
+        ScopedVignetteOpacityOverride(
+            void* self, void* owner, AndroidGameAnchors const& a, bool active, float boost
+        ) noexcept {
+            if (!active || boost <= 0.0f || !isSanePtr(self) || !isSanePtr(owner) || !hasAnchors(a)) return;
+            auto const getBag   = reinterpret_cast<GetPropertyBagFn>(mc::stripTag(a.uiControlGetPropertyBagVa));
+            auto const isNull   = reinterpret_cast<IsNullFn>(mc::stripTag(a.jsonValueIsNullVa));
+            auto const isObject = reinterpret_cast<IsObjectFn>(mc::stripTag(a.jsonValueIsObjectVa));
+            auto const isMember = reinterpret_cast<IsMemberFn>(mc::stripTag(a.jsonValueIsMemberVa));
+            auto const isNum    = reinterpret_cast<IsNumericFn>(mc::stripTag(a.jsonValueIsNumericVa));
+            auto const asFloat  = reinterpret_cast<AsFloatFn>(mc::stripTag(a.jsonValueAsFloatVa));
+            indexFn             = reinterpret_cast<IndexFn>(mc::stripTag(a.jsonValueIndexVa));
+            ctorDoubleFn        = reinterpret_cast<CtorDoubleFn>(mc::stripTag(a.jsonValueCtorDoubleVa));
+            moveAssignFn        = reinterpret_cast<MoveAssignFn>(mc::stripTag(a.jsonValueMoveAssignVa));
+            dtorFn              = reinterpret_cast<DtorFn>(mc::stripTag(a.jsonValueDtorVa));
+            removeFn            = reinterpret_cast<RemoveMemberFn>(mc::stripTag(a.jsonValueRemoveMemberVa));
+
+            void* const bag = getBag(owner);
+            if (!isSanePtr(bag)) return;
+            void* const val = static_cast<uint8_t*>(bag) + 8;
+            if (!isSanePtr(val) || !isObject(val)) return;
+
+            float baseBrightness = 0.0f;
+            if (!isNull(val) && isMember(val, kKey)) {
+                void* const existing = indexFn(val, kKey);
+                if (!isSanePtr(existing) || !isNum(existing)) return;
+                float const cur = asFloat(existing, 0.0f);
+                if (!std::isfinite(cur)) return;
+                hadPrev        = true;
+                prevVal        = cur;
+                baseBrightness = std::clamp(cur, 0.0f, 1.0f);
+            } else {
+                float cur = 0.0f;
+                if (!readProcessMemory(
+                        mc::stripTag(self) + static_cast<size_t>(a.hudVignetteBrightnessOff), sizeof(cur), &cur
+                    )
+                    || !std::isfinite(cur)) {
+                    return;
+                }
+                hadPrev        = false;
+                baseBrightness = std::clamp(cur, 0.0f, 1.0f);
+            }
+
+            float const target = std::clamp(std::min(baseBrightness, 1.0f - boost), 0.0f, 1.0f);
+            if (target >= baseBrightness) return;
+
+            void* const slot = indexFn(val, kKey);
+            if (!isSanePtr(slot)) return;
+            JsonValueStorage tmp;
+            ctorDoubleFn(&tmp, static_cast<double>(target));
+            moveAssignFn(slot, &tmp);
+            dtorFn(&tmp);
+            targetVal = val;
+            applied   = true;
+        }
+
+        ~ScopedVignetteOpacityOverride() noexcept {
+            if (!applied || !isSanePtr(targetVal)) return;
+            if (hadPrev) {
+                void* const slot = indexFn(targetVal, kKey);
+                if (isSanePtr(slot)) {
+                    JsonValueStorage tmp;
+                    ctorDoubleFn(&tmp, static_cast<double>(prevVal));
+                    moveAssignFn(slot, &tmp);
+                    dtorFn(&tmp);
+                }
+            } else {
+                JsonValueStorage removed = removeFn(targetVal, kKey);
+                dtorFn(&removed);
+            }
+        }
+
+        ScopedVignetteOpacityOverride(ScopedVignetteOpacityOverride const&)            = delete;
+        ScopedVignetteOpacityOverride& operator=(ScopedVignetteOpacityOverride const&) = delete;
+    };
+    ScopedVignetteOpacityOverride vignetteBoost(self, owner, rt.mDetourAnchors, active, boost);
     orig(self, uiRenderContext, client, owner, pass);
 }
 
@@ -2220,9 +2344,63 @@ void AndroidGameRuntime::HookOwner::itemInHandRendererOverlayDetour(
     auto const sample = sampleSubjectScreenEffect(subject, rt.mDetourAnchors);
     if (!sample) gPortalWarp.reset();
     float const portal = sample ? gPortalWarp.advancePortal(sample->tick, sample->nauseaPresent, sample->insidePortal) : 0.f;
+    // Sync the observer's ActorRotationComponent to the rendered camera/subject pose around native
+    // overlayRender so the fire overlay cancels the camera rotation instead of tilting into corners.
+    struct ScopedObserverOverlayRotation {
+        void*             actor{};
+        int32_t           rotOff{-1};
+        ActorRotationData saved{};
+        bool              active{};
+
+        ScopedObserverOverlayRotation(void* local, void* subj, AndroidGameAnchors const& a,
+                                      std::optional<keyframe::CameraRenderState> const& renderCam) noexcept
+        : actor(local), rotOff(a.actorRotationOff) {
+            if (!isSanePtr(local) || rotOff < 0) return;
+            auto* dst = readField<void*>(local, rotOff);
+            if (!isSanePtr(dst)) return;
+            float pitch = 0.0f, yaw = 0.0f;
+            bool  hasPose = false;
+            if (renderCam && std::isfinite(renderCam->pitch) && std::isfinite(renderCam->yaw)) {
+                pitch   = renderCam->pitch;
+                yaw     = renderCam->yaw;
+                hasPose = true;
+            } else if (isSanePtr(subj)) {
+                auto* src = readField<void*>(subj, rotOff);
+                if (isSanePtr(src)) {
+                    auto const s = readField<ActorRotationData>(src, 0);
+                    if (std::isfinite(s.pitch) && std::isfinite(s.yaw)) {
+                        pitch   = s.pitch;
+                        yaw     = s.yaw;
+                        hasPose = true;
+                    }
+                }
+            }
+            if (!hasPose) return;
+            saved  = readField<ActorRotationData>(dst, 0);
+            active = true;
+            writeField<ActorRotationData>(dst, 0, ActorRotationData{pitch, yaw, pitch, yaw});
+        }
+
+        ~ScopedObserverOverlayRotation() noexcept {
+            if (!active || !isSanePtr(actor) || rotOff < 0) return;
+            auto* dst = readField<void*>(actor, rotOff);
+            if (isSanePtr(dst)) writeField<ActorRotationData>(dst, 0, saved);
+        }
+
+        ScopedObserverOverlayRotation(ScopedObserverOverlayRotation const&)            = delete;
+        ScopedObserverOverlayRotation& operator=(ScopedObserverOverlayRotation const&) = delete;
+    };
+    std::optional<keyframe::CameraRenderState> renderCam;
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
+        renderCam = ctx->sample->state;
+    } else {
+        renderCam = rt.currentRendererCameraState();
+    }
     ScopedOverlayActors scope(actor, subject);
     ScopedPortalTimes times(actor, rt.mDetourAnchors, portal);
     ScopedObserverNoClip noClip(actor, rt.mDetourAnchors);
+    ScopedObserverOverlayRotation rotScope(actor, subject, rt.mDetourAnchors, renderCam);
     orig(self, screenCtx, arg2, actor, arg4, alpha);
 }
 

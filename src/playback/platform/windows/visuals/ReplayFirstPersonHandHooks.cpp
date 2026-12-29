@@ -967,6 +967,45 @@ constexpr float SleepFadeRed   = 16.0f / 255.0f;
 constexpr float SleepFadeGreen = 16.0f / 255.0f;
 constexpr float SleepFadeBlue  = 32.0f / 255.0f;
 
+template <typename T>
+inline constexpr bool kHasRenderVignette = requires(
+    T&                        r,
+    MinecraftUIRenderContext& renderContext,
+    IClientInstance&          client,
+    float                     undergroundness,
+    int                       w,
+    int                       h
+) { r._renderVignette(renderContext, client, undergroundness, w, h); };
+
+template <typename T = HudVignetteRenderer>
+struct SleepVignetteBoostHook : game::MemberHookBase<
+                                    SleepVignetteBoostHook<T>,
+                                    T,
+                                    ll::memory::HookPriority::High,
+                                    bool(MinecraftUIRenderContext&, IClientInstance&, float, int, int)> {
+    static auto identifier() { return &T::_renderVignette; }
+
+    bool detour(
+        MinecraftUIRenderContext& renderContext,
+        IClientInstance&          client,
+        float                     undergroundness,
+        int                       w,
+        int                       h
+    ) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(renderContext, client, undergroundness, w, h);
+        bool const thirdPersonFollow = isReplaySubjectThirdPerson() && isReplaySubjectFollowed();
+        bool const following         = isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven();
+        if (core::replay::shouldRenderSleepVignette(following, thirdPersonFollow, replaySubjectViewWeight())) {
+            float const sleepTicks = replaySubjectSleepTicks();
+            if (sleepTicks > 0.0f) {
+                undergroundness = std::max(undergroundness, core::replay::computeSleepVignetteBoost(sleepTicks));
+            }
+        }
+        return this->origin(renderContext, client, undergroundness, w, h);
+    }
+};
+
 LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
     ll::memory::HookPriority::High,
@@ -1193,12 +1232,8 @@ LL_TYPE_INSTANCE_HOOK(
         return;
     }
     auto const sample = sampleReplaySubjectNausea();
-    if (!sample) {
-        resetWarp();
-        origin(screenContext, levelRenderer);
-        return;
-    }
-    float const portal = gWarp.advancePortal(sample->tick, sample->present, sample->insidePortal);
+    if (!sample) resetWarp();
+    float const portal = sample ? gWarp.advancePortal(sample->tick, sample->present, sample->insidePortal) : 0.0f;
     auto        client = playback::game::clientInstance();
     auto*       local  = client ? client->getLocalPlayer() : nullptr;
     if (!local) {
@@ -1280,6 +1315,9 @@ HandHookTable& handHookTable() {
         appendHandHook<OverlayOnFireHook>(slots, resolvable, "onFire", &Actor::$isOnFire);
         appendHandHook<PlayerIsScopingHook>(slots, resolvable, "isScoping", &Player::isScoping);
         appendHandHook<SleepVignetteHook>(slots, resolvable, "sleepVignette", &HudVignetteRenderer::$render);
+        if constexpr (kHasRenderVignette<HudVignetteRenderer>) {
+            appendHandMemberHook<SleepVignetteBoostHook<>>(slots, resolvable, "sleepVignetteBoost");
+        }
         appendHandHook<TogglePerspectiveHook>(
             slots, resolvable, "togglePerspective", &ClientInputCallbacks::handleTogglePerspectiveButtonPress
         );
