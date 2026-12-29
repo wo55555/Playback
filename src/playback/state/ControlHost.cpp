@@ -550,6 +550,7 @@ std::string ControlHost::buildAiInstructions() const {
     oss << "- Scopes: " << scopesText << "\n";
     oss << "- Auth: read `token` from the endpoint file and send header `Authorization: Bearer <token>`.\n";
     oss << "- Start with `rpc.discover` or `control.snapshot` (POST /rpc, Content-Type: application/json).\n";
+    oss << "- MCP Python note: prefer `py -3` (or `python3` / `D:\\PythonVersions\\Python312\\python.exe`) instead of the Windows Store `python` stub.\n";
     if (st.debugEnabled) {
         oss << "- Debug scope is enabled (`control.ui_tree`, `control.audit`).\n";
     }
@@ -560,7 +561,7 @@ std::string ControlHost::buildMcpRegistrationCommand() const {
     auto const epPath  = pathToUtf8(mEndpointFilePath);
     auto const escaped = escapeDoubleQuotedArg(epPath);
     std::ostringstream oss;
-    oss << "claude mcp add playback-control -- python tools/playback_mcp/server.py --endpoint-file " << escaped;
+    oss << "claude mcp add playback-control -- py -3 tools/playback_mcp/server.py --endpoint-file " << escaped;
     return oss.str();
 }
 

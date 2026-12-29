@@ -318,7 +318,7 @@ void EditorController::tick(bool hudVisible) {
                 makeError(
                     kExportActive,
                     "Cannot execute action while an export job is active.",
-                    {"CancelExport", "PauseExport", "ResumeExport", "StopReplay"},
+                    {"cancel_export", "pause_export", "resume_export", "stop_replay"},
                     "export.status"
                 )
             );

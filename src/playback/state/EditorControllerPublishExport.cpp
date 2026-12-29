@@ -224,6 +224,18 @@ void EditorController::publishState(bool hudVisible) {
             entity.filter,
         });
     }
+    for (auto& pv : state.replayPlayers) {
+        for (auto const& ve : state.viewportEntities) {
+            if (!ve.player) continue;
+            bool const match = (pv.recorder && ve.recorder) || (!pv.recorder && !ve.recorder && ve.choice == pv.uuid);
+            if (match) {
+                pv.x = ve.x;
+                pv.y = ve.y;
+                pv.z = ve.z;
+                break;
+            }
+        }
+    }
     if (state.replaySubjectChoice != mCachedSubjectChoice) {
         mCachedSubjectChoice.clear();
         mCachedSubjectLabel.clear();
@@ -395,7 +407,7 @@ std::optional<ControlError> EditorController::startExportBatch(std::vector<Queue
         return ControlError{
             .code          = std::string(kExportActive),
             .reason        = "Cannot start export batch while another export is active.",
-            .valid_options = {"CancelExport", "PauseExport", "ResumeExport"},
+            .valid_options = {"cancel_export", "pause_export", "resume_export", "stop_replay"},
             .next_action   = "export.status",
         };
     }
