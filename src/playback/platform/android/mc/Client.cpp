@@ -1103,17 +1103,17 @@ bool insidePortal(void* subject) {
         && readProcessMemory(mc::stripTag(type) + 0xc8, sizeof(hash), &hash) && (hash == portal || hash == endPortal);
 }
 
-bool hasActorFlagOnFire(void* subject) {
+std::optional<bool> probeActorFlagOnFire(void* subject) {
     static_assert(core::protocol::kActorFlagOnFire < 64);
-    if (!isSanePtr(subject)) return false;
+    if (!isSanePtr(subject)) return std::nullopt;
     using FlagWords = std::array<uint64_t, 3>; // ActorDataFlagComponent's 130/131-bit bitset
     uint64_t   lowFlags{};
     auto const probe = probeEntityComponentBytes(
         [](uintptr_t addr, size_t size, void* out) { return readProcessMemory(mc::stripTag(addr), size, out); },
         mc::stripTag(subject), fnv1a32("ActorDataFlagComponent"), sizeof(FlagWords), 0, &lowFlags, sizeof(lowFlags)
     );
-    return probe.stage == ProbeStage::ok
-        && (lowFlags & (std::uint64_t{1} << core::protocol::kActorFlagOnFire)) != 0;
+    if (probe.stage != ProbeStage::ok) return std::nullopt;
+    return (lowFlags & (std::uint64_t{1} << core::protocol::kActorFlagOnFire)) != 0;
 }
 
 uintptr_t overlayVirtual(void* object, int32_t slot, AndroidGameAnchors const& a) {
@@ -2188,7 +2188,10 @@ bool AndroidGameRuntime::HookOwner::actorIsOnFireDetour(void* actor) {
                         && mc::stripTag(actor) == mc::stripTag(gOverlayActors.local)
                         && mc::stripTag(gOverlayActors.subject) != mc::stripTag(actor);
     if (following) {
-        bool const onFire = orig(gOverlayActors.subject) || hasActorFlagOnFire(gOverlayActors.subject);
+        // Packets.cpp updates ActorDataFlagComponent.kActorFlagOnFire without clearing native
+        // OnFireComponent, so treat the flag bit as authoritative when readable.
+        auto const flagOnFire = probeActorFlagOnFire(gOverlayActors.subject);
+        bool const onFire     = flagOnFire ? *flagOnFire : orig(gOverlayActors.subject);
         return core::replay::shouldRenderFireOverlay(true, onFire);
     }
     return orig(actor);
