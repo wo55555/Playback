@@ -642,10 +642,13 @@ LL_TYPE_INSTANCE_HOOK(
             manualFollow  = sample->cameraId.empty();
         } else {
             if (c.editorContext) manualFollow = c.editorContext->followingRecordedPlayer();
-            if (!view->camera.thirdPerson) {
+            if (!view->camera.thirdPerson || view->camera.mode == game::CameraMode::FollowThirdPerson) {
                 auto const& p = *view->camera.pose;
-                gFollowCamera =
+                auto const  candidate =
                     keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+                if (core::camera::isFiniteCameraState(candidate)) {
+                    gFollowCamera = candidate;
+                }
             }
         }
     } else if (following && c.editorContext) {

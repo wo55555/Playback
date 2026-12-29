@@ -246,6 +246,39 @@ bool hasAckFallbackReady(WorldSync const* self, std::uint64_t sessionId, std::in
         && it->second.dimensionId == dimensionId;
 }
 
+std::mutex& clearFailureOnIdleMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<WorldSync const*, bool>& clearFailureOnIdleMap() {
+    static std::unordered_map<WorldSync const*, bool> map;
+    return map;
+}
+
+void setClearFailureOnIdle(WorldSync const* self) {
+    std::lock_guard lock(clearFailureOnIdleMutex());
+    clearFailureOnIdleMap()[self] = true;
+}
+
+void clearFailureOnIdle(WorldSync const* self) {
+    std::lock_guard lock(clearFailureOnIdleMutex());
+    clearFailureOnIdleMap().erase(self);
+}
+
+bool takeClearFailureOnIdle(WorldSync const* self) {
+    std::lock_guard lock(clearFailureOnIdleMutex());
+    return clearFailureOnIdleMap().erase(self) != 0;
+}
+
+thread_local bool gInFailureLeave = false;
+
+struct ScopedFailureLeave {
+    bool prev;
+    ScopedFailureLeave() noexcept : prev(gInFailureLeave) { gInFailureLeave = true; }
+    ~ScopedFailureLeave() noexcept { gInFailureLeave = prev; }
+};
+
 } // namespace
 
 WorldSync::WorldSync(game::Context& context) : WorldSync(game::host(context)) {}
@@ -256,6 +289,7 @@ WorldSync::~WorldSync() {
     clearAckFallbackReady(this);
     clearPendingSimulationMode(this);
     clearReturnToStartTracking(this);
+    clearFailureOnIdle(this);
     clearLaunchConfig();
     if (isDimensionTransitionPending()) resetDimensionTracking();
 }
@@ -621,6 +655,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     mPreviousGuard   = session.guard;
     mLeavingExisting = !outsideWorld(session);
     mSessionFailed   = false;
+    clearFailureOnIdle(this);
     mWorldsRoot      = util::utf8ToPath(std::get<0>(paths).worldsRoot);
     mLaunch.spawnX   = checked->spawnX;
     mTargetSpawnY = mLaunch.spawnY = checked->spawnY;
@@ -866,13 +901,17 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
 }
 
 void WorldSync::leaveReplayWorld() {
-    if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) return;
+    if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) {
+        if (!gInFailureLeave) setClearFailureOnIdle(this);
+        return;
+    }
     auto const session   = mHost.clientSession().sessionState();
     bool const launching = phase() == Phase::Launching;
     bool const joined    = hasJoinedReplayWorld();
     bool const leave     = (joined || (launching && !mLeavingExisting)) && matchesLaunch(session);
     mBootstrap           = false;
     if (leave || (launching && mAwaitLaunch)) {
+        if (!gInFailureLeave) setClearFailureOnIdle(this);
         setPhase(Phase::Leaving);
         if (leave) {
             auto status  = requestLeaveReplayWorld(session.guard);
@@ -882,6 +921,7 @@ void WorldSync::leaveReplayWorld() {
 
 
     } else if (launching || joined) {
+        if (!gInFailureLeave) setClearFailureOnIdle(this);
         if (joined && !inNonReplayWorld(session) && !mReturnToStartStartedAt) {
             auto const armedAt      = now();
             mReturnToStartStartedAt = armedAt;
@@ -889,27 +929,33 @@ void WorldSync::leaveReplayWorld() {
         }
         startCleanup(session);
     } else {
+        if (!gInFailureLeave) mSessionFailed = false;
         setPhase(Phase::Idle);
     }
     mLeavingExisting = false;
     resetDimensionTracking();
     if (phase() == Phase::Idle) {
+        clearFailureOnIdle(this);
         clearLaunchConfig();
         releasePacks();
     }
 }
 
 void WorldSync::onSessionFailure(std::string_view reason) {
+    clearFailureOnIdle(this);
     log::error(mHost.context(), reason);
     mSessionFailed = true;
+    ScopedFailureLeave guard;
     leaveReplayWorld();
 }
 
 void WorldSync::failLaunch(std::string reason, TickOutcome& outcome) {
+    clearFailureOnIdle(this);
     outcome.launchFailed  = true;
     outcome.failureReason = std::move(reason);
     log::warn(mHost.context(), outcome.failureReason);
     mSessionFailed = true;
+    ScopedFailureLeave guard;
     leaveReplayWorld();
 }
 
@@ -918,6 +964,7 @@ void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
         log::warn(mHost.context(), "Replay cleanup timed out; deferring to orphan sweep");
         requestOrphanSweep();
     }
+    if (takeClearFailureOnIdle(this)) mSessionFailed = false;
     clearAckFallbackReady(this);
     clearLaunchConfig();
     releasePacks();
@@ -1333,6 +1380,7 @@ void WorldSync::reset() {
     mLeavingExisting                        = false;
     requestOrphanSweep();
     mSessionFailed                          = false;
+    clearFailureOnIdle(this);
     mDeleteId.clear();
     mWorldsRoot.clear();
     mReload.reset();

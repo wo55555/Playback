@@ -319,6 +319,7 @@ void WorldDriver::requestStop() {
     setSimulationTimeScale(1.0f);
     if (mLiveSession) exitLiveSession();
     else leaveReplayWorld();
+    mSessionFailed = false;
 }
 
 void WorldDriver::onSessionFailure(std::string_view reason) {

@@ -854,6 +854,46 @@ TEST(ReplayCameraControllerTest, OrbitSnapshotAndFollowExitUseSanitizedAnchorFov
     }
 }
 
+TEST(ReplayCameraControllerTest, FollowThirdPersonWithoutAnchorNeverEmitsFreePose) {
+    // Before any pose has been applied, missing follow anchor leaves applyOverride false.
+    ReplayCameraController waitingCam;
+    waitingCam.setFollowRecordedPlayer(true);
+    waitingCam.setFollowThirdPerson(true);
+    auto const waiting = waitingCam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, {});
+    EXPECT_FALSE(waiting.applyOverride);
+    EXPECT_FALSE(waiting.clearOverride);
+    EXPECT_TRUE(waiting.setThirdPerson);
+    EXPECT_TRUE(waiting.thirdPersonValue);
+    EXPECT_FALSE(waitingCam.hasActiveOverride());
+
+    // After a valid follow anchor has been applied, missing anchors hold mLastAppliedPose rather than mFreePose.
+    ReplayCameraController cam;
+    cam.seedFreeCamera(100.0f, 80.0f, -50.0f, 123.0f, -15.0f, 62.0f);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(true);
+    keyframe::CameraRenderState const anchor{10.0f, 72.0f, 5.0f, 30.0f, 8.0f, 0.0f, 81.0f};
+    auto const                        active = cam.evaluateFrame(true, false, std::nullopt, anchor, {}, {});
+    ASSERT_TRUE(active.applyOverride);
+    EXPECT_NE(active.x, 100.0f);
+    EXPECT_NE(active.y, 80.0f);
+    EXPECT_NE(active.z, -50.0f);
+
+    auto const held = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, {});
+    EXPECT_TRUE(held.applyOverride);
+    EXPECT_FALSE(held.clearOverride);
+    EXPECT_FALSE(held.setThirdPerson);
+    EXPECT_NE(held.x, 100.0f);
+    EXPECT_NE(held.y, 80.0f);
+    EXPECT_NE(held.z, -50.0f);
+    EXPECT_FLOAT_EQ(held.x, active.x);
+    EXPECT_FLOAT_EQ(held.y, active.y);
+    EXPECT_FLOAT_EQ(held.z, active.z);
+    EXPECT_FLOAT_EQ(held.yaw, active.yaw);
+    EXPECT_FLOAT_EQ(held.pitch, active.pitch);
+    EXPECT_FLOAT_EQ(held.roll, active.roll);
+    EXPECT_FLOAT_EQ(held.fov, active.fov);
+}
+
 TEST(ReplayCameraControllerTest, SwitchesOverrideBetweenEditorAndFullscreenNative) {
     ReplayCameraController          cam;
     LivePose const live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};

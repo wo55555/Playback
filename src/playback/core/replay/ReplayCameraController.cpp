@@ -527,6 +527,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
 
     bool                        thirdPersonFlag   = false;
     bool                        hasPreviewPose    = false;
+    bool                        hasFollowPose     = true;
     bool                        isFirstPersonShot = false;
     bool                        isPersonShot      = false;
     keyframe::CameraRenderState cameraToApply{
@@ -554,6 +555,11 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             mLastAnchorFov    = cameraToApply.fov;
         } else {
             mLastAnchorFov.reset();
+            if (mHasAppliedPose) {
+                cameraToApply = mLastAppliedPose;
+            } else {
+                hasFollowPose = false;
+            }
         }
     } else if (camSampleTime.has_value() && wantsPreviewTimelineSample()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
@@ -788,7 +794,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 confirmOverrideCleared();
             }
         }
-    } else {
+    } else if (hasFollowPose) {
         mPendingNativeSyncFrames = 0;
         mPendingNativeSyncPushed = false;
         mLastAppliedPose         = cameraToApply;
@@ -802,11 +808,16 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         out.fov                  = cameraToApply.fov;
         out.roll                 = cameraToApply.roll;
         mWasApplyingOverride     = true;
+    } else {
+        mPendingNativeSyncFrames = 0;
+        mPendingNativeSyncPushed = false;
     }
 
     // During playback the renderer owns the last displayed pose. The tick snapshot is the fallback.
     if (!mPreviewTimelineApplied) {
-        keyframe::setLastPreviewPose(cameraToApply);
+        if (hasFollowPose) {
+            keyframe::setLastPreviewPose(cameraToApply);
+        }
     } else if (!keyframe::wasPreviewCameraApplied()) {
         // Discard the free-camera pose left by the previous paused frame.
         (void)keyframe::takeLastPreviewPose();

@@ -2590,5 +2590,40 @@ TEST_F(WorldDriverTest, ObserveStartGameTypePrefersExplicitWorldDefaultGameType)
     EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 6);
 }
 
+TEST_F(WorldDriverTest, RequestStopClearsSessionFailureAfterCleanup) {
+    join();
+    driver.onSessionFailure("simulated failure");
+    EXPECT_TRUE(driver.telemetry().sessionFailed);
+    EXPECT_TRUE(driver.worldState().failed);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Leaving);
+
+    driver.requestStop();
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Leaving);
+
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    driver.tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+    for (int i = 0; i < 5 && driver.sync().phase() != WorldSync::Phase::Idle; ++i) {
+        driver.tickWorldLifecycle(0.25f);
+    }
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_FALSE(driver.worldState().failed);
+
+    // Stopping after a failure raised while already Idle also clears both failure latches.
+    driver.onSessionFailure("idle failure");
+    EXPECT_TRUE(driver.telemetry().sessionFailed);
+    EXPECT_TRUE(driver.worldState().failed);
+    driver.requestStop();
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_FALSE(driver.worldState().failed);
+}
+
 } // namespace
 } // namespace playback::core::replay
