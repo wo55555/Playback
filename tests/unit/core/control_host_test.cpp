@@ -428,14 +428,19 @@ TEST(ControlHttpRouterDirect, SnapshotAndSummaryAliasSanitizeUntrustedFields) {
     RouterHarness harness;
     auto          router = harness.makeRouter();
 
-    for (std::string_view method : {"control.snapshot", "state.summary"}) {
-        auto const resp = router.handle(makeRpcRequest(makeJsonRpcBody(method)));
-        ASSERT_EQ(resp.status, 200);
-        json const res = json::parse(resp.body)["result"];
-        EXPECT_EQ(res["replay"]["world_name"], "Bad  World Name");
-        EXPECT_EQ(res["undo_label"], "Move Cam");
-        EXPECT_EQ(res["redo_label"], "Redo Step");
-        EXPECT_EQ(res["platform"], "test plat");
+    auto const resp = router.handle(makeRpcRequest(makeJsonRpcBody("control.snapshot", {{"section", "summary"}})));
+    ASSERT_EQ(resp.status, 200);
+    json const res = json::parse(resp.body)["result"];
+    EXPECT_EQ(res["replay"]["world_name"], "Bad  World Name");
+    EXPECT_EQ(res["undo_label"], "Move Cam");
+    EXPECT_EQ(res["redo_label"], "Redo Step");
+    EXPECT_EQ(res["platform"], "test plat");
+
+    for (std::string_view removedAlias : {"state.summary", "control.audit_recent"}) {
+        auto const aliasResp = router.handle(makeRpcRequest(makeJsonRpcBody(removedAlias)));
+        EXPECT_EQ(aliasResp.status, 404);
+        json const err = json::parse(aliasResp.body)["error"];
+        EXPECT_EQ(err["code"], -32601);
     }
 
     auto const playersResp = router.handle(makeRpcRequest(makeJsonRpcBody("control.snapshot", {{"section", "players"}})));
@@ -444,6 +449,54 @@ TEST(ControlHttpRouterDirect, SnapshotAndSummaryAliasSanitizeUntrustedFields) {
     ASSERT_EQ(players.size(), 1u);
     EXPECT_EQ(players[0]["name"], "Alice   Bob");
     EXPECT_EQ(players[0]["uuid"], "uuid-123");
+}
+
+TEST(ControlHttpRouterDirect, DiscoverAndKeyframeSchemasReflectCurrentContract) {
+    RouterHarness harness;
+    auto          router = harness.makeRouter();
+
+    auto const discoverResp = router.handle(makeRpcRequest(makeJsonRpcBody("rpc.discover")));
+    ASSERT_EQ(discoverResp.status, 200);
+    json const methods = json::parse(discoverResp.body)["result"]["methods"];
+    ASSERT_TRUE(methods.is_array());
+    auto const hasMethod = [&methods](std::string_view name) {
+        return std::any_of(methods.begin(), methods.end(), [name](json const& m) {
+            return m.value("name", "") == name;
+        });
+    };
+    for (std::string_view required : {
+             "control.audit",
+             "replay.list",
+             "state.project",
+             "state.entities",
+             "edit.keyframe.upsert",
+             "edit.track.set_keyframe",
+         }) {
+        EXPECT_TRUE(hasMethod(required)) << required;
+    }
+    EXPECT_FALSE(hasMethod("state.summary"));
+    EXPECT_FALSE(hasMethod("control.audit_recent"));
+
+    auto const describeProps = [&router](std::string_view typeId) -> json {
+        auto const resp =
+            router.handle(makeRpcRequest(makeJsonRpcBody("schema.describe_keyframe_type", {{"type_id", typeId}})));
+        EXPECT_EQ(resp.status, 200) << typeId;
+        return json::parse(resp.body)["result"]["json_schema"]["properties"];
+    };
+
+    json const timelapseProps = describeProps("timelapse");
+    EXPECT_TRUE(timelapseProps.contains("output_ticks"));
+
+    json const todProps = describeProps("time_of_day");
+    EXPECT_EQ(todProps["ticks"]["maximum"], 240000);
+    EXPECT_TRUE(todProps.contains("interpolation"));
+
+    json const weatherEnum = describeProps("weather")["weather"]["enum"];
+    EXPECT_TRUE(jsonArrayContainsString(weatherEnum, "overcast"));
+    EXPECT_TRUE(jsonArrayContainsString(weatherEnum, "snow"));
+
+    json const freezeProps = describeProps("freeze");
+    EXPECT_EQ(freezeProps["duration_ticks"]["maximum"], 10);
 }
 
 TEST(ControlHttpRouterDirect, DispatchMapsConflictAndIdempotencyErrors) {

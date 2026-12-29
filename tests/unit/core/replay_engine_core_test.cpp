@@ -8497,10 +8497,18 @@ TEST(ReplayerTest, EditorContextRevisionAndSubmitBackCompat) {
     state::EditorContext context(session.engine);
 
     EXPECT_EQ(context.revision(), 0u);
+    EXPECT_EQ(context.frameSeq(), 0u);
     context.publish(state::EditorState{});
     EXPECT_EQ(context.revision(), 1u);
+    EXPECT_EQ(context.frameSeq(), 1u);
     context.publish(state::EditorState{});
+    EXPECT_EQ(context.revision(), 1u);
+    EXPECT_EQ(context.frameSeq(), 2u);
+    state::EditorState visible{};
+    visible.editorVisible = true;
+    context.publish(visible);
     EXPECT_EQ(context.revision(), 2u);
+    EXPECT_EQ(context.frameSeq(), 3u);
 
     state::EditorAction action{};
     action.type = state::EditorActionType::ToggleEditorUi;
