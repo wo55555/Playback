@@ -124,12 +124,22 @@ enum class ReplayPacketIsolation : uint8_t {
     case PacketIds::AddItemActor:
     case PacketIds::AddPlayer:
     case PacketIds::RemoveActor:
+    case PacketIds::TakeItemActor:
     case PacketIds::MoveAbsoluteActor:
     case PacketIds::MoveDeltaActor:
+    case PacketIds::PlayerEquipment:
+    case PacketIds::MobArmorEquipment:
     case PacketIds::SetActorData:
     case PacketIds::SetActorMotion:
     case PacketIds::LevelEvent:
+    case PacketIds::ContainerOpen:
+    case PacketIds::ContainerClose:
+    case 48: // PlayerHotbar
+    case 49: // InventoryContent
+    case 50: // InventorySlot
+    case PacketIds::BlockActorData:
     case PacketIds::GameRulesChanged:
+    case PacketIds::ClientboundCloseScreen:
         return true;
     default:
         return false;

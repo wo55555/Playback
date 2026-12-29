@@ -899,6 +899,15 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
         driver.applyLocalPlayerPayload(pkt.payload);
     } else {
         driver.injectGamePacket(pkt.packetId, pkt.payload);
+        if (pkt.packetId == 148) { // ItemStackResponse
+            int const protocolVersion = mReader.meta().protocolVersion;
+            for (uint8_t const slot : protocol::parseItemStackResponseClears(pkt.payload, protocolVersion)) {
+                auto clearPkt = protocol::encodeEmptyInventorySlotPacket(0, slot, protocolVersion);
+                if (!clearPkt.payload.empty()) {
+                    driver.injectGamePacket(clearPkt.packetId, clearPkt.payload);
+                }
+            }
+        }
     }
 }
 

@@ -521,4 +521,148 @@ adaptLevelChunkClientBiomeUpdate(std::string_view payload, bool targetIncludesCl
     return std::nullopt;
 }
 
+std::vector<uint8_t> parseItemStackResponseClears(std::string_view payload, int protocolVersion) {
+    constexpr uint32_t kMaxResponseCount  = 4096u;
+    constexpr uint32_t kMaxContainerCount = 4096u;
+    constexpr uint32_t kMaxSlotCount      = 4096u;
+    constexpr int      kProtocolManualMin = 766;
+    constexpr int      kProtocolCerealMin = 2168;
+    constexpr int      kProtocolOptDynMin = 2225;
+
+    if (payload.empty() || payload.size() > kMaxPacketBytes || protocolVersion < kProtocolManualMin) {
+        return {};
+    }
+    bool const cereal      = protocolVersion >= kProtocolCerealMin;
+    bool const optDynamic  = protocolVersion >= kProtocolOptDynMin || !cereal;
+    auto const hotbarEnum  = static_cast<uint8_t>(protocolVersion >= kProtocolOptDynMin ? 28u : 31u);
+    auto const invEnum     = static_cast<uint8_t>(protocolVersion >= kProtocolOptDynMin ? 29u : 32u);
+    constexpr uint8_t kCombinedEnum = 12u;
+
+    Reader   in{payload};
+    uint32_t responseCount = 0;
+    if (!in.varUint(responseCount) || responseCount > kMaxResponseCount) {
+        return {};
+    }
+
+    std::vector<uint8_t> clears;
+    uint64_t             seenMask = 0;
+
+    for (uint32_t r = 0; r < responseCount; ++r) {
+        uint8_t result = 0;
+        int32_t requestId = 0;
+        if (!in.byte(result) || !in.varInt(requestId)) {
+            return {};
+        }
+
+        bool hasContainers = false;
+        if (cereal) {
+            if (!in.flag(hasContainers)) return {};
+            if (result != 0 && hasContainers) return {};
+        } else {
+            hasContainers = (result == 0);
+        }
+        if (!hasContainers) continue;
+
+        uint32_t containerCount = 0;
+        if (!in.varUint(containerCount) || containerCount > kMaxContainerCount) {
+            return {};
+        }
+
+        for (uint32_t c = 0; c < containerCount; ++c) {
+            uint8_t containerEnum = 0;
+            if (!in.byte(containerEnum)) return {};
+
+            bool isDynamic = false;
+            if (optDynamic) {
+                bool hasDynamic = false;
+                if (!in.flag(hasDynamic)) return {};
+                if (hasDynamic) {
+                    uint32_t dynamicId = 0;
+                    if (!in.fixed(dynamicId)) return {};
+                    isDynamic = true;
+                }
+            } else {
+                uint32_t dynamicId = 0;
+                if (!in.fixed(dynamicId)) return {};
+                isDynamic = (dynamicId != 0);
+            }
+
+            uint32_t slotCount = 0;
+            if (!in.varUint(slotCount) || slotCount > kMaxSlotCount) {
+                return {};
+            }
+
+            bool const isHotbar    = !isDynamic && containerEnum == hotbarEnum;
+            bool const isInventory = !isDynamic && containerEnum == invEnum;
+            bool const isCombined  = !isDynamic && containerEnum == kCombinedEnum;
+
+            for (uint32_t s = 0; s < slotCount; ++s) {
+                uint8_t requestedSlot = 0;
+                uint8_t slot          = 0;
+                uint8_t amount        = 0;
+                if (!in.byte(requestedSlot) || !in.byte(slot) || !in.byte(amount)) {
+                    return {};
+                }
+
+                if (cereal) {
+                    bool hasNetId = false;
+                    if (!in.flag(hasNetId)) return {};
+                    if (amount == 0 && hasNetId) return {};
+                    if (hasNetId) {
+                        int32_t netId = 0;
+                        if (!in.varInt(netId)) return {};
+                    }
+                    // RedactableString: raw string + optional filtered string.
+                    if (!in.skipString()) return {};
+                    bool hasFiltered = false;
+                    if (!in.flag(hasFiltered)) return {};
+                    if (hasFiltered && !in.skipString()) return {};
+                } else {
+                    int32_t netId = 0;
+                    if (!in.varInt(netId)) return {};
+                    if (!in.skipString() || !in.skipString()) return {};
+                }
+
+                int32_t durabilityCorrection = 0;
+                if (!in.varInt(durabilityCorrection)) return {};
+
+                if (result == 0 && amount == 0) {
+                    bool const validPlayerSlot =
+                        (isHotbar && slot < 9u) || (isInventory && slot >= 9u && slot < 36u)
+                        || (isCombined && slot < 36u);
+                    if (validPlayerSlot) {
+                        uint64_t const bit = uint64_t{1} << slot;
+                        if ((seenMask & bit) == 0) {
+                            seenMask |= bit;
+                            clears.push_back(slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!in.bytes.empty()) return {};
+    return clears;
+}
+
+format::SerializedPacket encodeEmptyInventorySlotPacket(uint32_t containerId, uint32_t slot, int protocolVersion) {
+    constexpr uint16_t kInventorySlotId   = 50;
+    constexpr int      kProtocolCerealMin = 2168;
+    if (protocolVersion <= 0 || containerId > 0xFFu) return {};
+
+    format::SerializedPacket packet{kInventorySlotId, {}};
+    auto&                    b = packet.payload;
+    appendVarUInt(b, containerId);
+    appendVarUInt(b, slot);
+    b.push_back(0); // hasFullContainerName = false
+    b.push_back(0); // hasStorageItem = false
+    if (protocolVersion >= kProtocolCerealMin) {
+        b.append(8, '\0'); // CerealOnly empty NetworkItemStackDescriptor
+    } else {
+        b.push_back('\0'); // ManualOnly empty NetworkItemStackDescriptor (itemId = 0)
+    }
+    return packet;
+}
+
 } // namespace playback::core::protocol

@@ -2,6 +2,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -2396,6 +2397,159 @@ TEST(ReplayArchiveDispatchStatusFlagsTest, DecodesPlayerFlagsForRecorderAndRemot
 
         dispatch.close();
         EXPECT_TRUE(dispatch.replayPlayers().empty());
+    }
+}
+
+TEST(ItemStackResponseClearTest, ParsesReal2225HexPayloadsAndEncodesEmptyInventorySlots) {
+    // Exact ItemStackResponse (148) payloads recorded from 2026-12-29T19-39-19.playback (protocol 2225).
+    std::pair<std::string_view, uint8_t> const kCases[] = {
+        {"01001101020c000100000000000000070001000001015a000000", 0}, // t=117 hotbar 0 -> chest 0
+        {"01001501020c000101010000000000070001010101015c000000", 1}, // t=125 hotbar 1 -> chest 1
+        {"01001901020c000102020000000000070001020201015e000000", 2}, // t=133 hotbar 2 -> chest 2
+    };
+    for (auto const& [hex, expectedSlot] : kCases) {
+        auto const clears = protocol::parseItemStackResponseClears(hexToBytes(hex), 2225);
+        ASSERT_EQ(clears.size(), 1u);
+        EXPECT_EQ(clears[0], expectedSlot);
+
+        auto const clearPkt = protocol::encodeEmptyInventorySlotPacket(0, clears[0], 2225);
+        EXPECT_EQ(clearPkt.packetId, 50u);
+        auto const expected = std::string{'\x00', static_cast<char>(expectedSlot)} + std::string(10, '\0');
+        EXPECT_EQ(clearPkt.payload, expected);
+    }
+}
+
+TEST(ItemStackResponseClearTest, HandlesContainerMappingsDynamicIdsAndLegacyProtocols) {
+    // 2225: Hotbar(28) accepts 0..8, Inventory(29) accepts 9..35, Combined(12) deduplicates, dynamic ignored.
+    auto const mixed2225 = hexToBytes(
+        "0100110104"
+        "1c0002" "00000000000000" "09090000000000"
+        "1d0002" "00000000000000" "09090000000000"
+        "0c0002" "00000000000000" "23230000000000"
+        "1c010100000001" "01010000000000"
+    );
+    auto const clears2225 = protocol::parseItemStackResponseClears(mixed2225, 2225);
+    ASSERT_EQ(clears2225.size(), 3u);
+    EXPECT_EQ(clears2225[0], 0u);
+    EXPECT_EQ(clears2225[1], 9u);
+    EXPECT_EQ(clears2225[2], 35u);
+
+    // 2168 (cereal, mandatory u32 LE dynamicId): dynamicId==0 maps Hotbar(31), nonzero is ignored.
+    auto const static2168  = hexToBytes("01001101011f000000000103030000000000");
+    auto const dynamic2168 = hexToBytes("01001101011f070000000103030000000000");
+    auto const clears2168  = protocol::parseItemStackResponseClears(static2168, 2168);
+    ASSERT_EQ(clears2168.size(), 1u);
+    EXPECT_EQ(clears2168[0], 3u);
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(dynamic2168, 2168).empty());
+
+    // 944 (manual): no containers optional byte; Hotbar(31), Inventory(32); empty descriptor is 1 zero byte.
+    auto const manual944 = hexToBytes(
+        "01001102"
+        "1f0001" "00000000000000"
+        "200001" "09090000000000"
+    );
+    auto const clears944 = protocol::parseItemStackResponseClears(manual944, 944);
+    ASSERT_EQ(clears944.size(), 2u);
+    EXPECT_EQ(clears944[0], 0u);
+    EXPECT_EQ(clears944[1], 9u);
+    auto const clear944 = protocol::encodeEmptyInventorySlotPacket(0, 0, 944);
+    EXPECT_EQ(clear944.packetId, 50u);
+    EXPECT_EQ(clear944.payload, std::string(5, '\0'));
+}
+
+TEST(ItemStackResponseClearTest, FailsClosedOnNonOkAndMalformedPayloads) {
+    auto const valid = hexToBytes("01001101020c000100000000000000070001000001015a000000");
+    EXPECT_TRUE(protocol::parseItemStackResponseClears({}, 2225).empty());
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(valid.substr(0, valid.size() - 1), 2225).empty());
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(valid + '\0', 2225).empty());
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(hexToBytes("01011100"), 2225).empty()); // non-OK
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(hexToBytes("0101110100"), 2225).empty()); // non-OK + containers
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(hexToBytes("0100110200"), 2225).empty()); // bad bool
+    EXPECT_TRUE(
+        protocol::parseItemStackResponseClears(hexToBytes("01001101010c00010000000102000000"), 2225).empty()
+    ); // amount==0 with hasNetId==1
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(valid, 0).empty());
+    EXPECT_TRUE(protocol::parseItemStackResponseClears(valid, 700).empty());
+    EXPECT_TRUE(protocol::encodeEmptyInventorySlotPacket(256, 0, 2225).payload.empty());
+    EXPECT_TRUE(protocol::encodeEmptyInventorySlotPacket(0, 0, 0).payload.empty());
+}
+
+TEST(ItemStackResponseClearTest, ReplayArchiveDispatchSynthesizesEmptyInventorySlotClears) {
+    format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(format::PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    writer.endSnapshot();
+    writer.writeGamePacket(148, hexToBytes("01001101020c000100000000000000070001000001015a000000"));
+    writer.writeNextTick();
+    writer.writeGamePacket(148, hexToBytes("01001501020c000101010000000000070001010101015c000000"));
+    writer.writeNextTick();
+    writer.writeGamePacket(148, hexToBytes("01001901020c000102020000000000070001020201015e000000"));
+    writer.writeNextTick();
+
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "isr-clear";
+    meta.name            = "IsrClear";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 3;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 2225;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{3, false});
+
+    playback::testing::ScopedTempDir dir;
+    auto const                         path     = dir.child("isr_clear.playback");
+    auto const                         metadata = meta.toJson();
+    auto const                         chunk    = writer.popBuffer();
+    std::string                        error;
+    ASSERT_TRUE(
+        io::writeArchive(
+            path,
+            {
+                {"metadata.json", {metadata.begin(), metadata.end()}},
+                {"chunk_0.bin",   {chunk.begin(), chunk.end()}      },
+            },
+            error
+        )
+    ) << error;
+
+    playback::testing::ReplayTestContext world;
+    WorldDriver                          driver(world.ctx);
+    ASSERT_TRUE(driver.onArchiveOpened({.filePath = path}));
+    ASSERT_TRUE(driver.enterReplayWorld({}));
+    playback::testing::makeReadyReplayWorld(driver);
+
+    ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(path, "1.26.60", 2225, &error)) << error;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
+    fake::clearTrace(world.ctx);
+
+    ASSERT_TRUE(dispatch.stepTicks(3, driver, false, &error)) << error;
+    driver.streamer().pumpOnGameThread();
+
+    std::vector<std::string> clears;
+    for (auto const& pkt : fake::traceSentPackets(world.ctx)) {
+        if (pkt.packetId == kInventorySlot) clears.push_back(pkt.payload);
+    }
+    ASSERT_EQ(clears.size(), 3u);
+    for (uint8_t slot = 0; slot < 3; ++slot) {
+        auto const expected = std::string{'\x00', static_cast<char>(slot)} + std::string(10, '\0');
+        EXPECT_EQ(clears[slot], expected);
+    }
+}
+
+TEST(ItemStackResponseClearTest, PacketLifecycleIsolatesNativeContainerAndInventoryPackets) {
+    constexpr uint16_t kReplaced[] = {17, 31, 32, 46, 47, 48, 49, 50, 56, 310};
+    protocol::ReplayPacketIsolationContext dropNative{
+        .replayActive = true, .worldJoined = true, .dropLocalServerWorldPackets = true
+    };
+    protocol::ReplayPacketIsolationContext injected = dropNative;
+    injected.injected                               = true;
+
+    for (uint16_t id : kReplaced) {
+        EXPECT_TRUE(protocol::isNativeServerPacketReplacedByReplay(id));
+        EXPECT_EQ(protocol::decideReplayPacketIsolation(dropNative, id), protocol::ReplayPacketIsolation::Drop);
+        EXPECT_EQ(protocol::decideReplayPacketIsolation(injected, id), protocol::ReplayPacketIsolation::Forward);
     }
 }
 
