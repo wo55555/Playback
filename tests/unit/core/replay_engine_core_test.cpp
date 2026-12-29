@@ -52,7 +52,9 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
+#include "playback/state/UiSemanticTree.h"
 #include "playback/state/editing/models/Track.h"
+#include <nlohmann/json.hpp>
 #include "playback/utils/PathUtf8.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/replay_tick_driver.h"
@@ -9385,6 +9387,119 @@ TEST(ReplayerTest, CameraCaptureUnavailableNeverTreatsLivePoseAsFreeCamera) {
             EXPECT_NE(view->x, parked.position.x);
         }
     }
+}
+
+TEST(UiSemanticTreeTest, DisabledByDefaultRecordsNothingAndReportsEmpty) {
+    playback::state::UiSemanticTree tree;
+    EXPECT_FALSE(tree.isEnabled());
+
+    tree.beginFrame(42);
+    tree.record(
+        playback::state::UiWidgetNode{
+            .path  = "editor/play",
+            .id    = "btn_play",
+            .label = "Play",
+            .kind  = "button",
+        }
+    );
+    tree.endFrame();
+
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    auto const doc = nlohmann::json::parse(tree.toJson(), nullptr, false);
+    ASSERT_FALSE(doc.is_discarded());
+    EXPECT_FALSE(doc.at("enabled").get<bool>());
+    EXPECT_EQ(doc.at("frame").get<std::uint64_t>(), 0u);
+    EXPECT_EQ(doc.at("count").get<std::size_t>(), 0u);
+    EXPECT_FALSE(doc.at("truncated").get<bool>());
+    EXPECT_TRUE(doc.at("nodes").empty());
+
+    EXPECT_FALSE(tree.takeCaptureRequested());
+    tree.requestCaptureNextFrame();
+    EXPECT_TRUE(tree.takeCaptureRequested());
+    EXPECT_FALSE(tree.takeCaptureRequested());
+}
+
+TEST(UiSemanticTreeTest, RecordsImmutableSnapshotTruncatesSanitizesAndClearsOnDisable) {
+    playback::state::UiSemanticTree tree;
+    tree.setEnabled(true);
+    EXPECT_TRUE(tree.isEnabled());
+
+    tree.beginFrame(7);
+    tree.record(
+        playback::state::UiWidgetNode{
+            .path    = "modal/confirm",
+            .id      = "btn_ok",
+            .label   = std::string("Play\n\t\x01\x7F") + "Replay",
+            .kind    = "button",
+            .visible = true,
+            .enabled = false,
+            .modal   = true,
+            .value   = std::string("v\r\x1f") + "1",
+            .rect    = playback::state::UiRect{10.0f, 20.0f, 120.0f, 32.0f},
+        }
+    );
+    tree.record(playback::state::UiWidgetNode{.path = "editor/timeline", .id = "tl", .label = "Timeline", .kind = "panel"});
+    tree.record(playback::state::UiWidgetNode{.path = "editor/export", .id = "btn_exp", .label = "Export", .kind = "button"});
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    tree.endFrame();
+
+    auto const snap1 = tree.snapshot();
+    ASSERT_TRUE(snap1 != nullptr);
+    EXPECT_EQ(snap1->frameIndex, 7u);
+    EXPECT_EQ(snap1->nodes.size(), 3u);
+
+    auto const fullJson = tree.toJson();
+    EXPECT_EQ(fullJson.find('\x01'), std::string::npos);
+    EXPECT_EQ(fullJson.find('\x7F'), std::string::npos);
+    EXPECT_EQ(fullJson.find("\\u0001"), std::string::npos);
+    EXPECT_EQ(fullJson.find("\\u001f"), std::string::npos);
+    auto const doc = nlohmann::json::parse(fullJson, nullptr, false);
+    ASSERT_FALSE(doc.is_discarded());
+    EXPECT_TRUE(doc.at("enabled").get<bool>());
+    EXPECT_EQ(doc.at("frame").get<std::uint64_t>(), 7u);
+    EXPECT_EQ(doc.at("count").get<std::size_t>(), 3u);
+    EXPECT_FALSE(doc.at("truncated").get<bool>());
+    auto const& n0 = doc.at("nodes").at(0);
+    EXPECT_EQ(n0.at("path").get<std::string>(), "modal/confirm");
+    EXPECT_EQ(n0.at("id").get<std::string>(), "btn_ok");
+    EXPECT_EQ(n0.at("label").get<std::string>(), "Play    Replay");
+    EXPECT_EQ(n0.at("kind").get<std::string>(), "button");
+    EXPECT_TRUE(n0.at("visible").get<bool>());
+    EXPECT_FALSE(n0.at("enabled").get<bool>());
+    EXPECT_TRUE(n0.at("modal").get<bool>());
+    EXPECT_EQ(n0.at("value").get<std::string>(), "v  1");
+    EXPECT_FLOAT_EQ(n0.at("rect").at("x").get<float>(), 10.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("y").get<float>(), 20.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("w").get<float>(), 120.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("h").get<float>(), 32.0f);
+
+    auto const truncatedDoc = nlohmann::json::parse(tree.toJson(2), nullptr, false);
+    ASSERT_FALSE(truncatedDoc.is_discarded());
+    EXPECT_EQ(truncatedDoc.at("frame").get<std::uint64_t>(), 7u);
+    EXPECT_EQ(truncatedDoc.at("count").get<std::size_t>(), 2u);
+    EXPECT_TRUE(truncatedDoc.at("truncated").get<bool>());
+    EXPECT_EQ(truncatedDoc.at("nodes").size(), 2u);
+
+    tree.beginFrame(8);
+    tree.record(playback::state::UiWidgetNode{.path = "editor/pause", .id = "btn_pause", .label = "Pause", .kind = "button"});
+    tree.endFrame();
+    EXPECT_EQ(snap1->frameIndex, 7u);
+    EXPECT_EQ(snap1->nodes.size(), 3u);
+    ASSERT_TRUE(tree.snapshot() != nullptr);
+    EXPECT_EQ(tree.snapshot()->frameIndex, 8u);
+    EXPECT_EQ(tree.snapshot()->nodes.size(), 1u);
+
+    tree.requestCaptureNextFrame();
+    tree.setEnabled(false);
+    EXPECT_FALSE(tree.isEnabled());
+    EXPECT_FALSE(tree.takeCaptureRequested());
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    auto const clearedDoc = nlohmann::json::parse(tree.toJson(), nullptr, false);
+    ASSERT_FALSE(clearedDoc.is_discarded());
+    EXPECT_FALSE(clearedDoc.at("enabled").get<bool>());
+    EXPECT_EQ(clearedDoc.at("frame").get<std::uint64_t>(), 0u);
+    EXPECT_EQ(clearedDoc.at("count").get<std::size_t>(), 0u);
+    EXPECT_TRUE(clearedDoc.at("nodes").empty());
 }
 
 } // namespace
