@@ -156,6 +156,12 @@ private:
     Ramp mPortal;
 };
 
+// During the first-person hand pass, ONLY entity hiding is suppressed;
+// followed-subject queries for overlays/fire/suffocation/scoping must still return the subject.
+[[nodiscard]] constexpr bool shouldHideReplaySubjectInPass(bool inFirstPersonHandPass) noexcept {
+    return !inFirstPersonHandPass;
+}
+
 [[nodiscard]] constexpr bool shouldRenderFireOverlay(bool following, bool subjectOnFire) noexcept {
     return following && subjectOnFire;
 }

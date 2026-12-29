@@ -124,9 +124,18 @@ buildSubChunkWirePacket(SubChunkPayload const& payload, SubChunkWireLayout layou
 // Game-thread owned. Hooks may cancel or replace a snapshot synchronously.
 class ChunkInjectionQueue {
 public:
-    bool enqueue(int32_t dimensionId, std::vector<ChunkPacket> packets, bool isSnapshot);
+    using ColumnResidencyCheck = std::function<bool(int32_t, int32_t, int32_t)>;
+
+    bool enqueue(
+        int32_t                     dimensionId,
+        std::vector<ChunkPacket>    packets,
+        bool                        isSnapshot,
+        ColumnResidencyCheck const& isColumnResident = {}
+    );
     [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const;
     bool reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing);
+    void invalidateColumn(int32_t dimensionId, int32_t chunkX, int32_t chunkZ);
+    void invalidateDimension(int32_t dimensionId) noexcept;
     bool invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y);
     ChunkDrainStatus drain(
         std::optional<int64_t>    deadlineSteadyNs,
@@ -176,6 +185,7 @@ private:
     std::map<Column, int64_t>         mSubChunkBusySince;
     std::map<Column, ColumnSignature> mAppliedSignatures;
     std::map<Column, ColumnSignature> mPendingSignatures;
+    std::set<Column>                  mDirtyColumns;
     std::optional<int32_t>            mActiveDimension;
     uint64_t                          mGeneration{};
     bool                              mSnapshotPending{};

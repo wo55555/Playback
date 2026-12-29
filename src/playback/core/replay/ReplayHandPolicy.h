@@ -109,6 +109,9 @@ struct HandPassSelectionInput {
     bool         swingSnapshotsValid{};
     bool         animContextChanged{};
     bool         sampleTimeValid{};
+    bool         subjectSneaking{};
+    bool         subjectBlocking{};
+    bool         subjectTransitionBlocking{};
 };
 
 struct HandPassSelection {
@@ -116,6 +119,9 @@ struct HandPassSelection {
     bool copyUsingItem{};
     bool copySwing{};
     bool resetHandAnimation{};
+    bool mirrorSneaking{};
+    bool mirrorBlocking{};
+    bool mirrorTransitionBlocking{};
 };
 
 [[nodiscard]] constexpr std::int32_t
@@ -137,10 +143,13 @@ resolveHandPassGameType(std::int32_t subjectGameType, std::int32_t worldDefaultG
     constexpr std::int32_t spectator = 6;
     bool const usingItem = in.subjectUsingItemFlag || (in.hasBorrowedUse && in.borrowedUseDuration > 0);
     return {
-        .hideHand           = in.subjectSleeping || in.subjectGameType == spectator,
-        .copyUsingItem      = !in.sameActor && usingItem,
-        .copySwing          = !in.sameActor && in.hasSwingOffsets && in.swingSnapshotsValid,
-        .resetHandAnimation = in.animContextChanged || !in.sampleTimeValid,
+        .hideHand                 = in.subjectSleeping || in.subjectGameType == spectator,
+        .copyUsingItem            = !in.sameActor && usingItem,
+        .copySwing                = !in.sameActor && in.hasSwingOffsets && in.swingSnapshotsValid,
+        .resetHandAnimation       = in.animContextChanged || !in.sampleTimeValid,
+        .mirrorSneaking           = !in.sameActor && in.subjectSneaking,
+        .mirrorBlocking           = !in.sameActor && in.subjectBlocking,
+        .mirrorTransitionBlocking = !in.sameActor && in.subjectTransitionBlocking,
     };
 }
 

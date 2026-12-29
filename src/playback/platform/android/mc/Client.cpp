@@ -1125,9 +1125,9 @@ uintptr_t overlayVirtual(void* object, int32_t slot, AndroidGameAnchors const& a
     return mc::stripTag(fn);
 }
 
-void drawSleepVignette(void* ui, void* client, AndroidGameAnchors const& a, float alpha) {
+char const* drawSleepVignette(void* ui, void* client, AndroidGameAnchors const& a, float alpha, float* outW, float* outH) {
     if (a.uiRenderContextFillRectSlot < 0 || a.clientGuiScaleSizeSlot < 0 || a.screenMetricsOff < 0
-        || a.screenMetricsSizeOff < 0) return;
+        || a.screenMetricsSizeOff < 0) return "anchors-missing";
     // AAPCS64 indirect result (x8): lifetime token followed by the borrowed GUI pointer.
     struct GuiRef {
         AndroidGameRuntime::RawSharedPtr token;
@@ -1136,19 +1136,24 @@ void drawSleepVignette(void* ui, void* client, AndroidGameAnchors const& a, floa
     };
     static_assert(offsetof(GuiRef, gui) == 0x10);
     auto getGui = reinterpret_cast<GuiRef (*)(void*)>(overlayVirtual(client, a.clientGuiScaleSizeSlot, a));
-    if (!getGui) return;
+    if (!getGui) return "gui-fn-missing";
     auto const ref = getGui(client);
     uint8_t alive{};
-    if (!isSanePtr(ref.token.ptr) || !readProcessMemory(mc::stripTag(ref.token.ptr), sizeof(alive), &alive)
-        || !(alive & 1u) || !isSaneAddr(ref.gui)) return;
+    if (!isSanePtr(ref.token.ptr)) return "token-invalid";
+    if (!readProcessMemory(mc::stripTag(ref.token.ptr), sizeof(alive), &alive) || !(alive & 1u)) return "token-dead";
+    if (!isSaneAddr(ref.gui)) return "gui-invalid";
     struct Size { float w, h; } size{};
     if (!readProcessMemory(mc::stripTag(ref.gui) + a.screenMetricsOff + a.screenMetricsSizeOff, sizeof(size), &size)
-        || !std::isfinite(size.w) || !std::isfinite(size.h) || size.w <= 0.f || size.h <= 0.f) return;
+        || !std::isfinite(size.w) || !std::isfinite(size.h) || size.w <= 0.f || size.h <= 0.f) return "bad-size";
+    if (outW) *outW = size.w;
+    if (outH) *outH = size.h;
     struct Rect { float left, right, top, bottom; };
     struct Color { float r, g, b, a; };
     using FillRect = void (*)(void*, Rect const&, Color const&, float);
     auto fill = reinterpret_cast<FillRect>(overlayVirtual(ui, a.uiRenderContextFillRectSlot, a));
-    if (fill) fill(ui, {0.f, size.w, 0.f, size.h}, {16.f / 255.f, 16.f / 255.f, 32.f / 255.f, 1.f}, alpha);
+    if (!fill) return "fill-missing";
+    fill(ui, {0.f, size.w, 0.f, size.h}, {16.f / 255.f, 16.f / 255.f, 32.f / 255.f, 1.f}, alpha);
+    return "ok";
 }
 
 struct ScopedOverlayActors {
@@ -2033,10 +2038,34 @@ void AndroidGameRuntime::HookOwner::hudVignetteRendererRenderDetour(
     );
     if (!orig) return;
     auto const state = presentationHooks.overlayFollow.load(std::memory_order_acquire);
+    char const* status = "idle";
+    float       alpha  = 0.f;
+    float       w      = 0.f;
+    float       h      = 0.f;
     if (!rt.isStopping() && core::replay::shouldRenderSleepVignette(
             state.following, state.thirdPersonFollow, state.viewWeight)) {
-        auto const alpha = core::replay::computeSleepVignetteAlpha(state.sleepTicks);
-        if (alpha > 0.f) drawSleepVignette(uiRenderContext, client, rt.mDetourAnchors, alpha);
+        alpha = core::replay::computeSleepVignetteAlpha(state.sleepTicks);
+        if (alpha > 0.f) status = drawSleepVignette(uiRenderContext, client, rt.mDetourAnchors, alpha, &w, &h);
+        else status = "alpha-zero";
+    }
+    static std::atomic<char const*> lastStatus{"idle"};
+    static std::atomic<bool>        lastActive{false};
+    bool const active = alpha > 0.f;
+    char const* const prevStatus = lastStatus.exchange(status, std::memory_order_acq_rel);
+    bool const        prevActive = lastActive.exchange(active, std::memory_order_acq_rel);
+    if (!prevStatus || std::strcmp(prevStatus, status) != 0 || prevActive != active) {
+        playback::log::info(
+            game::activeContext(),
+            "AndroidGameRuntime: sleepVignette status={} alpha={:.3f} follow={} tp={} weight={:.3f} ticks={:.1f} size={}x{}",
+            status,
+            alpha,
+            state.following,
+            state.thirdPersonFollow,
+            state.viewWeight,
+            state.sleepTicks,
+            w,
+            h
+        );
     }
     orig(self, uiRenderContext, client, owner, pass);
 }

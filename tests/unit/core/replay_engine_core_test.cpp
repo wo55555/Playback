@@ -2205,6 +2205,37 @@ TEST(ReplayEntityRosterTest, RemoteAddPlayerWithSameUuidCannotReplaceRecorder) {
     EXPECT_EQ(entities.front().label, "Original");
 }
 
+TEST(ReplayEntityRosterTest, StartGameDoesNotCreateDuplicatePlayerAlongsideLocalAddPlayer) {
+    ReplayEntityRoster roster;
+    ByteBuffer         sgBuf;
+    sgBuf.writeVarInt64(12345);
+    sgBuf.writeUnsignedVarInt64(987654ULL);
+    sgBuf.writeVarInt(1);
+    sgBuf.writeFloat(10.0f);
+    sgBuf.writeFloat(64.0f);
+    sgBuf.writeFloat(20.0f);
+    sgBuf.writeFloat(0.0f);
+    sgBuf.writeFloat(90.0f);
+    roster.observePacket(PacketIds::StartGame, sgBuf.view(), false);
+    EXPECT_EQ(roster.size(), 0u);
+    EXPECT_FALSE(roster.isKnownPlayer(12345));
+
+    MinimalAddPlayerSpec localPlayer{};
+    localPlayer.uuid      = kSyntheticRecordedPlayerUuid;
+    localPlayer.runtimeId = kRecordedPlayerRuntimeId;
+    localPlayer.uniqueId  = kRecordedPlayerUniqueId;
+    localPlayer.name      = "Recorder";
+    roster.observePacket(PacketIds::AddPlayer, protocol::encodeMinimalAddPlayer(localPlayer), true);
+
+    auto const entities = roster.toWorldEntities();
+    ASSERT_EQ(entities.size(), 1u);
+    EXPECT_TRUE(entities.front().player);
+    EXPECT_TRUE(entities.front().recorder);
+    EXPECT_EQ(roster.resolveRuntimeId(kRecordedPlayerUniqueId), std::optional<uint64_t>{kRecordedPlayerRuntimeId});
+    EXPECT_FALSE(roster.resolveRuntimeId(12345).has_value());
+    EXPECT_EQ(entities.front().label, "Recorder");
+}
+
 TEST(PacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsNewIdentity) {
     ReplayTestContext gameTest;
     makeReadyReplayWorld(gameTest.ctx);
@@ -5967,6 +5998,287 @@ TEST(ChunkInjectionQueueTest, CancelPendingForSnapshotPreservesOnlySettledColumn
         ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
         EXPECT_EQ(queue.pendingPacketCount(), 2u);
     }
+}
+
+TEST(ChunkInjectionQueueTest, InvalidateColumnForcesReinjectionAndPreservesSiblings) {
+    auto const col0Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    auto const col1Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(1));
+    auto const col2Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(2));
+
+    auto makeBatch = [&]() {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col2Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col2Enc.subChunkPayload},
+        };
+    };
+
+    std::vector<int32_t> dirtyCols;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [](std::string_view) { return SubChunkApplyResult::Applied; };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+    // Invalidating one column re-injects only that column and keeps siblings reused.
+    dirtyCols.clear();
+    queue.invalidateColumn(0, 1, -7);
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+    // Once re-injected, the dirty mark is cleared and the next identical snapshot reuses all columns.
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+
+    // Dirty marks survive cancelPendingForSnapshot() and reset on full cancel().
+    dirtyCols.clear();
+    queue.invalidateColumn(0, 2, -7);
+    queue.cancelPendingForSnapshot();
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 2, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{2}));
+
+    // Residency predicate returning false disqualifies only the non-resident column.
+    dirtyCols.clear();
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        makeBatch(),
+        true,
+        [](int32_t, int32_t x, int32_t) { return x != 0; }
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 3, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{0}));
+
+    // Full cancel() clears both applied signatures and dirty marks.
+    queue.invalidateColumn(0, 1, -7);
+    queue.cancel();
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 6u);
+}
+
+TEST(WorldDriverTest, BlockEditPacketsAndTileEventNeighborsForceSnapshotReinjection) {
+    ReplayTestContext gameTest;
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver, false);
+
+    auto makeCol = [](int32_t x, int32_t z) {
+        return protocol::encodePersistentChunkPackets(
+            format::PersistentChunkColumn{
+                .chunkX           = x,
+                .chunkZ           = z,
+                .dimensionId      = 0,
+                .biomesAndBorders = "bio",
+                .subChunks        = {{.serializedSubChunk = "data"}},
+            }
+        );
+    };
+
+    std::vector<std::pair<int32_t, int32_t>> const coords = {
+        {0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {3, 3},
+    };
+    std::vector<protocol::EncodedPersistentChunkPackets> encoded;
+    for (auto const& [x, z] : coords) {
+        loadColumn(gameTest.ctx, x, z);
+        encoded.push_back(makeCol(x, z));
+    }
+
+    auto applySnapshot = [&]() {
+        auto const prevLevelCount = fake::actions(gameTest.ctx).levelChunks.size();
+        PlaybackSnapshotContext ctx{};
+        ctx.dimensionId = 0;
+        driver.beginSnapshot(0, ctx);
+        for (auto const& col : encoded) {
+            driver.injectGamePacket(PacketIds::FullChunkData, col.levelChunkPayload);
+            driver.injectGamePacket(PacketIds::SubChunkPacket, col.subChunkPayload);
+        }
+        driver.endSnapshot(0);
+        drainWorld(driver);
+
+        std::vector<std::pair<int32_t, int32_t>> reinjected;
+        auto const& levels = fake::actions(gameTest.ctx).levelChunks;
+        for (std::size_t i = prevLevelCount; i < levels.size(); ++i) {
+            auto const parsed = protocol::parseLevelChunkPacket(levels[i]);
+            EXPECT_TRUE(parsed.has_value());
+            if (parsed) reinjected.emplace_back(parsed->chunkX, parsed->chunkZ);
+        }
+        std::sort(reinjected.begin(), reinjected.end());
+        return reinjected;
+    };
+
+    auto encodeUpdateBlock = [](int32_t x, int32_t y, int32_t z, bool synced) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        buf.writeUnsignedVarInt(1u);
+        buf.writeUnsignedVarInt(3u);
+        buf.writeUnsignedVarInt(0u);
+        if (synced) {
+            buf.writeUnsignedVarInt(0u);
+            buf.writeUnsignedVarInt(0u);
+        }
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeUpdateSubChunkBlocks = [](int32_t ox, int32_t oy, int32_t oz, int32_t bx, int32_t by, int32_t bz) {
+        ByteBuffer buf;
+        buf.writeVarInt(ox);
+        buf.writeVarInt(oy);
+        buf.writeVarInt(oz);
+        buf.writeUnsignedVarInt(1u); // standard layer count
+        buf.writeVarInt(bx);
+        buf.writeVarInt(by);
+        buf.writeVarInt(bz);
+        buf.writeUnsignedVarInt(1u); // runtimeId
+        buf.writeUnsignedVarInt(3u); // flags
+        buf.writeUnsignedVarInt(0u); // actorUniqueId
+        buf.writeUnsignedVarInt(0u); // transition
+        buf.writeUnsignedVarInt(0u); // extra layer count
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeBlockActorData = [](int32_t x, int32_t y, int32_t z) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeTileEvent = [](int32_t x, int32_t y, int32_t z) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        buf.writeVarInt(1);
+        buf.writeVarInt(1);
+        return std::move(buf.mBuffer);
+    };
+
+    // Initial snapshot injects all 6 columns; second identical snapshot reuses all 6.
+    EXPECT_EQ(applySnapshot().size(), 6u);
+    EXPECT_TRUE(applySnapshot().empty());
+
+    // UpdateBlock invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::UpdateBlock, encodeUpdateBlock(2, 64, 3, false));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // UpdateBlockSynced invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::UpdateBlockSynced, encodeUpdateBlock(4, 64, 5, true));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // BlockActorData invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::BlockActorData, encodeBlockActorData(1, 64, 1));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // UpdateSubChunkBlocks invalidates both origin column (0, 0) and edited entry column (-1, 0).
+    driver.injectGamePacket(
+        PacketIds::UpdateSubChunkBlocks, encodeUpdateSubChunkBlocks(0, 64, 0, -1, 64, 0)
+    );
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{-1, 0}, {0, 0}}));
+
+    // TileEvent invalidates center (0, 0) AND its 4 cardinal neighbors while reusing unmodified sibling (3, 3).
+    driver.injectGamePacket(PacketIds::TileEvent, encodeTileEvent(5, 64, 5));
+    drainWorld(driver);
+    EXPECT_EQ(
+        applySnapshot(),
+        (std::vector<std::pair<int32_t, int32_t>>{{-1, 0}, {0, -1}, {0, 0}, {0, 1}, {1, 0}})
+    );
+
+    // Unmodified sibling remains reusable on subsequent identical snapshot.
+    EXPECT_TRUE(applySnapshot().empty());
+}
+
+TEST(WorldDriverTest, CrossVersionDroppedBlockEditAndPersistentUpdatesInvalidateSnapshotColumns) {
+    ReplayTestContext gameTest;
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver, true);
+
+    auto makeCol = [](int32_t x, int32_t z) {
+        return protocol::encodePersistentChunkPackets(
+            format::PersistentChunkColumn{
+                .chunkX           = x,
+                .chunkZ           = z,
+                .dimensionId      = 0,
+                .biomesAndBorders = "bio",
+                .subChunks        = {{.serializedSubChunk = "data"}},
+            }
+        );
+    };
+
+    loadColumn(gameTest.ctx, 0, 0);
+    loadColumn(gameTest.ctx, 1, 0);
+    auto const col0 = makeCol(0, 0);
+    auto const col1 = makeCol(1, 0);
+
+    auto applySnapshot = [&]() {
+        auto const prevLevelCount = fake::actions(gameTest.ctx).levelChunks.size();
+        PlaybackSnapshotContext ctx{};
+        ctx.dimensionId = 0;
+        driver.beginSnapshot(0, ctx);
+        driver.injectGamePacket(PacketIds::FullChunkData, col0.levelChunkPayload);
+        driver.injectGamePacket(PacketIds::SubChunkPacket, col0.subChunkPayload);
+        driver.injectGamePacket(PacketIds::FullChunkData, col1.levelChunkPayload);
+        driver.injectGamePacket(PacketIds::SubChunkPacket, col1.subChunkPayload);
+        driver.endSnapshot(0);
+        drainWorld(driver);
+
+        std::vector<std::pair<int32_t, int32_t>> reinjected;
+        auto const& levels = fake::actions(gameTest.ctx).levelChunks;
+        for (std::size_t i = prevLevelCount; i < levels.size(); ++i) {
+            auto const parsed = protocol::parseLevelChunkPacket(levels[i]);
+            EXPECT_TRUE(parsed.has_value());
+            if (parsed) reinjected.emplace_back(parsed->chunkX, parsed->chunkZ);
+        }
+        std::sort(reinjected.begin(), reinjected.end());
+        return reinjected;
+    };
+
+    EXPECT_EQ(applySnapshot().size(), 2u);
+    EXPECT_TRUE(applySnapshot().empty());
+
+    // Cross-version UpdateBlock dropped by PacketStreamer still invalidates col (0, 0).
+    ByteBuffer dropBlock;
+    dropBlock.writeVarInt(3);
+    dropBlock.writeVarInt(64);
+    dropBlock.writeVarInt(4);
+    dropBlock.writeUnsignedVarInt(1u);
+    dropBlock.writeUnsignedVarInt(3u);
+    dropBlock.writeUnsignedVarInt(0u);
+    driver.injectGamePacket(PacketIds::UpdateBlock, dropBlock.mBuffer);
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // Persistent block update on col (1, 0) forces re-injection of col (1, 0) only.
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {{16, 64, 0, 0u, "nbt"}},
+        }
+    );
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{1, 0}}));
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {

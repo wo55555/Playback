@@ -75,6 +75,82 @@ void addDrops(uint32_t& total, std::size_t count) {
     return protocol::isGameVersionAtLeast(version, 60);
 }
 
+[[nodiscard]] bool readVarInt32(std::string_view& bytes, int32_t& out) noexcept {
+    auto const raw = protocol::readVarUInt(bytes);
+    if (!raw || *raw > std::numeric_limits<uint32_t>::max()) return false;
+    out = static_cast<int32_t>(*raw >> 1) ^ -static_cast<int32_t>(*raw & 1u);
+    return true;
+}
+
+[[nodiscard]] bool readVarUint32(std::string_view& bytes, uint32_t& out) noexcept {
+    auto const raw = protocol::readVarUInt(bytes);
+    if (!raw || *raw > std::numeric_limits<uint32_t>::max()) return false;
+    out = static_cast<uint32_t>(*raw);
+    return true;
+}
+
+[[nodiscard]] bool isBlockEditPacketId(uint16_t packetId) noexcept {
+    namespace ids = protocol::PacketIds;
+    return packetId == ids::UpdateBlock || packetId == ids::UpdateBlockSynced
+        || packetId == ids::UpdateSubChunkBlocks || packetId == ids::BlockActorData
+        || packetId == ids::TileEvent;
+}
+
+// Reuses protocol::parseBlockUpdateColumn / protocol::readVarUInt.
+// Returns false if coordinates cannot be reliably decoded.
+[[nodiscard]] bool invalidateColumnsFromBlockPacket(
+    ChunkInjectionQueue& chunks, int32_t dim, uint16_t packetId, std::string_view payload
+) {
+    namespace ids = protocol::PacketIds;
+    switch (packetId) {
+    case ids::UpdateBlock:
+    case ids::UpdateBlockSynced:
+    case ids::BlockActorData: {
+        auto const column = protocol::parseBlockUpdateColumn(packetId, payload);
+        if (!column) return false;
+        chunks.invalidateColumn(dim, column->first, column->second);
+        return true;
+    }
+    case ids::TileEvent: {
+        auto const column = protocol::parseBlockUpdateColumn(ids::UpdateBlock, payload);
+        if (!column) return false;
+        auto const [cx, cz] = *column;
+        chunks.invalidateColumn(dim, cx, cz);
+        if (cx > std::numeric_limits<int32_t>::min()) chunks.invalidateColumn(dim, cx - 1, cz);
+        if (cx < std::numeric_limits<int32_t>::max()) chunks.invalidateColumn(dim, cx + 1, cz);
+        if (cz > std::numeric_limits<int32_t>::min()) chunks.invalidateColumn(dim, cx, cz - 1);
+        if (cz < std::numeric_limits<int32_t>::max()) chunks.invalidateColumn(dim, cx, cz + 1);
+        return true;
+    }
+    case ids::UpdateSubChunkBlocks: {
+        constexpr uint32_t kMaxSubChunkBlockEntries = 4096u;
+        int32_t            ox{}, oy{}, oz{};
+        if (!readVarInt32(payload, ox) || !readVarInt32(payload, oy) || !readVarInt32(payload, oz)) return false;
+        chunks.invalidateColumn(dim, ox >> 4, oz >> 4);
+        for (uint32_t layer = 0; layer < 2; ++layer) {
+            uint32_t count{};
+            if (!readVarUint32(payload, count) || count > kMaxSubChunkBlockEntries
+                || count > payload.size() / 7u) {
+                return false;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                int32_t  x{}, z{};
+                uint32_t y{}, runtimeId{}, flags{};
+                if (!readVarInt32(payload, x) || !readVarUint32(payload, y) || !readVarInt32(payload, z)
+                    || !readVarUint32(payload, runtimeId) || !readVarUint32(payload, flags)
+                    || !protocol::readVarUInt(payload) || !protocol::readVarUInt(payload)) {
+                    return false;
+                }
+                chunks.invalidateColumn(dim, x >> 4, z >> 4);
+            }
+        }
+        return payload.empty();
+    }
+    default:
+        return true;
+    }
+}
+
 } // namespace
 
 WorldDriver::WorldDriver(game::Context& context) : WorldDriver(game::host(context)) {}
@@ -705,8 +781,15 @@ void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& 
 }
 
 void WorldDriver::endSnapshot(int32_t) {
-    if (mTerrainGuard != activeGuard()
-        || !mChunks.enqueue(mTerrainGuard.dimensionId, std::move(mSnapshotTerrain), true)) {
+    auto const guard      = activeGuard();
+    auto const isResident = [this, guard](int32_t dim, int32_t x, int32_t z) {
+        if (dim != guard.dimensionId || guard == game::WorldGuard{}) return false;
+        auto const state = mHost.terrain().readColumnState(guard, {x, z});
+        if (game::errorOf(state)) return false;
+        return std::get<game::ColumnState>(state).ready();
+    };
+    if (mTerrainGuard != guard
+        || !mChunks.enqueue(mTerrainGuard.dimensionId, std::move(mSnapshotTerrain), true, isResident)) {
         mSessionFailed = true;
         discardQueuedDispatches();
         return;
@@ -827,6 +910,13 @@ void WorldDriver::injectGamePacket(uint16_t packetId, std::string_view payload, 
             payload = rewrittenMode;
         }
     }
+    if (!mInSnapshot && isBlockEditPacketId(packetId)) {
+        auto dim = mSync.currentDimensionId();
+        if (!dim && mTerrainGuard != game::WorldGuard{}) dim = mTerrainGuard.dimensionId;
+        if (dim && *dim >= 0 && !invalidateColumnsFromBlockPacket(mChunks, *dim, packetId, payload)) {
+            mChunks.invalidateDimension(*dim);
+        }
+    }
     bool const checkInjection = !mInSnapshot && (packetId == ids::GameRulesChanged || packetId == ids::LevelEvent);
     auto const observed =
         mEnvironmentObserver
@@ -896,6 +986,11 @@ bool WorldDriver::applyBlockBatch(
     game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
 ) {
     ScopedInternalBlockWriteGuard internalWriteGuard;
+    if (guard.dimensionId >= 0) {
+        for (auto const& entry : updates) {
+            mChunks.invalidateColumn(guard.dimensionId, entry.x >> 4, entry.z >> 4);
+        }
+    }
     bool successful = true;
     auto result = mHost.persistentWorld().applyPersistentBlockUpdates(guard, updates);
     if (auto const* error = game::errorOf(result)) {
@@ -1021,11 +1116,17 @@ std::vector<format::PersistentBlockUpdateEntry> WorldDriver::filterPersistentBlo
 void WorldDriver::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {
     if (!mCrossVersionMode || batch.entries.empty()) return;
     auto const guard = activeGuard();
+    auto const dim   = batch.dimensionId >= 0 ? batch.dimensionId : guard.dimensionId;
     if (shouldInterruptCurrentTick() || !mSync.currentDimensionId()
         || (batch.dimensionId >= 0 && batch.dimensionId != guard.dimensionId)
         || !mHost.clientSession().capabilityBits().has(game::CapBit::PersistentBlocks)) {
         addDrops(mDroppedBlocks, batch.entries.size());
         return;
+    }
+    if (dim >= 0) {
+        for (auto const& entry : batch.entries) {
+            mChunks.invalidateColumn(dim, entry.x >> 4, entry.z >> 4);
+        }
     }
     if (mHasBlockOverrides.load(std::memory_order_acquire)) {
         auto filtered = filterPersistentBlockUpdates(guard.dimensionId, batch.entries);
@@ -1246,9 +1347,10 @@ void WorldDriver::dispatchModRecord(ReplayModRecordEvent const& event) {
 std::vector<WorldEntitySnapshot> WorldDriver::queryWorldEntities() const {
     auto const session = mHost.clientSession().sessionState();
     if (!session.inWorld) return {};
-    bool const replay = hasJoinedReplayWorld();
-    auto const guard  = replay ? activeGuard() : session.guard;
-    auto const result = mHost.actors().enumerateActors(guard);
+    bool const replay             = hasJoinedReplayWorld();
+    bool const localIdentityKnown = session.localActorId != 0 || session.localRuntimeId != 0;
+    auto const guard              = replay ? activeGuard() : session.guard;
+    auto const result             = mHost.actors().enumerateActors(guard);
     if (!game::isOk(result)) return {};
     auto const&                      actors = std::get<0>(result);
     auto const                       pose   = readLivePose();
@@ -1263,14 +1365,15 @@ std::vector<WorldEntitySnapshot> WorldDriver::queryWorldEntities() const {
         bool const local = (session.localActorId != 0 && actor.uniqueId == session.localActorId)
                         || (session.localRuntimeId != 0 && actor.runtimeId == session.localRuntimeId);
         if (replay && local) continue;
-        bool const          recorder = replay ? actor.uniqueId == protocol::kRecordedPlayerUniqueId
-                                           || actor.runtimeId == protocol::kRecordedPlayerRuntimeId
-                                              : local;
-        auto const&         pos      = actor.position;
+        bool const recorder = replay ? actor.uniqueId == protocol::kRecordedPlayerUniqueId
+                                    || actor.runtimeId == protocol::kRecordedPlayerRuntimeId
+                                       : local;
+        bool const player   = actor.isPlayer || (replay && roster.isKnownPlayer(actor.uniqueId));
+        if (replay && player && !recorder && !localIdentityKnown) continue;
+        auto const&         pos = actor.position;
         WorldEntitySnapshot entity;
         if (!recorder) entity.choice = makeEntityChoice(actor.uniqueId);
         entity.label = actor.displayName.empty() ? actor.typeId : actor.displayName;
-        bool const player = actor.isPlayer || (replay && roster.isKnownPlayer(actor.uniqueId));
         entity.filter = static_cast<uint8_t>(player ? EntityFilterCategory::Players : EntityFilterCategory::Other);
         entity.x = pos.x;
         entity.y = pos.y;

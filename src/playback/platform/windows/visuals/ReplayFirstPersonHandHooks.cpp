@@ -403,6 +403,30 @@ public:
         };
         swapSwinging(observer, subject);
 
+        mSavedSneaking           = observer.getStatusFlag(ActorFlags::Sneaking);
+        mSavedBlocking           = observer.getStatusFlag(ActorFlags::Blocking);
+        mSavedTransitionBlocking = observer.getStatusFlag(ActorFlags::TransitionBlocking);
+        auto const flagSelection = core::replay::evaluateHandPassSelection({
+            .sameActor                 = &observer == &subject,
+            .subjectSneaking           = subject.getStatusFlag(ActorFlags::Sneaking),
+            .subjectBlocking           = subject.getStatusFlag(ActorFlags::Blocking),
+            .subjectTransitionBlocking = subject.getStatusFlag(ActorFlags::TransitionBlocking),
+        });
+        auto mirrorFlag = [&](ActorFlags flag, bool savedValue, bool wantValue, bool& changed) {
+            if (wantValue != savedValue) {
+                game::compat::setActorStatusFlag(observer, flag, wantValue);
+                changed = true;
+            }
+        };
+        mirrorFlag(ActorFlags::Sneaking, mSavedSneaking, flagSelection.mirrorSneaking, mChangedSneaking);
+        mirrorFlag(ActorFlags::Blocking, mSavedBlocking, flagSelection.mirrorBlocking, mChangedBlocking);
+        mirrorFlag(
+            ActorFlags::TransitionBlocking,
+            mSavedTransitionBlocking,
+            flagSelection.mirrorTransitionBlocking,
+            mChangedTransitionBlocking
+        );
+
         auto& context = observer.getEntityContext();
         if (auto current = context.tryGetComponent<ItemInUseComponent>()) mSavedUse = *current;
         if (auto use = subject.getEntityContext().tryGetComponent<ItemInUseComponent>()) {
@@ -413,6 +437,13 @@ public:
     }
 
     ~ScopedHandAction() {
+        if (mChangedTransitionBlocking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::TransitionBlocking, mSavedTransitionBlocking);
+        if (mChangedBlocking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::Blocking, mSavedBlocking);
+        if (mChangedSneaking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::Sneaking, mSavedSneaking);
+
         mObserver.mAttackAnim  = mAttackAnim;
         mObserver.mOAttackAnim = mOAttackAnim;
         mObserver.mSwingTime   = mSwingTime;
@@ -440,6 +471,12 @@ private:
     float   mOAttackAnim{};
     int     mSwingTime{};
     bool    mSwinging{};
+    bool    mSavedSneaking{};
+    bool    mChangedSneaking{};
+    bool    mSavedBlocking{};
+    bool    mChangedBlocking{};
+    bool    mSavedTransitionBlocking{};
+    bool    mChangedTransitionBlocking{};
 #if __has_include("mc/world/item/HandSlot.h")
     std::optional<HandSlot> mSwingingHand;
 #endif

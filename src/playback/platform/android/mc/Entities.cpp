@@ -11,6 +11,7 @@
 #include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/SwingPinCache.h"
 #include "playback/exporting/ExportActivity.h"
@@ -611,13 +612,14 @@ bool visitActorTransforms(void* level, AndroidGameAnchors const& a, void* delete
     if (!isSanePtr(level) || !deleteFn || dimension < 0 || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return false;
     auto const vec = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
     if (!vec.begin && !vec.end && !vec.cap) return true;
-    if (!isSanePtr(vec.begin)) return false;
-    std::unique_ptr<void, DeleteVoidFn> storage(vec.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
+    if (!vec.begin && !vec.end && !vec.cap) return true;
     auto const begin = mc::stripTag(vec.begin);
     auto const end   = mc::stripTag(vec.end);
-    if (!isSanePtr(vec.end) || !isSanePtr(vec.cap) || end < begin
-        || end > mc::stripTag(vec.cap) || (end - begin) % sizeof(void*) != 0)
+    auto const cap   = mc::stripTag(vec.cap);
+    if (!isSanePtr(vec.begin) || !isSanePtr(vec.end) || !isSanePtr(vec.cap) || end < begin
+        || end > cap || (end - begin) % sizeof(void*) != 0)
         return false;
+    std::unique_ptr<void, DeleteVoidFn> storage(vec.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
     std::array<void*, 64> actors;
     for (auto it = begin; it != end;) {
         auto const count  = std::min(actors.size(), (end - it) / sizeof(void*));
@@ -1499,7 +1501,6 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
 }
 
 AndroidGameRuntime::HiddenIdentity AndroidGameRuntime::hiddenSubject() const noexcept {
-    if (mInFirstPersonHandPass) return {};
     if (!mExportHiddenUniqueId.load(std::memory_order_acquire)
         && !mExportHiddenRuntimeId.load(std::memory_order_acquire)
         && !mFollowedHiddenUniqueId.load(std::memory_order_acquire)
@@ -1583,7 +1584,9 @@ constexpr int kHiddenWhenInvisible = static_cast<int>(core::protocol::kActorFlag
 } // namespace
 
 AndroidGameRuntime::ScopedHiddenSubjectFlags::ScopedHiddenSubjectFlags(AndroidGameRuntime& rt, void* ci) {
-    if (mInFirstPersonHandPass || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld()) return;
+    if (!core::replay::shouldHideReplaySubjectInPass(mInFirstPersonHandPass) || rt.isStopping() || !rt.isOnGameThread()
+        || !rt.isInWorld())
+        return;
     if (!exporting::isExportActivityActive() && !exporting::isOfflineRenderActivityActive()) {
         std::unique_lock lock(rt.mEntityVisibilityMutex);
         if (rt.mExportPresentationActive) {
@@ -1680,7 +1683,8 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
         return false;
     }
     auto const subject      = hasHiddenId ? hiddenSubject() : HiddenIdentity{};
-    bool const hideSubjects = (subject.uniqueId || subject.runtimeId) && isSubjectHidingInstalled();
+    bool const hideSubjects = (subject.uniqueId || subject.runtimeId) && isSubjectHidingInstalled()
+                           && core::replay::shouldHideReplaySubjectInPass(mInFirstPersonHandPass);
     if (!hideSubjects && !filtersActors) {
         return false;
     }

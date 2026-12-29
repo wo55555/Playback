@@ -2085,8 +2085,9 @@ std::vector<ReplayPlayerInfo> Replayer::replayPlayers() const {
         if (!live.player) {
             continue;
         }
-        bool const exists =
-            std::ranges::any_of(out, [&](ReplayPlayerInfo const& existing) { return existing.uuid == live.choice; });
+        bool const exists = std::ranges::any_of(out, [&](ReplayPlayerInfo const& existing) {
+            return (live.recorder && existing.recorder) || (!live.recorder && existing.uuid == live.choice);
+        });
         if (!exists) {
             out.push_back(
                 ReplayPlayerInfo{

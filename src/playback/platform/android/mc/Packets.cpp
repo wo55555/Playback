@@ -490,10 +490,14 @@ LiveReplayPlayer findLiveReplayRemotePlayerByUuid(
     if (core::protocol::isZeroPlayerUuid(targetUuid) || !isSanePtr(level) || !deleteFn || !rt.isOnGameThread()
         || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return {};
     auto actors = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
+    if (!actors.begin && !actors.end && !actors.cap) return {};
+    auto const begin = mc::stripTag(actors.begin);
+    auto const end   = mc::stripTag(actors.end);
+    auto const cap   = mc::stripTag(actors.cap);
+    if (!isSanePtr(actors.begin) || !isSanePtr(actors.end) || !isSanePtr(actors.cap) || end < begin
+        || end > cap || (end - begin) % sizeof(void*) != 0)
+        return {};
     std::unique_ptr<void, DeleteVoidFn> storage(actors.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
-    auto const begin = mc::stripTag(actors.begin), end = mc::stripTag(actors.end);
-    if (!isSanePtr(actors.begin) || !isSanePtr(actors.end) || !isSanePtr(actors.cap) || begin > end
-        || end > mc::stripTag(actors.cap) || (end - begin) % sizeof(void*) != 0) return {};
     for (size_t i = 0; i < (end - begin) / sizeof(void*); ++i) {
         auto*      player = actors.begin[i];
         auto const uuid   = replayPlayerUuid(player, a);
@@ -1090,6 +1094,16 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
                     }
                     if (flags->high) {
                         auto const high = *flags->high;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagBlocking),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagBlocking - 64))) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagTransitionBlocking),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagTransitionBlocking - 64))) != 0
+                        );
                         setStatusFlag(
                             entity,
                             static_cast<int>(core::protocol::kActorFlagSleeping),

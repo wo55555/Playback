@@ -304,7 +304,7 @@ void ChunkInjectionQueue::promoteAppliedColumns() {
         auto const& column = it->first;
         if (stillQueued.contains(column) || mPending.contains(column) || mLanding.contains(column)
             || mWaitingSince.contains(column) || mSubChunkBusySince.contains(column)
-            || mReloadingBases.contains(column)) {
+            || mReloadingBases.contains(column) || mDirtyColumns.contains(column)) {
             ++it;
             continue;
         }
@@ -336,7 +336,12 @@ void ChunkInjectionQueue::promoteAppliedColumns() {
     }
 }
 
-bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets, bool snapshot) {
+bool ChunkInjectionQueue::enqueue(
+    int32_t                     dim,
+    std::vector<ChunkPacket>    packets,
+    bool                        snapshot,
+    ColumnResidencyCheck const& isColumnResident
+) {
     if (dim < 0 || (packets.empty() && !snapshot)) return false;
     std::deque<Packet> staged;
     Index index;
@@ -356,7 +361,7 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
             auto const sig       = computeColumnSignature(column, cached);
             auto const appliedIt = mAppliedSignatures.find(column);
             bool       reusable  = appliedIt != mAppliedSignatures.end() && appliedIt->second == sig
-                && !mPending.contains(column) && !mLanding.contains(column)
+                && !mDirtyColumns.contains(column) && !mPending.contains(column) && !mLanding.contains(column)
                 && !mWaitingSince.contains(column) && !mSubChunkBusySince.contains(column)
                 && !mReloadingBases.contains(column);
             if (reusable && !cached.sections.empty()) {
@@ -371,6 +376,10 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
                         }
                     }
                 }
+            }
+            if (reusable && isColumnResident) {
+                auto const [colDim, colX, colZ] = column;
+                reusable                        = isColumnResident(colDim, colX, colZ);
             }
             if (reusable) reusedColumns.insert(column);
             else incomingPendingSignatures.insert_or_assign(column, sig);
@@ -428,6 +437,7 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
         mLanding.clear();
         mWaitingSince.clear();
         mSubChunkBusySince.clear();
+        mDirtyColumns.clear();
         for (auto& [column, cached] : index) {
             if (!reusedColumns.contains(column)) mIndex[column] = std::move(cached);
         }
@@ -451,6 +461,20 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
         for (auto& packet : staged) mPackets.push_back(std::move(packet));
     }
     return true;
+}
+
+void ChunkInjectionQueue::invalidateColumn(int32_t dim, int32_t x, int32_t z) {
+    if (dim < 0) return;
+    Column const column{dim, x, z};
+    mAppliedSignatures.erase(column);
+    mPendingSignatures.erase(column);
+    mDirtyColumns.insert(column);
+}
+
+void ChunkInjectionQueue::invalidateDimension(int32_t dim) noexcept {
+    if (dim < 0) return;
+    std::erase_if(mAppliedSignatures, [dim](auto const& entry) { return std::get<0>(entry.first) == dim; });
+    std::erase_if(mPendingSignatures, [dim](auto const& entry) { return std::get<0>(entry.first) == dim; });
 }
 
 bool ChunkInjectionQueue::invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y) {
@@ -663,6 +687,7 @@ void ChunkInjectionQueue::cancel() noexcept {
     mSubChunkBusySince.clear();
     mAppliedSignatures.clear();
     mPendingSignatures.clear();
+    mDirtyColumns.clear();
     mActiveDimension.reset();
     mSnapshotPending = false;
 }
@@ -683,6 +708,7 @@ void ChunkInjectionQueue::cancelPendingForSnapshot() noexcept {
     for (auto const& [column, _] : mSubChunkBusySince) invalidate(column);
     for (auto const& column : mReloadingBases) invalidate(column);
     for (auto const& [column, _] : mPendingSignatures) invalidate(column);
+    for (auto const& column : mDirtyColumns) invalidate(column);
 
     for (auto it = mAppliedSignatures.begin(); it != mAppliedSignatures.end();) {
         auto const& column = it->first;

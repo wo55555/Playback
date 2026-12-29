@@ -1897,11 +1897,17 @@ struct ScopedHandPass {
     void (*setFlag)(void*, int, bool){};
     bool invisible{}, hiddenWhenInvisible{};
     bool savedUsingItem{}, changedUsingItem{};
+    bool savedSneaking{}, changedSneaking{};
+    bool savedBlocking{}, changedBlocking{};
+    bool savedTransitionBlocking{}, changedTransitionBlocking{};
     void* swappedUseSubject{};
     uint64_t swappedUseRuntimeId{};
     uintptr_t appliedSkinPtr{};
     std::array<std::byte, 0xa0> savedLocalUse{}, savedSubjectUse{};
-    static constexpr int usingItemFlag = 4;
+    static constexpr int usingItemFlag = static_cast<int>(core::protocol::kActorFlagUsingItem);
+    static constexpr int sneakingFlag = static_cast<int>(core::protocol::kActorFlagSneaking);
+    static constexpr int blockingFlag = static_cast<int>(core::protocol::kActorFlagBlocking);
+    static constexpr int transitionBlockingFlag = static_cast<int>(core::protocol::kActorFlagTransitionBlocking);
     static constexpr int invisibleFlag = core::protocol::kActorFlagInvisible;
     static constexpr int hiddenFlag = core::protocol::kActorFlagHiddenWhenInvisible;
 
@@ -2136,7 +2142,7 @@ struct ScopedHandPass {
         }
         auto const& hud = baseline.hud;
         uint64_t const subjectId = knownSubjectId ? knownSubjectId : actorRuntimeId(subject);
-        if (local.setOffhand && !(hud && hud->offhand)) {
+        if (!context.presentation.observer.followingRecorder && local.setOffhand && !(hud && hud->offhand)) {
             if (auto target = observedOffhand(context, subject, a, subjectId)) {
                 offhand = observedOffhand(context, local.player, a, observer);
                 if (offhand) {
@@ -2221,16 +2227,33 @@ struct ScopedHandPass {
             setFlag(flagContext, hiddenFlag, false);
             localFlagContext = static_cast<std::byte*>(local.player) + sizeof(void*);
             savedUsingItem = getFlag(localFlagContext, usingItemFlag);
-            bool const wantUsing = core::replay::evaluateHandPassSelection({
-                .sameActor            = sameActor,
-                .subjectUsingItemFlag = getFlag(flagContext, usingItemFlag),
-                .hasBorrowedUse       = borrowedUse.item != 0,
-                .borrowedUseDuration   = borrowedUse.duration,
-            }).copyUsingItem;
-            if (wantUsing != savedUsingItem) {
-                setFlag(localFlagContext, usingItemFlag, wantUsing);
-                changedUsingItem = true;
-            }
+            savedSneaking = getFlag(localFlagContext, sneakingFlag);
+            savedBlocking = getFlag(localFlagContext, blockingFlag);
+            savedTransitionBlocking = getFlag(localFlagContext, transitionBlockingFlag);
+            auto const flagSelection = core::replay::evaluateHandPassSelection({
+                .sameActor                 = sameActor,
+                .subjectUsingItemFlag      = getFlag(flagContext, usingItemFlag),
+                .hasBorrowedUse            = borrowedUse.item != 0,
+                .borrowedUseDuration       = borrowedUse.duration,
+                .subjectSneaking           = getFlag(flagContext, sneakingFlag),
+                .subjectBlocking           = getFlag(flagContext, blockingFlag),
+                .subjectTransitionBlocking = getFlag(flagContext, transitionBlockingFlag),
+            });
+            auto mirrorFlag = [&](int flag, bool savedValue, bool wantValue, bool& changed) {
+                if (wantValue != savedValue) {
+                    setFlag(localFlagContext, flag, wantValue);
+                    changed = true;
+                }
+            };
+            mirrorFlag(usingItemFlag, savedUsingItem, flagSelection.copyUsingItem, changedUsingItem);
+            mirrorFlag(sneakingFlag, savedSneaking, flagSelection.mirrorSneaking, changedSneaking);
+            mirrorFlag(blockingFlag, savedBlocking, flagSelection.mirrorBlocking, changedBlocking);
+            mirrorFlag(
+                transitionBlockingFlag,
+                savedTransitionBlocking,
+                flagSelection.mirrorTransitionBlocking,
+                changedTransitionBlocking
+            );
         }
         return nullptr;
     }
@@ -2262,8 +2285,12 @@ struct ScopedHandPass {
             }
             return;
         }
-        if (changedUsingItem && localFlagContext) {
-            setFlag(localFlagContext, usingItemFlag, savedUsingItem);
+        if (localFlagContext) {
+            if (changedTransitionBlocking)
+                setFlag(localFlagContext, transitionBlockingFlag, savedTransitionBlocking);
+            if (changedBlocking) setFlag(localFlagContext, blockingFlag, savedBlocking);
+            if (changedSneaking) setFlag(localFlagContext, sneakingFlag, savedSneaking);
+            if (changedUsingItem) setFlag(localFlagContext, usingItemFlag, savedUsingItem);
         }
         if (swappedUseSubject && anchors.playerItemInUseOff >= 0 && (anchors.playerItemInUseOff % alignof(uintptr_t)) == 0
             && anchors.vtableItemStack != 0) {
@@ -2727,7 +2754,7 @@ char const* mirrorObserver(
     }
     if (o.mirrorHud) {
         if (!local.setMode) return "mode: Player setter unavailable";
-        if (local.setOffhand) targetOffhand = observedOffhand(c, subject, a, subjectId);
+        if (local.setOffhand && !o.followingRecorder) targetOffhand = observedOffhand(c, subject, a, subjectId);
         if (saved.hud && saved.hud->offhand && !local.setOffhand) return "hand: offhand setter";
         if (!saved.hud) {
             saved.hud                 = std::make_unique<SavedHud>();
@@ -2737,7 +2764,8 @@ char const* mirrorObserver(
         }
         // Publish the owner and baseline before any native selection or stack mutation.
         saved.player = player;
-        if (local.setOffhand && !saved.hud->offhand) saved.hud->offhand = observedOffhand(c, player, a, observer);
+        if (local.setOffhand && !o.followingRecorder && !saved.hud->offhand)
+            saved.hud->offhand = observedOffhand(c, player, a, observer);
         auto const hidden     = visuals::isHudElementHiddenNow(visuals::HudElement::Hotbar);
         auto       targetMode = subjectMode(subject, a, o.followingRecorder, hidden);
         saved.hud->localId = observer;

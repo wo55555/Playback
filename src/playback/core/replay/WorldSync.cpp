@@ -47,6 +47,10 @@ bool sameSession(game::WorldGuard const& a, game::WorldGuard const& b) {
 
 bool outsideWorld(game::SessionState const& session) { return !session.inWorld && !session.inServer; }
 
+bool inNonReplayWorld(game::SessionState const& session) {
+    return session.inServer || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId));
+}
+
 bool canDelete(game::SessionState const& session) { return outsideWorld(session) && session.leaveDone; }
 
 PendingReloadInputs menuInputs(game::SessionState const& session) {
@@ -774,8 +778,7 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
         .outsideWorld         = isOutside,
         .leaveDone            = session.leaveDone,
         .loadingScreenVisible = session.loadingScreenVisible,
-        .inNonReplayWorld     = session.inServer
-                            || (session.inWorld && !session.levelId.empty() && !isReplayWorldId(session.levelId)),
+        .inNonReplayWorld     = inNonReplayWorld(session),
         .canPopToStartMenu    = session.startMenuOnStack && playback::core::replay::isReturnToStartPoppableScreen(session.screenName),
         .elapsedMs            = elapsedMs,
     };
@@ -866,7 +869,8 @@ void WorldSync::leaveReplayWorld() {
     if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) return;
     auto const session   = mHost.clientSession().sessionState();
     bool const launching = phase() == Phase::Launching;
-    bool const leave     = (hasJoinedReplayWorld() || (launching && !mLeavingExisting)) && matchesLaunch(session);
+    bool const joined    = hasJoinedReplayWorld();
+    bool const leave     = (joined || (launching && !mLeavingExisting)) && matchesLaunch(session);
     mBootstrap           = false;
     if (leave || (launching && mAwaitLaunch)) {
         setPhase(Phase::Leaving);
@@ -877,7 +881,12 @@ void WorldSync::leaveReplayWorld() {
         }
 
 
-    } else if (launching || hasJoinedReplayWorld()) {
+    } else if (launching || joined) {
+        if (joined && !inNonReplayWorld(session) && !mReturnToStartStartedAt) {
+            auto const armedAt      = now();
+            mReturnToStartStartedAt = armedAt;
+            resetReturnToStartTracking(this, armedAt);
+        }
         startCleanup(session);
     } else {
         setPhase(Phase::Idle);

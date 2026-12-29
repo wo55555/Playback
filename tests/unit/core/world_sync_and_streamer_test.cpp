@@ -703,6 +703,49 @@ TEST_F(WorldSyncTest, ReturnToStartLifecycleFailedLeaveDoesNotArm) {
     EXPECT_EQ(popAttempts(), 0);
 }
 
+TEST_F(WorldSyncTest, ReturnToStartLifecycleNativePauseExitArmsAndPopsPlayScreen) {
+    auto const outside = session;
+    join();
+    ASSERT_EQ(sync.phase(), Phase::Active);
+
+    // Native pause-menu exit clears inWorld/levelId before tickWorldLifecycle observes it.
+    session = outside;
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 0);
+
+    // Next tick runs ReturnToStart during cleanup and pops play_screen back to the main menu.
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 1);
+    EXPECT_TRUE(game::client::sessionState(ctx).screenName.empty());
+
+    session.screenName  = "start_screen";
+    session.onStartMenu = true;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    at(501);
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 1);
+}
+
+TEST_F(WorldSyncTest, ReturnToStartLifecycleNonReplayTakeoverDoesNotArm) {
+    auto const outside = session;
+    join();
+    session.inWorld   = true;
+    session.levelId   = "normal_world";
+    session.leaveDone = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(sync.phase(), Phase::CleaningUp);
+
+    session = outside;
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 0);
+}
+
 TEST_F(WorldSyncTest, ReturnToStartLifecycle) {
     joinAndLeaveToIdle();
     showPlayScreen();
