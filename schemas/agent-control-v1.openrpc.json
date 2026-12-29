@@ -1,0 +1,3526 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "Playback Agent Control API",
+    "version": "1.0.0",
+    "description": "Default-OFF local loopback JSON-RPC 2.0 control contract for Playback debugging/testing (debug scope) and AI editing (edit/export scopes). Transport: POST /rpc over 127.0.0.1 with mandatory non-empty CSPRNG Bearer token and strict Origin + Host validation (localhost, 127.0.0.1, [::1]); literal 'Origin: null' MUST be hard-rejected with HTTP 403 (ORIGIN_FORBIDDEN) — only absent Origin from non-browser clients is allowed. Untrusted .playback data (filenames, player names, chat messages, metadata) MUST never be interpolated into tools/list descriptions or instructions; isolate in structuredContent, sanitize control characters, and bound lengths. MCP bridge targets MCP 2026-07-28 stateless core (no initialize handshake, no Mcp-Session-Id, no HTTP GET stream; requires MCP-Protocol-Version: 2026-07-28, Mcp-Method, and Mcp-Name for tools/call, resources/read, prompts/get; deterministic tools/list ordering scoped only by auth; SSE disconnect cancels in-flight request). Errors follow SEP-1303 dichotomy (business/param validation returns isError: true with self-correcting content and omitted/empty structuredContent; protocol/invalid-handle errors return JSON-RPC -32602 with RFC 9457 data). Long-running export.start and control.wait support io.modelcontextprotocol/tasks (SEP-2663: tasks/get, tasks/update, cooperative tasks/cancel; isError: true ends in task state 'completed'). Idempotency follows IETF Idempotency-Key draft-09 (400 missing -> 422 payload mismatch -> 409 in-flight -> replay deterministic Executed; never cache transient Rejected). RFC 7396 Merge Patch replaces arrays wholesale; keyframes/tracks/clips MUST use ID- or tick-addressed upsert/remove commands. Android connects directly via adb forward."
+  },
+  "x-mcp-transport": {
+    "protocol_version": "2026-07-28",
+    "stateless": true,
+    "deprecated_removed": [
+      "initialize_handshake",
+      "Mcp-Session-Id",
+      "http_get_stream",
+      "tasks/result",
+      "notifications/cancelled"
+    ],
+    "required_headers": [
+      "MCP-Protocol-Version: 2026-07-28",
+      "Mcp-Method"
+    ],
+    "conditional_headers": {
+      "Mcp-Name": [
+        "tools/call",
+        "resources/read",
+        "prompts/get"
+      ]
+    },
+    "deterministic_tools_list": true,
+    "sse_disconnect_cancels_inflight": true,
+    "origin_null_policy": "reject_403_ORIGIN_FORBIDDEN",
+    "untrusted_playback_data_isolation": {
+      "sources": [
+        "replay_filenames",
+        "player_names",
+        "chat_messages",
+        "playback_metadata"
+      ],
+      "forbid_in": [
+        "tools/list.description",
+        "instructions"
+      ],
+      "storage": "structuredContent_only",
+      "sanitize_control_chars": true,
+      "bound_lengths": true
+    }
+  },
+  "x-mcp-resources": [
+    {
+      "uri": "playback://guide",
+      "description": "Operational guide, workflow, and security constraints (replaces initialize instructions).",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "assistant",
+          "user"
+        ],
+        "priority": 0.9
+      }
+    },
+    {
+      "uri": "playback://features",
+      "description": "Platform, game version, replay, and export capability matrix.",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "assistant"
+        ],
+        "priority": 0.8
+      }
+    },
+    {
+      "uri": "playback://state/summary",
+      "description": "Current editor, replay, and export summary from immutable ControlSnapshot.",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "assistant"
+        ],
+        "priority": 0.9
+      }
+    },
+    {
+      "uri": "playback://telemetry/streaming",
+      "description": "Raw streaming telemetry and drop counters (debug scope).",
+      "scope": "debug",
+      "annotations": {
+        "audience": [
+          "assistant",
+          "user"
+        ],
+        "priority": 0.5
+      }
+    },
+    {
+      "uri": "playback://audit/recent",
+      "description": "Recent redacted control calls from the in-memory audit ring buffer.",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "user",
+          "assistant"
+        ],
+        "priority": 0.4
+      }
+    }
+  ],
+  "x-mcp-resource-templates": [
+    {
+      "uriTemplate": "playback://keyframes/{camera_id}",
+      "name": "camera_keyframes",
+      "description": "Read-only keyframe snapshot for a specific camera track.",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "assistant"
+        ],
+        "priority": 0.7
+      }
+    },
+    {
+      "uriTemplate": "playback://tracks/{track_id}",
+      "name": "track_snapshot",
+      "description": "Read-only snapshot for a specific non-camera track.",
+      "scope": "read",
+      "annotations": {
+        "audience": [
+          "assistant"
+        ],
+        "priority": 0.6
+      }
+    }
+  ],
+  "servers": [
+    {
+      "name": "Local Loopback",
+      "url": "http://127.0.0.1:{port}/rpc",
+      "description": "Actual bound port and bearer token are discovered from <playback_data_dir>/control-endpoint.json.",
+      "variables": {
+        "port": {
+          "default": "25695",
+          "description": "Fixed default port (configurable 1024-65535); falls back to an ephemeral port on conflict."
+        }
+      }
+    }
+  ],
+  "methods": [
+    {
+      "name": "control.info",
+      "summary": "Get endpoint metadata, active scopes, schema version, and current revision.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "info",
+        "schema": {
+          "$ref": "#/components/schemas/ControlInfo"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/ORIGIN_FORBIDDEN"
+        },
+        {
+          "$ref": "#/components/errors/HOST_FORBIDDEN"
+        },
+        {
+          "$ref": "#/components/errors/RATE_LIMITED"
+        }
+      ]
+    },
+    {
+      "name": "control.features",
+      "summary": "Get platform, game version, replay, and export capability flags.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "features",
+        "schema": {
+          "$ref": "#/components/schemas/Features"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/ORIGIN_FORBIDDEN"
+        },
+        {
+          "$ref": "#/components/errors/HOST_FORBIDDEN"
+        }
+      ]
+    },
+    {
+      "name": "control.audit_recent",
+      "summary": "Return recent redacted control calls from the in-memory audit ring buffer.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50
+          }
+        }
+      ],
+      "result": {
+        "name": "entries",
+        "schema": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/AuditEntry"
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "control.wait",
+      "summary": "Wait until a replay/export condition settles or timeout expires.",
+      "tags": [
+        {
+          "name": "control"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "condition",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "replay_ready",
+              "seek_settled",
+              "export_idle",
+              "export_finished",
+              "tick_reached"
+            ]
+          }
+        },
+        {
+          "name": "target_tick",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "timeout_ms",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 120000,
+            "default": 10000
+          }
+        }
+      ],
+      "result": {
+        "name": "wait_result",
+        "schema": {
+          "type": "object",
+          "required": [
+            "satisfied",
+            "elapsed_ms",
+            "summary"
+          ],
+          "properties": {
+            "satisfied": {
+              "type": "boolean"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "summary": {
+              "$ref": "#/components/schemas/StateSummary"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/WAIT_TIMEOUT"
+        }
+      ],
+      "x-mcp-task": {
+        "extension": "io.modelcontextprotocol/tasks",
+        "spec": "SEP-2663",
+        "polling_methods": [
+          "tasks/get",
+          "tasks/update"
+        ],
+        "forbidden_methods": [
+          "tasks/result",
+          "notifications/cancelled"
+        ],
+        "cancel_method": "tasks/cancel",
+        "is_error_terminal_state": "completed",
+        "failed_state_reserved_for": "protocol_errors_only"
+      }
+    },
+    {
+      "name": "control.ui_tree",
+      "summary": "Capture an opt-in read-only ImGui semantic widget tree (ImGuiTestRef-style). Zero per-frame cost when debug scope is disabled.",
+      "tags": [
+        {
+          "name": "control"
+        },
+        {
+          "name": "debug"
+        }
+      ],
+      "x-playback-scope": "debug",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "root_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "max_depth",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "default": 12
+          }
+        },
+        {
+          "name": "include_hidden",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      ],
+      "result": {
+        "name": "tree",
+        "schema": {
+          "type": "object",
+          "required": [
+            "frame_seq",
+            "viewport",
+            "nodes"
+          ],
+          "properties": {
+            "frame_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "viewport": {
+              "type": "object",
+              "required": [
+                "width",
+                "height"
+              ],
+              "properties": {
+                "width": {
+                  "type": "number"
+                },
+                "height": {
+                  "type": "number"
+                }
+              }
+            },
+            "nodes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/UiTreeNode"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "schema.list_keyframe_types",
+      "summary": "List all keyframe and track types supported by this Playback build.",
+      "tags": [
+        {
+          "name": "schema"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "types",
+        "schema": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/KeyframeTypeSummary"
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "schema.describe_keyframe_type",
+      "summary": "Describe JSON Schema, field constraints, defaults, and RFC 7396 Merge Patch rules for a keyframe type (arrays are replaced wholesale; use ID- or tick-addressed upsert/remove commands for collections).",
+      "tags": [
+        {
+          "name": "schema"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "type_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "camera_interpolated",
+              "camera_first_person",
+              "camera_third_person",
+              "speed",
+              "freeze",
+              "timelapse",
+              "time_of_day",
+              "weather"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "description",
+        "schema": {
+          "$ref": "#/components/schemas/KeyframeTypeSchema"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "schema.list_settings",
+      "summary": "List configurable Playback settings derived from SettingsSchema.",
+      "tags": [
+        {
+          "name": "schema"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "settings",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "schema.describe_command",
+      "summary": "Return the OpenRPC method descriptor for a given RPC command name.",
+      "tags": [
+        {
+          "name": "schema"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "method_name",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "descriptor",
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "state.summary",
+      "summary": "Get compact summary of replay playback, active scene, revision, undo stack, and export state.",
+      "tags": [
+        {
+          "name": "state"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "summary",
+        "schema": {
+          "$ref": "#/components/schemas/StateSummary"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "state.project",
+      "summary": "Read the active project snapshot (scenes, cameras, tracks, clips, markers, export range).",
+      "tags": [
+        {
+          "name": "state"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "include_block_overrides",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      ],
+      "result": {
+        "name": "project",
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "state.entities",
+      "summary": "Query recorded players and world entities visible at the current replay tick.",
+      "tags": [
+        {
+          "name": "state"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "filter",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "all",
+              "players",
+              "mobs"
+            ],
+            "default": "all"
+          }
+        }
+      ],
+      "result": {
+        "name": "entities",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "choice",
+              "label",
+              "player",
+              "mob"
+            ],
+            "properties": {
+              "choice": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "player": {
+                "type": "boolean"
+              },
+              "mob": {
+                "type": "boolean"
+              },
+              "present": {
+                "type": "boolean"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              },
+              "distance": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "state.history",
+      "summary": "Inspect recent undo/redo history labels (AI edits appear as 'AI: <summary>').",
+      "tags": [
+        {
+          "name": "state"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "max_entries",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256,
+            "default": 20
+          }
+        }
+      ],
+      "result": {
+        "name": "history",
+        "schema": {
+          "type": "object",
+          "required": [
+            "revision",
+            "can_undo",
+            "can_redo",
+            "undo_labels",
+            "redo_labels"
+          ],
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "can_undo": {
+              "type": "boolean"
+            },
+            "can_redo": {
+              "type": "boolean"
+            },
+            "undo_labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "redo_labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "telemetry.streaming",
+      "summary": "Read PacketStreamer, ChunkInjectionQueue, and WorldDriver drop counters and queue depth.",
+      "tags": [
+        {
+          "name": "telemetry"
+        },
+        {
+          "name": "debug"
+        }
+      ],
+      "x-playback-scope": "debug",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "telemetry",
+        "schema": {
+          "$ref": "#/components/schemas/StreamingTelemetry"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "replay.list",
+      "summary": "List replays known to the replay library browser.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "refresh",
+          "required": false,
+          "schema": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      ],
+      "result": {
+        "name": "replays",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "replay_id",
+              "replay_name",
+              "world_name",
+              "total_ticks",
+              "can_open"
+            ],
+            "properties": {
+              "replay_id": {
+                "type": "string"
+              },
+              "replay_name": {
+                "type": "string"
+              },
+              "world_name": {
+                "type": "string"
+              },
+              "game_version": {
+                "type": "string"
+              },
+              "duration_ticks": {
+                "type": "integer"
+              },
+              "total_ticks": {
+                "type": "integer"
+              },
+              "can_open": {
+                "type": "boolean"
+              },
+              "problem": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "replay.open",
+      "summary": "Open a replay archive by replay_id.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "replay_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "replay.stop",
+      "summary": "Close the active replay session.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "replay.seek",
+      "summary": "Seek replay playback to a specific tick.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "replay.set_paused",
+      "summary": "Pause or resume replay preview playback.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "paused",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "replay.set_speed",
+      "summary": "Set replay preview playback speed.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "speed",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "minimum": 0.01,
+            "maximum": 32.0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "replay.set_follow",
+      "summary": "Enable/disable recorded player follow and optional third-person mode.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "follow",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "third_person",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "subject_choice",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "replay.set_subject",
+      "summary": "Set the replay subject choice (empty string selects recorder).",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "subject_choice",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "replay.set_ui_hidden",
+      "summary": "Show or hide the editor overlay UI.",
+      "tags": [
+        {
+          "name": "replay"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "hidden",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        }
+      ]
+    },
+    {
+      "name": "edit.batch",
+      "summary": "Execute multiple edit operations as a single Undo transaction labeled 'AI: <summary>'.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "summary",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "ops",
+          "required": true,
+          "schema": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "items": {
+              "$ref": "#/components/schemas/BatchOp"
+            }
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "edit.camera.add",
+      "summary": "Add a free camera track (single Undo entry labeled 'AI: <summary>').",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "name",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "edit.camera.update",
+      "summary": "Patch camera properties using RFC 7396 JSON Merge Patch (null deletes optional fields such as shake; arrays are replaced wholesale, never patch keyframe/track/clip collections as arrays).",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "camera_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "patch",
+          "required": true,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "locked": {
+                "type": "boolean"
+              },
+              "priority_index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "shake": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "edit.camera.delete",
+      "summary": "Delete a camera track by camera_id.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "camera_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "edit.keyframe.upsert",
+      "summary": "Create or merge-patch a camera keyframe at tick (RFC 7396: null deletes optional fields).",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "camera_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "patch",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/CameraKeyframePatch"
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ]
+    },
+    {
+      "name": "edit.keyframe.move",
+      "summary": "Move a camera keyframe from from_tick to to_tick.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "camera_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "from_tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "to_tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "edit.keyframe.delete",
+      "summary": "Delete a camera keyframe at tick.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "camera_id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        }
+      ]
+    },
+    {
+      "name": "edit.track.set_keyframe",
+      "summary": "Upsert a keyframe on a non-camera track (speed, freeze, timelapse, time_of_day, weather).",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "track",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "speed",
+              "freeze",
+              "timelapse",
+              "time_of_day",
+              "weather"
+            ]
+          }
+        },
+        {
+          "name": "tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "patch",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "edit.track.delete_keyframe",
+      "summary": "Delete a keyframe from a non-camera track at tick.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "track",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "speed",
+              "freeze",
+              "timelapse",
+              "time_of_day",
+              "weather"
+            ]
+          }
+        },
+        {
+          "name": "tick",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "summary",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        }
+      ]
+    },
+    {
+      "name": "edit.undo",
+      "summary": "Undo one or more steps in CommandStack.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "steps",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "default": 1
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        }
+      ]
+    },
+    {
+      "name": "edit.redo",
+      "summary": "Redo one or more steps in CommandStack.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "steps",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "default": 1
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        }
+      ]
+    },
+    {
+      "name": "edit.project.save",
+      "summary": "Save the active project to its default or specified project path.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "path",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "edit.project.load",
+      "summary": "Load an editor project file into the active replay.",
+      "tags": [
+        {
+          "name": "edit"
+        }
+      ],
+      "x-playback-scope": "edit",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        }
+      ]
+    },
+    {
+      "name": "export.status",
+      "summary": "Query current ExportStatus (state, progress, output path, errors).",
+      "tags": [
+        {
+          "name": "export"
+        }
+      ],
+      "x-playback-scope": "read",
+      "x-mcp-annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "status",
+        "schema": {
+          "$ref": "#/components/schemas/ExportStatus"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        }
+      ]
+    },
+    {
+      "name": "export.start",
+      "summary": "Start a video or PNG sequence export job.",
+      "tags": [
+        {
+          "name": "export"
+        }
+      ],
+      "x-playback-scope": "export",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "params": [
+        {
+          "name": "settings",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ExportSettings"
+          }
+        },
+        {
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/EXPORT_ACTIVE"
+        },
+        {
+          "$ref": "#/components/errors/REVISION_CONFLICT"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        },
+        {
+          "$ref": "#/components/errors/UNSUPPORTED_CAPABILITY"
+        },
+        {
+          "$ref": "#/components/errors/INVALID_PARAMS"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_PAYLOAD_MISMATCH"
+        },
+        {
+          "$ref": "#/components/errors/IDEMPOTENCY_CONFLICT"
+        }
+      ],
+      "x-mcp-task": {
+        "extension": "io.modelcontextprotocol/tasks",
+        "spec": "SEP-2663",
+        "polling_methods": [
+          "tasks/get",
+          "tasks/update"
+        ],
+        "forbidden_methods": [
+          "tasks/result",
+          "notifications/cancelled"
+        ],
+        "cancel_method": "tasks/cancel",
+        "is_error_terminal_state": "completed",
+        "failed_state_reserved_for": "protocol_errors_only"
+      }
+    },
+    {
+      "name": "export.pause",
+      "summary": "Pause an active Running export between two frames.",
+      "tags": [
+        {
+          "name": "export"
+        }
+      ],
+      "x-playback-scope": "export",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "export.resume",
+      "summary": "Resume a Paused export job.",
+      "tags": [
+        {
+          "name": "export"
+        }
+      ],
+      "x-playback-scope": "export",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        },
+        {
+          "$ref": "#/components/errors/NOT_READY"
+        }
+      ]
+    },
+    {
+      "name": "export.cancel",
+      "summary": "Cancel an active or paused export job.",
+      "tags": [
+        {
+          "name": "export"
+        }
+      ],
+      "x-playback-scope": "export",
+      "x-mcp-annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "params": [],
+      "result": {
+        "name": "receipt",
+        "schema": {
+          "$ref": "#/components/schemas/CommandReceipt"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/AUTH_REQUIRED"
+        },
+        {
+          "$ref": "#/components/errors/SCOPE_DENIED"
+        }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Scope": {
+        "type": "string",
+        "enum": [
+          "read",
+          "edit",
+          "export",
+          "debug"
+        ]
+      },
+      "EndpointDiscovery": {
+        "type": "object",
+        "required": [
+          "pid",
+          "port",
+          "token",
+          "schema_version",
+          "scopes",
+          "transport",
+          "updated_at"
+        ],
+        "properties": {
+          "pid": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "token": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{48,64}$"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            }
+          },
+          "transport": {
+            "type": "string",
+            "const": "http-jsonrpc"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "description": "SEP-1303 protocol/error payload aligned with RFC 9457 Problem Details plus 4-part LLM self-correcting context. Business/param validation failures instead return isError: true with self-correcting content and omitted/empty structuredContent.",
+        "required": [
+          "code",
+          "reason",
+          "valid_options",
+          "next_action",
+          "type",
+          "status",
+          "instance",
+          "retryable",
+          "hint"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "RFC 9457 problem type URI (e.g. urn:playback:error:EXPORT_ACTIVE)."
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599,
+            "description": "Aligned HTTP status code."
+          },
+          "instance": {
+            "type": "string",
+            "description": "Request correlation ID (request_id)."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether retrying after state change or backoff may succeed."
+          },
+          "hint": {
+            "type": "string",
+            "description": "Concise self-correcting action hint."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "AUTH_REQUIRED",
+              "ORIGIN_FORBIDDEN",
+              "HOST_FORBIDDEN",
+              "SCOPE_DENIED",
+              "INVALID_PARAMS",
+              "REVISION_CONFLICT",
+              "EXPORT_ACTIVE",
+              "NOT_READY",
+              "IDEMPOTENCY_PAYLOAD_MISMATCH",
+              "IDEMPOTENCY_CONFLICT",
+              "UNSUPPORTED_CAPABILITY",
+              "RATE_LIMITED",
+              "PAYLOAD_TOO_LARGE",
+              "WAIT_TIMEOUT",
+              "INTERNAL_ERROR"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "valid_options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_action": {
+            "type": "string"
+          }
+        }
+      },
+      "CommandReceipt": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "ok",
+          "applied",
+          "revision",
+          "replayed",
+          "warnings",
+          "settled",
+          "duration_ms"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "undo_label": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "settled": {
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ControlInfo": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "pid",
+          "port",
+          "scopes",
+          "revision",
+          "platform",
+          "game_version"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "windows",
+              "android"
+            ]
+          },
+          "game_version": {
+            "type": "string"
+          },
+          "playback_version": {
+            "type": "string"
+          }
+        }
+      },
+      "Features": {
+        "type": "object",
+        "required": [
+          "camera_editing",
+          "video_editing",
+          "video_export",
+          "ffmpeg_video_export",
+          "ui_tree_available"
+        ],
+        "properties": {
+          "camera_editing": {
+            "type": "boolean"
+          },
+          "video_editing": {
+            "type": "boolean"
+          },
+          "video_export": {
+            "type": "boolean"
+          },
+          "ffmpeg_video_export": {
+            "type": "boolean"
+          },
+          "ui_tree_available": {
+            "type": "boolean"
+          },
+          "supported_containers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supported_encoders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "StateSummary": {
+        "type": "object",
+        "required": [
+          "revision",
+          "replay_visible",
+          "editor_visible",
+          "paused",
+          "seek_pending",
+          "current_tick",
+          "total_ticks",
+          "can_undo",
+          "can_redo",
+          "export_state"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "replay_visible": {
+            "type": "boolean"
+          },
+          "editor_visible": {
+            "type": "boolean"
+          },
+          "editor_ui_hidden": {
+            "type": "boolean"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "seek_pending": {
+            "type": "boolean"
+          },
+          "playback_speed": {
+            "type": "number"
+          },
+          "current_tick": {
+            "type": "integer"
+          },
+          "total_ticks": {
+            "type": "integer"
+          },
+          "active_scene_id": {
+            "type": "string"
+          },
+          "active_camera_id": {
+            "type": "string"
+          },
+          "replay_world_name": {
+            "type": "string",
+            "description": "Untrusted .playback metadata: MUST stay in structuredContent, sanitize control chars, bound length; NEVER interpolate into tools/list descriptions or instructions."
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "undo_label": {
+            "type": "string"
+          },
+          "redo_label": {
+            "type": "string"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "export_state": {
+            "type": "string"
+          }
+        }
+      },
+      "StreamingTelemetry": {
+        "type": "object",
+        "required": [
+          "settled",
+          "applied_tick",
+          "pending_normal_count",
+          "pending_subchunk_count",
+          "discarded_subchunk_requests",
+          "injected_ok_count",
+          "injected_fail_count",
+          "chunk_holds_replay",
+          "chunk_pending_packets",
+          "chunk_pending_columns",
+          "dropped_packets",
+          "dropped_frames",
+          "dropped_blocks",
+          "dropped_items"
+        ],
+        "properties": {
+          "settled": {
+            "type": "boolean"
+          },
+          "applied_tick": {
+            "type": "integer"
+          },
+          "pending_normal_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_subchunk_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deferred_snapshot_subchunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexed_subchunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subchunk_wave_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "discarded_subchunk_requests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "injected_ok_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "injected_fail_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunk_holds_replay": {
+            "type": "boolean"
+          },
+          "chunk_pending_packets": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunk_pending_columns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped_packets": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped_frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped_blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped_items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "UiTreeNode": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "visible",
+          "enabled"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "visible": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "value": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "rect": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "w": {
+                "type": "number"
+              },
+              "h": {
+                "type": "number"
+              }
+            }
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UiTreeNode"
+            }
+          }
+        }
+      },
+      "KeyframeTypeSummary": {
+        "type": "object",
+        "required": [
+          "type_id",
+          "track_kind",
+          "merge_patch_supported"
+        ],
+        "properties": {
+          "type_id": {
+            "type": "string"
+          },
+          "track_kind": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "merge_patch_supported": {
+            "type": "boolean"
+          }
+        }
+      },
+      "KeyframeTypeSchema": {
+        "type": "object",
+        "required": [
+          "type_id",
+          "json_schema",
+          "merge_patch_rules"
+        ],
+        "properties": {
+          "type_id": {
+            "type": "string"
+          },
+          "json_schema": {
+            "type": "object"
+          },
+          "merge_patch_rules": {
+            "type": "string"
+          }
+        }
+      },
+      "CameraKeyframePatch": {
+        "type": "object",
+        "description": "RFC 7396 JSON Merge Patch for CameraKeyframe. Omitted keys stay unchanged; null clears optional fields (e.g. subject, look_at_target). CAVEAT: RFC 7396 replaces arrays wholesale; keyframes, tracks, and clips MUST use ID- or tick-addressed upsert/remove commands, never array Merge Patch.",
+        "properties": {
+          "position": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "yaw": {
+            "type": "number"
+          },
+          "pitch": {
+            "type": "number"
+          },
+          "roll": {
+            "type": "number"
+          },
+          "fov": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 170
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "interpolated",
+              "first_person",
+              "third_person"
+            ]
+          },
+          "interpolation": {
+            "type": "string",
+            "enum": [
+              "smooth",
+              "linear",
+              "ease_in",
+              "ease_out",
+              "ease_in_out",
+              "hold",
+              "hermite",
+              "cubic_bezier"
+            ]
+          },
+          "bezier_ctrl1": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "bezier_ctrl2": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ignore_clip_speed": {
+            "type": "boolean"
+          },
+          "third_person_custom": {
+            "type": "boolean"
+          },
+          "third_person_distance": {
+            "type": "number"
+          },
+          "third_person_yaw": {
+            "type": "number"
+          },
+          "third_person_pitch": {
+            "type": "number"
+          },
+          "third_person_roll": {
+            "type": "number"
+          },
+          "third_person_fov": {
+            "type": "number"
+          },
+          "third_person_offset": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "third_person_follow_rotation": {
+            "type": "boolean"
+          },
+          "third_person_collide_blocks": {
+            "type": "boolean"
+          },
+          "look_at_enabled": {
+            "type": "boolean"
+          },
+          "look_at_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "look_at_offset_y": {
+            "type": "number"
+          }
+        }
+      },
+      "BatchOp": {
+        "type": "object",
+        "required": [
+          "method",
+          "params"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": [
+              "edit.camera.add",
+              "edit.camera.update",
+              "edit.camera.delete",
+              "edit.keyframe.upsert",
+              "edit.keyframe.move",
+              "edit.keyframe.delete",
+              "edit.track.set_keyframe",
+              "edit.track.delete_keyframe"
+            ]
+          },
+          "params": {
+            "type": "object"
+          }
+        }
+      },
+      "ExportSettings": {
+        "type": "object",
+        "properties": {
+          "output_directory": {
+            "type": "string"
+          },
+          "output_name": {
+            "type": "string"
+          },
+          "start_tick": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_tick": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fps_num": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 60
+          },
+          "fps_den": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "resolution_x": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16384
+          },
+          "resolution_y": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16384
+          },
+          "ssaa": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "default": 1
+          },
+          "container": {
+            "type": "string",
+            "enum": [
+              "mp4",
+              "mkv",
+              "mov",
+              "webm",
+              "gif",
+              "png_sequence"
+            ]
+          },
+          "video_codec": {
+            "type": "string",
+            "enum": [
+              "h264",
+              "h265",
+              "av1",
+              "vp9",
+              "prores",
+              "gif",
+              "png"
+            ]
+          },
+          "encoder": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "software",
+              "nvenc",
+              "amf",
+              "qsv",
+              "media_foundation",
+              "media_codec"
+            ]
+          },
+          "quality": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "lossless"
+            ]
+          },
+          "hide_hud": {
+            "type": "boolean",
+            "default": true
+          },
+          "audio": {
+            "type": "boolean",
+            "default": true
+          },
+          "external_audio": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "ExportStatus": {
+        "type": "object",
+        "required": [
+          "state",
+          "error",
+          "submitted_frames",
+          "written_frames",
+          "total_frames"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "preparing",
+              "running",
+              "paused",
+              "finalizing",
+              "cancelling",
+              "completed",
+              "cancelled",
+              "faulted"
+            ]
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "submitted_frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "written_frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "elapsed_seconds": {
+            "type": "number"
+          },
+          "output_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditEntry": {
+        "type": "object",
+        "required": [
+          "ts",
+          "request_id",
+          "method",
+          "scope",
+          "ok",
+          "duration_ms"
+        ],
+        "properties": {
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "errors": {
+      "AUTH_REQUIRED": {
+        "code": -32001,
+        "message": "AUTH_REQUIRED",
+        "x-http-status": 401,
+        "x-description": "Missing, empty, or invalid Bearer token.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "ORIGIN_FORBIDDEN": {
+        "code": -32002,
+        "message": "ORIGIN_FORBIDDEN",
+        "x-http-status": 403,
+        "x-description": "Non-loopback Origin or literal 'Origin: null' (hard-rejected 403; only absent Origin from non-browser clients is allowed).",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "HOST_FORBIDDEN": {
+        "code": -32003,
+        "message": "HOST_FORBIDDEN",
+        "x-http-status": 403,
+        "x-description": "Host is not localhost, 127.0.0.1, or [::1].",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "SCOPE_DENIED": {
+        "code": -32004,
+        "message": "SCOPE_DENIED",
+        "x-http-status": 403,
+        "x-description": "Endpoint does not enable the required scope (e.g. debug opt-in disabled).",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "INVALID_PARAMS": {
+        "code": -32602,
+        "message": "INVALID_PARAMS",
+        "x-http-status": 400,
+        "x-description": "Protocol/param validation, invalid handle, or missing required Idempotency-Key.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "REVISION_CONFLICT": {
+        "code": -32005,
+        "message": "REVISION_CONFLICT",
+        "x-http-status": 409,
+        "x-description": "expected_revision is stale; re-read state.summary.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "EXPORT_ACTIVE": {
+        "code": -32006,
+        "message": "EXPORT_ACTIVE",
+        "x-http-status": 409,
+        "x-description": "Export in progress; non-export mutations are explicitly rejected.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "NOT_READY": {
+        "code": -32007,
+        "message": "NOT_READY",
+        "x-http-status": 409,
+        "x-description": "Replay not open, world not ready, or seek still draining.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "IDEMPOTENCY_PAYLOAD_MISMATCH": {
+        "code": -32012,
+        "message": "IDEMPOTENCY_PAYLOAD_MISMATCH",
+        "x-http-status": 422,
+        "x-description": "Idempotency-Key reused with a different method or request payload fingerprint (IETF draft-09).",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "IDEMPOTENCY_CONFLICT": {
+        "code": -32013,
+        "message": "IDEMPOTENCY_CONFLICT",
+        "x-http-status": 409,
+        "x-description": "Duplicate request with same Idempotency-Key is still in flight (IETF draft-09).",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "UNSUPPORTED_CAPABILITY": {
+        "code": -32008,
+        "message": "UNSUPPORTED_CAPABILITY",
+        "x-http-status": 501,
+        "x-description": "Unsupported on current platform, game version, or encoder.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "RATE_LIMITED": {
+        "code": -32009,
+        "message": "RATE_LIMITED",
+        "x-http-status": 429,
+        "x-description": "Token-bucket rate limit exceeded.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "PAYLOAD_TOO_LARGE": {
+        "code": -32010,
+        "message": "PAYLOAD_TOO_LARGE",
+        "x-http-status": 413,
+        "x-description": "Request body exceeded limit (default 1 MiB).",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "WAIT_TIMEOUT": {
+        "code": -32011,
+        "message": "WAIT_TIMEOUT",
+        "x-http-status": 504,
+        "x-description": "control.wait expired before reaching target condition.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      },
+      "INTERNAL_ERROR": {
+        "code": -32603,
+        "message": "INTERNAL_ERROR",
+        "x-http-status": 500,
+        "x-description": "Unexpected internal error.",
+        "data": {
+          "$ref": "#/components/schemas/ErrorDetail"
+        }
+      }
+    }
+  }
+}
