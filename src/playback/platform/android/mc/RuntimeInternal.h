@@ -1332,6 +1332,8 @@ struct ActorOffhandGetter {
 
 [[nodiscard]] bool               isActorRiding(void* actor, AndroidGameAnchors const& a);
 [[nodiscard]] bool               isActorSleeping(void* actor, AndroidGameAnchors const& a);
+void                             syncPlayerSleepingState(AndroidGameRuntime& rt, void* actor, bool sleeping);
+void                             clearPlayerSleepingStateCache() noexcept;
 [[nodiscard]] ActorPosture       readActorPosture(void* actor, AndroidGameAnchors const& a, bool player);
 [[nodiscard]] void const*        readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
 [[nodiscard]] ActorOffhandGetter resolveActorOffhandGetter(uintptr_t setOffhandVa, AndroidGameAnchors const& a);
@@ -1347,3 +1349,9 @@ void applyWalkAnimation(
 void decayWalkDistPrev(void* actor, AndroidGameAnchors const& a);
 
 } // namespace playback::platform::android::mc
+
+namespace playback::game::world::internal {
+
+void publishOverlayFollowForRender(platform::android::AndroidGameRuntime& rt, void* ci);
+
+} // namespace playback::game::world::internal

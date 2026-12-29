@@ -3,6 +3,7 @@
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/HandSimUnpauseGate.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -9548,6 +9549,36 @@ TEST(UiSemanticTreeTest, RecordsImmutableSnapshotTruncatesSanitizesAndClearsOnDi
     EXPECT_EQ(clearedDoc.at("frame").get<std::uint64_t>(), 0u);
     EXPECT_EQ(clearedDoc.at("count").get<std::size_t>(), 0u);
     EXPECT_TRUE(clearedDoc.at("nodes").empty());
+}
+
+TEST(HandSimUnpauseGateTest, TriggersOnActiveBlockingOrUsingWhenHoldingItem) {
+    HandSimUnpauseGate gate;
+    HandSimUnpauseKey const idle{
+        .session = 1,
+        .player  = 0x1000,
+        .subject = 0x2000,
+        .bareHand = false,
+        .paused   = true,
+    };
+    EXPECT_FALSE(gate.shouldUnpause(idle));
+
+    auto blocking = idle;
+    blocking.blocking = true;
+    EXPECT_TRUE(gate.shouldUnpause(blocking));
+    EXPECT_FALSE(gate.shouldUnpause(blocking));
+
+    auto transition = idle;
+    transition.transitionBlocking = true;
+    EXPECT_TRUE(gate.shouldUnpause(transition));
+    EXPECT_FALSE(gate.shouldUnpause(transition));
+
+    auto usingItem = idle;
+    usingItem.usingItem = true;
+    EXPECT_TRUE(gate.shouldUnpause(usingItem));
+    EXPECT_FALSE(gate.shouldUnpause(usingItem));
+
+    EXPECT_FALSE(gate.shouldUnpause(idle));
+    EXPECT_TRUE(gate.shouldUnpause(blocking));
 }
 
 } // namespace

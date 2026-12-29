@@ -71,6 +71,7 @@ class AndroidWorldActorDriver final : public game::IActorAccessCap {
         }
     };
     std::unordered_map<int64_t, Track> mTracks;
+    std::unordered_map<int64_t, std::pair<uintptr_t, bool>> mLastHoldUseSync;
     bool syncAnimations(Runtime&, WorldGuard, std::optional<bool> bulk, bool hold);
     void syncUse(Runtime&, void*, int64_t, bool hold);
     Result<std::vector<Packet>> readInventoryAndHudImpl(WorldGuard, ActorKey, bool localOnly);
@@ -1341,6 +1342,7 @@ Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint
             if (entry.second.runtimeId != id) return false;
             if (auto store = mUseStore.lock()) store->removeWalkAnimation(entry.first);
             mItemUse.endUse(entry.first);
+            mLastHoldUseSync.erase(entry.first);
             return true;
         });
         return applied(rt.resetEntityInterpolationOnGameThread(id), "resetEntityInterpolation");
@@ -1349,7 +1351,8 @@ Status AndroidWorldActorDriver::resetEntityInterpolation(WorldGuard g, std::uint
 void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool hold) {
     auto const& a = rt.anchors();
     auto const address = mc::stripTag(actor);
-    if (!hold && a.hasPlayerUseSyncAnchors()) {
+    if (!hold) mLastHoldUseSync.erase(id);
+    if (a.hasPlayerUseSyncAnchors()) {
         uintptr_t vptr{};
         bool const hasIsUsing = isCodePtrInImage(a.playerIsUsingItemVa, a)
             || (isCodePtrInImage(a.itemStackIsNullVa, a) && a.playerItemInUseOff >= 0);
@@ -1375,8 +1378,13 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
             using StopUsing = void (*)(void*);
             auto const getFlag = reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa));
             void* const ctxPtr = static_cast<std::byte*>(actor) + sizeof(void*);
-            constexpr int kUsingItemFlag = 4;
+            constexpr int kUsingItemFlag = static_cast<int>(core::protocol::kActorFlagUsingItem);
+            constexpr int kBlockingFlag = static_cast<int>(core::protocol::kActorFlagBlocking);
+            constexpr int kTransitionBlockingFlag = static_cast<int>(core::protocol::kActorFlagTransitionBlocking);
             bool const usingFlag = getFlag(ctxPtr, kUsingItemFlag);
+            bool const blockingFlag = getFlag(ctxPtr, kBlockingFlag)
+                || getFlag(ctxPtr, kTransitionBlockingFlag);
+            bool const wantUsing = usingFlag || blockingFlag;
             bool isUsing = false;
             if (isCodePtrInImage(a.playerIsUsingItemVa, a)) {
                 isUsing = reinterpret_cast<IsUsing>(mc::stripTag(a.playerIsUsingItemVa))(actor);
@@ -1384,7 +1392,53 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
                 auto const isNull = reinterpret_cast<ItemStackIsNull>(mc::stripTag(a.itemStackIsNullVa));
                 isUsing = !isNull(reinterpret_cast<void const*>(address + static_cast<size_t>(a.playerItemInUseOff)));
             }
-            if (usingFlag && !isUsing) {
+            bool const mismatch = wantUsing != isUsing;
+            bool allowSync = mismatch;
+            if (hold) {
+                if (!mismatch) {
+                    mLastHoldUseSync.erase(id);
+                } else {
+                    auto const key = std::pair{address, wantUsing};
+                    if (auto it = mLastHoldUseSync.find(id); it != mLastHoldUseSync.end() && it->second == key) {
+                        allowSync = false;
+                    } else {
+                        mLastHoldUseSync[id] = key;
+                    }
+                }
+            }
+            if (allowSync && wantUsing && !isUsing) {
+                auto const readMaxUseDur = [&](void const* item) -> int {
+                    if (!isSanePtr(item)) return 0;
+                    if (isCodePtrInImage(a.itemStackIsNullVa, a)
+                        && reinterpret_cast<ItemStackIsNull>(mc::stripTag(a.itemStackIsNullVa))(item)) {
+                        return 0;
+                    }
+                    if (isCodePtrInImage(a.itemStackGetMaxUseDurationVa, a)) {
+                        return reinterpret_cast<GetMaxDur>(mc::stripTag(a.itemStackGetMaxUseDurationVa))(item);
+                    }
+                    auto const itemBase = mc::stripTag(reinterpret_cast<uintptr_t>(item));
+                    uintptr_t ctrlAddr{};
+                    uintptr_t itemAddr{};
+                    uintptr_t itemVt{};
+                    uintptr_t getDurFn{};
+                    if (readProcessMemory(itemBase + 8u, sizeof(ctrlAddr), &ctrlAddr)
+                        && isSaneAddr(ctrlAddr)
+                        && readProcessMemory(mc::stripTag(ctrlAddr), sizeof(itemAddr), &itemAddr)
+                        && isSaneAddr(itemAddr)
+                        && readProcessMemory(mc::stripTag(itemAddr), sizeof(itemVt), &itemVt)
+                        && isValidVtable(itemVt, a)
+                        && readProcessMemory(
+                            mc::stripTag(itemVt) + static_cast<size_t>(a.itemGetMaxUseDurationSlotOff),
+                            sizeof(getDurFn),
+                            &getDurFn
+                        )
+                        && isCodePtrInImage(getDurFn, a)) {
+                        return reinterpret_cast<ItemGetMaxDur>(mc::stripTag(getDurFn))(
+                            reinterpret_cast<void const*>(mc::stripTag(itemAddr)), item
+                        );
+                    }
+                    return 0;
+                };
                 void* supplies = nullptr;
                 if (isCodePtrInImage(a.playerGetSuppliesVa, a)) {
                     supplies = reinterpret_cast<GetSupplies>(mc::stripTag(a.playerGetSuppliesVa))(actor);
@@ -1394,8 +1448,8 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
                         supplies = reinterpret_cast<void*>(mc::stripTag(supAddr));
                     }
                 }
+                void const* selected = nullptr;
                 if (isSanePtr(supplies)) {
-                    void const* selected = nullptr;
                     if (isCodePtrInImage(a.playerInvGetSelectedItemVa, a)) {
                         selected = reinterpret_cast<GetSelected>(mc::stripTag(a.playerInvGetSelectedItemVa))(supplies);
                     } else {
@@ -1438,47 +1492,30 @@ void AndroidWorldActorDriver::syncUse(Runtime& rt, void* actor, int64_t id, bool
                             }
                         }
                     }
-                    if (isSanePtr(selected)) {
-                        int maxDur = 0;
-                        if (isCodePtrInImage(a.itemStackGetMaxUseDurationVa, a)) {
-                            maxDur = reinterpret_cast<GetMaxDur>(mc::stripTag(a.itemStackGetMaxUseDurationVa))(selected);
-                        } else {
-                            auto const selBase = mc::stripTag(reinterpret_cast<uintptr_t>(selected));
-                            uintptr_t ctrlAddr{};
-                            uintptr_t itemAddr{};
-                            uintptr_t itemVt{};
-                            uintptr_t getDurFn{};
-                            if (readProcessMemory(selBase + 8u, sizeof(ctrlAddr), &ctrlAddr)
-                                && isSaneAddr(ctrlAddr)
-                                && readProcessMemory(mc::stripTag(ctrlAddr), sizeof(itemAddr), &itemAddr)
-                                && isSaneAddr(itemAddr)
-                                && readProcessMemory(mc::stripTag(itemAddr), sizeof(itemVt), &itemVt)
-                                && isValidVtable(itemVt, a)
-                                && readProcessMemory(
-                                    mc::stripTag(itemVt) + static_cast<size_t>(a.itemGetMaxUseDurationSlotOff),
-                                    sizeof(getDurFn),
-                                    &getDurFn
-                                )
-                                && isCodePtrInImage(getDurFn, a)) {
-                                maxDur = reinterpret_cast<ItemGetMaxDur>(mc::stripTag(getDurFn))(
-                                    reinterpret_cast<void const*>(mc::stripTag(itemAddr)), selected
-                                );
-                            }
-                        }
-                        if (maxDur > 0) {
-                            if (a.playerStartUsingItemHasSource) {
-                                reinterpret_cast<StartUsing4>(mc::stripTag(a.playerStartUsingItemVa))(
-                                    actor, selected, maxDur, uint8_t{0}
-                                );
-                            } else {
-                                reinterpret_cast<StartUsing3>(mc::stripTag(a.playerStartUsingItemVa))(
-                                    actor, selected, maxDur
-                                );
-                            }
+                }
+                void const* targetItem = selected;
+                int maxDur = readMaxUseDur(selected);
+                if (blockingFlag || maxDur <= 0) {
+                    if (void const* const offhand = mc::readActorOffhandSlotItem(actor, a)) {
+                        int const offMaxDur = readMaxUseDur(offhand);
+                        if (offMaxDur > 0) {
+                            targetItem = offhand;
+                            maxDur = offMaxDur;
                         }
                     }
                 }
-            } else if (!usingFlag && isUsing) {
+                if (isSanePtr(targetItem) && maxDur > 0) {
+                    if (a.playerStartUsingItemHasSource) {
+                        reinterpret_cast<StartUsing4>(mc::stripTag(a.playerStartUsingItemVa))(
+                            actor, targetItem, maxDur, uint8_t{0}
+                        );
+                    } else {
+                        reinterpret_cast<StartUsing3>(mc::stripTag(a.playerStartUsingItemVa))(
+                            actor, targetItem, maxDur
+                        );
+                    }
+                }
+            } else if (allowSync && !wantUsing && isUsing) {
                 reinterpret_cast<StopUsing>(mc::stripTag(a.playerStopUsingItemVa))(actor);
             }
         }
@@ -1532,6 +1569,7 @@ bool AndroidWorldActorDriver::syncAnimations(Runtime& rt, WorldGuard g, std::opt
                 for (auto const& entry : self.mTracks) previousStore->removeWalkAnimation(entry.first);
             }
             self.mTracks.clear();
+            self.mLastHoldUseSync.clear();
             self.mUseGuard = g;
             self.mUseStore = store;
             self.mUseTick = -1;

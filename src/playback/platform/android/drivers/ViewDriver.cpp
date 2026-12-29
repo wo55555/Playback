@@ -106,7 +106,8 @@ void* localPlayer(Context& c, Anchors const& a) {
     return matches(player, a.vtableLocalPlayer) ? player : nullptr;
 }
 
-bool playerSleeping(void* player) {
+bool playerSleeping(void* player, Anchors const& a) {
+    if (!isSanePtr(player)) return false;
     // As in actorOnGround, stop after sparse membership: empty tags have no dense payload.
     constexpr auto id = fnv1a32("PlayerIsSleepingFlagComponent");
     bool entityIdRead = false, matched = false, slotRead = false;
@@ -128,7 +129,14 @@ bool playerSleeping(void* player) {
     auto const result = platform::android::probeEntityComponentBytes(
         reader, mc::stripTag(reinterpret_cast<uintptr_t>(player)), id, 1, 0, &unused, 1
     );
-    return slotRead && result.stage == platform::android::ProbeStage::denseNull;
+    if (slotRead && result.stage == platform::android::ProbeStage::denseNull) return true;
+    if (!isCodePtrInImage(a.entityGetStatusFlagVa, a)) return false;
+    void* const ctx = static_cast<std::byte*>(player) + sizeof(void*);
+    if (!isSanePtr(ctx)) return false;
+    using GetFlag = bool (*)(void const*, int);
+    return reinterpret_cast<GetFlag>(mc::stripTag(a.entityGetStatusFlagVa))(
+        ctx, static_cast<int>(core::protocol::kActorFlagSleeping)
+    );
 }
 
 void* subjectPlayer(void* level, ObserverState const& o, Anchors const& a) {
@@ -1749,6 +1757,8 @@ OverlayFollowState publishOverlayFollow(Context& c, void* subject, bool sleeping
         state.viewWeight = fade.viewWeight;
         state.sleepTicks = fade.sleepTicks;
     }
+    // Match Windows ReplayEntityInterpolator::isReplaySubjectThirdPerson: sleeping view overrides 3P.
+    if (state.viewWeight > 0.0f) state.thirdPersonFollow = false;
     presentationHooks.overlayFollow.store(state, std::memory_order_release);
     return state;
 }
@@ -2019,26 +2029,30 @@ struct ScopedHandPass {
     void borrowUse(void* subject, uint64_t knownSubjectId, bool localMutated) {
         if (mc::stripTag(subject) == mc::stripTag(local.player)) return;
         auto const src = useComponent(subject, anchors);
-        if (!src.component && !src.missing()) return;
-        // Reuse originalUse when no native setter mutated local.player since capture; otherwise re-acquire.
-        auto dst = localMutated ? useComponent(local.player, anchors) : originalUse;
-        if (!originalUse.sameEntity(dst) || (!originalUse.component && !originalUse.missing())) return;
-        if (src.component && isSaneAddr(src.value.item) && src.value.duration > 0) borrowedUse = src.value;
-        if (borrowedUse.item) {
-            ensureUse(dst);
-            if ((originalUse.component || createdStorage) && originalUse.sameEntity(dst) && dst.component)
-                dst.write(anchors, borrowedUse);
-        } else if (originalUse.component && dst.component) {
-            auto* storage = assureUse(dst, anchors);
-            if (storage && eraseUse(storage, dst, anchors)) {
-                erasedOriginal = true;
-            } else {
-                __android_log_write(ANDROID_LOG_WARN, "Playback", "Hand pass: unverified ItemInUse erase; zeroing fallback");
-                dst.write(anchors, borrowedUse);
+        if (src.component || src.missing()) {
+            // Reuse originalUse when no native setter mutated local.player since capture; otherwise re-acquire.
+            auto dst = localMutated ? useComponent(local.player, anchors) : originalUse;
+            if (originalUse.sameEntity(dst) && (originalUse.component || originalUse.missing())) {
+                if (src.component && isSaneAddr(src.value.item) && src.value.duration > 0) borrowedUse = src.value;
+                if (borrowedUse.item) {
+                    ensureUse(dst);
+                    if ((originalUse.component || createdStorage) && originalUse.sameEntity(dst) && dst.component)
+                        dst.write(anchors, borrowedUse);
+                } else if (originalUse.component && dst.component) {
+                    auto* storage = assureUse(dst, anchors);
+                    if (storage && eraseUse(storage, dst, anchors)) {
+                        erasedOriginal = true;
+                    } else {
+                        __android_log_write(
+                            ANDROID_LOG_WARN, "Playback", "Hand pass: unverified ItemInUse erase; zeroing fallback"
+                        );
+                        dst.write(anchors, borrowedUse);
+                    }
+                }
             }
         }
-        if (borrowedUse.item != 0 && borrowedUse.duration > 0
-            && anchors.playerItemInUseOff >= 0 && (anchors.playerItemInUseOff % alignof(uintptr_t)) == 0
+        // Match Windows unconditional mItemInUse swap: do not gate on ItemInUseComponent duration.
+        if (anchors.playerItemInUseOff >= 0 && (anchors.playerItemInUseOff % alignof(uintptr_t)) == 0
             && anchors.vtableItemStack != 0
             && matches(local.player, anchors.vtableLocalPlayer)
             && (matches(subject, anchors.vtableRemotePlayer) || matches(subject, anchors.vtablePlayer))) {
@@ -2053,10 +2067,14 @@ struct ScopedHandPass {
                 std::memcpy(&localVptr, savedLocalUse.data(), sizeof(localVptr));
                 std::memcpy(&subjectVptr, savedSubjectUse.data(), sizeof(subjectVptr));
                 if (mc::stripTag(localVptr) == expectedVptr && mc::stripTag(subjectVptr) == expectedVptr) {
-                    swappedUseSubject = subject;
-                    swappedUseRuntimeId = knownSubjectId ? knownSubjectId : actorRuntimeId(subject);
-                    std::memcpy(localUse, savedSubjectUse.data(), savedSubjectUse.size());
-                    std::memcpy(subjectUse, savedLocalUse.data(), savedLocalUse.size());
+                    bool const bothNull = tryIsStackNull(localUse, anchors) == true
+                        && tryIsStackNull(subjectUse, anchors) == true;
+                    if (!bothNull) {
+                        swappedUseSubject = subject;
+                        swappedUseRuntimeId = knownSubjectId ? knownSubjectId : actorRuntimeId(subject);
+                        std::memcpy(localUse, savedSubjectUse.data(), savedSubjectUse.size());
+                        std::memcpy(subjectUse, savedLocalUse.data(), savedLocalUse.size());
+                    }
                 }
             }
         }
@@ -2636,9 +2654,21 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
     );
     void const* const activeHand = carried ? carried : local.get(local.container, local.selected);
     bool const bareHand = tryIsStackNull(activeHand, a).value_or(true);
+    bool subjectUsingItem = pass->borrowedUse.item != 0 && pass->borrowedUse.duration > 0;
+    bool subjectBlocking = false;
+    bool subjectTransitionBlocking = false;
+    if (isCodePtrInImage(a.entityGetStatusFlagVa, a)) {
+        auto const getFlag = reinterpret_cast<bool (*)(void const*, int)>(mc::stripTag(a.entityGetStatusFlagVa));
+        void const* const subjectFlagCtx = static_cast<std::byte const*>(subject) + sizeof(void*);
+        subjectUsingItem = subjectUsingItem
+            || getFlag(subjectFlagCtx, static_cast<int>(core::protocol::kActorFlagUsingItem));
+        subjectBlocking = getFlag(subjectFlagCtx, static_cast<int>(core::protocol::kActorFlagBlocking));
+        subjectTransitionBlocking =
+            getFlag(subjectFlagCtx, static_cast<int>(core::protocol::kActorFlagTransitionBlocking));
+    }
     static thread_local core::replay::HandSimUnpauseGate handSimUnpauseGate{};
     bool needSimUnpause = false;
-    if (bareHand) {
+    if (bareHand || subjectUsingItem || subjectBlocking || subjectTransitionBlocking) {
         bool simPaused = false, levelPaused = false, seekPending = false;
         {
             std::lock_guard lock(c.mutex);
@@ -2652,15 +2682,17 @@ void* renderHandsDetour(void* screen, void* context, void* arg2) {
             seekPending = seekPending || c.seekPending.value_or(false);
         }
         core::replay::HandSimUnpauseKey key{
-            .session     = c.presentationGuard->sessionId,
-            .resetToken  = handSimUnpauseResetToken.load(std::memory_order_acquire),
-            .player      = mc::stripTag(player),
-            .subject     = mc::stripTag(subject),
-            .bareHand    = true,
-            .usingItem   = pass->borrowedUse.item != 0 && pass->borrowedUse.duration > 0,
-            .paused      = simPaused,
-            .levelPaused = levelPaused,
-            .seekPending = seekPending,
+            .session            = c.presentationGuard->sessionId,
+            .resetToken         = handSimUnpauseResetToken.load(std::memory_order_acquire),
+            .player             = mc::stripTag(player),
+            .subject            = mc::stripTag(subject),
+            .bareHand           = bareHand,
+            .usingItem          = subjectUsingItem,
+            .blocking           = subjectBlocking,
+            .transitionBlocking = subjectTransitionBlocking,
+            .paused             = simPaused,
+            .levelPaused        = levelPaused,
+            .seekPending        = seekPending,
         };
         key.skin = pass->appliedSkinPtr;
         if (a.mobSwingingOff >= 0 && a.mobSwingTimeOff >= 0 && a.mobAttackAnimOff >= 0 && a.mobOAttackAnimOff >= 0) {
@@ -3531,6 +3563,28 @@ void restorePresentationImpl(
 }
 } // namespace
 
+namespace world::internal {
+void publishOverlayFollowForRender(Runtime& rt, void* ci) {
+    if (!presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
+        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(ci)) {
+        return;
+    }
+    auto& c = activeContext();
+    if (!c.presentationGuard || *c.presentationGuard != currentGuard(c) || ci != c.clientInstance.load()) return;
+    auto const& a = rt.anchors();
+    auto const& o = c.presentation.observer;
+    if (!o.followActive) {
+        publishOverlayFollow(c, nullptr, false);
+        return;
+    }
+    void* const level = presentationLevel(c, *c.presentationGuard, a);
+    if (!level) return;
+    void* const subject  = subjectPlayer(level, o, a);
+    bool const  sleeping = subject && subjectSleeping(subject, a);
+    publishOverlayFollow(c, subject, sleeping);
+}
+} // namespace world::internal
+
 void cancelObserverTeleport(Context& c) {
     std::shared_ptr<std::atomic_bool> cancel;
     std::function<void(Status)>       done;
@@ -3907,7 +3961,7 @@ Result<RenderedCamera> AndroidViewDriver::readRenderedCamera(WorldGuard g) {
             player && camera && camera != checkedPointer(reinterpret_cast<uintptr_t>(player)),
             frame
         };
-        bool const sleeping = player && !result.foreignCamera && playerSleeping(player);
+        bool const sleeping = player && !result.foreignCamera && playerSleeping(player, a);
         if (core::replay::shouldCaptureReplaySleepingView(sleeping, result.foreignCamera))
             result.sleepingView = result.pose;
         if (frame != overlay.frameCount()) return failure(ErrorCode::Busy, "readRenderedCamera", "Frame changed");

@@ -16,6 +16,8 @@ struct HandSimUnpauseKey {
     float          attack{};
     bool           bareHand{};
     bool           usingItem{};
+    bool           blocking{};
+    bool           transitionBlocking{};
     bool           paused{};
     bool           levelPaused{};
     bool           seekPending{};
@@ -23,12 +25,12 @@ struct HandSimUnpauseKey {
     [[nodiscard]] bool operator==(HandSimUnpauseKey const&) const noexcept = default;
 };
 
-// Detects when a bare-handed first-person pass needs a scoped Level::isSimPaused() clear so
-// newly rebound skins and mid-swing poses evaluate instead of freezing while paused.
+// Detects when a first-person pass needs a scoped Level::isSimPaused() clear so newly rebound
+// skins, mid-swing poses, and active item-use/shield-block states evaluate while paused.
 class HandSimUnpauseGate {
 public:
     [[nodiscard]] bool shouldUnpause(HandSimUnpauseKey const& key) noexcept {
-        if (!key.bareHand) {
+        if (!key.bareHand && !key.usingItem && !key.blocking && !key.transitionBlocking) {
             mLast = {};
             return false;
         }
