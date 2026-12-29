@@ -1116,8 +1116,23 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
 
 
     } else if (phase() == Phase::CleaningUp) {
+        auto removeDirFallback = [&] {
+            // Only a canonical generated directory is eligible for raw filesystem removal.
+            if (mWorldsRoot.empty() || !isReplayWorldId(mDeleteId)) return;
+            auto const      target = mWorldsRoot / util::utf8ToPath(mDeleteId);
+            std::error_code ec;
+            std::filesystem::remove_all(target, ec);
+            std::error_code existsEc;
+            if (ec || std::filesystem::exists(target, existsEc) || existsEc) requestOrphanSweep();
+        };
+        bool deleteUnavailable = false;
         if (canDelete(session) && !mDeleteDispatched && !mDeleteId.empty()) {
-            mDeleteDispatched = game::isOk(mHost.worldSession().deleteReplayWorld(mDeleteId));
+            auto const status = mHost.worldSession().deleteReplayWorld(mDeleteId);
+            if (game::isOk(status)) {
+                mDeleteDispatched = true;
+            } else if (auto const* err = game::errorOf(status); err && err->code == game::ErrorCode::Unavailable) {
+                deleteUnavailable = true;
+            }
         }
         bool deletedOnDisk = false;
         if (canDelete(session) && mDeleteDispatched && !mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
@@ -1130,17 +1145,22 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         mSettled = canDelete(session) && (mDeleteDispatched || mDeleteId.empty()) ? mSettled + dt : 0.0f;
         if (deletedOnDisk) {
             finishCleanup(false, outcome);
+        } else if (deleteUnavailable) {
+            removeDirFallback();
+            finishCleanup(false, outcome);
         } else if (mSettled >= kDeleteGraceSec) {
-            // Only a canonical generated directory is eligible for the delayed filesystem fallback.
             if (!mWorldsRoot.empty() && isReplayWorldId(mDeleteId)) {
-                auto const      target = mWorldsRoot / util::utf8ToPath(mDeleteId);
-                std::error_code ec;
-                std::filesystem::remove_all(target, ec);
-                std::error_code existsEc;
-                if (ec || std::filesystem::exists(target, existsEc) || existsEc) requestOrphanSweep();
+                std::error_code rootEc;
+                if (std::filesystem::exists(mWorldsRoot, rootEc) && !rootEc) {
+                    std::error_code existsEc;
+                    if (std::filesystem::exists(mWorldsRoot / util::utf8ToPath(mDeleteId), existsEc) || existsEc) {
+                        requestOrphanSweep();
+                    }
+                }
             }
             finishCleanup(false, outcome);
         } else if (mElapsed >= kDeleteTimeoutSec) {
+            if (canDelete(session)) removeDirFallback();
             finishCleanup(true, outcome);
         }
     }

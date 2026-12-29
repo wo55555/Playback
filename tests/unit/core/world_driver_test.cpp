@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "fakes/FakeGame.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -2623,6 +2624,85 @@ TEST_F(WorldDriverTest, RequestStopClearsSessionFailureAfterCleanup) {
     EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
     EXPECT_FALSE(driver.telemetry().sessionFailed);
     EXPECT_FALSE(driver.worldState().failed);
+}
+
+TEST_F(WorldDriverTest, CleanupWaitsWhileDeleteIsBusyAndCompletesOnOk) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const levelId  = game::client::sessionState(ctx).levelId;
+    auto const worldDir = dir.path() / levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    driver.leaveReplayWorld();
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+    driver.sync().tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+
+    // Must not bypass LevelListCache with raw remove_all after 1.0s while Busy.
+    for (int i = 0; i < 4; ++i) {
+        fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(std::filesystem::exists(worldDir));
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+
+    // Must not finish cleanup early on disk removal alone while cache eviction is still Busy.
+    std::filesystem::remove_all(worldDir);
+    ASSERT_FALSE(std::filesystem::exists(worldDir));
+    for (int i = 0; i < 4; ++i) {
+        fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+
+    auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{levelId});
+}
+
+TEST_F(WorldDriverTest, CleanupFallsBackToRemoveAllWhenDeleteIsUnavailable) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const levelId  = game::client::sessionState(ctx).levelId;
+    auto const worldDir = dir.path() / levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    driver.leaveReplayWorld();
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Unavailable, "no llc hooks");
+    driver.sync().tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Unavailable, "no llc hooks");
+    auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(std::filesystem::exists(worldDir));
+    EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
 }
 
 } // namespace

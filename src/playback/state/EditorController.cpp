@@ -812,7 +812,7 @@ void EditorController::tick(bool hudVisible) {
         mPreExportTick.reset();
         auto const clientState = session.host().clientSession().sessionState();
         if (mPendingReopenBrowser && !session.isReplayWorldTransitioning() && !clientState.inWorld
-            && clientState.leaveDone && !clientState.loadingScreenVisible && clientState.screenName == "start_screen") {
+            && clientState.leaveDone && !clientState.loadingScreenVisible && clientState.onStartMenu) {
             mPendingReopenBrowser = false;
             mBrowserVisible       = true;
             mBrowserError.clear();

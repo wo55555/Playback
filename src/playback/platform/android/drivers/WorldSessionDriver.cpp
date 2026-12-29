@@ -513,8 +513,11 @@ Status AndroidWorldSessionDriver::deleteReplayWorld(std::string_view id) {
             }
             (*states)[levelId] = DeleteProgress::Pending;
         }
-        auto root = rt.worldsRootPath();
-        if (root.empty()) {
+        auto root        = rt.worldsRootPath();
+        auto const& a    = rt.anchors();
+        bool const hasLlcHooks =
+            a.llcDeleteLevelSlot >= 0 || a.llcRefreshLevelSlot >= 0 || a.llcHasLevelWithIdSlot >= 0;
+        if (root.empty() || !hasLlcHooks) {
             std::lock_guard lock(progress->mutex);
             states->erase(levelId);
             return unavailable("deleteReplayWorld");
