@@ -241,9 +241,14 @@ bool observerAlreadyParked(void* ci, AndroidGameAnchors const& a, Vec3Data eye, 
         && (!fields.movement.address || !fields.movement.saved().isActive);
 }
 
-void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
+void stopObserverInterpolation(
+    void* player, AndroidGameAnchors const& a, bool interpolatorKnown = false, void* knownInterpolator = nullptr
+) noexcept {
+    void* interpolator = knownInterpolator;
     uint8_t bytes[sizeof(MovementInterpolatorData)]{};
-    auto* interpolator = observerComponent(player, kMovementInterpolatorComponentId, bytes);
+    if (!interpolatorKnown) {
+        interpolator = observerComponent(player, kMovementInterpolatorComponentId, bytes);
+    }
     if (!interpolator) return;
     if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
         reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
@@ -349,6 +354,7 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
         distSq         = dx * dx + dy * dy + dz * dz;
     }
     bool shouldSkipTeleport = false;
+    bool mutated            = false;
     if (hasActualPos && hasFeet && distSq < 1e-4f) {
         auto const riding  = observerRidingState(player);
         shouldSkipTeleport = riding.has_value() && !*riding;
@@ -357,15 +363,18 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
         if (!shouldSkipTeleport) {
             using TeleportFn = void (*)(void*, Vec3Data const*, bool, int32_t, int32_t, bool);
             reinterpret_cast<TeleportFn>(teleport)(player, &feet, true, 0, 1, false);
+            mutated = true;
         }
     } else if (isCodePtrInImage(a.actorSetPosVa, a)) {
         using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
         reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &eye, true);
+        mutated = true;
     } else if (isCodePtrInImage(a.actorSetPosImplVa, a)) {
         void* const ctx = static_cast<uint8_t*>(player) + sizeof(void*);
         if (isSanePtr(ctx)) {
             using ActorSetPosFn = void (*)(void*, Vec3Data const*, bool);
             reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosImplVa))(ctx, &eye, true);
+            mutated = true;
         }
     }
     if (isCodePtrInImage(a.lpApplyTurnDeltaVa, a)) {
@@ -383,6 +392,7 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
                 if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
                     Vec2Data const delta{-dPitch, dYaw};
                     reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(a.lpApplyTurnDeltaVa))(player, &delta);
+                    mutated = true;
                 }
             }
         }
@@ -390,16 +400,18 @@ bool parkObserverPose(void* ci, AndroidGameAnchors const& a, Vec3Data eye, float
     if (isCodePtrInImage(a.actorSetRotVa, a)) {
         Vec2Data const rot{pitch, yaw};
         reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
+        mutated = true;
     } else if (isSanePtr(components->rotation)) {
         writeField<ActorRotationData>(components->rotation, 0, {pitch, yaw, curRot.prevPitch, curRot.prevYaw});
     }
-    auto const current = observerComponents(ci, a);
+    auto const current = mutated ? observerComponents(ci, a) : components;
     if (!current || current->player != player) return false;
     ObserverPoseFields fields;
     fields.capture(*current);
     writeObserverPose(fields, eye, pitch, yaw);
-    stopObserverInterpolation(current->player, a);
+    stopObserverInterpolation(current->player, a, true, fields.movement.address);
     AndroidGameRuntime::commitObserverPark();
+    AndroidGameRuntime::instance().resetTurnTrackingState();
     return true;
 }
 } // namespace detail
@@ -555,8 +567,11 @@ void AndroidGameRuntime::clearCameraOverride(game::Context* context, game::Clear
     }
     Vec3Data const eye{ov.x, ov.y, ov.z};
     if (!scoped && observerAlreadyParked(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) return;
-    if (parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) markLivePosePendingNativeRefresh();
-    if (!resetMovementCorrection()) resetTurnTrackingState();
+    if (parkObserverPose(ci, mDetourAnchors, eye, ov.pitch, ov.yaw)) {
+        markLivePosePendingNativeRefresh();
+    } else if (!resetMovementCorrection()) {
+        resetTurnTrackingState();
+    }
 }
 
 bool AndroidGameRuntime::setCameraRenderEnabled(bool enable) {

@@ -804,6 +804,10 @@ bool installDetour(
 
 } // namespace playback::platform::android::detail
 
+namespace playback::platform::android::detail {
+bool ensureHandRenderHook(AndroidGameAnchors const& a);
+} // namespace playback::platform::android::detail
+
 namespace playback::platform::android {
 
 using namespace detail;
@@ -2226,6 +2230,7 @@ bool AndroidGameRuntime::initialize() {
 #endif
 
     bool const updateHookedResult = mUpdateHooked.load(std::memory_order_acquire);
+    auto const detourAnchors      = mDetourAnchors;
     // Outstanding proxy packets acquire this flag without taking mLifecycleMutex.
     // Publish anchors and hook state together, before the preview and HUD helpers check it.
     mStopping.store(false, std::memory_order_release);
@@ -2234,6 +2239,10 @@ bool AndroidGameRuntime::initialize() {
     if (updateHookedResult && hasScreenPreviewHooks()) {
         std::lock_guard keepOpenLock(mContainerKeepOpenMutex);
         installContainerKeepOpenLocked();
+    }
+    if (updateHookedResult && observerBindingsReady(detourAnchors)) {
+        // Pre-install the dormant hand render detour off the first 1P presentation frame.
+        (void)detail::ensureHandRenderHook(detourAnchors);
     }
     if (mHudVisibilityEnabled.load(std::memory_order_acquire)) {
         setHudVisibilityEnabled(true);

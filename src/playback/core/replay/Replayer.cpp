@@ -1678,11 +1678,12 @@ void Replayer::presentPausedPreview(keyframe::CameraRenderState const& p, float 
 
 bool Replayer::setPaused(bool paused) {
     std::optional<keyframe::CameraRenderState> displayed;
-    float               frozenPartial = 0.0f;
+    float               frozenPartial    = 0.0f;
     std::optional<bool> pauseNotify;
     bool                isPacketReplay   = false;
     bool                fullscreenNative = false;
     bool                changed          = false;
+    bool                evaluateOnResume = false;
     {
         std::lock_guard lock(mMutex);
         if (mExport.phase() == ReplayExportTimelinePhase::Inactive) {
@@ -1703,6 +1704,12 @@ bool Replayer::setPaused(bool paused) {
             } else {
                 mPendingObserverPark.reset();
                 mClientTickClock.resume(now);
+                evaluateOnResume = mActive.load(std::memory_order_acquire)
+                                && mExport.phase() == ReplayExportTimelinePhase::Inactive
+                                && mActiveSeekTarget < 0 && !mPendingSeekTick
+                                && !mSeekPending.load(std::memory_order_relaxed)
+                                && mCamera.wantsPreviewTimelineSample()
+                                && keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview);
             }
         }
         isPacketReplay   = mPublishedSnapshot->isOpen;
@@ -1713,6 +1720,24 @@ bool Replayer::setPaused(bool paused) {
         mDriver.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);
     }
     if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
+    if (evaluateOnResume) {
+        // Same lock order as onTick/onClientUpdate: acquire archive owner before mMutex.
+        std::lock_guard owner(mArchiveOwnerMutex);
+        bool            shouldEvaluate = false;
+        if (!mShuttingDown && mActive.load(std::memory_order_acquire)) {
+            std::lock_guard lock(mMutex);
+            shouldEvaluate = !mClock.isPaused() && mExport.phase() == ReplayExportTimelinePhase::Inactive
+                          && mActiveSeekTarget < 0 && !mPendingSeekTick
+                          && !mSeekPending.load(std::memory_order_relaxed)
+                          && mCamera.wantsPreviewTimelineSample();
+        }
+        if (shouldEvaluate) {
+            auto const world = mDriver.worldState();
+            if (world.ready && !world.dimensionTransitionPending) {
+                evaluateCameraPresentationOwned();
+            }
+        }
+    }
     return true;
 }
 

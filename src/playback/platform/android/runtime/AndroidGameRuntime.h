@@ -319,6 +319,7 @@ public:
     static void commitObserverPark() noexcept {
         if (gActiveRenderPoseScope) gActiveRenderPoseScope->abandonRestore();
     }
+    void resetTurnTrackingState() noexcept;
     [[nodiscard]] uint64_t              worldSessionId() const noexcept;
     [[nodiscard]] uint64_t              connectionId() const noexcept { return mConnectionId.load(std::memory_order_acquire); }
     [[nodiscard]] uint64_t              ensureConnectionId() noexcept;
@@ -862,7 +863,6 @@ private:
     bool executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
     void refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
-    void resetTurnTrackingState() noexcept;
     void const*        getOrCreateProxyDispatcher(void const* origHandler);
     uintptr_t          getOrCreateProxyPacketVtable(uintptr_t origVtable);
     void               clearCapturedNetworkState();

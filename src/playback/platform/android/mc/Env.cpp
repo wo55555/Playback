@@ -540,7 +540,9 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
                 writeField<uint8_t>(ctrl, a.hscIsSpectatorOff, wantSpectator);
             }
             if (targetChanged) {
-                dirty |= 0x1u;
+                // ui::DirtyFlag::UpdateBinds (0x1) | ui::DirtyFlag::GlobalLayout (0x4):
+                // lay out hotbar slots together on mode transitions without steady-state churn.
+                dirty |= 0x1u | 0x4u;
             }
             sLastHudDrive = {ctrl, level, screenModel, worldSession, launchGen, epoch, wantCreative, wantSpectator, true};
         }
