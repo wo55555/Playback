@@ -62,9 +62,9 @@ private:
 class AddTimeOfDayKeyframe final : public model::IEditCommand {
 public:
     AddTimeOfDayKeyframe(
-        int                            tick,
-        int                            timeOfDay         = 6000,
-        model::CameraInterpolationType interpolationType = model::CameraInterpolationType::Linear
+        int                                           tick,
+        int                                           timeOfDay         = 6000,
+        std::optional<model::CameraInterpolationType> interpolationType = std::nullopt
     );
     void                      execute(model::EditorStateExt& state) override;
     void                      undo(model::EditorStateExt& state) override;
@@ -72,9 +72,9 @@ public:
     [[nodiscard]] std::string label() const override;
 
 private:
-    int                                  mTick;
-    int                                  mTimeOfDay;
-    model::CameraInterpolationType       mInterpolationType;
+    int                                           mTick;
+    int                                           mTimeOfDay;
+    std::optional<model::CameraInterpolationType> mInterpolationType;
     bool                                 mReplaced{false};
     std::optional<model::EditorStateExt> mBefore;
 };

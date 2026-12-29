@@ -154,9 +154,9 @@ public:
     static std::unique_ptr<model::IEditCommand> createSetTimeOfDayTrackEnabled(bool enabled);
     static std::unique_ptr<model::IEditCommand> createSetTimeOfDayTrackLocked(bool locked);
     static std::unique_ptr<model::IEditCommand> createAddTimeOfDayKeyframe(
-        int                            tick,
-        int                            timeOfDay         = 6000,
-        model::CameraInterpolationType interpolationType = model::CameraInterpolationType::Linear
+        int                                           tick,
+        int                                           timeOfDay         = 6000,
+        std::optional<model::CameraInterpolationType> interpolationType = std::nullopt
     );
     static std::unique_ptr<model::IEditCommand> createRemoveTimeOfDayKeyframe(int tick);
     static std::unique_ptr<model::IEditCommand> createRemoveTimeOfDayKeyframes(std::vector<int> ticks);

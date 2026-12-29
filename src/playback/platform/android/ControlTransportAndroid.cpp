@@ -25,11 +25,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -863,6 +865,13 @@ void removeControlEndpointFile(std::filesystem::path const& path) noexcept {
 int currentProcessId() noexcept { return static_cast<int>(::getpid()); }
 
 std::string currentPlatformName() noexcept { return "android"; }
+
+std::optional<std::string> getEnvVar(char const* name) {
+    if (char const* raw = std::getenv(name); raw != nullptr) {
+        return std::string(raw);
+    }
+    return std::nullopt;
+}
 
 std::unique_ptr<IControlHttpServer> startLoopbackHttpServer(
     int          preferredPort,

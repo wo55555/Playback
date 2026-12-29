@@ -2835,10 +2835,13 @@ HttpResponse ControlHttpRouter::handle(HttpRequest const& req) {
                     "Provide integer 'ticks' in [0, 240000]."
                 );
             }
-            st::editing::model::CameraInterpolationType interp = st::editing::model::CameraInterpolationType::Linear;
+            std::optional<st::editing::model::CameraInterpolationType> interp;
+            st::editing::model::CameraInterpolationType                parsed =
+                st::editing::model::CameraInterpolationType::Linear;
             std::string interpStr;
-            if (!getOptionalString(*params, "interpolation", interpStr, err)
-                || (!interpStr.empty() && !parseInterpolationType(interpStr, interp))) {
+            bool const  okInterp = getOptionalString(*params, "interpolation", interpStr, err)
+                                && (interpStr.empty() || parseInterpolationType(interpStr, parsed));
+            if (!okInterp) {
                 recordAud(method, "edit", requestId, false, st::kInvalidParams);
                 return makeControlErrorResponse(
                     rpcId,
@@ -2849,9 +2852,10 @@ HttpResponse ControlHttpRouter::handle(HttpRequest const& req) {
                     "Provide a valid interpolation type."
                 );
             }
+            if (!interpStr.empty()) interp = parsed;
             action.type          = st::EditorActionType::AddTimeOfDayKeyframe;
             action.secondaryTick = *todTicks;
-            action.kind          = static_cast<int>(interp);
+            action.interpolation = interp;
             return dispatchEnvelope(std::move(action), "edit", method);
         }
         if (track == "weather") {

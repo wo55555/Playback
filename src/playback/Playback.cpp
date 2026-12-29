@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
+#include <optional>
 #include <ratio>
 #include <string_view>
 
@@ -546,15 +546,15 @@ game::Status Playback::advanceShutdown() {
 
 Playback::ControlEnvOverrides Playback::readAgentControlEnvOverrides() noexcept {
     ControlEnvOverrides overrides{};
-    if (char const* val = std::getenv("PLAYBACK_AGENT_CONTROL"); val && std::string_view{val} == "1") {
+    if (auto const val = control::getEnvVar("PLAYBACK_AGENT_CONTROL"); val && *val == "1") {
         overrides.enabled = true;
     }
-    if (char const* val = std::getenv("PLAYBACK_AGENT_DEBUG"); val && std::string_view{val} == "1") {
+    if (auto const val = control::getEnvVar("PLAYBACK_AGENT_DEBUG"); val && *val == "1") {
         overrides.debugEnabled = true;
     }
-    if (char const* val = std::getenv("PLAYBACK_AGENT_PORT")) {
+    if (auto const val = control::getEnvVar("PLAYBACK_AGENT_PORT")) {
         int port = 0;
-        if (parseControlPort(val, port)) overrides.port = port;
+        if (parseControlPort(*val, port)) overrides.port = port;
     }
     return overrides;
 }

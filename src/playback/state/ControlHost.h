@@ -57,6 +57,7 @@ public:
 
     void publishSnapshot(std::shared_ptr<playback::state::ControlSnapshot const> snapshot);
     void setUiTreeReader(ReadUiTreeFn reader);
+    void setMcpScriptPath(std::filesystem::path path);
 
     [[nodiscard]] Status      status() const;
     [[nodiscard]] std::string buildAiInstructions() const;
@@ -86,6 +87,7 @@ private:
     std::string              mToken;
     std::vector<std::string> mScopes;
     std::string              mLastError;
+    std::filesystem::path    mMcpScriptPath;
 
     // Leaf mutexes safe for concurrent access by game and HTTP worker threads.
     mutable std::mutex                                     mSnapshotMutex;

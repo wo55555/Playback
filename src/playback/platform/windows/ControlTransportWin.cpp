@@ -26,11 +26,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -975,6 +977,20 @@ void removeControlEndpointFile(std::filesystem::path const& path) noexcept {
 int currentProcessId() noexcept { return static_cast<int>(GetCurrentProcessId()); }
 
 std::string currentPlatformName() noexcept { return "windows"; }
+
+std::optional<std::string> getEnvVar(char const* name) {
+    char*       raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) == 0 && raw != nullptr) {
+        std::string value(raw);
+        std::free(raw);
+        return value;
+    }
+    if (raw != nullptr) {
+        std::free(raw);
+    }
+    return std::nullopt;
+}
 
 std::unique_ptr<IControlHttpServer> startLoopbackHttpServer(
     int          preferredPort,

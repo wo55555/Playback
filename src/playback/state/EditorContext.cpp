@@ -280,7 +280,9 @@ std::uint64_t EditorContext::revision() const {
 std::uint64_t EditorContext::frameSeq() const noexcept { return mFrameSeq.load(std::memory_order_acquire); }
 
 void EditorContext::submit(EditorAction action) {
-    submitCommand(CommandEnvelope{.action = std::move(action)});
+    CommandEnvelope env;
+    env.action = std::move(action);
+    submitCommand(std::move(env));
 }
 
 void EditorContext::submitCommand(CommandEnvelope envelope) {

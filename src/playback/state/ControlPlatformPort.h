@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,7 @@ bool writeControlEndpointFile(std::filesystem::path const& path, std::string_vie
 void removeControlEndpointFile(std::filesystem::path const& path) noexcept;
 int  currentProcessId() noexcept;
 std::string currentPlatformName() noexcept;
+[[nodiscard]] std::optional<std::string> getEnvVar(char const* name);
 // Implementations must reply 413 cleanly when Content-Length exceeds maxBodyBytes without buffering the body.
 std::unique_ptr<IControlHttpServer> startLoopbackHttpServer(
     int         preferredPort,

@@ -642,6 +642,30 @@ TEST(TimeOfDayCommandsTest, ExecutesMovesLocksSceneOverridesAndUndoes) {
     EXPECT_EQ(state.weatherOverride, WeatherOverride::Recorded);
 }
 
+TEST(TimeOfDayCommandsTest, ExplicitLinearOverwritesSmoothWhileOmittedPreserves) {
+    EditorStateExt state = makeTestState(200);
+
+    AddTimeOfDayKeyframe addSmooth(40, 1000, CameraInterpolationType::Smooth);
+    addSmooth.execute(state);
+    ASSERT_EQ(state.timeOfDayTrack.keysByTick.at(40).interpolationType, CameraInterpolationType::Smooth);
+
+    AddTimeOfDayKeyframe omittedReplace(40, 2000);
+    omittedReplace.execute(state);
+    EXPECT_TRUE(omittedReplace.didChange());
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).timeOfDay, 2000);
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).interpolationType, CameraInterpolationType::Smooth);
+
+    AddTimeOfDayKeyframe explicitLinear(40, 3000, CameraInterpolationType::Linear);
+    explicitLinear.execute(state);
+    EXPECT_TRUE(explicitLinear.didChange());
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).timeOfDay, 3000);
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).interpolationType, CameraInterpolationType::Linear);
+
+    explicitLinear.undo(state);
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).timeOfDay, 2000);
+    EXPECT_EQ(state.timeOfDayTrack.keysByTick.at(40).interpolationType, CameraInterpolationType::Smooth);
+}
+
 TEST(WeatherCommandsTest, ExecutesBatchEditsMovesLocksAndTrackRemovalWithUndo) {
     EditorStateExt state = makeTestState(200);
 

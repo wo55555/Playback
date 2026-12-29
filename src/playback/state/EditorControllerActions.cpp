@@ -875,11 +875,7 @@ std::optional<ControlError> EditorController::applyEditorAction(EditorAction con
         break;
     case EditorActionType::AddTimeOfDayKeyframe:
         pushCommand(
-            CommandFactory::createAddTimeOfDayKeyframe(
-                action.tick,
-                action.secondaryTick,
-                static_cast<state::editing::model::CameraInterpolationType>(action.kind)
-            ),
+            CommandFactory::createAddTimeOfDayKeyframe(action.tick, action.secondaryTick, action.interpolation),
             mProject
         );
         break;

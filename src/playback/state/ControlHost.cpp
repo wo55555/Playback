@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -508,6 +509,11 @@ void ControlHost::setUiTreeReader(ReadUiTreeFn reader) {
     mUiTreeReader = std::move(reader);
 }
 
+void ControlHost::setMcpScriptPath(std::filesystem::path path) {
+    std::lock_guard statusLock(mStatusMutex);
+    mMcpScriptPath = std::move(path);
+}
+
 ControlHost::Status ControlHost::status() const {
     Status result;
     result.running      = mRunning.load(std::memory_order_acquire);
@@ -550,7 +556,7 @@ std::string ControlHost::buildAiInstructions() const {
     oss << "- Scopes: " << scopesText << "\n";
     oss << "- Auth: read `token` from the endpoint file and send header `Authorization: Bearer <token>`.\n";
     oss << "- Start with `rpc.discover` or `control.snapshot` (POST /rpc, Content-Type: application/json).\n";
-    oss << "- MCP Python note: prefer `py -3` (or `python3` / `D:\\PythonVersions\\Python312\\python.exe`) instead of the Windows Store `python` stub.\n";
+    oss << "- MCP Python note: prefer `py -3` (or `python3`) instead of the Windows Store `python` stub.\n";
     if (st.debugEnabled) {
         oss << "- Debug scope is enabled (`control.ui_tree`, `control.audit`).\n";
     }
@@ -560,8 +566,32 @@ std::string ControlHost::buildAiInstructions() const {
 std::string ControlHost::buildMcpRegistrationCommand() const {
     auto const epPath  = pathToUtf8(mEndpointFilePath);
     auto const escaped = escapeDoubleQuotedArg(epPath);
+
+    std::filesystem::path configuredScript;
+    {
+        std::lock_guard statusLock(mStatusMutex);
+        configuredScript = mMcpScriptPath;
+    }
+
+    std::string scriptArg;
+    if (!configuredScript.empty()) {
+        scriptArg = escapeDoubleQuotedArg(pathToUtf8(configuredScript));
+    } else {
+        std::filesystem::path const relativeScript{"tools/playback_mcp/server.py"};
+        std::error_code             ec;
+        if (std::filesystem::exists(relativeScript, ec) && !ec) {
+            auto const resolved = std::filesystem::absolute(relativeScript, ec);
+            if (!ec && !resolved.empty()) {
+                scriptArg = escapeDoubleQuotedArg(pathToUtf8(resolved));
+            }
+        }
+        if (scriptArg.empty()) {
+            scriptArg = "<path-to-playback>/tools/playback_mcp/server.py";
+        }
+    }
+
     std::ostringstream oss;
-    oss << "claude mcp add playback-control -- py -3 tools/playback_mcp/server.py --endpoint-file " << escaped;
+    oss << "claude mcp add playback-control -- py -3 " << scriptArg << " --endpoint-file " << escaped;
     return oss.str();
 }
 

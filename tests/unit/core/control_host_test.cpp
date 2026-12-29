@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -297,12 +298,66 @@ TEST(ControlHostFailClosedAndLifecycle, EphemeralBindWritesEndpointMasksTokenAnd
 
     auto const instructions = host.buildAiInstructions();
     EXPECT_EQ(instructions.find(token), std::string::npos);
+    EXPECT_EQ(instructions.find("Python312"), std::string::npos);
+    EXPECT_EQ(instructions.find("D:\\PythonVersions"), std::string::npos);
 
     host.stop();
     EXPECT_FALSE(host.isRunning());
     EXPECT_EQ(host.boundPort(), 0);
     EXPECT_FALSE(std::filesystem::exists(epPath));
     EXPECT_TRUE(host.status().maskedToken.empty());
+}
+
+TEST(ControlHostFailClosedAndLifecycle, AiInstructionsAndMcpCommandAvoidHardcodedPaths) {
+    TempDir     dir("ctrl_mcp_cmd");
+    auto const  epPath = std::filesystem::path("control-endpoint.json");
+    ControlHost host(epPath, {}, {});
+
+    auto const instructions = host.buildAiInstructions();
+    EXPECT_EQ(instructions.find("D:\\"), std::string::npos);
+    EXPECT_EQ(instructions.find("Python312"), std::string::npos);
+    EXPECT_NE(instructions.find("py -3"), std::string::npos);
+    EXPECT_NE(instructions.find("python3"), std::string::npos);
+
+    auto const explicitScript = dir.child("custom mcp/server.py");
+    host.setMcpScriptPath(explicitScript);
+    auto const explicitCmd = host.buildMcpRegistrationCommand();
+    auto const explicitU8  = explicitScript.u8string();
+    std::string expectedEscaped = "\"";
+    for (char ch : std::string_view(reinterpret_cast<char const*>(explicitU8.data()), explicitU8.size())) {
+        if (ch == '"' || ch == '\\' || ch == '$' || ch == '`') expectedEscaped.push_back('\\');
+        expectedEscaped.push_back(ch);
+    }
+    expectedEscaped.push_back('"');
+    EXPECT_NE(explicitCmd.find(expectedEscaped), std::string::npos);
+    EXPECT_NE(explicitCmd.find("--endpoint-file \"control-endpoint.json\""), std::string::npos);
+
+    // Clear explicit script path and test fallback behavior from an isolated CWD.
+    host.setMcpScriptPath({});
+    struct ScopedCwd {
+        std::filesystem::path previous;
+        explicit ScopedCwd(std::filesystem::path const& target) {
+            std::error_code ec;
+            previous = std::filesystem::current_path(ec);
+            if (!ec) std::filesystem::current_path(target, ec);
+        }
+        ~ScopedCwd() noexcept {
+            if (!previous.empty()) {
+                std::error_code ec;
+                std::filesystem::current_path(previous, ec);
+            }
+        }
+    };
+    {
+        ScopedCwd  guard(dir.path());
+        auto const fallbackCmd    = host.buildMcpRegistrationCommand();
+        auto const markerPos      = fallbackCmd.find(" --endpoint-file ");
+        ASSERT_NE(markerPos, std::string::npos);
+        auto const scriptSegment = fallbackCmd.substr(0, markerPos);
+        EXPECT_NE(scriptSegment.find("<path-to-playback>/tools/playback_mcp/server.py"), std::string::npos);
+        EXPECT_EQ(scriptSegment.find("D:\\"), std::string::npos);
+        EXPECT_EQ(scriptSegment.find("Python312"), std::string::npos);
+    }
 }
 
 TEST(ControlHostFailClosedAndLifecycle, UnwritableEndpointPathFailsCleanly) {
