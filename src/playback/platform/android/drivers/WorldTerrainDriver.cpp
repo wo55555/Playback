@@ -161,6 +161,11 @@ public:
     Status releaseColumn(ColumnLease const&) override;
     std::optional<bool> hasBlockEntity(WorldGuard, int x, int y, int z) override;
     std::optional<bool> hasPendingChunkLoads(WorldGuard) override;
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override {
+        auto const& rt = runtime();
+        if (!rt.isRenderChunkHooksInstalled()) return std::nullopt;
+        return rt.renderChunkRebuildCount();
+    }
 };
 
 std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int x, int y, int z) try {

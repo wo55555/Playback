@@ -345,7 +345,7 @@ struct RenderChunkInstancedPromoteSigHook
         auto lease = renderChunkEvictionGroup().tryEnter();
         if (!lease) return RenderChunkInstancedPromoteSigHook::origin(instanced);
         bool const promoted = RenderChunkInstancedPromoteSigHook::origin(instanced);
-        gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
+        if (promoted) gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
         if (isReplayWorldEnvActive()) {
             evictStaleInstancedIfSharedEmptyRaw(instanced);
         }

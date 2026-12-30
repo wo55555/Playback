@@ -1416,6 +1416,11 @@ void WorldDriver::mergeCompatibilityStats(format::ReplayCompatibilityReport& rep
 // Not noexcept because isReplaySettled() is not noexcept.
 WorldDriverTelemetry WorldDriver::telemetry() const {
     auto const session = mHost.clientSession().sessionState();
+    std::optional<bool> terrainLoadsPending;
+    if (hasJoinedReplayWorld()) {
+        auto const guard = activeGuard();
+        if (guard != game::WorldGuard{}) terrainLoadsPending = mHost.terrain().hasPendingChunkLoads(guard);
+    }
     return WorldDriverTelemetry{
         .currentTick                 = mCurrentTick,
         .totalTicks                  = mTotalTicks,
@@ -1441,6 +1446,8 @@ WorldDriverTelemetry WorldDriver::telemetry() const {
         .pendingChunkPackets         = mChunks.pendingPacketCount(),
         .pendingChunkColumns         = mChunks.pendingColumnCount(),
         .dirtyChunkColumns           = mChunks.dirtyColumnCount(),
+        .terrainLoadsPending         = terrainLoadsPending,
+        .terrainRenderProgress       = mHost.terrain().terrainRenderProgress(),
         .topScreen                   = session.screenName,
         .screenOpen                  = session.screenOpen,
         .scheduledPopCount           = session.scheduledPopCount,

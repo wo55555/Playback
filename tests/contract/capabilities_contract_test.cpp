@@ -234,6 +234,7 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
         return record().hasBlockEntity(guard, x, y, z);
     }
     std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
     Result<WorldSample> sampleWorld(WorldGuard guard) override { return record().sampleWorld(guard); }
     Result<BlockPickResult> pickBlock(WorldGuard guard, Vec3 start, Vec3 end) override {
         return record().pickBlock(guard, start, end);

@@ -2263,6 +2263,7 @@ struct ScreenPreviewOrderHost final : game::IPlatformHost,
     std::optional<bool> hasPendingChunkLoads(game::WorldGuard g) override {
         return pendingChunkLoads ? pendingChunkLoads : base.terrain().hasPendingChunkLoads(g);
     }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
     std::optional<bool> hasBlockEntity(game::WorldGuard g, int x, int y, int z) override {
         return base.terrain().hasBlockEntity(g, x, y, z);
     }

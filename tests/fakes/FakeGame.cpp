@@ -807,6 +807,7 @@ public:
     }
 
     std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
 
     Result<WorldSample> sampleWorld(WorldGuard g) override {
         Lock lock(c.mutex);

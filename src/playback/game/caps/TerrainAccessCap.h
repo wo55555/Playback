@@ -2,6 +2,7 @@
 #include "playback/game/System.h"
 #include "playback/game/caps/WorldTypes.h"
 
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -33,6 +34,10 @@ public:
     // nullopt means unknown or unsupported; false confirms absence.
     [[nodiscard]] virtual std::optional<bool> hasBlockEntity(WorldGuard, int /*x*/, int /*y*/, int /*z*/) = 0;
     [[nodiscard]] virtual std::optional<bool> hasPendingChunkLoads(WorldGuard) = 0;
+    // Monotonic, platform-native render-chunk progress counter. Absolute values are not comparable across platforms.
+    // Compare successive samples to distinguish ongoing async mesh activity from quiescence.
+    // Returns std::nullopt when the platform's render-chunk hooks are unavailable.
+    [[nodiscard]] virtual std::optional<uint64_t> terrainRenderProgress() const noexcept = 0;
 };
 
 [[nodiscard]] ITerrainAccessCap& terrainAccessCap(Context&) noexcept;
@@ -43,6 +48,9 @@ namespace world {
 }
 [[nodiscard]] inline std::optional<bool> hasPendingChunkLoads(Context& ctx, WorldGuard guard) {
     return terrainAccessCap(ctx).hasPendingChunkLoads(guard);
+}
+[[nodiscard]] inline std::optional<uint64_t> terrainRenderProgress(Context& ctx) noexcept {
+    return terrainAccessCap(ctx).terrainRenderProgress();
 }
 [[nodiscard]] inline Result<WorldSample> sampleWorld(Context& ctx, WorldGuard guard) {
     return terrainAccessCap(ctx).sampleWorld(guard);

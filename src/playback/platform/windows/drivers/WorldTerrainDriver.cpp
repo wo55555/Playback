@@ -44,6 +44,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 namespace playback::game::world {
 using namespace native;
@@ -565,6 +566,9 @@ public:
     }
     std::optional<bool> hasPendingChunkLoads(game::WorldGuard guard) override {
         return game::world::terrain::hasPendingChunkLoads(mContext, guard);
+    }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override {
+        return visuals::getRenderChunkProgressCounter();
     }
     game::Result<game::BlockPickResult> pickBlock(game::WorldGuard guard, game::Vec3 start, game::Vec3 end) override {
         return game::world::terrain::pickBlock(mContext, guard, start, end);

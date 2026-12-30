@@ -67,6 +67,10 @@ struct WorldDriverTelemetry {
     std::size_t pendingChunkColumns{};
     std::size_t dirtyChunkColumns{};
 
+    // Native terrain observations.
+    std::optional<bool>     terrainLoadsPending;
+    std::optional<uint64_t> terrainRenderProgress;
+
     // Screen preview summary.
     std::string topScreen;
     bool        screenOpen{false};

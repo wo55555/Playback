@@ -724,6 +724,7 @@ CAP_NAMESPACE = {
 def _wrapper_signature(interface: str, method: str) -> str:
     result, function = method.split(' ', 1)
     name, args = function.split('(', 1)
+    args = re.sub(r'\) const(?= noexcept$|$)', ')', args)
     separator = '' if args.startswith(')') else ','
     return f'{result} playback::game::{CAP_NAMESPACE[interface]}::{name}(Context&{separator}{args}'
 

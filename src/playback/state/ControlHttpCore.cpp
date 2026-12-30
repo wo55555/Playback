@@ -710,6 +710,8 @@ json buildTelemetryJson(st::ControlSnapshot const& snap) {
         {"pending_chunk_packets", t.pendingChunkPackets},
         {"pending_chunk_columns", t.pendingChunkColumns},
         {"dirty_chunk_columns", t.dirtyChunkColumns},
+        {"terrain_loads_pending", t.terrainLoadsPending ? json(*t.terrainLoadsPending) : json(nullptr)},
+        {"terrain_render_progress", t.terrainRenderProgress ? json(*t.terrainRenderProgress) : json(nullptr)},
         {"top_screen", t.topScreen},
         {"screen_open", t.screenOpen},
         {"scheduled_pop_count", t.scheduledPopCount},
