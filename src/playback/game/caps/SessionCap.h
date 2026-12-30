@@ -13,15 +13,17 @@
 namespace playback::game {
 struct SessionState {
     WorldGuard guard{};
-    bool inWorld{}, worldReady{}, networkReady{}, inServer{};
+    bool inWorld{}, worldReady{}, networkReady{}, inServer{}, localServerBusy{};
     bool loadingScreenVisible{}, waitingForDimensionAck{}, playerAvailable{}, clientAvailable{};
     bool readyToRender{}, leaveDone{}, localIdentityTrusted{}, screenOpen{}, replayPreview{};
     std::uint64_t connectionId{};
     std::int64_t localActorId{};
     std::uint64_t localRuntimeId{};
     std::optional<UuidBytes> localPlayerUuid;
-    std::int32_t gameType{}, localViewSampleRate{};
+    std::int32_t gameType{-1}, localViewSampleRate{};
     std::string worldName, levelId, screenName;
+    bool onStartMenu{}, startMenuOnStack{}, screenModelReady{};
+    std::int32_t scheduledPopCount{};
 };
 struct TickSample {
     std::uint64_t tickIndex{};
@@ -36,6 +38,7 @@ struct SimulationMode {
     bool exportTimeline{}, gateClientTicks{};
     float timeScale{1.f};
     std::optional<std::uint64_t> grantTick;
+    bool dimensionTransitionPending{};
 };
 
 class IClientSessionCap {
@@ -52,6 +55,14 @@ public:
 };
 [[nodiscard]] IClientSessionCap& clientSessionCap(Context&) noexcept;
 
+struct LaunchConfigPayloads {
+    std::string startGame;
+    std::string itemRegistry;
+    std::string resourcePacksInfo;
+    std::string resourcePackStack;
+    bool        enableServerResourcePacks{};
+};
+
 class IWorldSessionCap {
 public:
     virtual ~IWorldSessionCap() = default;
@@ -60,7 +71,11 @@ public:
     [[nodiscard]] virtual Result<std::optional<std::string>> readDimensionDefinitions(WorldGuard) = 0;
     [[nodiscard]] virtual Status installDimensionDefinition(WorldGuard, DimensionProfile const&) = 0;
     [[nodiscard]] virtual Status registerDimension(WorldGuard, DimensionProfile const&) = 0;
+    [[nodiscard]] virtual Status prepareReplayLaunchConfig(LaunchConfigPayloads const&) = 0;
+    [[nodiscard]] virtual Status clearReplayLaunchConfig() = 0;
     [[nodiscard]] virtual Status launchReplayWorld(LaunchWorldRequest const&) = 0;
+    // Cancel only this launch; retain its identity for guarded leave if native entry races cancellation.
+    [[nodiscard]] virtual Status cancelPendingReplayLaunch(std::string_view levelId) = 0;
     [[nodiscard]] virtual Result<LaunchStatus> launchStatus() = 0;
     [[nodiscard]] virtual Status leaveReplayWorld(WorldGuard) = 0;
     [[nodiscard]] virtual Status changeDimension(WorldGuard, DimensionChangeRequest const&) = 0;
@@ -86,7 +101,16 @@ namespace world {
 [[nodiscard]] inline Result<std::optional<std::string>> readDimensionDefinitions(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).readDimensionDefinitions(guard); }
 [[nodiscard]] inline Status installDimensionDefinition(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).installDimensionDefinition(guard, profile); }
 [[nodiscard]] inline Status registerDimension(Context& ctx, WorldGuard guard, DimensionProfile const& profile) { return worldSessionCap(ctx).registerDimension(guard, profile); }
+[[nodiscard]] inline Status prepareReplayLaunchConfig(Context& ctx, LaunchConfigPayloads const& payloads) {
+    return worldSessionCap(ctx).prepareReplayLaunchConfig(payloads);
+}
+[[nodiscard]] inline Status clearReplayLaunchConfig(Context& ctx) {
+    return worldSessionCap(ctx).clearReplayLaunchConfig();
+}
 [[nodiscard]] inline Status launchReplayWorld(Context& ctx, LaunchWorldRequest const& request) { return worldSessionCap(ctx).launchReplayWorld(request); }
+[[nodiscard]] inline Status cancelPendingReplayLaunch(Context& ctx, std::string_view levelId) {
+    return worldSessionCap(ctx).cancelPendingReplayLaunch(levelId);
+}
 [[nodiscard]] inline Result<LaunchStatus> launchStatus(Context& ctx) { return worldSessionCap(ctx).launchStatus(); }
 [[nodiscard]] inline Status leaveReplayWorld(Context& ctx, WorldGuard guard) { return worldSessionCap(ctx).leaveReplayWorld(guard); }
 [[nodiscard]] inline Status changeDimension(Context& ctx, WorldGuard guard, DimensionChangeRequest const& request) { return worldSessionCap(ctx).changeDimension(guard, request); }

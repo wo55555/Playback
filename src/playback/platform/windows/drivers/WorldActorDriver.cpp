@@ -3,7 +3,11 @@
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/world/actor/player/LayeredAbilities.h"
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/recording/RecordingTypes.h"
+#include "playback/core/replay/ActorPoseWritePlan.h"
 #include "playback/core/replay/ReplayActorAnimPolicy.h"
+#include "playback/core/replay/ReplayAnimTickCoordinator.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "mc/network/MinecraftPackets.h"
@@ -50,7 +54,9 @@
 #include <bit>
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/ecs/strict/StrictEntityContext.h"
+#include "mc/deps/vanilla_components/OffsetsComponent.h"
 #include "mc/deps/vanilla_components/OnGroundFlagComponent.h"
+#include "mc/deps/vanilla_components/PlayerIsSleepingFlagComponent.h"
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
@@ -77,7 +83,12 @@ ActorKey keyOf(Actor& a) { return {a.getOrCreateUniqueID().rawID, static_cast<ui
 } // namespace internal
 
 namespace {
+using core::replay::ReplayHudPath;
+using core::replay::ReplayHudStage;
 using game::compat::dimensionIdValue;
+
+// Keep the hotbar packet alive through the remaining snapshot and group equipment per actor.
+constexpr auto kHudOrder = core::replay::replayHudOrder(ReplayHudPath::LiveOnly);
 
 struct LiveActorTransform {
     ::Vec3 position;
@@ -90,14 +101,18 @@ LiveActorTransform readLiveActorTransform(Actor const& actor) {
     auto const& context      = actor.getEntityContext();
     auto const  interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
     // The interpolation target can lead passengers by three ticks. Keep vehicle and rider together.
-    bool const useInterpolator = interpolator && !actor.hasPassenger();
-    if (useInterpolator) {
-        if (interpolator->mPositionSteps > 0) position = *interpolator->mPos;
-        if (interpolator->mRotationSteps > 0) rotation = *interpolator->mRot;
-    }
+    auto const plan = core::replay::planReplayCaptureInterp(
+        interpolator != nullptr,
+        interpolator && actor.hasPassenger(),
+        interpolator ? interpolator->mPositionSteps : 0,
+        interpolator ? interpolator->mRotationSteps : 0,
+        interpolator ? interpolator->mHeadYawSteps : 0
+    );
+    if (plan.position) position = *interpolator->mPos;
+    if (plan.rotation) rotation = *interpolator->mRot;
     float headYaw = rotation.y;
     if (auto const head = context.tryGetComponent<ActorHeadRotationComponent>()) headYaw = head->mYHeadRot;
-    if (useInterpolator && interpolator->mHeadYawSteps > 0) headYaw = interpolator->mHeadYaw;
+    if (plan.headYaw) headYaw = interpolator->mHeadYaw;
     float bodyYaw = rotation.y;
     if (auto const body = context.tryGetComponent<MobBodyRotationComponent>()) bodyYaw = body->mYBodyRot;
     return {position, rotation, headYaw, bodyYaw};
@@ -172,32 +187,41 @@ void pinMotion(
     bool          riding
 ) {
     auto& context = actor.getEntityContext();
-    actor.setYHeadRotations(head, head);
+    // Snapping all rotations requires no reads from the previous components.
+    core::replay::ActorPoseSnapshot const prevSnap{};
+    auto const plan = core::replay::makeTickMovePlan(
+        !riding, {pos.x, pos.y, pos.z}, {prev.x, prev.y, prev.z}, {rot.x, rot.y}, head, body, prevSnap,
+        core::replay::RotationPrevPolicy::SnapToCurrent
+    );
+    auto const position = [](core::replay::EntityRenderPosition p) { return ::Vec3{p.x, p.y, p.z}; };
+    Vec2 const rotationValue{plan.rot.pitch, plan.rot.yaw};
+    actor.setYHeadRotations(plan.head, plan.headO);
     if (auto yaw = context.tryGetComponent<MobBodyRotationComponent>()) {
-        yaw->mYBodyRot  = body;
-        yaw->mYBodyRotO = body;
+        yaw->mYBodyRot  = plan.body;
+        yaw->mYBodyRotO = plan.bodyO;
     }
-    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rot;
-    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rot;
-    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rot;
+    actor.mBuiltInComponents->mActorRotationComponent->mRot = rotationValue;
+    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = Vec2{plan.rotPrev.pitch, plan.rotPrev.yaw};
+    if (auto rotation = context.tryGetComponent<RenderRotationComponent>()) rotation->mRot = rotationValue;
     // The vehicle owns the passenger's position, including the seat offset.
-    if (!riding) {
+    if (plan.writePos) {
         auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
-        state.mPos      = pos;
-        state.mPosPrev  = prev;
-        state.mPosDelta = pos - prev;
-        if (auto position = context.tryGetComponent<RenderPositionComponent>()) position->mValue = pos;
-        visuals::syncReplayEntityBoundingBox(actor, {pos.x, pos.y, pos.z});
+        state.mPos      = position(plan.pos);
+        state.mPosPrev  = position(plan.posPrev);
+        state.mPosDelta = position(plan.posDelta);
+        if (auto render = context.tryGetComponent<RenderPositionComponent>()) render->mValue = position(plan.pos);
     }
+    if (plan.syncAabb) visuals::syncReplayEntityBoundingBox(actor, {plan.pos.x, plan.pos.y, plan.pos.z});
     if (auto interp = context.tryGetComponent<MovementInterpolatorComponent>()) {
-        if (!riding) {
-            *interp->mPos          = pos;
-            interp->mPositionSteps = 0;
+        auto const& write = plan.interp;
+        if (write.writePos) *interp->mPos = position(write.pos);
+        if (write.clearPosSteps) interp->mPositionSteps = 0;
+        *interp->mRot    = Vec2{write.rot.pitch, write.rot.yaw};
+        interp->mHeadYaw = write.headYaw;
+        if (write.clearRotAndHeadSteps) {
+            interp->mRotationSteps = 0;
+            interp->mHeadYawSteps  = 0;
         }
-        *interp->mRot          = rot;
-        interp->mHeadYaw       = head;
-        interp->mRotationSteps = 0;
-        interp->mHeadYawSteps  = 0;
     }
 }
 
@@ -205,13 +229,7 @@ Packet mainHandPacket(Actor& actor, int slot) {
     return encode(MobEquipmentPacket(actor.getRuntimeID(), actor.getCarriedItem(), slot, slot, ContainerID::Inventory));
 }
 
-void appendEquipment(std::vector<Packet>& out, Actor& actor) {
-    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
-    auto const runtime = actor.getRuntimeID();
-    int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
-    out.push_back(mainHandPacket(actor, slot));
-    out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
-
+void appendArmorEquipment(std::vector<Packet>& out, Actor& actor, ActorRuntimeID runtime) {
     using Slot = SharedTypes::Legacy::EquipmentSlot;
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment);
     if (!packet) throw std::runtime_error("Unable to create snapshot armor packet");
@@ -223,6 +241,30 @@ void appendEquipment(std::vector<Packet>& out, Actor& actor) {
     armor.mFeet  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Feet));
     armor.mBody  = NetworkItemStackDescriptor(actor.getEquippedSlot(Slot::Body));
     out.push_back(encode(armor));
+}
+
+void appendEquipmentStage(std::vector<Packet>& out, Actor& actor, ReplayHudStage stage) {
+    auto const runtime = actor.getRuntimeID();
+    switch (stage) {
+    case ReplayHudStage::MainHand: {
+        int const slot = actor.isPlayer() ? static_cast<Player&>(actor).getSelectedItemSlot() : 0;
+        out.push_back(mainHandPacket(actor, slot));
+        break;
+    }
+    case ReplayHudStage::OffhandEquipment:
+        out.push_back(encode(MobEquipmentPacket(runtime, actor.getOffhandSlot(), 0, 0, ContainerID::Offhand)));
+        break;
+    case ReplayHudStage::ArmorEquipment:
+        appendArmorEquipment(out, actor, runtime);
+        break;
+    default:
+        break;
+    }
+}
+
+void appendEquipment(std::vector<Packet>& out, Actor& actor) {
+    if (!actor.isPlayer() && !actor.hasCategory(ActorCategory::Mob)) return;
+    for (auto stage : kHudOrder) appendEquipmentStage(out, actor, stage);
 }
 
 Actor*   resolve(ActorKey k) {
@@ -268,14 +310,14 @@ void visitWorldActors(LocalPlayer& p, auto&& visit) {
     });
 }
 
-ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detail) {
+ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detail, bool readMetadata = true) {
     auto       t = readLiveActorTransform(a);
     ActorState s{
         k.uniqueId,
         k.runtimeId,
         g.dimensionId,
-        a.getTypeName(),
-        a.getNameTag(),
+        readMetadata ? a.getTypeName() : std::string{},
+        readMetadata ? a.getNameTag() : std::string{},
         {t.position.x, t.position.y, t.position.z},
         t.rotation.y,
         t.rotation.x,
@@ -288,9 +330,11 @@ ActorState buildActorState(Actor& a, ActorKey k, WorldGuard g, ActorDetail detai
     };
     if (detail == ActorDetail::WithSpawn) {
         auto spawn = a.tryCreateAddActorPacket();
-        if (a.isPlayer()) {
+        bool const isPlayer = a.isPlayer();
+        if (isPlayer) {
             auto& player = static_cast<Player&>(a);
-            if (!spawn || spawn->getId() != MinecraftPacketIds::AddPlayer)
+            bool const hasAddPlayer = spawn && spawn->getId() == MinecraftPacketIds::AddPlayer;
+            if (core::replay::shouldSynthesizeReplayPlayer(isPlayer, hasAddPlayer))
                 spawn = std::make_unique<AddPlayerPacket>(player);
             auto& addPlayer = static_cast<AddPlayerPacket&>(*spawn);
             auto& level = player.getLevel();
@@ -334,19 +378,26 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
         if (dimensionIdValue(a.getDimensionId()) != g.dimensionId || resolve(k) != &a) return;
         seenUniqueIds.insert(k.uniqueId);
         seenRuntimeIds.insert(k.runtimeId);
-        bool const captureLocal = options.includeLocalActor && &a == p;
-        if ((exclude.uniqueId || exclude.runtimeId)
-            && (k.uniqueId == exclude.uniqueId || k.runtimeId == exclude.runtimeId)) {
-            if (captureLocal) out.localActor = buildActorState(a, k, g, options.localDetail);
+        bool const excluded = k.uniqueId == exclude.uniqueId || k.runtimeId == exclude.runtimeId;
+        auto const plan = core::replay::planActorCapture(
+            &a == p,
+            excluded,
+            known.contains(k),
+            options.includeLocalActor,
+            options.localDetail == ActorDetail::WithSpawn,
+            options.unknownDetail == ActorDetail::WithSpawn
+        );
+        if (!plan.includeActor && !plan.captureLocal) return;
+        auto const detail = plan.emitActorSpawn || plan.emitLocalSpawn ? ActorDetail::WithSpawn : ActorDetail::Pose;
+        auto       state  = buildActorState(a, k, g, detail, plan.readMetadata);
+        if (!plan.includeActor) {
+            out.localActor = std::move(state);
             return;
         }
-        auto const detail     = known.contains(k) ? ActorDetail::Pose : options.unknownDetail;
-        bool const localSpawn = captureLocal && options.localDetail == ActorDetail::WithSpawn;
-        auto       state      = buildActorState(a, k, g, localSpawn ? ActorDetail::WithSpawn : detail);
-        if (captureLocal) {
+        if (plan.captureLocal) {
             out.localActor = state;
-            if (options.localDetail == ActorDetail::Pose) out.localActor->spawnPacket.reset();
-            if (detail == ActorDetail::Pose) state.spawnPacket.reset();
+            if (plan.stripLocalSpawn) out.localActor->spawnPacket.reset();
+            if (plan.stripActorSpawn) state.spawnPacket.reset();
         }
         out.actors.push_back(std::move(state));
     });
@@ -365,7 +416,8 @@ Result<ActorCaptureBatch> captureActorStates(Context& c, WorldGuard g, ActorCapt
     }
     if (out.localActor && options.previousLocalSlot) {
         int const slot = p->getSelectedItemSlot();
-        if (options.needsLocalMainHand(slot)) out.localMainHand = mainHandPacket(*p, slot);
+        if (core::recording::needsLocalMainHand(options.previousLocalSlot, slot))
+            out.localMainHand = mainHandPacket(*p, slot);
     }
     return out;
 } catch (...) {
@@ -383,39 +435,72 @@ Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, Actor
     WORLD_GUARD();
     return readActorState(c, g, keyOf(*local()), d);
 }
-Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey k) try {
+Result<std::vector<Packet>> readInventoryAndHud(
+    Context& c, WorldGuard g, ActorKey k, bool includeOtherEquipment = true
+) try {
     WORLD_GUARD();
     auto* a = resolve(k);
     if (!a || !a->isPlayer()) return invalid(__func__);
     auto&               p = static_cast<Player&>(*a);
     int const           selected = p.getSelectedItemSlot();
-    if (selected < 0 || selected >= 9) return invalid(__func__);
+    static_assert(core::replay::kHotbarSlotCount <= core::replay::kInventorySlotCount);
+    if (!core::replay::isValidHotbarSlot(selected)) return invalid(__func__);
     std::vector<Packet> out;
-    for (int i = 0; i < 36; ++i)
-        out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
-    for (int i = 0; i < 4; ++i)
-        out.push_back(encode(
-            *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
-        ));
-    out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
-    PlayerHotbarPacket bar;
-    bar.mSelectedSlot     = selected;
-    bar.mShouldSelectSlot = true;
-    bar.mContainerId      = ContainerID::Inventory;
-    out.push_back(encode(bar));
-    out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
-    appendEquipment(out, p);
-    if (&p == local()) {
-        // The snapshot appends this batch after all spawns and remaps local references together.
-        auto actors = enumerateActors(c, g);
-        if (auto error = errorOf(actors)) return *error;
-        for (auto const& key : std::get<0>(actors)) {
-            if (key.uniqueId == k.uniqueId) continue;
-            auto* actor = resolve(key);
-            if (!actor || !actor->isAlive()) continue;
-            if (!actor->isPlayer() && (!actor->hasCategory(ActorCategory::Mob) || !actor->tryCreateAddActorPacket()))
-                continue;
-            appendEquipment(out, *actor);
+    for (auto stage : kHudOrder) {
+        switch (stage) {
+        case ReplayHudStage::Inventory:
+            for (int i = 0; i < core::replay::kInventorySlotCount; ++i)
+                out.push_back(encode(*makeHudSlotPacket(ContainerID::Inventory, i, p.getInventory().getItem(i))));
+            break;
+        case ReplayHudStage::Armor:
+            for (int i = 0; i < core::replay::kArmorSlotCount; ++i)
+                out.push_back(encode(
+                    *makeHudSlotPacket(ContainerID::Armor, i, p.getArmor(static_cast<SharedTypes::Legacy::ArmorSlot>(i)))
+                ));
+            break;
+        case ReplayHudStage::Offhand:
+            out.push_back(encode(*makeHudSlotPacket(ContainerID::Offhand, 0, p.getOffhandSlot())));
+            break;
+        case ReplayHudStage::Hotbar: {
+            PlayerHotbarPacket bar;
+            bar.mSelectedSlot     = selected;
+            bar.mShouldSelectSlot = true;
+            bar.mContainerId      = ContainerID::Inventory;
+            out.push_back(encode(bar));
+            break;
+        }
+        case ReplayHudStage::Attributes:
+            out.push_back(encode(*makeHudAttributePacket(p, p.getRuntimeID())));
+            break;
+        case ReplayHudStage::MainHand:
+        case ReplayHudStage::OffhandEquipment:
+        case ReplayHudStage::ArmorEquipment:
+            appendEquipmentStage(out, p, stage);
+            break;
+        case ReplayHudStage::OtherEquipment: {
+            if (!includeOtherEquipment) break;
+            bool const localSnapshot = &p == local();
+            if (localSnapshot) {
+                // The snapshot appends this batch after all spawns and remaps local references together.
+                auto actors = enumerateActors(c, g);
+                if (auto error = errorOf(actors)) return *error;
+                for (auto const& key : std::get<0>(actors)) {
+                    bool const sameUid = key.uniqueId == k.uniqueId;
+                    if (sameUid) continue;
+                    auto*      actor = resolve(key);
+                    bool const alive = actor && actor->isAlive();
+                    if (!alive) continue;
+                    bool const player    = actor->isPlayer();
+                    bool const mob       = !player && actor->hasCategory(ActorCategory::Mob);
+                    bool const spawnable = mob && actor->tryCreateAddActorPacket();
+                    if (core::replay::includeReplayOtherEquipment(localSnapshot, sameUid, alive, player, mob, spawnable))
+                        appendEquipment(out, *actor);
+                }
+            }
+            break;
+        }
+        default:
+            break;
         }
     }
     return out;
@@ -424,13 +509,12 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
 }
 
 struct AnimationTrack {
-    visuals::EntityRenderKey      key;
-    core::replay::WalkAnimTracker walk;
-    bool                          walking{};
-    bool                          moved{};
-    bool                          recordedPlayer{};
-    bool                          onGround{};
+    visuals::EntityRenderKey       key;
+    core::replay::ReplayTrackState state{};
 };
+
+constexpr float kSleepingHeightOffset        = 0.2f;
+constexpr float kDefaultStandingHeightOffset = 1.62001f;
 
 void syncGround(Actor& a, bool onGround) {
     auto& ctx = a.getEntityContext();
@@ -438,6 +522,62 @@ void syncGround(Actor& a, bool onGround) {
         if (!ctx.hasComponent<OnGroundFlagComponent>()) ctx.getRegistry().emplace<OnGroundFlagComponent>(ctx.mEntity);
     } else {
         ctx.removeComponent<OnGroundFlagComponent>();
+    }
+}
+
+void restoreSleepingState(Actor& a, float restoreOffset) {
+    auto& ctx     = a.getEntityContext();
+    bool  changed = false;
+    if (auto* offsets = ctx.tryGetComponent<OffsetsComponent>().as_ptr()) {
+        float const current = static_cast<float>(offsets->mHeightOffset);
+        if (!std::isfinite(current) || std::abs(current - restoreOffset) > 1e-3f) {
+            offsets->mHeightOffset = restoreOffset;
+            changed                = true;
+        }
+    }
+    if (ctx.hasComponent<PlayerIsSleepingFlagComponent>()) {
+        ctx.removeComponent<PlayerIsSleepingFlagComponent>();
+        changed = true;
+    }
+    if (changed) {
+        auto const pos = a.getPosition();
+        visuals::syncReplayEntityBoundingBox(a, {pos.x, pos.y, pos.z});
+    }
+}
+
+void syncSleeping(Actor& a, int64_t id, std::unordered_map<int64_t, float>& savedStandingHeightOffsets) {
+    if (!a.isPlayer()) return;
+    auto&      ctx      = a.getEntityContext();
+    bool const sleeping = a.getStatusFlag(ActorFlags::Sleeping);
+    bool const hasTag   = ctx.hasComponent<PlayerIsSleepingFlagComponent>();
+    auto*      offsets  = ctx.tryGetComponent<OffsetsComponent>().as_ptr();
+    bool       changed  = false;
+    if (sleeping) {
+        if (offsets) {
+            float const current = static_cast<float>(offsets->mHeightOffset);
+            auto [it, inserted] = savedStandingHeightOffsets.try_emplace(id, kDefaultStandingHeightOffset);
+            if (inserted && std::isfinite(current) && std::abs(current - kSleepingHeightOffset) > 1e-3f) {
+                it->second = current;
+            }
+            if (!std::isfinite(current) || std::abs(current - kSleepingHeightOffset) > 1e-3f) {
+                offsets->mHeightOffset = kSleepingHeightOffset;
+                changed                = true;
+            }
+        }
+        if (!hasTag) {
+            ctx.getRegistry().emplace<PlayerIsSleepingFlagComponent>(ctx.mEntity);
+            changed = true;
+        }
+        if (changed) {
+            auto const pos = a.getPosition();
+            visuals::syncReplayEntityBoundingBox(a, {pos.x, pos.y, pos.z});
+        }
+    } else {
+        auto const  savedIt       = savedStandingHeightOffsets.find(id);
+        bool const  hadSaved      = savedIt != savedStandingHeightOffsets.end();
+        float const restoreOffset = hadSaved ? savedIt->second : kDefaultStandingHeightOffset;
+        if (hadSaved) savedStandingHeightOffsets.erase(savedIt);
+        if (hadSaved || hasTag) restoreSleepingState(a, restoreOffset);
     }
 }
 
@@ -452,14 +592,19 @@ void stepGlide(Actor& a, bool snap) {
     if (ticks) ticks->mValue = core::replay::stepFallFlyTicks(ticks->mValue, gliding, snap);
 }
 
-void publishWalk(Actor& a, AnimationTrack const& track, float previousSpeed, float previousPos) {
-    auto const& state = track.walk;
+void publishWalk(Actor& a, AnimationTrack const& track, core::replay::ReplayWalkUpdate const& update) {
+    if (!update.publish) return;
+    if (auto dist = a.getEntityContext().tryGetComponent<WalkDistComponent>()) {
+        dist->mPrevious = dist->mCurrent;
+        if (update.distance) dist->mCurrent += *update.distance;
+    }
+    auto const& state = track.state.walk;
     if (auto* walk = compat::walkAnimationComponent(a)) {
         walk->mWalkAnimSpeedO = state.speedOld;
         walk->mWalkAnimSpeed  = state.speedNew;
         walk->mWalkAnimPos    = state.pos;
     }
-    visuals::queueReplayEntityWalkAnimation(track.key, previousSpeed, state.speedNew, previousPos, state.pos);
+    visuals::queueReplayEntityWalkAnimation(track.key, update.previousSpeed, state.speedNew, update.previousPos, state.pos);
 }
 
 std::optional<visuals::EntityRenderKey> renderKey(Actor& a) {
@@ -471,90 +616,182 @@ std::optional<visuals::EntityRenderKey> renderKey(Actor& a) {
 
 struct ReplayAnimations {
     std::weak_ptr<core::replay::EntityRenderPoseStore const> source;
-    WorldGuard                                  guard{};
-    int                                         committed{-1};
-    std::unordered_map<int64_t, AnimationTrack> tracks;
-    core::replay::ItemUseTickTracker            itemUse;
+    WorldGuard                                               guard{};
+    int                                                      committed{-1};
+    std::unordered_map<int64_t, AnimationTrack>              tracks;
+    std::unordered_map<int64_t, float>                       savedStandingHeightOffsets;
+    core::replay::ItemUseTickTracker                         itemUse;
+
+    void syncSleeping(Actor& a, int64_t id) { actor::syncSleeping(a, id, savedStandingHeightOffsets); }
+
+    void restoreAndClearSleeping(Actor& a, int64_t id) {
+        auto const it = savedStandingHeightOffsets.find(id);
+        if (it == savedStandingHeightOffsets.end()) return;
+        float const restoreOffset = it->second;
+        savedStandingHeightOffsets.erase(it);
+        restoreSleepingState(a, restoreOffset);
+    }
+
+    void restoreAllSleeping(Level& level, WorldGuard g) {
+        for (auto const& [id, restoreOffset] : savedStandingHeightOffsets) {
+            auto* a = level.fetchEntity(ActorUniqueID{id}, false);
+            if (a && a != local() && a->isPlayer() && dimensionIdValue(a->getDimensionId()) == g.dimensionId) {
+                restoreSleepingState(*a, restoreOffset);
+            }
+        }
+    }
 
     void clear() {
         for (auto const& [id, track] : tracks) visuals::removeReplayEntityWalkAnimation(track.key);
         tracks.clear();
+        savedStandingHeightOffsets.clear();
         itemUse.beginTick(false);
         committed = -1;
     }
 
+    static std::optional<int64_t> subjectActorIdForGuard(Context const& c, WorldGuard g) {
+        if (!c.baseline || c.baseline->guard != g) return std::nullopt;
+        auto const presentation = c.presentation.load();
+        return presentation ? presentation->observer.subjectActorId : std::nullopt;
+    }
+
+    void syncItemUse(Actor& a, int64_t id, bool hold) {
+        auto&       ctx  = a.getEntityContext();
+        auto        use  = ctx.tryGetComponent<ItemInUseComponent>();
+        auto const* item = use ? use->mItem.get().get() : nullptr;
+        if (!use || !item || use->mDuration <= 0) {
+            itemUse.endUse(id);
+            return;
+        }
+        use->mDuration = hold
+            ? itemUse.holdBaseline(id, true, item, use->mDuration)
+            : itemUse.step(
+                  id, true, item, use->mDuration, ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
+              );
+    }
+
     // A late observation of a pose commit can invalidate stale baselines, but must never
     // decrement an item that may have started during the intervening native tick.
-    void sync(Context& c, WorldGuard g, std::optional<bool> bulkCatchUp = {}) {
+    core::replay::ReplayAnimTickResult sync(
+        Context& c, WorldGuard g, std::optional<bool> bulkCatchUp = {}, bool hold = false
+    ) {
         core::replay::EntityPoseSampler sampler;
         {
             std::lock_guard lock(c.mutex);
             sampler = c.entityPoseSampler;
         }
-        int const tick = sampler.store ? static_cast<int>(sampler.store->lastCommittedTick()) : -1;
-        if (guard != g || tick < committed || source.lock() != sampler.store) {
-            clear();
-            source = sampler.store;
-            guard = g;
-        }
-        if (bulkCatchUp.has_value() && tick != committed) finish(tick, *bulkCatchUp, true);
-    }
-
-    void finish(int tick, bool bulkCatchUp, bool atTickBoundary) {
-        itemUse.beginTick(bulkCatchUp);
-        auto& level = local()->getLevel();
-        bool const followPlayer = visuals::hasReplaySubject() && visuals::isReplaySubjectPlayer()
-                               && !visuals::isReplaySubjectRecorder();
+        int const  tick       = sampler.store ? static_cast<int>(sampler.store->lastCommittedTick()) : -1;
+        auto const subjectId  = subjectActorIdForGuard(c, g);
+        bool const hasSubject = visuals::hasReplaySubject();
+        bool const player     = hasSubject && visuals::isReplaySubjectPlayer();
+        bool const recorder   = player && visuals::isReplaySubjectRecorder();
+        auto&      level      = local()->getLevel();
         visuals::ReplaySubjectPosture posture{};
-        for (auto it = tracks.begin(); it != tracks.end();) {
-            auto& [id, track] = *it;
-            auto* a = level.fetchEntity(ActorUniqueID{id}, false);
-            if (!a || a == local() || dimensionIdValue(a->getDimensionId()) != guard.dimensionId
-                || renderKey(*a) != track.key) {
-                visuals::removeReplayEntityWalkAnimation(track.key);
-                it = tracks.erase(it);
-                continue;
+
+        struct Adapter {
+            ReplayAnimations&                                                 self;
+            WorldGuard                                                        g;
+            std::shared_ptr<core::replay::EntityRenderPoseStore const> const& store;
+            Level&                                                            level;
+            bool                                                              hasSubject;
+            visuals::ReplaySubjectPosture&                                    posture;
+
+            void onReset() {
+                if (self.guard == g) self.restoreAllSleeping(level, g);
+                self.clear();
+                self.source = store;
+                self.guard  = g;
             }
-            ++it;
-            syncGround(*a, track.onGround);
-            bool const moved = std::exchange(track.moved, false);
-            if (moved) track.walk.lastTick = tick;
-            if (track.walking && !bulkCatchUp) {
-                auto const prev = track.walk;
-                auto const result = core::replay::decayIdleWalkAnimation(track.walk, tick);
-                if (result != core::replay::WalkIdleResult::Skipped) {
-                    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>())
-                        dist->mPrevious = dist->mCurrent;
-                    publishWalk(*a, track, prev.speedNew, prev.pos);
-                    track.walking = result != core::replay::WalkIdleResult::Settled;
+            core::replay::ReplayTrackResolution<Actor*> resolveTrack(int64_t id, AnimationTrack const& track) {
+                auto*      a        = level.fetchEntity(ActorUniqueID{id}, false);
+                bool const resolved = a && a != local() && dimensionIdValue(a->getDimensionId()) == g.dimensionId;
+                bool const sameId   = resolved && renderKey(*a) == track.key;
+                bool const isPlayer = resolved && a->isPlayer();
+                bool const isSubj   = isPlayer && hasSubject && visuals::isReplaySubject(track.key);
+                return {resolved ? a : nullptr, sameId, isPlayer, isSubj};
+            }
+            void removeWalk(int64_t id, AnimationTrack const& track) {
+                visuals::removeReplayEntityWalkAnimation(track.key);
+                self.savedStandingHeightOffsets.erase(id);
+            }
+            void onBeginTickTrack(
+                int64_t                                id,
+                AnimationTrack const&                  track,
+                Actor*                                 a,
+                core::replay::ReplayTrackFinish const& finish,
+                bool                                   snap
+            ) {
+                syncGround(*a, track.state.grounded);
+                if (a->isPlayer()) self.syncSleeping(*a, id);
+                publishWalk(*a, track, finish.walk);
+                // Sleeping and sneaking can change on ticks without a movement sample.
+                if (finish.capturePosture) {
+                    posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
+                    posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
+                    posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
+                    posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
+                    posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
+                    posture.actorSleeping = a->isSleeping();
+                }
+                if (finish.stepGlide && track.state.recordedPlayer) stepGlide(*a, snap);
+            }
+            void onSyncItemUse(int64_t id, Actor* a, bool holdUse) { self.syncItemUse(*a, id, holdUse); }
+            void onSyncSubjectFallback(int64_t id, bool holdUse) {
+                auto*      a = level.fetchEntity(ActorUniqueID{id}, false);
+                bool const resolved =
+                    a && a != local() && a->isPlayer() && dimensionIdValue(a->getDimensionId()) == g.dimensionId;
+                if (resolved) self.syncItemUse(*a, id, holdUse);
+                else self.itemUse.endUse(id);
+            }
+            void onCommit(int commitTick, core::replay::ReplayAnimCommit const& commitPlan) {
+                if (commitPlan.captureFollower)
+                    visuals::noteReplaySubjectPosture(commitTick, commitPlan.snapFollower, posture);
+                visuals::commitReplayEntityPoses(commitTick);
+                self.committed = commitTick;
+            }
+        } adapter{*this, g, sampler.store, level, hasSubject, posture};
+
+        // Between ticks invalidate only the baseline; finish owns track removal.
+        core::replay::ReplayAnimTickInput const input{
+            .guardChanged       = guard != g,
+            .storeChanged       = source.lock() != sampler.store,
+            .tick               = tick,
+            .committedTick      = committed,
+            .bulkCatchUp        = bulkCatchUp,
+            .hold               = hold,
+            .itemUseReady       = true,
+            .subjectId          = subjectId,
+            .hasFollowerSubject = hasSubject,
+            .followerIsPlayer   = player,
+            .followerIsRecorder = recorder,
+            .allowSubjectSync   = true,
+            .dropOnHold         = false,
+        };
+        // coordinateReplayAnimTick invokes core::replay::finishReplayTrack for each active track.
+        static_assert(requires(
+            core::replay::ReplayTrackState&             trackState,
+            core::replay::ReplayAnimSyncDecision const& decision,
+            int                                         trackTick,
+            bool                                        flag
+        ) { core::replay::finishReplayTrack(trackState, decision, trackTick, flag, flag, flag, flag, flag); });
+        auto const result = core::replay::coordinateReplayAnimTick(tracks, itemUse, input, adapter);
+        if (result.plan.beginTick) {
+            level.forEachPlayer([&](Player& p) {
+                if (&p != local() && dimensionIdValue(p.getDimensionId()) == g.dimensionId) {
+                    syncSleeping(p, p.getOrCreateUniqueID().rawID);
+                }
+                return true;
+            });
+            for (auto it = savedStandingHeightOffsets.begin(); it != savedStandingHeightOffsets.end();) {
+                auto* a = level.fetchEntity(ActorUniqueID{it->first}, false);
+                if (!a || a == local() || !a->isPlayer() || dimensionIdValue(a->getDimensionId()) != g.dimensionId) {
+                    it = savedStandingHeightOffsets.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            if (!track.recordedPlayer || !a->isPlayer()) continue;
-            // Sleeping and sneaking can change on ticks without a movement sample.
-            if (followPlayer && visuals::isReplaySubject(track.key)) {
-                posture.sneaking      = a->getStatusFlag(ActorFlags::Sneaking);
-                posture.swimming      = a->getStatusFlag(ActorFlags::Swimming);
-                posture.crawling      = a->getStatusFlag(ActorFlags::Crawling);
-                posture.gliding       = a->getStatusFlag(ActorFlags::Gliding);
-                posture.sleeping      = a->getStatusFlag(ActorFlags::Sleeping);
-                posture.actorSleeping = a->isSleeping();
-            }
-            if (!moved || bulkCatchUp) stepGlide(*a, bulkCatchUp);
-            if (!atTickBoundary) continue;
-            auto& ctx = a->getEntityContext();
-            if (auto use = ctx.tryGetComponent<ItemInUseComponent>()) {
-                use->mDuration = itemUse.step(
-                    id, track.recordedPlayer, use->mItem.get().get(), use->mDuration,
-                    ctx.hasComponent<ItemInUseTicksDuringMovementComponent>()
-                );
-            }
         }
-        if (followPlayer) {
-            bool const snap = bulkCatchUp || committed < 0 || tick - committed != 1;
-            visuals::noteReplaySubjectPosture(tick, snap, posture);
-        }
-        visuals::commitReplayEntityPoses(tick);
-        committed = tick;
+        return result;
     }
 };
 
@@ -566,6 +803,7 @@ Status applyEntityMoveSample(Context& c, WorldGuard g, ReplayAnimations& anim, c
         return invalid(__func__);
     if (a == local()) return stale(__func__);
     anim.sync(c, g);
+    if (a->isPlayer()) anim.syncSleeping(*a, s.actorUniqueId);
     auto const prev = a->getPosition();
     bool const riding = compat::isActorRiding(*a);
     pinMotion(*a, {s.x, s.y, s.z}, prev, {s.pitch, s.yaw}, s.headYaw, s.bodyYaw, riding);
@@ -574,25 +812,20 @@ Status applyEntityMoveSample(Context& c, WorldGuard g, ReplayAnimations& anim, c
     if (!key) return okStatus();
     auto [it, inserted] = anim.tracks.try_emplace(s.actorUniqueId, AnimationTrack{*key});
     auto& track = it->second;
-    if (!inserted && track.key != *key) {
+    auto const action = core::replay::planReplayTrack(true, inserted || track.key == *key, true);
+    if (action == core::replay::ReplayTrackAction::Replace) {
         visuals::removeReplayEntityWalkAnimation(track.key);
         anim.itemUse.endUse(s.actorUniqueId);
         track = AnimationTrack{*key};
     }
-    track.onGround = s.onGround;
-    track.recordedPlayer = s.isPlayer && a->isPlayer();
-    if (std::exchange(track.moved, true)) return okStatus();
-    if (track.recordedPlayer) stepGlide(*a, false);
-    float const dx = s.x - prev.x, dz = s.z - prev.z;
-    if (auto dist = a->getEntityContext().tryGetComponent<WalkDistComponent>()) {
-        dist->mPrevious = dist->mCurrent;
-        if (!riding) dist->mCurrent += std::hypot(dx, dz);
-    }
-    auto const old = track.walk;
+    auto const move = core::replay::beginReplayMove(track.state, s.isPlayer, s.isPlayer && a->isPlayer(), s.onGround);
+    if (move.stepGlide) stepGlide(*a, false);
+    if (!move.firstMove) return okStatus();
     // The pose store supplies the final tick number at commit (seek may coalesce samples).
-    core::replay::stepWalkAnimation(track.walk, dx, dz, riding, anim.committed);
-    track.walking = true;
-    publishWalk(*a, track, old.speedNew, old.pos);
+    auto const walk = core::replay::stepReplayMoveWalk(
+        track.state, s.x - prev.x, s.z - prev.z, /*hasPrev=*/true, riding, anim.committed
+    );
+    publishWalk(*a, track, walk);
     return okStatus();
 }
 Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim, uint64_t id) {
@@ -604,48 +837,44 @@ Status resetEntityInterpolation(Context& c, WorldGuard g, ReplayAnimations& anim
     auto entity = *strict.mEntity;
     if (!entity.isNull()) visuals::removeReplayEntityPose({strict.mRegistryId, entity.mRawId});
     auto const uid = a->getOrCreateUniqueID().rawID;
+    anim.restoreAndClearSleeping(*a, uid);
     anim.itemUse.endUse(uid);
     anim.tracks.erase(uid);
+    constexpr auto plan = core::replay::makeResetClearPlan();
     if (auto* walk = compat::walkAnimationComponent(*a)) {
-        walk->mWalkAnimSpeedO   = 0.0f;
-        walk->mWalkAnimSpeed    = 0.0f;
-        walk->mWalkAnimPos      = 0.0f;
-        walk->mMovementThisTick = 0.0f;
+        if (plan.zeroWalkAnim) {
+            walk->mWalkAnimSpeedO = 0.0f;
+            walk->mWalkAnimSpeed  = 0.0f;
+            walk->mWalkAnimPos    = 0.0f;
+        }
+        if (plan.zeroMovementThisTick) walk->mMovementThisTick = 0.0f;
     }
-    auto& parts                              = a->mBuiltInComponents;
-    parts->mStateVectorComponent->mPosPrev   = a->getPosition();
-    parts->mActorRotationComponent->mRotPrev = a->getRotation();
+    auto& parts = a->mBuiltInComponents;
+    if (plan.syncPosPrev) parts->mStateVectorComponent->mPosPrev = a->getPosition();
+    if (plan.syncRotPrev) parts->mActorRotationComponent->mRotPrev = a->getRotation();
     if (auto i = a->getEntityContext().tryGetComponent<MovementInterpolatorComponent>()) {
-        *i->mPos          = a->getPosition();
-        *i->mRot          = a->getRotation();
-        i->mPositionSteps = 0;
-        i->mRotationSteps = 0;
-        i->mHeadYawSteps  = 0;
+        if (plan.syncInterpTarget) {
+            *i->mPos = a->getPosition();
+            *i->mRot = a->getRotation();
+        }
+        if (plan.clearInterpSteps) {
+            i->mPositionSteps = 0;
+            i->mRotationSteps = 0;
+            i->mHeadYawSteps  = 0;
+        }
     }
-    a->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
+    if (plan.clearCorrectedFlag) a->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
     return okStatus();
 }
 Status finishReplayActorTick(Context& c, WorldGuard g, ReplayAnimations& anim, bool bulkCatchUp) {
     WORLD_GUARD();
-    anim.sync(c, g, bulkCatchUp);
+    if (!anim.sync(c, g, bulkCatchUp, false).ready) return unavailable(__func__);
     return okStatus();
 }
 
 Status holdItemUseBetweenTicks(Context& c, WorldGuard g, ReplayAnimations& anim) {
     WORLD_GUARD();
-    anim.sync(c, g);
-    for (auto const& [id, track] : anim.tracks) {
-        if (!track.recordedPlayer) continue;
-        auto* a = local()->getLevel().fetchEntity(ActorUniqueID{id}, false);
-        if (a && a != local() && a->isPlayer() && a->getDimensionId() == local()->getDimensionId()
-            && renderKey(*a) == track.key) {
-            if (auto use = a->getEntityContext().tryGetComponent<ItemInUseComponent>()) {
-                use->mDuration = anim.itemUse.holdBaseline(id, track.recordedPlayer, use->mItem.get().get(), use->mDuration);
-                continue;
-            }
-        }
-        anim.itemUse.endUse(id);
-    }
+    if (!anim.sync(c, g, std::nullopt, true).ready) return unavailable(__func__);
     return okStatus();
 }
 
@@ -688,6 +917,9 @@ public:
     }
     game::Result<std::vector<game::Packet>> readInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
         return game::world::actor::readInventoryAndHud(mContext, guard, key);
+    }
+    game::Result<std::vector<game::Packet>> readLocalInventoryAndHud(game::WorldGuard guard, game::ActorKey key) override {
+        return game::world::actor::readInventoryAndHud(mContext, guard, key, false);
     }
     game::Result<std::string> serializeItemRegistry(game::WorldGuard guard) override {
         return game::world::actor::serializeItemRegistry(mContext, guard);

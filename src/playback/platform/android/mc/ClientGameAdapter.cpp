@@ -1,14 +1,18 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/audio/AudioHooks.h"
+#include "playback/configuration/ConfigStore.h"
+#include "playback/core/events/GameBus.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/anchors/AnchorReport.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/utils/Log.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -21,6 +25,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace playback::platform::android {
@@ -225,7 +230,8 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.hasPacketReplayAnchors                                  = anchors.hasPacketReplayHooks();
     input.hasPersistentBlockAnchors                               = anchors.hasPersistentBlockHooks();
     input.hasPersistentItemAnchors                                = anchors.hasPersistentItemHooks();
-    input.hasParticleAgingAnchors                                 = anchors.particleEngineTickVa != 0;
+    input.hasParticleAgingAnchors = anchors.particleEngineTickVa != 0 && anchors.particleEngineInitializedOff >= 0
+                                 && anchors.particleEngineLastTickTimeOff >= 0;
     auto const& hooks                                             = platform::android::detail::presentationHooks;
     input.hasCameraRollAnchors       = anchors.hasCameraRollAnchors() && anchors.cameraUpdateVa != 0;
     input.cameraRollBound            = mc::cameraRollAvailable();
@@ -432,11 +438,7 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
         removed = game::resolveEquipmentRemoval(c, packet.guard, packet.payload);
     {
         std::lock_guard lock(c.mutex);
-        if (c.mode == game::PacketCaptureMode::Off) return;
-        if (c.mode == game::PacketCaptureMode::ReplayRequests
-            && (packet.direction != game::PacketDirection::Outbound
-                || packet.packetId != core::protocol::PacketIds::SubChunkRequestPacket))
-            return;
+        if (!core::events::acceptsClientCapturePacket(c.mode, packet, std::nullopt)) return;
         if (!packet.synthetic && packet.direction == game::PacketDirection::Inbound
             && packet.guard.generation == c.generation && packet.guard.sessionId == game::runtime().worldSessionId()) {
             auto& state = c.observed;
@@ -554,4 +556,71 @@ void dispatchDimensionTransitionPending(game::Context& c, int32_t id) {
     deliver(c, &game::Events::dimensionPending, id);
 }
 void dispatchLocalViewFrame(game::Context& c, float dt) { deliver(c, &game::Events::localViewSample, dt); }
+std::string resolveStartupLocale(game::Context& c) {
+    std::string activeLocale = game::system::activeLocale(c);
+    auto        preference   = game::system::readPreference(c, game::PreferenceFile::Config);
+    if (auto* text = std::get_if<0>(&preference)) {
+        if (*text) {
+            configuration::Config config;
+            config.locale.clear();
+            if (configuration::parseConfigJson(**text, config)) {
+                if (!config.locale.empty() && config.locale != "auto") activeLocale = std::move(config.locale);
+            } else {
+                playback::log::warn(c, "Android config.json is malformed; using system locale");
+            }
+        }
+    } else if (auto* error = game::errorOf(preference)) {
+        playback::log::warn(c, "Android config.json unavailable ({}); using system locale", error->reason);
+    }
+    return activeLocale;
+}
+bool dispatchClientTickWithSync(game::Context& c, int delta, game::WorldGuard& tickGuard, int64_t& tickStartNs) {
+    auto const       guard = game::currentGuard(c);
+    game::WorldGuard published;
+    {
+        std::lock_guard lock(c.mutex);
+        published = c.session.guard;
+    }
+    if (guard != published) dispatchSessionChanged(c, game::client::sessionState(c));
+    tickGuard   = guard;
+    tickStartNs = game::system::steadyNowNs(c);
+    return dispatchClientTick(c, {++c.clientTick, delta * .05, tickStartNs, guard, {}});
+}
+int64_t syncSessionBeforeUpdate(
+    game::Context&            c,
+    game::SessionState const& previous,
+    game::SessionState const& current,
+    bool&                     eglReady,
+    bool&                     launchReady,
+    game::WorldGuard const&   tickGuard,
+    int64_t                   tickStartNs
+) {
+    bool const ready  = AndroidEglOverlay::instance().isEglReady();
+    bool const launch = game::runtime().canLaunchReplayWorld();
+    if (playback::core::replay::hasSessionStateChanged(previous, current) || ready != eglReady || launch != launchReady) {
+        dispatchSessionChanged(c, current);
+        eglReady    = ready;
+        launchReady = launch;
+    }
+    std::optional<game::PacketView> formClose;
+    if (current.guard == previous.guard && current.inWorld && previous.screenName == "third_party_server_screen"
+        && current.screenName != previous.screenName) {
+        std::lock_guard lock(c.mutex);
+        formClose =
+            core::events::makeClientFormClosePacket(c.mode, previous.screenName, current.screenName, true, true);
+    }
+    if (formClose) {
+        // Local form responses have no server echo. ClientboundCloseScreen has an empty body.
+        formClose->guard        = current.guard;
+        formClose->connectionId = current.connectionId;
+        dispatchPacket(c, *formClose);
+    }
+    auto const now = game::system::steadyNowNs(c);
+    if (tickStartNs && current.guard == tickGuard && now > tickStartNs) {
+        constexpr float tickNs   = 50'000'000.f;
+        auto const      fraction = static_cast<float>(now - tickStartNs) / tickNs;
+        dispatchLocalViewFrame(c, std::clamp(fraction, 0.f, 1.f));
+    }
+    return now;
+}
 } // namespace playback::platform::android::mc

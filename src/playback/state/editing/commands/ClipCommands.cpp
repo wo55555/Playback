@@ -66,6 +66,10 @@ bool isFullRangeDefault(model::CameraEntity const& camera, int totalTicks) noexc
 std::string defaultSceneName(model::EditorStateExt const& state) {
     for (size_t next = state.scenes.size() + 1;; ++next) {
         auto candidate = "playback.refactorEditor.defaults.scene"_tr(next);
+        if (candidate == "playback.refactorEditor.defaults.scene" || candidate.empty()
+            || candidate == "playback.refactorEditor.defaults.scene"_tr(next + 1)) {
+            candidate = "Scene " + std::to_string(next);
+        }
         if (std::ranges::none_of(state.scenes, [&](auto const& scene) { return scene.name == candidate; })) {
             return candidate;
         }

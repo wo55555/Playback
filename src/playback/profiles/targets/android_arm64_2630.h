@@ -26,7 +26,7 @@ inline constexpr FieldBinding kOfflineBaselineFields[] = {
     {"android.lrc.m_camera_forward",         0x628u},
     {"android.slot.ci_update",               25u   },
     {"android.slot.ci_get_local_player",     32u   },
-    {"android.slot.ci_get_level",            171u  },
+    {"android.slot.ci_get_level",            170u  },
     {"android.slot.ci_get_options",          176u  },
     {"android.slot.ci_get_level_renderer",   189u  },
     {"android.slot.level_tick",              118u  },
@@ -39,7 +39,7 @@ inline constexpr FieldBinding kOfflineBaselineFields[] = {
 } // namespace offline_baseline
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.30", "26.30", 2630, 0);
+    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.30", "26.30", 2630, 1001);
 
     profile.fingerprint.expectedBuildLabel = "android-arm64-26.3x";
     profile.fingerprint.elfBuildIdHex      = {};

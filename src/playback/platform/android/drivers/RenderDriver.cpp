@@ -1,7 +1,7 @@
+#include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include <algorithm>
-#include <cmath>
 
 namespace playback::game {
 namespace {
@@ -18,37 +18,25 @@ void  convert(FrameCaptureReceipt& r, FrameCaptureRequest const& q) {
         return;
     }
     auto w = q.targetWidth ? q.targetWidth : r.width, h = q.targetHeight ? q.targetHeight : r.height;
-    if (!w || !h || w > r.width || h > r.height || r.width > 32768 || r.height > 32768
+    if (!w || !h || w > r.width || h > r.height || r.width > core::replay::kMaxRenderFrameDimension
+        || r.height > core::replay::kMaxRenderFrameDimension
         || r.rgbaBytes.size() != size_t(r.width) * r.height * 4) {
         r.error = invalid("requestFrameCapture");
         r.rgbaBytes.clear();
         return;
     }
     if (q.alphaKey) {
-        auto key = *q.alphaKey;
-        for (size_t i = 0; i < r.rgbaBytes.size(); i += 4) {
-            auto p = r.rgbaBytes.data() + i;
-            if ((uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | uint32_t(p[2])) == key) p[3] = std::byte{};
-        }
+        core::replay::applyChromaKeyRgba(r.rgbaBytes, *q.alphaKey);
         r.alphaKeyed = true;
     }
     if (w == r.width && h == r.height) return;
-    std::vector<std::byte> pixels(size_t(w) * h * 4);
-    for (uint32_t y = 0; y < h; ++y)
-        for (uint32_t x = 0; x < w; ++x) {
-            uint64_t sum[4]{};
-            unsigned count{};
-            for (auto j = y * r.height / h; j < (y + 1) * r.height / h; ++j)
-                for (auto i = x * r.width / w; i < (x + 1) * r.width / w; ++i) {
-                    auto src = r.rgbaBytes.data() + (size_t(j) * r.width + i) * 4;
-                    for (unsigned k = 0; k < 4; ++k) sum[k] += uint8_t(src[k]);
-                    ++count;
-                }
-            for (unsigned k = 0; k < 4; ++k) pixels[(size_t(y) * w + x) * 4 + k] = std::byte(sum[k] / count);
-        }
-    r.width     = w;
-    r.height    = h;
-    r.rgbaBytes = std::move(pixels);
+    if (!core::replay::boxDownsampleRgba(r.rgbaBytes, r.width, r.height, w, h, r.rgbaBytes)) {
+        r.error = failure(ErrorCode::Failed, "requestFrameCapture", "Pixel conversion failed");
+        r.rgbaBytes.clear();
+        return;
+    }
+    r.width  = w;
+    r.height = h;
 }
 void finishCapture(Context& c, Ticket id, FrameCaptureReceipt r) {
     CaptureWork work;
@@ -113,12 +101,15 @@ void completeNativeScene(Context& c) {
                 renderHeight = c.offline->height * c.offline->sampleCount;
             }
         }
-        if (!capture)
-            for (auto& [seq, work] : c.captures)
-                if (work.request.purpose == CapturePurpose::Thumbnail && !work.submitted) {
-                    capture = Ticket{c.generation, seq};
-                    break;
+        if (auto const selected = core::replay::selectReplayCaptureSequence(
+                capture ? std::optional<uint64_t>(capture->sequence) : std::nullopt,
+                c.captures,
+                [](CaptureWork const& work) {
+                    return work.request.purpose == CapturePurpose::Thumbnail && !work.submitted;
                 }
+            )) {
+            if (!capture) capture = Ticket{c.generation, *selected};
+        }
         if (capture) {
             auto it = c.captures.find(capture->sequence);
             if (it == c.captures.end() || it->second.submitted) capture.reset();
@@ -126,8 +117,12 @@ void completeNativeScene(Context& c) {
                 it->second.submitted = true;
                 auto const& request  = it->second.request;
                 frame                = request.frameIndex;
-                if (request.purpose == CapturePurpose::Thumbnail && !request.alphaKey && request.targetWidth > 0
-                    && request.targetHeight > 0) {
+                if (core::replay::canUseDirectThumbnailScale(
+                        request.purpose == CapturePurpose::Thumbnail,
+                        request.alphaKey,
+                        request.targetWidth,
+                        request.targetHeight
+                    )) {
                     targetWidth  = request.targetWidth;
                     targetHeight = request.targetHeight;
                 }
@@ -164,8 +159,15 @@ void completeNativeScene(Context& c) {
     receipt.sceneSubmitted    = receipt.clockApplied
                              && (!step->sample.capture || (capture == step->sample.capture && submitted));
     auto const transition     = rt.readDimensionTransitionSnapshot();
-    receipt.uiStable          = receipt.clockApplied && transition.readyToRender && transition.playerAvailable
-                             && transition.clientAvailable && !transition.loadingScreenVisible && !transition.waitingForAck;
+    // Android exposes a single transition screen for loading and progress.
+    receipt.uiStable = core::replay::isRenderUiStable({
+        .clockApplied          = receipt.clockApplied,
+        .inWorldNoMenu         = transition.readyToRender && transition.playerAvailable && transition.clientAvailable,
+        .noLoadingScreen       = !transition.loadingScreenVisible,
+        .noProgressScreen      = !transition.loadingScreenVisible,
+        .noWorldProgressScreen = !transition.loadingScreenVisible,
+        .noPendingAck          = !transition.waitingForAck,
+    });
     receipt.renderSizeChanged = renderWidth && rt.isExportRenderSizeActive();
     auto metrics              = render::surfaceMetrics(c);
     if (auto e = errorOf(metrics)) {
@@ -189,8 +191,15 @@ void completeNativeScene(Context& c) {
 }
 namespace render {
 namespace {
+core::replay::OfflineRenderSpec offlineSpec(OfflineRenderSettings const& settings) {
+    return {settings.width, settings.height, settings.capacity, settings.sampleCount};
+}
+
 class AndroidRenderDriver final : public game::IRenderCap {
     Context& mContext;
+    // EGL readbacks are per-frame. Keep the first export's key (including no key) under mContext.mutex.
+    core::replay::ReplayCaptureKey mExportKey{};
+    bool                           mEnding{};
 
 public:
     explicit AndroidRenderDriver(Context& c) noexcept : mContext(c) {}
@@ -216,44 +225,68 @@ Result<Ticket> AndroidRenderDriver::requestFrameCapture(
     std::function<void(FrameCaptureReceipt)> done
 ) {
     auto& c = mContext;
-    if (!done || q.ptsDenominator <= 0 || bool(q.targetWidth) != bool(q.targetHeight) || q.targetWidth > 32768
-        || q.targetHeight > 32768 || q.alphaKey.value_or(0) > 0xffffff)
+    core::replay::FrameCaptureSpec const spec{
+        .isExport       = q.purpose == CapturePurpose::Export,
+        .hasCallback    = bool(done),
+        .targetWidth    = q.targetWidth,
+        .targetHeight   = q.targetHeight,
+        .ptsDenominator = q.ptsDenominator,
+        .alphaKey       = q.alphaKey,
+        .purposeValid   = q.purpose == CapturePurpose::Thumbnail || q.purpose == CapturePurpose::Export,
+    };
+    if (core::replay::validateFrameCaptureSpec(spec, {}, {}, false) != core::replay::RenderValidationResult::Ok)
         return invalid("requestFrameCapture");
     if (&c != &activeContext() || !g.sessionId || g != currentGuard(c))
         return failure(ErrorCode::StaleSession, "requestFrameCapture", "Invalid session");
     if (!isOk(surfaceMetrics()) || !runtime().isExportClockHooksInstalled()) return unavailable("requestFrameCapture");
     std::lock_guard lock(c.mutex);
-    bool            exporting = q.purpose == CapturePurpose::Export;
-    if (exporting && (!c.offline || c.renderGuard != g))
+    if (mEnding) return busy();
+    std::optional<core::replay::OfflineRenderSpec> activeOffline;
+    if (c.offline) activeOffline = offlineSpec(*c.offline);
+    if (spec.isExport && (!activeOffline || c.renderGuard != g))
         return unavailable("requestFrameCapture", "Offline session inactive");
-    auto n = std::count_if(c.captures.begin(), c.captures.end(), [&](auto const& pair) {
-        return pair.second.request.purpose == q.purpose;
-    });
-    if (n >= (exporting ? c.offline->capacity : 1)) return busy();
-    auto request = q;
-    if (exporting && c.offline->width) {
-        if (q.targetWidth && (q.targetWidth != c.offline->width || q.targetHeight != c.offline->height))
-            return invalid("requestFrameCapture");
-        request.targetWidth  = c.offline->width;
-        request.targetHeight = c.offline->height;
+    auto const isExportWork = [](CaptureWork const& work) {
+        return work.request.purpose == CapturePurpose::Export;
+    };
+    auto const frameIndexOf = [](CaptureWork const& work) { return work.request.frameIndex; };
+    core::replay::ReplayCaptureQueueFacts facts{};
+    facts.exportOpen = mExportKey.locked;
+    facts.ending     = mEnding;
+    for (auto const& [_, work] : c.captures) {
+        if (isExportWork(work)) ++facts.exportCount;
+        else facts.thumbnailPending = true;
     }
-    auto id = c.ticket();
+    if (spec.isExport) {
+        facts.duplicateExportFrame = core::replay::hasDuplicateExportFrameIndex(
+            c.captures, q.frameIndex, isExportWork, frameIndexOf
+        );
+    }
+    auto const admission = core::replay::planReplayCaptureAdmission(spec, activeOffline, facts);
+    if (admission.busy) return busy();
+    if (spec.isExport) {
+        auto const result = core::replay::validateFrameCaptureSpec(
+            spec, activeOffline, mExportKey.value, mExportKey.locked
+        );
+        if (result != core::replay::RenderValidationResult::Ok) return invalid("requestFrameCapture");
+    }
+    auto request         = q;
+    request.targetWidth  = admission.width;
+    request.targetHeight = admission.height;
+    auto id              = c.ticket();
     c.captures.emplace(id.sequence, CaptureWork{g, request, std::move(done)});
+    if (admission.lockKey) core::replay::commitReplayCaptureKey(mExportKey, spec);
     return id;
 }
 Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettings const& settings) {
     auto& c = mContext;
     return onGameThread(c, "beginOfflineRender", g, [&](Runtime& rt) -> Status {
+        if (!core::replay::validateOfflineRenderSpec(offlineSpec(settings))) return invalid("beginOfflineRender");
         auto const renderWidth  = uint64_t(settings.width) * settings.sampleCount;
         auto const renderHeight = uint64_t(settings.height) * settings.sampleCount;
-        if (!settings.capacity || !settings.sampleCount || bool(settings.width) != bool(settings.height)
-            || (!settings.width && settings.sampleCount != 1) || renderWidth > 16384 || renderHeight > 16384)
-            return invalid("beginOfflineRender");
-        // ecoMode is a desktop scheduling hint; Android accepts it without changing policy.
         if (&c != &activeContext() || !isOk(surfaceMetrics())) return unavailable("beginOfflineRender");
         {
             std::lock_guard lock(c.mutex);
-            if (c.offline || c.renderCallbacks) return busy();
+            if (c.offline || mEnding || c.renderCallbacks) return busy();
         }
         bool install = !rt.isExportClockHooksInstalled();
         if (install && !rt.setExportClockHooksEnabled(true)) return unavailable("exportClock");
@@ -265,6 +298,7 @@ Status AndroidRenderDriver::beginOfflineRender(WorldGuard g, OfflineRenderSettin
         }
         rt.beginOfflineRenderTime();
         rt.setExportThrottlingDisabled(settings.disableThrottling);
+        rt.applyExportEcoMode(settings.ecoMode);
         std::lock_guard lock(c.mutex);
         c.offline      = settings;
         c.renderGuard  = g;
@@ -278,15 +312,22 @@ Result<Ticket> AndroidRenderDriver::renderSample(
 ) {
     auto& c = mContext;
     return onGameThread<Ticket>(c, "renderSample", g, [&](Runtime& rt) -> Result<Ticket> {
-        if (!done || !sample.replayTime.isValid() || !sample.clientTime.isValid() || !std::isfinite(sample.deltaTicks)
-            || sample.deltaTicks < 0 || sample.wholeTicks < 0 || sample.pass > RenderPass::Capture
-            || bool(sample.capture) != (sample.pass == RenderPass::Capture))
-            return invalid("renderSample");
+        core::replay::RenderSampleSpec const spec{
+            .hasCallback     = bool(done),
+            .replayTimeValid = sample.replayTime.isValid(),
+            .clientTimeValid = sample.clientTime.isValid(),
+            .hasCapture      = sample.capture.has_value(),
+            .passValid       = sample.pass <= RenderPass::Capture,
+            .passIsCapture   = sample.pass == RenderPass::Capture,
+            .deltaTicks      = sample.deltaTicks,
+            .wholeTicks      = sample.wholeTicks,
+        };
+        if (!core::replay::validateRenderSampleSpec(spec)) return invalid("renderSample");
         if (!isOk(surfaceMetrics()) || !rt.isExportClockHooksInstalled()) return unavailable("renderSample");
         std::unique_lock lock(c.mutex);
         auto validate = [&]() -> std::optional<Error> {
             if (!c.offline || c.renderGuard != g) return unavailable("renderSample");
-            if (c.step) return busy();
+            if (c.step || mEnding) return busy();
             if (!sample.capture) return {};
             auto it = c.captures.find(sample.capture->sequence);
             if (sample.capture->generation != c.generation || it == c.captures.end() || it->second.guard != g
@@ -330,17 +371,32 @@ Status AndroidRenderDriver::endOfflineRender() {
     bool                      restore{};
     {
         std::lock_guard lock(c.mutex);
-        if (c.renderCallbacks) return busy();
+        if (c.renderCallbacks || mEnding) return busy();
         if (!c.offline) return okStatus();
+        mEnding = true;
         c.offline.reset();
+        mExportKey = {};
         step    = std::exchange(c.step, {});
         restore = c.restoreClock;
     }
+    struct EndingGuard {
+        Context& ctx;
+        bool&    ending;
+        ~EndingGuard() {
+            std::lock_guard lock(ctx.mutex);
+            ending = false;
+        }
+    } endingGuard{c, mEnding};
     auto& rt = runtime();
     if (step) rt.finishOfflineRenderTime();
     rt.endOfflineRenderTime();
     rt.restoreExportRenderSize();
     rt.setExportThrottlingDisabled(false);
+    if (rt.isOnGameThread()) {
+        rt.applyExportEcoMode(false);
+    } else {
+        rt.enqueueGameThreadCallback([] { runtime().applyExportEcoMode(false); });
+    }
     if (restore) rt.setExportClockHooksEnabled(false);
     if (step) {
         RenderReceipt r;
@@ -360,7 +416,22 @@ Status AndroidRenderDriver::releaseRenderResources() {
     auto& c = mContext;
     auto status = endOfflineRender();
     if (!isOk(status)) return status;
-    cancelCaptures(c, true);
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.renderCallbacks || mEnding) return busy();
+        mEnding = true;
+    }
+    {
+        struct EndingGuard {
+            Context& ctx;
+            bool&    ending;
+            ~EndingGuard() {
+                std::lock_guard lock(ctx.mutex);
+                ending = false;
+            }
+        } endingGuard{c, mEnding};
+        cancelCaptures(c, true);
+    }
     {
         std::lock_guard lock(c.mutex);
         if (c.renderCallbacks) return busy();

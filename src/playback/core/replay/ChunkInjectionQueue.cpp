@@ -2,11 +2,12 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -15,7 +16,7 @@ namespace {
 namespace Id = protocol::PacketIds;
 using Status = ChunkDrainStatus;
 constexpr size_t kPacketLimit = 32u * 1024u * 1024u;
-constexpr uint64_t kWaitLimitNs = 10'000'000'000ull;
+constexpr uint64_t kWaitLimitNs = 30'000'000'000ull;
 
 bool validColumn(int64_t x, int64_t z) {
     constexpr auto low  = INT32_MIN / 16;
@@ -109,6 +110,52 @@ bool readLevel(Reader r, int32_t dim, ChunkColumnKey& pos) {
     };
     return body(r, false) || (count < UINT32_MAX - 1u && body(r, true));
 }
+
+struct ColumnHasher {
+    uint64_t h1 = 14695981039346656037ull; // FNV-1a 64-bit offset basis.
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;   // SplitMix64 seed.
+
+    static uint64_t splitmix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    }
+
+    void mixU64(uint64_t value) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            h1 ^= (value >> (i * 8)) & 0xffu;
+            h1 *= 1099511628211ull;
+        }
+        h2 = splitmix64(h2 ^ value);
+    }
+
+    void mixBytes(std::string_view bytes) noexcept {
+        mixU64(bytes.size());
+        for (unsigned char c : bytes) {
+            h1 ^= c;
+            h1 *= 1099511628211ull;
+        }
+        size_t i = 0;
+        for (; i + 8 <= bytes.size(); i += 8) {
+            uint64_t word = 0;
+            std::memcpy(&word, bytes.data() + i, 8);
+            h2 = splitmix64(h2 ^ word);
+        }
+        if (i < bytes.size()) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, bytes.data() + i, bytes.size() - i);
+            h2 = splitmix64(h2 ^ tail);
+        }
+    }
+
+    void mixPacket(ChunkPacket const& pkt) noexcept {
+        mixU64(pkt.packetId);
+        mixU64(pkt.serializationMode.has_value() ? 1u : 0u);
+        mixU64(pkt.serializationMode.value_or(0u));
+        mixBytes(pkt.payload);
+    }
+};
 } // namespace
 
 bool validateSubChunkPayload(SubChunkPayload const& p, std::string* error) {
@@ -221,7 +268,80 @@ bool ChunkInjectionQueue::parse(int32_t dim, Packet& packet, Index& index) {
     return readEntries(header, false) || readEntries(header, true);
 }
 
-bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets, bool snapshot) {
+ChunkInjectionQueue::ColumnSignature
+ChunkInjectionQueue::computeColumnSignature(Column const& column, CachedColumn const& cached) noexcept {
+    ColumnHasher hasher;
+    auto const [dim, x, z] = column;
+    hasher.mixU64(static_cast<uint64_t>(static_cast<uint32_t>(dim)));
+    hasher.mixU64(static_cast<uint64_t>(static_cast<uint32_t>(x)));
+    hasher.mixU64(static_cast<uint64_t>(static_cast<uint32_t>(z)));
+
+    uint64_t totalBytes  = 0;
+    uint64_t packetCount = 0;
+    hasher.mixU64(cached.base.packetId ? 1u : 0u);
+    if (cached.base.packetId) {
+        hasher.mixPacket(cached.base);
+        totalBytes += cached.base.payload.size();
+        ++packetCount;
+    }
+    hasher.mixU64(cached.sections.size());
+    for (auto const& [y, sectionPacket] : cached.sections) {
+        hasher.mixU64(static_cast<uint64_t>(static_cast<uint8_t>(y)));
+        hasher.mixPacket(sectionPacket);
+        totalBytes += sectionPacket.payload.size();
+        ++packetCount;
+    }
+    return {hasher.h1, hasher.h2, totalBytes, packetCount};
+}
+
+void ChunkInjectionQueue::promoteAppliedColumns() {
+    if (mPendingSignatures.empty()) return;
+    std::set<Column> stillQueued;
+    for (auto const& packet : mPackets) {
+        for (auto const& [column, _] : packet.columns) stillQueued.insert(column);
+    }
+    for (auto it = mPendingSignatures.begin(); it != mPendingSignatures.end();) {
+        auto const& column = it->first;
+        if (stillQueued.contains(column) || mPending.contains(column) || mLanding.contains(column)
+            || mWaitingSince.contains(column) || mSubChunkBusySince.contains(column)
+            || mReloadingBases.contains(column) || mDirtyColumns.contains(column)) {
+            ++it;
+            continue;
+        }
+        auto cachedIt = mIndex.find(column);
+        if (cachedIt == mIndex.end() || !cachedIt->second.base.packetId) {
+            it = mPendingSignatures.erase(it);
+            continue;
+        }
+        bool allNotified = true;
+        if (!cachedIt->second.sections.empty()) {
+            auto receiptIt = mReceipts.find(column);
+            if (receiptIt == mReceipts.end()) {
+                allNotified = false;
+            } else {
+                for (auto const& [y, _] : cachedIt->second.sections) {
+                    if (!receiptIt->second.contains(y)) {
+                        allNotified = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (allNotified) {
+            mAppliedSignatures.insert_or_assign(column, it->second);
+            it = mPendingSignatures.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool ChunkInjectionQueue::enqueue(
+    int32_t                     dim,
+    std::vector<ChunkPacket>    packets,
+    bool                        snapshot,
+    ColumnResidencyCheck const& isColumnResident
+) {
     if (dim < 0 || (packets.empty() && !snapshot)) return false;
     std::deque<Packet> staged;
     Index index;
@@ -230,36 +350,162 @@ bool ChunkInjectionQueue::enqueue(int32_t dim, std::vector<ChunkPacket> packets,
         if (!parse(dim, packet, index)) return false;
     }
     if (snapshot) {
-        // Install all column bases before processing dependent sections, preserving order within each group.
-        std::stable_partition(staged.begin(), staged.end(), [](Packet const& p) {
-            return p.data.packetId == Id::FullChunkData;
-        });
-        cancel();
-        mSnapshotPending = !staged.empty();
-        mPackets.swap(staged);
-        mIndex.swap(index);
-    } else {
+        // Cross-dimension snapshots must never reuse columns from a previous dimension.
+        if (mActiveDimension.has_value() && *mActiveDimension != dim) {
+            cancel();
+        }
+        std::set<Column>                  reusedColumns;
+        std::map<Column, ColumnSignature> incomingPendingSignatures;
+        for (auto const& [column, cached] : index) {
+            if (!cached.base.packetId) continue;
+            auto const sig       = computeColumnSignature(column, cached);
+            auto const appliedIt = mAppliedSignatures.find(column);
+            bool       reusable  = appliedIt != mAppliedSignatures.end() && appliedIt->second == sig
+                && !mDirtyColumns.contains(column) && !mPending.contains(column) && !mLanding.contains(column)
+                && !mWaitingSince.contains(column) && !mSubChunkBusySince.contains(column)
+                && !mReloadingBases.contains(column);
+            if (reusable && !cached.sections.empty()) {
+                auto const receiptIt = mReceipts.find(column);
+                if (receiptIt == mReceipts.end()) {
+                    reusable = false;
+                } else {
+                    for (auto const& [y, _] : cached.sections) {
+                        if (!receiptIt->second.contains(y)) {
+                            reusable = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (reusable && isColumnResident) {
+                auto const [colDim, colX, colZ] = column;
+                reusable                        = isColumnResident(colDim, colX, colZ);
+            }
+            if (reusable) reusedColumns.insert(column);
+            else incomingPendingSignatures.insert_or_assign(column, sig);
+        }
+
+        // Install all column bases before dependent sections, preserving order within each group.
+        std::deque<Packet>                  bases;
+        std::deque<Packet>                  sections;
+        std::set<std::pair<Column, int8_t>> emittedSplitSections;
+        for (auto& packet : staged) {
+            if (packet.data.packetId == Id::FullChunkData) {
+                auto const& column = packet.columns.begin()->first;
+                if (!reusedColumns.contains(column)) bases.push_back(std::move(packet));
+                continue;
+            }
+            bool anyReused = false;
+            bool anyNeeded = false;
+            for (auto const& [column, _] : packet.columns) {
+                if (reusedColumns.contains(column)) anyReused = true;
+                else anyNeeded = true;
+            }
+            if (!anyNeeded) continue;
+            if (!anyReused) {
+                sections.push_back(std::move(packet));
+                continue;
+            }
+            // Mixed multi-column SubChunkPacket: emit only single-entry packets for non-reused columns.
+            for (auto const& [column, ys] : packet.columns) {
+                if (reusedColumns.contains(column)) continue;
+                auto const& cachedSections = index.at(column).sections;
+                for (auto y : ys) {
+                    if (!emittedSplitSections.emplace(column, y).second) continue;
+                    sections.push_back({cachedSections.at(y), {{column, {y}}}});
+                }
+            }
+        }
+
+        for (auto it = mIndex.begin(); it != mIndex.end();) {
+            if (reusedColumns.contains(it->first)) ++it;
+            else it = mIndex.erase(it);
+        }
+        for (auto it = mReceipts.begin(); it != mReceipts.end();) {
+            if (reusedColumns.contains(it->first)) ++it;
+            else it = mReceipts.erase(it);
+        }
+        for (auto it = mAppliedSignatures.begin(); it != mAppliedSignatures.end();) {
+            if (reusedColumns.contains(it->first)) ++it;
+            else it = mAppliedSignatures.erase(it);
+        }
+        ++mGeneration;
+        mPackets.clear();
+        mPending.clear();
+        mPendingSignatures.clear();
+        mReloadingBases.clear();
+        mLanding.clear();
+        mWaitingSince.clear();
+        mSubChunkBusySince.clear();
+        mDirtyColumns.clear();
         for (auto& [column, cached] : index) {
+            if (!reusedColumns.contains(column)) mIndex[column] = std::move(cached);
+        }
+        mPendingSignatures = std::move(incomingPendingSignatures);
+        for (auto& packet : bases) mPackets.push_back(std::move(packet));
+        for (auto& packet : sections) mPackets.push_back(std::move(packet));
+        mActiveDimension = dim;
+        mSnapshotPending = !mPackets.empty();
+    } else {
+        if (mActiveDimension.has_value() && *mActiveDimension != dim) {
+            cancel();
+        }
+        mActiveDimension = dim;
+        for (auto& [column, cached] : index) {
+            mAppliedSignatures.erase(column);
+            mPendingSignatures.erase(column);
             auto& target = mIndex[column];
             if (cached.base.packetId) target.base = std::move(cached.base);
             for (auto& [y, entry] : cached.sections) target.sections[y] = std::move(entry);
         }
-        for (auto& packet : staged) mPackets.push_back(std::move(packet));
+        for (auto& packet : staged) {
+            packet.streaming = true;
+            for (auto const& [column, sections] : packet.columns) invalidateStreamingReceipts(column, sections);
+            mPackets.push_back(std::move(packet));
+        }
     }
     return true;
 }
 
+void ChunkInjectionQueue::invalidateStreamingReceipts(Column const& column, std::set<int8_t> const& sections) {
+    auto it = mReceipts.find(column);
+    if (it == mReceipts.end()) return;
+    // A base packet has no section coordinates and supersedes the entire column.
+    for (auto y : sections) it->second.erase(y);
+    if (sections.empty() || it->second.empty()) mReceipts.erase(it);
+}
+
+void ChunkInjectionQueue::invalidateColumn(int32_t dim, int32_t x, int32_t z) {
+    if (dim < 0) return;
+    Column const column{dim, x, z};
+    mAppliedSignatures.erase(column);
+    mPendingSignatures.erase(column);
+    mDirtyColumns.insert(column);
+}
+
+void ChunkInjectionQueue::invalidateDimension(int32_t dim) noexcept {
+    if (dim < 0) return;
+    std::erase_if(mAppliedSignatures, [dim](auto const& entry) { return std::get<0>(entry.first) == dim; });
+    std::erase_if(mPendingSignatures, [dim](auto const& entry) { return std::get<0>(entry.first) == dim; });
+}
+
 bool ChunkInjectionQueue::invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y) {
-    auto it = mReceipts.find({dim, x, z});
+    Column column{dim, x, z};
+    mAppliedSignatures.erase(column);
+    mPendingSignatures.erase(column);
+    auto it = mReceipts.find(column);
     if (it == mReceipts.end() || !it->second.erase(y)) return false;
     if (it->second.empty()) mReceipts.erase(it);
     return true;
 }
 
-bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const {
+bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y, bool allowUnreceipted) const {
     Column column{dim, x, z};
-    auto receipt = mReceipts.find(column);
-    if (receipt == mReceipts.end() || !receipt->second.contains(y)) return false;
+    if (mSubChunkBusySince.contains(column)) return false;
+    if (!allowUnreceipted) {
+        auto receipt = mReceipts.find(column);
+        if (receipt == mReceipts.end() || !receipt->second.contains(y)) return false;
+    }
     auto cached = mIndex.find(column);
     if (cached == mIndex.end() || !cached->second.sections.contains(y)) return false;
     auto pending = mPending.find(column);
@@ -271,8 +517,10 @@ bool ChunkInjectionQueue::canReload(int32_t dim, int32_t x, int32_t z, int8_t y)
     });
 }
 
-bool ChunkInjectionQueue::reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing) {
-    if (!canReload(dim, x, z, y)) return false;
+bool ChunkInjectionQueue::reloadMissing(
+    int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing, bool allowUnreceipted
+) {
+    if (!canReload(dim, x, z, y, allowUnreceipted)) return false;
     Column column{dim, x, z};
     auto const& cached = mIndex.at(column);
     if (columnMissing && !mReloadingBases.contains(column)) {
@@ -313,9 +561,16 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
     };
     try {
         if (mPackets.empty() && mPending.empty() && (mBulk || mLanding.empty())) return Status::Idle;
-        for (auto const& [column, since] : mWaitingSince) {
+        for (auto it = mWaitingSince.begin(); it != mWaitingSince.end();) {
+            auto const& [column, since] = *it;
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
                 auto const [dim, x, z] = column;
+                bool const loaded = hooks.isColumnReady(dim, x, z);
+                if (generation != mGeneration) return fail();
+                if (loaded) {
+                    it = mWaitingSince.erase(it);
+                    continue;
+                }
                 auto const waitedMs    = (uint64_t(now) - uint64_t(since)) / 1'000'000ull;
                 playback::log::error(
                     game::activeContext(),
@@ -327,6 +582,7 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
                 );
                 return fail();
             }
+            ++it;
         }
         for (auto const& [column, since] : mSubChunkBusySince) {
             if (now >= since && uint64_t(now) - uint64_t(since) >= kWaitLimitNs) {
@@ -377,12 +633,24 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
             } else {
                 if (!hooks.dispatchPacket(data.packetId, data.payload) || generation != mGeneration) return fail();
             }
-            for (auto& [column, sections] : packet.columns) mPending[column].merge(sections);
+            for (auto& [column, sections] : packet.columns) {
+                auto& pending = mPending[column];
+                if (packet.streaming) {
+                    // An older packet may have been notified since enqueue (budget limit or Busy retry).
+                    invalidateStreamingReceipts(column, sections);
+                    if (!sub) pending.clear();
+                }
+                pending.merge(sections);
+            }
             --budget;
         }
         for (auto it = mPending.begin(); it != mPending.end() && !expired();) {
             auto const column = it->first;
             auto const [dim, x, z] = column;
+            if (mSubChunkBusySince.contains(column)) {
+                ++it;
+                continue;
+            }
             if (!ready(column)) {
                 if (generation != mGeneration) return fail();
                 ++it;
@@ -398,11 +666,16 @@ ChunkDrainStatus ChunkInjectionQueue::drain(
             mReloadingBases.erase(column);
             it = mPending.erase(it);
         }
-        while (!mBulk && !mLanding.empty() && !expired()) {
-            auto const [dim, x, z] = *mLanding.begin();
+        for (auto it = mLanding.begin(); !mBulk && it != mLanding.end() && !expired();) {
+            if (mSubChunkBusySince.contains(*it)) {
+                ++it;
+                continue;
+            }
+            auto const [dim, x, z] = *it;
             if (!hooks.markChunkDirty(dim, x, z) || generation != mGeneration) return fail();
-            mLanding.erase(mLanding.begin());
+            it = mLanding.erase(it);
         }
+        promoteAppliedColumns();
         if (!mPackets.empty() || !mPending.empty() || (!mBulk && !mLanding.empty())) return waiting();
         bool const snapshot = std::exchange(mSnapshotPending, false);
         return snapshot && !exportSeek && !mBulk ? Status::CompletedYieldOneTick : Status::Completed;
@@ -427,6 +700,7 @@ bool ChunkInjectionQueue::flushLanding(int32_t dim, ChunkDispatchHooks const& ho
             }
             it = mLanding.erase(it);
         }
+        promoteAppliedColumns();
         return true;
     } catch (...) {
         if (generation == mGeneration) cancel();
@@ -444,6 +718,64 @@ void ChunkInjectionQueue::cancel() noexcept {
     mLanding.clear();
     mWaitingSince.clear();
     mSubChunkBusySince.clear();
+    mAppliedSignatures.clear();
+    mPendingSignatures.clear();
+    mDirtyColumns.clear();
+    mActiveDimension.reset();
+    mSnapshotPending = false;
+}
+
+void ChunkInjectionQueue::cancelPendingForSnapshot() noexcept {
+    ++mGeneration;
+    auto const invalidate = [this](Column const& column) noexcept {
+        mAppliedSignatures.erase(column);
+        mReceipts.erase(column);
+        mIndex.erase(column);
+    };
+    for (auto const& packet : mPackets) {
+        for (auto const& [column, _] : packet.columns) invalidate(column);
+    }
+    for (auto const& [column, _] : mPending) invalidate(column);
+    for (auto const& column : mLanding) invalidate(column);
+    for (auto const& [column, _] : mWaitingSince) invalidate(column);
+    for (auto const& [column, _] : mSubChunkBusySince) invalidate(column);
+    for (auto const& column : mReloadingBases) invalidate(column);
+    for (auto const& [column, _] : mPendingSignatures) invalidate(column);
+    for (auto const& column : mDirtyColumns) invalidate(column);
+
+    for (auto it = mAppliedSignatures.begin(); it != mAppliedSignatures.end();) {
+        auto const& column = it->first;
+        auto const  cached = mIndex.find(column);
+        bool        valid  = cached != mIndex.end() && cached->second.base.packetId != 0;
+        if (valid && !cached->second.sections.empty()) {
+            auto const receipt = mReceipts.find(column);
+            if (receipt == mReceipts.end()) {
+                valid = false;
+            } else {
+                for (auto const& [y, _] : cached->second.sections) {
+                    if (!receipt->second.contains(y)) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (valid) {
+            ++it;
+        } else {
+            mReceipts.erase(column);
+            mIndex.erase(column);
+            it = mAppliedSignatures.erase(it);
+        }
+    }
+
+    mPackets.clear();
+    mPending.clear();
+    mReloadingBases.clear();
+    mLanding.clear();
+    mWaitingSince.clear();
+    mSubChunkBusySince.clear();
+    mPendingSignatures.clear();
     mSnapshotPending = false;
 }
 

@@ -1,14 +1,64 @@
 #pragma once
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/model/PacketIds.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::core::format {
+
+enum class PersistentPacketKind : std::uint8_t { Ignore, BlockUpdate, ItemUpdate };
+
+[[nodiscard]] constexpr PersistentPacketKind classifyPersistentPacket(std::uint16_t packetId) noexcept {
+    namespace PacketIds = protocol::PacketIds;
+    switch (packetId) {
+    case PacketIds::UpdateBlock:
+    case PacketIds::UpdateBlockSynced:
+    case PacketIds::UpdateSubChunkBlocks:
+        return PersistentPacketKind::BlockUpdate;
+    case PacketIds::PlayerEquipment:
+    case PacketIds::MobArmorEquipment:
+        return PersistentPacketKind::ItemUpdate;
+    default:
+        return PersistentPacketKind::Ignore;
+    }
+}
+
+struct PersistentSectionPlan {
+    std::int16_t absoluteY{};
+    std::int8_t  offsetY{};
+    bool         allAir{};
+};
+
+[[nodiscard]] constexpr std::optional<PersistentSectionPlan> planPersistentSection(
+    std::int64_t x,
+    std::int64_t y,
+    std::int64_t z,
+    std::int32_t columnX,
+    std::int32_t columnZ,
+    std::int32_t minY,
+    std::int32_t maxY,
+    bool         success,
+    bool         allAir,
+    bool         duplicate
+) noexcept {
+    if (x != columnX || z != columnZ || duplicate || (!success && !allAir)) return std::nullopt;
+    if (y < minY || y >= maxY || !std::in_range<std::int16_t>(y)) return std::nullopt;
+    auto const offsetY = y - minY;
+    if (!std::in_range<std::int8_t>(offsetY)) return std::nullopt;
+    return PersistentSectionPlan{static_cast<std::int16_t>(y), static_cast<std::int8_t>(offsetY), allAir};
+}
+
+[[nodiscard]] constexpr bool persistentSectionBytesValid(bool allAir, std::string_view bytes) noexcept {
+    return allAir || !bytes.empty();
+}
 
 struct PersistentSubChunkData {
     int8_t      offsetX{0};
@@ -22,6 +72,12 @@ struct PersistentSubChunkData {
     bool operator==(PersistentSubChunkData const&) const = default;
 };
 
+[[nodiscard]] constexpr int8_t normalizeHeightMapType(int rawType, bool hasData) noexcept {
+    if (rawType < 0 || rawType > 3) return 0;
+    if (rawType == 1 && !hasData) return 0;
+    return static_cast<int8_t>(rawType);
+}
+
 struct PersistentChunkColumn {
     static constexpr int32_t FormatVersion = 1;
 
@@ -34,6 +90,92 @@ struct PersistentChunkColumn {
 
     bool operator==(PersistentChunkColumn const&) const = default;
 };
+
+[[nodiscard]] constexpr bool persistentUsesSignedBlockY(std::int32_t version) noexcept {
+    return version >= 944;
+}
+
+[[nodiscard]] constexpr bool persistentBlockBatchValid(std::size_t count, std::optional<std::size_t> remaining) noexcept {
+    return count <= 4096 && (!remaining || count <= *remaining / 7);
+}
+
+enum class PersistentRuntimeLookup : std::uint8_t { PaletteHash, Sequential, ScanHash, Skip };
+
+[[nodiscard]] constexpr PersistentRuntimeLookup planPersistentRuntimeLookup(
+    bool          hashed,
+    bool          hashModeKnown,
+    std::uint32_t id,
+    std::size_t   count,
+    bool          paletteTried,
+    bool          sequentialTried,
+    bool          canScan
+) noexcept {
+    using Lookup = PersistentRuntimeLookup;
+    if (!paletteTried && (hashed || !hashModeKnown)) return Lookup::PaletteHash;
+    if (!sequentialTried && !hashed && id < count) return Lookup::Sequential;
+    // Packet normalization can replace a sequential ID with a portable hash.
+    return canScan && count > 0 ? Lookup::ScanHash : Lookup::Skip;
+}
+
+[[nodiscard]] constexpr bool persistentBlockRecordable(bool resolved, std::string_view nbt) noexcept {
+    return resolved && !nbt.empty();
+}
+
+enum class PersistentBlockPreflightAction : std::uint8_t {
+    Proceed,
+    FailInvalidLayer,
+    FailOutOfHeight,
+    DeferMissingChunk,
+    SkipIdempotent,
+};
+
+[[nodiscard]] constexpr PersistentBlockPreflightAction preflightPersistentBlockUpdate(
+    std::uint32_t layer,
+    std::int32_t  y,
+    std::int32_t  minY,
+    std::int32_t  maxY,
+    bool          chunkLoaded,
+    bool          matchesExisting
+) noexcept {
+    using Action = PersistentBlockPreflightAction;
+    if (layer > 1) return Action::FailInvalidLayer;
+    if (y < minY || y >= maxY) return Action::FailOutOfHeight;
+    if (!chunkLoaded) return Action::DeferMissingChunk;
+    return matchesExisting ? Action::SkipIdempotent : Action::Proceed;
+}
+
+struct PersistentBlockBatchCounts {
+    std::size_t applied{};
+    std::size_t idempotent{};
+    std::size_t failed{};
+};
+
+[[nodiscard]] constexpr std::size_t effectiveAppliedBlockCount(PersistentBlockBatchCounts c) noexcept {
+    return c.applied + c.idempotent;
+}
+
+enum class BlockNbtVersionAction : std::uint8_t { Keep, Patch, Defer, Fail };
+
+struct BlockNbtVersionPlan {
+    BlockNbtVersionAction action{BlockNbtVersionAction::Fail};
+    std::int32_t          targetVersion{};
+};
+
+[[nodiscard]] constexpr BlockNbtVersionPlan planBlockNbtVersion(
+    bool                        validCompound,
+    bool                        hasVersionKey,
+    std::optional<std::int32_t> encodedVersion,
+    std::optional<std::int32_t> existingVersion,
+    std::optional<std::int32_t> paletteVersion
+) noexcept {
+    if (!validCompound || (hasVersionKey && !encodedVersion)) {
+        return {BlockNbtVersionAction::Fail, 0};
+    }
+    if (hasVersionKey) return {BlockNbtVersionAction::Keep, *encodedVersion};
+    if (existingVersion) return {BlockNbtVersionAction::Patch, *existingVersion};
+    if (paletteVersion) return {BlockNbtVersionAction::Patch, *paletteVersion};
+    return {BlockNbtVersionAction::Defer, 0};
+}
 
 struct PersistentBlockUpdateEntry {
     int32_t     x{0};
@@ -63,6 +205,38 @@ enum class PersistentItemSlotKind : uint8_t {
     ArmorFeet  = 5,
     ArmorBody  = 6,
 };
+
+inline constexpr std::array<PersistentItemSlotKind, 5> kPersistentArmorSlots{
+    PersistentItemSlotKind::ArmorHead,
+    PersistentItemSlotKind::ArmorChest,
+    PersistentItemSlotKind::ArmorLegs,
+    PersistentItemSlotKind::ArmorFeet,
+    PersistentItemSlotKind::ArmorBody,
+};
+
+enum class PersistentItemCaptureAction : std::uint8_t { EmitEmpty, EmitNonEmpty, Invalid };
+
+[[nodiscard]] constexpr PersistentItemCaptureAction
+planPersistentItemCapture(bool sourceNonEmpty, std::string_view nbt) noexcept {
+    using Action = PersistentItemCaptureAction;
+    if (!sourceNonEmpty) return Action::EmitEmpty;
+    return nbt.empty() ? Action::Invalid : Action::EmitNonEmpty;
+}
+
+[[nodiscard]] constexpr std::optional<PersistentItemSlotKind>
+mapEquipmentContainerToPersistentSlot(std::uint8_t containerId) noexcept {
+    if (containerId == 0) return PersistentItemSlotKind::MainHand;
+    if (containerId == 119) return PersistentItemSlotKind::Offhand;
+    return std::nullopt;
+}
+
+enum class PersistentItemDecodeMode : std::uint8_t { ClearEmpty, DecodeNonEmpty, InvalidMissingNbt };
+
+[[nodiscard]] constexpr PersistentItemDecodeMode
+planPersistentItemDecode(bool wasNonEmpty, bool hasNonEmptyNbt) noexcept {
+    if (!wasNonEmpty) return PersistentItemDecodeMode::ClearEmpty;
+    return hasNonEmptyNbt ? PersistentItemDecodeMode::DecodeNonEmpty : PersistentItemDecodeMode::InvalidMissingNbt;
+}
 
 struct PersistentItemUpdateEntry {
     int64_t                actorUniqueId{0};

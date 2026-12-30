@@ -6,6 +6,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 #include "playback/utils/Log.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include <pl/memory/Hook.hpp>
@@ -35,8 +36,10 @@
 
 namespace playback::platform::android::detail {
 
-inline std::atomic<int32_t> mLevelDefaultGameType{0};
+inline std::atomic<int32_t> mLevelDefaultGameType{-1};
 inline std::atomic<int32_t> mReplayDefaultGameType{0};
+inline std::atomic<int32_t> mCiSceneStackOffCache{-1};
+inline std::atomic<int32_t> mMgMainSceneStackOff{-1};
 inline thread_local bool mInFirstPersonHandPass{};
 
 inline int32_t levelDefaultGameType() noexcept { return mLevelDefaultGameType.load(std::memory_order_acquire); }
@@ -46,6 +49,12 @@ inline void setLevelDefaultGameType(int32_t gameType) noexcept {
 inline int32_t replayDefaultGameType() noexcept { return mReplayDefaultGameType.load(std::memory_order_acquire); }
 inline void setReplayDefaultGameType(int32_t gameType) noexcept {
     mReplayDefaultGameType.store(gameType, std::memory_order_release);
+}
+inline int32_t cachedCiSceneStackOff() noexcept { return mCiSceneStackOffCache.load(std::memory_order_acquire); }
+inline int32_t mgMainSceneStackOff() noexcept { return mMgMainSceneStackOff.load(std::memory_order_acquire); }
+inline void setCachedSceneStackOffsets(int32_t ciOff, int32_t mgMainOff) noexcept {
+    mCiSceneStackOffCache.store(ciOff, std::memory_order_release);
+    mMgMainSceneStackOff.store(mgMainOff, std::memory_order_release);
 }
 
 struct alignas(16) OverlayFollowState {
@@ -70,6 +79,7 @@ struct PresentationHooks {
     std::atomic_bool   restorePending{}, previewEnabled{};
     std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
     std::atomic<float> roll{}, partialTick{-1.f};
+    std::atomic<int>   drivenHudGameType{-1};
 
     bool frameReady() const noexcept { return frame && (renderLevel || alpha); }
     void reset() noexcept {
@@ -77,6 +87,7 @@ struct PresentationHooks {
         mHideFirstPersonHands = pauseParticles = false;
         roll                                   = 0.f;
         partialTick                            = -1.f;
+        drivenHudGameType.store(-1, std::memory_order_release);
     }
 };
 inline PresentationHooks presentationHooks;
@@ -87,6 +98,10 @@ void                     renderLevelAlphaDetour(void*, void*, void const*);
 float                    frameAlphaDetour(void*);
 bool                     observerBindingsReady(AndroidGameAnchors const&) noexcept;
 void*                    liveWeather(void* level, int32_t dimension, AndroidGameAnchors const&) noexcept;
+void resetWorldEnvFrameCaches() noexcept;
+bool hasSavedWeatherFog(game::WorldGuard guard) noexcept;
+void applyWeatherFog(game::WorldGuard guard, void* weather, AndroidGameAnchors const& a,
+                     bool disable, visuals::ReplayWeatherMode mode) noexcept;
 void*                    cachedActorRenderDispatcher(uint64_t session) noexcept;
 
 struct EnvApplyResult {
@@ -117,6 +132,11 @@ using ServerLevelSubTickFn     = void (*)(void* serverLevel);
 using LoopbackSendFn           = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn    = void (*)(void* options, int perspective);
 using OptionsGetBoolFn         = bool (*)(void* options);
+using OptionsGetEcoModeFn      = bool (*)(void* options);
+using OptionsSetEcoModeFn      = void (*)(void* options, bool enabled);
+using OreUiRouterPushRouteFn   = bool (*)(void* router, void const* routeStr, uint8_t mode);
+using OpenPauseMenuInvokeFn    = void (*)(void* unused, void* clientInstance);
+using AppPlatformGetFocusStateFn = int32_t (*)(void* appPlatform);
 using LrcCameraPosUpdaterFn    = void (*)(void* lrc, void* camState);
 using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEffects);
 using LrpGetFovWithoutGameplayFn = float (*)(void* self);
@@ -203,8 +223,6 @@ using DispatcherHandleFn =
 inline constexpr size_t   kMaxQueuedGameTasks       = 2048;
 inline constexpr size_t   kMaxCleanupGameTasks      = kMaxQueuedGameTasks + 8;
 inline constexpr size_t   kMaxSerializedPacketBytes = 32u * 1024u * 1024u;
-inline constexpr float    kMinSimTimeScale          = 0.05f;
-inline constexpr float    kMaxSimTimeScale          = 8.0f;
 inline constexpr uint32_t kActorUniqueIdComponentId = 0x18F957AFu;
 inline constexpr uint32_t kActorTypeComponentId     = 0x4F6BA419u;
 inline constexpr uint32_t kActorGameTypeComponentId = 0x88D3EDDFu;
@@ -284,7 +302,7 @@ static_assert(sizeof(SubChunkHeightMapBuffer) == 576);
 
 using GetExistingChunkFn = AndroidGameRuntime::RawSharedPtr (*)(void* chunkSource, ChunkPosData const* pos);
 using OnSubChunkLoadedFn =
-    void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t subChunkOffset, bool isInitialLoad);
+    void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t absoluteY, bool isInitialLoad);
 using LevelChunkRecomputeHeightMapFn = void (*)(void* levelChunk, bool isClient);
 using GetRenderChunkCoordinatorFn    = AndroidGameRuntime::RawSharedPtr (*)(void* levelRenderer, int32_t dimId);
 using RenderChunkSetDirtyFn = void (*)(
@@ -455,11 +473,14 @@ struct ProxyPacketVtable {
 static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, offsetToTop) == 16);
 static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, typeInfo) == 8);
 
+template <class T = void>
 struct ScopedAtomicPtr {
-    std::atomic<void*>& target;
+    std::atomic<T*>& target;
+    T*               previous;
 
-    ScopedAtomicPtr(std::atomic<void*>& t, void* v) noexcept : target(t) { target.store(v, std::memory_order_release); }
-    ~ScopedAtomicPtr() noexcept { target.store(nullptr, std::memory_order_release); }
+    ScopedAtomicPtr(std::atomic<T*>& t, T* v) noexcept
+        : target(t), previous(t.exchange(v, std::memory_order_acq_rel)) {}
+    ~ScopedAtomicPtr() noexcept { target.store(previous, std::memory_order_release); }
 
     ScopedAtomicPtr(ScopedAtomicPtr const&)            = delete;
     ScopedAtomicPtr& operator=(ScopedAtomicPtr const&) = delete;
@@ -476,6 +497,18 @@ struct DetourDepthGuard {
 
     DetourDepthGuard(DetourDepthGuard const&)            = delete;
     DetourDepthGuard& operator=(DetourDepthGuard const&) = delete;
+};
+
+inline thread_local int gHudEvalDepth{0};
+
+[[nodiscard]] inline bool inHudEval() noexcept { return gHudEvalDepth > 0; }
+
+struct ScopedHudEvalGuard {
+    ScopedHudEvalGuard() noexcept { ++gHudEvalDepth; }
+    ~ScopedHudEvalGuard() noexcept { --gHudEvalDepth; }
+
+    ScopedHudEvalGuard(ScopedHudEvalGuard const&)            = delete;
+    ScopedHudEvalGuard& operator=(ScopedHudEvalGuard const&) = delete;
 };
 
 [[nodiscard]] inline bool isSaneAddr(uintptr_t p) noexcept { return mc::stripTag(p) >= 0x10000ULL; }
@@ -598,6 +631,10 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
 [[nodiscard]] uintptr_t resolveCiGetSceneStackVa(AndroidGameAnchors const& anchors) noexcept;
 
 [[nodiscard]] int32_t resolveCiSceneStackOff(AndroidGameAnchors const& anchors) noexcept;
+
+[[nodiscard]] int32_t resolveMgMainSceneStackOff(AndroidGameAnchors const& anchors) noexcept;
+
+[[nodiscard]] int32_t readScheduledPopCount(AndroidGameRuntime const& rt, void* ci);
 
 [[nodiscard]] std::string_view viewMcLibcxxString(void const* ptr) noexcept;
 
@@ -1128,8 +1165,25 @@ bool installDetour(
 
 namespace playback::platform::android {
 
+// Env.cpp keeps the biome hook probe local to its translation unit.
+namespace {
+[[maybe_unused]] bool isBiomeTemperatureHooked() noexcept;
+}
+
 struct AndroidGameRuntime::PackOwnership {
     std::vector<detail::ReplayPackIdentity> identities;
+};
+
+class AndroidGameRuntime::ScopedCapturedItemRegistry {
+public:
+    explicit ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept;
+    ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&)            = delete;
+    ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
+    ~ScopedCapturedItemRegistry() noexcept;
+
+private:
+    alignas(8) uint8_t mScopeBuf[0x18]{};
+    void (*mDtor)(void*){nullptr};
 };
 
 struct AndroidGameRuntime::HookOwner {
@@ -1153,28 +1207,37 @@ struct AndroidGameRuntime::HookOwner {
     static bool        isLocalPlayerActor(void* actor);
     static bool        playerIsScopingDetour(void* player);
     static bool        actorHasEffectDetour(void* actor, int effectId);
+    static void const* actorGetEffectDetour(void* actor, int effectId);
     static OverlayVec3 vanillaOffsetGetCameraPosDetour(void* actor, float alpha);
     static bool        actorIsOnFireDetour(void* actor);
+    static bool        onHscShowSurvivalUi(void* controller);
+    static bool        onActorIsSpectator(void* actor);
     static void        itemInHandRendererOverlayDetour(
         void* self, void* screenCtx, void* arg2, void* actor, void* arg4, float alpha
     );
 
     void*             origPlayerIsScoping{};
     void*             origActorHasEffect{};
+    void*             origActorGetEffect{};
     void*             origVanillaOffsetGetCameraPos{};
     void*             origActorIsOnFire{};
     void*             origItemInHandRendererOverlay{};
     void*             origTogglePerspective{};
     void*             origVanillaCameraApiTryGetPortalData{};
     void*             origHudVignetteRendererRender{};
+    void*             mOrigHscShowSurvivalUi{};
+    void*             mOrigActorIsSpectator{};
     std::atomic<bool> togglePerspectiveHooked{false};
     std::atomic<bool> vanillaCameraApiTryGetPortalDataHooked{false};
     std::atomic<bool> hudVignetteRendererRenderHooked{false};
     std::atomic<bool> playerIsScopingHooked{false};
     std::atomic<bool> actorHasEffectHooked{false};
+    std::atomic<bool> actorGetEffectHooked{false};
     std::atomic<bool> vanillaOffsetGetCameraPosHooked{false};
     std::atomic<bool> actorIsOnFireHooked{false};
     std::atomic<bool> itemInHandRendererOverlayHooked{false};
+    std::atomic<bool> mHscShowSurvivalUiHooked{false};
+    std::atomic<bool> mActorIsSpectatorHooked{false};
 
     static float selectFov(AndroidGameRuntime& runtime, float nativeFov);
     static float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects);
@@ -1183,17 +1246,39 @@ struct AndroidGameRuntime::HookOwner {
 
     void*             origLrpGetFovWithoutGameplay{};
     std::atomic<bool> lrpGetFovWithoutGameplayHooked{false};
+
+    static bool    oreUiRouterPushRouteDetour(void* router, void const* routeStr, uint8_t mode);
+    static void    openPauseMenuDetour(void* unused, void* clientInstance);
+    static int32_t appPlatformGetFocusStateDetour(void* appPlatform);
+    static_assert(std::is_same_v<decltype(&oreUiRouterPushRouteDetour), detail::OreUiRouterPushRouteFn>);
+    static_assert(std::is_same_v<decltype(&openPauseMenuDetour), detail::OpenPauseMenuInvokeFn>);
+    static_assert(std::is_same_v<decltype(&appPlatformGetFocusStateDetour), detail::AppPlatformGetFocusStateFn>);
+
+    void*             origOreUiRouterPushRoute{};
+    void*             origOpenPauseMenu{};
+    void*             origAppPlatformGetFocusState{};
+    std::atomic<bool> oreUiRouterPushRouteHooked{false};
+    std::atomic<bool> openPauseMenuHooked{false};
+    std::atomic<bool> appPlatformGetFocusStateHooked{false};
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     detail::HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
+    detail::HookHandle hscShowSurvivalUiHook, actorIsSpectatorHook;
     detail::HookHandle hudTouchControlsVisibleHook;
+    struct VtableSlotPatch {
+        uintptr_t* slotAddr{};
+        uintptr_t  origVa{};
+        bool       patched{};
+    };
+    detail::HookHandle             oreUiRouterPushRouteHook, openPauseMenuHook;
+    std::array<VtableSlotPatch, 2> appPlatformGetFocusStatePatches{};
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle lrpGetFovWithoutGameplayHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
     detail::HookHandle itemInHandRendererTickHook;
     detail::HookHandle togglePerspectiveHook, vanillaCameraApiTryGetPortalDataHook, hudVignetteRendererRenderHook;
-    detail::HookHandle playerIsScopingHook, actorHasEffectHook, vanillaOffsetGetCameraPosHook, actorIsOnFireHook,
-        itemInHandRendererOverlayHook;
+    detail::HookHandle playerIsScopingHook, actorHasEffectHook, actorGetEffectHook, vanillaOffsetGetCameraPosHook,
+        actorIsOnFireHook, itemInHandRendererOverlayHook;
     detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;
@@ -1225,3 +1310,48 @@ struct AndroidGameRuntime::ProxyRegistry {
 };
 
 } // namespace playback::platform::android
+
+namespace playback::platform::android::mc {
+
+struct ActorPosture {
+    bool sneaking{};
+    bool swimming{};
+    bool crawling{};
+    bool gliding{};
+    bool sleeping{};
+    bool actorSleeping{};
+};
+
+struct ActorOffhandGetter {
+    uintptr_t setOffhandVa{};
+    uintptr_t getHandContainerVa{};
+    int32_t   ctxOff{-1};
+    int32_t   getItemOff{-1};
+    bool      valid{};
+};
+
+[[nodiscard]] bool               isActorRiding(void* actor, AndroidGameAnchors const& a);
+[[nodiscard]] bool               isActorSleeping(void* actor, AndroidGameAnchors const& a);
+void                             syncPlayerSleepingState(AndroidGameRuntime& rt, void* actor, bool sleeping);
+void                             clearPlayerSleepingStateCache() noexcept;
+[[nodiscard]] ActorPosture       readActorPosture(void* actor, AndroidGameAnchors const& a, bool player);
+[[nodiscard]] void const*        readActorArmorSlotItem(void* actor, int slot, AndroidGameAnchors const& a);
+[[nodiscard]] ActorOffhandGetter resolveActorOffhandGetter(uintptr_t setOffhandVa, AndroidGameAnchors const& a);
+[[nodiscard]] void const*        readActorOffhandSlotItem(void* actor, AndroidGameAnchors const& a);
+void applyWalkAnimation(
+    void*                     actor,
+    AndroidGameAnchors const& a,
+    float                     speedO,
+    float                     speed,
+    float                     pos,
+    std::optional<float>      walkDistDelta
+);
+void decayWalkDistPrev(void* actor, AndroidGameAnchors const& a);
+
+} // namespace playback::platform::android::mc
+
+namespace playback::game::world::internal {
+
+void publishOverlayFollowForRender(platform::android::AndroidGameRuntime& rt, void* ci);
+
+} // namespace playback::game::world::internal

@@ -2,21 +2,99 @@
 
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayReloadState.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/game/PlatformHost.h"
+#include "playback/game/System.h"
 #include "playback/game/caps/WorldTypes.h"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace playback::core::replay {
+
+enum class ReplayLifecycleDecision : std::uint8_t { Allow, Ignore, Invalid, Busy, Stale };
+
+struct ReplaySessionFacts {
+    std::string_view activeId, launchId, cancelledId;
+    bool             inWorld{}, inServer{}, localServerBusy{}, leaveDone{}, launchPending{}, worldReady{};
+};
+
+[[nodiscard]] inline ReplayLifecycleDecision decideReplayLaunch(
+    ReplaySessionFacts const& facts,
+    std::string_view          id,
+    std::int32_t              initialDimension
+) noexcept {
+    if (!isValidReplayLaunchTarget(id, initialDimension)) return ReplayLifecycleDecision::Invalid;
+    if (facts.inWorld || facts.inServer || facts.localServerBusy || !facts.leaveDone || facts.launchPending)
+        return ReplayLifecycleDecision::Busy;
+    return ReplayLifecycleDecision::Allow;
+}
+
+[[nodiscard]] inline ReplayLifecycleDecision
+decideReplayCancel(ReplaySessionFacts const& facts, std::string_view id) noexcept {
+    if (!isReplayWorldId(id)) return ReplayLifecycleDecision::Invalid;
+    return facts.launchPending && facts.launchId == id ? ReplayLifecycleDecision::Allow : ReplayLifecycleDecision::Ignore;
+}
+
+[[nodiscard]] inline bool
+acceptReplayLaunchCompletion(ReplaySessionFacts const& facts, std::string_view id, bool cancelled) noexcept {
+    return !cancelled && facts.launchPending && facts.launchId == id;
+}
+
+[[nodiscard]] inline ReplayLifecycleDecision decideReplayLeave(ReplaySessionFacts const& facts) noexcept {
+    if (!isReplayWorldId(facts.activeId) || (facts.activeId != facts.launchId && facts.activeId != facts.cancelledId))
+        return ReplayLifecycleDecision::Invalid;
+    return ReplayLifecycleDecision::Allow;
+}
+
+[[nodiscard]] inline ReplayLifecycleDecision
+decideReplayDelete(ReplaySessionFacts const& facts, std::string_view id) noexcept {
+    if (!isReplayWorldId(id) || id.find("..") != std::string_view::npos) return ReplayLifecycleDecision::Invalid;
+    if (facts.inWorld || facts.inServer || facts.localServerBusy || !facts.leaveDone || facts.activeId == id
+        || (facts.launchPending && facts.launchId == id))
+        return ReplayLifecycleDecision::Busy;
+    return ReplayLifecycleDecision::Allow;
+}
+
+struct ReplayDimensionFacts {
+    game::NativeProgress progress{game::NativeProgress::Idle};
+    std::uint64_t        targetSession{}, liveSession{};
+    std::int32_t         targetId{}, liveId{};
+    bool                 worldReady{}, waitingForAck{};
+};
+
+[[nodiscard]] inline bool validReplayTeleport(std::int32_t id, float x, float y, float z) noexcept {
+    return id >= 0 && std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+[[nodiscard]] constexpr std::uint64_t
+replayInitialTargetSession(std::uint64_t session, std::int32_t from, std::int32_t to) noexcept {
+    return from == to ? session : 0;
+}
+
+[[nodiscard]] constexpr game::NativeProgress pollReplayDimension(ReplayDimensionFacts const& facts) noexcept {
+    if (facts.progress != game::NativeProgress::Pending || facts.targetSession == 0) return facts.progress;
+    if (facts.targetSession != facts.liveSession) return game::NativeProgress::Failed;
+    if (facts.targetId == facts.liveId && facts.worldReady) return game::NativeProgress::Ready;
+    return game::NativeProgress::Pending;
+}
+
+[[nodiscard]] constexpr ReplayLifecycleDecision decideReplayDimensionAck(ReplayDimensionFacts const& facts) noexcept {
+    if ((facts.progress == game::NativeProgress::Pending || facts.progress == game::NativeProgress::Ready)
+        && facts.targetSession != 0 && facts.targetSession == facts.liveSession && facts.targetId == facts.liveId
+        && facts.waitingForAck)
+        return ReplayLifecycleDecision::Allow;
+    return ReplayLifecycleDecision::Stale;
+}
 
 // The game thread owns transitions. Only the atomic flag/status queries may run on other threads.
 class WorldSync final {
@@ -69,7 +147,7 @@ public:
     [[nodiscard]] bool hasPendingReload() const noexcept;
     [[nodiscard]] bool
     schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error = nullptr);
-    // Hosts with menu stack access supply the actual menu gates and handle PopToStartMenu.
+    // WorldSync handles named screens. Hosts supplying menu gates handle any remaining PopToStartMenu action.
     [[nodiscard]] std::optional<PendingReload>
     takePendingReload(std::optional<PendingReloadInputs> menu = std::nullopt, PendingReloadAction* action = nullptr);
 
@@ -93,11 +171,16 @@ private:
     [[nodiscard]] bool      matchesLaunch(game::SessionState const& session) const;
     [[nodiscard]] bool      matchesActive(game::SessionState const& session) const;
     [[nodiscard]] bool      dispatchLaunch(std::string* error);
+    [[nodiscard]] game::Status requestLeaveReplayWorld(game::WorldGuard guard);
+    ReturnToStartAction     tickReturnToStart(game::SessionState const& session, TimePoint now);
+    void                    popToStartMenu(game::SessionState const& session, TimePoint now);
     void                    failLaunch(std::string reason, TickOutcome& outcome);
     void                    startCleanup(game::SessionState const& session);
     void                    finishCleanup(bool deferred, TickOutcome& outcome);
     void                    requestOrphanSweep();
     void                    releasePacks();
+    bool                    clearLaunchConfig(bool required = false);
+    void                    cancelPendingLaunch();
     void                    cancelTransition(bool superseded);
     void                    failTransition(std::string_view reason);
     void                    clearDispatch();
@@ -109,11 +192,13 @@ private:
     int32_t                           mTargetDimension{};
     int32_t                           mTargetSpawnY{};
     bool                              mPersistent{}, mAwaitLaunch{}, mBootstrap{};
+    bool                              mShutdownRequested{};
     std::filesystem::path             mMountDir, mPackRoot;
     std::atomic<Phase>                mPhase{Phase::Idle};
     bool                              mLeavingExisting{};
     bool                              mSessionFailed{};
-    bool                              mIdentityWarningLogged{};
+    bool                              mLaunchConfigRequired{};
+    std::string                       mCancelledLevelId;
     bool                              mOrphanSweepDone{};
     int                               mOrphanSweepAttempts{};
     std::optional<TimePoint>          mOrphanSweepRetryAt;
@@ -128,12 +213,17 @@ private:
 
     std::filesystem::path                 mArchivePath;
     bool                                  mArchiveHasPacks{};
+    std::string                           mResourcePacksInfo;
+    std::string                           mResourcePackStack;
+    std::vector<game::ResourcePackEntry>  mDeclaredPacks;
     bool                                  mPacksInUse{};
     std::atomic<ServerResourcePackStatus> mPackStatus{};
 
     std::optional<PendingReload> mReload;
     std::optional<TimePoint>     mCleanupFinishedAt;
     std::optional<TimePoint>     mLastPopAt;
+    std::optional<TimePoint>     mReturnToStartStartedAt{};
+    bool                         mPopAttemptedThisTick{};
 
     ReplayDimensionTransitionTracker mTracker;
     std::atomic<bool>                mDimensionFailed{};

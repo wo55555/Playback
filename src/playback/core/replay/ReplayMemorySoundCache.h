@@ -12,6 +12,27 @@
 namespace playback::core::replay {
 
 inline constexpr float kMinAudibleMemorySoundVolume = 0.005f;
+inline constexpr std::size_t kMaxMemorySoundPayloadBytes = 16u * 1024u * 1024u;
+inline constexpr std::size_t kMaxActiveMemorySoundVoices = 64u;
+
+struct MemorySoundRequestSpec {
+    std::size_t byteSize{};
+    float       volume{1.f};
+    float       pitch{1.f};
+    float       minDistance{};
+    float       maxDistance{};
+};
+
+[[nodiscard]] bool isValidMemorySoundRequest(MemorySoundRequestSpec const& spec) noexcept;
+[[nodiscard]] bool isValidAudioListenerPos(float x, float y, float z) noexcept;
+[[nodiscard]] bool isValidMasterGain(std::optional<float> gain) noexcept;
+
+[[nodiscard]] constexpr bool shouldEvictMemorySoundVoice(
+    std::size_t activeCount,
+    std::size_t limit = kMaxActiveMemorySoundVoices
+) noexcept {
+    return activeCount >= limit;
+}
 
 struct MemorySoundDispatchState {
     bool seekPending{false};

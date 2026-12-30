@@ -4,8 +4,19 @@
 #include "playback/profiles/ProfileBase.h"
 
 #include <array>
+#include <string_view>
 
 namespace playback::profiles::detail {
+
+// Static coverage metadata for direct SDK calls; never used for runtime lookup.
+inline constexpr std::array<std::string_view, 6> kDirectSdkKeys{
+    game::sym::keys::ContainerScreenIsStillValid,
+    game::sym::keys::DataDrivenModelSetupAttachableNoChecks,
+    game::sym::keys::BgfxContextShutdownBegin,
+    game::sym::keys::GameRulesSetGameRule,
+    game::sig::keys::RenderChunkGetInstancedAtShared,
+    game::sig::keys::SubChunkReset,
+};
 
 // The 26.40 SDK headers share the same m_blitKeys/m_blitItem/m_frameCache alignment gap as 26.20.
 inline constexpr size_t kBgfxFrameCounterOffsetFromRenderItem = 8388608u  // m_renderItem

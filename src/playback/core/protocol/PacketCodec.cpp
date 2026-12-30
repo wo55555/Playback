@@ -2,8 +2,8 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include <algorithm>
 #include <bit>
@@ -177,9 +177,12 @@ bool parseStartGameEnvironment(std::string_view payload, StartGameEnvironmentVal
     if (!seed || !buf.getByte() || !buf.getByte() || !buf.getString(32768)) return false;
     values.randomSeed = static_cast<int64_t>(seed.value());
     // Dimension, generator, game mode, hardcore, difficulty and spawn position.
-    if (!buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt() || !readFlag(buf, ignored) || !buf.getVarInt()
-        || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt())
+    if (!buf.getVarInt() || !buf.getVarInt()) return false;
+    auto const levelGameType = buf.getVarInt();
+    if (!levelGameType || !readFlag(buf, ignored) || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt()
+        || !buf.getVarInt())
         return false;
+    values.worldDefaultGameType = levelGameType.value();
     if (!readFlag(buf, ignored) || !buf.getVarInt() || !readFlag(buf, ignored) || !readFlag(buf, ignored)
         || !readFlag(buf, ignored))
         return false;
@@ -1386,6 +1389,160 @@ std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view payload
     };
 } catch (...) {
     return {};
+}
+
+namespace {
+
+constexpr uint32_t kArmorContainerId = 120u;
+
+std::optional<std::string_view> readItemStackDescriptorWire(std::string_view& bytes, ArmorWireMode mode) noexcept {
+    if (mode == ArmorWireMode::Unknown) return std::nullopt;
+    std::string_view const start = bytes;
+
+    if (mode == ArmorWireMode::ManualOnly) {
+        auto const itemId = readZigZagVarInt32(bytes);
+        if (!itemId) return std::nullopt;
+        if (*itemId == 0) {
+            return start.substr(0, start.size() - bytes.size());
+        }
+    } else {
+        if (bytes.size() < 2) return std::nullopt;
+        bytes.remove_prefix(2); // i16 LE itemId; CerealOnly never early-returns.
+    }
+
+    if (bytes.size() < 2) return std::nullopt;
+    bytes.remove_prefix(2); // u16 LE count.
+
+    if (!readEquipmentVarUInt32(bytes)) return std::nullopt; // uvarint32 aux.
+
+    if (bytes.empty()) return std::nullopt;
+    auto const hasNetId = static_cast<uint8_t>(bytes.front());
+    bytes.remove_prefix(1);
+    if (hasNetId > 1u) return std::nullopt;
+    if (hasNetId == 1u && !readZigZagVarInt32(bytes)) return std::nullopt; // zigzag_varint32 netId.
+
+    if (!readEquipmentVarUInt32(bytes)) return std::nullopt; // uvarint32 blockRuntimeId.
+
+    auto const extraLen = readEquipmentVarUInt32(bytes); // uvarint32 extraLen.
+    if (!extraLen || *extraLen > bytes.size()) return std::nullopt;
+    bytes.remove_prefix(*extraLen);
+
+    return start.substr(0, start.size() - bytes.size());
+}
+
+bool parseArmorDescriptors5(
+    std::string_view                bytes,
+    ArmorWireMode                   mode,
+    std::array<std::string_view, 5>& out
+) noexcept {
+    if (mode == ArmorWireMode::Unknown) return false;
+    for (auto& slot : out) {
+        auto const desc = readItemStackDescriptorWire(bytes, mode);
+        if (!desc) return false;
+        slot = *desc;
+    }
+    return bytes.empty();
+}
+
+} // namespace
+
+ArmorWireMode detectMobArmorEquipmentMode(std::string_view payload) noexcept {
+    auto const runtimeId = readVarUInt(payload);
+    if (!runtimeId || payload.size() > kMaxEquipmentBytes) return ArmorWireMode::Unknown;
+    std::array<std::string_view, 5> cerealSlots{};
+    std::array<std::string_view, 5> manualSlots{};
+    bool const cerealOk = parseArmorDescriptors5(payload, ArmorWireMode::CerealOnly, cerealSlots);
+    bool const manualOk = parseArmorDescriptors5(payload, ArmorWireMode::ManualOnly, manualSlots);
+    if (cerealOk == manualOk) return ArmorWireMode::Unknown;
+    return cerealOk ? ArmorWireMode::CerealOnly : ArmorWireMode::ManualOnly;
+}
+
+std::optional<ParsedMobArmorEquipment>
+parseMobArmorEquipment(std::string_view payload, ArmorWireMode expectedMode) {
+    auto const runtimeId = readVarUInt(payload);
+    if (!runtimeId || payload.size() > kMaxEquipmentBytes) return std::nullopt;
+
+    ArmorWireMode                   mode = expectedMode;
+    std::array<std::string_view, 5> slotViews{};
+    if (mode == ArmorWireMode::Unknown) {
+        std::array<std::string_view, 5> cerealSlots{};
+        std::array<std::string_view, 5> manualSlots{};
+        bool const cerealOk = parseArmorDescriptors5(payload, ArmorWireMode::CerealOnly, cerealSlots);
+        bool const manualOk = parseArmorDescriptors5(payload, ArmorWireMode::ManualOnly, manualSlots);
+        if (cerealOk == manualOk) return std::nullopt;
+        mode      = cerealOk ? ArmorWireMode::CerealOnly : ArmorWireMode::ManualOnly;
+        slotViews = cerealOk ? cerealSlots : manualSlots;
+    } else if (!parseArmorDescriptors5(payload, mode, slotViews)) {
+        return std::nullopt;
+    }
+
+    ParsedMobArmorEquipment out;
+    out.runtimeId = *runtimeId;
+    out.mode      = mode;
+    for (std::size_t i = 0; i < out.slots.size(); ++i) {
+        out.slots[i] = std::string(slotViews[i]);
+    }
+    return out;
+}
+
+std::optional<ParsedArmorSlotUpdate>
+parseInventorySlotArmor(std::string_view payload, ArmorWireMode mode) {
+    if (mode == ArmorWireMode::Unknown || payload.size() > kMaxEquipmentBytes) return std::nullopt;
+    auto const containerId = readEquipmentVarUInt32(payload);
+    if (!containerId || *containerId != kArmorContainerId) return std::nullopt;
+    auto const slot = readEquipmentVarUInt32(payload);
+    if (!slot || *slot >= 5u) return std::nullopt;
+    if (payload.size() < 2) return std::nullopt;
+    auto const hasFullContainerName = static_cast<uint8_t>(payload[0]);
+    auto const hasStorageItem       = static_cast<uint8_t>(payload[1]);
+    payload.remove_prefix(2);
+    if (hasFullContainerName != 0u || hasStorageItem != 0u) return std::nullopt;
+    auto const desc = readItemStackDescriptorWire(payload, mode);
+    if (!desc || !payload.empty()) return std::nullopt;
+    return ParsedArmorSlotUpdate{.slot = *slot, .descriptor = std::string(*desc)};
+}
+
+std::optional<std::array<std::string, 5>>
+parseInventoryContentArmor(std::string_view payload, ArmorWireMode mode) {
+    if (mode == ArmorWireMode::Unknown || payload.size() > kMaxEquipmentBytes) return std::nullopt;
+    auto const containerId = readEquipmentVarUInt32(payload);
+    if (!containerId || *containerId != kArmorContainerId) return std::nullopt;
+    auto const count = readEquipmentVarUInt32(payload);
+    if (!count || *count != 5u) return std::nullopt;
+    std::array<std::string_view, 5> slotViews{};
+    for (auto& slot : slotViews) {
+        auto const desc = readItemStackDescriptorWire(payload, mode);
+        if (!desc) return std::nullopt;
+        slot = *desc;
+    }
+    std::size_t const expectedTrailer = mode == ArmorWireMode::CerealOnly ? 10u : 3u;
+    if (payload.size() != expectedTrailer) return std::nullopt;
+    for (char ch : payload) {
+        if (ch != 0) return std::nullopt;
+    }
+    std::array<std::string, 5> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = std::string(slotViews[i]);
+    }
+    return out;
+}
+
+std::optional<std::string>
+encodeMobArmorEquipment(uint64_t runtimeId, std::array<std::string, 5> const& slots) {
+    if (!validRuntimeId(runtimeId)) return std::nullopt;
+    std::size_t total = 10u; // Max uvarint64 bytes.
+    for (auto const& slot : slots) {
+        if (slot.empty() || slot.size() > kMaxEquipmentBytes || total > kMaxEquipmentBytes - slot.size()) {
+            return std::nullopt;
+        }
+        total += slot.size();
+    }
+    ByteBuffer buf;
+    buf.writeUnsignedVarInt64(runtimeId);
+    for (auto const& slot : slots) {
+        buf.mBuffer.append(slot);
+    }
+    return std::move(buf.mBuffer);
 }
 
 std::optional<ChangeDimensionTarget> parseChangeDimension(std::string_view payload) noexcept try {

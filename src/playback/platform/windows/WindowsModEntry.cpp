@@ -10,7 +10,9 @@
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/EncoderDetection.h"
+#include "playback/platform/windows/WindowsFfmpegRuntime.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
+#include "playback/platform/windows/hooks/BlockOverrideHooks.h"
 #include "playback/platform/windows/hooks/GuiScaleHooks.h"
 #include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
@@ -25,6 +27,8 @@
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/mod/RegisterHelper.h"
@@ -76,6 +80,7 @@ public:
             log::error(mContext, "Unable to read Playback configuration");
             return false;
         }
+        preloadBundledFfmpegDlls(mod.getModDir());
         auto result = i18n::loadDirectory(mod.getModDir() / "lang", mConfig.locale);
         if (!result.ok) log::warn(mContext, "Playback translations: {}", result.error);
         i18n::setActiveLocale(mConfig.locale);
@@ -157,6 +162,11 @@ private:
         screen::hookRecordControls(true);
         visuals::installReplayHudHooks();
         visuals::hookReplayHudVisibility(true);
+        if (visuals::hookReplayWorldEnv(true)) {
+            visuals::setReplaySolidSkySupportProbe(&visuals::isPcSolidSkyRendererSupported);
+        } else {
+            log::warn(mContext, "Replay world environment hooks unavailable");
+        }
         if (!graphics::hookCameraRender(true)) log::warn(mContext, "Camera render hooks unavailable");
         if (!graphics::hookSeekFreeze(true)) log::warn(mContext, "Seek freeze unavailable");
         if (!exporting::hookGuiScale(true)) log::warn(mContext, "GUI scale override unavailable");
@@ -167,11 +177,13 @@ private:
         if (!exporting::hookOfflineRenderClock(true)) log::warn(mContext, "Offline render clock unavailable");
         if (!audio::hooks::install()) log::warn(mContext, "FMOD capture unavailable");
         if (!audio::hookMemorySounds(true)) log::warn(mContext, "Memory sound capture unavailable");
+        if (!hooks::hookBlockOverrideCapture(true)) log::warn(mContext, "Block override capture unavailable");
         return true;
     }
 
     bool removeHooks() {
-        bool ok = audio::hookMemorySounds(false);
+        bool ok = hooks::hookBlockOverrideCapture(false);
+        ok &= audio::hookMemorySounds(false);
         ok &= tryUnhookWindowsAudioHooks();
         ok &= exporting::hookOfflineRenderClock(false);
         ok &= visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);
@@ -180,6 +192,8 @@ private:
         ok &= exporting::hookGuiScale(false);
         ok &= graphics::hookSeekFreeze(false);
         ok &= graphics::hookCameraRender(false);
+        visuals::setReplaySolidSkySupportProbe(nullptr);
+        ok &= visuals::hookReplayWorldEnv(false);
         ok &= tryUnhookReplayHudVisibility();
         ok &= tryUnhookReplayHud();
         ok &= tryUnhookReplayAttachables();

@@ -1,9 +1,11 @@
 #pragma once
 
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,11 +53,13 @@ public:
 
     [[nodiscard]] ChunkLocation locateTick(int globalTick) const noexcept;
 
+    /// Without readable snapshot contexts, only same-chunk seeks can advance in place.
     [[nodiscard]] SeekPlan planSeek(
-        std::size_t currentChunkIndex,
-        int         currentGlobalTick,
-        int         targetGlobalTick,
-        bool        chunkCurrentlyLoaded
+        std::size_t                                      currentChunkIndex,
+        int                                              currentGlobalTick,
+        int                                              targetGlobalTick,
+        bool                                             chunkCurrentlyLoaded,
+        std::span<format::PlaybackSnapshotContext const> contexts = {}
     ) const noexcept;
 
 private:

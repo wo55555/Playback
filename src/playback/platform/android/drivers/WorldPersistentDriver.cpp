@@ -75,13 +75,68 @@ std::string saveCompound(Runtime& rt, void const* tag) {
     return out;
 }
 std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
-    auto const& a = rt.anchors();
-    auto palette = readField<void*>(level, a.levelBlockPaletteOff);
+    auto const& a       = rt.anchors();
+    auto        palette = readField<void*>(level, a.levelBlockPaletteOff);
     if (!isSanePtr(palette)) return {};
-    using GetBlock = void const* (*)(void const*, uint32_t const*);
-    auto block = reinterpret_cast<GetBlock>(mc::stripTag(a.blockPaletteGetBlockVa))(palette, &runtimeId);
-    if (!isSanePtr(block)) return {};
-    return saveCompound(rt, static_cast<uint8_t const*>(block) + a.blockSerializationIdOff);
+    bool hashed = false;
+    if (a.blockPaletteIsHashedSlot >= 0) {
+        using IsHashed = bool (*)(void const*);
+        if (auto const fn = resolveInstanceVtableFn(palette, a.blockPaletteIsHashedSlot, 0, a))
+            hashed = reinterpret_cast<IsHashed>(fn)(palette);
+    }
+    using Lookup = core::format::PersistentRuntimeLookup;
+    auto const plan = [&](size_t count, bool paletteTried, bool sequentialTried) {
+        return core::format::planPersistentRuntimeLookup(
+            hashed, a.blockPaletteIsHashedSlot >= 0, runtimeId, count, paletteTried, sequentialTried,
+            a.blockSerializationIdHashForNetworkOff >= 0
+        );
+    };
+    void const* block = nullptr;
+    if (plan(0, false, false) == Lookup::PaletteHash) {
+        using GetBlock = void const* (*)(void const*, uint32_t const*);
+        auto const fn  = resolveInstanceVtableFn(palette, a.blockPaletteGetBlockSlot, a.blockPaletteGetBlockVa, a);
+        if (fn) {
+            auto const* candidate = reinterpret_cast<GetBlock>(fn)(palette, &runtimeId);
+            if (isSanePtr(candidate)
+                && (a.blockSerializationIdHashForNetworkOff < 0
+                    || readField<uint32_t>(candidate, a.blockSerializationIdHashForNetworkOff) == runtimeId)) {
+                block = candidate;
+            }
+        }
+    }
+    uintptr_t beginAddr = 0;
+    size_t    count     = 0;
+    if (a.blockPaletteSeqVecOff >= 0) {
+        auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+        auto const end =
+            mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t))));
+        if (isSaneAddr(begin) && isSaneAddr(end) && end >= begin && (end - begin) % sizeof(void*) == 0) {
+            auto const n = static_cast<size_t>((end - begin) / sizeof(void*));
+            if (n <= (size_t{1} << 20)) {
+                beginAddr = begin;
+                count     = n;
+            }
+        }
+    }
+    if (!block && plan(count, true, false) == Lookup::Sequential) {
+        block = reinterpret_cast<void const* const*>(beginAddr)[runtimeId];
+    }
+    if (!isSanePtr(block) && plan(count, true, true) == Lookup::ScanHash) {
+        auto const* const entries = reinterpret_cast<void const* const*>(beginAddr);
+        for (size_t i = 0; i < count; ++i) {
+            auto const* candidate = entries[i];
+            if (isSanePtr(candidate)
+                && readField<uint32_t>(candidate, a.blockSerializationIdHashForNetworkOff) == runtimeId) {
+                block = candidate;
+                break;
+            }
+        }
+    }
+    bool const resolved = isSanePtr(block);
+    std::string nbt;
+    if (resolved) nbt = saveCompound(rt, static_cast<uint8_t const*>(block) + a.blockSerializationIdOff);
+    if (!core::format::persistentBlockRecordable(resolved, nbt)) return {};
+    return nbt;
 }
 } // namespace internal
 
@@ -107,7 +162,10 @@ bool usesCerealEquipmentDescriptor(Runtime& rt, uint16_t packetId) {
 }
 
 // Reconstruct the descriptor from this packet, even if the actor has since changed equipment.
-std::string saveEquipment(Context& c, WorldGuard g, Runtime& rt, void* level, UpdateReader& in, bool cereal) {
+// A disengaged result denotes an empty source slot, distinct from a failed save of a non-empty item.
+std::optional<std::string> saveEquipment(
+    Context& c, WorldGuard g, Runtime& rt, void* level, UpdateReader& in, bool cereal
+) {
     int32_t id = 0;
     uint16_t count = 0;
     uint32_t damage = 0;
@@ -184,9 +242,7 @@ std::string saveEquipment(Context& c, WorldGuard g, Runtime& rt, void* level, Up
     auto saved = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(stack.bytes, &clone);
     if (!isSanePtr(saved.ptr)) throw BadUpdate{};
     McTagOwner tag(saved.ptr, reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa)));
-    auto result = saveCompound(rt, tag.get());
-    if (result.empty()) throw BadUpdate{};
-    return result;
+    return saveCompound(rt, tag.get());
 }
 } // namespace
 
@@ -204,7 +260,8 @@ public:
     explicit AndroidWorldPersistentDriver(game::Context& c) : mContext(c) {}
 
     Result<PersistentUpdates> readPersistentUpdates(WorldGuard, std::uint16_t id, std::string_view payload) override;
-    Status applyPersistentBlockUpdates(WorldGuard, std::span<core::format::PersistentBlockUpdateEntry const>) override;
+    Result<PersistentBlockApplyOutcome>
+    applyPersistentBlockUpdates(WorldGuard, std::span<core::format::PersistentBlockUpdateEntry const>) override;
     Status applyPersistentItemUpdate(WorldGuard, core::format::PersistentItemUpdateEntry const&) override;
 };
 
@@ -213,10 +270,10 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
 ) try {
     auto& c = mContext;
     return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime& rt) -> Result<PersistentUpdates> {
-        bool const hand = id == ids::PlayerEquipment;
-        bool const equipment = hand || id == ids::MobArmorEquipment;
-        if (!equipment && id != ids::UpdateBlock && id != ids::UpdateBlockSynced && id != ids::UpdateSubChunkBlocks)
-            return PersistentUpdates{};
+        using Kind = core::format::PersistentPacketKind;
+        auto const kind = core::format::classifyPersistentPacket(id);
+        if (kind == Kind::Ignore) return PersistentUpdates{};
+        bool const equipment = kind == Kind::ItemUpdate;
         if (equipment ? !mc::persistentItemExtractionReady(rt) : !mc::persistentBlockExtractionReady(rt))
             return unavailable("readPersistentUpdates");
         auto level = liveLevel(g);
@@ -229,27 +286,33 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
                 bool const cereal = usesCerealEquipmentDescriptor(rt, id);
                 auto actor = in.wide();
                 auto emit = [&](Slot slot) {
+                    using Action = core::format::PersistentItemCaptureAction;
+                    auto       saved  = saveEquipment(c, g, rt, level, in, cereal);
+                    auto const action = core::format::planPersistentItemCapture(
+                        saved.has_value(), saved ? std::string_view(*saved) : std::string_view{}
+                    );
+                    if (action == Action::Invalid) throw BadUpdate{};
                     auto& entry = out.items.emplace_back();
                     entry.actorRuntimeId = actor;
-                    entry.slot = slot;
-                    entry.itemNbt = saveEquipment(c, g, rt, level, in, cereal);
-                    entry.wasNonEmpty = !entry.itemNbt.empty();
+                    entry.slot           = slot;
+                    entry.wasNonEmpty    = action == Action::EmitNonEmpty;
+                    if (entry.wasNonEmpty) entry.itemNbt = std::move(*saved);
                 };
-                if (hand) {
+                if (id == ids::PlayerEquipment) {
                     if (in.bytes.size() < 4) throw BadUpdate{};
-                    auto container = static_cast<uint8_t>(in.bytes.back());
-                    if (container != 0 && container != 119) return out;
-                    emit(container == 0 ? Slot::MainHand : Slot::Offhand);
+                    auto const container = static_cast<uint8_t>(in.bytes.back());
+                    auto const slot = core::format::mapEquipmentContainerToPersistentSlot(container);
+                    if (!slot) return out;
+                    emit(*slot);
                     in.take(3); // Inventory slot, hotbar slot, container ID.
                 } else {
-                    for (auto slot : {Slot::ArmorHead, Slot::ArmorChest, Slot::ArmorLegs, Slot::ArmorFeet, Slot::ArmorBody})
-                        emit(slot);
+                    for (auto slot : core::format::kPersistentArmorSlots) emit(slot);
                 }
             } else {
                 bool const batch = id == ids::UpdateSubChunkBlocks;
-                bool const signedY = playback::game::system::protocolVersion(c) >= 944;
+                bool const signedY = core::format::persistentUsesSignedBlockY(playback::game::system::protocolVersion(c));
                 auto readBlock = [&](uint32_t layer) {
-                    auto& entry = out.blocks.emplace_back();
+                    core::format::PersistentBlockUpdateEntry entry{};
                     entry.x = in.integer();
                     entry.y = signedY ? in.integer() : static_cast<int32_t>(in.word());
                     entry.z = in.integer();
@@ -261,13 +324,14 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
                         in.wide();
                     }
                     entry.blockNbt = saveBlock(rt, level, runtimeId);
-                    if (entry.blockNbt.empty()) throw BadUpdate{};
+                    if (entry.blockNbt.empty()) return;
+                    out.blocks.push_back(std::move(entry));
                 };
                 if (batch) {
                     for (int i = 0; i < 3; ++i) in.integer(); // Subchunk origin.
                     for (uint32_t layer : {0u, 1u}) {
                         auto n = in.word();
-                        if (n > 4096 || n > in.bytes.size() / 7) throw BadUpdate{};
+                        if (!core::format::persistentBlockBatchValid(n, in.bytes.size())) throw BadUpdate{};
                         while (n--) readBlock(layer);
                     }
                 } else readBlock(0);
@@ -287,21 +351,34 @@ Result<PersistentUpdates> AndroidWorldPersistentDriver::readPersistentUpdates(
 } catch (...) {
     return failed("readPersistentUpdates");
 }
-Status AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
+Result<PersistentBlockApplyOutcome> AndroidWorldPersistentDriver::applyPersistentBlockUpdates(
     WorldGuard                                                g,
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) {
-    return onGameThread(mContext, "applyPersistentBlockUpdates", g, [&](Runtime& rt) -> Status {
-        if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
-        core::format::PersistentBlockUpdates batch{
-            g.dimensionId,
-            {entries.begin(), entries.end()}
-        };
-        return applied(
-            rt.applyPersistentBlockUpdatesOnGameThread(batch).applied == entries.size(),
-            "applyPersistentBlockUpdates"
-        );
-    });
+    return onGameThread<PersistentBlockApplyOutcome>(
+        mContext,
+        "applyPersistentBlockUpdates",
+        g,
+        [&](Runtime& rt) -> Result<PersistentBlockApplyOutcome> {
+            if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
+            core::format::PersistentBlockUpdates batch{
+                g.dimensionId,
+                {entries.begin(), entries.end()}
+            };
+            // Versionless compounds must reach mc/Chunks.cpp intact for live layer/palette recovery.
+            static_assert(
+                core::format::planBlockNbtVersion(true, false, std::nullopt, std::nullopt, std::nullopt).action
+                == core::format::BlockNbtVersionAction::Defer
+            );
+            auto result = rt.applyPersistentBlockUpdatesOnGameThread(batch);
+            PersistentBlockApplyOutcome outcome{};
+            // The runtime combines writes and idempotent updates before returning.
+            outcome.applied  = result.applied;
+            outcome.failed   = static_cast<std::size_t>(result.dropped) + result.wrongDimension;
+            outcome.deferred = std::move(result.deferred);
+            return outcome;
+        }
+    );
 }
 Status AndroidWorldPersistentDriver::applyPersistentItemUpdate(
     WorldGuard g, core::format::PersistentItemUpdateEntry const& entry

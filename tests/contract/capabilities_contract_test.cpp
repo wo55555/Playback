@@ -1,6 +1,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/recording/RecordingTypes.h"
 #include "playback/core/recording/WorldCapture.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/game/PlatformHost.h"
@@ -151,7 +152,14 @@ struct WorldSessionSpy final : CountingCap<IWorldSessionCap> {
     Status registerDimension(WorldGuard guard, DimensionProfile const& profile) override {
         return record().registerDimension(guard, profile);
     }
+    Status prepareReplayLaunchConfig(LaunchConfigPayloads const& payloads) override {
+        return record().prepareReplayLaunchConfig(payloads);
+    }
+    Status clearReplayLaunchConfig() override { return record().clearReplayLaunchConfig(); }
     Status launchReplayWorld(LaunchWorldRequest const& request) override { return record().launchReplayWorld(request); }
+    Status cancelPendingReplayLaunch(std::string_view levelId) override {
+        return record().cancelPendingReplayLaunch(levelId);
+    }
     Result<LaunchStatus> launchStatus() override { return record().launchStatus(); }
     Status leaveReplayWorld(WorldGuard guard) override { return record().leaveReplayWorld(guard); }
     Status changeDimension(WorldGuard guard, DimensionChangeRequest const& request) override {
@@ -203,6 +211,9 @@ struct ActorSpy final : CountingCap<IActorAccessCap> {
     Result<std::vector<Packet>> readInventoryAndHud(WorldGuard guard, ActorKey key) override {
         return record().readInventoryAndHud(guard, key);
     }
+    Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard guard, ActorKey key) override {
+        return readInventoryAndHud(guard, key);
+    }
     Result<std::string> serializeItemRegistry(WorldGuard guard) override { return record().serializeItemRegistry(guard); }
     Status applyEntityMoveSample(WorldGuard guard, core::format::EntityMoveSample const& sample) override {
         return record().applyEntityMoveSample(guard, sample);
@@ -222,6 +233,8 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     std::optional<bool> hasBlockEntity(WorldGuard guard, int x, int y, int z) override {
         return record().hasBlockEntity(guard, x, y, z);
     }
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
     Result<WorldSample> sampleWorld(WorldGuard guard) override { return record().sampleWorld(guard); }
     Result<BlockPickResult> pickBlock(WorldGuard guard, Vec3 start, Vec3 end) override {
         return record().pickBlock(guard, start, end);
@@ -231,6 +244,9 @@ struct TerrainSpy final : CountingCap<ITerrainAccessCap> {
     }
     Result<ColumnState> readColumnState(WorldGuard guard, ColumnKey key) override {
         return record().readColumnState(guard, key);
+    }
+    Result<bool> isColumnReadyForInjection(WorldGuard guard, ColumnKey key) override {
+        return record().isColumnReadyForInjection(guard, key);
     }
     SubChunkPresence readSubChunkPresence(WorldGuard guard, ColumnKey key, std::int8_t y) override {
         return record().readSubChunkPresence(guard, key, y);
@@ -257,7 +273,7 @@ struct PersistentWorldSpy final : CountingCap<IPersistentWorldCap> {
     Result<PersistentUpdates> readPersistentUpdates(WorldGuard guard, std::uint16_t id, std::string_view payload) override {
         return record().readPersistentUpdates(guard, id, payload);
     }
-    Status applyPersistentBlockUpdates(WorldGuard guard,
+    Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(WorldGuard guard,
         std::span<core::format::PersistentBlockUpdateEntry const> updates) override {
         return record().applyPersistentBlockUpdates(guard, updates);
     }
@@ -624,7 +640,12 @@ void checkPersistent(IPlatformHost& host, FakeBackend& backend) {
     auto const decoded = std::get<0>(persistent.readPersistentUpdates(guard, 7, "update"));
     EXPECT_EQ(decoded.blocks, source.blocks);
     ASSERT_EQ(decoded.items, source.items);
-    ASSERT_TRUE(isOk(persistent.applyPersistentBlockUpdates(guard, decoded.blocks)));
+    auto const blockResult = persistent.applyPersistentBlockUpdates(guard, decoded.blocks);
+    ASSERT_TRUE(isOk(blockResult));
+    auto const& blockOutcome = std::get<PersistentBlockApplyOutcome>(blockResult);
+    EXPECT_EQ(blockOutcome.applied, decoded.blocks.size());
+    EXPECT_EQ(blockOutcome.failed, 0u);
+    EXPECT_TRUE(blockOutcome.deferred.empty());
     ASSERT_TRUE(isOk(persistent.applyPersistentItemUpdate(guard, decoded.items.front())));
     backend.advance();
     for (auto invalid : {WorldGuard{}, guard}) {
@@ -856,7 +877,7 @@ struct LocalSelectionTest : ::testing::Test {
         };
         fake::setRecordingInputs(backend.ctx, inputs);
         host.actors().supplySelection = [&](auto const& options, auto& batch) {
-            if (batch.localActor && options.needsLocalMainHand(selected)) {
+            if (batch.localActor && core::recording::needsLocalMainHand(options.previousLocalSlot, selected)) {
                 ++encoded;
                 batch.localMainHand = hand(batch.localActor->runtimeId, selected);
             }
@@ -896,7 +917,7 @@ TEST_F(LocalSelectionTest, RecordsOnlyValidChangesWithoutInboundPacketsOrInvento
     tick(2, false);
     tick(0, true);
     EXPECT_EQ(encoded, 3);
-    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(backend.ctx), "readInventoryAndHud"), 0);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(backend.ctx), "readInventoryAndHud"), 7);
     session.guard.dimensionId      = 1;
     inputs.localActor->dimensionId = 1;
     backend.session(session);
@@ -905,6 +926,48 @@ TEST_F(LocalSelectionTest, RecordsOnlyValidChangesWithoutInboundPacketsOrInvento
     capture.onDimensionChanged(0, 1);
     tick(0, true);
     tick(0, false);
+
+    auto slotPacket = [](uint32_t containerId, uint32_t slot, uint8_t itemId) {
+        core::format::ByteBuffer wire;
+        wire.writeUnsignedVarInt(containerId);
+        wire.writeUnsignedVarInt(slot);
+        wire.writeByte(0);
+        wire.writeByte(0);
+        wire.writeByte(itemId);
+        return Packet{50, std::move(wire.mBuffer)};
+    };
+    inputs.inventoryByRuntimeId[123] = {
+        slotPacket(0, 0, 1),
+        slotPacket(120, 1, 2),
+        {39, "ignored"}
+    };
+    fake::setRecordingInputs(backend.ctx, inputs);
+    core::recording::RecordingTickDelta initialHud;
+    capture.collectTickStateDelta(initialHud, nullptr);
+    ASSERT_TRUE(initialHud.failure.empty()) << initialHud.failure;
+    ASSERT_EQ(initialHud.packets.size(), 2u);
+    EXPECT_EQ(initialHud.packets[0].packetId, 50);
+    EXPECT_EQ(initialHud.packets[0].payload, slotPacket(0, 0, 1).payload);
+    EXPECT_EQ(initialHud.packets[1].packetId, 50);
+    EXPECT_EQ(initialHud.packets[1].payload, slotPacket(120, 1, 2).payload);
+
+    core::recording::RecordingTickDelta unchangedHud;
+    capture.collectTickStateDelta(unchangedHud, nullptr);
+    ASSERT_TRUE(unchangedHud.failure.empty()) << unchangedHud.failure;
+    EXPECT_TRUE(unchangedHud.packets.empty());
+
+    inputs.inventoryByRuntimeId[123] = {
+        slotPacket(0, 0, 1),
+        slotPacket(120, 1, 3),
+        {39, "ignored"}
+    };
+    fake::setRecordingInputs(backend.ctx, inputs);
+    core::recording::RecordingTickDelta changedArmor;
+    capture.collectTickStateDelta(changedArmor, nullptr);
+    ASSERT_TRUE(changedArmor.failure.empty()) << changedArmor.failure;
+    ASSERT_EQ(changedArmor.packets.size(), 1u);
+    EXPECT_EQ(changedArmor.packets[0].packetId, 50);
+    EXPECT_EQ(changedArmor.packets[0].payload, slotPacket(120, 1, 3).payload);
 }
 
 TEST_F(LocalSelectionTest, SnapshotSeedsSelectionAndRotationPreservesOneClosingDelta) {
@@ -1005,6 +1068,51 @@ TEST(CapabilitiesContractTest, WorldDriverFinishesActorTicksDuringPlaybackAndBul
     EXPECT_EQ(ticks[1], std::make_pair(guard, true));
     backend.advance();
     expectError(world::finishReplayActorTick(backend.ctx, guard, false));
+}
+
+TEST(CapabilitiesContractTest, StaleReplayLaunchCancellationPreservesNewerRequest) {
+    FakeBackend backend;
+    backend.enableAll(true);
+    RecordingSpyPlatformHost spy(backend.owner.host());
+    LaunchWorldRequest request{};
+    request.levelId = "newer";
+    request.usePersistentChunks = false;
+    ASSERT_TRUE(isOk(spy.worldSession().launchReplayWorld(request)));
+    ASSERT_TRUE(isOk(spy.worldSession().cancelPendingReplayLaunch("older")));
+    EXPECT_EQ(spy.calls.worldSessionCalls, 2);
+    auto const replay = backend.replay();
+    EXPECT_EQ(replay.cancelledLaunchIds, std::vector<std::string>{"older"});
+    ASSERT_TRUE(replay.launchRequest);
+    EXPECT_EQ(replay.launchRequest->levelId, request.levelId);
+    EXPECT_EQ(std::get<0>(world::launchStatus(backend.ctx)).progress, NativeProgress::Pending);
+    EXPECT_FALSE(client::sessionState(backend.ctx).leaveDone);
+}
+
+TEST(CapabilitiesContractTest, ReplayLaunchConfigPrepareAndClear) {
+    FakeBackend backend;
+    LaunchConfigPayloads const payloads{
+        .startGame = "start",
+        .itemRegistry = "items",
+        .resourcePacksInfo = "packs-info",
+        .resourcePackStack = "pack-stack",
+        .enableServerResourcePacks = true,
+    };
+    ASSERT_TRUE(isOk(world::prepareReplayLaunchConfig(backend.ctx, payloads)));
+    auto prepared = backend.replay();
+    ASSERT_TRUE(prepared.launchConfig.has_value());
+    EXPECT_EQ(prepared.launchConfig->startGame, "start");
+    EXPECT_EQ(prepared.launchConfig->itemRegistry, "items");
+    EXPECT_EQ(prepared.launchConfig->resourcePacksInfo, "packs-info");
+    EXPECT_EQ(prepared.launchConfig->resourcePackStack, "pack-stack");
+    EXPECT_TRUE(prepared.launchConfig->enableServerResourcePacks);
+    EXPECT_FALSE(prepared.launchConfigCleared);
+    EXPECT_EQ(prepared.launchConfigClearCount, 0u);
+    ASSERT_TRUE(isOk(world::clearReplayLaunchConfig(backend.ctx)));
+    auto cleared = backend.replay();
+    ASSERT_TRUE(cleared.launchConfig.has_value());
+    EXPECT_EQ(cleared.launchConfig->startGame, "start");
+    EXPECT_TRUE(cleared.launchConfigCleared);
+    EXPECT_EQ(cleared.launchConfigClearCount, 1u);
 }
 
 TEST(CapabilitiesContractTest, DirectPlatformHostInjectionRoutesProductionConsumersThroughOverrides) {

@@ -41,6 +41,7 @@ inline void makeReadyReplayWorld(game::Context& ctx) {
     session.networkReady    = true;
     session.readyToRender   = true;
     session.playerAvailable = true;
+    session.gameType        = 6;
     if (launch) {
         session.levelId           = launch->levelId;
         session.worldName         = launch->worldName;

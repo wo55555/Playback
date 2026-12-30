@@ -48,6 +48,40 @@ shouldForceFreeCamFirstPerson(bool controlledCamera, bool following, bool allowF
     return controlledCamera && !following && !allowFreeCamThirdPerson;
 }
 
+struct TogglePerspectiveInput {
+    bool hooksInstalled{false};
+    bool following{false};
+    bool exportActive{false};
+    bool offlineRender{false};
+    bool cameraOverrideActive{false};
+    bool freeView{false};
+    bool allowFreeCamThirdPerson{false};
+    bool allowNativeCycle{false};
+};
+
+struct TogglePerspectiveDecision {
+    bool submitFollowThirdPersonToggle{false};
+    bool blockNativeToggle{false};
+};
+
+// Unifies perspective-toggle gating across platforms:
+// - While following, native toggle is blocked (unless allowNativeCycle) and editor follow
+//   perspective toggles only outside export and offline render.
+// - Otherwise, native toggle is blocked while the camera is controlled (override or free-view)
+//   unless third-person free-cam is explicitly allowed.
+[[nodiscard]] constexpr TogglePerspectiveDecision
+evaluateTogglePerspective(TogglePerspectiveInput const& in) noexcept {
+    if (!in.hooksInstalled) return {};
+    if (in.following) {
+        bool const block     = shouldBlockTogglePerspective(in.hooksInstalled, in.following, in.allowNativeCycle);
+        bool const exporting = in.exportActive || in.offlineRender;
+        return {block && !exporting, block};
+    }
+    bool const controlledCamera = in.cameraOverrideActive || in.freeView;
+    bool const block = shouldForceFreeCamFirstPerson(controlledCamera, in.following, in.allowFreeCamThirdPerson);
+    return {false, block};
+}
+
 [[nodiscard]] constexpr int nextFollowPerspective(int currentPerspective) noexcept {
     switch (currentPerspective) {
     case 0: return 1;
@@ -76,6 +110,14 @@ shouldForceFreeCamFirstPerson(bool controlledCamera, bool following, bool allowF
 
 [[nodiscard]] constexpr float computeSleepVignetteAlpha(float sleepTicks) noexcept {
     return 0.863f * std::clamp(sleepTicks / (5.0f * 20.0f), 0.0f, 1.0f);
+}
+
+inline constexpr float kSleepVignetteMaxBoost = 0.7f;
+inline constexpr float kSleepVignetteRampTicks = 60.0f;
+
+inline constexpr float computeSleepVignetteBoost(float sleepTicks) noexcept {
+    return kSleepVignetteMaxBoost
+        * std::clamp(sleepTicks / kSleepVignetteRampTicks, 0.0f, 1.0f);
 }
 
 class PortalDistortionState {
@@ -122,6 +164,12 @@ private:
     Ramp mPortal;
 };
 
+// During the first-person hand pass, ONLY entity hiding is suppressed;
+// followed-subject queries for overlays/fire/suffocation/scoping must still return the subject.
+[[nodiscard]] constexpr bool shouldHideReplaySubjectInPass(bool inFirstPersonHandPass) noexcept {
+    return !inFirstPersonHandPass;
+}
+
 [[nodiscard]] constexpr bool shouldRenderFireOverlay(bool following, bool subjectOnFire) noexcept {
     return following && subjectOnFire;
 }
@@ -141,27 +189,5 @@ enum class SkinSource { None, LiveEntity, PlayerListCache };
     if (hasLiveSkin) return SkinSource::LiveEntity;
     return hasPlayerListSkin ? SkinSource::PlayerListCache : SkinSource::None;
 }
-
-class HeldMapBackfillTracker {
-public:
-    using MapId = std::optional<std::int64_t>;
-    using Hands = std::array<MapId, 2>;
-
-    // Each hand requests its own full packet, even when both hold the same map.
-    [[nodiscard]] Hands update(MapId mainHand, MapId offHand) noexcept {
-        Hands const current{mainHand, offHand};
-        Hands       requests{};
-        for (std::size_t hand = 0; hand < current.size(); ++hand) {
-            if (current[hand] != mLast[hand]) requests[hand] = current[hand];
-        }
-        mLast = current;
-        return requests;
-    }
-
-    void reset() noexcept { mLast = {}; }
-
-private:
-    Hands mLast{};
-};
 
 } // namespace playback::core::replay

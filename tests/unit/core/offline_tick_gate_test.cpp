@@ -1,5 +1,6 @@
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
 
 #include <chrono>
@@ -253,6 +254,154 @@ TEST(OfflineTickGateTest, HandClockStepsOnlyForGrantedOfflineTicks) {
 
 namespace playback::core::replay {
 namespace {
+
+TEST(ReplayHandPolicyTest, HandSourceAndSlotPriority) {
+    using Slot   = ReplayHandSlotSource;
+    using Item   = ReplayHandItemSource;
+    using Packet = ReplayHandPacketSource;
+    EXPECT_EQ(resolveReplayHandSlotSource(true, true), Slot::Recorded);
+    EXPECT_EQ(resolveReplayHandSlotSource(false, true), Slot::Recorded);
+    EXPECT_EQ(resolveReplayHandSlotSource(true, false), Slot::Local);
+    EXPECT_EQ(resolveReplayHandSlotSource(false, false), Slot::Remote);
+
+    EXPECT_EQ(resolveReplayHandItemSource(true, true), Item::LocalInventory);
+    EXPECT_EQ(resolveReplayHandItemSource(true, false), Item::LocalInventory);
+    EXPECT_EQ(resolveReplayHandItemSource(false, true), Item::ObservedEquipment);
+    EXPECT_EQ(resolveReplayHandItemSource(false, false), Item::RemoteInventory);
+
+    EXPECT_EQ(resolveReplayHandPacketSource(false, true, false), Packet::Primary);
+    EXPECT_EQ(resolveReplayHandPacketSource(false, false, true), Packet::Missing);
+    EXPECT_EQ(resolveReplayHandPacketSource(true, true, true), Packet::Primary);
+    EXPECT_EQ(resolveReplayHandPacketSource(true, false, true), Packet::OffhandCache);
+    EXPECT_EQ(resolveReplayHandPacketSource(true, false, false), Packet::Missing);
+}
+
+TEST(ReplayHandPolicyTest, HotbarHeldWinsAndCacheFillsOnlyGaps) {
+    auto const local = evaluateReplayHotbar(true, 4, 2);
+    EXPECT_TRUE(local.selectionOnly);
+    EXPECT_FALSE(local.cacheHeld);
+    EXPECT_EQ(local.selected, 4);
+
+    auto const below = evaluateReplayHotbar(false, -1, 4);
+    EXPECT_FALSE(below.cacheHeld);
+    EXPECT_EQ(below.selected, 0);
+    auto const first = evaluateReplayHotbar(false, 0, 4);
+    EXPECT_FALSE(first.selectionOnly);
+    EXPECT_TRUE(first.cacheHeld);
+    EXPECT_EQ(first.selected, 0);
+    auto const last = evaluateReplayHotbar(false, std::nullopt, 8);
+    EXPECT_TRUE(last.cacheHeld);
+    EXPECT_EQ(last.selected, 8);
+    auto const above = evaluateReplayHotbar(false, std::nullopt, 9);
+    EXPECT_FALSE(above.cacheHeld);
+    EXPECT_EQ(above.selected, 8);
+
+    using Source = ReplayHotbarItemSource;
+    // The held stack is authoritative even when it is air and the cache still has an item.
+    EXPECT_EQ(resolveReplayHotbarItemSource(true, true, true), Source::HeldItem);
+    EXPECT_EQ(resolveReplayHotbarItemSource(true, false, false), Source::HeldItem);
+    EXPECT_EQ(resolveReplayHotbarItemSource(false, true, true), Source::EquipmentCache);
+    EXPECT_EQ(resolveReplayHotbarItemSource(false, true, false), Source::RemoteInventory);
+    EXPECT_EQ(resolveReplayHotbarItemSource(false, false, true), Source::RemoteInventory);
+}
+
+TEST(ReplayHandPolicyTest, HandTickRewindPauseAndCatchUp) {
+    auto const check = [](ReplayHandTickPlan actual, ReplayHandTickPlan expected) {
+        EXPECT_EQ(actual.snap, expected.snap);
+        EXPECT_EQ(actual.tick, expected.tick);
+        EXPECT_EQ(actual.steps, expected.steps);
+        EXPECT_FLOAT_EQ(actual.partial, expected.partial);
+    };
+    check(evaluateReplayHandTicks(4, {-1, 1}, false, 8), {true, -1, 0, 1.0f});
+    check(evaluateReplayHandTicks(4, {1, 0}, false, 8), {true, -1, 0, 1.0f});
+    check(evaluateReplayHandTicks(-1, {0, 1}, false, 8), {true, 0, 0, 1.0f});
+    check(evaluateReplayHandTicks(4, {9, 2}, true, 8), {true, 5, 0, 0.5f});
+    check(evaluateReplayHandTicks(6, {5, 1}, false, 8), {true, 5, 0, 1.0f});
+
+    constexpr auto fractional = evaluateReplayHandTicks(4, {17, 4}, false, 8);
+    check(fractional, {false, 5, 1, 0.25f});
+    check(evaluateReplayHandTicks(5, {17, 4}, false, 8), {false, 5, 0, 0.25f});
+    check(evaluateReplayHandTicks(5, {5, 1}, false, 8), {false, 5, 0, 1.0f});
+
+    check(evaluateReplayHandTicks(2, {10, 1}, false, 8), {false, 10, 8, 1.0f});
+    check(evaluateReplayHandTicks(2, {11, 1}, false, 8), {true, 11, 0, 1.0f});
+    check(evaluateReplayHandTicks(2, {22, 1}, false, 20), {false, 22, 20, 1.0f});
+    check(evaluateReplayHandTicks(2, {23, 1}, false, 20), {true, 23, 0, 1.0f});
+}
+
+TEST(ReplayHandPolicyTest, HandPassSelectionCoversSleepSpectatorUseAndSwing) {
+    constexpr HandPassSelectionInput ready{
+        .subjectGameType     = 0,
+        .hasSwingOffsets     = true,
+        .swingSnapshotsValid = true,
+        .sampleTimeValid     = true,
+    };
+    auto const idle = evaluateHandPassSelection(ready);
+    EXPECT_FALSE(idle.hideHand);
+    EXPECT_FALSE(idle.copyUsingItem);
+    EXPECT_TRUE(idle.copySwing);
+    EXPECT_FALSE(idle.resetHandAnimation);
+    EXPECT_TRUE(evaluateHandPassSelection({.subjectSleeping = true}).hideHand);
+    EXPECT_TRUE(evaluateHandPassSelection({.subjectGameType = 6}).hideHand);
+
+    auto in                 = ready;
+    in.subjectUsingItemFlag = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).copyUsingItem);
+    in.sameActor    = true;
+    auto const self = evaluateHandPassSelection(in);
+    EXPECT_FALSE(self.copyUsingItem);
+    EXPECT_FALSE(self.copySwing);
+
+    in                     = ready;
+    in.borrowedUseDuration = 1;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copyUsingItem);
+    in.hasBorrowedUse = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).copyUsingItem);
+    in.borrowedUseDuration = 0;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copyUsingItem);
+
+    in                 = ready;
+    in.hasSwingOffsets = false;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copySwing);
+    in                     = ready;
+    in.swingSnapshotsValid = false;
+    EXPECT_FALSE(evaluateHandPassSelection(in).copySwing);
+    in                    = ready;
+    in.animContextChanged = true;
+    EXPECT_TRUE(evaluateHandPassSelection(in).resetHandAnimation);
+    in                 = ready;
+    in.sampleTimeValid = false;
+    EXPECT_TRUE(evaluateHandPassSelection(in).resetHandAnimation);
+}
+
+TEST(ReplayHandPolicyTest, SubjectSleepFadeAccumulatesOnlyOnTickAdvanceAndRespectsAllowFlag) {
+    SubjectSleepFadeState state;
+    int                   first{}, second{};
+    stepSubjectSleepFade(state, &first, true, false, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 1.0f);
+    stepSubjectSleepFade(state, &first, true, false, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    stepSubjectSleepFade(state, &first, true, false, true, true, 15);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 2.0f);
+    EXPECT_EQ(state.lastTick, 15);
+
+    stepSubjectSleepFade(state, &first, true, false, true, true, 9);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    stepSubjectSleepFade(state, &first, true, true, true, true, 10);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 2.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 0.0f);
+    stepSubjectSleepFade(state, &second, true, false, true, true, 11);
+    EXPECT_EQ(state.subject, &second);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 1.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 1.0f);
+
+    stepSubjectSleepFade(state, &second, true, false, true, false, 12);
+    EXPECT_EQ(state.subject, nullptr);
+    EXPECT_EQ(state.lastTick, -1);
+    EXPECT_FLOAT_EQ(state.sleepTicks, 0.0f);
+    EXPECT_FLOAT_EQ(state.viewWeight, 0.0f);
+}
 
 TEST(ReplayHandPolicyTest, RefreshesSameStackAndSwapsOnlyAfterLowering) {
     ReplayHandArm arm{2};

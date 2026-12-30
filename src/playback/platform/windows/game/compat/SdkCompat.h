@@ -2,6 +2,9 @@
 
 #include "mc/world/actor/player/SerializedSkinRef.h"
 #include "mc/world/item/ItemStack.h"
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+#include "mc/world/level/block/definition/ServerBlockProperty.h"
+#endif
 
 #include <cstddef>
 #include <functional>
@@ -36,7 +39,7 @@ namespace playback::game::compat {
 
 struct PacketReadHooksCallbacks {
     void (*wrapDispatcher)(IPacketHandlerDispatcher const* dispatcher);
-    void (*onPacketRead)(Packet const* packet, char const* data, std::size_t size, bool ok);
+    void (*onPacketRead)(::Packet const* packet, char const* data, std::size_t size, bool ok);
 };
 
 // Installs or removes the packet read capture hook (Packet::readNoHeader on 26.10-26.50,
@@ -59,8 +62,7 @@ void finalizeCachePackRemoval(ResourcePackRepository& repo);
 // Trusted default serialized skin construction.
 [[nodiscard]] SerializedSkinRef createTrustedDefaultSkin();
 
-// Constructs an ItemStack from a NetworkItemStackDescriptor (ItemStack::fromDescriptor on 26.10-26.50,
-// NetworkItemStackDescriptor::getItemStack symbol binding on 26.60).
+// Uses ItemStack::fromDescriptor on all supported versions, including 26.60.
 [[nodiscard]] ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette);
 
 // Resource pack blocks.json enumeration (PackManager::iteratePacks on 26.20+, Repository::forEachPack on 26.10).

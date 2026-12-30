@@ -61,7 +61,7 @@ void verifyReopenDuringReadback(bool failOldRead) {
     FakePixels source;
     source.fail = failOldRead;
     playback::visuals::PixelSourceExportCapture capture(
-        [&](uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba) {
+        [&source, &capture](uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba) {
             if (source.reads == 0) {
                 auto const claimed = capture.exportCaptureStatus();
                 EXPECT_FALSE(claimed.armed);

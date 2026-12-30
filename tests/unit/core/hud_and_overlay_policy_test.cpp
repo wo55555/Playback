@@ -1,12 +1,17 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <unordered_set>
 
 #include "testing/test_framework.h"
@@ -129,6 +134,57 @@ TEST(HudAndOverlayPolicyTest, AirUpdatesIgnoreUnrelatedItemsAndRejectDamagedTail
         wire.pop_back();
         EXPECT_FALSE(core::protocol::parseActorAir(wire, duplicate));
     }
+}
+
+TEST(HudAndOverlayPolicyTest, CameraEyeHeightStrictBounds) {
+    using core::replay::isCameraSubjectEyeHeightValid;
+    using core::replay::resolveCameraSubjectEyeHeight;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+
+    for (float eye : {nan, inf, -inf, 0.05f, 64.f}) {
+        EXPECT_FALSE(isCameraSubjectEyeHeightValid(eye));
+        EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(eye, 2.f), 1.7f);
+    }
+    EXPECT_TRUE(isCameraSubjectEyeHeightValid(0.051f));
+    EXPECT_TRUE(isCameraSubjectEyeHeightValid(63.99f));
+    EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(1.62f, 2.f), 1.62f);
+    for (float height : {nan, inf, -1.f, 0.f}) {
+        EXPECT_FLOAT_EQ(resolveCameraSubjectEyeHeight(0.f, height), 0.f);
+    }
+}
+
+TEST(HudAndOverlayPolicyTest, CameraSubjectKeyResolution) {
+    using core::replay::resolveCameraSubjectKey;
+    EXPECT_EQ(resolveCameraSubjectKey("", 42), 42);
+    EXPECT_FALSE(resolveCameraSubjectKey("", std::nullopt));
+    EXPECT_EQ(resolveCameraSubjectKey("entity:17", std::nullopt), 17);
+    EXPECT_EQ(resolveCameraSubjectKey("entity:-7", 42), -7);
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:9223372036854775808", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("entity:17x", 42));
+    EXPECT_FALSE(resolveCameraSubjectKey("550e8400-e29b-41d4-a716-446655440000", 42));
+}
+
+TEST(HudAndOverlayPolicyTest, CameraReadPriorityFovAndSleep) {
+    using core::camera::kDefaultCameraFov;
+    using core::replay::ReplayCameraReadSource;
+    using core::replay::resolveReplayCameraFov;
+    using core::replay::resolveReplayCameraReadSource;
+    using core::replay::shouldCaptureReplaySleepingView;
+    EXPECT_EQ(resolveReplayCameraReadSource(true, true), ReplayCameraReadSource::Renderer);
+    EXPECT_EQ(resolveReplayCameraReadSource(true, false), ReplayCameraReadSource::Renderer);
+    EXPECT_EQ(resolveReplayCameraReadSource(false, true), ReplayCameraReadSource::Client);
+    EXPECT_EQ(resolveReplayCameraReadSource(false, false), ReplayCameraReadSource::Unavailable);
+
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(85.f, kDefaultCameraFov), 85.f);
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(0.f, kDefaultCameraFov), 0.f);
+    EXPECT_FLOAT_EQ(resolveReplayCameraFov(std::nullopt, 78.f), 78.f);
+
+    EXPECT_TRUE(shouldCaptureReplaySleepingView(true, false));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(true, true));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(false, false));
+    EXPECT_FALSE(shouldCaptureReplaySleepingView(false, true));
 }
 
 TEST(HudAndOverlayPolicyTest, TargetViewOverridesPerspectiveAndRestoresUncontrolledBaseline) {
@@ -549,7 +605,7 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenEditorUiHiddenUnlessForcedE
     nativeMenuHidden.exportActive       = true;
     nativeMenuHidden.forceExportOverlay = false;
     auto const paused                   = evaluateOverlayFramePolicy(nativeMenuHidden);
-    EXPECT_FALSE(paused.editorUiHiddenYield);
+    EXPECT_TRUE(paused.editorUiHiddenYield);
     EXPECT_TRUE(paused.nativeMenuYield);
     EXPECT_FALSE(paused.browserOpen);
     EXPECT_FALSE(paused.editorOpen);
@@ -633,7 +689,7 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
     nativeMenu.exportActive       = true;
     nativeMenu.forceExportOverlay = false;
     auto const paused             = evaluateOverlayFramePolicy(nativeMenu);
-    EXPECT_FALSE(paused.nonSpectatorYield);
+    EXPECT_TRUE(paused.nonSpectatorYield);
     EXPECT_TRUE(paused.nativeMenuYield);
     EXPECT_FALSE(paused.browserOpen);
     EXPECT_FALSE(paused.editorOpen);
@@ -652,6 +708,138 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyYieldsWhenNonSpectatorModeUnlessForce
     EXPECT_TRUE(shown.recordDialog);
     EXPECT_TRUE(shown.uiActive);
     EXPECT_TRUE(shown.consumeAllInput);
+}
+
+TEST(HudAndOverlayPolicyTest, ReplayWorldPauseScreenWithBrowserVisibleDoesNotYieldNativeMenu) {
+    // Call sites (EditorRuntimeHost, ImGuiRenderer, AndroidHudOverlay) derive nativeMenuOpen
+    // as nonHudScreen && !browserVisible && !recordDialogVisible without exempting replay screen previews.
+    auto const deriveNativeMenuOpen = [](bool nonHudScreen, bool browserVisible, bool recordDialogVisible) noexcept {
+        return nonHudScreen && !browserVisible && !recordDialogVisible;
+    };
+
+    // pause_screen in a replay world with browserVisible == true must not trigger nativeMenuYield.
+    OverlayFrameInputs withBrowser{};
+    withBrowser.allowUi        = true;
+    withBrowser.browserVisible = true;
+    withBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withBrowser.browserVisible, false);
+    auto const browserDecision = evaluateOverlayFramePolicy(withBrowser);
+    EXPECT_FALSE(browserDecision.nativeMenuYield);
+    EXPECT_TRUE(browserDecision.browserOpen);
+    EXPECT_TRUE(browserDecision.uiActive);
+    EXPECT_TRUE(browserDecision.consumeAllInput);
+
+    // Same pause_screen with browserVisible == false yields to the native menu.
+    OverlayFrameInputs withoutBrowser{};
+    withoutBrowser.allowUi        = true;
+    withoutBrowser.browserVisible = false;
+    withoutBrowser.nativeMenuOpen = deriveNativeMenuOpen(true, withoutBrowser.browserVisible, false);
+    auto const pausedDecision     = evaluateOverlayFramePolicy(withoutBrowser);
+    EXPECT_TRUE(pausedDecision.nativeMenuYield);
+    EXPECT_FALSE(pausedDecision.browserOpen);
+    EXPECT_FALSE(pausedDecision.uiActive);
+
+    // A poppable container screen (e.g. small_chest_screen) during screenPreview must still yield the editor UI.
+    bool const screenPreview  = true;
+    bool const poppableScreen = core::replay::isReplayPoppableScreen("small_chest_screen");
+    EXPECT_TRUE(screenPreview);
+    EXPECT_TRUE(poppableScreen);
+    OverlayFrameInputs containerPreview{};
+    containerPreview.allowUi        = true;
+    containerPreview.editorVisible  = true;
+    containerPreview.browserVisible = false;
+    containerPreview.nativeMenuOpen = deriveNativeMenuOpen(true, containerPreview.browserVisible, false);
+    auto const containerDecision    = evaluateOverlayFramePolicy(containerPreview);
+    EXPECT_TRUE(containerDecision.nativeMenuYield);
+    EXPECT_FALSE(containerDecision.editorOpen);
+    EXPECT_FALSE(containerDecision.uiActive);
+}
+
+TEST(HudAndOverlayPolicyTest, EvaluateNativeMenuOpenHoldsThroughEmptyCloseTransition) {
+    // Opening a chest screen sets nativeMenuOpen = true.
+    bool const chestOpen = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = true,
+        .screenName          = "chest_screen",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = false,
+    });
+    EXPECT_TRUE(chestOpen);
+
+    // Transient empty screen name right after a non-HUD screen holds true.
+    bool const closingTransition = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = chestOpen,
+    });
+    EXPECT_TRUE(closingTransition);
+
+    // Returning to hud_screen with no scheduled pops clears to false.
+    bool const backToHud = evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = false,
+        .recordDialogVisible = false,
+        .screenOpen          = false,
+        .screenName          = "hud_screen",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = closingTransition,
+    });
+    EXPECT_FALSE(backToHud);
+
+    // Empty screen name without prior native menu stays false.
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 0,
+        .prevNativeMenuOpen  = false,
+    }));
+
+    // Pending scheduled pops keep nativeMenuOpen true even on hud_screen or empty name.
+    EXPECT_TRUE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "hud_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = false,
+    }));
+    EXPECT_TRUE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .screenOpen          = false,
+        .screenName          = "",
+        .scheduledPopCount   = 2,
+        .prevNativeMenuOpen  = false,
+    }));
+
+    // Out of world, browser visible, or record dialog visible always returns false.
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = false,
+        .screenOpen          = true,
+        .screenName          = "chest_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .browserVisible      = true,
+        .screenOpen          = true,
+        .screenName          = "pause_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
+    EXPECT_FALSE(evaluateNativeMenuOpen({
+        .inWorld             = true,
+        .recordDialogVisible = true,
+        .screenOpen          = true,
+        .screenName          = "pause_screen",
+        .scheduledPopCount   = 1,
+        .prevNativeMenuOpen  = true,
+    }));
 }
 
 TEST(HudAndOverlayPolicyTest, ShouldQueryFrameSessionStateMatchesAnyActiveSurface) {
@@ -728,6 +916,16 @@ TEST(HudAndOverlayPolicyTest, StepUiScaleFactorStepsCoarselyAndClampsToRange) {
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.80f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(0.75f, -1, kUiScaleStepCoarse), kMinUiScaleFactor);
     EXPECT_FLOAT_EQ(eui::stepUiScaleFactor(1.50f, 0, kUiScaleStepCoarse), 1.50f);
+}
+
+TEST(HudAndOverlayPolicyTest, ComputeSleepVignetteBoostClampsAndRampsLinearly) {
+    using playback::core::replay::computeSleepVignetteBoost;
+
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(-10.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(30.0f), 0.35f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(60.0f), 0.7f);
+    EXPECT_FLOAT_EQ(computeSleepVignetteBoost(120.0f), 0.7f);
 }
 
 } // namespace

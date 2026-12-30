@@ -196,6 +196,36 @@ void drawGhostCloseButton(
     return {reinterpret_cast<char const*>(u8.data()), u8.size()};
 }
 
+void drawCompactCameraControls(EditorFrameContext const& ctx) {
+    bool const autoPreview = ctx.ui.autoPreviewEnabled;
+    if (property::switchRow(
+            "##toggle-auto-preview",
+            "playback.refactorEditor.viewport.autoPreview"_tr(),
+            autoPreview,
+            true,
+            metrics::control()
+        )) {
+        ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!autoPreview});
+    }
+
+    ImGui::TextUnformatted("playback.refactorEditor.viewport.guides"_tr().c_str());
+    float const gap   = ImGui::GetStyle().ItemSpacing.x;
+    float const chipW = std::max(1.0f, (ImGui::GetContentRegionAvail().x - 2.0f * gap) / 3.0f);
+    auto        next  = ctx.ui.compositionGuides;
+    auto guideChip = [&](std::string const& label, bool& active) {
+        if (property::choiceChip(label.c_str(), active, chipW)) {
+            active = !active;
+            ctx.dispatch(state::editor::actions::SetCompositionGuides{next});
+        }
+    };
+    guideChip("playback.refactorEditor.viewport.guideThirds"_tr(), next.thirds);
+    ImGui::SameLine();
+    guideChip("playback.refactorEditor.viewport.guideCentre"_tr(), next.centre);
+    ImGui::SameLine();
+    guideChip("playback.refactorEditor.viewport.guideSafe"_tr(), next.safe);
+    property::separator();
+}
+
 } // namespace
 
 void DetailsPanel::resetAudioDrafts() {
@@ -351,7 +381,6 @@ void DetailsPanel::draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* 
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbarSize);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbarSize * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
-    ImGui::BeginChild("##InspectorBody", {std::max(1.0f, bodyW), bodyH}, ImGuiChildFlags_AlwaysUseWindowPadding);
     std::string selectionKey;
     if (effectivePage == state::editor::InspectorPage::Selection) {
         if (!ctx.selection.hasSelection()) {
@@ -367,9 +396,14 @@ void DetailsPanel::draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* 
     }
     if (effectivePage != mLastDrawnPage
         || (effectivePage == state::editor::InspectorPage::Selection && selectionKey != mLastSelectionKey)) {
-        ImGui::SetScrollY(0.0f);
+        ImGui::SetNextWindowScroll({-1.0f, 0.0f});
         mLastDrawnPage    = effectivePage;
         mLastSelectionKey = std::move(selectionKey);
+    }
+    ImGui::BeginChild("##InspectorBody", {std::max(1.0f, bodyW), bodyH}, ImGuiChildFlags_AlwaysUseWindowPadding);
+    if (chrome == ChromeMode::TopTabs && ctx.ui.activeModal == state::editor::EditorModal::CompactMenu
+        && effectivePage == state::editor::InspectorPage::Selection) {
+        drawCompactCameraControls(ctx);
     }
 
     if (!ctx.state.project) {
@@ -473,37 +507,41 @@ void DetailsPanel::drawTopTabs(EditorFrameContext const& ctx, float width, float
     struct Entry {
         state::editor::InspectorPage page;
         std::string                  label;
+        float                        minX{};
+        float                        maxX{};
+        float                        width{};
+        bool                         hovered{};
+        bool                         held{};
     };
-    std::array const entries{
+    std::array entries{
         Entry{state::editor::InspectorPage::Selection, "playback.refactorEditor.inspector.selection"_tr()},
         Entry{state::editor::InspectorPage::World,     "playback.refactorEditor.inspector.world"_tr()    },
     };
 
-    state::editor::InspectorPage const effectivePage = (mPage == state::editor::InspectorPage::World)
-                                                         ? state::editor::InspectorPage::World
-                                                         : state::editor::InspectorPage::Selection;
-    float const                        underlineH    = std::max(2.0f, std::round(2.0f * scale));
-    float const                        centreY       = origin.y + height * 0.5f;
-
+    // Resolve all clicks before painting, including clicks on a tab after the previously active one.
     for (size_t i = 0; i < entries.size(); ++i) {
-        auto const& entry = entries[i];
-        float const tabMinX =
-            std::round(origin.x + (width * static_cast<float>(i)) / static_cast<float>(entries.size()));
-        float const tabMaxX =
-            std::round(origin.x + (width * static_cast<float>(i + 1)) / static_cast<float>(entries.size()));
-        float const tabW   = std::max(1.0f, tabMaxX - tabMinX);
-        bool const  active = effectivePage == entry.page;
+        auto& entry = entries[i];
+        entry.minX  = std::round(origin.x + (width * static_cast<float>(i)) / static_cast<float>(entries.size()));
+        entry.maxX  = std::round(origin.x + (width * static_cast<float>(i + 1)) / static_cast<float>(entries.size()));
+        entry.width = std::max(1.0f, entry.maxX - entry.minX);
 
-        ImGui::SetCursorScreenPos({tabMinX, origin.y});
+        ImGui::SetCursorScreenPos({entry.minX, origin.y});
         ImGui::PushID(static_cast<int>(entry.page));
-        if (ImGui::InvisibleButton("##top-tab", {tabW, height})) {
+        if (ImGui::InvisibleButton("##top-tab", {entry.width, height})) {
             mPage = entry.page;
             ctx.dispatch(state::editor::actions::SetInspectorPage{entry.page});
         }
-        bool const hovered = ImGui::IsItemHovered();
-        bool const held    = ImGui::IsItemActive();
+        entry.hovered = ImGui::IsItemHovered();
+        entry.held    = ImGui::IsItemActive();
         ImGui::PopID();
+    }
 
+    using Page = state::editor::InspectorPage;
+    Page const  effectivePage = mPage == Page::World ? Page::World : Page::Selection;
+    float const underlineH    = std::max(2.0f, std::round(2.0f * scale));
+    float const centreY       = origin.y + height * 0.5f;
+    for (auto const& [page, label, tabMinX, tabMaxX, tabW, hovered, held] : entries) {
+        bool const active = effectivePage == page;
         if (!active && (hovered || held)) {
             drawList->AddRectFilled(
                 {tabMinX, origin.y},
@@ -519,12 +557,12 @@ void DetailsPanel::drawTopTabs(EditorFrameContext const& ctx, float width, float
             );
         }
 
-        ImU32 const  textCol = active ? theme::kText : (hovered ? theme::kText : theme::kTextSecondary);
-        ImVec2 const labelSz = ImGui::CalcTextSize(entry.label.c_str());
+        ImU32 const  textCol = active || hovered ? theme::kText : theme::kTextSecondary;
+        ImVec2 const labelSz = ImGui::CalcTextSize(label.c_str());
         float const  labelX  = std::round(tabMinX + (tabW - labelSz.x) * 0.5f);
-        float const  labelY  = widgets::textYForCentre(centreY, entry.label.c_str());
+        float const  labelY  = widgets::textYForCentre(centreY, label.c_str());
         drawList->PushClipRect({tabMinX + 2.0f * scale, origin.y}, {tabMaxX - 2.0f * scale, origin.y + height}, true);
-        drawList->AddText({labelX, labelY}, textCol, entry.label.c_str());
+        drawList->AddText({labelX, labelY}, textCol, label.c_str());
         drawList->PopClipRect();
     }
 }
@@ -1233,6 +1271,150 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             ImGui::PopID();
         }
         drawWrappedHint("playback.recordControls.indicatorPositionHint"_tr());
+        property::endCard();
+    }
+
+    if (ctx.vm.hasAgentControl()
+        && property::beginCard("##card-settings-agent-control", "Agent Control (MCP)")) {
+        struct AgentControlCardCache {
+            state::editor::EditorViewModel const* vm{nullptr};
+            state::editor::AgentControlUiState    state{};
+            int                                   portDraft{25695};
+            bool                                  portDirty{false};
+            double                                lastRefreshTime{-1.0};
+            std::string                           copiedHint;
+            double                                copiedUntil{0.0};
+            bool                                  initialized{false};
+        };
+        static auto& cache = *new AgentControlCardCache();
+
+        double const now = ImGui::GetTime();
+        if (!cache.initialized || cache.vm != &ctx.vm || now < cache.lastRefreshTime
+            || (now - cache.lastRefreshTime) >= 0.5) {
+            bool const vmChanged = (cache.vm != &ctx.vm);
+            cache.vm             = &ctx.vm;
+            cache.state          = ctx.vm.queryAgentControl();
+            cache.lastRefreshTime = now;
+            if (vmChanged || !cache.portDirty) {
+                cache.portDraft = (cache.state.port >= 1024 && cache.state.port <= 65535)
+                                    ? cache.state.port
+                                    : 25695;
+                cache.portDirty = false;
+            }
+            if (vmChanged) {
+                cache.copiedHint.clear();
+                cache.copiedUntil = 0.0;
+            }
+            cache.initialized = true;
+        }
+
+        auto applyNow = [&](bool enabled, int port) {
+            int const clampedPort = std::clamp(port, 1024, 65535);
+            cache.state           = ctx.vm.applyAgentControl(enabled, clampedPort);
+            cache.portDraft       = (cache.state.port >= 1024 && cache.state.port <= 65535)
+                                      ? cache.state.port
+                                      : clampedPort;
+            cache.portDirty       = false;
+            cache.lastRefreshTime = ImGui::GetTime();
+        };
+
+        bool enabled = cache.state.enabled;
+        if (ImGui::Checkbox("Enable Agent Control (edit/export)##agent-control-enabled", &enabled)) {
+            applyNow(enabled, cache.portDraft);
+        }
+
+        float const scale = metrics::scale();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Preferred Port");
+        ImGui::SameLine(0.0f, 8.0f * scale);
+        float const applyBtnW = std::max(56.0f * scale, ImGui::CalcTextSize("Apply").x + 16.0f * scale);
+        float const inputW    = std::max(72.0f * scale, ImGui::GetContentRegionAvail().x - applyBtnW - 6.0f * scale);
+        ImGui::SetNextItemWidth(inputW);
+        int  portVal = cache.portDraft;
+        bool commit  = ImGui::InputInt(
+            "##agent-control-port",
+            &portVal,
+            0,
+            0,
+            ImGuiInputTextFlags_EnterReturnsTrue
+        );
+        if (portVal != cache.portDraft) {
+            cache.portDraft = portVal;
+            cache.portDirty = (cache.portDraft != cache.state.port);
+        }
+        ImGui::SameLine(0.0f, 6.0f * scale);
+        if (ImGui::Button("Apply##agent-control-port-apply", {applyBtnW, 0.0f})) {
+            commit = true;
+        }
+        if (commit) {
+            applyNow(cache.state.enabled, cache.portDraft);
+        }
+
+        property::separator();
+        property::textRow("Debug Scope", cache.state.debugEnabled ? "ON (config/env)" : "OFF");
+        std::string const statusText =
+            cache.state.running
+                ? (cache.state.address.empty() ? std::string("Running") : ("Running (" + cache.state.address + ")"))
+                : std::string("Stopped");
+        property::textRow("Status", statusText.c_str());
+        if (!cache.state.lastError.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::kError), "%s", cache.state.lastError.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (cache.state.running && !cache.state.maskedToken.empty()) {
+            property::textRow("Token", cache.state.maskedToken.c_str());
+        } else {
+            property::textRow("Token", cache.state.running ? "(hidden)" : "-");
+        }
+
+        if (cache.state.running) {
+            property::separator();
+            auto markCopied = [&](char const* what) {
+                cache.copiedHint  = std::string("Copied ") + what;
+                cache.copiedUntil = ImGui::GetTime() + 1.8;
+            };
+            if (property::actionButton(
+                    "Copy Address",
+                    !cache.state.address.empty(),
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                ImGui::SetClipboardText(cache.state.address.c_str());
+                markCopied("address");
+            }
+            if (property::actionButton(
+                    "Copy Instructions",
+                    true,
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                std::string const instructions = ctx.vm.copyAgentControlAiInstructions();
+                if (!instructions.empty()) {
+                    ImGui::SetClipboardText(instructions.c_str());
+                    markCopied("AI instructions");
+                }
+            }
+            if (property::actionButton(
+                    "Copy Claude Code Command",
+                    true,
+                    property::ButtonVariant::Secondary,
+                    ICON_COPY
+                )) {
+                std::string const mcpCommand = ctx.vm.copyAgentControlMcpCommand();
+                if (!mcpCommand.empty()) {
+                    ImGui::SetClipboardText(mcpCommand.c_str());
+                    markCopied("MCP command");
+                }
+            }
+            if (!cache.copiedHint.empty() && ImGui::GetTime() < cache.copiedUntil) {
+                ImGui::TextDisabled("%s", cache.copiedHint.c_str());
+            }
+        }
+
+        drawWrappedHint(
+            "Default OFF. Exposes loopback edit/export control when enabled; falls back to an ephemeral port on conflict. Debug scope is controlled only via config/env."
+        );
         property::endCard();
     }
 }

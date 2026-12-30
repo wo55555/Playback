@@ -1,13 +1,12 @@
 #pragma once
 
+#include "playback/exporting/ExportEcoModeController.h"
+
 class ClientInstance;
 
 namespace playback::game::compat {
 
-struct EcoModeOptionState {
-    bool available{};
-    bool enabled{};
-};
+using playback::exporting::EcoModeOptionState;
 
 [[nodiscard]] bool isViewBobbingEnabled(ClientInstance const& client);
 

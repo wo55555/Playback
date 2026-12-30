@@ -1,7 +1,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/recording/Recorder.h"
 #include "playback/core/recording/WorldCapture.h"
 #include "playback/media/ImageCodec.h"
@@ -250,7 +250,9 @@ struct WorldCaptureTest : ::testing::Test {
         enterWorld();
         capture.onRecordingStarted(session,{17,{}});
     }
-    void expectWorldState(WorldSnapshotStepResult const& bundle, int32_t time, int32_t rain, int32_t thunder) {
+    void expectWorldState(
+        WorldSnapshotStepResult const& bundle, int32_t time, int32_t rain, int32_t thunder, int32_t expectedMode
+    ) {
         auto const& packets = bundle.entityPackets;
         auto const id = &format::SerializedPacket::packetId;
         ASSERT_EQ(std::ranges::count(packets, ids::SetTime, id), 1);
@@ -264,7 +266,7 @@ struct WorldCaptureTest : ::testing::Test {
             std::ranges::find(packets, ids::UpdatePlayerGameType, id)->payload, &target
         );
         ASSERT_TRUE(mode);
-        EXPECT_EQ(*mode, session.gameType);
+        EXPECT_EQ(*mode, expectedMode);
         EXPECT_EQ(target, protocol::kRecordedPlayerUniqueId);
 
         ASSERT_EQ(std::ranges::count(packets, ids::GameRulesChanged, id), 1);
@@ -474,7 +476,7 @@ TEST_F(WorldCaptureTest, StepsInitialSnapshotAndCommitsConvertedPackets) {
     EXPECT_EQ(bundle.levelChunkPackets.front().payload,data.level.payload);
     ASSERT_EQ(bundle.subChunkPackets.size(),1u);
     EXPECT_EQ(bundle.subChunkPackets.front().payload,data.subs.front().payload);
-    expectWorldState(bundle, 13000, 32767, 16383);
+    expectWorldState(bundle, 13000, 32767, 16383, 1);
     auto const actor = std::ranges::find(bundle.entityPackets, ids::AddPlayer, &format::SerializedPacket::packetId);
     ASSERT_TRUE(actor != bundle.entityPackets.end());
     EXPECT_EQ(actor->payload, spawn);
@@ -552,7 +554,7 @@ TEST_F(WorldCaptureTest, PassiveSeedSkipsCachedTerrainAndRemapsOnlyAtSnapshotCom
     EXPECT_EQ(result.configurationPackets.front().payload, inputs.itemRegistry);
     EXPECT_EQ(std::ranges::count(result.entityPackets, "list!", &format::SerializedPacket::payload), 1);
     EXPECT_EQ(std::ranges::count(result.entityPackets, "skin!", &format::SerializedPacket::payload), 1);
-    expectWorldState(result, 9000, 0, 0);
+    expectWorldState(result, 9000, 0, 0, 0); // Unknown session mode defaults to survival without StartGame.
 }
 
 TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPass) {
@@ -570,6 +572,50 @@ TEST_F(WorldCaptureTest, DiscardsPendingRotationAndCompletesReplacementOnFinalPa
     auto local=protocol::parseAddPlayerHeader(*bundle.localPlayerPayload);
     ASSERT_TRUE(local);
     EXPECT_EQ(local->name,"rotated");
+}
+
+TEST_F(WorldCaptureTest, InheritedModePrefersWorldDefaultOverStartGamePlayerMode) {
+    start();
+    auto checkMode = [&](int32_t sessionMode, int32_t worldMode, int32_t expected) {
+        session.gameType = sessionMode;
+        fake::setSessionState(ctx, session);
+        format::ByteBuffer packet;
+        packet.writeVarInt64(inputs.localActor->uniqueId);
+        packet.writeUnsignedVarInt64(inputs.localActor->runtimeId);
+        packet.writeVarInt(1); // Player joined in Creative.
+        for (int i = 0; i < 5; ++i) packet.writeFloat(0.f);
+        packet.writeUnsignedInt64(7);
+        packet.writeByte(0);
+        packet.writeByte(0);
+        packet.writeString("minecraft:plains");
+        packet.writeVarInt(0); // Dimension.
+        packet.writeVarInt(1); // Generator.
+        packet.writeVarInt(worldMode);
+        packet.writeBool(false);
+        for (int i = 0; i < 4; ++i) packet.writeVarInt(0); // Difficulty and spawn.
+        packet.writeBool(false);
+        packet.writeVarInt(0);
+        for (int i = 0; i < 3; ++i) packet.writeBool(false);
+        packet.writeVarInt(-1);
+        packet.writeUnsignedVarInt(0);
+        packet.writeBool(false);
+        packet.writeString("");
+        packet.writeFloat(0.f);
+        packet.writeFloat(0.f);
+        packet.writeUnsignedVarInt(0); // No game rules.
+        capture.onPassiveObservedPacket(ids::StartGame, packet.mBuffer);
+        ASSERT_TRUE(capture.beginRotationSnapshot(&error)) << error;
+        auto const bundle = capture.stepRotationSnapshot(true);
+        ASSERT_EQ(bundle.status, Status::Ready) << bundle.error;
+        auto const mode = std::ranges::find(
+            bundle.entityPackets, ids::UpdatePlayerGameType, &format::SerializedPacket::packetId
+        );
+        ASSERT_NE(mode, bundle.entityPackets.end());
+        EXPECT_EQ(protocol::extractUpdatePlayerGameType(mode->payload), expected);
+    };
+    checkMode(5, 2, 2); // Inherit Adventure.
+    checkMode(5, 5, 1); // Unknown world mode falls back to Creative.
+    checkMode(6, 0, 6); // Explicit Spectator overrides Survival.
 }
 
 TEST_F(WorldCaptureTest, MinimalLocalSpawnUsesMatchingPlayerListNameBeforeDefault) {
@@ -619,7 +665,7 @@ TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     capture.onRecordingStarted(session,{17,{}});
     auto bundle=capture.stepInitialSnapshot(false,false);
     ASSERT_EQ(bundle.status,Status::Ready) << bundle.error;
-    expectWorldState(bundle, 6000, 0, 0);
+    expectWorldState(bundle, 6000, 0, 0, 0);
     EXPECT_TRUE(bundle.context.hasView);
     EXPECT_FLOAT_EQ(bundle.context.y,65.f);
     EXPECT_FLOAT_EQ(bundle.context.fov,80.f);
@@ -628,7 +674,7 @@ TEST_F(WorldCaptureTest, SeedsPassiveSnapshotsFromLivePoseAndLatestCachedTime) {
     ASSERT_TRUE(capture.beginRotationSnapshot(&error));
     bundle=capture.stepRotationSnapshot(true);
     ASSERT_EQ(bundle.status,Status::Ready);
-    expectWorldState(bundle, 18000, 0, 0);
+    expectWorldState(bundle, 18000, 0, 0, 0);
 }
 
 TEST_F(WorldCaptureTest, AbortsStagingAndPromotesOnlyCommittedDimensionUpdates) {

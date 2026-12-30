@@ -2,7 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 
 #include <algorithm>
@@ -80,34 +80,11 @@ void ReplayEntityRoster::observePacket(
     }
 }
 
-void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalPlayer) {
-    auto const identity = protocol::parseStartGameIdentity(payload);
-    if (!identity) {
-        return;
-    }
-
-    int64_t const  uid   = isLocalPlayer ? protocol::kRecordedPlayerUniqueId : identity->entityUniqueId;
-    uint64_t const rid   = isLocalPlayer ? protocol::kRecordedPlayerRuntimeId : identity->runtimeId;
-    bool const     local = isLocalPlayer || uid == protocol::kRecordedPlayerUniqueId;
-
-    auto& entry = mEntities[uid];
-    if (!entry.isPlayer || !entry.hasResolvedUniqueId || entry.runtimeId != rid
-        || entry.isRecordedLocalPlayer != local) {
-        bumpBindingRevision();
-    }
-    entry.uniqueId              = uid;
-    entry.runtimeId             = rid;
-    entry.x                     = identity->x;
-    entry.y                     = identity->y;
-    entry.z                     = identity->z;
-    entry.pitch                 = identity->pitch;
-    entry.yaw                   = identity->yaw;
-    entry.headYaw               = identity->yaw;
-    entry.height                = 1.8f;
-    entry.isPlayer              = true;
-    entry.isRecordedLocalPlayer = local;
-    entry.hasResolvedUniqueId   = true;
-    entry.hasPosition           = true;
+void ReplayEntityRoster::handleStartGame(std::string_view /*payload*/, bool /*isLocalPlayer*/) {
+    // StartGame is a PreWorldHandshake configuration packet (isLocalPlayer == false) with no name,
+    // UUID, or skin, and its pose is only the initial world-join position. Match develop by letting
+    // PlayerList / AddPlayer (onCreateLocalPlayer) and observeEntityMoves own player roster entries
+    // instead of inserting an un-remapped ghost player or a premature Recorder row.
 }
 
 void ReplayEntityRoster::handlePlayerList(std::string_view payload, PlayerChoices* choices) {

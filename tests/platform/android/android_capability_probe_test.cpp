@@ -68,7 +68,7 @@ constexpr CapabilityCase kCases[] = {
      &Input::resourcePacksBound                                                                                                      },
     {"startCapture",                &Snapshot::fmodCapture,        &Input::hasFmodCaptureAnchors,     &Input::fmodCaptureBound       },
     {"setExportClockOverride",      &Snapshot::exportClock,        &Input::hasExportClockAnchors,     &Input::exportClockBound       },
-    {"requestFrameCapture",         &Snapshot::screenPreview,      &Input::hasScreenPreviewAnchors,   &Input::screenPreviewBound     },
+    {"view.screenPreview",          &Snapshot::screenPreview,      &Input::hasScreenPreviewAnchors,   &Input::screenPreviewBound     },
     {"requestBlockPick",            &Snapshot::blockRaycast,       &Input::hasBlockRaycastAnchors,    &Input::blockRaycastBound      },
     {"packetCapture",               &Snapshot::packetCapture,      &Input::hasPacketCaptureAnchors,   &Input::packetCaptureBound     },
     {"packetCodec",                 &Snapshot::packetCodec,        &Input::hasPacketCodecAnchors,     &Input::packetCodecBound       },
@@ -88,6 +88,7 @@ constexpr CapabilityCase kCases[] = {
     {"setParticleAgingPaused",      &Snapshot::particleAging,      &Input::hasParticleAgingAnchors,   &Input::particleAgingBound     },
 };
 static_assert(std::size(kCases) == 40);
+static_assert(AndroidGameRuntime::kMaxContainerKeepOpenHooks == 32);
 
 using Field = game::CapabilityState Snapshot::*;
 struct Dependency {
@@ -134,7 +135,7 @@ constexpr GateCase kHooks[] = {
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,       "mcUpdateGraphics"            },
     {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,    "entityRender3/5/6"           },
     {&Input::particleRenderHooked,       &Snapshot::hideParticles,    "particleRender"              },
-    {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud,  "containerKeepOpen"           },
+    {&Input::updateHooked,               &Snapshot::observerSkinHud,  "ciUpdate"                    },
     {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,      "fmod"                        },
     {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
@@ -295,6 +296,15 @@ TEST(AndroidCapabilityProbeTest, MissingHookIsNamedEvenForPartialInstallation) {
         EXPECT_TRUE(state.reason.starts_with("Required hook not installed for " + state.primitive));
         EXPECT_TRUE(state.reason.find(item.name, state.reason.find('(')) != std::string::npos);
     }
+}
+
+TEST(AndroidCapabilityProbeTest, MissingContainerKeepOpenOnlyBlocksScreenPreview) {
+    auto input                       = readyInput();
+    input.containerKeepOpenAvailable = false;
+    const auto report                = mc::evaluateAndroidCapabilities(input);
+    EXPECT_TRUE(report.snapshot.observerSkinHud.available);
+    EXPECT_FALSE(report.snapshot.screenPreview.available);
+    EXPECT_EQ(report.unavailableCount(), 1U);
 }
 
 TEST(AndroidCapabilityProbeTest, HideParticlesRequiresItsOwnRenderHook) {

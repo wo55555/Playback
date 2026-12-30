@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/game/compat/McSdkCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
@@ -15,7 +16,7 @@
 
 namespace playback::game::world::internal {
 
-inline constexpr int32_t kFirstCustomDimensionId = 1000;
+using core::protocol::kFirstCustomDimensionId;
 
 struct Synthetic {
     void const* old;
@@ -27,5 +28,23 @@ std::shared_ptr<::Packet> decode(MinecraftPacketIds id, std::string_view bytes);
 Packet                    encode(::Packet const& packet);
 Status                    dispatch(Context& c, std::shared_ptr<::Packet> packet);
 ActorKey                  keyOf(Actor& a);
+
+struct PendingItemRegistry {
+    uint64_t    generation{};
+    std::string bytes;
+};
+
+Status prepareReplayLaunchConfig(Context&, LaunchConfigPayloads const&);
+Status clearReplayLaunchConfig(Context&);
+Status applyRecordedCustomBlocks(Context&, Level&);
+std::optional<PendingItemRegistry> claimPendingItemRegistry(Context&);
+void restorePendingItemRegistry(Context&, PendingItemRegistry);
+std::shared_ptr<::ItemRegistryPacket> decodePendingItemRegistry(PendingItemRegistry const&);
+bool hasRecordedItemRegistry(Context&);
+std::shared_ptr<ReplayPackPackets const> activeReplayPackPackets(Context&);
+
+// Owner thread only. Call without holding replayLaunch.mutex.
+Status loadCachedResourcePacks(Context&, ::ResourcePacksInfoPacket const&);
+Status removeCachedResourcePacks(Context&);
 
 } // namespace playback::game::world::internal

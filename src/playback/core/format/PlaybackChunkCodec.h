@@ -259,7 +259,8 @@ public:
     [[nodiscard]] bool readSnapshotContextOnly(PlaybackSnapshotContext& outCtx) const;
     [[nodiscard]] std::vector<SerializedPacket>
     readConfigurationPackets(std::optional<uint16_t> filterPacketId = std::nullopt) const;
-    [[nodiscard]] std::vector<ModChannelDictEntry> readSnapshotModChannelDict() const;
+    [[nodiscard]] std::vector<ModChannelDictEntry>
+    readSnapshotModChannelDict(std::vector<ModDataEntry>* outBaselines = nullptr) const;
     [[nodiscard]] std::vector<int>                 readDimensionTransitionTickOffsets() const;
     [[nodiscard]] bool                             isOpen() const noexcept { return mIsOpen; }
     [[nodiscard]] uint32_t                         snapshotSize() const noexcept { return mSnapshotSize; }

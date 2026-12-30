@@ -259,6 +259,9 @@ LL_TYPE_INSTANCE_HOOK(
             finishOfflineRenderTime();
         }
         completeClockSample(sample->token, sample->renderSerial, poseApplied);
+        if (sample->renderSerial != 0 && sample->sample.kind != OfflineRenderClockKind::Capture) {
+            game::native::sceneComplete(game::activeContext(), true);
+        }
         return;
     }
 
@@ -425,7 +428,8 @@ bool isOfflineRenderClockAvailable() {
     // Export preflights before acquiring its lease. Only a fully idle clock can use symbol resolution.
     if (gHookStatus.load(std::memory_order_acquire) != ClockHookStatus::Idle) return isOfflineRenderClockInstalled();
     return ll::memory::resolveIdentifier(&MinecraftGame::updateGraphics)
-        && ll::memory::resolveIdentifier(&GameRenderer::renderCurrentFrame) && canResolveTimerAdvanceTime();
+        && ll::memory::resolveIdentifier(&GameRenderer::renderCurrentFrame) && canResolveTimerAdvanceTime()
+        && visuals::canHookReplaySubjectHide() && visuals::canHookReplayFirstPersonHands();
 }
 
 void grantPendingOfflineReplayTick() {

@@ -2,7 +2,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/ui/HostUi.h"
 
@@ -420,6 +420,20 @@ public:
         c.inputs.profiles[profile.dimensionId] = profile;
         return okStatus();
     }
+    Status prepareReplayLaunchConfig(LaunchConfigPayloads const& payloads) override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.replay.launchConfig = payloads;
+        c.replay.launchConfigCleared = false;
+        return okStatus();
+    }
+    Status clearReplayLaunchConfig() override {
+        Lock lock(c.mutex);
+        if (auto e = c.check(__func__)) return *e;
+        c.replay.launchConfigCleared = true;
+        ++c.replay.launchConfigClearCount;
+        return okStatus();
+    }
     Status launchReplayWorld(LaunchWorldRequest const& request) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.worldLaunch)) return *e;
@@ -428,6 +442,17 @@ public:
         c.replay.launchRequest = request;
         c.launch = {NativeProgress::Pending, request.levelId, {}};
         c.session.leaveDone = false;
+        return okStatus();
+    }
+    Status cancelPendingReplayLaunch(std::string_view levelId) override {
+        Lock lock(c.mutex);
+        c.replay.cancelledLaunchIds.emplace_back(levelId);
+        if (auto e = c.check(__func__)) return *e;
+        if (levelId.empty() || c.launch.levelId != levelId || c.launch.progress != NativeProgress::Pending)
+            return okStatus();
+        c.launch = {};
+        if (c.replay.launchRequest && c.replay.launchRequest->levelId == levelId) c.replay.launchRequest.reset();
+        if (!c.session.inWorld && !c.session.inServer) c.session.leaveDone = true;
         return okStatus();
     }
     Result<LaunchStatus> launchStatus() override {
@@ -724,6 +749,9 @@ public:
         if (it == c.inputs.inventoryByRuntimeId.end()) return std::vector<Packet>{};
         return it->second;
     }
+    Result<std::vector<Packet>> readLocalInventoryAndHud(WorldGuard guard, ActorKey key) override {
+        return readInventoryAndHud(guard, key);
+    }
     Result<std::string> serializeItemRegistry(WorldGuard g) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.serializeItemRegistry, g)) return *e;
@@ -778,6 +806,9 @@ public:
         return it->second;
     }
 
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override { return std::nullopt; }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
+
     Result<WorldSample> sampleWorld(WorldGuard g) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, nullptr, g)) return *e;
@@ -805,6 +836,11 @@ public:
         if (auto e = c.check(__func__, &c.caps.readColumnState, g)) return *e;
         auto it = c.inputs.columns.find(key);
         return it == c.inputs.columns.end() ? ColumnState{} : it->second.state;
+    }
+    Result<bool> isColumnReadyForInjection(WorldGuard g, ColumnKey key) override {
+        auto state = readColumnState(g, key);
+        if (auto e = errorOf(state)) return *e;
+        return std::get<0>(state).ready();
     }
     SubChunkPresence readSubChunkPresence(WorldGuard g, ColumnKey key, std::int8_t y) override {
         Lock lock(c.mutex);
@@ -881,11 +917,15 @@ public:
         auto it = c.inputs.updatesByPacket.find({id, std::string(payload)});
         return it == c.inputs.updatesByPacket.end() ? c.inputs.persistentUpdates : it->second;
     }
-    Status applyPersistentBlockUpdates(WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates) override {
+    Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
+        WorldGuard g, std::span<core::format::PersistentBlockUpdateEntry const> updates
+    ) override {
         Lock lock(c.mutex);
         if (auto e = c.check(__func__, &c.caps.persistentBlocks, g)) return *e;
         c.actions.blocks.insert(c.actions.blocks.end(), updates.begin(), updates.end());
-        return okStatus();
+        PersistentBlockApplyOutcome outcome;
+        outcome.applied = updates.size();
+        return outcome;
     }
     Status applyPersistentItemUpdate(WorldGuard g, core::format::PersistentItemUpdateEntry const& update) override {
         Lock lock(c.mutex);

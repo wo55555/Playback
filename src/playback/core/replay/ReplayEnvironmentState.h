@@ -2,9 +2,102 @@
 
 #include "playback/core/replay/ReplayWeatherMode.h"
 
+#include <cmath>
+#include <cstdint>
 #include <optional>
 
 namespace playback::core::replay {
+
+struct EnvironmentPresentationInput {
+    std::optional<std::int32_t> timeOfDay;
+    std::optional<float>        rainLevel;
+    std::optional<float>        lightningLevel;
+    std::optional<float>        partialTickOverride;
+    bool                        hasSolidSky{};
+    float                       skyR{};
+    float                       skyG{};
+    float                       skyB{};
+    bool                        disableFog{};
+    bool                        stopDaylightCycle{};
+    bool                        lockWeather{};
+    ReplayWeatherMode           weatherMode{ReplayWeatherMode::Recorded};
+};
+
+struct EnvironmentFieldOwnership {
+    bool time{};
+    bool daylightCycle{};
+    bool rain{};
+    bool lightning{};
+    bool fog{};
+    bool weatherOverride{};
+};
+
+struct EnvironmentPresentationPlan {
+    ReplayWeatherMode         effectiveWeather{ReplayWeatherMode::Recorded};
+    bool                      needsBaseline{};
+    bool                      envActive{};
+    bool                      overrideFog{};
+    bool                      validUnitRanges{};
+    EnvironmentFieldOwnership owned{};
+};
+
+[[nodiscard]] constexpr ReplayWeatherMode resolveEffectiveWeatherMode(
+    ReplayWeatherMode mode, bool lockWeather, float rainLevel, float lightningLevel
+) noexcept {
+    if (mode != ReplayWeatherMode::Recorded || !lockWeather) return mode;
+    if (lightningLevel > 0.0f) return ReplayWeatherMode::Thunder;
+    return rainLevel > 0.0f ? ReplayWeatherMode::Rain : ReplayWeatherMode::Clear;
+}
+
+// Include outgoing overrides so the driver restores only the fields it owned.
+[[nodiscard]] constexpr EnvironmentFieldOwnership computeEnvironmentFieldOwnership(
+    EnvironmentPresentationInput const& next, EnvironmentPresentationInput const& prev
+) noexcept {
+    bool const locked = next.lockWeather || prev.lockWeather;
+    return {
+        .time            = next.timeOfDay || prev.timeOfDay,
+        .daylightCycle   = next.stopDaylightCycle || prev.stopDaylightCycle,
+        .rain            = next.rainLevel || prev.rainLevel || locked,
+        .lightning       = next.lightningLevel || prev.lightningLevel || locked,
+        .fog             = next.disableFog || prev.disableFog || next.hasSolidSky || prev.hasSolidSky,
+        .weatherOverride = locked || next.weatherMode != ReplayWeatherMode::Recorded
+                        || prev.weatherMode != ReplayWeatherMode::Recorded,
+    };
+}
+
+[[nodiscard]] inline bool validateEnvironmentUnitRanges(EnvironmentPresentationInput const& in) noexcept {
+    auto unit = [](float value) { return std::isfinite(value) && value >= 0.0f && value <= 1.0f; };
+    return (!in.rainLevel || unit(*in.rainLevel)) && (!in.lightningLevel || unit(*in.lightningLevel))
+        && (!in.partialTickOverride || unit(*in.partialTickOverride))
+        && (!in.hasSolidSky || (unit(in.skyR) && unit(in.skyG) && unit(in.skyB)));
+}
+
+[[nodiscard]] inline EnvironmentPresentationPlan evaluateEnvironmentPresentation(
+    EnvironmentPresentationInput const& in
+) noexcept {
+    auto const owned = computeEnvironmentFieldOwnership(in, {});
+    bool const needsBaseline =
+        owned.time || owned.daylightCycle || owned.rain || owned.lightning || owned.weatherOverride;
+    return {
+        .effectiveWeather = resolveEffectiveWeatherMode(
+            in.weatherMode, in.lockWeather, in.rainLevel.value_or(0.0f), in.lightningLevel.value_or(0.0f)
+        ),
+        .needsBaseline   = needsBaseline,
+        .envActive       = needsBaseline || owned.fog || in.partialTickOverride.has_value(),
+        .overrideFog     = in.disableFog || owned.weatherOverride,
+        .validUnitRanges = validateEnvironmentUnitRanges(in),
+        .owned           = owned,
+    };
+}
+
+[[nodiscard]] constexpr std::uint32_t packSolidSkyRgb(float r, float g, float b) noexcept {
+    auto channel = [](float x) -> std::uint32_t {
+        if (!(x > 0.0f)) return 0; // Also keep NaN out of the integer conversion.
+        if (x >= 1.0f) return 255;
+        return static_cast<std::uint32_t>(x * 255.0f + 0.5f);
+    };
+    return (channel(r) << 16) | (channel(g) << 8) | channel(b);
+}
 
 // Inputs sampled from the session at the moment world time and weather are applied.
 struct EnvironmentApplyInputs {

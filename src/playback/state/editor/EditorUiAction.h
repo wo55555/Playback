@@ -225,6 +225,8 @@ struct AdjustFreeCamera {
     float up{0.0f};
     float deltaYaw{0.0f};
     float deltaPitch{0.0f};
+    float deltaRoll{0.0f};
+    bool  resetRoll{false};
 };
 
 // Timeline & Clips & Selection

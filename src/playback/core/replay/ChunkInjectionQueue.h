@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
@@ -24,6 +25,76 @@ enum class SubChunkApplyResult : uint8_t {
     Applied, Busy, Failed
 };
 
+enum class TerrainSectionState : std::uint8_t {
+    Normal, NeedsRequest, Received, Processing, WaitingCache, Processed, Finished, Other
+};
+enum class TerrainSerializeAction : std::uint8_t { SkipPlaceholder, Serialize, Busy };
+enum class TerrainInjectionAction : std::uint8_t { Ignore, Invalid, Apply, ResetAir, ResetAirAndApply };
+enum class TerrainSectionResult : std::uint8_t { Other, Success, AllAir };
+
+struct TerrainSectionPosition {
+    std::int64_t x{}, y{}, z{};
+};
+
+[[nodiscard]] constexpr TerrainSectionPosition terrainSectionPosition(
+    std::int32_t x,
+    std::int32_t y,
+    std::int32_t z,
+    std::int8_t  dx,
+    std::int8_t  dy,
+    std::int8_t  dz
+) noexcept {
+    return {std::int64_t{x} + dx, std::int64_t{y} + dy, std::int64_t{z} + dz};
+}
+
+[[nodiscard]] constexpr bool terrainColumnReady(bool loaded, bool empty, bool allowPlaceholder) noexcept {
+    return loaded && (!empty || allowPlaceholder);
+}
+
+[[nodiscard]] constexpr bool terrainInjectionColumnReady(bool loaded, bool empty, bool allowPlaceholder) noexcept {
+    return terrainColumnReady(loaded, empty, allowPlaceholder);
+}
+
+[[nodiscard]] constexpr bool terrainSerializationColumnReady(bool loaded, bool empty) noexcept {
+    return terrainColumnReady(loaded, empty, false);
+}
+
+[[nodiscard]] constexpr bool terrainSectionReadable(TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    return s == State::Normal || s == State::NeedsRequest || s == State::Finished;
+}
+
+[[nodiscard]] constexpr bool terrainSectionOpenReady(TerrainSectionState s) noexcept {
+    return s == TerrainSectionState::Normal || s == TerrainSectionState::Finished;
+}
+
+[[nodiscard]] constexpr TerrainSerializeAction planTerrainSerialization(bool placeholder, TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    if (placeholder) return TerrainSerializeAction::SkipPlaceholder;
+    if (s == State::Normal || s == State::Processed || s == State::Finished) return TerrainSerializeAction::Serialize;
+    return TerrainSerializeAction::Busy;
+}
+
+[[nodiscard]] constexpr bool terrainInjectionBusy(TerrainSectionState s) noexcept {
+    using State = TerrainSectionState;
+    return s == State::Received || s == State::Processing || s == State::WaitingCache || s == State::Processed;
+}
+
+[[nodiscard]] constexpr TerrainInjectionAction
+planTerrainInjection(TerrainSectionPosition p, TerrainSectionResult r, bool empty) noexcept {
+    using Action = TerrainInjectionAction;
+    if (r == TerrainSectionResult::Other) return Action::Ignore;
+    if (!std::in_range<std::int32_t>(p.x) || !std::in_range<std::int32_t>(p.z) || !std::in_range<std::int8_t>(p.y)) {
+        return Action::Invalid;
+    }
+    if (r == TerrainSectionResult::Success) return empty ? Action::Invalid : Action::Apply;
+    return empty ? Action::ResetAir : Action::ResetAirAndApply;
+}
+
+[[nodiscard]] constexpr bool terrainEncodeAllAir(bool optionalBlobId, bool uniformAir) noexcept {
+    return !optionalBlobId && uniformAir;
+}
+
 struct ChunkPacket {
     uint16_t                packetId{};
     std::string             payload;
@@ -31,7 +102,8 @@ struct ChunkPacket {
 };
 
 struct ChunkDispatchHooks {
-    // Ready means Loaded and non-empty. Payload views are valid only during the call.
+    // Ready means injection-ready (Loaded and non-empty, or Loaded placeholder during isolated replay).
+    // Payload views are valid only during the call.
     std::function<bool(int32_t, int32_t, int32_t)>                isColumnReady;
     std::function<bool(uint16_t, std::string_view)>               dispatchPacket;
     std::function<SubChunkApplyResult(std::string_view)>          applySubChunk;
@@ -56,9 +128,20 @@ buildSubChunkWirePacket(SubChunkPayload const& payload, SubChunkWireLayout layou
 // Game-thread owned. Hooks may cancel or replace a snapshot synchronously.
 class ChunkInjectionQueue {
 public:
-    bool enqueue(int32_t dimensionId, std::vector<ChunkPacket> packets, bool isSnapshot);
-    [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y) const;
-    bool reloadMissing(int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing);
+    using ColumnResidencyCheck = std::function<bool(int32_t, int32_t, int32_t)>;
+
+    bool enqueue(
+        int32_t                     dimensionId,
+        std::vector<ChunkPacket>    packets,
+        bool                        isSnapshot,
+        ColumnResidencyCheck const& isColumnResident = {}
+    );
+    [[nodiscard]] bool canReload(int32_t dim, int32_t x, int32_t z, int8_t y, bool allowUnreceipted = false) const;
+    bool reloadMissing(
+        int32_t dim, int32_t x, int32_t z, int8_t y, bool columnMissing, bool allowUnreceipted = false
+    );
+    void invalidateColumn(int32_t dimensionId, int32_t chunkX, int32_t chunkZ);
+    void invalidateDimension(int32_t dimensionId) noexcept;
     bool invalidateReceipt(int32_t dim, int32_t x, int32_t z, int8_t y);
     ChunkDrainStatus drain(
         std::optional<int64_t>    deadlineSteadyNs,
@@ -70,8 +153,11 @@ public:
     [[nodiscard]] bool isSettled() const noexcept { return mPackets.empty() && mPending.empty() && mLanding.empty(); }
     [[nodiscard]] std::size_t pendingPacketCount() const noexcept { return mPackets.size(); }
     [[nodiscard]] std::size_t pendingColumnCount() const noexcept { return mPending.size(); }
+    // Game-thread only: reads non-atomic mDirtyColumns.size().
+    [[nodiscard]] std::size_t dirtyColumnCount() const noexcept { return mDirtyColumns.size(); }
     bool flushLanding(int32_t dimensionId, ChunkDispatchHooks const& hooks);
     void cancel() noexcept;
+    void cancelPendingForSnapshot() noexcept;
     void resetWorldState() noexcept;
     void setSeekBulkCatchUp(bool active) noexcept { mBulk = active; }
 
@@ -81,24 +167,39 @@ private:
     struct Packet {
         ChunkPacket data;
         Columns     columns;
+        bool        streaming{};
     };
     struct CachedColumn {
         ChunkPacket                   base;
         std::map<int8_t, ChunkPacket> sections;
     };
+    struct ColumnSignature {
+        uint64_t h1{};
+        uint64_t h2{};
+        uint64_t totalBytes{};
+        uint64_t packetCount{};
+        bool operator==(ColumnSignature const&) const = default;
+    };
     using Index = std::map<Column, CachedColumn>;
     static bool parse(int32_t dimensionId, Packet& packet, Index& index);
-    Index                     mIndex;
-    std::set<Column>          mReloadingBases;
-    std::deque<Packet>        mPackets;
-    Columns                   mPending;
-    Columns                   mReceipts;
-    std::set<Column>          mLanding;
-    std::map<Column, int64_t> mWaitingSince;
-    std::map<Column, int64_t> mSubChunkBusySince;
-    uint64_t                  mGeneration{};
-    bool                      mSnapshotPending{};
-    bool                      mBulk{};
+    static ColumnSignature computeColumnSignature(Column const& column, CachedColumn const& cached) noexcept;
+    void invalidateStreamingReceipts(Column const& column, std::set<int8_t> const& sections);
+    void promoteAppliedColumns();
+    Index                             mIndex;
+    std::set<Column>                  mReloadingBases;
+    std::deque<Packet>                mPackets;
+    Columns                           mPending;
+    Columns                           mReceipts;
+    std::set<Column>                  mLanding;
+    std::map<Column, int64_t>         mWaitingSince;
+    std::map<Column, int64_t>         mSubChunkBusySince;
+    std::map<Column, ColumnSignature> mAppliedSignatures;
+    std::map<Column, ColumnSignature> mPendingSignatures;
+    std::set<Column>                  mDirtyColumns;
+    std::optional<int32_t>            mActiveDimension;
+    uint64_t                          mGeneration{};
+    bool                              mSnapshotPending{};
+    bool                              mBulk{};
 };
 
 } // namespace playback::core::replay

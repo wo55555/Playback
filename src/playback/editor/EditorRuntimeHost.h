@@ -2,10 +2,16 @@
 
 #include "playback/configuration/PreferencesStore.h"
 #include "playback/game/PlatformHost.h"
+#include "playback/state/UiSemanticTree.h"
+#include "playback/state/editor/EditorViewModel.h"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace playback { struct EditorBinding; }
 namespace playback::core::recording { class Recorder; }
@@ -34,13 +40,27 @@ public:
     EditorRuntimeHost& operator=(EditorRuntimeHost const&) = delete;
 
     [[nodiscard]] EditorBinding binding() noexcept;
+    [[nodiscard]] state::EditorContext& editorContext() noexcept { return *mEditorContext; }
+    [[nodiscard]] state::EditorContext const& editorContext() const noexcept { return *mEditorContext; }
     void applyCommands();
     void publish();
     void draw(game::SurfaceMetrics const&, float dtSeconds);
     void onCapabilitiesChanged(game::CapabilitySnapshot const&);
+    struct AgentControlHooks {
+        std::function<state::editor::AgentControlUiState()>                       query;
+        std::function<state::editor::AgentControlUiState(bool enabled, int port)> apply;
+        std::function<std::string()>                                              copyAiInstructions;
+        std::function<std::string()>                                              copyMcpCommand;
+    };
+
+    void setAgentControlHooks(AgentControlHooks hooks);
+    void setUiSemanticTreeEnabled(bool enabled) noexcept;
+    [[nodiscard]] std::string uiSemanticTreeJson(std::size_t maxNodes = 512) const;
     void flushProject();
 
 private:
+    void recordUiSemanticTree(state::EditorState const& model, game::SurfaceMetrics const& surface);
+
     game::IPlatformHost& mHost;
     core::recording::Recorder& mRecorder;
     core::replay::Replayer& mReplayer;
@@ -53,8 +73,11 @@ private:
     std::unique_ptr<state::editor::EditorViewModel> mEditorVm;
     std::unique_ptr<screen::select_replay::SelectReplayScreen> mBrowserScreen;
     std::unique_ptr<ui::EditorRootView> mEditorRootView;
+    AgentControlHooks mAgentControlHooks{};
     mutable std::mutex mFrameMutex;
     std::shared_ptr<state::EditorState const> mFrame;
+    state::UiSemanticTree mUiSemanticTree;
+    std::uint64_t mUiTreeFrameIndex{0};
     std::atomic<bool> mAutoPreview{true};
     bool mVideoExportReady{};
 };

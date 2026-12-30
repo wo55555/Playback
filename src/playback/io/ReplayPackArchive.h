@@ -2,11 +2,13 @@
 
 #include "playback/io/ArchiveEntryWriter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -43,10 +45,28 @@ struct PackExportStats {
     uint64_t bytes{};
 };
 
+inline constexpr std::size_t kMaxEmbeddedPackIndexBytes = 4u * 1024u * 1024u;
+
+struct EmbeddedPackEntry {
+    std::string uuid;
+    std::string version;
+    std::string folder;
+};
+
 struct EmbeddedPackIndex {
     std::unordered_set<std::string> folders;
     std::unordered_set<std::string> keys;
+    std::vector<EmbeddedPackEntry>  packs;
     size_t                          files{};
+};
+
+enum class EmbeddedPackIndexStatus : std::uint8_t { Ok, NotFound, Empty, TooLarge, ReadError, Malformed };
+
+struct EmbeddedPackIndexReadResult {
+    EmbeddedPackIndexStatus status{EmbeddedPackIndexStatus::ReadError};
+    std::string             indexText;
+    EmbeddedPackIndex       index;
+    std::string             error;
 };
 
 struct InspectedEmbeddedPacks {
@@ -82,6 +102,105 @@ struct PackCopyResult {
 [[nodiscard]] std::optional<EmbeddedPackIndex>             parseEmbeddedPackIndex(std::string_view indexJson);
 [[nodiscard]] std::optional<PackCopyResult>
 copyPackDirectory(std::filesystem::path const& source, std::filesystem::path const& destination);
+
+enum class PackCacheLoadOutcome : std::uint8_t { ClearOnly, Loaded, RecoverableMiss, RollbackRequired };
+
+template <typename T, typename Proj>
+void stableOrderPacksByPriority(std::vector<T>& packs, Proj priority) {
+    std::ranges::stable_sort(packs, {}, priority);
+}
+
+[[nodiscard]] inline bool matchesPackIdentity(
+    std::string_view uuidA,
+    std::string_view verA,
+    std::string_view uuidB,
+    std::string_view verB
+) {
+    return packKey(uuidA, verA) == packKey(uuidB, verB);
+}
+
+[[nodiscard]] constexpr PackCacheLoadOutcome classifyCachedPackLoad(
+    bool requestedEmpty,
+    bool refreshOk,
+    bool hasMountedSources,
+    bool foundRecordedPack
+) noexcept {
+    if (requestedEmpty) return PackCacheLoadOutcome::ClearOnly;
+    if (!refreshOk) return PackCacheLoadOutcome::RollbackRequired;
+    // A clean miss still needs cache cleanup before the caller can recover.
+    if (!hasMountedSources && !foundRecordedPack) return PackCacheLoadOutcome::RecoverableMiss;
+    return PackCacheLoadOutcome::Loaded;
+}
+
+enum class ReplayPackMountKind : std::uint8_t { Direct, CacheFallback, Invalid };
+
+struct ReplayPackSourcePlan {
+    ReplayPackMountKind   kind{ReplayPackMountKind::Invalid};
+    std::filesystem::path root;
+    std::filesystem::path embedded;
+};
+
+template <typename Sources, typename Mounted>
+inline void prioritizeReplayPackSources(Sources& sources, Mounted const& mounted) {
+    if (mounted.empty()) return;
+    std::erase_if(sources, [&](auto const& source) { return std::ranges::find(mounted, source) != mounted.end(); });
+    sources.insert(sources.begin(), mounted.begin(), mounted.end());
+}
+
+[[nodiscard]] inline ReplayPackSourcePlan
+planReplayPackSource(std::filesystem::path const& cache, std::filesystem::path const& firstPath) {
+    ReplayPackSourcePlan plan;
+    if (cache.empty() || firstPath.empty() || firstPath != firstPath.lexically_normal()) return plan;
+    if (std::ranges::any_of(firstPath, [](auto const& part) { return part == ".."; })) return plan;
+    auto const embedded = firstPath.parent_path();
+    auto const root     = embedded.parent_path();
+    auto const parent   = root.parent_path();
+    if (embedded.filename() != "embedded" || root.empty()) return plan;
+    if (parent == cache / "replay_cache") {
+        plan.kind     = ReplayPackMountKind::CacheFallback;
+        plan.root     = root;
+        plan.embedded = embedded;
+    } else if (parent == cache / "replay_packs") {
+        plan.kind     = ReplayPackMountKind::Direct;
+        plan.root     = root;
+        plan.embedded = embedded;
+    }
+    return plan;
+}
+
+[[nodiscard]] inline bool acceptReplayPackSource(
+    ReplayPackSourcePlan const&  plan,
+    std::filesystem::path const& cache,
+    std::filesystem::path const& path,
+    std::string_view             key,
+    std::string_view             manifestKey
+) {
+    if (plan.kind == ReplayPackMountKind::Invalid || cache.empty() || path.empty() || key.empty()) return false;
+    if (manifestKey != key || path != path.lexically_normal()) return false;
+    if (std::ranges::any_of(path, [](auto const& part) { return part == ".."; })) return false;
+    auto const parent     = path.parent_path();
+    auto const sourceRoot = parent.parent_path();
+    if (parent.filename() != "embedded" || sourceRoot.empty()) return false;
+    if (plan.kind == ReplayPackMountKind::CacheFallback) {
+        return sourceRoot.parent_path() == cache / "replay_cache" && path.filename() == folderFor(std::string(key));
+    }
+    return plan.kind == ReplayPackMountKind::Direct && parent == plan.embedded
+        && sourceRoot.parent_path() == cache / "replay_packs";
+}
+
+[[nodiscard]] inline std::filesystem::path
+replayPackStageRoot(std::filesystem::path const& cache, std::uint32_t nonce) {
+    return cache / "replay_packs" / std::format("{:08x}", nonce);
+}
+
+[[nodiscard]] inline std::filesystem::path
+replayPackStageDestination(std::filesystem::path const& root, std::filesystem::path const& source) {
+    return root / "embedded" / source.filename();
+}
+
+[[nodiscard]] constexpr bool shouldRollbackReplayPackStage(ReplayPackMountKind kind, bool mounted) noexcept {
+    return kind == ReplayPackMountKind::CacheFallback && !mounted;
+}
 
 // Pack worker thread: zips each loaded pack into <recordDir>/resource_packs/<folder>.zip.
 EmbedJobResult embedServerPacks(
@@ -132,8 +251,14 @@ private:
     std::thread                     mThread;
 };
 
-// Inspects resource_packs/index.json inside replayFile. Returns nullopt if the archive cannot be opened,
-// lacks resource_packs/index.json, or indexes zero folders; throws std::runtime_error if unreadable or malformed.
+// Reads and parses resource_packs/index.json inside replayFile with a maxBytes size guard.
+[[nodiscard]] EmbeddedPackIndexReadResult readEmbeddedPackIndex(
+    std::filesystem::path const& replayFile,
+    std::size_t                  maxBytes = kMaxEmbeddedPackIndexBytes
+);
+
+// Inspects resource_packs/index.json inside replayFile. Returns nullopt if the archive
+// lacks resource_packs/index.json or indexes zero folders; throws std::runtime_error if unreadable, too large, or malformed.
 [[nodiscard]] std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem::path const& replayFile);
 
 // Reuses <sharedTempDir>/replay_cache/<cacheKey> or extracts embedded packs in parallel into

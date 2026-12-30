@@ -1,5 +1,10 @@
 #include "fakes/FakeGame.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/exporting/ExportPresets.h"
+#include "playback/exporting/ExportSession.h"
+#include "playback/state/EditorController.h"
+#include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/utils/PathUtils.h"
 
@@ -21,6 +26,8 @@
 #include "playback/utils/PathUtf8.h"
 
 #include "testing/builders/test_data_builders.h"
+#include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -172,6 +179,118 @@ TEST(ProjectPersistenceTest, ProjectStoreSaveAndLoadRoundtripsFullProjectState) 
     EXPECT_EQ(loaded.timeOfDayTrack.keysByTick.at(120).timeOfDay, 18000);
     ASSERT_EQ(loaded.weatherTrack.keysByTick.size(), 1u);
     EXPECT_EQ(loaded.weatherTrack.keysByTick.at(60).weather, WeatherOverride::Thunder);
+}
+
+TEST(ProjectPersistenceTest, LocalBlockOverridesSurviveEditorReloadAndStopFilteringAfterClear) {
+    ScopedTempDir              temp("editor_block_overrides");
+    TestStorage                host(temp.path());
+    testing::ReplayTestContext fixture;
+    auto&                      ctx = fixture.ctx;
+    game::StoragePaths         paths;
+    paths.worldsRoot = core::util::pathToUtf8(temp.child("worlds"));
+    paths.cache      = core::util::pathToUtf8(temp.child("cache"));
+    game::fake::setStoragePaths(ctx, paths);
+
+    core::model::BlockOverrideEntry const edit{0, 3, 65, -7, 1u, "minecraft:water[liquid_depth=2]", 0x80000001u};
+    auto const update = [&](uint32_t layer) {
+        core::format::ByteBuffer bytes;
+        bytes.writeVarInt(edit.x);
+        bytes.writeVarInt(edit.y);
+        bytes.writeVarInt(edit.z);
+        bytes.writeUnsignedVarInt(55u);
+        bytes.writeUnsignedVarInt(3u);
+        bytes.writeUnsignedVarInt(layer);
+        return std::string(bytes.view());
+    };
+    auto const matching   = update(edit.layer);
+    auto const otherLayer = update(0u);
+    auto const archive    = temp.child("blocks.playback");
+    auto const project    = ProjectStore::defaultProjectPath(core::util::pathToUtf8(archive));
+    core::format::PlaybackArchiveWriter   writer;
+    core::format::PlaybackSnapshotContext initial{};
+    initial.dimensionName = "overworld";
+    writer.begin({"Blocks", "1.26.60", 944}, initial);
+    for (int tick = 0; tick < 20; ++tick) {
+        if (tick == 4 || tick == 12) {
+            writer.recordPacket(core::protocol::PacketIds::UpdateBlock, matching);
+            writer.recordPacket(core::protocol::PacketIds::UpdateBlock, otherLayer);
+        }
+        writer.recordTick();
+    }
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(archive, &err)) << err;
+
+    core::replay::Replayer   replay(ctx);
+    exporting::ExportSession exports(ctx, replay);
+    state::EditorContext     context(replay);
+    state::EditorController  editor(context, replay, exports);
+    struct ScopedListenerReset {
+        ~ScopedListenerReset() { core::replay::setLocalBlockOverrideListener({}); }
+    } listenerReset;
+    ASSERT_TRUE(replay.start(archive));
+    testing::makeReadyReplayWorld(replay);
+    auto const pump = [&] {
+        while (game::fake::runNextTask(ctx)) {}
+        testing::driveTick(replay);
+        testing::driveUpdate(replay);
+        while (game::fake::runNextTask(ctx)) {}
+    };
+    for (int i = 0; i < 16 && replay.isSeekDrainPending(); ++i) pump();
+    ASSERT_TRUE(replay.isReplayWorldReady());
+    editor.tick(true);
+    core::replay::notifyLocalBlockOverride(edit);
+    editor.tick(true);
+    editor.flushProject();
+    EditorStateExt saved;
+    ASSERT_TRUE(ProjectStore::load(project, saved, err)) << err;
+    ASSERT_EQ(saved.blockOverrides.entries.size(), 1u);
+    EXPECT_EQ(saved.blockOverrides.entries.front(), edit);
+
+    // Replay the same pair of updates before and after clearing the persisted scene.
+    for (bool enabled : {true, false}) {
+        editor.reset();
+        if (!enabled) {
+            saved.blockOverrides.clear();
+            state::editing::ClipOps::syncActiveSceneFromWorking(saved);
+            ASSERT_TRUE(ProjectStore::save(saved, project, err)) << err;
+            std::ifstream input(project, std::ios::binary);
+            ASSERT_TRUE(input.is_open());
+            std::string const json(std::istreambuf_iterator<char>(input), {});
+            EXPECT_EQ(json.find("\"blockOverrides\""), std::string::npos);
+        }
+        game::fake::clearTrace(ctx);
+        editor.tick(true);
+        auto const loaded = context.snapshot().project;
+        ASSERT_NE(loaded, nullptr);
+        EXPECT_EQ(loaded->blockOverrides, saved.blockOverrides);
+        auto const blocks = game::fake::tracePersistentBlocks(ctx);
+        if (enabled) {
+            ASSERT_EQ(blocks.size(), 1u);
+            EXPECT_EQ(blocks.front().x, edit.x);
+            EXPECT_EQ(blocks.front().y, edit.y);
+            EXPECT_EQ(blocks.front().z, edit.z);
+            EXPECT_EQ(blocks.front().layer, edit.layer);
+            EXPECT_EQ(blocks.front().blockNbt, core::replay::encodeCanonicalBlockNbt(edit.canonical));
+        }
+
+        int const target = enabled ? 8 : 16;
+        ASSERT_TRUE(replay.setPaused(false));
+        for (int i = 0; i < 40 && replay.appliedTick() < target; ++i) pump();
+        ASSERT_EQ(replay.appliedTick(), target);
+        ASSERT_TRUE(replay.setPaused(true));
+        pump();
+        std::vector<std::string> updates;
+        for (auto const& packet : game::fake::traceSentPackets(ctx)) {
+            if (packet.packetId == core::protocol::PacketIds::UpdateBlock) updates.push_back(packet.payload);
+        }
+        if (enabled) {
+            EXPECT_EQ(updates, std::vector<std::string>{otherLayer});
+        } else {
+            EXPECT_TRUE(game::fake::tracePersistentBlocks(ctx).empty());
+            EXPECT_EQ(updates, (std::vector<std::string>{matching, otherLayer}));
+        }
+    }
+    editor.reset();
 }
 
 TEST(ProjectPersistenceTest, SameStemArchivesResolveToIndependentProjects) {

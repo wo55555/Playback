@@ -114,7 +114,6 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     const Hooks sky{p.solidSkyHooked, "sceneClearPass/sky/clouds"};
     const Hooks freeze{p.seekFreezeHooked && p.mcUpdateGraphicsHooked, "seekFreeze/mcUpdateGraphics"};
     const Hooks preview{p.updateHooked && p.containerKeepOpenAvailable, "ciUpdate/containerKeepOpen"};
-    const Hooks container{p.containerKeepOpenAvailable, "containerKeepOpen"};
     const Hooks audio{p.fmodHooksInstalled, "fmod"};
     const Hooks clock{p.exportClockHooksInstalled && p.mcUpdateGraphicsHooked, "exportClock/mcUpdateGraphics"};
     const std::string_view previewError = !egl.empty() || p.hasClientInstance ? egl : "ClientInstance not observed";
@@ -203,7 +202,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     add(snapshot.observerSkinHud,
         "setObserverSkinAndHud",
         p.hasObserverSkinHudAnchors,
-        container,
+        update,
         p.observerSkinHudBound);
     add(snapshot.firstPersonHands,
         "setFirstPersonHandsVisible",
@@ -219,7 +218,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     add(snapshot.fmodCapture, "startCapture", p.hasFmodCaptureAnchors, audio, p.fmodCaptureBound, mixer);
     add(snapshot.exportClock, "setExportClockOverride", p.hasExportClockAnchors, clock, p.exportClockBound, egl);
     add(snapshot.screenPreview,
-        "requestFrameCapture",
+        "view.screenPreview",
         p.hasScreenPreviewAnchors,
         preview,
         p.screenPreviewBound,

@@ -136,17 +136,16 @@ bool TouchPointerTracker::hitTestOverlay(float x, float y) const noexcept {
 bool TouchPointerTracker::routeTouch(TouchPointerAction action, int pointerId, float x, float y) {
     switch (action) {
     case TouchPointerAction::Down:
-    case TouchPointerAction::PointerDown:
-        if (isInPassthroughExclusion(x, y)) {
-            (void)eraseCaptured(pointerId);
-            return false;
-        }
-        if (mOverlayConsumeAll || hitTestOverlay(x, y)) {
+    case TouchPointerAction::PointerDown: {
+        bool const excluded   = isInPassthroughExclusion(x, y);
+        bool const hitOverlay = !excluded && !mOverlayConsumeAll && hitTestOverlay(x, y);
+        if (overlayOwnsPointerDown(mOverlayConsumeAll, hitOverlay, excluded)) {
             capturePointer(pointerId);
             return true;
         }
         (void)eraseCaptured(pointerId);
         return false;
+    }
     case TouchPointerAction::Move:
         return isCaptured(pointerId);
     case TouchPointerAction::Up:

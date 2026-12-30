@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <utility>
 
 namespace playback::editor::ui {
@@ -960,6 +961,72 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
             return;
         }
     }
+    bool const freeCameraActive =
+        !ctx.state.followingRecordedPlayer && !exporting::isExportActive(ctx.state.exportStatus.state);
+    bool const plainOrAlt = !io.KeyCtrl && !io.KeyShift && !io.KeySuper;
+    if (freeCameraActive && plainOrAlt) {
+        if (ctx.state.capabilities.supportsCameraRoll) {
+            // Continuous roll sampled directly from current key state (no sticky press/release state).
+            bool const rollLeftDown  = ImGui::IsKeyDown(ImGuiKey_Q);
+            bool const rollRightDown = ImGui::IsKeyDown(ImGuiKey_E);
+            if (rollLeftDown != rollRightDown) {
+                constexpr float kRollDegPerSec   = 45.0f;
+                constexpr float kFineRollScale   = 0.25f;
+                constexpr float kMaxRollDeltaSec = 0.05f;
+                float const     dt               = std::clamp(io.DeltaTime, 0.0f, kMaxRollDeltaSec);
+                if (dt > 0.0f) {
+                    float const speed     = kRollDegPerSec * (io.KeyAlt ? kFineRollScale : 1.0f);
+                    float const direction = rollRightDown ? 1.0f : -1.0f;
+                    ctx.dispatch(actions::AdjustFreeCamera{.deltaRoll = direction * speed * dt});
+                }
+            }
+            if (input::KeyMap::pressed(EditorKeybind::ResetCameraRoll)) {
+                ctx.dispatch(actions::AdjustFreeCamera{.resetRoll = true});
+                return;
+            }
+        }
+        // Bedrock convention: negative pitch looks up (forward.y = -sin(pitch)), negative yaw turns left.
+        float const numpadStep = io.KeyAlt ? 5.0f : 15.0f;
+        if ((!io.KeyAlt && input::KeyMap::pressed(EditorKeybind::RotateCameraLeft, true))
+            || (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Keypad4, true))) {
+            ctx.dispatch(actions::AdjustFreeCamera{.deltaYaw = -numpadStep});
+            return;
+        }
+        if ((!io.KeyAlt && input::KeyMap::pressed(EditorKeybind::RotateCameraRight, true))
+            || (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Keypad6, true))) {
+            ctx.dispatch(actions::AdjustFreeCamera{.deltaYaw = numpadStep});
+            return;
+        }
+        if ((!io.KeyAlt && input::KeyMap::pressed(EditorKeybind::RotateCameraUp, true))
+            || (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Keypad8, true))) {
+            ctx.dispatch(actions::AdjustFreeCamera{.deltaPitch = -numpadStep});
+            return;
+        }
+        if ((!io.KeyAlt && input::KeyMap::pressed(EditorKeybind::RotateCameraDown, true))
+            || (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Keypad2, true))) {
+            ctx.dispatch(actions::AdjustFreeCamera{.deltaPitch = numpadStep});
+            return;
+        }
+        if (io.KeyAlt) {
+            constexpr float kFallbackStepDeg = 15.0f;
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) || ImGui::IsKeyPressed(ImGuiKey_A, true)) {
+                ctx.dispatch(actions::AdjustFreeCamera{.deltaYaw = -kFallbackStepDeg});
+                return;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) || ImGui::IsKeyPressed(ImGuiKey_D, true)) {
+                ctx.dispatch(actions::AdjustFreeCamera{.deltaYaw = kFallbackStepDeg});
+                return;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) || ImGui::IsKeyPressed(ImGuiKey_W, true)) {
+                ctx.dispatch(actions::AdjustFreeCamera{.deltaPitch = -kFallbackStepDeg});
+                return;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) || ImGui::IsKeyPressed(ImGuiKey_S, true)) {
+                ctx.dispatch(actions::AdjustFreeCamera{.deltaPitch = kFallbackStepDeg});
+                return;
+            }
+        }
+    }
     if (input::KeyMap::pressed(EditorKeybind::ClearSelection)) {
         ctx.selection.clear();
         return;
@@ -1143,9 +1210,11 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
                   );
         float const next = stepUiScaleFactor(currentEffective, direction, core::ui::kUiScaleStepCoarse);
         ctx.dispatch(actions::SetUiScaleFactor{next});
-        char toast[64]{};
-        std::snprintf(toast, sizeof(toast), "UI Scale: %d%%", static_cast<int>(std::lround(next * 100.0f)));
-        ctx.dispatch(actions::ShowToast{toast, 1.2f});
+        auto const percent = std::lround(next * 100.0f);
+        ctx.dispatch(actions::ShowToast{
+            std::format("{}: {}%", "playback.refactorEditor.inspector.uiScale"_tr(), percent),
+            1.2f
+        });
     };
     if (input::KeyMap::pressed(EditorKeybind::IncreaseUiScale)) {
         stepUiScale(1);
@@ -1161,14 +1230,15 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
             ctx.uiMetrics.isTouch()
                 ? densityUiScaleTierFactor(core::ui::UiScaleTier::Auto)
                 : calculateReplayUIScale(core::ui::UiScaleTier::Auto, ImGui::GetIO().DisplaySize.y);
-        char toast[64]{};
-        std::snprintf(
-            toast,
-            sizeof(toast),
-            "UI Scale: Auto (%d%%)",
-            static_cast<int>(std::lround(autoScale * 100.0f))
-        );
-        ctx.dispatch(actions::ShowToast{toast, 1.2f});
+        ctx.dispatch(actions::ShowToast{
+            std::format(
+                "{}: {} ({}%)",
+                "playback.refactorEditor.inspector.uiScale"_tr(),
+                "playback.refactorEditor.inspector.uiScaleAuto"_tr(),
+                std::lround(autoScale * 100.0f)
+            ),
+            1.2f
+        });
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TogglePlayback)) {

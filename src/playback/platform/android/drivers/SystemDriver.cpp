@@ -1,3 +1,4 @@
+#include "playback/core/ui/SettingsSchema.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 #include "playback/profiles/TargetProfile.h"
@@ -7,13 +8,19 @@
 #include <android/log.h>
 #include <chrono>
 #include <dlfcn.h>
+#include <filesystem>
+#include <format>
 #include <fstream>
+#include <mutex>
 #include <sys/system_properties.h>
 
 namespace playback::game {
 namespace {
 class AndroidSystemDriver final : public game::ISystemCap {
     game::Context& mContext;
+    std::mutex mPackMutex;
+    std::filesystem::path mFallbackMount;
+    Status unmountPacksLocked();
 
 public:
     explicit AndroidSystemDriver(Context& c) noexcept : mContext(c) {}
@@ -193,17 +200,14 @@ std::string AndroidSystemDriver::platformName() { return "android"; }
 std::string AndroidSystemDriver::activeLocale() {
     char locale[PROP_VALUE_MAX]{};
     if (!__system_property_get("persist.sys.locale", locale)) __system_property_get("ro.product.locale", locale);
-    std::string result = *locale ? locale : "en_US";
-    std::replace(result.begin(), result.end(), '-', '_');
-    return result;
+    return core::ui::normalizeLocaleTag(locale);
 }
 bool AndroidSystemDriver::isTouchPrimary() { return true; }
 static std::filesystem::path preference(PreferenceFile file) {
-    constexpr char const* files[]{"editor-layout.json", "recording-indicator.json", "replay.json", "config.json"};
-    auto                  index = static_cast<size_t>(file);
-    auto                  root  = modDirectory();
-    if (index >= std::size(files) || root.empty()) return {};
-    return root / "config" / files[index];
+    auto const name = core::ui::preferenceFileName(file);
+    auto const root = modDirectory();
+    if (name.empty() || root.empty()) return {};
+    return root / "config" / name;
 }
 Result<std::optional<std::string>> AndroidSystemDriver::readPreference(PreferenceFile file) {
     auto& c = mContext;
@@ -211,7 +215,12 @@ Result<std::optional<std::string>> AndroidSystemDriver::readPreference(Preferenc
     auto            path = preference(file);
     if (path.empty()) return unavailable("readPreference");
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) && !ec) return std::optional<std::string>{};
+    bool            exists = std::filesystem::exists(path, ec);
+    if (!ec && !exists && core::ui::usesLegacyModRootFallback(file)) {
+        path   = modDirectory() / path.filename();
+        exists = std::filesystem::exists(path, ec);
+    }
+    if (!exists && !ec) return std::optional<std::string>{};
     std::ifstream input(path, std::ios::binary);
     if (!input) return failure(ErrorCode::Failed, "readPreference", "Cannot open preference");
     std::string data(std::istreambuf_iterator<char>{input}, {});
@@ -262,7 +271,7 @@ Result<std::vector<ResourcePackEntry>> AndroidSystemDriver::activeResourcePacks(
         return out;
     });
 }
-Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> entries) {
+Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::span<ResourcePackEntry const> requested) {
     auto& c = mContext;
     return onGameThread<ResourcePackMountReport>(
         c,
@@ -271,20 +280,63 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
         [&](Runtime& rt) -> Result<ResourcePackMountReport> {
             if (!rt.areResourcePacksReady()) return unavailable("mountResourcePacks");
             ResourcePackMountReport report;
-            if (entries.empty()) {
+            if (requested.empty()) {
                 report.allMounted = true;
                 return report;
             }
-            auto embedded = core::util::utf8ToPath(entries.front().path).parent_path();
-            auto root = embedded.parent_path();
-            if (embedded.filename() != "embedded" || root.parent_path() != modDirectory() / "data/cache/replay_packs")
+            namespace fs = std::filesystem;
+            namespace packs = core::io::packs;
+            std::vector<ResourcePackEntry> entries(requested.begin(), requested.end());
+            packs::stableOrderPacksByPriority(entries, &ResourcePackEntry::priority);
+            auto const cache = modDirectory() / "data/cache";
+            auto const plan = packs::planReplayPackSource(cache, core::util::utf8ToPath(entries.front().path));
+            if (plan.kind == packs::ReplayPackMountKind::Invalid)
                 return failure(ErrorCode::InvalidArgument, "mountResourcePacks", "Unexpected staging directory");
+            auto root = plan.root;
+            bool const fallback = plan.kind == packs::ReplayPackMountKind::CacheFallback;
             for (auto const& entry : entries) {
-                auto path = core::util::utf8ToPath(entry.path);
-                if (path.parent_path() != embedded || core::io::packs::manifestKey(path) != core::io::packs::packKey(entry.uuid, entry.version))
+                auto const path = core::util::utf8ToPath(entry.path);
+                auto const key = packs::packKey(entry.uuid, entry.version);
+                auto const actualKey = packs::manifestKey(path);
+                // WorldSync can resolve each requested pack from a different completed cache entry.
+                if (!actualKey || !packs::acceptReplayPackSource(plan, cache, path, key, *actualKey))
                     return failure(ErrorCode::InvalidArgument, "mountResourcePacks", "Pack identity mismatch");
             }
-            if (!rt.mountReplayResourcePacks(root)) return failure(ErrorCode::Failed, "mountResourcePacks", "Repository rejected staged packs");
+            std::unique_lock lock(mPackMutex, std::try_to_lock);
+            if (!lock || (!mFallbackMount.empty() && !isOk(unmountPacksLocked()))) return unavailable("mountResourcePacks");
+            if (fallback) {
+                auto const parent = cache / "replay_packs";
+                std::error_code ec;
+                fs::create_directories(parent, ec);
+                if (ec) return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
+                auto nonce = static_cast<uint32_t>(steadyNowNs());
+                do {
+                    root = packs::replayPackStageRoot(cache, nonce++);
+                } while (!fs::create_directory(root, ec) && !ec);
+                if (ec) return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
+                mFallbackMount = root;
+                auto const target = root / "embedded";
+                fs::create_directory(target, ec);
+                for (auto const& entry : entries) {
+                    if (ec) break;
+                    auto const source = core::util::utf8ToPath(entry.path);
+                    auto const dest = packs::replayPackStageDestination(root, source);
+                    fs::copy(source, dest, fs::copy_options::recursive | fs::copy_options::skip_symlinks, ec);
+                    if (!ec && packs::manifestKey(dest) != packs::packKey(entry.uuid, entry.version))
+                        ec = std::make_error_code(std::errc::invalid_argument);
+                }
+                if (ec) {
+                    std::error_code cleanup;
+                    fs::remove_all(root, cleanup);
+                    if (!cleanup) mFallbackMount.clear();
+                    return failure(ErrorCode::Failed, "mountResourcePacks", ec.message());
+                }
+            }
+            bool const mounted = rt.mountReplayResourcePacks(root);
+            if (!mounted) {
+                if (packs::shouldRollbackReplayPackStage(plan.kind, mounted)) (void)unmountPacksLocked();
+                return failure(ErrorCode::Failed, "mountResourcePacks", "Repository rejected staged packs");
+            }
             for (auto const& entry : entries) report.mountedIds.push_back(entry.uuid);
             report.allMounted = true;
             return report;
@@ -292,7 +344,19 @@ Result<ResourcePackMountReport> AndroidSystemDriver::mountResourcePacks(std::spa
     );
 }
 Status AndroidSystemDriver::unmountResourcePacks() {
+    std::unique_lock lock(mPackMutex, std::try_to_lock);
+    if (!lock) return unavailable("unmountResourcePacks");
+    return unmountPacksLocked();
+}
+Status AndroidSystemDriver::unmountPacksLocked() {
     if (!runtime().unmountReplayResourcePacks()) return unavailable("unmountResourcePacks");
+    // The runtime leaves staged directories to their owner. WorldSync owns regular archive mounts.
+    if (!mFallbackMount.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(mFallbackMount, ec);
+        if (ec) return failure(ErrorCode::Failed, "unmountResourcePacks", ec.message());
+        mFallbackMount.clear();
+    }
     return okStatus();
 }
 } // namespace

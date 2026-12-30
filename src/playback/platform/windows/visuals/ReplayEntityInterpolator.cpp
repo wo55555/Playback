@@ -1,10 +1,15 @@
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
+#include "playback/core/replay/ActorPoseWritePlan.h"
+#include "playback/core/replay/EntityRenderPoseStore.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/replay/SwingPinCache.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
+#include "playback/state/EditorContext.h"
 
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
@@ -20,8 +25,10 @@
 #include "mc/entity/components/RenderPositionComponent.h"
 #include "mc/entity/components/RenderRotationComponent.h"
 #include "mc/world/actor/Actor.h"
+#include "mc/world/actor/ActorCategory.h"
 #include "mc/world/actor/ActorFlags.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
+#include "mc/world/actor/Mob.h"
 #include "mc/world/actor/provider/SynchedActorDataAccess.h"
 #include "mc/world/effect/EffectDuration.h"
 #include "mc/world/effect/MobEffect.h"
@@ -32,7 +39,9 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::visuals {
@@ -45,6 +54,39 @@ struct EntityRenderKeyHash {
         return std::hash<uint64_t>{}(combined);
     }
 };
+
+template <class MobT>
+auto readMobSwinging(MobT const& mob) {
+    if constexpr (requires { mob.mSwingingHand.get(); }) {
+        return mob.mSwingingHand.get();
+    } else if constexpr (requires { mob.mSwingingHand; }) {
+        return mob.mSwingingHand;
+    } else {
+        return static_cast<bool>(mob.mSwinging);
+    }
+}
+
+template <class MobT, class SwingT>
+void writeMobSwinging(MobT& mob, SwingT const& value) {
+    if constexpr (requires { mob.mSwingingHand.get(); }) {
+        mob.mSwingingHand = value;
+    } else if constexpr (requires { mob.mSwingingHand; }) {
+        mob.mSwingingHand = value;
+    } else {
+        mob.mSwinging = value;
+    }
+}
+
+using MobSwingingValue = decltype(readMobSwinging(std::declval<Mob const&>()));
+
+struct PinnedSwingValues {
+    MobSwingingValue swinging{};
+    int              swingTime{};
+    float            attackAnim{};
+    float            oAttackAnim{};
+};
+
+thread_local core::replay::PinnedSwingCache<PinnedSwingValues> gPinnedSwingCache{};
 
 core::replay::EntityPoseHistory& history() {
     static auto* const instance = new core::replay::EntityPoseHistory();
@@ -239,6 +281,14 @@ struct ScopedReplayEntityPose::State {
         float                                 pos{};
     };
 
+    struct MobSwingState {
+        Mob*             mob{};
+        MobSwingingValue swinging{};
+        int              swingTime{};
+        float            attackAnim{};
+        float            oAttackAnim{};
+    };
+
     struct HiddenActor {
         Actor* actor{};
         bool   invisible{};
@@ -247,6 +297,7 @@ struct ScopedReplayEntityPose::State {
 
     std::vector<ActorState>         actors;
     std::vector<WalkAnimationState> walkAnimations;
+    std::vector<MobSwingState>      mobSwings;
     std::optional<HiddenActor>      hidden;
     State*                          previous{};
 
@@ -259,6 +310,12 @@ struct ScopedReplayEntityPose::State {
                 hidden->hiddenWhenInvisible
             );
             game::compat::setActorStatusFlag(*hidden->actor, ActorFlags::Invisible, hidden->invisible);
+        }
+        for (auto swing = mobSwings.rbegin(); swing != mobSwings.rend(); ++swing) {
+            writeMobSwinging(*swing->mob, swing->swinging);
+            swing->mob->mSwingTime   = swing->swingTime;
+            swing->mob->mAttackAnim  = swing->attackAnim;
+            swing->mob->mOAttackAnim = swing->oAttackAnim;
         }
         for (auto walk = walkAnimations.rbegin(); walk != walkAnimations.rend(); ++walk) {
             walk->component->mWalkAnimSpeedO = walk->speedOld;
@@ -390,6 +447,41 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
         state->actors.reserve(targets.size());
         state->walkAnimations.reserve(targets.size());
 
+        auto&                 ctx = game::activeContext();
+        uint64_t              sessionId{};
+        bool                  simPaused{};
+        bool                  levelPaused{};
+        bool                  previewPaused{};
+        bool                  seekPending{};
+        state::EditorContext* editor = nullptr;
+        {
+            std::lock_guard lock(ctx.mutex);
+            sessionId   = ctx.session.guard.sessionId;
+            simPaused   = ctx.simulation.paused;
+            levelPaused = ctx.simulation.levelPaused;
+            editor      = ctx.editorContext;
+        }
+        if (editor) {
+            auto const flags = editor->previewFlags();
+            previewPaused    = flags.paused;
+            seekPending      = flags.seekPending;
+        }
+        bool const paused = (simPaused || levelPaused || previewPaused) && !seekPending;
+        if (paused) state->mobSwings.reserve(targets.size());
+        core::replay::SwingPinKeySet visitedSwingKeys;
+        if (!paused) {
+            gPinnedSwingCache.clear();
+        } else {
+            core::replay::SwingPinEpoch const epoch{
+                .sessionId       = sessionId,
+                .seekGeneration  = core::replay::ReplayCameraController::previewSeekFinishCount(),
+                .hasEntityTime   = true,
+                .timeNumerator   = sample.numerator,
+                .timeDenominator = sample.denominator,
+            };
+            gPinnedSwingCache.syncEpoch(epoch);
+        }
+
         // Frames right after a dimension switch have no committed poses yet; the hidden subject must still be hidden.
         uint8_t hiddenMask = activeSubjectHiddenMask();
         if (isReplaySubjectThirdPerson()) {
@@ -421,33 +513,46 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                 publishSubjectNausea(*target.actor, sample.value());
             }
 
+            if (paused && (target.actor->isPlayer() || target.actor->hasCategory(ActorCategory::Mob))) {
+                auto&                   mob = static_cast<Mob&>(*target.actor);
+                PinnedSwingValues const live{
+                    .swinging    = readMobSwinging(mob),
+                    .swingTime   = static_cast<int>(mob.mSwingTime),
+                    .attackAnim  = static_cast<float>(mob.mAttackAnim),
+                    .oAttackAnim = static_cast<float>(mob.mOAttackAnim),
+                };
+                state->mobSwings.emplace_back(ScopedReplayEntityPose::State::MobSwingState{
+                    &mob,
+                    live.swinging,
+                    live.swingTime,
+                    live.attackAnim,
+                    live.oAttackAnim,
+                });
+                auto const  uid    = target.actor->getOrCreateUniqueID().rawID;
+                auto const  key    = core::replay::makeSwingPinKey(uid, reinterpret_cast<uintptr_t>(&mob));
+                auto const& pinned = gPinnedSwingCache.pin(key, live, visitedSwingKeys);
+                auto const  anim =
+                    core::replay::makeSwingAttackAnimFreeze(true, pinned.attackAnim, true, pinned.oAttackAnim);
+                if (anim.writeAttackAnim) mob.mAttackAnim = anim.attackAnim;
+                if (anim.writeOAttackAnim) mob.mOAttackAnim = anim.oAttackAnim;
+                writeMobSwinging(mob, pinned.swinging);
+                mob.mSwingTime = pinned.swingTime;
+            }
+
             bool const isHiddenSubject = state->hidden && state->hidden->actor == target.actor;
             if (!isHiddenSubject) {
                 target.actor->mIsOnScreen            = true;
                 target.actor->mUpdateBonesAndEffects = true;
                 target.actor->mUpdateEffects         = true;
             }
-            if (auto const sampledWalk = poseHistory.sampleWalkAnimation(target.key, sample)) {
-                if (auto* walkAnim = game::compat::walkAnimationComponent(*target.actor)) {
-                    state->walkAnimations.emplace_back(
-                        ScopedReplayEntityPose::State::WalkAnimationState{
-                            walkAnim,
-                            static_cast<float>(walkAnim->mWalkAnimSpeedO),
-                            static_cast<float>(walkAnim->mWalkAnimSpeed),
-                            static_cast<float>(walkAnim->mWalkAnimPos),
-                        }
-                    );
-                    walkAnim->mWalkAnimSpeedO = sampledWalk->speed;
-                    walkAnim->mWalkAnimSpeed  = sampledWalk->speed;
-                    walkAnim->mWalkAnimPos    = sampledWalk->pos;
-                }
-            }
 
             if (game::compat::isActorRiding(*target.actor)) ridingTargets.push_back(&target);
             else nonRidingTargets.push_back(&target);
         }
 
-        if (hasPoses) {
+        if (paused) gPinnedSwingCache.pruneUnvisited(visitedSwingKeys);
+
+        if (hasPoses || paused) {
             struct VehicleDelta {
                 Vec3  origStatePos{};
                 Vec3  newExportPos{};
@@ -456,17 +561,39 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
             };
 
             std::unordered_map<Actor const*, VehicleDelta> vehicleDeltas;
-            vehicleDeltas.reserve(targets.size());
             std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> attachmentUpdates;
-            attachmentUpdates.reserve(targets.size());
+            if (hasPoses) {
+                vehicleDeltas.reserve(targets.size());
+                attachmentUpdates.reserve(targets.size());
+            }
+
+            auto const applyRotations = [](ScopedReplayEntityPose::State::ActorState const& applied,
+                                           core::replay::ActorPoseWrite const&               poseWrite) {
+                if (applied.renderRotation) {
+                    applied.renderRotation->mRot = Vec2{poseWrite.rot.pitch, poseWrite.rot.yaw};
+                }
+                applied.actorRotation->mRot     = Vec2{poseWrite.rot.pitch, poseWrite.rot.yaw};
+                applied.actorRotation->mRotPrev = Vec2{poseWrite.rotPrev.pitch, poseWrite.rotPrev.yaw};
+                if (applied.headRotation) {
+                    applied.headRotation->mYHeadRot  = poseWrite.head;
+                    applied.headRotation->mYHeadRotO = poseWrite.headO;
+                }
+                if (applied.bodyRotation) {
+                    applied.bodyRotation->mYBodyRot  = poseWrite.body;
+                    applied.bodyRotation->mYBodyRotO = poseWrite.bodyO;
+                }
+            };
 
             auto const applyTarget = [&](EntityRenderTarget const& target, std::optional<Vec3> const& lockedPos) {
-                auto sampledOpt = poseHistory.sampleCommittedPose(target.key, sample);
-                if (!sampledOpt && sampler) {
+                auto sampledOpt = hasPoses ? poseHistory.sampleCommittedPose(target.key, sample) : std::nullopt;
+                if (!sampledOpt && hasPoses && sampler) {
                     sampledOpt = sampler.sample(target.actor->getOrCreateUniqueID().rawID, sample);
                 }
-                if (!sampledOpt) return false;
-                auto const& sampled = *sampledOpt;
+                if (sampledOpt && !core::replay::EntityRenderPoseStore::isFinitePose(*sampledOpt)) {
+                    sampledOpt.reset();
+                }
+                bool const hasValidPose = sampledOpt.has_value();
+                if (!hasValidPose && !paused) return false;
 
                 auto& context              = target.actor->getEntityContext();
                 auto* renderPosition       = context.tryGetComponent<RenderPositionComponent>().as_ptr();
@@ -479,54 +606,115 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                 auto* bodyRotation         = context.tryGetComponent<MobBodyRotationComponent>().as_ptr();
                 if (!stateVector || !renderPosition || !actorRotation) return false;
 
+                auto const  walk          = hasValidPose ? poseHistory.sampleWalkAnimation(target.key, sample)
+                                                         : std::nullopt;
+                auto* const walkComponent = game::compat::walkAnimationComponent(*target.actor);
+                float const savedWalkSpeed =
+                    walkComponent ? static_cast<float>(walkComponent->mWalkAnimSpeed) : 0.0f;
+                if (walkComponent) {
+                    if (auto const anim = core::replay::makeWalkAnimPlan(hasValidPose, walk, savedWalkSpeed, paused)) {
+                        state->walkAnimations.emplace_back(ScopedReplayEntityPose::State::WalkAnimationState{
+                            walkComponent,
+                            static_cast<float>(walkComponent->mWalkAnimSpeedO),
+                            static_cast<float>(walkComponent->mWalkAnimSpeed),
+                            static_cast<float>(walkComponent->mWalkAnimPos),
+                        });
+                        core::replay::applyWalkAnimPlan(
+                            walkComponent->mWalkAnimSpeedO,
+                            walkComponent->mWalkAnimSpeed,
+                            walkComponent->mWalkAnimPos,
+                            *anim
+                        );
+                    }
+                }
+
                 Vec3 const  origStatePos    = stateVector->mPos.get();
-                float const origYaw         = static_cast<float>(actorRotation->mRot.get().y);
+                Vec3 const  origPosDelta    = stateVector->mPosDelta.get();
+                Vec2 const  origRot         = actorRotation->mRot.get();
+                float const origYaw         = static_cast<float>(origRot.y);
+                float const origHeadYaw     = headRotation ? static_cast<float>(headRotation->mYHeadRot) : 0.0f;
+                float const origBodyYaw     = bodyRotation ? static_cast<float>(bodyRotation->mYBodyRot) : 0.0f;
                 bool const  positioned      = !game::compat::isActorRiding(*target.actor) || lockedPos.has_value();
                 bool const  isHiddenSubject = state->hidden && state->hidden->actor == target.actor;
-                Vec3 const  exportPos =
-                    lockedPos ? *lockedPos : Vec3{sampled.position.x, sampled.position.y, sampled.position.z};
+                Vec3 const  exportPos       = hasValidPose
+                    ? (lockedPos ? *lockedPos
+                                 : Vec3{sampledOpt->position.x, sampledOpt->position.y, sampledOpt->position.z})
+                    : origStatePos;
 
-                state->actors.emplace_back(
-                    ScopedReplayEntityPose::State::ActorState{
-                        stateVector,
-                        origStatePos,
-                        stateVector->mPosPrev.get(),
-                        stateVector->mPosDelta.get(),
-                        aabbShape,
-                        aabbShape ? aabbShape->mAABB.get() : AABB{},
-                        renderPosition,
-                        renderPosition->mValue.get(),
-                        exportPos,
-                        movementInterpolator,
-                        movementInterpolator ? movementInterpolator->mPos.get() : Vec3{},
-                        movementInterpolator ? movementInterpolator->mRot.get() : Vec2{},
-                        movementInterpolator ? movementInterpolator->mHeadYaw : 0.0f,
-                        movementInterpolator ? movementInterpolator->mPositionSteps : 0,
-                        movementInterpolator ? movementInterpolator->mRotationSteps : 0,
-                        movementInterpolator ? movementInterpolator->mHeadYawSteps : 0,
-                        renderRotation,
-                        renderRotation ? renderRotation->mRot.get() : Vec2{},
-                        actorRotation,
-                        actorRotation->mRot.get(),
-                        actorRotation->mRotPrev.get(),
-                        headRotation,
-                        headRotation ? static_cast<float>(headRotation->mYHeadRot) : 0.0f,
-                        headRotation ? static_cast<float>(headRotation->mYHeadRotO) : 0.0f,
-                        bodyRotation,
-                        bodyRotation ? static_cast<float>(bodyRotation->mYBodyRot) : 0.0f,
-                        bodyRotation ? static_cast<float>(bodyRotation->mYBodyRotO) : 0.0f,
+                auto saveActorState = [&]() -> ScopedReplayEntityPose::State::ActorState& {
+                    state->actors.emplace_back(
+                        ScopedReplayEntityPose::State::ActorState{
+                            stateVector,
+                            origStatePos,
+                            stateVector->mPosPrev.get(),
+                            origPosDelta,
+                            aabbShape,
+                            aabbShape ? aabbShape->mAABB.get() : AABB{},
+                            renderPosition,
+                            renderPosition->mValue.get(),
+                            exportPos,
+                            movementInterpolator,
+                            movementInterpolator ? movementInterpolator->mPos.get() : Vec3{},
+                            movementInterpolator ? movementInterpolator->mRot.get() : Vec2{},
+                            movementInterpolator ? movementInterpolator->mHeadYaw : 0.0f,
+                            movementInterpolator ? movementInterpolator->mPositionSteps : 0,
+                            movementInterpolator ? movementInterpolator->mRotationSteps : 0,
+                            movementInterpolator ? movementInterpolator->mHeadYawSteps : 0,
+                            renderRotation,
+                            renderRotation ? renderRotation->mRot.get() : Vec2{},
+                            actorRotation,
+                            origRot,
+                            actorRotation->mRotPrev.get(),
+                            headRotation,
+                            origHeadYaw,
+                            headRotation ? static_cast<float>(headRotation->mYHeadRotO) : 0.0f,
+                            bodyRotation,
+                            origBodyYaw,
+                            bodyRotation ? static_cast<float>(bodyRotation->mYBodyRotO) : 0.0f,
+                        }
+                    );
+                    return state->actors.back();
+                };
+
+                if (!hasValidPose) {
+                    core::replay::ActorPoseSnapshot const snap{
+                        {origStatePos.x, origStatePos.y, origStatePos.z},
+                        {origPosDelta.x, origPosDelta.y, origPosDelta.z},
+                        {static_cast<float>(origRot.x), origYaw},
+                        origHeadYaw,
+                        origBodyYaw,
+                    };
+                    auto const freeze = core::replay::makeRenderFreezePlan(snap);
+                    if (!core::replay::isFiniteActorPoseWrite(freeze)) return false;
+                    auto& applied = saveActorState();
+                    if (freeze.writePos) {
+                        applied.stateVector->mPos      = Vec3{freeze.pos.x, freeze.pos.y, freeze.pos.z};
+                        applied.stateVector->mPosPrev  = Vec3{freeze.posPrev.x, freeze.posPrev.y, freeze.posPrev.z};
+                        applied.stateVector->mPosDelta = Vec3{freeze.posDelta.x, freeze.posDelta.y, freeze.posDelta.z};
+                        applied.renderPosition->mValue = Vec3{freeze.pos.x, freeze.pos.y, freeze.pos.z};
                     }
-                );
+                    if (applied.movementInterpolator && freeze.clearInterpStepsOnly) {
+                        applied.movementInterpolator->mPositionSteps = 0;
+                        applied.movementInterpolator->mRotationSteps = 0;
+                        applied.movementInterpolator->mHeadYawSteps  = 0;
+                    }
+                    applyRotations(applied, freeze);
+                    return false;
+                }
 
-                auto& applied = state->actors.back();
-                if (positioned) {
-                    applied.stateVector->mPos     = applied.exportPosition;
-                    applied.stateVector->mPosPrev = applied.stateVector->mPos;
-                    // The hidden subject keeps its per-tick movement for first-person hand bob; visible actors need
-                    // their per-tick velocity for gliding posture and Molang locomotion queries.
-                    applied.stateVector->mPosDelta =
-                        isHiddenSubject ? applied.statePositionDelta
-                                        : computeSampledDelta(poseHistory, target.key, applied.statePositionDelta);
+                auto sampled = *sampledOpt;
+                // Preserve first-person hand bob; visible actors need sampled velocity for gliding and locomotion.
+                auto const delta = positioned && !isHiddenSubject
+                    ? computeSampledDelta(poseHistory, target.key, origPosDelta)
+                    : origPosDelta;
+                sampled.position = {exportPos.x, exportPos.y, exportPos.z};
+                auto const plan = core::replay::makeRenderPosePlan(positioned, sampled, {delta.x, delta.y, delta.z});
+                if (!core::replay::isFiniteActorPoseWrite(plan)) return false;
+                auto& applied = saveActorState();
+                if (plan.writePos) {
+                    applied.stateVector->mPos      = Vec3{plan.pos.x, plan.pos.y, plan.pos.z};
+                    applied.stateVector->mPosPrev  = Vec3{plan.posPrev.x, plan.posPrev.y, plan.posPrev.z};
+                    applied.stateVector->mPosDelta = Vec3{plan.posDelta.x, plan.posDelta.y, plan.posDelta.z};
                     applied.renderPosition->mValue = applied.exportPosition;
                     vehicleDeltas.emplace(
                         target.actor,
@@ -534,98 +722,98 @@ std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
                     );
                 }
                 if (applied.movementInterpolator) {
-                    if (positioned) *applied.movementInterpolator->mPos = applied.exportPosition;
-                    *applied.movementInterpolator->mRot          = Vec2{sampled.pitch, sampled.yaw};
-                    applied.movementInterpolator->mHeadYaw       = sampled.headYaw;
-                    applied.movementInterpolator->mPositionSteps = 0;
-                    applied.movementInterpolator->mRotationSteps = 0;
-                    applied.movementInterpolator->mHeadYawSteps  = 0;
+                    auto const& write = plan.interp;
+                    if (write.writePos) *applied.movementInterpolator->mPos = applied.exportPosition;
+                    if (write.clearPosSteps) applied.movementInterpolator->mPositionSteps = 0;
+                    *applied.movementInterpolator->mRot    = Vec2{write.rot.pitch, write.rot.yaw};
+                    applied.movementInterpolator->mHeadYaw = write.headYaw;
+                    if (write.clearRotAndHeadSteps) {
+                        applied.movementInterpolator->mRotationSteps = 0;
+                        applied.movementInterpolator->mHeadYawSteps  = 0;
+                    }
                 }
                 // Replay positions are written straight into the state, so the bounding box the game moves along with
                 // them stays wherever the entity was spawned or last teleported. The fire overlay, culling and the
                 // viewport's entity picking read it, so it follows the drawn pose and restores when the scope ends.
                 if (applied.aabbShape) {
-                    Vec3 const position = positioned ? applied.exportPosition : Vec3{stateVector->mPos};
+                    Vec3 const position = plan.syncAabb ? applied.exportPosition : Vec3{stateVector->mPos};
                     syncReplayEntityBoundingBox(*target.actor, {position.x, position.y, position.z});
                 }
-                if (applied.renderRotation) {
-                    applied.renderRotation->mRot = Vec2{sampled.pitch, sampled.yaw};
-                }
-                applied.actorRotation->mRot     = Vec2{sampled.pitch, sampled.yaw};
-                applied.actorRotation->mRotPrev = Vec2{sampled.pitch, sampled.yaw};
-                if (applied.headRotation) {
-                    applied.headRotation->mYHeadRot  = sampled.headYaw;
-                    applied.headRotation->mYHeadRotO = sampled.headYaw;
-                }
-                if (applied.bodyRotation) {
-                    applied.bodyRotation->mYBodyRot  = sampled.bodyYaw;
-                    applied.bodyRotation->mYBodyRotO = sampled.bodyYaw;
-                }
+                applyRotations(applied, plan);
                 return true;
             };
 
-            std::unordered_map<EntityRenderKey, std::optional<ReplayRidingAttachment>, EntityRenderKeyHash>
-                resolvedAttachments;
-            resolvedAttachments.reserve(ridingTargets.size());
-            for (auto const* target : ridingTargets) {
-                resolvedAttachments.emplace(target->key, resolveActorRidingAttachment(*target->actor, actorKeys));
-            }
-
-            // Pass 1: position all non-riding actors (including vehicles) and record their tick->frame deltas.
-            for (auto const* target : nonRidingTargets) {
-                attachmentUpdates.emplace_back(target->key, std::nullopt);
-                (void)applyTarget(*target, std::nullopt);
-            }
-
-            // Pass 2: lock riding passengers to their vehicle's interpolated position and yaw delta.
-            std::vector<EntityRenderTarget const*> pendingRiding = std::move(ridingTargets);
-            while (!pendingRiding.empty()) {
-                std::vector<EntityRenderTarget const*> remaining;
-                bool                                   progressed = false;
-                for (auto const* target : pendingRiding) {
-                    Actor const* vehicle = target->actor->getVehicle();
-                    auto const   it      = vehicle ? vehicleDeltas.find(vehicle) : vehicleDeltas.end();
-                    if (it == vehicleDeltas.end()) {
-                        remaining.push_back(target);
-                        continue;
-                    }
-                    progressed              = true;
-                    auto const attachmentIt = resolvedAttachments.find(target->key);
-                    auto const attachment =
-                        attachmentIt != resolvedAttachments.end() ? attachmentIt->second : std::nullopt;
-                    if (!attachment) {
-                        attachmentUpdates.emplace_back(target->key, std::nullopt);
-                        (void)applyTarget(*target, std::nullopt);
-                        continue;
-                    }
-                    float const deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
-                    EntityRenderPosition const rotated =
-                        core::replay::rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
-                    Vec3 const lockedPos{
-                        it->second.newExportPos.x + rotated.x,
-                        it->second.newExportPos.y + rotated.y,
-                        it->second.newExportPos.z + rotated.z,
-                    };
-                    if (applyTarget(*target, lockedPos)) {
-                        attachmentUpdates.emplace_back(target->key, attachment);
-                    } else {
-                        attachmentUpdates.emplace_back(target->key, std::nullopt);
-                    }
+            if (!hasPoses) {
+                for (auto const* target : nonRidingTargets) {
+                    (void)applyTarget(*target, std::nullopt);
                 }
-                if (!progressed) {
-                    for (auto const* target : remaining) {
-                        attachmentUpdates.emplace_back(target->key, std::nullopt);
-                        (void)applyTarget(*target, std::nullopt);
-                    }
-                    break;
+            } else {
+                std::unordered_map<EntityRenderKey, std::optional<ReplayRidingAttachment>, EntityRenderKeyHash>
+                    resolvedAttachments;
+                resolvedAttachments.reserve(ridingTargets.size());
+                for (auto const* target : ridingTargets) {
+                    resolvedAttachments.emplace(target->key, resolveActorRidingAttachment(*target->actor, actorKeys));
                 }
-                pendingRiding = std::move(remaining);
+
+                // Pass 1: position all non-riding actors (including vehicles) and record their tick->frame deltas.
+                for (auto const* target : nonRidingTargets) {
+                    attachmentUpdates.emplace_back(target->key, std::nullopt);
+                    (void)applyTarget(*target, std::nullopt);
+                }
+
+                // Pass 2: lock riding passengers to their vehicle's interpolated position and yaw delta.
+                std::vector<EntityRenderTarget const*> pendingRiding = std::move(ridingTargets);
+                while (!pendingRiding.empty()) {
+                    std::vector<EntityRenderTarget const*> remaining;
+                    bool                                   progressed = false;
+                    for (auto const* target : pendingRiding) {
+                        Actor const* vehicle = target->actor->getVehicle();
+                        auto const   it      = vehicle ? vehicleDeltas.find(vehicle) : vehicleDeltas.end();
+                        if (it == vehicleDeltas.end()) {
+                            remaining.push_back(target);
+                            continue;
+                        }
+                        progressed              = true;
+                        auto const attachmentIt = resolvedAttachments.find(target->key);
+                        auto const attachment =
+                            attachmentIt != resolvedAttachments.end() ? attachmentIt->second : std::nullopt;
+                        if (!attachment) {
+                            attachmentUpdates.emplace_back(target->key, std::nullopt);
+                            (void)applyTarget(*target, std::nullopt);
+                            continue;
+                        }
+                        float const deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
+                        EntityRenderPosition const rotated =
+                            core::replay::rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
+                        Vec3 const lockedPos{
+                            it->second.newExportPos.x + rotated.x,
+                            it->second.newExportPos.y + rotated.y,
+                            it->second.newExportPos.z + rotated.z,
+                        };
+                        if (applyTarget(*target, lockedPos)) {
+                            attachmentUpdates.emplace_back(target->key, attachment);
+                        } else {
+                            attachmentUpdates.emplace_back(target->key, std::nullopt);
+                        }
+                    }
+                    if (!progressed) {
+                        for (auto const* target : remaining) {
+                            attachmentUpdates.emplace_back(target->key, std::nullopt);
+                            (void)applyTarget(*target, std::nullopt);
+                        }
+                        break;
+                    }
+                    pendingRiding = std::move(remaining);
+                }
+                poseHistory.publishRidingAttachments(attachmentUpdates);
             }
-            poseHistory.publishRidingAttachments(attachmentUpdates);
         }
 
         if (!state->hidden) gNauseaStamp.store(0, std::memory_order_release);
-        if (!hasPoses && !state->hidden && state->walkAnimations.empty()) return {};
+        if (!hasPoses && state->actors.empty() && !state->hidden && state->walkAnimations.empty()
+            && state->mobSwings.empty()) {
+            return {};
+        }
 
         state->previous                             = ScopedReplayEntityPose::State::gActiveState;
         ScopedReplayEntityPose::State::gActiveState = state.get();
@@ -707,7 +895,10 @@ void commitReplayEntityPoses(int64_t tick) { history().commit(tick); }
 
 void removeReplayEntityPose(EntityRenderKey key) { history().remove(key); }
 
-void clearReplayEntityPoses() { history().clear(); }
+void clearReplayEntityPoses() {
+    history().clear();
+    gPinnedSwingCache.clear();
+}
 
 void setReplaySubject(std::optional<EntityRenderKey> key) {
     if (!key || !isReplaySubject(*key)) {

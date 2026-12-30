@@ -1,12 +1,12 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/model/BlockOverride.h"
 #include "playback/core/model/CameraKeyframeMode.h"
 #include "playback/core/model/FreezeTrack.h"
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/model/Vec3.h"
-#include "playback/core/replay/CameraClearPolicy.h"
-#include "playback/core/replay/LegacyReplayTypes.h"
+#include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -48,6 +48,73 @@ struct ObserverRenderSnapshot {
     bool                                       parkPending{false};
     uint64_t                                   bindingRevision{0};
     bool                                       waitingForScreenClose{false};
+};
+
+struct DegradedFollowKey {
+    uint64_t               sessionId{0};
+    int                    dimensionId{0};
+    uint64_t               bindingRevision{0};
+    std::optional<int64_t> subjectId;
+    uint64_t               runtimeId{0};
+    bool                   followActive{false};
+    bool                   followingRecorder{false};
+    bool                   thirdPerson{false};
+    bool                   paused{false};
+    uint64_t               seekFinishCount{0};
+
+    bool operator==(DegradedFollowKey const&) const = default;
+};
+
+struct DegradedFollowRetryState {
+    static constexpr uint32_t kMaxRetries = 3;
+
+    struct Decision {
+        bool skip{false};
+        bool retryDue{false};
+    };
+
+    std::optional<DegradedFollowKey>      key;
+    std::chrono::steady_clock::time_point retryAt{};
+    uint32_t                              retries{0};
+
+    static constexpr std::chrono::seconds retryDelay(uint32_t attempt) noexcept {
+        // 1s -> 2s -> 4s backoff for transient follow failures on the same binding.
+        return std::chrono::seconds{uint64_t{1} << attempt};
+    }
+
+    void reset() noexcept {
+        key.reset();
+        retryAt = {};
+        retries = 0;
+    }
+
+    [[nodiscard]] Decision evaluate(
+        DegradedFollowKey const& followKey, std::chrono::steady_clock::time_point now
+    ) const noexcept {
+        if (key != followKey) return {};
+        if (retries < kMaxRetries && retryAt != std::chrono::steady_clock::time_point{} && now >= retryAt) {
+            return {.skip = false, .retryDue = true};
+        }
+        return {.skip = true, .retryDue = false};
+    }
+
+    void recordOutcome(
+        DegradedFollowKey const&              followKey,
+        bool                                  degraded,
+        bool                                  retryDue,
+        std::chrono::steady_clock::time_point now
+    ) noexcept {
+        if (!degraded) {
+            reset();
+        } else if (key != followKey) {
+            key     = followKey;
+            retries = 0;
+            retryAt = now + retryDelay(0);
+        } else if (retryDue) {
+            ++retries;
+            retryAt = retries < kMaxRetries ? now + retryDelay(retries) : std::chrono::steady_clock::time_point{};
+        }
+    }
 };
 
 // Client ticks own replay advancement; updates service world lifecycle only.
@@ -103,6 +170,10 @@ public:
     [[nodiscard]] bool                      hasDeferredSnapshot() const noexcept;
     [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept;
     [[nodiscard]] bool                      isSeekDrainPending() const noexcept;
+    // Game-thread only — copy into immutable ControlSnapshot before cross-thread reads.
+    [[nodiscard]] WorldDriverTelemetry worldDriverTelemetry() const { return mDriver.telemetry(); }
+    // Game-thread only.
+    [[nodiscard]] WorldSync::Phase worldSyncPhase() const noexcept { return mDriver.sync().phase(); }
 
     // Lifecycle
     [[nodiscard]] bool                              start(std::filesystem::path const& filePath);
@@ -161,7 +232,15 @@ public:
     [[nodiscard]] bool                              isFollowThirdPerson() const noexcept;
     void                                            setFollowThirdPerson(bool thirdPerson);
     void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance);
-    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch);
+    void adjustFreeCamera(
+        float forward,
+        float right,
+        float up,
+        float deltaYaw,
+        float deltaPitch,
+        float deltaRoll = 0.0f,
+        bool  resetRoll = false
+    );
     void resetThirdPersonOrbit();
     void requestParkObserver(keyframe::CameraRenderState const& pose);
     void requestTeleportToRecordedPlayer();
@@ -176,6 +255,8 @@ public:
     void applyEntityVisibility(core::model::SceneVisibility const& visibility, uint64_t subjectGeneration);
     void clearEntityVisibility();
     void invalidateEntityVisibility() noexcept;
+    void applyBlockOverrides(core::model::BlockOverrideSet overrides);
+    void invalidateBlockOverrides();
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept;
@@ -285,11 +366,12 @@ private:
     bool                              mShuttingDown{};
     bool                              mShutdownComplete{};
 
-    // Network callbacks only append owned bytes. The game thread consumes a detached batch.
+    // Only game-thread sends can confirm indexed admission. Network callbacks append owned bytes for the next tick.
     std::mutex               mRequestMutex;
     game::WorldGuard         mRequestGuard{};
     std::uint64_t            mConnectionId{}, mRequestCount{};
     std::vector<std::string> mRequests;
+    std::size_t              mAdmittedRequests{};
     std::size_t              mRequestBytes{};
     bool                     mRequestOverflow{};
 
@@ -303,6 +385,7 @@ private:
     ReplayPlaybackClock                              mClientTickClock;
     ReplayCameraController                           mCamera;
     ObserverRenderSnapshot                           mObserverRenderSnapshot;
+    uint64_t                                         mObserverRenderPoseGeneration{0};
     std::optional<keyframe::CameraRenderState>       mPendingObserverPark;
     std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
@@ -326,7 +409,9 @@ private:
     int                               mActiveSeekTarget{-1};
     bool                              mPendingPauseOnLanding{true};
     bool                              mActivePauseOnLanding{true};
-    bool                              mLastNotifiedPaused{false};
+    bool                     mLastNotifiedPaused{false};
+    float                    mNotifiedTimeScale{1.0f};
+    DegradedFollowRetryState mDegradedFollowRetry;
     bool                              mClientTickSeekWindowEntered{false};
     bool                              mClientTickBulkCatchUpActive{false};
     bool                              mClientTickWorldReadyNotified{false};

@@ -4,7 +4,6 @@
 #include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/PointerOwnership.h"
-#include "playback/core/ui/TouchDisambiguator.h"
 #include "playback/core/ui/UiMetrics.h"
 
 #include <array>
@@ -242,7 +241,7 @@ inline constexpr AndroidProfileExpectation kExpect2610{
     0x6d8u,
     25u,
     32u,
-    171u,
+    170u,
     176u,
     188u,
     117u,
@@ -272,7 +271,7 @@ inline constexpr AndroidProfileExpectation kExpect2620{
     0x6d8u,
     25u,
     32u,
-    171u,
+    170u,
     176u,
     188u,
     118u,
@@ -302,7 +301,7 @@ inline constexpr AndroidProfileExpectation kExpect2630{
     0x628u,
     25u,
     32u,
-    171u,
+    170u,
     176u,
     189u,
     118u,
@@ -413,68 +412,6 @@ static_assert(verifyAndroidProfile(kAndroid2630Profile, kExpect2630));
 static_assert(verifyAndroidProfile(kAndroid2640Profile, kExpect2640));
 static_assert(verifyAndroidProfile(kAndroid2650Profile, kExpect2650));
 static_assert(verifyAndroidProfile(kAndroid2660Profile, kExpect2660));
-
-TEST(TouchAndInputCoreTest, DisambiguatesTapScrollHoldDragAndLongPress) {
-    TouchDisambiguator td;
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Quick tap (< 8dp, up at 60ms).
-    EXPECT_EQ(td.onDown(100.0f, 100.0f, 1000, true), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Pending);
-    EXPECT_EQ(td.onMove(104.0f, 103.0f, 1040, 1.0f), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onUp(1060), TouchDisambiguationEvent::Tap);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Tap held past kHoldDragMs (140ms) but lifted before kLongPressMs (400ms) without exceeding slop -> Tap.
-    EXPECT_EQ(td.onDown(50.0f, 50.0f, 2000, true), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.update(2200), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Pending);
-    EXPECT_EQ(td.onUp(2250), TouchDisambiguationEvent::Tap);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Quick swipe in scrollable region (< 140ms, > 8dp) -> ScrollBegin / ScrollMove / Ended.
-    EXPECT_EQ(td.onDown(100.0f, 100.0f, 3000, true), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onMove(112.0f, 100.0f, 3050, 1.0f), TouchDisambiguationEvent::ScrollBegin);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Scrolling);
-    EXPECT_EQ(td.onMove(130.0f, 102.0f, 3080, 1.0f), TouchDisambiguationEvent::ScrollMove);
-    EXPECT_NEAR(td.deltaX(), 18.0f, 1e-2f);
-    EXPECT_NEAR(td.totalDeltaX(), 30.0f, 1e-2f);
-    EXPECT_EQ(td.onUp(3100), TouchDisambiguationEvent::Ended);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Quick drag outside scrollable region -> HoldDragBegin immediately after slop.
-    EXPECT_EQ(td.onDown(100.0f, 100.0f, 4000, false), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onMove(115.0f, 100.0f, 4040, 1.0f), TouchDisambiguationEvent::HoldDragBegin);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::HoldDragging);
-    EXPECT_EQ(td.onMove(125.0f, 105.0f, 4070, 1.0f), TouchDisambiguationEvent::HoldDragMove);
-    EXPECT_EQ(td.onUp(4100), TouchDisambiguationEvent::Ended);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Hold >= 140ms in scrollable region, then move > 8dp -> HoldDragBegin.
-    EXPECT_EQ(td.onDown(200.0f, 200.0f, 5000, true), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.update(5140), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onMove(215.0f, 200.0f, 5180, 1.0f), TouchDisambiguationEvent::HoldDragBegin);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::HoldDragging);
-    EXPECT_EQ(td.onMove(230.0f, 200.0f, 5210, 1.0f), TouchDisambiguationEvent::HoldDragMove);
-    EXPECT_EQ(td.onUp(5250), TouchDisambiguationEvent::Ended);
-
-    // Long press at 400ms within slop (dpiScale=3.0 -> 24px slop).
-    EXPECT_EQ(td.onDown(300.0f, 300.0f, 6000, true), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onMove(320.0f, 300.0f, 6100, 3.0f), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.update(6399), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.update(6400), TouchDisambiguationEvent::LongPress);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::LongPressed);
-    EXPECT_EQ(td.update(6500), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onMove(360.0f, 300.0f, 6520, 3.0f), TouchDisambiguationEvent::None);
-    EXPECT_EQ(td.onUp(6600), TouchDisambiguationEvent::Ended);
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-
-    // Reset clears active state.
-    (void)td.onDown(10.0f, 10.0f, 7000, true);
-    td.reset();
-    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
-    EXPECT_EQ(td.onUp(7050), TouchDisambiguationEvent::None);
-}
 
 TEST(TouchAndInputCoreTest, RecognizesLongPressPinchAndTwoFingerPanGestures) {
     GestureRecognizer gr;
@@ -778,6 +715,19 @@ TEST(TouchAndInputCoreTest, EvaluatesCameraBasisMathAndFreeCameraSteps) {
     EXPECT_NEAR(zeroNorm.z, 0.0f, 1e-6f);
 }
 
+TEST(TouchAndInputCoreTest, ValidateCameraPitch) {
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    float const inf = std::numeric_limits<float>::infinity();
+
+    EXPECT_EQ(camera::validateCameraPitch(-90.0f), -90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(90.0f), 90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(-91.0f), -90.0f);
+    EXPECT_EQ(camera::validateCameraPitch(91.0f), 90.0f);
+    EXPECT_FALSE(camera::validateCameraPitch(nan));
+    EXPECT_FALSE(camera::validateCameraPitch(inf));
+    EXPECT_FALSE(camera::validateCameraPitch(-inf));
+}
+
 TEST(TouchAndInputCoreTest, SanitizesCameraPitchFovAndOverridePose) {
     float const nan = std::numeric_limits<float>::quiet_NaN();
     float const inf = std::numeric_limits<float>::infinity();
@@ -971,6 +921,18 @@ TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
 
     (void)playback::exporting::setExportActivityActive(true);
     EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+}
+
+TEST(TouchAndInputCoreTest, OverlayOwnsPointerDownPriority) {
+    EXPECT_FALSE(overlayOwnsPointerDown(false, false, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(false, true, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(true, false, false));
+    EXPECT_TRUE(overlayOwnsPointerDown(true, true, false));
+
+    EXPECT_FALSE(overlayOwnsPointerDown(false, false, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(false, true, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(true, false, true));
+    EXPECT_FALSE(overlayOwnsPointerDown(true, true, true));
 }
 
 TEST(TouchAndInputCoreTest, RoutesTouchWithPassthroughExclusionRectsOverConsumeAllOverlay) {

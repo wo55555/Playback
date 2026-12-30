@@ -6,7 +6,9 @@
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/caps/SessionCap.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraProjectionMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -216,7 +218,9 @@ void writeLevelCameraPose(LevelRendererPlayer& level, ::glm::vec3 const& positio
 }
 
 // The export observer is teleported onto the sample and vanilla renders it; only roll needs the camera rewritten.
-bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept { return std::abs(state.roll) > 0.01f; }
+bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept {
+    return core::camera::hasSignificantRoll(state.roll);
+}
 
 bool vanillaViewReachedSample(LevelRendererPlayer& level, ::glm::vec3 const& position) noexcept {
     auto const& worldCamera = level.mWorldSpaceCamera.get();
@@ -430,7 +434,8 @@ void applyObserverCamera(
 
 // Server sync drift must not cancel parking; only player input does.
 bool observerStillParked() noexcept {
-    return platform::windows::mc::simulationMode().joined && !editor::input::isGameInputCaptured();
+    return platform::windows::mc::simulationMode().joined && !editor::input::isGameInputCaptured()
+        && !playback::core::replay::isNonSpectatorSession(game::client::sessionState(game::activeContext()));
 }
 
 float nearPlaneOf(mce::Camera const& camera) noexcept {
@@ -462,9 +467,10 @@ void publishRenderCameraProjection(
         auto const& reference = clientCamera ? *clientCamera : worldCamera;
         float const fov       = reference.mFov;
         float const aspect    = reference.mAspectRatio;
-        if (core::camera::isValidCameraFov(fov) && std::isfinite(aspect) && aspect > 0.01f) {
+        if (core::camera::isValidCameraFov(fov) && std::isfinite(aspect)
+            && aspect > core::camera::kMinProjectionAspect) {
             zNear      = nearPlaneOf(reference);
-            projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, 4096.0f);
+            projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, core::camera::kDefaultProjectionFar);
         }
     }
 
@@ -492,9 +498,13 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
     std::optional<core::replay::ReplaySampleTime> const& entityTime,
     bool                                                 paused,
     bool                                                 following,
-    game::CameraPose const*                              park
+    game::CameraPose const*                              park,
+    game::CameraPose const*                              unpausedRollPose       = nullptr,
+    bool                                                 preservePreviewApplied = false
 ) noexcept {
-    auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
+    auto const clear = [preservePreviewApplied] {
+        if (!preservePreviewApplied) keyframe::setPreviewCameraApplied(false);
+    };
 
     if (paused && !following) {
         clear();
@@ -510,16 +520,27 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
         return {};
     }
 
-    if (!time) {
-        gParkedObserverCamera.reset();
+    auto const applyUnpausedRoll = [&]() noexcept {
+        if (!following && unpausedRollPose && observerStillParked()) {
+            auto const& p = *unpausedRollPose;
+            gParkedObserverCamera = keyframe::CameraRenderState{
+                p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov
+            };
+            applyPreviewCameraEcs(*gParkedObserverCamera);
+        } else {
+            gParkedObserverCamera.reset();
+        }
         clear();
+    };
+
+    if (!time) {
+        applyUnpausedRoll();
         return {};
     }
 
     auto sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time, {}, entityTime);
     if (!sample) {
-        gParkedObserverCamera.reset();
-        clear();
+        applyUnpausedRoll();
         return {};
     }
 
@@ -563,8 +584,9 @@ LL_TYPE_INSTANCE_HOOK(
     // Preview rendering runs on the context owner.
     auto& c = game::activeContext();
     auto const mode = platform::windows::mc::simulationMode();
+    bool const nonSpectator = playback::core::replay::isNonSpectatorSession(game::client::sessionState(c));
     auto const view = c.presentation.load();
-    if (!mode.joined || mode.exportTimeline || !c.onOwner()) {
+    if (!mode.joined || mode.exportTimeline || !c.onOwner() || nonSpectator) {
         previewState = {};
         integration::setCompatReplayPartial(std::nullopt);
         gParkedObserverCamera.reset();
@@ -600,10 +622,15 @@ LL_TYPE_INSTANCE_HOOK(
     auto const* park   = samples.cameraPaused && inputs.parked ? &*view->camera.pose : nullptr;
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
-    bool const following = inputs.source.following;
+    bool const  following    = inputs.source.following;
+    auto const* unpausedRoll = !samples.cameraPaused && !following && inputs.parked
+                                    && core::camera::hasSignificantRoll(view->camera.pose->roll)
+                                 ? &*view->camera.pose
+                                 : nullptr;
     integration::setCompatReplayPartial(partialTick);
     if (samples.entityTime && following) (void)visuals::sampleReplaySubjectViewWeight(*samples.entityTime);
     auto pose = samples.entityTime ? platform::windows::mc::renderEntityPoses(*samples.entityTime) : nullptr;
+    bool manualFollow = false;
     if (following && view->camera.pose) {
         auto const sample =
             c.editorContext && samples.followTime
@@ -612,19 +639,35 @@ LL_TYPE_INSTANCE_HOOK(
         if (sample) {
             // Already an absolute camera pose, including orbit and collision for third person.
             gFollowCamera = sample->state;
-        } else if (!view->camera.thirdPerson) {
-            auto const& p = *view->camera.pose;
-            gFollowCamera =
-                keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+            manualFollow  = sample->cameraId.empty();
+        } else {
+            if (c.editorContext) manualFollow = c.editorContext->followingRecordedPlayer();
+            if (!view->camera.thirdPerson || view->camera.mode == game::CameraMode::FollowThirdPerson) {
+                auto const& p = *view->camera.pose;
+                auto const  candidate =
+                    keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+                if (core::camera::isFiniteCameraState(candidate)) {
+                    gFollowCamera = candidate;
+                }
+            }
         }
+    } else if (following && c.editorContext) {
+        manualFollow = c.editorContext->followingRecordedPlayer();
     }
     if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
     struct FollowCameraReset {
         ~FollowCameraReset() { gFollowCamera.reset(); }
     } followCameraReset;
 
-    auto const context =
-        makePreviewRenderContext(samples.cameraTime, samples.entityTime, samples.cameraPaused, following, park);
+    auto const context = makePreviewRenderContext(
+        samples.cameraTime,
+        samples.entityTime,
+        samples.cameraPaused,
+        following,
+        park,
+        unpausedRoll,
+        following && !manualFollow
+    );
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         origin(partialTick);

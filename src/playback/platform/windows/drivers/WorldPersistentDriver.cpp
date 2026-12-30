@@ -4,10 +4,13 @@
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/dimension/Dimension.h"
+#include <optional>
 #include <span>
 #include <vector>
 #include "mc/world/actor/player/Player.h"
 #include "mc/deps/nbt/CompoundTag.h"
+#include "mc/deps/nbt/CompoundTagVariant.h"
+#include "mc/deps/nbt/IntTag.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
@@ -22,45 +25,71 @@
 #include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/block/BlockChangeContext.h"
 #include "mc/world/level/block/StatelessBlockChangeContext.h"
 #include "mc/world/level/block/block_serialization_utils/BlockSerializationUtils.h"
 #include "mc/world/level/block/block_serialization_utils/NBTState.h"
 #include "mc/world/level/BlockPos.h"
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/utils/Log.h"
 
 namespace playback::game::world {
 using namespace native;
 using namespace internal;
 
 namespace {
-void appendPersistentBlockUpdates(
+std::optional<int32_t> blockVersion(CompoundTag const& tag) {
+    auto const it = tag.mTags.find(std::string_view{"version"});
+    if (it == tag.mTags.end() || !it->second.hold<IntTag>()) return std::nullopt;
+    return static_cast<int32_t>(it->second.get<IntTag>().data);
+}
+
+bool appendPersistentBlockUpdates(
     ::Packet const&                                        packet,
     Level&                                                 level,
+    std::string_view                                       payload,
+    int32_t                                                protocolVersion,
     std::vector<core::format::PersistentBlockUpdateEntry>& entries
 ) {
     auto const& palette          = level.getBlockPalette();
     auto const& sequentialBlocks = *palette.mBlockFromNetworkId;
     bool const  hashes           = level.blockNetworkIdsAreHashes();
     auto        resolve          = [&](uint runtimeId) -> Block const* {
-        if (hashes) {
-            auto const& block = palette.getBlock(runtimeId);
-            if (block.mSerializationIdHashForNetwork == runtimeId) return &block;
-        } else if (runtimeId < sequentialBlocks.size()) {
-            return sequentialBlocks[runtimeId];
+        using Lookup = core::format::PersistentRuntimeLookup;
+        bool paletteTried = false, sequentialTried = false;
+        for (;;) {
+            switch (core::format::planPersistentRuntimeLookup(
+                hashes, true, runtimeId, sequentialBlocks.size(), paletteTried, sequentialTried, true
+            )) {
+            case Lookup::PaletteHash: {
+                paletteTried      = true;
+                auto const& block = palette.getBlock(runtimeId);
+                if (block.mSerializationIdHashForNetwork == runtimeId) return &block;
+                break;
+            }
+            case Lookup::Sequential:
+                sequentialTried = true;
+                if (auto const* block = sequentialBlocks[runtimeId]) return block;
+                break;
+            case Lookup::ScanHash:
+                for (auto const* block : sequentialBlocks) {
+                    if (block && block->mSerializationIdHashForNetwork == runtimeId) return block;
+                }
+                return nullptr;
+            case Lookup::Skip:
+                return nullptr;
+            }
         }
-        // ::Packet normalization may already have replaced a sequential ID with its portable hash.
-        for (auto const* block : sequentialBlocks) {
-            if (block && block->mSerializationIdHashForNetwork == runtimeId) return block;
-        }
-        return nullptr;
     };
     auto appendBlock = [&](BlockPos const& pos, uint32_t layer, uint runtimeId) {
         auto const* block = resolve(runtimeId);
-        if (!block) return;
-        auto nbt = block->mSerializationId->toBinaryNbt(true);
-        if (nbt.empty()) return;
+        auto        nbt   = block ? block->mSerializationId->toBinaryNbt(true) : std::string{};
+        if (!core::format::persistentBlockRecordable(block != nullptr, nbt)) return;
         core::format::PersistentBlockUpdateEntry entry;
         entry.x        = pos.x;
         entry.y        = pos.y;
@@ -69,29 +98,40 @@ void appendPersistentBlockUpdates(
         entry.blockNbt = std::move(nbt);
         entries.push_back(std::move(entry));
     };
+    auto appendSingle = [&](auto const& update) {
+        // The SDK already decoded BlockPos. Check the wire Y against it without reinterpreting negative legacy values.
+        core::format::ByteBuffer in(payload);
+        if (!in.getVarInt()) return false; // X
+        if (core::format::persistentUsesSignedBlockY(protocolVersion)) {
+            auto const y = in.getVarInt();
+            if (!y || y.value() != update.mPos->y) return false;
+        } else {
+            auto const y = in.getUnsignedVarInt();
+            if (!y || y.value() != static_cast<uint32_t>(update.mPos->y)) return false;
+        }
+        appendBlock(*update.mPos, static_cast<uint32_t>(update.mLayer), static_cast<uint>(update.mRuntimeId));
+        return true;
+    };
     switch (packet.getId()) {
-    case MinecraftPacketIds::UpdateBlock: {
-        auto const& update = static_cast<UpdateBlockPacket const&>(packet);
-        appendBlock(*update.mPos, static_cast<uint32_t>(update.mLayer), static_cast<uint>(update.mRuntimeId));
-        break;
-    }
-    case MinecraftPacketIds::UpdateBlockSynced: {
-        auto const& update = static_cast<UpdateBlockSyncedPacket const&>(packet);
-        appendBlock(*update.mPos, static_cast<uint32_t>(update.mLayer), static_cast<uint>(update.mRuntimeId));
-        break;
-    }
+    case MinecraftPacketIds::UpdateBlock:
+        return appendSingle(static_cast<UpdateBlockPacket const&>(packet));
+    case MinecraftPacketIds::UpdateBlockSynced:
+        return appendSingle(static_cast<UpdateBlockSyncedPacket const&>(packet));
     case MinecraftPacketIds::UpdateSubChunkBlocks: {
         auto const& changed = *static_cast<UpdateSubChunkBlocksPacket const&>(packet).mBlocksChanged;
+        if (!core::format::persistentBlockBatchValid(changed.mStandards->size(), std::nullopt)
+            || !core::format::persistentBlockBatchValid(changed.mExtras->size(), std::nullopt))
+            return false;
         for (auto const& info : *changed.mStandards) appendBlock(*info.mPos, 0u, static_cast<uint>(info.mRuntimeId));
         for (auto const& info : *changed.mExtras) appendBlock(*info.mPos, 1u, static_cast<uint>(info.mRuntimeId));
-        break;
+        return true;
     }
     default:
-        break;
+        return false;
     }
 }
 
-void appendPersistentItemUpdates(
+bool appendPersistentItemUpdates(
     ::Packet const&                                       packet,
     Level&                                                level,
     std::vector<core::format::PersistentItemUpdateEntry>& entries
@@ -99,9 +139,9 @@ void appendPersistentItemUpdates(
     using Slot      = core::format::PersistentItemSlotKind;
     using Equipment = SharedTypes::Legacy::EquipmentSlot;
     bool const hand = packet.getId() == MinecraftPacketIds::PlayerEquipment;
-    if (!hand && packet.getId() != MinecraftPacketIds::MobArmorEquipment) return;
+    if (!hand && packet.getId() != MinecraftPacketIds::MobArmorEquipment) return true;
     auto saveContext = SaveContextFactory::createCloneSaveContext();
-    if (!saveContext) return;
+    if (!saveContext) return false;
 
     ActorRuntimeID const runtimeId = hand ? *static_cast<MobEquipmentPacket const&>(packet).mRuntimeId
                                           : *static_cast<MobArmorEquipmentPacket const&>(packet).mRuntimeId;
@@ -112,31 +152,33 @@ void appendPersistentItemUpdates(
         entry.actorUniqueId  = uniqueId;
         entry.actorRuntimeId = runtimeId.rawID;
         entry.slot           = slot;
-        if (!item.isNull() && static_cast<bool>(item)) {
+        bool const sourceNonEmpty = !item.isNull() && static_cast<bool>(item);
+        if (sourceNonEmpty) {
             if (auto tag = item.save(*saveContext)) entry.itemNbt = tag->toBinaryNbt(true);
         }
-        entry.wasNonEmpty = !entry.itemNbt.empty();
+        using Action      = core::format::PersistentItemCaptureAction;
+        auto const action = core::format::planPersistentItemCapture(sourceNonEmpty, entry.itemNbt);
+        if (action == Action::Invalid) return false;
+        entry.wasNonEmpty = action == Action::EmitNonEmpty;
         entries.push_back(std::move(entry));
+        return true;
     };
     if (hand) {
-        auto const& equipment = static_cast<MobEquipmentPacket const&>(packet);
-        Slot        slot;
-        if (equipment.mContainerId == ContainerID::Inventory) slot = Slot::MainHand;
-        else if (equipment.mContainerId == ContainerID::Offhand) slot = Slot::Offhand;
-        else return;
-        emit(slot, game::compat::itemFromDescriptor(*equipment.mItem, level.getBlockPalette()));
-        return;
+        auto const&       equipment   = static_cast<MobEquipmentPacket const&>(packet);
+        ContainerID const containerId = equipment.mContainerId;
+        auto const        slot = core::format::mapEquipmentContainerToPersistentSlot(static_cast<uint8_t>(containerId));
+        if (!slot) return true;
+        return emit(*slot, game::compat::itemFromDescriptor(*equipment.mItem, level.getBlockPalette()));
     }
 
     auto const& armor     = static_cast<MobArmorEquipmentPacket const&>(packet);
     auto        emitArmor = [&](Slot slot, Equipment, NetworkItemStackDescriptor const& descriptor) {
-        emit(slot, game::compat::itemFromDescriptor(descriptor, level.getBlockPalette()));
+        return emit(slot, game::compat::itemFromDescriptor(descriptor, level.getBlockPalette()));
     };
-    emitArmor(Slot::ArmorHead, Equipment::Head, *armor.mHead);
-    emitArmor(Slot::ArmorChest, Equipment::Torso, *armor.mTorso);
-    emitArmor(Slot::ArmorLegs, Equipment::Legs, *armor.mLegs);
-    emitArmor(Slot::ArmorFeet, Equipment::Feet, *armor.mFeet);
-    emitArmor(Slot::ArmorBody, Equipment::Body, *armor.mBody);
+    auto const& [head, chest, legs, feet, body] = core::format::kPersistentArmorSlots;
+    return emitArmor(head, Equipment::Head, *armor.mHead) && emitArmor(chest, Equipment::Torso, *armor.mTorso)
+        && emitArmor(legs, Equipment::Legs, *armor.mLegs) && emitArmor(feet, Equipment::Feet, *armor.mFeet)
+        && emitArmor(body, Equipment::Body, *armor.mBody);
 }
 
 bool putItem(Level& level, Actor* actor, core::format::PersistentItemUpdateEntry const& entry) {
@@ -170,7 +212,15 @@ bool putItem(Level& level, Actor* actor, core::format::PersistentItemUpdateEntry
         }
         return true;
     };
-    if (!entry.wasNonEmpty) return apply(ItemStack::EMPTY_ITEM());
+    using Mode = core::format::PersistentItemDecodeMode;
+    switch (core::format::planPersistentItemDecode(entry.wasNonEmpty, !entry.itemNbt.empty())) {
+    case Mode::ClearEmpty:
+        return apply(ItemStack::EMPTY_ITEM());
+    case Mode::InvalidMissingNbt:
+        return false;
+    case Mode::DecodeNonEmpty:
+        break;
+    }
     auto tag = CompoundTag::fromBinaryNbt(entry.itemNbt, true);
     if (!tag) return false;
     ItemStack item = ItemStack::fromTag(*tag, level);
@@ -182,35 +232,37 @@ namespace {
 namespace persistent {
 Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view payload) try {
     WORLD_GUARD();
-    auto type = static_cast<MinecraftPacketIds>(id);
-    switch (type) {
-    case MinecraftPacketIds::UpdateBlock:
-    case MinecraftPacketIds::UpdateBlockSynced:
-    case MinecraftPacketIds::UpdateSubChunkBlocks:
-    case MinecraftPacketIds::PlayerEquipment:
-    case MinecraftPacketIds::MobArmorEquipment:
-        break;
-    default:
-        return PersistentUpdates{};
-    }
-    auto p = decode(type, payload);
+    using Kind      = core::format::PersistentPacketKind;
+    auto const kind = core::format::classifyPersistentPacket(id);
+    if (kind == Kind::Ignore) return PersistentUpdates{};
+    auto p = decode(static_cast<MinecraftPacketIds>(id), payload);
     if (!p) return invalid(__func__);
     PersistentUpdates out;
     auto&             l = local()->getLevel();
-    appendPersistentBlockUpdates(*p, l, out.blocks);
-    appendPersistentItemUpdates(*p, l, out.items);
+    if (kind == Kind::BlockUpdate) {
+        if (!appendPersistentBlockUpdates(*p, l, payload, system::protocolVersion(c), out.blocks))
+            return invalid(__func__);
+    } else if (kind == Kind::ItemUpdate && !appendPersistentItemUpdates(*p, l, out.items)) {
+        return failed(__func__);
+    }
     return out;
 } catch (...) {
     return failed(__func__);
 }
-Status applyPersistentBlockUpdates(
+Result<PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
     Context&                                                  c,
     WorldGuard                                                g,
     std::span<core::format::PersistentBlockUpdateEntry const> entries
 ) try {
-    WORLD_GUARD();
-    auto& source = local()->getDimensionBlockSource();
-    auto  change = []<typename T = BlockChangeContext>() {
+    if (auto problem = check(c, g, __func__); problem.code != ErrorCode::None) {
+        if (problem.code == ErrorCode::Busy) return unavailable(__func__);
+        return problem;
+    }
+    auto&       source      = local()->getDimensionBlockSource();
+    auto&       dimension   = local()->getDimension();
+    auto&       chunkSource = dimension.mChunkSource;
+    if (!chunkSource) return unavailable(__func__);
+    auto        change      = []<typename T = BlockChangeContext>() {
         if constexpr (requires { T::structureChange(); }) return T::structureChange();
         else {
             T ctx{};
@@ -218,18 +270,84 @@ Status applyPersistentBlockUpdates(
             return ctx;
         }
     }();
-    for (auto& e : entries) {
-        auto tag = CompoundTag::fromBinaryNbt(e.blockNbt, true);
-        if (!tag || e.layer > 1) return invalid(__func__);
+    using Preflight = core::format::PersistentBlockPreflightAction;
+    PersistentBlockApplyOutcome              outcome;
+    core::format::PersistentBlockBatchCounts counts;
+    for (auto const& e : entries) try {
+        auto const preflight = [&](bool chunkLoaded, bool matchesExisting) {
+            return core::format::preflightPersistentBlockUpdate(
+                e.layer, e.y, dimension.mHeightRange->mMin, dimension.mHeightRange->mMax, chunkLoaded, matchesExisting
+            );
+        };
+        // Reject invalid coordinates before looking up the chunk.
+        auto const bounds = preflight(false, false);
+        if (bounds == Preflight::FailInvalidLayer || bounds == Preflight::FailOutOfHeight) {
+            ++counts.failed;
+            continue;
+        }
+        auto const chunk  = chunkSource->getExistingChunk(ChunkPos{e.x >> 4, e.z >> 4});
+        bool const loaded = chunk && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded;
+        if (preflight(loaded, false) == Preflight::DeferMissingChunk) {
+            outcome.deferred.push_back(e);
+            continue;
+        }
+        BlockPos    pos{e.x, e.y, e.z};
+        auto const& existing       = e.layer ? source.getExtraBlock(pos) : source.getBlock(pos);
+        auto        tag            = CompoundTag::fromBinaryNbt(e.blockNbt, true);
+        bool const  validCompound  = bool(tag);
+        bool const  hasVersionKey  = validCompound && tag->contains("version");
+        auto const  encodedVersion = hasVersionKey ? blockVersion(*tag) : std::nullopt;
+        auto const  existingVersion =
+            validCompound && !hasVersionKey ? blockVersion(*existing.mSerializationId) : std::nullopt;
+        auto const plan = core::format::planBlockNbtVersion(
+            validCompound, hasVersionKey, encodedVersion, existingVersion, std::nullopt
+        );
+        using Action = core::format::BlockNbtVersionAction;
+        switch (plan.action) {
+        case Action::Fail:
+            ++counts.failed;
+            continue;
+        case Action::Defer:
+            outcome.deferred.push_back(e);
+            continue;
+        case Action::Patch:
+            tag->mTags.try_emplace("version", IntTag{plan.targetVersion});
+            break;
+        case Action::Keep:
+            break;
+        }
         auto [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
-        if (state != BlockSerializationUtils::NBTState::Success || !block) return failed(__func__);
-        BlockPos pos{e.x, e.y, e.z};
-        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change)))
-            return failed(__func__);
+        if (state != BlockSerializationUtils::NBTState::Success || !block) {
+            log::warn(
+                c,
+                "Persistent block update NBT decode failed: state={}, pos=({}, {}, {}), layer={}",
+                static_cast<int>(state),
+                e.x,
+                e.y,
+                e.z,
+                e.layer
+            );
+            ++counts.failed;
+            continue;
+        }
+        if (preflight(loaded, existing == *block) == Preflight::SkipIdempotent) {
+            ++counts.idempotent;
+            continue;
+        }
+        if (!(e.layer ? source.setExtraBlock(pos, *block, 3) : source.setBlock(pos, *block, 3, nullptr, change))) {
+            log::warn(c, "Persistent block update set failed: pos=({}, {}, {}), layer={}", e.x, e.y, e.z, e.layer);
+            ++counts.failed;
+            continue;
+        }
+        ++counts.applied;
+    } catch (...) {
+        ++counts.failed;
     }
-    return okStatus();
+    outcome.applied = core::format::effectiveAppliedBlockCount(counts);
+    outcome.failed  = counts.failed;
+    return outcome;
 } catch (...) {
-    return failed(__func__);
+    return unavailable(__func__);
 }
 Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::PersistentItemUpdateEntry const& e) try {
     WORLD_GUARD();
@@ -262,7 +380,7 @@ public:
     ) override {
         return game::world::persistent::readPersistentUpdates(mContext, guard, id, payload);
     }
-    game::Status applyPersistentBlockUpdates(
+    game::Result<game::PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
         game::WorldGuard guard, std::span<core::format::PersistentBlockUpdateEntry const> updates
     ) override {
         return game::world::persistent::applyPersistentBlockUpdates(mContext, guard, updates);

@@ -8,10 +8,10 @@
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/Replayer.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ZipArchive.h"
@@ -361,7 +361,7 @@ TEST(ReplayerTest, FullArchiveRoundTripDispatchesAllV1Actions) {
     ASSERT_FALSE(event.records.empty());
     EXPECT_EQ(state.records.front().payload, (std::vector<uint8_t>{0x10, 0x20, 0x30}));
     EXPECT_EQ(event.records.front().payload, (std::vector<uint8_t>{0xAA, 0xBB}));
-    EXPECT_TRUE(fake::tracePersistentBlocks(world.ctx).empty());
+    EXPECT_FALSE(fake::tracePersistentBlocks(world.ctx).empty());
     EXPECT_TRUE(fake::tracePersistentItems(world.ctx).empty());
     world.seek(1);
     world.seek(totalTicks - 1);
@@ -380,6 +380,12 @@ TEST(ReplayerTest, FullArchiveRoundTripDispatchesAllV1Actions) {
     upgraded.playTo(totalTicks - 1);
     EXPECT_EQ(upgraded.replay.compatibilityReport().mode, core::format::ReplayCompatibilityMode::Upgrade);
     EXPECT_GE(fake::actions(upgraded.ctx).levelChunks.size(), 2u);
+    EXPECT_EQ(
+        std::ranges::count(
+            fake::traceSentPackets(upgraded.ctx), PacketIds::UpdateBlock, &fake::SentPacket::packetId
+        ),
+        0
+    );
     EXPECT_FALSE(fake::tracePersistentBlocks(upgraded.ctx).empty());
     EXPECT_FALSE(fake::tracePersistentItems(upgraded.ctx).empty());
     upgraded.replay.requestStop();
@@ -411,10 +417,11 @@ TEST(ReplayerTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
         if (move.actorUniqueId == 5001) positions.push_back(move.x);
     ASSERT_EQ(positions.size(), 41u);
     for (std::size_t i = 0; i < positions.size(); ++i) EXPECT_FLOAT_EQ(positions[i], 72.0f + static_cast<float>(i));
-    auto const snapshots = fake::actions(world.ctx).levelChunks.size();
+    // Both chunks carry the identical column (0, 0), so snapshot reuse skips redundant re-injection.
+    EXPECT_TRUE(fake::actions(world.ctx).levelChunks.empty());
     world.seek(1);
     EXPECT_EQ(replay.currentChunkIndex(), 0);
-    EXPECT_GT(fake::actions(world.ctx).levelChunks.size(), snapshots);
+    EXPECT_TRUE(fake::actions(world.ctx).levelChunks.empty());
 
     replay.requestStop();
 }
@@ -483,8 +490,11 @@ TEST(ReplayerTest, WorldDriverPlaysBackAndForwardsEnvAndVisibility) {
     EXPECT_FALSE(replay.isActive());
     auto menu    = game::client::sessionState(world.ctx);
     menu.inWorld = menu.worldReady = menu.networkReady = menu.playerAvailable = false;
-    menu.leaveDone                                                            = true;
-    menu.clientAvailable                                                      = true;
+    menu.leaveDone         = true;
+    menu.clientAvailable   = true;
+    menu.onStartMenu       = true;
+    menu.screenModelReady  = true;
+    menu.scheduledPopCount = 0;
     fake::setSessionState(world.ctx, menu);
     replay.onSessionChanged(menu);
     testing::driveUpdate(replay);

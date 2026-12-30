@@ -1,16 +1,24 @@
 #include "playback/core/replay/ReplayPacketPolicy.h"
 
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PlayerNametagCodec.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace playback::core::replay {
 
 namespace {
+
+inline constexpr std::uint16_t kReplayPlayerHotbarId     = 48;
+inline constexpr std::uint16_t kReplayInventoryContentId = 49;
+inline constexpr std::uint16_t kReplayInventorySlotId    = 50;
 
 constexpr int32_t kLevelEventStartRaining      = 3001;
 constexpr int32_t kLevelEventStartThunderstorm = 3002;
@@ -34,6 +42,65 @@ constexpr int32_t kLevelEventStopThunderstorm  = 3004;
 }
 
 } // namespace
+
+ReplayPacketRoute classifyReplayPacketRoute(std::uint16_t packetId) noexcept {
+    namespace PacketIds = protocol::PacketIds;
+    switch (packetId) {
+    case 0:
+    case PacketIds::FullChunkData:
+    case PacketIds::SubChunkPacket:
+        return ReplayPacketRoute::RejectInvalid;
+    case PacketIds::PlayerEquipment:
+    case kReplayPlayerHotbarId:
+    case kReplayInventoryContentId:
+    case kReplayInventorySlotId:
+        return ReplayPacketRoute::EquipmentAndMap;
+    case PacketIds::AddPlayer:
+        return ReplayPacketRoute::AddPlayer;
+    case PacketIds::SetActorData:
+        return ReplayPacketRoute::SetActorData;
+    case PacketIds::PlayerList:
+        return ReplayPacketRoute::PlayerList;
+    case PacketIds::PlayerSkin:
+        return ReplayPacketRoute::PlayerSkin;
+    case PacketIds::MapData:
+        return ReplayPacketRoute::MapData;
+    default:
+        return ReplayPacketRoute::Standard;
+    }
+}
+
+bool shouldTrackHeldMapActor(
+    std::size_t trackedCount, bool alreadyTracked, bool hasAnyHeldMap, std::size_t cap
+) noexcept {
+    return hasAnyHeldMap && (alreadyTracked || trackedCount < cap);
+}
+
+bool shouldEvictHeldMapOnPacket(std::uint16_t packetId) noexcept {
+    return packetId == protocol::PacketIds::AddPlayer || packetId == protocol::PacketIds::RemoveActor;
+}
+
+bool shouldObserveReplayHotbarSlot(std::uint16_t packetId, std::uint8_t containerId, std::int32_t selectedSlot) noexcept {
+    return packetId == protocol::PacketIds::PlayerEquipment && containerId == 0 && selectedSlot >= 0 && selectedSlot < 9;
+}
+
+ReplayNametagRepairAction planReplayNametagRepair(
+    std::string_view liveTag, std::string_view candidateName, std::int64_t actorUniqueId
+) noexcept {
+    using Action = ReplayNametagRepairAction;
+    if (liveTag.empty() || protocol::isLegacyPlaybackPlaceholderName(liveTag)) return Action::ApplyResolvedName;
+    if (liveTag == candidateName || !liveTag.starts_with("Player ") || !protocol::isValidPlayerNametag(candidateName)) {
+        return Action::KeepLive;
+    }
+
+    // Only a fallback generated for this actor may be replaced by a late PlayerList name.
+    try {
+        if (liveTag == protocol::resolveSpawnPlayerName({}, actorUniqueId)) return Action::ReplaceFallbackWithValidName;
+    } catch (std::bad_alloc const&) {
+        return Action::KeepLive;
+    }
+    return Action::KeepLive;
+}
 
 bool isTransientLevelEventId(int32_t eventId) noexcept {
     // Only skip known transient sound/particle/FX ranges; preserve weather (3001-3004),
@@ -122,6 +189,65 @@ bool isSnapshotImmediateGamePacket(uint16_t packetId, std::string_view payload) 
         }
     }
     return false;
+}
+
+std::optional<std::string> replayBlockGeometryPath(std::string_view identifier) {
+    constexpr std::string_view kPrefix = "geometry.";
+    constexpr std::string_view kMarker = ".block.";
+    auto const marker = identifier.find(kMarker);
+    if (!identifier.starts_with(kPrefix) || marker == std::string_view::npos || marker <= kPrefix.size()) {
+        return std::nullopt;
+    }
+    std::string path = "models/blocks/";
+    path.append(identifier.substr(kPrefix.size(), marker - kPrefix.size()));
+    path.push_back('/');
+    path.append(identifier.substr(marker + kMarker.size()));
+    std::replace(path.begin(), path.end(), '.', '_');
+    path.append(".geometry.json");
+    return path;
+}
+
+bool beginReplayBlockRegistration(
+    ReplayBlockRegistration& state, ReplayBlockLaunch const& launch, std::string_view levelId
+) {
+    if (!launch.active || !launch.hasStart || launch.applied) return false;
+    if (state.context == launch.context && state.generation == launch.generation) return false;
+    state = {launch.context, launch.generation, std::string(levelId), ReplayBlockPhase::Pending};
+    return true;
+}
+
+bool tryApplyReplayBlocks(
+    ReplayBlockRegistration& state, ReplayBlockLaunch const& launch, std::string_view levelId
+) noexcept {
+    if (state.context != launch.context || state.phase != ReplayBlockPhase::Pending || state.levelId != levelId) {
+        return false;
+    }
+    if (!launch.active || launch.generation != state.generation || !launch.hasStart || launch.applied) return false;
+    state.phase = ReplayBlockPhase::Applying;
+    return true;
+}
+
+bool finishReplayBlockRegistration(
+    ReplayBlockRegistration& state,
+    std::uint64_t            context,
+    std::uint64_t            generation,
+    bool                     success,
+    bool                     mutated
+) noexcept {
+    if (state.context != context || state.generation != generation || state.phase != ReplayBlockPhase::Applying) {
+        return false;
+    }
+    state.phase = success ? ReplayBlockPhase::Applied
+                          : (mutated ? ReplayBlockPhase::Failed : ReplayBlockPhase::Pending);
+    return true;
+}
+
+std::int32_t resolveReplayAbilityGameType(ReplayAbilityFacts const& facts, std::int32_t worldDefault) noexcept {
+    if (facts.noClip) return 6;
+    if (facts.instabuild) return 1;
+    if (facts.build || facts.mine) return 0;
+    if (facts.anyEnabledBool) return 2;
+    return protocol::resolvePlayerGameType(5, worldDefault);
 }
 
 } // namespace playback::core::replay

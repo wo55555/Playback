@@ -17,6 +17,8 @@
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
+#include "playback/platform/android/runtime/AndroidBlockOverrideHooks.h"
+#include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -92,6 +94,7 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
     });
     mVisibility = rt.setEntityRenderHooksEnabled(true);
     mRenderChunk = rt.setRenderChunkHooksEnabled(true);
+    (void)installBlockOverrideCaptureHooks();
 
     auto& context = game::activeContext();
     rt.setSeekFreezeInputProvider([&context] {
@@ -106,8 +109,10 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
                                || exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
             inputs.seekPending = mode.joined && context.seekPending.value_or(false);
             inputs.dimensionTransitionPending =
-                (mode.joined && !mode.suppressServerSubTick) || session.waitingForDimensionAck;
-            inputs.waitingForScreenClose = session.screenOpen || session.loadingScreenVisible;
+                (mode.joined && mode.dimensionTransitionPending) || session.waitingForDimensionAck;
+            auto const* ctx = context.editorContext;
+            inputs.waitingForScreenClose = session.screenOpen || session.loadingScreenVisible
+                                        || (ctx && ctx->isWaitingForScreenClose());
         }
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(inputs.joinedReplayWorld && !inputs.exportActive);
         return inputs;
@@ -173,6 +178,7 @@ bool AndroidRuntimeBootstrap::shutdown() {
     mCapture = false;
     if (mAudio && (!audio::hooks::tryUninstall() || audio::hooks::hasRetainedState())) return false;
     mAudio = false;
+    if (!uninstallBlockOverrideCaptureHooks()) return false;
     if (mRuntime && (!rt.shutdown() || rt.hasRetainedState() || !rt.waitForActiveDetours(1000))) return false;
     mRuntime = false;
     if (overlay.hasRetainedState() && (!overlay.uninstallHook() || overlay.hasRetainedState())) return false;

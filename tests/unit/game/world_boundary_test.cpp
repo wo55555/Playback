@@ -276,16 +276,21 @@ TEST(WorldBoundaryTest, PersistentWritesAndActorMovementRequireCurrentGuard) {
     core::format::EntityMoveSample move{};
     move.actorUniqueId = 17;
     move.headYaw       = 35.f;
-    EXPECT_EQ(
-        std::get<Error>(world::applyPersistentBlockUpdates(ctx, stale, decoded.blocks)).code,
-        ErrorCode::StaleSession
-    );
+    const Result<PersistentBlockApplyOutcome> staleBlockResult =
+        world::applyPersistentBlockUpdates(ctx, stale, decoded.blocks);
+    EXPECT_EQ(std::get<Error>(staleBlockResult).code, ErrorCode::StaleSession);
     EXPECT_EQ(
         std::get<Error>(world::applyPersistentItemUpdate(ctx, stale, decoded.items.front())).code,
         ErrorCode::StaleSession
     );
     EXPECT_EQ(std::get<Error>(world::applyEntityMoveSample(ctx, stale, move)).code, ErrorCode::StaleSession);
-    ASSERT_TRUE(isOk(world::applyPersistentBlockUpdates(ctx, guard, decoded.blocks)));
+    const Result<PersistentBlockApplyOutcome> blockResult =
+        world::applyPersistentBlockUpdates(ctx, guard, decoded.blocks);
+    ASSERT_TRUE(isOk(blockResult));
+    const auto& blockOutcome = std::get<PersistentBlockApplyOutcome>(blockResult);
+    EXPECT_EQ(blockOutcome.applied, decoded.blocks.size());
+    EXPECT_EQ(blockOutcome.failed, 0u);
+    EXPECT_TRUE(blockOutcome.deferred.empty());
     ASSERT_TRUE(isOk(world::applyPersistentItemUpdate(ctx, guard, decoded.items.front())));
     ASSERT_TRUE(isOk(world::applyEntityMoveSample(ctx, guard, move)));
     EXPECT_EQ(fake::tracePersistentBlocks(ctx), updates.blocks);

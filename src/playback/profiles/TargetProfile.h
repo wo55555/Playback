@@ -92,6 +92,7 @@ struct ProfileQuirks {
     bool actorRenderEffectsExported{true};
     bool useDimensionChunkLoadedHook{false};
     bool sceneClearPassFiveArg{false};
+    bool sceneClearColorInTaskContext{false};
 };
 
 struct TargetProfile {
@@ -152,6 +153,9 @@ resolveNetworkProtocolVersionForGameVersion(std::string_view gameVersion, int fa
     }
     if (gameVersion.starts_with("26.2")) {
         return 975;
+    }
+    if (gameVersion.starts_with("26.3")) {
+        return 1001;
     }
     if (gameVersion.starts_with("26.4")) {
         return 2168;

@@ -5,7 +5,7 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/io/ZipArchive.h"
 #include "testing/scoped_temp_dir.h"

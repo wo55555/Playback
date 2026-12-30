@@ -172,10 +172,18 @@ bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
 
 bool AndroidGameAnchors::hasSeekFreezeHooks() const noexcept { return mcpeFound && mcUpdateGraphicsVa != 0; }
 
-bool AndroidGameAnchors::hasScreenPreviewHooks() const noexcept {
+bool AndroidGameAnchors::hasSceneStackHooks() const noexcept {
     return mcpeFound && ciGetCurrentSceneStackVa && sceneStackGetTopScreenNameVa && sceneStackSchedulePopVa
         && sceneStackGetScheduledPopCountVa && sceneStackSchedulePopSlot >= 0
-        && sceneStackGetScheduledPopCountSlot >= 0;
+        && sceneStackGetScheduledPopCountSlot >= 0 && sceneStackIsOnSceneStackSlot >= 0
+        && sceneStackIsOnSceneStackVa != 0;
+}
+
+bool AndroidGameAnchors::hasScreenPreviewHooks() const noexcept {
+    // The offline verifier cannot include AndroidGameRuntime.h. Mirror its hook capacity here.
+    constexpr auto kMaxContainerKeepOpenHooks = 32u;
+    return hasSceneStackHooks() && !containerIsStillValidVas.empty()
+        && containerIsStillValidVas.size() <= kMaxContainerKeepOpenHooks;
 }
 
 bool AndroidGameAnchors::hasBlockRaycastHooks() const noexcept {
@@ -185,9 +193,15 @@ bool AndroidGameAnchors::hasBlockRaycastHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::hasPersistentBlockHooks() const noexcept {
-    return mcpeFound && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
+    return mcpeFound && ciGetLevelVa && clientLevelGetDimensionVa && hasChunkSourceAnchors()
+        && levelChunkLoadStateOff >= 0 && levelChunkStateLoadedVal != 0 && dimensionHeightRangeOff >= 0
+        && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
         && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa
-        && tryGetBlockFromNbtVa && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
+        && blockSerializationIdOff >= 0 && vtableBinaryStream && vtableVarIntDataOutput
+        && (compoundTagWriteVa || nbtIoWriteVa) && tryGetBlockFromNbtVa
+        && blockSourceGetBlockSlot >= 0 && blockSourceGetBlockVa
+        && blockSourceGetExtraBlockSlot >= 0 && blockSourceGetExtraBlockVa
+        && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
         && blockSourceSetExtraBlockSlot >= 0 && blockSourceSetExtraBlockVa;
 }
 
@@ -213,7 +227,7 @@ bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
 bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
     return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0
         && (sceneClearPassNameArgIndex == 1 || sceneClearPassNameArgIndex == 3 || sceneClearPassNameArgIndex == 4)
-        && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
+        && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0 && lrpCameraUnderLiquidOff >= 0;
 }
 
 bool AndroidGameAnchors::hasParticleRenderHooks() const noexcept {

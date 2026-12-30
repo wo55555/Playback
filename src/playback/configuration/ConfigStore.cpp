@@ -72,6 +72,25 @@ bool parseConfigJson(std::string_view jsonText, Config& outConfig) {
             }
         }
     }
+    if (auto acIt = root.find("agentControl"); acIt != root.end() && acIt->is_object()) {
+        if (auto en = acIt->find("enabled"); en != acIt->end() && en->is_boolean()) {
+            outConfig.agentControl.enabled = en->get<bool>();
+        }
+        if (auto dbg = acIt->find("debugEnabled"); dbg != acIt->end() && dbg->is_boolean()) {
+            outConfig.agentControl.debugEnabled = dbg->get<bool>();
+        }
+        if (auto portIt = acIt->find("port"); portIt != acIt->end() && portIt->is_number_integer()) {
+            if (portIt->is_number_unsigned()) {
+                auto const rawPort = portIt->get<std::uint64_t>();
+                outConfig.agentControl.port =
+                    (rawPort >= 1024u && rawPort <= 65535u) ? static_cast<int>(rawPort) : 25695;
+            } else {
+                auto const rawPort = portIt->get<std::int64_t>();
+                outConfig.agentControl.port =
+                    (rawPort >= 1024 && rawPort <= 65535) ? static_cast<int>(rawPort) : 25695;
+            }
+        }
+    }
     return true;
 }
 
@@ -94,6 +113,14 @@ std::string serializeConfigJson(Config const& config) {
     root["replay"] = {
         {"disableServerResourcePacks", config.replay.disableServerResourcePacks},
         {"ignoredCustomPackets",       config.replay.ignoredCustomPackets      },
+    };
+    auto const agentPort = (config.agentControl.port >= 1024 && config.agentControl.port <= 65535)
+                             ? config.agentControl.port
+                             : 25695;
+    root["agentControl"] = {
+        {"enabled",      config.agentControl.enabled     },
+        {"debugEnabled", config.agentControl.debugEnabled},
+        {"port",         agentPort                       },
     };
     return root.dump(2) + '\n';
 }

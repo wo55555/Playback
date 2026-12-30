@@ -39,11 +39,10 @@ private:
     bool                               mScrubbingSlider{false};
     bool                               mPanningPreviewScrollbar{false};
     float                              mScrollbarDragOffsetNorm{0.0f};
-    bool                               mPreviewDockInteracting{false};
     bool                               mScrubbingOverview{false};
     float                              mOverviewDragStartX{0.0f};
     bool                               mOverviewDragged{false};
-    int                                mOverviewZoomTier{1};
+    int                                mOverviewZoomSteps{0};
     StepRepeatState                    mStepRepeat{};
 
     // A preview pause can still be queued after the initiating touch has ended.

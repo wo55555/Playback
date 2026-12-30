@@ -25,7 +25,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/io/ZipArchive.h"
 
 #include "fakes/FakeGame.h"
@@ -567,6 +567,9 @@ TEST(ArchiveRoundtripTest, ReplayerPlaysBackRecordedEntitiesAndChunks) {
     ASSERT_TRUE(launch);
     ASSERT_NE(launch->levelId, previousId);
     EXPECT_EQ(fake::replayState(ctx).deletedLevels, (std::vector<std::string>{previousId}));
+    state          = game::client::sessionState(ctx);
+    state.gameType = 6;
+    fake::setSessionState(ctx, state);
     testing::makeReadyReplayWorld(session);
     while (fake::runNextTask(ctx)) {}
     state = game::client::sessionState(ctx);

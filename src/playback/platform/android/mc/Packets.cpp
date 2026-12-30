@@ -6,13 +6,18 @@
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
 #include "playback/core/protocol/PlayerSkinService.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
+#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayCommandDispatcher.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
+#include "playback/core/model/ReplayWorldSpec.h"
+#include "playback/core/replay/SimulationModePolicy.h"
+#include "playback/core/utils/Utf8Truncate.h"
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
@@ -44,6 +49,9 @@
 
 namespace playback::game::world {
 void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn);
+namespace internal {
+bool duplicateDataItemType(Runtime& rt);
+}
 }
 
 namespace playback::platform::android {
@@ -77,6 +85,107 @@ void appendVarUInt(std::string& out, uint64_t value) {
 void appendWireString(std::string& out, std::string_view text) {
     appendVarUInt(out, text.size());
     out.append(text);
+}
+
+[[nodiscard]] bool skipVarUInt32(std::string_view& cursor) noexcept {
+    auto const v = core::protocol::readVarUInt(cursor);
+    return v.has_value() && *v <= UINT32_MAX;
+}
+
+[[nodiscard]] bool skipVarUInt64(std::string_view& cursor) noexcept {
+    return core::protocol::readVarUInt(cursor).has_value();
+}
+
+// Mirrors WindowsNetworkHooks::normalizeBlockPayload: when the live palette uses sequential
+// runtime IDs (!isHashed()), rewrite UpdateBlock/UpdateBlockSynced/UpdateSubChunkBlocks
+// runtime IDs to portable Block::mSerializationIdHashForNetwork values in the recording copy.
+[[nodiscard]] bool normalizeBlockPayload(
+    uint16_t                  packetId,
+    std::string_view          payload,
+    void*                     level,
+    AndroidGameAnchors const& a,
+    std::string&              out
+) {
+    bool const isBatch  = packetId == core::protocol::PacketIds::UpdateSubChunkBlocks;
+    bool const isSynced = packetId == core::protocol::PacketIds::UpdateBlockSynced;
+    if (packetId != core::protocol::PacketIds::UpdateBlock && !isSynced && !isBatch) return false;
+    if (!isSanePtr(level) || a.levelBlockPaletteOff < 0 || a.blockPaletteIsHashedSlot < 0
+        || a.blockPaletteSeqVecOff < 0 || a.blockSerializationIdHashForNetworkOff < 0) {
+        return false;
+    }
+
+    auto const* palette = readField<void const*>(level, a.levelBlockPaletteOff);
+    if (!isSanePtr(palette)) return false;
+
+    using IsHashedFn = bool (*)(void const*);
+    auto const isHashedFn = resolveInstanceVtableFn(palette, a.blockPaletteIsHashedSlot, 0, a);
+    if (!isHashedFn || reinterpret_cast<IsHashedFn>(isHashedFn)(palette)) return false;
+
+    auto const begin = mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff));
+    auto const end =
+        mc::stripTag(readField<uintptr_t>(palette, a.blockPaletteSeqVecOff + static_cast<int32_t>(sizeof(uintptr_t))));
+    if (!isSaneAddr(begin) || !isSaneAddr(end) || end <= begin || (end - begin) % sizeof(void*) != 0) return false;
+    auto const count = static_cast<size_t>((end - begin) / sizeof(void*));
+    if (count > (size_t{1} << 20)) return false;
+    auto const* const entries = reinterpret_cast<void const* const*>(begin);
+
+    auto const lookupHash = [&](uint32_t runtimeId) noexcept -> std::optional<uint32_t> {
+        if (runtimeId >= count) return std::nullopt;
+        auto const* block = entries[runtimeId];
+        if (!isSanePtr(block)) return std::nullopt;
+        auto const hash = readField<uint32_t>(block, a.blockSerializationIdHashForNetworkOff);
+        if (hash == 0 || hash == runtimeId) return std::nullopt;
+        return hash;
+    };
+
+    std::string_view cursor     = payload;
+    size_t           copiedUpTo = 0;
+    bool             rewritten  = false;
+    std::string      rebuilt;
+
+    auto const parseEntry = [&]() -> bool {
+        // x, y, z are all ULEB128 on the wire (y is zigzag >= 944 or unsigned < 944).
+        if (!skipVarUInt32(cursor) || !skipVarUInt32(cursor) || !skipVarUInt32(cursor)) return false;
+        auto const ridStart = payload.size() - cursor.size();
+        auto const rawRid   = core::protocol::readVarUInt(cursor);
+        if (!rawRid || *rawRid > UINT32_MAX) return false;
+        auto const ridEnd = payload.size() - cursor.size();
+
+        if (!skipVarUInt32(cursor)) return false;
+        if (!isBatch && !skipVarUInt32(cursor)) return false;
+        if ((isBatch || isSynced) && (!skipVarUInt64(cursor) || !skipVarUInt64(cursor))) return false;
+
+        if (auto const hash = lookupHash(static_cast<uint32_t>(*rawRid))) {
+            if (!rewritten) {
+                rebuilt.reserve(payload.size() + 16u);
+                rewritten = true;
+            }
+            rebuilt.append(payload.data() + copiedUpTo, ridStart - copiedUpTo);
+            appendVarUInt(rebuilt, *hash);
+            copiedUpTo = ridEnd;
+        }
+        return true;
+    };
+
+    if (isBatch) {
+        for (int i = 0; i < 3; ++i) {
+            if (!skipVarUInt32(cursor)) return false;
+        }
+        for (int layer = 0; layer < 2; ++layer) {
+            auto const n = core::protocol::readVarUInt(cursor);
+            if (!n || *n > 4096u || *n > cursor.size() / 7u) return false;
+            for (uint64_t i = 0; i < *n; ++i) {
+                if (!parseEntry()) return false;
+            }
+        }
+    } else {
+        if (!parseEntry()) return false;
+    }
+
+    if (!cursor.empty() || !rewritten) return false;
+    rebuilt.append(payload.data() + copiedUpTo, payload.size() - copiedUpTo);
+    out = std::move(rebuilt);
+    return true;
 }
 
 [[nodiscard]] std::optional<std::string_view> decodeCommandRequestCommand(std::string_view payload) noexcept {
@@ -159,8 +268,50 @@ using SkinCache = core::protocol::ReplaySkinCache<ScopedMcSharedPtr>;
 using NameCache = core::protocol::ReplaySkinCache<std::string>;
 
 // Game-thread only. Keep the most recently updated skins and names across actor despawns.
-auto& skinCache = *new SkinCache;
-auto& nameCache = *new NameCache;
+auto&                 skinCache = *new SkinCache;
+auto&                 nameCache = *new NameCache;
+// Incremented on every cache reset so in-flight dispatches cannot commit stale entries into a new session.
+std::atomic<uint64_t> cacheGeneration{0};
+
+bool readActorMemory(uintptr_t address, size_t bytes, void* out) noexcept {
+    address = mc::stripTag(address);
+    return isSanePtr(reinterpret_cast<void const*>(address)) && readProcessMemory(address, bytes, out);
+}
+
+int readReplayClientSubId(AndroidGameRuntime const& rt, void const* player) noexcept {
+    auto const& a = rt.anchors();
+    if (!isSanePtr(player) || a.playerClientSubIdOff < 0) return 0;
+    uint8_t    value = 0;
+    auto const base  = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    if (!readActorMemory(base + static_cast<size_t>(a.playerClientSubIdOff), sizeof(value), &value)) return 0;
+    return static_cast<int>(value);
+}
+
+// Player + playerSkinOff holds a pointer to SerializedSkinRef (shared_ptr<SerializedSkinImpl> at +0x00).
+// Fail closed (return true) when anchors are missing or any read fails so unknown skins are protected.
+bool isLivePersonaPlayer(AndroidGameRuntime const& rt, void const* player) noexcept {
+    auto const& a = rt.anchors();
+    if (!isSanePtr(player) || a.playerSkinOff < 0 || !a.packets.hasPlayerSkinPersonaLayout()) return true;
+    auto const base = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    uintptr_t  ref  = 0;
+    if (!readActorMemory(base + static_cast<size_t>(a.playerSkinOff), sizeof(ref), &ref)) return true;
+    ref = mc::stripTag(ref);
+    if (!isSaneAddr(ref)) return true;
+    uintptr_t impl = 0;
+    if (!readActorMemory(ref, sizeof(impl), &impl)) return true;
+    impl = mc::stripTag(impl);
+    if (!isSaneAddr(impl)) return true;
+    uint8_t flag = 0;
+    if (!readActorMemory(impl + static_cast<size_t>(a.packets.serializedSkinPersonaOff), sizeof(flag), &flag))
+        return true;
+    return flag != 0;
+}
+
+bool cacheStillCurrent(AndroidGameRuntime const& rt, uint64_t expectedGen, uint64_t expectedSession) noexcept {
+    if (cacheGeneration.load(std::memory_order_acquire) != expectedGen) return false;
+    auto const currentSession = rt.worldSessionId();
+    return expectedSession == 0 || currentSession == expectedSession;
+}
 
 void rememberReplayPlayerName(PlayerUuid const& uuid, std::string_view name) {
     if (core::protocol::isZeroPlayerUuid(uuid) || !core::protocol::isValidPlayerNametag(name)) return;
@@ -216,14 +367,15 @@ bool preparePlayerList(
     NameCache::Batch& names
 ) {
     auto const& a = anchors.packets;
-    // The trust pass validates the entire vector, stride, action and variant tags before we retain anything.
-    using Status = core::protocol::PacketTransformStatus;
-    if (setPlayerListSkinsTrustedInPlaceStatus(packet, a, true) == Status::Invalid) return false;
+    // Validate the vector, stride, action and variant tags before touching any entry or trusting skins.
+    if (!validatePlayerListLayoutInPlace(packet, a)) return false;
     auto const stride = a.playerListEntryStride;
     if (a.playerListAddUuidOff > stride - static_cast<int32_t>(sizeof(PlayerUuid))
         || a.playerListRemoveUuidOff > stride - static_cast<int32_t>(sizeof(PlayerUuid))
         || a.playerListAddSkinRefOff > stride - static_cast<int32_t>(sizeof(AndroidGameRuntime::RawSharedPtr))
         || !a.hasPlayerSkinPacketLayout()) return false;
+    using Status = core::protocol::PacketTransformStatus;
+    if (setPlayerListSkinsTrustedInPlaceStatus(packet, a, true) == Status::Invalid) return false;
     ScopedMcSharedPtr scratch(AndroidGameRuntime::RawSharedPtr{});
     auto usableScratchSkin = [&] {
         auto const payload = rt.writeNativePacket(scratch.sp.ptr);
@@ -242,10 +394,6 @@ bool preparePlayerList(
             continue;
         }
         auto const uuid = readField<PlayerUuid>(entry, a.playerListAddUuidOff);
-        if (a.playerListAddNameOff >= 0 && a.playerListAddNameOff <= stride - static_cast<int32_t>(sizeof(McLibcxxString))) {
-            auto const name = viewMcLibcxxString(entry + a.playerListAddNameOff);
-            if (core::protocol::isValidPlayerNametag(name)) nameCache.stageEmplace(names, uuid, name);
-        }
         if (!scratch.sp.ptr) scratch.sp = rt.createNativePacket(core::protocol::PacketIds::PlayerSkin);
         auto* skin = static_cast<uint8_t*>(scratch.sp.ptr);
         if (!isSanePtr(skin)) return false;
@@ -269,14 +417,35 @@ bool preparePlayerList(
             } else {
                 if (setPlayerSkinTrustedInPlaceStatus(skin, a, true) == Status::Invalid) return false;
                 usable = usableScratchSkin();
+                if (!usable) {
+                    // Default 0x0 skin is unusable: skip without mutating entry or destroying original ref.
+                    continue;
+                }
                 exchange();
                 releaseMcSharedPtr(scratch.sp);
-                if (!usable) continue;
             }
         }
         if (!retainReplaySkin(batch, entry, a.playerListAddUuidOff, a.playerListAddSkinRefOff, anchors)) return false;
+        // Stage name only after skin validation & retention succeed.
+        if (a.playerListAddNameOff >= 0 && a.playerListAddNameOff <= stride - static_cast<int32_t>(sizeof(McLibcxxString))) {
+            auto const name = viewMcLibcxxString(entry + a.playerListAddNameOff);
+            if (core::protocol::isValidPlayerNametag(name)) nameCache.stageEmplace(names, uuid, name);
+        }
     }
     return true;
+}
+
+bool isLocalReplayPlayer(void* player, void* ci, AndroidGameAnchors const& a) {
+    if (!isSanePtr(player)) return false;
+    uintptr_t vt{};
+    if (!readProcessMemory(mc::stripTag(player), sizeof(vt), &vt)) return false;
+    vt = mc::stripTag(vt);
+    if (a.vtableLocalPlayer != 0 && vt == mc::stripTag(a.vtableLocalPlayer)) return true;
+    if (isSanePtr(ci) && isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
+        auto* local = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+        if (isSanePtr(local) && mc::stripTag(player) == mc::stripTag(local)) return true;
+    }
+    return false;
 }
 
 std::optional<PlayerUuid> replayPlayerUuid(void* player, AndroidGameAnchors const& a) {
@@ -284,79 +453,135 @@ std::optional<PlayerUuid> replayPlayerUuid(void* player, AndroidGameAnchors cons
     uintptr_t vt{};
     if (!readProcessMemory(mc::stripTag(player), sizeof(vt), &vt)) return {};
     vt = mc::stripTag(vt);
-    if (!vt || vt == mc::stripTag(a.vtableLocalPlayer)
+    if (!vt || (a.vtableLocalPlayer != 0 && vt == mc::stripTag(a.vtableLocalPlayer))
         || (vt != mc::stripTag(a.vtableRemotePlayer) && vt != mc::stripTag(a.vtablePlayer))) return {};
     return playerUuid(player, a);
 }
 
-void applyReplaySkin(void* player, ScopedMcSharedPtr const& skin, AndroidGameAnchors const& a) {
+void applyReplaySkin(
+    AndroidGameRuntime const& rt, void* player, ScopedMcSharedPtr const& skin, AndroidGameAnchors const& a
+) {
     if (!skin.sp.ptr || !isCodePtrInImage(a.playerUpdateSkinVa, a)) return;
     using Update = void (*)(void*, AndroidGameRuntime::RawSharedPtr const&, int);
-    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, 0);
+    reinterpret_cast<Update>(mc::stripTag(a.playerUpdateSkinVa))(player, skin.sp, readReplayClientSubId(rt, player));
 }
 
 struct LiveReplayPlayer {
-    void* player{};
+    void*      player{};
     PlayerUuid uuid{};
+    uint64_t   runtimeId{};
 };
 
 LiveReplayPlayer findLiveReplayRemotePlayer(
-    AndroidGameRuntime& rt, void* level, uint64_t runtimeId, AndroidGameAnchors const& a
+    AndroidGameRuntime& rt, void* level, void* ci, uint64_t runtimeId, AndroidGameAnchors const& a
 ) {
     if (!runtimeId || !isSanePtr(level) || !rt.isOnGameThread()) return {};
     auto get = resolveInstanceVtableFn(level, a.levelGetRuntimeEntitySlot, a.levelGetRuntimeEntityVa, a);
     if (!get) return {};
     auto player = reinterpret_cast<void* (*)(void*, uint64_t, bool)>(get)(level, runtimeId, false);
-    if (auto uuid = replayPlayerUuid(player, a)) return {player, *uuid};
+    auto uuid   = replayPlayerUuid(player, a);
+    if (!uuid || isLocalReplayPlayer(player, ci, a)) return {};
+    return {player, *uuid, runtimeId};
+}
+
+// Re-fetch live remote player by UUID from the client actor list so no raw Actor* is held across re-entrant calls.
+// levelForEachPlayerVa is only a raw vtable/VA anchor with no AndroidGameRuntime wrapper.
+LiveReplayPlayer findLiveReplayRemotePlayerByUuid(
+    AndroidGameRuntime& rt, void* level, void* ci, PlayerUuid const& targetUuid, void* deleteFn,
+    AndroidGameAnchors const& a
+) {
+    if (core::protocol::isZeroPlayerUuid(targetUuid) || !isSanePtr(level) || !deleteFn || !rt.isOnGameThread()
+        || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return {};
+    auto actors = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
+    if (!actors.begin && !actors.end && !actors.cap) return {};
+    auto const begin = mc::stripTag(actors.begin);
+    auto const end   = mc::stripTag(actors.end);
+    auto const cap   = mc::stripTag(actors.cap);
+    if (!isSanePtr(actors.begin) || !isSanePtr(actors.end) || !isSanePtr(actors.cap) || end < begin
+        || end > cap || (end - begin) % sizeof(void*) != 0)
+        return {};
+    std::unique_ptr<void, DeleteVoidFn> storage(actors.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
+    for (size_t i = 0; i < (end - begin) / sizeof(void*); ++i) {
+        auto*      player = actors.begin[i];
+        auto const uuid   = replayPlayerUuid(player, a);
+        if (!uuid || *uuid != targetUuid || isLocalReplayPlayer(player, ci, a)) continue;
+        auto const id = probeEnttActorComponent<uint64_t>(mc::stripTag(player), kRuntimeIdComponentId);
+        return {player, *uuid, (id && *id && *id != UINT64_MAX) ? *id : 0};
+    }
     return {};
 }
 
-void finishPlayerSpawn(AndroidGameRuntime& rt, void* level, core::protocol::AddPlayerHeader& spawn) {
+template <class LevelFn, class CiFn>
+void finishPlayerSpawn(
+    AndroidGameRuntime& rt, LevelFn const& liveLevel, CiFn const& liveCi,
+    core::protocol::AddPlayerHeader& spawn, uint64_t expectedGen, uint64_t expectedSession
+) {
+    if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
     spawn.name = resolveReplayPlayerName(spawn.uuid, spawn.name);
     rememberReplayPlayerName(spawn.uuid, spawn.name);
     auto const& a = rt.anchors();
-    auto const [player, uuid] = findLiveReplayRemotePlayer(rt, level, spawn.runtimeId, a);
-    if (!player || uuid != spawn.uuid) return;
-    if (auto const* skin = skinCache.find(spawn.uuid)) applyReplaySkin(player, *skin, a);
-    game::world::restoreReplayNametag(rt, player, spawn);
-}
-
-void finishPlayerBatch(
-    AndroidGameRuntime& rt, void* level, void* deleteFn, AndroidGameAnchors const& a,
-    SkinCache::Batch& batch, NameCache::Batch& names
-) {
-    // Use the client actor list once for the whole packet. A runtime ID can be reused after a seek.
-    if ((!batch.stagedAdds().empty() || !names.stagedAdds().empty()) && isSanePtr(level) && deleteFn
-        && isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) {
-        auto actors = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
-        std::unique_ptr<void, DeleteVoidFn> storage(actors.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
-        auto const begin = mc::stripTag(actors.begin), end = mc::stripTag(actors.end);
-        if (isSanePtr(actors.begin) && isSanePtr(actors.end) && isSanePtr(actors.cap) && begin <= end
-            && end <= mc::stripTag(actors.cap) && (end - begin) % sizeof(void*) == 0) {
-            for (size_t i = 0; i < (end - begin) / sizeof(void*); ++i) {
-                auto player = actors.begin[i];
-                auto uuid = replayPlayerUuid(player, a);
-                if (!uuid) continue;
-                if (auto const* skin = batch.findAdded(*uuid)) applyReplaySkin(player, *skin, a);
-                if (auto const* name = names.findAdded(*uuid)) {
-                    auto const id = probeEnttActorComponent<uint64_t>(mc::stripTag(player), kRuntimeIdComponentId);
-                    if (!id || !*id || *id == UINT64_MAX) continue;
-                    core::protocol::AddPlayerHeader repair{};
-                    repair.runtimeId = *id;
-                    repair.uuid = *uuid;
-                    repair.name = *name;
-                    game::world::restoreReplayNametag(rt, player, repair);
-                }
-            }
+    {
+        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), liveCi(), spawn.runtimeId, a);
+        if (!live.player || live.uuid != spawn.uuid) return;
+        bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
+        auto const* skin         = skinCache.find(spawn.uuid);
+        bool const isLivePersona = (skin != nullptr && !isLocalPlayer) ? isLivePersonaPlayer(rt, live.player) : false;
+        if (core::replay::shouldApplyReplaySkin(skin != nullptr, isLocalPlayer, isLivePersona)) {
+            applyReplaySkin(rt, live.player, *skin, a);
         }
     }
+    if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
+    // Re-fetch before restoring nametag (never hold raw Actor* across native calls).
+    {
+        auto const live = findLiveReplayRemotePlayer(rt, liveLevel(), liveCi(), spawn.runtimeId, a);
+        if (!live.player || live.uuid != spawn.uuid) return;
+        game::world::restoreReplayNametag(rt, live.player, spawn);
+    }
+}
+
+template <class LevelFn, class CiFn>
+void finishPlayerBatch(
+    AndroidGameRuntime& rt, LevelFn const& liveLevel, CiFn const& liveCi, void* deleteFn,
+    AndroidGameAnchors const& a, SkinCache::Batch& batch, NameCache::Batch& names,
+    uint64_t expectedGen, uint64_t expectedSession
+) {
+    if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
+    auto const skinKeys = batch.stagedAddKeys();
+    auto const nameKeys = names.stagedAddKeys();
+    // Commit skins -> commit names -> batch repair nametags (all) -> batch apply skins (all).
     skinCache.commitBatch(std::move(batch));
     nameCache.commitBatch(std::move(names));
+
+    for (auto const& uuid : nameKeys) {
+        if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
+        auto const* name = nameCache.find(uuid);
+        if (!name || name->empty()) continue;
+        core::protocol::AddPlayerHeader repair{};
+        repair.name = *name;
+        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), liveCi(), uuid, deleteFn, a);
+        if (!live.player || !live.runtimeId) continue;
+        repair.runtimeId = live.runtimeId;
+        repair.uuid      = live.uuid;
+        game::world::restoreReplayNametag(rt, live.player, repair);
+    }
+
+    for (auto const& uuid : skinKeys) {
+        if (!cacheStillCurrent(rt, expectedGen, expectedSession)) return;
+        auto const* skin = skinCache.find(uuid);
+        if (!skin) continue;
+        auto const live = findLiveReplayRemotePlayerByUuid(rt, liveLevel(), liveCi(), uuid, deleteFn, a);
+        if (!live.player) continue;
+        bool const isLocalPlayer = isLocalReplayPlayer(live.player, liveCi(), a);
+        bool const isLivePersona = !isLocalPlayer ? isLivePersonaPlayer(rt, live.player) : false;
+        if (!core::replay::shouldApplyReplaySkin(true, isLocalPlayer, isLivePersona)) continue;
+        applyReplaySkin(rt, live.player, *skin, a);
+    }
 }
 } // namespace
 
 namespace detail {
 void clearCachedReplaySkins() noexcept {
+    cacheGeneration.fetch_add(1u, std::memory_order_acq_rel);
     skinCache.clear();
     nameCache.clear();
 }
@@ -380,7 +605,7 @@ void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
     mPacketRecordCallback = std::move(cb);
 }
 
-void AndroidGameRuntime::publishPacket(
+bool AndroidGameRuntime::publishPacket(
     uint16_t              id,
     game::PacketDirection direction,
     std::string_view      payload,
@@ -391,16 +616,29 @@ void AndroidGameRuntime::publishPacket(
         std::lock_guard lock(mPacketRecordCallbackMutex);
         cb = mPacketRecordCallback;
     }
-    if (!cb || !mRecordingPacketsActive.load(std::memory_order_acquire)) return;
-    auto const guard = game::currentGuard(game::activeContext());
+    if (!cb || !mRecordingPacketsActive.load(std::memory_order_acquire)) return false;
+    std::string normalized;
+    if (direction == game::PacketDirection::Inbound
+        && (id == core::protocol::PacketIds::UpdateBlock || id == core::protocol::PacketIds::UpdateBlockSynced
+            || id == core::protocol::PacketIds::UpdateSubChunkBlocks)) {
+        if (normalizeBlockPayload(
+                id, payload, mClientLevel.load(std::memory_order_acquire), mDetourAnchors, normalized
+            )) {
+            payload = normalized;
+        }
+    }
+    auto const guard    = game::currentGuard(game::activeContext());
+    bool       accepted = false;
     cb({
-        .guard             = guard,
-        .connectionId      = ensureConnectionId(),
-        .packetId          = id,
-        .direction         = direction,
-        .payload           = payload,
-        .serializationMode = getPacketSerializationMode(packet, mDetourAnchors),
+        .guard                 = guard,
+        .connectionId          = ensureConnectionId(),
+        .packetId              = id,
+        .direction             = direction,
+        .payload               = payload,
+        .serializationMode     = getPacketSerializationMode(packet, mDetourAnchors),
+        .replayRequestAccepted = direction == game::PacketDirection::Outbound && isOnGameThread() ? &accepted : nullptr,
     });
+    return accepted;
 }
 
 void AndroidGameRuntime::setRecordingPacketsActive(bool active) {
@@ -491,6 +729,74 @@ bool isLiveItemRegistry(void* ptr, void* ctrl) noexcept {
 void releaseRegistryWeak(void* ctrl, uintptr_t releaseVa) noexcept {
     if (isSanePtr(ctrl)) reinterpret_cast<void (*)(void*)>(mc::stripTag(releaseVa))(ctrl);
 }
+
+bool hasLiveRegistryScope(AndroidGameAnchors const& a) noexcept {
+    if (!isCodePtrInImage(a.itemRegistryGetVa, a) || !isCodePtrInImage(a.weakPtrReleaseWeakVa, a)) return false;
+    auto const weak = reinterpret_cast<McWeakPtrSret (*)()>(mc::stripTag(a.itemRegistryGetVa))();
+    bool const live = isLiveItemRegistry(weak.ptr, weak.ctrl);
+    releaseRegistryWeak(weak.ctrl, a.weakPtrReleaseWeakVa);
+    return live;
+}
+
+// The native target ID starts the serialized abilities section after variable-length item and metadata fields.
+// Require a complete AddPlayer suffix so an ID repeated in metadata cannot supply arbitrary flags.
+std::optional<int32_t> addPlayerAbilityGameType(std::string_view payload, int64_t targetId) {
+    using core::protocol::readVarUInt;
+    std::string_view const target{reinterpret_cast<char const*>(&targetId), sizeof(targetId)};
+    constexpr size_t layerBytes = 2 + 2 * sizeof(uint32_t) + 3 * sizeof(float);
+    auto prefix = payload;
+    while (!prefix.empty()) {
+        auto const pos = prefix.rfind(target);
+        if (pos == std::string_view::npos) break;
+        prefix = prefix.substr(0, pos + target.size() - 1); // Repeated zero bytes can overlap the target.
+        auto tail = payload.substr(pos + target.size());
+        if (tail.size() < 3) continue;
+        tail.remove_prefix(2); // Player and command permissions
+        auto const count = readVarUInt(tail).value_or(0);
+        if (!count || count > 6 || count > tail.size() / layerBytes) continue;
+        uint32_t active = 0;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t mask, values;
+            std::memcpy(&mask, tail.data() + 2, sizeof(mask));
+            std::memcpy(&values, tail.data() + 6, sizeof(values));
+            active |= mask & values;
+            tail.remove_prefix(layerBytes);
+        }
+        auto links = readVarUInt(tail);
+        if (!links || *links > tail.size() / 9) continue;
+        while (*links && readVarUInt(tail) && readVarUInt(tail) && tail.size() >= 7) {
+            tail.remove_prefix(7); // Type, immediate, rider initiated, angular velocity
+            --*links;
+        }
+        if (*links || tail.empty() || tail.front() != 0) continue; // No PassengerOfBlockArguments
+        tail.remove_prefix(1);
+        auto const deviceLength = readVarUInt(tail);
+        if (!deviceLength || tail.size() < 4 || *deviceLength != tail.size() - 4) continue;
+        // Float speed settings alone do not imply Adventure. Windows requires an enabled boolean.
+        constexpr uint32_t speedFlags = (1u << 13) | (1u << 14) | (1u << 19);
+        if (!(active & ~speedFlags)) return std::nullopt;
+        return core::protocol::inferGameTypeFromAbilityFlags(active, active);
+    }
+    return std::nullopt;
+}
+
+bool matchesReplayLaunch(std::mutex& dimensionMutex, std::string const& observedLevelId) {
+    auto& progress = *game::activeContext().progress;
+    std::scoped_lock lock(dimensionMutex, progress.mutex);
+    auto const& launch = progress.launch;
+    return (launch.progress == game::NativeProgress::Pending || launch.progress == game::NativeProgress::Ready)
+        && core::replay::isReplayWorldId(observedLevelId) && observedLevelId == launch.levelId;
+}
+
+std::optional<int32_t> chunkDimension(uint16_t packetId, std::string_view bytes) {
+    if (packetId == core::protocol::PacketIds::FullChunkData) {
+        if (auto header = core::protocol::parseLevelChunkHeader(bytes)) return header->dimension;
+    } else {
+        core::protocol::DecodedSubChunkPacket decoded;
+        if (core::protocol::parseSubChunkPacket(bytes, decoded)) return decoded.dimension;
+    }
+    return std::nullopt;
+}
 } // namespace
 
 void AndroidGameRuntime::captureItemRegistryOnGameThread() noexcept {
@@ -523,33 +829,29 @@ void AndroidGameRuntime::releaseCapturedItemRegistry() noexcept {
     releaseRegistryWeak(old.ctrl, mDetourAnchors.weakPtrReleaseWeakVa);
 }
 
-class AndroidGameRuntime::ScopedCapturedItemRegistry {
-public:
-    explicit ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
-        if (runtime.isOnGameThread() && runtime.mInGameUpdate.load(std::memory_order_acquire)) return;
-        std::lock_guard lock(runtime.mItemRegistryMutex);
-        auto const&     weak = runtime.mCapturedItemRegistry;
-        if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
-        auto const& a = runtime.mDetourAnchors;
-        using Ctor    = void (*)(void*, RawWeakPtr const*);
-        reinterpret_cast<Ctor>(mc::stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
-        mDtor = reinterpret_cast<void (*)(void*)>(mc::stripTag(a.scopedItemRegistryDtorVa));
+AndroidGameRuntime::ScopedCapturedItemRegistry::ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
+    auto const& a = runtime.mDetourAnchors;
+    if (hasLiveRegistryScope(a)) return;
+    std::lock_guard lock(runtime.mItemRegistryMutex);
+    auto const&     weak = runtime.mCapturedItemRegistry;
+    if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
+    if (!isCodePtrInImage(a.scopedItemRegistryCtorVa, a) || !isCodePtrInImage(a.scopedItemRegistryDtorVa, a)) {
+        return;
     }
-    ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&)            = delete;
-    ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
-    ~ScopedCapturedItemRegistry() noexcept {
-        if (mDtor) mDtor(mScopeBuf);
-    }
+    using Ctor = void (*)(void*, RawWeakPtr const*);
+    reinterpret_cast<Ctor>(mc::stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
+    mDtor = reinterpret_cast<void (*)(void*)>(mc::stripTag(a.scopedItemRegistryDtorVa));
+}
 
-private:
-    alignas(8) uint8_t mScopeBuf[0x18]{};
-    void (*mDtor)(void*){nullptr};
-};
+AndroidGameRuntime::ScopedCapturedItemRegistry::~ScopedCapturedItemRegistry() noexcept {
+    if (mDtor) mDtor(mScopeBuf);
+}
 
 bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) const noexcept {
     ScopedCapturedItemRegistry registry(*this);
     auto const&                a = mDetourAnchors;
     if (mStopping.load(std::memory_order_acquire) || !isSaneAddr(a.vtableReadOnlyBinaryStream)) return false;
+    if (getPacketId(pkt, a) == core::protocol::PacketIds::ItemRegistryPacket && !hasLiveRegistryScope(a)) return false;
     auto const readFnVa = resolveInstanceVtableFn(pkt, a.packetReadSlot, 0, a);
     if (!readFnVa) return false;
     McReadOnlyBinaryStream robs{};
@@ -643,6 +945,8 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     robs.mReadPointer   = 0;
     robs.mHasOverflowed = false;
 
+    ScopedCapturedItemRegistry registry(*this);
+    if (packetId == core::protocol::PacketIds::ItemRegistryPacket && !hasLiveRegistryScope(a)) return false;
     RawResult const res = reinterpret_cast<PacketReadFn>(mc::stripTag(readFnVa))(pkt, &robs);
     bool const readOk   = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
     if (packetId == core::protocol::PacketIds::FullChunkData
@@ -684,7 +988,9 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         return false;
     }
 
-    auto* const packetBase = reinterpret_cast<uint8_t*>(pkt);
+    auto* const    packetBase    = reinterpret_cast<uint8_t*>(pkt);
+    auto const     startCacheGen = cacheGeneration.load(std::memory_order_acquire);
+    auto const     startSession  = mWorldSessionId.load(std::memory_order_acquire);
     SkinCache::Batch skins;
     NameCache::Batch names;
     uint64_t metadataRuntimeId{};
@@ -706,6 +1012,10 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         int32_t gt;
         std::memcpy(&gt, field, sizeof(gt));
         if (!core::protocol::isExplicitPlayerGameType(gt)) {
+            if (a.packets.addPlayerTargetUniqueIdOff >= 0) {
+                auto const targetId = readField<int64_t>(packetBase, a.packets.addPlayerTargetUniqueIdOff);
+                gt = addPlayerAbilityGameType(payload, targetId).value_or(gt);
+            }
             gt = core::protocol::resolvePlayerGameType(gt, replayDefaultGameType());
             std::memcpy(field, &gt, sizeof(gt));
         }
@@ -717,6 +1027,21 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         if (setPlayerSkinTrustedInPlaceStatus(packetBase, a.packets, true) == core::protocol::PacketTransformStatus::Invalid
             || !retainReplaySkin(skins, packetBase, a.packets.playerSkinUuidOff, a.packets.playerSkinRefOff, a))
             return false;
+    } else if (packetId == core::protocol::PacketIds::PlayerEquipment) {
+        // Pre-dispatch hotbar observation on the already-decoded packet (reuses TLS EquipmentObservation).
+        auto const& p = a.packets;
+        if (p.mobEquipmentRuntimeIdOff >= 0 && p.mobEquipmentSelectedSlotOff >= 0
+            && p.mobEquipmentContainerIdOff >= 0) {
+            auto const runtimeId    = readField<std::uint64_t>(packetBase, p.mobEquipmentRuntimeIdOff);
+            auto const selectedSlot = readField<std::int32_t>(packetBase, p.mobEquipmentSelectedSlotOff);
+            auto const containerId  = readField<std::uint8_t>(packetBase, p.mobEquipmentContainerIdOff);
+            if (core::replay::shouldObserveReplayHotbarSlot(packetId, containerId, selectedSlot)) {
+                core::replay::PacketStreamer::observeEntityHotbarSlot(
+                    runtimeId,
+                    static_cast<std::uint8_t>(selectedSlot)
+                );
+            }
+        }
     }
 
     {
@@ -728,29 +1053,111 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             &pktGuard.sp
         );
     }
-    if (spawn) finishPlayerSpawn(*this, mClientLevel.load(std::memory_order_acquire), *spawn);
-    else if (!skins.empty() || !names.empty()) {
-        finishPlayerBatch(*this, mClientLevel.load(std::memory_order_acquire), mcDeleteFn(), a, skins, names);
+    auto liveLevel = [this] { return mClientLevel.load(std::memory_order_acquire); };
+    auto liveCi    = [this] { return mClientInstance.load(std::memory_order_acquire); };
+    if (spawn) {
+        if (cacheStillCurrent(*this, startCacheGen, startSession)) {
+            finishPlayerSpawn(*this, liveLevel, liveCi, *spawn, startCacheGen, startSession);
+        }
+    } else if (!skins.empty() || !names.empty()) {
+        if (cacheStillCurrent(*this, startCacheGen, startSession)) {
+            finishPlayerBatch(*this, liveLevel, liveCi, mcDeleteFn(), a, skins, names, startCacheGen, startSession);
+        }
     } else if (metadataRuntimeId) {
-        auto* level = mClientLevel.load(std::memory_order_acquire);
-        auto const [player, uuid] = findLiveReplayRemotePlayer(*this, level, metadataRuntimeId, a);
-        if (player) {
+        if (!cacheStillCurrent(*this, startCacheGen, startSession)) return true;
+        auto const initial = findLiveReplayRemotePlayer(*this, liveLevel(), liveCi(), metadataRuntimeId, a);
+        if (initial.player) {
+            auto const targetUuid = initial.uuid;
             // SetActorData queues into AssignSynchedActorDataComponent, which stays stale while replay is paused.
             if (isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
-                bool const duplicate = core::protocol::isGameVersionAtLeast(a.majorLine, 60);
-                if (auto const flags = core::protocol::parseActorFlags(payload, duplicate)) {
-                    reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa))(
-                        static_cast<std::byte*>(player) + sizeof(void*),
-                        static_cast<int>(core::protocol::kActorFlagUsingItem),
-                        (*flags & core::protocol::kActorFlagUsingItemMask) != 0
-                    );
+                auto const duplicate = [&]() noexcept -> std::optional<bool> {
+                    // 0 = unknown, 1 = false, 2 = true. Game wire format is fixed per process.
+                    static std::atomic<std::uint8_t> cached{0};
+                    auto const                       state = cached.load(std::memory_order_acquire);
+                    if (state != 0) return state == 2;
+                    try {
+                        bool const dup = game::world::internal::duplicateDataItemType(*this);
+                        cached.store(dup ? 2u : 1u, std::memory_order_release);
+                        return dup;
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                }();
+                if (auto const flags = duplicate ? core::protocol::parseActorFlagsBoth(payload, *duplicate)
+                                                 : std::nullopt) {
+                    auto const setStatusFlag =
+                        reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa));
+                    auto* const entity = static_cast<std::byte*>(initial.player) + sizeof(void*);
+                    if (flags->low) {
+                        auto const low = *flags->low;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagOnFire),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagOnFire)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagUsingItem),
+                            (low & core::protocol::kActorFlagUsingItemMask) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSneaking),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSneaking)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSprinting),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSprinting)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSwimming),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagSwimming)) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagGliding),
+                            (low & (std::uint64_t{1} << core::protocol::kActorFlagGliding)) != 0
+                        );
+                    }
+                    if (flags->high) {
+                        auto const high = *flags->high;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagBlocking),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagBlocking - 64))) != 0
+                        );
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagTransitionBlocking),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagTransitionBlocking - 64))) != 0
+                        );
+                        bool const sleeping =
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagSleeping - 64))) != 0;
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagSleeping),
+                            sleeping
+                        );
+                        mc::syncPlayerSleepingState(*this, initial.player, sleeping);
+                        setStatusFlag(
+                            entity,
+                            static_cast<int>(core::protocol::kActorFlagCrawling),
+                            (high & (std::uint64_t{1} << (core::protocol::kActorFlagCrawling - 64))) != 0
+                        );
+                    }
                 }
             }
+            if (!cacheStillCurrent(*this, startCacheGen, startSession)) return true;
+            // Re-fetch before restoring nametag (never hold raw Actor* across native calls).
+            auto const refreshed = findLiveReplayRemotePlayer(*this, liveLevel(), liveCi(), metadataRuntimeId, a);
+            if (!refreshed.player || refreshed.uuid != targetUuid) return true;
             core::protocol::AddPlayerHeader repair{};
             repair.runtimeId = metadataRuntimeId;
-            repair.uuid = uuid;
-            repair.name = lookupReplayPlayerName(uuid);
-            game::world::restoreReplayNametag(*this, player, repair);
+            repair.uuid      = refreshed.uuid;
+            repair.name      = lookupReplayPlayerName(refreshed.uuid);
+            game::world::restoreReplayNametag(*this, refreshed.player, repair);
         }
     }
     return true;
@@ -767,11 +1174,15 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);
 
-        if (mReplayIsolationActive.load(std::memory_order_acquire) && isSanePtr(packet)) {
+        bool const isolating   = mReplayIsolationActive.load(std::memory_order_acquire);
+        bool const replayWorld = isolating && isSanePtr(packet)
+                              && matchesReplayLaunch(mDimensionMutex, mObservedLevelId);
+        if (replayWorld) {
             int const rawPacketId = getPacketId(packet, mDetourAnchors);
             if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
                 if (packetId == core::protocol::PacketIds::SubChunkRequestPacket) {
+                    core::protocol::ReplayOutboundContext context;
                     uint64_t const n         = mSubChunkRequestCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
                     bool           oversized = false;
                     std::string    payload   = serializePacket(
@@ -782,9 +1193,7 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                     );
                     if (oversized) {
                         warnOversizedPacket(packetId);
-                        return;
-                    }
-                    if (!payload.empty()) {
+                    } else if (!payload.empty()) {
                         if (!mLoggedFirstSubChunkReqBytes.exchange(true, std::memory_order_acq_rel)) {
                             static constexpr char kHex[]     = "0123456789abcdef";
                             std::size_t const     previewLen = std::min<std::size_t>(payload.size(), 20u);
@@ -805,7 +1214,9 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                                 hexPreview
                             );
                         }
-                        publishPacket(packetId, game::PacketDirection::Outbound, payload, packet);
+                        if (publishPacket(packetId, game::PacketDirection::Outbound, payload, packet)) {
+                            context.delivery = core::protocol::ReplayRequestDelivery::ServedByReplay;
+                        }
                     }
                     if (n <= 5u || (n % 25u) == 0u) {
                         log::info(
@@ -814,7 +1225,16 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                             n
                         );
                     }
-                    return;
+                    auto& ctx = game::activeContext();
+                    context.replayActive           = isolating;
+                    context.worldJoined            = mReplayWorldJoined.load(std::memory_order_acquire);
+                    context.matchesReplayWorld     = replayWorld;
+                    context.waitingForDimensionAck = mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
+                    {
+                        std::lock_guard lock(ctx.mutex);
+                        context.dimensionTransitionPending = ctx.simulation.dimensionTransitionPending;
+                    }
+                    if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId, context)) return;
                 }
                 if (packetId == core::protocol::PacketIds::CommandRequest) {
                     bool        oversized = false;
@@ -870,9 +1290,6 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                             }
                         }
                     }
-                }
-                if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId)) {
-                    return;
                 }
             }
         }
@@ -977,6 +1394,7 @@ void AndroidGameRuntime::clearCapturedNetworkState() {
         mCapturedServerNetId.fill(0);
     }
     clearBlockPickState();
+    mc::clearPlayerSleepingStateCache();
 }
 
 AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId) {
@@ -1083,24 +1501,238 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
 
             // StartGame can arrive before recording or replay isolation is enabled.
             if (observeIdentity && packetId == core::protocol::PacketIds::StartGame) {
-                auto const*     bytes     = static_cast<uint8_t const*>(pkt);
-                auto const      levelId   = viewMcLibcxxString(bytes + a.packets.startGameLevelIdOff);
-                auto const      worldName = viewMcLibcxxString(bytes + a.packets.startGameLevelNameOff);
+                auto const* bytes              = static_cast<uint8_t const*>(pkt);
+                auto const  levelId            = viewMcLibcxxString(bytes + a.packets.startGameLevelIdOff);
+                auto const  worldName          = viewMcLibcxxString(bytes + a.packets.startGameLevelNameOff);
+                auto        truncatedLevelId   = core::utils::truncateUtf8Bytes(levelId, 256);
+                auto        truncatedWorldName = core::utils::truncateUtf8Bytes(worldName, 256);
                 std::lock_guard lock(mDimensionMutex);
-                mObservedLevelId   = levelId.substr(0, 256);
-                mObservedWorldName = worldName.substr(0, 256);
+                mObservedLevelId   = std::move(truncatedLevelId);
+                mObservedWorldName = std::move(truncatedWorldName);
             }
 
-            if (isolating) {
+            // The pack handshake precedes StartGame, so there is no observed replay level ID yet.
+            bool const infoPacket = packetId == core::protocol::PacketIds::ResourcePacksInfo;
+            if (isolating && !mReplayWorldJoined.load(std::memory_order_acquire)
+                && (infoPacket || packetId == core::protocol::PacketIds::ResourcePackStack)) {
+                std::shared_ptr<ReplayPackSnapshot const> packs;
+                std::shared_ptr<ScopedMcSharedPtr> stack;
+                {
+                    std::lock_guard lock(mReplayLaunchMutex);
+                    if (mReplayLaunchActive && mReplayEnableServerResourcePacks && mReplayPacks
+                        && mReplayPacks->generation == mReplayLaunchGeneration) {
+                        packs = mReplayPacks;
+                        stack = std::move(mPendingReplayStack);
+                    }
+                }
+                if (packs && self->origHandleFn && isSanePtr(self->origHandler)) {
+                    ScopedMcSharedPtr info{RawSharedPtr{}};
+                    if (infoPacket) {
+                        // Decode both before advertising any packs. A new info invalidates any previous stack.
+                        stack.reset();
+                        auto decode = [&](uint16_t id, std::string_view bytes, ScopedMcSharedPtr& out) {
+                            out.sp = createNativePacket(id);
+                            return isSanePtr(out.sp.ptr) && readNativePacket(out.sp.ptr, bytes);
+                        };
+                        std::string_view failure;
+                        try {
+                            stack = std::make_shared<ScopedMcSharedPtr>(RawSharedPtr{});
+                            if (!isPacketCodecReady()) failure = "packet codec unavailable";
+                            else if (!decode(packetId, packs->info, info)) failure = "ResourcePacksInfo decode failed";
+                            else if (!decode(core::protocol::PacketIds::ResourcePackStack, packs->stack, *stack))
+                                failure = "ResourcePackStack decode failed";
+                        } catch (...) {
+                            failure = "resource pack pair decode threw";
+                        }
+                        if (!failure.empty()) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: {}; forwarding original pack handshake (generation {})",
+                                failure,
+                                packs->generation
+                            );
+                            stack.reset();
+                        }
+                    }
+                    if (stack) {
+                        bool current;
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            current = mReplayPacks == packs && mReplayIsolationActive.load(std::memory_order_acquire)
+                                && !mReplayWorldJoined.load(std::memory_order_acquire);
+                            if (current && infoPacket) mPendingReplayStack = stack;
+                        }
+                        if (current) {
+                            auto& replacement = infoPacket ? info.sp : stack->sp;
+                            ScopedAtomicPtr injectingGuard(mInjectingPacket, replacement.ptr);
+                            self->origHandleFn(self->origHandler, netId, callback, &replacement);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (isolating && matchesReplayLaunch(mDimensionMutex, mObservedLevelId)) {
+                bool const customRuntime = packetId == core::protocol::PacketIds::CustomRuntimePacket;
+                bool const worldJoined   = mReplayWorldJoined.load(std::memory_order_acquire);
+                if (!worldJoined) {
+                    if (packetId == core::protocol::PacketIds::StartGame) {
+                        // Nested packets must not take the late-isolation path during native setup.
+                        uint64_t generation;
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            generation = mReplayLaunchGeneration;
+                            mStartGameDispatchBlocked = true;
+                        }
+                        if (!self->origHandleFn || !isSanePtr(self->origHandler)) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: cannot forward StartGame: invalid original handler"
+                            );
+                            return;
+                        }
+                        self->origHandleFn(self->origHandler, netId, callback, pktSp);
+                        {
+                            std::lock_guard lock(mReplayLaunchMutex);
+                            if (generation != mReplayLaunchGeneration) return;
+                            mStartGameDispatchBlocked = false;
+                        }
+                        beginRecordedCustomBlocks();
+                        applyRecordedCustomBlocks(nullptr);
+                        return;
+                    }
+                    if (!hasPendingCustomBlocks() && hasRecordedStartGame()) {
+                        beginRecordedCustomBlocks();
+                    }
+                    if (hasPendingCustomBlocks()) {
+                        applyRecordedCustomBlocks(nullptr);
+                    }
+                }
+                if (customRuntime && worldJoined && (!read.valid || read.bytes.empty()) && !read.oversized) {
+                    read.bytes =
+                        serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &read.oversized);
+                    if (!read.oversized && !read.bytes.empty()) {
+                        read.valid = true;
+                    }
+                }
+                bool nonSpectator = false;
+                if (packetId == core::protocol::PacketIds::MovePlayer
+                    || packetId == core::protocol::PacketIds::CorrectPlayerMovePredictionPacket) {
+                    auto& ctx = game::activeContext();
+                    auto const session = game::client::sessionState(ctx);
+                    std::lock_guard lock(ctx.mutex);
+                    nonSpectator = playback::core::replay::isNonSpectatorInteractiveSession(session, ctx.simulation);
+                }
                 core::protocol::ReplayPacketIsolationContext context;
-                context.replayActive                = isolating;
-                context.worldJoined                 = mReplayWorldJoined.load(std::memory_order_acquire);
-                context.dimensionTransitionPending  = mDimensionTransitionScreen.load(std::memory_order_acquire);
-                context.injected                    = isInjected;
-                context.filterMovementPackets       = true;
-                context.dropLocalServerWorldPackets = true;
-                if (core::protocol::decideReplayPacketIsolation(context, packetId)
-                    == core::protocol::ReplayPacketIsolation::Drop) {
+                context.replayActive                  = isolating;
+                context.worldJoined                   = worldJoined;
+                context.dimensionTransitionPending    = mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
+                context.injected                      = isInjected;
+                context.customRuntimeRegistration     = customRuntime && !read.oversized
+                                                     && playback::packet::isLeviLaminaRegisterPacket(read.bytes);
+                context.recordedItemRegistryAvailable = hasRecordedItemRegistry();
+                context.filterMovementPackets         = !nonSpectator;
+                context.dropLocalServerWorldPackets   = true;
+                if (packetId == core::protocol::PacketIds::FullChunkData
+                    || packetId == core::protocol::PacketIds::SubChunkPacket) {
+                    auto& ctx = game::activeContext();
+                    auto const liveSession = worldSessionId();
+                    core::protocol::ReplayTransitionChunkTarget target;
+                    {
+                        std::scoped_lock lock(ctx.mutex, ctx.progress->mutex);
+                        target = core::protocol::replayTransitionChunkTarget(
+                            ctx.progress->dimension,
+                            liveSession,
+                            ctx.simulation.dimensionTransitionPending,
+                            context.dimensionTransitionPending
+                        );
+                    }
+                    // Decode outside the state locks and only while a matching transition needs terrain.
+                    if (target.dimension && !read.valid && !read.oversized && !read.decodedWithoutCapture) {
+                        read.bytes =
+                            serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &read.oversized);
+                        read.valid = !read.bytes.empty() && !read.oversized;
+                    }
+                    context.transitionChunkAllowed = target.dimension && read.valid && !read.oversized
+                        && target.allows(chunkDimension(packetId, read.bytes)) && worldSessionId() == liveSession;
+                }
+                if (packetId == core::protocol::PacketIds::ContainerClose) {
+                    if (a.packets.hasContainerClosePacketLayout()) {
+                        context.containerCloseIsAck =
+                            readField<uint8_t>(pkt, a.packets.containerCloseServerInitiatedOff) == 0;
+                    } else if (read.valid && !read.oversized) {
+                        auto const close = core::protocol::parseContainerCloseHeader(read.bytes);
+                        context.containerCloseIsAck = close && !close->serverInitiatedClose;
+                    } else {
+                        static std::atomic<uint64_t> unverifiedCloses{0};
+                        auto const n = unverifiedCloses.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (n <= 8u || (n % 100u) == 0u) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: dropping ContainerClose(47) #{}: cannot verify ACK (no layout, {})",
+                                n,
+                                read.oversized ? "oversized payload" : "missing payload"
+                            );
+                        }
+                    }
+                }
+                auto const decision = core::protocol::decideReplayPacketIsolation(context, packetId);
+                if (decision == core::protocol::ReplayPacketIsolation::ReplaceWithRecorded) {
+                    auto warnOnce = [&](std::string_view reason) {
+                        if (!mLoggedItemRegistrySubWarning.exchange(true, std::memory_order_acq_rel)) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: forwarding original ItemRegistryPacket ({})",
+                                reason
+                            );
+                        }
+                    };
+                    if (auto pending = claimPendingItemRegistry()) {
+                        ScopedCapturedItemRegistry registry(*this);
+                        ScopedMcSharedPtr replacement{RawSharedPtr{}};
+                        std::string validateError;
+                        auto const decode = [&]() -> std::string_view {
+                            if (!hasLiveRegistryScope(a)) return "ItemRegistry scope inactive";
+                            if (!isPacketCodecReady() || !self->origHandleFn || !isSanePtr(self->origHandler))
+                                return "packet construction or handler unavailable";
+                            if (!core::protocol::validateItemRegistryPacket(pending->bytes, &validateError)) {
+                                if (validateError.empty()) return "invalid recorded ItemRegistryPacket";
+                                return validateError;
+                            }
+                            replacement.sp = createNativePacket(core::protocol::PacketIds::ItemRegistryPacket);
+                            if (!isSanePtr(replacement.sp.ptr)) return "createNativePacket failed";
+                            if (!readNativePacket(replacement.sp.ptr, pending->bytes)) return "ItemRegistryPacket::read failed";
+                            if (a.itemRegistryPacketItemsOff > 0) {
+                                auto const begin = readField<uintptr_t>(replacement.sp.ptr, a.itemRegistryPacketItemsOff);
+                                auto const end = readField<uintptr_t>(
+                                    replacement.sp.ptr, a.itemRegistryPacketItemsOff + sizeof(void*)
+                                );
+                                if (!isSaneAddr(begin) || end <= begin) return "decoded items vector empty or invalid";
+                            }
+                            return {};
+                        };
+                        std::string_view error;
+                        try {
+                            error = decode();
+                        } catch (...) {
+                            error = "recorded ItemRegistryPacket decode threw";
+                        }
+                        if (error.empty()) {
+                            log::info(
+                                game::activeContext(),
+                                "AndroidGameRuntime: replaced ItemRegistryPacket with recorded payload ({}B)",
+                                pending->bytes.size()
+                            );
+                            ScopedAtomicPtr injectingGuard(mInjectingPacket, replacement.sp.ptr);
+                            self->origHandleFn(self->origHandler, netId, callback, &replacement.sp);
+                            return;
+                        }
+                        restorePendingItemRegistry(std::move(*pending));
+                        warnOnce(error);
+                    } else {
+                        warnOnce("pending recorded payload already consumed");
+                    }
+                } else if (decision == core::protocol::ReplayPacketIsolation::Drop) {
                     if (packetId == core::protocol::PacketIds::FullChunkData) {
                         uint64_t const n = mDroppedLocalFullChunkCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
                         if (n <= 3u) {

@@ -2,7 +2,7 @@
 
 #include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PlayerNametagCodec.h"
-#include "playback/core/replay/ReplayScreenEffectPolicy.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/game/PlatformHost.h"
 #include "playback/game/caps/ActorAccessCap.h"
 #include "playback/game/caps/CameraPresentationCap.h"
@@ -146,7 +146,6 @@ struct Context {
     PacketCaptureMode                                    mode{};
     std::map<uint64_t, std::function<void(TaskOutcome)>> tasks;
     std::shared_ptr<NativeSession>                       progress{std::make_shared<NativeSession>()};
-    std::optional<std::chrono::steady_clock::time_point> returnToStartScreenDeadline;
     std::optional<uint64_t>                              claimedGrant, consumedGrant;
     std::atomic<void*>                                   level{}, networkHandler{};
     std::atomic<void*>                                   clientInstance{};

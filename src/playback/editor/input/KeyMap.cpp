@@ -79,6 +79,13 @@ constexpr KeyBinding kBindings[] = {
     {EditorKeybind::ToggleViewportMaximized, "playback.editor.maximizeViewport",  ImGuiKey_F,            true,  true,  false},
     {EditorKeybind::ToggleEditorUi,          "playback.editor.toggleUI",          ImGuiKey_F1,           false, false, false},
     {EditorKeybind::ToggleFollowPerspective, "playback.editor.togglePerspective", ImGuiKey_F5,           false, false, false},
+    {EditorKeybind::RollLeft,                "playback.editor.rollLeft",          ImGuiKey_Q,            false, false, false},
+    {EditorKeybind::RollRight,               "playback.editor.rollRight",         ImGuiKey_E,            false, false, false},
+    {EditorKeybind::ResetCameraRoll,         "playback.editor.resetCameraRoll",   ImGuiKey_R,            false, false, false},
+    {EditorKeybind::RotateCameraLeft,        "playback.editor.rotateCameraLeft",  ImGuiKey_Keypad4,      false, false, false},
+    {EditorKeybind::RotateCameraRight,       "playback.editor.rotateCameraRight", ImGuiKey_Keypad6,      false, false, false},
+    {EditorKeybind::RotateCameraUp,          "playback.editor.rotateCameraUp",    ImGuiKey_Keypad8,      false, false, false},
+    {EditorKeybind::RotateCameraDown,        "playback.editor.rotateCameraDown",  ImGuiKey_Keypad2,      false, false, false},
 };
 
 [[nodiscard]] bool modifiersMatch(KeyBinding const& binding, bool ctrl, bool shift, bool alt) {
@@ -123,6 +130,14 @@ constexpr KeyBinding kBindings[] = {
         return "Num-";
     case ImGuiKey_Keypad0:
         return "Num0";
+    case ImGuiKey_Keypad2:
+        return "Num2";
+    case ImGuiKey_Keypad4:
+        return "Num4";
+    case ImGuiKey_Keypad6:
+        return "Num6";
+    case ImGuiKey_Keypad8:
+        return "Num8";
     case ImGuiKey_LeftBracket:
         return "[";
     case ImGuiKey_Backslash:

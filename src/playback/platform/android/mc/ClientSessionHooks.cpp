@@ -1,8 +1,10 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/replay/ObserverReadbackPolicy.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/android/mc/AddressNorm.h"
@@ -30,6 +32,14 @@
 #include <utility>
 
 namespace playback::platform::android {
+
+void refreshHudOverlayScreenSuppression(
+    bool             inWorld,
+    std::string_view topScreen,
+    bool             screenOpen,
+    int32_t          scheduledPopCount,
+    uint64_t         sessionId
+);
 
 using namespace detail;
 
@@ -67,6 +77,123 @@ struct ObserverPulse {
     }
 };
 ObserverPulse observerPulse;
+
+struct ActiveSceneStackSample {
+    void*       stack{nullptr};
+    std::string topScreenName;
+};
+
+[[nodiscard]] uintptr_t resolveSceneStackVtableFn(
+    AndroidGameAnchors const& a,
+    int                       slot,
+    uintptr_t                 fallback
+) noexcept {
+    if (slot >= 0 && slot < a.sceneStackSlotCount && isSaneAddr(a.vtableSceneStack)) {
+        auto const* vt = reinterpret_cast<void const*>(mc::stripTag(a.vtableSceneStack));
+        auto const  fn = readField<uintptr_t>(vt, slot * 8);
+        if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
+    }
+    return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
+}
+
+[[nodiscard]] int32_t readStackScheduledPopCount(AndroidGameAnchors const& a, void* stack) noexcept {
+    if (!isSanePtr(stack)) {
+        return -1;
+    }
+    uintptr_t const fn =
+        resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
+    if (!fn) {
+        return -1;
+    }
+    return static_cast<int32_t>(reinterpret_cast<uint32_t (*)(void*)>(fn)(stack));
+}
+
+[[nodiscard]] std::optional<bool> querySceneStack(
+    AndroidGameAnchors const& a,
+    void*                     stack,
+    uint32_t                  sceneTypeMask
+) noexcept {
+    if (!stack || !isCodePtrInImage(a.sceneStackIsOnSceneStackVa, a)) return std::nullopt;
+    using IsOnSceneStackFn = bool (*)(void*, uint32_t);
+    return reinterpret_cast<IsOnSceneStackFn>(mc::stripTag(a.sceneStackIsOnSceneStackVa))(stack, sceneTypeMask);
+}
+
+[[nodiscard]] ActiveSceneStackSample readActiveSceneStack(
+    void*                     ci,
+    AndroidGameAnchors const& a,
+    int32_t                   ciOff,
+    int32_t                   mgMainOff,
+    void*                     deleteFn,
+    bool                      inGame
+) {
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.sceneStackGetTopScreenNameVa, a) || !isSaneAddr(a.vtableSceneStack)) {
+        return {};
+    }
+    if (ciOff < 0 && mgMainOff < 0) {
+        return {};
+    }
+
+    uintptr_t const expectedVt = mc::stripTag(a.vtableSceneStack);
+    auto const      getTopName =
+        reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa));
+
+    auto const tryReadStack = [&](void* ss, std::string& outName) -> bool {
+        if (!isSanePtr(ss)) return false;
+        uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
+        if (mc::stripTag(ssVt) != expectedVt) return false;
+        McLibcxxString raw    = getTopName(ss);
+        bool const     isLong = (raw.words[0] & 1ULL) != 0ULL;
+        size_t const   rawLen = isLong ? static_cast<size_t>(raw.words[1]) : 0u;
+        uintptr_t const rawPtr = isLong ? static_cast<uintptr_t>(raw.words[2]) : 0u;
+        outName               = decodeAndFreeMcString(raw, deleteFn);
+        if (isLong && !inGame) {
+            static std::atomic<int64_t> lastLogMs{0};
+            auto const nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+            int64_t prev = lastLogMs.load(std::memory_order_relaxed);
+            if ((prev == 0 || (nowMs - prev) >= 2000)
+                && lastLogMs.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed)) {
+                playback::log::warn(
+                    game::activeContext(),
+                    "SceneStack: freed long topScreen string while !inGame len={} ptr=0x{:x} deleteFn=0x{:x} name='{}'",
+                    rawLen,
+                    rawPtr,
+                    reinterpret_cast<uintptr_t>(deleteFn),
+                    outName
+                );
+            }
+        }
+        return true;
+    };
+
+    void*       clientSs   = (ciOff >= 0) ? readField<void*>(ci, ciOff) : nullptr;
+    std::string clientName;
+    bool const  clientValid = tryReadStack(clientSs, clientName);
+    if (clientValid && !clientName.empty()) {
+        return {clientSs, std::move(clientName)};
+    }
+
+    // After world exit the client stack can be empty while the main stack hosts Start or OreUI.
+    void*       mainSs = nullptr;
+    std::string mainName;
+    bool        mainValid = false;
+    if (mgMainOff >= 0) {
+        void* const mg = getMinecraftGamePtr(ci, a);
+        if (isSanePtr(mg)) {
+            mainSs    = readField<void*>(mg, mgMainOff);
+            mainValid = tryReadStack(mainSs, mainName);
+        }
+    }
+
+    if (mainValid && !mainName.empty()) {
+        return {mainSs, std::move(mainName)};
+    }
+    if (!clientValid && !mainValid) {
+        return {};
+    }
+    return {mainValid ? mainSs : clientSs, {}};
+}
 } // namespace
 
 void resetObserverPulse() noexcept {
@@ -79,7 +206,7 @@ void bindObserverPulse(void* server, std::shared_ptr<std::atomic_bool> const& ca
     observerPulse.guard  = game::currentGuard(game::activeContext());
     observerPulse.level  = server;
     observerPulse.cancel = cancel;
-    observerPulse.ticks.allowAtLeast(2);
+    observerPulse.ticks.allowAtLeast(core::replay::kReplayObserverPulseTicks);
 }
 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
@@ -137,11 +264,14 @@ bool AndroidGameRuntime::isOnGameThread() const noexcept {
 }
 
 bool AndroidGameRuntime::hasScreenPreviewHooks() const noexcept {
-    return !mStopping.load() && mUpdateHooked.load() && mCiSceneStackOff >= 0 && mDetourAnchors.hasScreenPreviewHooks();
+    return !mStopping.load() && mUpdateHooked.load() && (mCiSceneStackOff >= 0 || mgMainSceneStackOff() >= 0)
+        && mDetourAnchors.hasScreenPreviewHooks();
 }
 
 bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
-    if (expected.empty() || !hasScreenPreviewHooks()) return false;
+    if (expected.empty() || mStopping.load() || !mUpdateHooked.load()
+        || (mCiSceneStackOff < 0 && mgMainSceneStackOff() < 0) || !mDetourAnchors.hasSceneStackHooks())
+        return false;
     if (!isOnGameThread()) {
         enqueueGameThreadCallback([this, name = std::string(expected)] { (void)popTopScreenIfExpected(name); });
         return true;
@@ -151,21 +281,13 @@ bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     auto const name = currentTopScreen();
     if (name != expected) return false;
 
-    auto const& a       = mDetourAnchors;
-    auto const  resolve = [&](int slot, uintptr_t fallback) {
-        if (slot >= 0 && slot < a.sceneStackSlotCount) {
-            auto const* vt = reinterpret_cast<void const*>(mc::stripTag(a.vtableSceneStack));
-            auto const  fn = readField<uintptr_t>(vt, slot * 8);
-            if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
-        }
-        return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
-    };
-    auto const count = resolve(a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
-    auto const pop   = resolve(a.sceneStackSchedulePopSlot, a.sceneStackSchedulePopVa);
+    auto const& a     = mDetourAnchors;
+    auto const  count = resolveSceneStackVtableFn(a, a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
+    auto const  pop   = resolveSceneStackVtableFn(a, a.sceneStackSchedulePopSlot, a.sceneStackSchedulePopVa);
     if (!count || !pop || reinterpret_cast<uint32_t (*)(void*)>(count)(stack) != 0) return false;
 
     // schedulePop borrows the vector; long strings point into the live, nul-terminated name.
-    McLibcxxString entry;
+    McLibcxxString entry{};
     if (name.size() <= 22) {
         entry.words[0] = name.size() << 1;
         std::memcpy(reinterpret_cast<char*>(entry.words) + 1, name.data(), name.size());
@@ -387,31 +509,40 @@ void AndroidGameRuntime::refreshGameGuiScale(void* ci) noexcept {
 }
 
 void* AndroidGameRuntime::pollTopScreenName(void* ci) {
-    AndroidGameAnchors const& a = mDetourAnchors;
-    if (!isSanePtr(ci) || mCiSceneStackOff < 0 || !isCodePtrInImage(a.sceneStackGetTopScreenNameVa, a)
-        || !isSaneAddr(a.vtableSceneStack)) {
+    auto sample = readActiveSceneStack(
+        ci,
+        mDetourAnchors,
+        mCiSceneStackOff,
+        mgMainSceneStackOff(),
+        mMcDeleteFn.load(std::memory_order_acquire),
+        isInWorld()
+    );
+    if (!sample.stack) {
+        mTopScreenFlags.fetch_and(static_cast<uint8_t>(~kTopScreenFlagStartMenuOnStack), std::memory_order_release);
         return nullptr;
     }
 
-    void* ss = readField<void*>(ci, mCiSceneStackOff);
-    if (!isSanePtr(ss)) {
-        return nullptr;
+    std::string&  name      = sample.topScreenName;
+    uint8_t const prevFlags = mTopScreenFlags.load(std::memory_order_acquire);
+    uint8_t       flags     = 0;
+    // Publish only the result with the screen flags; worker threads must never touch the stack.
+    if (isOnGameThread() && !isStopping() && mDetourAnchors.hasSceneStackHooks()
+        && querySceneStack(mDetourAnchors, sample.stack, kStartMenuScene).value_or(false)) {
+        flags |= kTopScreenFlagStartMenuOnStack;
     }
-    uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
-    if (mc::stripTag(ssVt) != mc::stripTag(a.vtableSceneStack)) {
-        return nullptr;
-    }
-
-    McLibcxxString raw =
-        reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa))(ss);
-    std::string name = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
-
-    uint8_t flags = 0;
     if (!name.empty()) {
         flags |= kTopScreenFlagNonEmpty;
         if (name == "pause_screen") flags |= kTopScreenFlagPause;
-        if (name != "hud_screen") flags |= kTopScreenFlagNonHud;
+        if (name != "hud_screen" && name != "start_screen") flags |= kTopScreenFlagNonHud;
         if (core::replay::isReplayPoppableScreen(name)) flags |= kTopScreenFlagReplayPoppable;
+    } else {
+        bool holdNonHud = (prevFlags & kTopScreenFlagNonHud) != 0;
+        if (!holdNonHud && isOnGameThread()) {
+            holdNonHud = readStackScheduledPopCount(mDetourAnchors, sample.stack) > 0;
+        }
+        if (holdNonHud) {
+            flags |= kTopScreenFlagNonHud;
+        }
     }
 
     std::lock_guard lock(mScreenMutex);
@@ -421,7 +552,34 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
     if (mTopScreenFlags.load(std::memory_order_relaxed) != flags) {
         mTopScreenFlags.store(flags, std::memory_order_release);
     }
-    return ss;
+    return sample.stack;
+}
+
+std::optional<bool> AndroidGameRuntime::isOnSceneStack(uint32_t sceneTypeMask) const noexcept {
+    if (!isOnGameThread() || isStopping() || !mDetourAnchors.hasSceneStackHooks()) return std::nullopt;
+    auto const sample = readActiveSceneStack(
+        mClientInstance.load(std::memory_order_acquire),
+        mDetourAnchors,
+        mCiSceneStackOff,
+        mgMainSceneStackOff(),
+        mcDeleteFn(),
+        isInWorld()
+    );
+    return querySceneStack(mDetourAnchors, sample.stack, sceneTypeMask);
+}
+
+int32_t detail::readScheduledPopCount(AndroidGameRuntime const& rt, void* ci) {
+    if (!rt.isOnGameThread() || rt.isStopping() || !isSanePtr(ci)) {
+        return -1;
+    }
+    auto const& a = rt.anchors();
+    if (!a.hasSceneStackHooks()) return -1;
+    auto const  sample =
+        readActiveSceneStack(ci, a, cachedCiSceneStackOff(), mgMainSceneStackOff(), rt.mcDeleteFn(), rt.isInWorld());
+    if (!sample.stack) {
+        return -1;
+    }
+    return readStackScheduledPopCount(a, sample.stack);
 }
 
 // Client and server ticks
@@ -440,6 +598,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     if (!isSanePtr(ci) || ci != mClientInstance.load(std::memory_order_acquire)) {
         mResourcePackRepoReady.store(false, std::memory_order_release);
+        mTopScreenFlags.fetch_and(static_cast<uint8_t>(~kTopScreenFlagStartMenuOnStack), std::memory_order_release);
     }
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);
@@ -539,7 +698,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         std::lock_guard lock(mTickDedupMutex);
         if (mStopping.load(std::memory_order_acquire)) return ret;
         if (active && (!wasActive || worldSessionId() == 0)) {
-            setLevelDefaultGameType(0);
+            setLevelDefaultGameType(-1);
+            mLocalGameType.store(-1, std::memory_order_release);
             (void)ensureConnectionId();
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
@@ -553,7 +713,12 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         game::publishLevel(mClientLevel.load(), mClientNetworkHandler.load(), worldSessionId());
     }
     bool const endSession = exitedWorldOrServer || leaveFinishedEdge;
-    if ((prevInWorld && !inGame) || endSession) clearDimensionRuntime(endSession);
+    if ((prevInWorld && !inGame) || endSession) {
+        resetWorldEnvFrameCaches();
+        clearDimensionRuntime(endSession);
+    }
+    // Restoration and readback must use this update's dimension, including transition frames.
+    updateLocalDimensionSnapshot(ci);
     if (presentationHooks.restorePending) game::retryPendingPresentation(game::activeContext());
     if (endSession) {
         mConnectionId.store(0, std::memory_order_release);
@@ -599,10 +764,22 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
             }
         }
     }
-    int const rawPlayerGameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
-        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : -1;
-    auto const gameType = core::protocol::resolvePlayerGameType(rawPlayerGameType, levelDefaultGameType());
-    mLocalGameType.store(gameType, std::memory_order_release);
+    auto const dimId     = readLocalDimensionId();
+    auto const runtimeId = isSanePtr(lp) ? observerRuntimeId(lp) : 0;
+    core::replay::ObserverOwnerIdentity const current{worldSessionId(), dimId, runtimeId, mc::stripTag(lp)};
+    auto const baseline = isSanePtr(lp) ? observerBaselineGameType(current) : std::nullopt;
+    int rawPlayerGameType = -1;
+    if (!baseline.has_value() && isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)) {
+        rawPlayerGameType = reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp);
+    }
+    auto const resolved = core::replay::resolveLogicalObserverGameType({
+        .leaseActive           = baseline.has_value(),
+        .identityMatches       = baseline.has_value(),
+        .leaseBaselineGameType = baseline,
+        .rawNativeGameType     = rawPlayerGameType,
+        .worldDefaultGameType  = inGame && current.sessionId ? levelDefaultGameType() : -1,
+    });
+    mLocalGameType.store(resolved.logicalGameType, std::memory_order_release);
     if (inGame && isSanePtr(lp)) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
         void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
@@ -653,10 +830,40 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
 
     // Menu transitions must reach overlay input routing on the next in-world update.
-    if (inGame || mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
-        pollTopScreenName(ci);
+    // Also poll every frame while leaving a world or sitting on a non-start screen outside world.
+    bool shouldPollScreen = inGame || mReplayIsolationActive.load(std::memory_order_acquire)
+                         || !mIsLeaveGameDone.load(std::memory_order_acquire) || (tick % 15u) == 1u;
+    if (!shouldPollScreen) {
+        std::lock_guard lock(mScreenMutex);
+        shouldPollScreen = !mTopScreen.empty() && mTopScreen != "start_screen" && mTopScreen != "toast_screen";
     }
-    updateLocalDimensionSnapshot(ci);
+    if (shouldPollScreen) {
+        std::string prevTopScreen;
+        uint8_t     prevTopFlags = 0;
+        {
+            std::lock_guard lock(mScreenMutex);
+            prevTopScreen = mTopScreen;
+            prevTopFlags  = mTopScreenFlags.load(std::memory_order_relaxed);
+        }
+        if (void* const stack = pollTopScreenName(ci)) {
+            std::string curTopScreen;
+            uint8_t     curTopFlags = 0;
+            {
+                std::lock_guard lock(mScreenMutex);
+                curTopScreen = mTopScreen;
+                curTopFlags  = mTopScreenFlags.load(std::memory_order_relaxed);
+            }
+            if (curTopScreen != prevTopScreen || curTopFlags != prevTopFlags) {
+                int32_t const popCount = readStackScheduledPopCount(anchors, stack);
+                bool const    screenOpen = popCount > 0 || (curTopFlags & kTopScreenFlagNonHud) != 0;
+                refreshHudOverlayScreenSuppression(inGame, curTopScreen, screenOpen, popCount, worldSessionId());
+            }
+        }
+    }
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
+        recoverEcoModeAfterInterruptedExport();
+        flushPendingNativePauseMenu(ci);
+    }
     processPendingCameraRay();
     processPendingBlockPick();
 
@@ -723,16 +930,84 @@ bool AndroidGameRuntime::emitClientTick(bool authorized) {
 
 void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
     DetourDepthGuard depthGuard(mActiveDetours);
+    auto const orig = reinterpret_cast<ServerLevelSubTickFn>(loadOrigPtr(mOrigServerLevelSubTick));
+    if (mStopping.load() || !mReplayIsolationActive.load() || !isSanePtr(serverLevel)) {
+        if (orig) orig(serverLevel);
+        return;
+    }
 
+    auto& progress = *game::activeContext().progress;
+    auto const session = worldSessionId();
+    auto const matchesLaunch = [&] {
+        return session && session == worldSessionId() && !mStopping.load() && mReplayIsolationActive.load()
+            && (progress.launch.progress == game::NativeProgress::Pending
+                || progress.launch.progress == game::NativeProgress::Ready)
+            && core::replay::isReplayWorldId(mObservedLevelId) && mObservedLevelId == progress.launch.levelId
+            && (!mServerLevel || mServerLevel == serverLevel)
+            && (!mPendingDimensionTeleport || mPendingDimensionTeleport->serverLevel == serverLevel);
+    };
     std::optional<PendingDimensionTeleport> pending;
-    {
-        std::lock_guard lock(mDimensionMutex);
-        if (!mStopping.load()) {
-            if (mServerLevel != serverLevel) resetObserverPulse();
+    auto const bindLevel = [&] {
+        auto const& a = mDetourAnchors;
+        if (a.levelGetLevelIdSlot >= 0 || a.levelGetLevelIdVa || a.levelIdOff >= 0) {
+            // The verified getter copies the inline libc++ string into x8 sret storage.
+            // Borrow the field on the server thread only after validating the live getter.
+            if (a.levelIdOff < 0 || a.levelGetLevelIdSlot < 0 || a.levelGetLevelIdSlot >= a.levelSlotCount
+                || !isCodePtrInImage(a.levelGetLevelIdVa, a)
+                || resolveInstanceVtableFn(serverLevel, a.levelGetLevelIdSlot, 0, a) != mc::stripTag(a.levelGetLevelIdVa))
+                return false;
+            auto const id = viewMcLibcxxString(static_cast<uint8_t const*>(serverLevel) + a.levelIdOff);
+            std::scoped_lock lock(mDimensionMutex, progress.mutex);
+            if (!matchesLaunch() || id.empty() || id != progress.launch.levelId) return false;
+            if (!mServerLevel) {
+                resetObserverPulse();
+                mServerLevel = serverLevel;
+                mServerLevelAtomic.store(serverLevel, std::memory_order_release);
+            }
+            pending.swap(mPendingDimensionTeleport);
+            return true;
+        }
+        // Only profiles without level identity anchors may bind by player identity.
+        std::array<uint64_t, 2> uuid{};
+        uint64_t runtimeId{};
+        {
+            std::scoped_lock lock(mDimensionMutex, progress.mutex);
+            if (!matchesLaunch()) return false;
+            if (mServerLevel == serverLevel) {
+                pending.swap(mPendingDimensionTeleport);
+                return true;
+            }
+            if (mLocalIdentityWorldSessionId != session || !mLocalPlayerAvailable) return false;
+            uuid = mLocalPlayerUuid;
+            runtimeId = mLocalPlayerRuntimeId;
+        }
+        // StartGame identifies the client world. Bind its server only when both player lookups agree.
+        if ((!uuid[0] && !uuid[1]) || !runtimeId) return false;
+        using ByUuid = void* (*)(void*, uint64_t const*);
+        using ByRuntimeId = void* (*)(void*, uint64_t, bool);
+        auto const byUuid = reinterpret_cast<ByUuid>(
+            resolveInstanceVtableFn(serverLevel, a.serverLevelGetPlayerByUuidSlot, 0, a)
+        );
+        auto const byRuntimeId = reinterpret_cast<ByRuntimeId>(
+            resolveInstanceVtableFn(serverLevel, a.levelGetRuntimeEntitySlot, 0, a)
+        );
+        if (!byUuid || !byRuntimeId) return false;
+        void* const player = byUuid(serverLevel, uuid.data());
+        if (!isSanePtr(player) || byRuntimeId(serverLevel, runtimeId, false) != player) return false;
+        {
+            std::scoped_lock lock(mDimensionMutex, progress.mutex);
+            if (!matchesLaunch() || mLocalIdentityWorldSessionId != session || mLocalPlayerUuid != uuid
+                || mLocalPlayerRuntimeId != runtimeId || !mLocalPlayerAvailable) return false;
+            resetObserverPulse();
             mServerLevel = serverLevel;
             mServerLevelAtomic.store(serverLevel, std::memory_order_release);
             pending.swap(mPendingDimensionTeleport);
         }
+        return true;
+    };
+    if (!bindLevel()) {
+        if (orig) orig(serverLevel);
+        return;
     }
     if (pending) {
         using Status          = game::Teleport::Outcome;
@@ -742,11 +1017,11 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
         auto        status    = success ? Status::Succeeded : Status::Failed;
         if (!sameLevel || mStopping.load() || request.cancellation.isCancelled()) status = Status::Cancelled;
         if (request.relocateWithinDimension && request.cancellation.state) {
-            std::lock_guard lock(mDimensionMutex);
-            if (observerPulse.cancel == request.cancellation.state) {
+            std::scoped_lock lock(mDimensionMutex, progress.mutex);
+            if (matchesLaunch() && mServerLevel == serverLevel && observerPulse.cancel == request.cancellation.state) {
                 if (status == Status::Succeeded && observerPulse.current(serverLevel) && !mStopping.load()
                     && mReplayIsolationActive.load() && mSuppressServerSubTick.load())
-                    observerPulse.ticks.allowAtLeast(2);
+                    observerPulse.ticks.allowAtLeast(core::replay::kReplayObserverPulseTicks);
                 else resetObserverPulse();
             }
         }
@@ -754,13 +1029,14 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
     }
 
     {
-        std::lock_guard lock(mDimensionMutex);
-        bool const suppress = !mStopping.load() && mReplayIsolationActive.load() && mSuppressServerSubTick.load();
-        if (!suppress || !observerPulse.current(serverLevel)) resetObserverPulse();
-        if (suppress && !observerPulse.ticks.tryConsume()) return;
+        std::scoped_lock lock(mDimensionMutex, progress.mutex);
+        if (matchesLaunch() && mServerLevel == serverLevel) {
+            bool const suppress = mReplayWorldJoined.load() && mSuppressServerSubTick.load();
+            if (!suppress || !observerPulse.current(serverLevel)) resetObserverPulse();
+            if (suppress && !observerPulse.ticks.tryConsume()) return;
+        }
     }
 
-    auto orig = reinterpret_cast<ServerLevelSubTickFn>(loadOrigPtr(mOrigServerLevelSubTick));
     if (orig) {
         orig(serverLevel);
     }
@@ -909,7 +1185,13 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     DetourDepthGuard depthGuard(mActiveDetours);
     auto             orig = reinterpret_cast<ScBind4Fn>(loadOrigPtr(mOrigScBind4));
 
-    AndroidGameAnchors const& a = mDetourAnchors;
+    AndroidGameAnchors const&         a = mDetourAnchors;
+    std::optional<ScopedHudEvalGuard> hudEvalGuard;
+    if (presentationHooks.drivenHudGameType.load(std::memory_order_acquire) >= 0 && isSanePtr(ctrl)
+        && (a.vtableHudScreenController == 0
+            || mc::stripTag(readField<uintptr_t>(ctrl, 0)) == mc::stripTag(a.vtableHudScreenController))) {
+        hudEvalGuard.emplace();
+    }
     if (!mStopping.load(std::memory_order_acquire) && a.vtablePauseScreenController != 0
         && mRecordControlsEnabled.load(std::memory_order_acquire) && isSanePtr(ctrl)
         && mc::stripTag(readField<uintptr_t>(ctrl, 0)) == mc::stripTag(a.vtablePauseScreenController)) {

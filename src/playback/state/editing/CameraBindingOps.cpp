@@ -28,6 +28,10 @@ std::string makeCameraId(model::EditorStateExt const& state) {
 std::string defaultCameraName(model::EditorStateExt const& state) {
     for (size_t next = state.cameras.size() + 1;; ++next) {
         auto name = "playback.refactorEditor.defaults.camera"_tr(next);
+        if (name == "playback.refactorEditor.defaults.camera" || name.empty()
+            || name == "playback.refactorEditor.defaults.camera"_tr(next + 1)) {
+            name = "Camera " + std::to_string(next);
+        }
         if (std::none_of(state.cameras.begin(), state.cameras.end(), [&name](auto const& camera) {
                 return camera.name == name;
             })) {

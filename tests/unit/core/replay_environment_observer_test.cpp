@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 
@@ -157,6 +157,24 @@ TEST(ServerSubTickAllowanceTest, ConcurrentConsumersShareOneBudget) {
     for (auto& worker : workers) worker.join();
     EXPECT_EQ(consumed.load(), 4096u);
     EXPECT_EQ(allowance.load(), 0u);
+}
+
+TEST(ServerSubTickAllowanceTest, ObserverTeleportGuaranteesMinimumPulseWithoutAccumulating) {
+    EXPECT_EQ(kReplayObserverPulseTicks, 2u);
+    ServerSubTickAllowance allowance;
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+
+    EXPECT_TRUE(allowance.tryConsume());
+    EXPECT_EQ(allowance.load(), 1u);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), kReplayObserverPulseTicks);
+
+    allowance.allowAtLeast(5);
+    allowance.allowObserverTeleport();
+    EXPECT_EQ(allowance.load(), 5u);
 }
 
 TEST(ObserverSyncTest, ServerColumnChangesOnlyForGuardColumnParkOrRetry) {

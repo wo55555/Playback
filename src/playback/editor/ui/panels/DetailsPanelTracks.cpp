@@ -1602,8 +1602,8 @@ bool DetailsPanel::drawTimeOfDayTrack(EditorFrameContext const& ctx) {
             EditorAction action{EditorActionType::AddTimeOfDayKeyframe};
             action.tick          = playheadTick;
             action.secondaryTick = defaultTime;
-            action.kind          = hasKeyAtPlayhead ? static_cast<int>(existingIt->second.interpolationType)
-                                                    : static_cast<int>(state::editing::model::CameraInterpolationType::Linear);
+            action.interpolation = hasKeyAtPlayhead ? existingIt->second.interpolationType
+                                                    : state::editing::model::CameraInterpolationType::Linear;
             ctx.submitAction(std::move(action));
             ctx.dispatch(state::editor::actions::FocusTimeOfDayKeyframe{playheadTick});
         }

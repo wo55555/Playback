@@ -1,7 +1,7 @@
 #include "playback/core/replay/WorldDriver.h"
 
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
@@ -48,6 +48,30 @@ std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std
         header.entityUniqueId = equip->entityUniqueId;
     } else if (packetId != protocol::PacketIds::ShowModalForm) return std::nullopt;
     return header;
+}
+
+bool sameCameraPose(std::optional<game::CameraPose> const& current, game::CameraPose const& target) noexcept {
+    return current.has_value() && current->valid == target.valid
+        && current->position.x == target.position.x && current->position.y == target.position.y
+        && current->position.z == target.position.z && current->yaw == target.yaw
+        && current->pitch == target.pitch && current->roll == target.roll && current->fov == target.fov;
+}
+
+// Matches SharedTypes::Legacy::ContainerType values that require a block entity at open position.
+bool containerTypeNeedsBlockEntity(int containerType) noexcept {
+    switch (containerType) {
+    case 0:  // Container
+    case 2:  // Furnace
+    case 4:  // BrewingStand
+    case 6:  // Dispenser
+    case 7:  // Dropper
+    case 8:  // Hopper
+    case 27: // BlastFurnace
+    case 28: // Smoker
+        return true;
+    default:
+        return false;
+    }
 }
 
 void notePreviewSkip(
@@ -239,12 +263,15 @@ game::Presentation WorldDriver::pausedPreviewPresentation(
     keyframe::CameraRenderState const& pose, float frozenPartial
 ) const {
     auto next = mPresentation;
-    if (!next.observer.followActive || next.camera.thirdPerson) {
+    if (!next.observer.followActive) {
         next.observer                           = {};
         next.visibility.hideSubject             = false;
         next.visibility.firstPersonHandsVisible = true;
+        next.camera                             = {game::CameraMode::Override, cameraPose(pose), false};
+    } else {
+        auto const mode = next.camera.thirdPerson ? game::CameraMode::FollowThirdPerson : game::CameraMode::Override;
+        next.camera     = {mode, cameraPose(pose), next.camera.thirdPerson};
     }
-    next.camera                          = {game::CameraMode::Override, cameraPose(pose), false};
     next.environment.partialTickOverride = frozenPartial;
     return next;
 }
@@ -252,11 +279,18 @@ game::Presentation WorldDriver::pausedPreviewPresentation(
 bool WorldDriver::setObserverPose(keyframe::CameraRenderState const& pose, bool force, bool* overrideCommitted) {
     if (overrideCommitted) *overrideCommitted = false;
     if (shouldInterruptCurrentTick()) return false;
+    auto const targetPose = cameraPose(pose);
+    auto const targetMode = mExportTimelineActive                                             ? game::CameraMode::ExportDriven
+                          : mPresentation.camera.thirdPerson && mPresentation.observer.followActive
+                              ? game::CameraMode::FollowThirdPerson
+                              : game::CameraMode::Override;
+    if (!force && mPresentation.camera.mode == targetMode && sameCameraPose(mPresentation.camera.pose, targetPose)) {
+        if (overrideCommitted) *overrideCommitted = true;
+        return syncObserver(false, false);
+    }
     auto next        = mPresentation;
-    next.camera.pose = cameraPose(pose);
-    next.camera.mode = mExportTimelineActive                                 ? game::CameraMode::ExportDriven
-                     : next.camera.thirdPerson && next.observer.followActive ? game::CameraMode::FollowThirdPerson
-                                                                             : game::CameraMode::Override;
+    next.camera.pose = targetPose;
+    next.camera.mode = targetMode;
     bool const committed = commit(std::move(next));
     if (overrideCommitted) *overrideCommitted = committed;
     return committed && syncObserver(force, false);
@@ -470,11 +504,15 @@ void WorldDriver::clearEntityVisibility() {
     next.visibility.hiddenRuntimeIds.clear();
     commit(std::move(next));
 }
-void WorldDriver::setScreenPreview(bool active) {
-    if (mPresentation.visibility.screenPreview == active) return;
-    auto next                     = mPresentation;
-    next.visibility.screenPreview = active;
-    commit(std::move(next));
+bool WorldDriver::setScreenPreview(ActiveScreenPreview const* preview) {
+    bool const  active   = preview != nullptr;
+    bool const  keepOpen = preview && isContainerScreenOpener(preview->packetId);
+    auto const& current  = mPresentation.visibility;
+    if (current.screenPreview == active && current.containerKeepOpen == keepOpen) return true;
+    auto next                         = mPresentation;
+    next.visibility.screenPreview     = active;
+    next.visibility.containerKeepOpen = keepOpen;
+    return commit(std::move(next));
 }
 
 
@@ -492,9 +530,12 @@ void WorldDriver::setFollowingRecorder(bool following, bool firstPerson) {
     publishCompatSnapshot();
     if (!changed) return;
     if (following) {
-        if (auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick)) openScreenPreview(*wanted);
+        mScreenPreviewState.resetTriedOpenTick();
+        auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
+        if (wanted && !mScreenPreviewState.closing())
+            openScreenPreview(*wanted, mHost.clientSession().sessionState(), true);
     } else {
-        if (mScreenPreviewState.active()) closeScreenPreview();
+        closeScreenPreview();
         mScreenPreviewState.resetTriedOpenTick();
     }
 }
@@ -504,13 +545,13 @@ void WorldDriver::syncPreviewAfterSeek() {
     enforceReplayWorldTime();
     if (!capabilities().supportsScreenPreview || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;
     auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
-    if (mScreenPreviewState.active() || !wanted) closeScreenPreview();
     mScreenPreviewState.resetTriedOpenTick();
-    if (wanted) openScreenPreview(*wanted);
+    if (closeScreenPreview() || !wanted || !mFollowingRecorder) return;
+    openScreenPreview(*wanted, mHost.clientSession().sessionState(), true);
 }
 
 void WorldDriver::resetScreenPreview() {
-    if (capabilities().supportsScreenPreview) setScreenPreview(false);
+    if (capabilities().supportsScreenPreview) setScreenPreview(nullptr);
     mScreenPreviewState.reset();
     mWaitingForScreenClose        = false;
     mFollowingRecorder            = false;
@@ -534,6 +575,10 @@ void WorldDriver::trackScreenPacket(uint16_t packetId, std::string_view payload)
         notePreviewSkip(mScreenPreviewState, mHost.system(), packetId, mCurrentTick, "skip:invalidHeader");
         return;
     }
+    if (packetId == protocol::PacketIds::ContainerOpen && header->containerType == -1) {
+        // The player inventory screen is not previewed and must not enter mRecordedScreens or close active ones.
+        return;
+    }
     auto const tracked = mScreenPreviewState.recordOpen(packetId, header->containerId, mCurrentTick, payload, seeking);
     if (tracked.shouldDispatchTradeRefresh) {
         auto const ticket = mStreamer.injectGamePacket(packetId, payload);
@@ -543,30 +588,44 @@ void WorldDriver::trackScreenPacket(uint16_t packetId, std::string_view payload)
         }
         return;
     }
-    if (tracked.shouldReplaceActive) closeScreenPreview();
-    if (tracked.shouldOpenNow && tracked.screen) openScreenPreview(*tracked.screen);
+    if (tracked.shouldReplaceActive) {
+        closeScreenPreview();
+        mScreenPreviewState.resetTriedOpenTick();
+    }
+    if (tracked.shouldOpenNow && tracked.screen && !mScreenPreviewState.closing()
+        && tracked.screen->openTick != mScreenPreviewState.triedOpenTick()) {
+        openScreenPreview(*tracked.screen, mHost.clientSession().sessionState(), false);
+    }
 }
 
-bool WorldDriver::canOpenScreenPreview() const {
-    return mFollowingRecorder && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
-        && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !shouldInterruptCurrentTick()
-        && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
-        && mHost.clientSession().sessionState().inWorld && !mHost.clientSession().sessionState().screenOpen;
+bool WorldDriver::canOpenScreenPreview(game::SessionState const& top) const {
+    if (!mFollowingRecorder || mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot || mExportInitializing
+        || mScreenPreviewState.closing() || mScreenPreviewState.active() || isSeekDrainPending())
+        return false;
+    // Ordinary packets can be pumped synchronously before the opener, even during continuous playback.
+    bool const ready = !shouldInterruptCurrentTick() && !chunkInjectionHoldsReplay() && mChunks.isSettled()
+                    && mPendingPersistentOps.empty() && !observerPending();
+    return ready && hasJoinedReplayWorld() && mStreamer.hasActiveStream() && capabilities().supportsScreenPreview
+        && top.inWorld && !top.screenOpen && top.scheduledPopCount <= 0 && !isReplayPoppableScreen(top.screenName);
 }
 
-void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
+void WorldDriver::openScreenPreview(RecordedScreen const& screen, game::SessionState const& top, bool reopen) {
+    auto const header = screenHeader(screen.packetId, screen.payload);
     auto const skip = [&](std::string_view action, bool markTried = false) {
         notePreviewSkip(mScreenPreviewState, mHost.system(), screen.packetId, screen.openTick, action, markTried);
     };
-    if (!canOpenScreenPreview()) {
+    if (!canOpenScreenPreview(top)) {
         if (!mFollowingRecorder) return skip("skip:notFollowing");
         if (mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot) return skip("skip:seeking");
         if (mExportInitializing) return skip("skip:exportInit");
+        if (isSeekDrainPending()) return skip("skip:drainPending", false);
+        bool const ready = !shouldInterruptCurrentTick() && !chunkInjectionHoldsReplay() && mChunks.isSettled()
+                        && mPendingPersistentOps.empty() && !observerPending();
+        if (!ready) return skip("skip:notSettled", false);
         if (mScreenPreviewState.active()) return skip("skip:alreadyOpen");
-        if (isWaitingForScreenClose() || mHost.clientSession().sessionState().screenOpen) return skip("skip:screenBusy");
+        if (mScreenPreviewState.closing() || top.screenOpen || top.scheduledPopCount > 0) return skip("skip:screenBusy");
         return skip("skip:notReady");
     }
-    auto const header = screenHeader(screen.packetId, screen.payload);
     if (!header) return skip("skip:invalidHeader", true);
     if (screen.packetId == protocol::PacketIds::ContainerOpen && header->containerType == -1)
         return skip("skip:inventory", true);
@@ -584,77 +643,133 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen) {
                 return actor.uniqueId == preview.entityRaw;
             }))
             return skip("skip:entityMissing");
-    } else if (screen.packetId == protocol::PacketIds::ContainerOpen) {
+    } else if (screen.packetId == protocol::PacketIds::ContainerOpen
+               && containerTypeNeedsBlockEntity(header->containerType)) {
+        auto const presence = mHost.terrain().readSubChunkPresence(
+            guard, {header->blockX >> 4, header->blockZ >> 4}, static_cast<int8_t>(header->blockY >> 4)
+        );
         auto const present = mHost.terrain().hasBlockEntity(guard, header->blockX, header->blockY, header->blockZ);
+        auto const pendingLoads = mHost.terrain().hasPendingChunkLoads(guard);
+        if (presence.sectionReady == false) return skip("skip:subChunkNotReady", false);
         if (present == false) return skip("skip:blockEntityMissing");
+        if (pendingLoads == true
+            && mScreenPreviewState.shouldWaitForChunkLoads(screen.openTick, ReplayScreenPreviewState::Clock::now())) {
+            return skip("skip:pendingChunkLoads", false);
+        }
     }
+    if (!setScreenPreview(&preview)) return skip("skip:presentationFailed");
     auto const ticket = mStreamer.injectGamePacket(screen.packetId, screen.payload);
-    if (!ticket) return skip("skip:injectFailed");
+    if (!ticket) {
+        setScreenPreview(nullptr);
+        return skip("skip:injectFailed");
+    }
     mStreamer.pumpOnGameThread(guard);
-    if (!mStreamer.isPacketTicketCompleted(*ticket)) return skip("skip:deliveryIncomplete");
-    mScreenPreviewState.setActive(preview);
-    setScreenPreview(true);
-    if (!mPresentation.visibility.screenPreview) {
-        closeScreenPreview();
-        skip("skip:presentationFailed", true);
+    if (!mStreamer.isPacketTicketCompleted(*ticket)) {
+        setScreenPreview(nullptr);
+        return skip("skip:deliveryIncomplete");
+    }
+    mScreenPreviewState.setActive(preview, ReplayScreenPreviewState::Clock::now());
+    if (reopen && isContainerScreenOpener(screen.packetId)) {
+        auto const contents = mScreenPreviewState.containerContentsForInterval(screen.openTick, mCurrentTick);
+        std::size_t queued = 0;
+        for (auto const& packet : contents) {
+            if (!mStreamer.injectGamePacket(packet.packetId, packet.payload)) break;
+            if (++queued % PacketStreamer::kDefaultMaxNormalBatch == 0) mStreamer.pumpOnGameThread(guard);
+        }
+        if (queued % PacketStreamer::kDefaultMaxNormalBatch != 0) mStreamer.pumpOnGameThread(guard);
     }
 }
 
 bool WorldDriver::closeScreenPreview() {
-    auto const top    = mHost.clientSession().sessionState();
-    auto const active = mScreenPreviewState.active();
-    mScreenPreviewState.clearActive();
-    setScreenPreview(false);
-    if (active) {
+    if (!mScreenPreviewState.active() && !mScreenPreviewState.closing()) {
+        if (mPresentation.visibility.screenPreview) setScreenPreview(nullptr);
+        return false;
+    }
+    return closeScreenPreview(mHost.clientSession().sessionState());
+}
+
+bool WorldDriver::closeScreenPreview(game::SessionState const& top) {
+    mScreenPreviewState.beginClose();
+    setScreenPreview(nullptr);
+    auto const& closing = mScreenPreviewState.closing();
+    auto const deliver = [&](uint16_t id, std::string_view payload) {
+        if (!hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) return false;
+        auto const guard = activeGuard();
+        // A snapshot or pending seek may discard the stream queue before the next pump.
+        if (mInSnapshot || mStreamer.drainState().injectionQueuePending) {
+            auto const status = mHost.worldPackets().applyPacket(guard, id, payload);
+            report(status);
+            return game::isOk(status);
+        }
+        auto const ticket = mStreamer.injectGamePacket(id, payload);
+        if (!ticket) return false;
+        mStreamer.pumpOnGameThread(guard);
+        return mStreamer.isPacketTicketCompleted(*ticket);
+    };
+    if (mScreenPreviewState.takeClosePacket()) {
         uint16_t    id = protocol::PacketIds::ClientboundCloseScreen;
         std::string payload;
-        if (isContainerScreenOpener(active->packetId)) {
+        if (isContainerScreenOpener(closing->packetId)) {
             id      = protocol::PacketIds::ContainerClose;
             payload = protocol::encodeContainerClose(
-                static_cast<int8_t>(active->id),
-                static_cast<int8_t>(active->type),
+                static_cast<int8_t>(closing->id),
+                static_cast<int8_t>(closing->type),
                 true
             );
         }
-        bool delivered = false;
-        if (hasJoinedReplayWorld() && mStreamer.hasActiveStream()) {
-            auto const guard = activeGuard();
-            // A snapshot or pending seek may discard the stream queue before the next pump.
-            if (mInSnapshot || mStreamer.drainState().injectionQueuePending) {
-                auto const status = mHost.worldPackets().applyPacket(guard, id, payload);
-                report(status);
-                delivered = game::isOk(status);
-            } else if (auto const ticket = mStreamer.injectGamePacket(id, payload)) {
-                mStreamer.pumpOnGameThread(guard);
-                delivered = mStreamer.isPacketTicketCompleted(*ticket);
-            }
-        }
+        bool const delivered = deliver(id, payload);
         if (!delivered) {
-            notePreviewSkip(mScreenPreviewState, mHost.system(), active->packetId, active->openTick, "skip:closeFailed");
+            notePreviewSkip(mScreenPreviewState, mHost.system(), closing->packetId, closing->openTick, "skip:closeFailed");
         }
     }
-    bool const poppable = top.screenOpen && isReplayPoppableScreen(top.screenName);
-    if (poppable) {
-        // The close packet may already have exposed a different screen.
-        std::string_view const expected[]{top.screenName};
-        (void)mHost.clientSession().popTopScreenIfExpected(expected);
+    if (mScreenPreviewState.takeCloseAck(top)) {
+        auto const payload = protocol::encodeContainerClose(
+            static_cast<int8_t>(closing->id), static_cast<int8_t>(-9), false
+        );
+        deliver(protocol::PacketIds::ContainerClose, payload);
     }
-    return top.replayPreview || poppable;
+    if (mScreenPreviewState.shouldPopClosingScreen(top)) {
+        // A synthetic close may already have exposed a user screen. Recheck the owned family natively.
+        (void)mHost.clientSession().popTopScreenIfExpected(closing->expectedScreenNames);
+    }
+    if (!closing) mWaitingForScreenClose = false;
+    return mScreenPreviewState.waitingForClose();
 }
 
 void WorldDriver::tickScreenPreview() {
+    auto const top = mHost.clientSession().sessionState();
+    bool const gated = isWaitingForScreenClose();
+    auto const& closing = mScreenPreviewState.closing();
+    if (closing || gated) {
+        if (closing) closeScreenPreview(top);
+        auto const& active = mScreenPreviewState.active();
+        bool const blocked = gated && mScreenPreviewState.blocksMutation(top);
+        // Only this client-tick boundary spends the wait budget and permits another pop.
+        bool const expired = mScreenPreviewState.endCloseTick(blocked);
+        // The final watch tick can make an ack due even when the native screen never appeared.
+        if (expired && closing && isConfirmedIdleHud(top)) closeScreenPreview(top);
+        mWaitingForScreenClose = gated && !expired && (closing || blocked);
+        if (closing || (gated && !active)) return;
+    } else if (mScreenPreviewState.closeWaitTicks() && !mScreenPreviewState.blocksMutation(top)) {
+        mScreenPreviewState.resetCloseWaitTicks();
+    }
     if (!mScreenPreviewState.active()) {
-        if (!canOpenScreenPreview()) return;
+        if (mPresentation.visibility.screenPreview && !setScreenPreview(nullptr)) return;
+        if (!canOpenScreenPreview(top)) return;
         auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
-        if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted);
+        if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted, top, true);
         return;
     }
     if (!mFollowingRecorder || shouldInterruptCurrentTick()) {
-        closeScreenPreview();
-    } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
-               && !mHost.clientSession().sessionState().screenOpen) {
-        setScreenPreview(false);
-        mScreenPreviewState.clearActive();
+        closeScreenPreview(top);
+        return;
+    }
+    bool const seeking = mSeekTargetTick >= 0 || mBulkSeekMode || mInSnapshot || mSeekDrainActive;
+    auto const transition = mScreenPreviewState.advanceActive(top, seeking, ReplayScreenPreviewState::Clock::now());
+    if (transition == PreviewTransition::TimedOut) {
+        closeScreenPreview(top);
+    } else if (transition == PreviewTransition::Dismissed) {
+        setScreenPreview(nullptr);
     }
 }
 

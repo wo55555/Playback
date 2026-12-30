@@ -3,15 +3,11 @@
 #include "EntityMenuModel.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/editor/ui/components/PlayerPicker.h"
 #include "playback/editor/ui/components/Widgets.h"
-#include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ui/HostUi.h"
-#include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
 #include "imgui.h"
@@ -25,7 +21,6 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -40,8 +35,6 @@ namespace {
 
 // Pixels around an entity's projected box that still count as clicking it.
 constexpr float kPickSlackPixels = 6.0f;
-// Entries in the nearby entities menu.
-constexpr size_t kNearbyEntityLimit = 30;
 // Farthest block the empty-space menu reports under the cursor.
 constexpr float kPickBlockDistance = 256.0f;
 
@@ -105,157 +98,6 @@ LookAtSelectionInfo collectSelectedFreeKeyframes(EditorFrameContext const& ctx, 
         info.allSameTarget &= (key->second.lookAtEnabled && key->second.lookAtTarget == choice);
     }
     return info;
-}
-
-// A preview toolbar control at the shared control height: icon and/or label, an optional caret for dropdowns, and a
-// lit state for toggles. A control with neither label nor caret is a square icon button.
-struct ToolbarControl {
-    char const* id{};
-    char const* icon{};
-    char const* label{};
-    char const* tooltip{};
-    bool        caret{};
-    bool        active{};
-    // Toggle buttons with a label lead with a status dot instead of an icon.
-    bool  dot{};
-    bool  framed{true};
-    bool  enabled{true};
-    float maxLabelWidth{};
-};
-
-float controlPadX() { return std::round(10.0f * metrics::scale()); }
-float controlDot() { return std::round(6.0f * metrics::scale()); }
-float controlCaret() { return std::round(8.0f * metrics::scale()); }
-
-float labelWidth(ToolbarControl const& control) {
-    if (!control.label) return 0.0f;
-    float const width = ImGui::CalcTextSize(control.label).x;
-    return control.maxLabelWidth > 0.0f ? std::min(width, control.maxLabelWidth) : width;
-}
-
-float controlWidth(ToolbarControl const& control) {
-    if (!control.label && !control.caret) return metrics::control();
-    float const gap   = metrics::iconTextGap();
-    float       width = controlPadX() * 2.0f;
-    float       parts = 0.0f;
-    int         count = 0;
-    if (control.dot) {
-        parts += controlDot();
-        ++count;
-    }
-    if (control.icon) {
-        parts += metrics::icon();
-        ++count;
-    }
-    if (control.label) {
-        parts += labelWidth(control);
-        ++count;
-    }
-    if (control.caret) {
-        parts += controlCaret();
-        ++count;
-    }
-    return width + parts + gap * static_cast<float>(std::max(0, count - 1));
-}
-
-// Disabled controls keep their place and draw at 40%.
-ImU32 fade(ImU32 colour, bool enabled) {
-    if (enabled) return colour;
-    int const alpha = static_cast<int>((colour >> IM_COL32_A_SHIFT) & 0xff);
-    return theme::withAlpha(colour, alpha * 2 / 5);
-}
-
-std::string ellipsize(char const* text, float maxWidth) {
-    std::string out = text;
-    if (maxWidth <= 0.0f || ImGui::CalcTextSize(out.c_str()).x <= maxWidth) return out;
-    float const ellipsis = ImGui::CalcTextSize("…").x;
-    while (!out.empty() && ImGui::CalcTextSize(out.c_str()).x + ellipsis > maxWidth) {
-        // Drop one whole UTF-8 sequence at a time.
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
-        if (!out.empty()) out.pop_back();
-    }
-    return out + "…";
-}
-
-bool toolbarControl(ToolbarControl const& control) {
-    float const  height = metrics::control();
-    float const  width  = controlWidth(control);
-    ImVec2 const origin = ImGui::GetCursorScreenPos();
-
-    ImGui::BeginDisabled(!control.enabled);
-    bool const clicked = ImGui::InvisibleButton(control.id, {width, height});
-    bool const hovered = ImGui::IsItemHovered();
-    bool const held    = ImGui::IsItemActive();
-    ImGui::EndDisabled();
-
-    auto*        drawList = ImGui::GetWindowDrawList();
-    ImVec2 const max{origin.x + width, origin.y + height};
-    float const  rounding = std::round(theme::kButtonRounding * metrics::scale());
-    bool const   live     = control.enabled && (hovered || held);
-    ImU32        fill     = 0;
-    ImU32        border   = 0;
-    if (control.active) {
-        fill   = theme::withAlpha(theme::kAccent, held ? 0x3a : hovered ? 0x30 : 0x24);
-        border = theme::withAlpha(theme::kAccent, held ? 0x99 : hovered ? 0x80 : 0x66);
-    } else if (control.framed) {
-        fill   = held ? IM_COL32(0xff, 0xff, 0xff, 0x21)
-               : live ? IM_COL32(0xff, 0xff, 0xff, 0x17)
-                      : IM_COL32(0xff, 0xff, 0xff, 0x0a);
-        border = live ? theme::kBorderStrong : theme::kBorderSubtle;
-    } else if (live) {
-        fill = held ? IM_COL32(0xff, 0xff, 0xff, 0x1c) : IM_COL32(0xff, 0xff, 0xff, 0x0f);
-    }
-    if (fill) drawList->AddRectFilled(origin, max, fade(fill, control.enabled), rounding);
-    if (border) drawList->AddRect(origin, max, fade(border, control.enabled), rounding, 0, 1.0f);
-
-    ImU32 const textColour =
-        fade((control.active || control.framed || live) ? theme::kText : theme::kTextSecondary, control.enabled);
-    ImU32 const iconColour =
-        fade(control.active ? theme::kAccentHover : (live ? theme::kText : theme::kIconInactive), control.enabled);
-    ImU32 const caretColour =
-        fade(control.active ? theme::kAccentHover : (live ? theme::kText : theme::kTextSecondary), control.enabled);
-    float const centreY = origin.y + height * 0.5f;
-    float const gap     = metrics::iconTextGap();
-    bool const  square  = !control.label && !control.caret;
-    float       x       = square ? origin.x + (width - metrics::icon()) * 0.5f : origin.x + controlPadX();
-
-    if (control.dot) {
-        float const d = controlDot();
-        drawList->AddCircleFilled(
-            {x + d * 0.5f, centreY},
-            d * 0.5f,
-            fade(
-                control.active ? theme::kAccentHover : (live ? theme::kTextSecondary : theme::kTextDim),
-                control.enabled
-            )
-        );
-        x += d + gap;
-    }
-    if (control.icon) {
-        ImVec2 const centre{x + metrics::icon() * 0.5f, centreY};
-        widgets::drawIconAtCentre(drawList, control.icon, centre, iconColour);
-        x += metrics::icon() + gap;
-    }
-    if (control.label) {
-        std::string const text = ellipsize(control.label, control.maxLabelWidth);
-        drawList->AddText({x, widgets::textYForCentre(centreY, text.c_str())}, textColour, text.c_str());
-        x += labelWidth(control) + gap;
-    }
-    if (control.caret) {
-        // Same stroked chevron as the shared dropdown chip.
-        float const  stroke = std::max(1.35f, height * 0.045f);
-        float const  w      = controlCaret() * 0.45f;
-        ImVec2 const c{x + controlCaret() * 0.5f, centreY};
-        ImVec2 const chevron[3]{
-            {c.x - w, c.y - w * 0.45f},
-            {c.x,     c.y + w * 0.45f},
-            {c.x + w, c.y - w * 0.45f},
-        };
-        drawList->AddPolyline(chevron, 3, caretColour, ImDrawFlags_None, stroke);
-    }
-
-    widgets::itemTooltip(control.tooltip);
-    return clicked && control.enabled;
 }
 
 } // namespace
@@ -633,11 +475,51 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
             );
         }
     }
+    struct RmbRollState {
+        ImGuiID ownerId{0};
+        bool    active{false};
+        ImVec2  pressPos{};
+    };
+    static thread_local RmbRollState sRmbRoll{};
+    ImGuiID const                    videoId   = ImGui::GetItemID();
+    ImGuiIO const&                   io        = ImGui::GetIO();
+    bool const                       popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const                       rmbRollEligible =
+        ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive
+        && ctx.state.capabilities.supportsCameraRoll && !overlayPassthrough && !ctx.uiMetrics.isTouch()
+        && ctx.ui.activeModal == state::editor::EditorModal::None && !ctx.ui.tickInput.open && !popupOpen
+        && !io.WantTextInput;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) && sRmbRoll.ownerId != 0 && sRmbRoll.ownerId != videoId) {
+        sRmbRoll = {};
+    }
+    if (rmbRollEligible && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        sRmbRoll = {videoId, false, io.MouseClickedPos[ImGuiMouseButton_Right]};
+    }
+    bool wasRollingWithRightMouse = false;
+    if (sRmbRoll.ownerId == videoId) {
+        if (!rmbRollEligible) {
+            sRmbRoll = {};
+        } else if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            float const dragX = io.MousePos.x - sRmbRoll.pressPos.x;
+            float const dragY = io.MousePos.y - sRmbRoll.pressPos.y;
+            if (!sRmbRoll.active && std::abs(dragX) >= 3.0f && std::abs(dragX) >= std::abs(dragY)) {
+                sRmbRoll.active = true;
+            }
+            if (sRmbRoll.active && io.MouseDelta.x != 0.0f) {
+                float const rollDegPerPx = io.KeyAlt ? 0.0625f : 0.25f;
+                ctx.dispatch(state::editor::actions::AdjustFreeCamera{.deltaRoll = io.MouseDelta.x * rollDegPerPx});
+            }
+        } else {
+            wasRollingWithRightMouse = sRmbRoll.active;
+            sRmbRoll                 = {};
+        }
+    }
     // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag or a touch
     // long-press picks whatever entity or block is under the pointer.
-    bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
-                               && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
-                               && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f;
+    ImVec2 const rmbDrag          = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right, 0.0f);
+    bool const   rightClickNoDrag = !wasRollingWithRightMouse && ImGui::IsItemHovered()
+                               && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
+                               && std::abs(rmbDrag.x) < 3.0f && std::abs(rmbDrag.y) < 3.0f;
     bool const longPressedVideo = core::ui::shouldTriggerViewportLongPress(
         ctx.gesture,
         ImGui::IsItemHovered() || ImGui::IsItemActive(),
@@ -665,356 +547,6 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     mOverlayRect = {};
     if (ctx.ui.infoOverlayVisible) drawInfoOverlay(ctx, videoMin, drawList);
     if (maximized) drawFloatingTransport(ctx, sceneMin, sceneMax);
-}
-
-void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
-    auto const& state   = ctx.state;
-    auto const  project = state.project;
-    bool const  compact = ctx.uiMetrics.isCompact();
-    float const scale   = metrics::scale();
-    float const control = metrics::control();
-    float const height =
-        compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale)) : (control + std::round(8.0f * scale));
-    float const  controlY           = std::round((height - control) * 0.5f);
-    bool const   overlayPassthrough = !mGameTexture && playback::ui::traits().usesOverlayViewport;
-    ImVec2 const origin             = ImGui::GetCursorScreenPos();
-    float const  width              = ImGui::GetContentRegionAvail().x;
-    ImDrawList*  drawList           = ImGui::GetWindowDrawList();
-    float const  bgBottom           = origin.y + height + (overlayPassthrough ? ImGui::GetStyle().ItemSpacing.y : 0.0f);
-    drawList->AddRectFilled(
-        origin,
-        {origin.x + width, bgBottom},
-        overlayPassthrough ? theme::kSurfaceBase : theme::kSurfaceRaised
-    );
-    float const bottomLineY = overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height - 1.0f);
-    drawList->AddLine({origin.x, bottomLineY}, {origin.x + width, bottomLineY}, theme::kBorderSubtle);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
-    ImGui::BeginChild(
-        "##ViewportToolbar",
-        {width, height},
-        false,
-        ImGuiWindowFlags_NoScrollbar | (compact ? ImGuiWindowFlags_NoScrollWithMouse : ImGuiWindowFlags_None)
-    );
-    float const pad      = compact ? std::round(6.0f * scale) : std::round(12.0f * scale);
-    float const innerGap = std::round((compact ? 4.0f : 6.0f) * scale);
-    float const groupGap = std::round((compact ? 6.0f : 10.0f) * scale);
-    ImGui::SetCursorPos({pad, controlY});
-
-    auto const* selectedCamera   = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
-    bool const  following        = state.followingRecordedPlayer;
-    bool        openPlayerPicker = false;
-    ImVec2      playerAnchorMin{};
-    ImVec2      playerAnchorMax{};
-    // Follow mode owns the viewport when active; otherwise the track at the playhead (or selected/free camera) does.
-    state::editing::model::CameraEntity const* activeCamera = nullptr;
-    if (!following && !state.previewFreeView && project && !state.activeCameraId.empty()) {
-        auto const camera =
-            std::ranges::find(project->cameras, state.activeCameraId, &state::editing::model::CameraEntity::id);
-        if (camera != project->cameras.end()) activeCamera = &*camera;
-    }
-    auto const modeIcon = [](state::editing::model::CameraKeyframeMode mode) -> char const* {
-        using Mode = state::editing::model::CameraKeyframeMode;
-        switch (mode) {
-        case Mode::FirstPerson:
-            return ICON_EYE;
-        case Mode::ThirdPerson:
-            return ICON_USER;
-        case Mode::Interpolated:
-        default:
-            return ICON_CAMERA;
-        }
-    };
-    std::string cameraLabel = "playback.refactorEditor.viewport.freeCamera"_tr();
-    char const* cameraIcon  = ICON_CAMERA;
-    // The camera the chip names; the dropdown checks the same one.
-    state::editing::model::CameraEntity const* chipCamera = activeCamera;
-    if (activeCamera) {
-        cameraLabel           = activeCamera->name;
-        auto const activeMode = state.cameraTimeline ? state.cameraTimeline->shotAt(state.currentTick).mode
-                                                     : state::editing::model::CameraKeyframeMode::Interpolated;
-        cameraIcon            = modeIcon(activeMode);
-    } else if (following) {
-        auto const subject = playerSubjectLabel(
-            state.replayPlayers,
-            state.replayEntities,
-            state.replaySubjectChoice,
-            state.replaySubjectLabel
-        );
-        cameraLabel = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
-                                              : "playback.refactorEditor.viewport.followSubject"_tr(subject);
-        cameraIcon  = state.followThirdPerson ? ICON_USER : ICON_EYE;
-    } else if (selectedCamera && !state.previewFreeView) {
-        chipCamera  = selectedCamera;
-        cameraLabel = selectedCamera->name;
-        if (!selectedCamera->keysByTick.empty()) {
-            auto const upper = selectedCamera->keysByTick.upper_bound(state.currentTick);
-            if (upper != selectedCamera->keysByTick.begin()) cameraIcon = modeIcon(std::prev(upper)->second.mode);
-        }
-    }
-    char aspectText[32]{};
-    if (char const* label = widgets::aspectPresetLabel(ctx.ui.videoAspectRatio))
-        std::snprintf(aspectText, sizeof(aspectText), "%s", label);
-    else std::snprintf(aspectText, sizeof(aspectText), "%.2f:1", ctx.ui.videoAspectRatio);
-
-    std::string const cameraTooltip = project ? "playback.refactorEditor.viewport.cameraTooltip"_tr()
-                                              : "playback.refactorEditor.viewport.cameraDisabled"_tr();
-    std::string const autoLabel     = "playback.refactorEditor.viewport.autoPreview"_tr();
-    std::string const autoTooltip   = autoLabel + "\n" + "playback.refactorEditor.viewport.autoPreviewTooltip"_tr();
-    std::string const guidesTooltip =
-        "playback.refactorEditor.viewport.guides"_tr() + "\n" + "playback.refactorEditor.viewport.guidesTooltip"_tr();
-    std::string const infoTooltip = "playback.refactorEditor.viewport.infoOverlayTooltip"_tr();
-
-    ToolbarControl cameraControl{
-        .id      = "##viewport-camera",
-        .icon    = cameraIcon,
-        .label   = cameraLabel.c_str(),
-        .tooltip = cameraTooltip.c_str(),
-        .caret   = true,
-        .enabled = project != nullptr,
-    };
-    std::string const    aspectTooltip = "playback.refactorEditor.viewport.aspectTooltip"_tr();
-    ToolbarControl const aspectControl{
-        .id      = "##viewport-aspect",
-        .label   = aspectText,
-        .tooltip = aspectTooltip.c_str(),
-        .caret   = true,
-    };
-    ToolbarControl autoControl{
-        .id      = "##viewport-auto-preview",
-        .label   = autoLabel.c_str(),
-        .tooltip = autoTooltip.c_str(),
-        .active  = ctx.ui.autoPreviewEnabled,
-        .dot     = true,
-        .framed  = false,
-    };
-    ToolbarControl const guidesControl{
-        .id      = "##viewport-guides",
-        .icon    = ICON_GRID,
-        .tooltip = guidesTooltip.c_str(),
-        .caret   = true,
-        .active  = ctx.ui.compositionGuides.any(),
-        .framed  = false,
-    };
-    ToolbarControl const infoControl{
-        .id      = "##viewport-info",
-        .icon    = ICON_INFO,
-        .tooltip = infoTooltip.c_str(),
-        .active  = ctx.ui.infoOverlayVisible,
-        .framed  = false,
-    };
-    std::string const    cameraPathTooltip = "playback.refactorEditor.menu.cameraPath"_tr();
-    ToolbarControl const cameraPathControl{
-        .id      = "##viewport-camera-path",
-        .icon    = ICON_KEYFRAME,
-        .tooltip = cameraPathTooltip.c_str(),
-        .active  = ctx.ui.cameraPathVisible,
-        .framed  = false,
-    };
-
-    // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.
-    // Compact touch mode delegates camera-mode switching to CompactTouchShell's thumb-reachable bottom-left pill.
-    float const separator = groupGap * 2.0f + 1.0f;
-    if (compact && width < 520.0f * scale) {
-        autoControl.label = nullptr;
-        autoControl.dot   = false;
-        autoControl.icon  = ICON_REFRESH;
-    }
-    auto const totalWidth = [&] {
-        float w = pad * 2.0f + controlWidth(aspectControl) + separator + controlWidth(autoControl) + separator
-                + controlWidth(compact ? cameraPathControl : guidesControl) + innerGap + controlWidth(infoControl);
-        if (!compact) w += controlWidth(cameraControl) + innerGap;
-        return w;
-    };
-    // Too narrow: the auto preview toggle goes icon-only first, then the camera name is shortened.
-    if (totalWidth() > width) {
-        autoControl.label = nullptr;
-        autoControl.dot   = false;
-        autoControl.icon  = ICON_REFRESH;
-    }
-    if (!compact) {
-        if (float const overflow = totalWidth() - width; overflow > 0.0f) {
-            float const text            = ImGui::CalcTextSize(cameraLabel.c_str()).x;
-            cameraControl.maxLabelWidth = std::max(ImGui::GetFontSize() * 2.0f, text - overflow);
-        }
-    }
-    auto const divider = [&] {
-        ImGui::SameLine(0.0f, separator);
-        float const x = ImGui::GetCursorScreenPos().x - groupGap - 1.0f;
-        widgets::toolbarDivider(drawList, std::round(x) + 0.5f, origin.y, height);
-        ImGui::SetCursorPosY(controlY);
-    };
-    auto const next = [&] {
-        ImGui::SameLine(0.0f, innerGap);
-        ImGui::SetCursorPosY(controlY);
-    };
-
-    if (!compact) {
-        if (toolbarControl(cameraControl)) widgets::openAnchoredPopup("##viewport-camera-menu");
-        playerAnchorMin = ImGui::GetItemRectMin();
-        playerAnchorMax = ImGui::GetItemRectMax();
-        if (widgets::beginAnchoredPopup("##viewport-camera-menu")) {
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
-                    nullptr,
-                    !chipCamera && !following
-                )) {
-                ctx.selection.clear();
-                ctx.submitAction({EditorActionType::ClearPreviewCamera});
-            }
-            if (project && !project->cameras.empty()) ImGui::Separator();
-            if (project) {
-                for (auto const& camera : project->cameras) {
-                    bool const        current = !following && chipCamera && chipCamera->id == camera.id;
-                    std::string const label   = camera.name + "##cam-" + camera.id;
-                    if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
-                        ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
-                        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
-                        EditorAction action{EditorActionType::SetPreviewCamera};
-                        action.id = camera.id;
-                        ctx.submitAction(std::move(action));
-                    }
-                }
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
-                    nullptr,
-                    false,
-                    state.replayVisible
-                )) {
-                ctx.submitAction({EditorActionType::TeleportToRecordedPlayer});
-            }
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.followTarget"_tr().c_str(),
-                    nullptr,
-                    following,
-                    state.replayVisible
-                )) {
-                ImGui::CloseCurrentPopup();
-                openPlayerPicker = true;
-            }
-            std::string const perspectiveShortcut =
-                input::KeyMap::displayString(input::EditorKeybind::ToggleFollowPerspective);
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.firstPerson"_tr().c_str(),
-                    perspectiveShortcut.c_str(),
-                    following && !state.followThirdPerson,
-                    state.replayVisible
-                )) {
-                if (!following) submitFollow(ctx, state.replaySubjectChoice);
-                EditorAction action{EditorActionType::SetFollowThirdPerson};
-                action.value = false;
-                ctx.submitAction(std::move(action));
-            }
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.thirdPerson"_tr().c_str(),
-                    perspectiveShortcut.c_str(),
-                    following && state.followThirdPerson,
-                    state.replayVisible
-                )) {
-                if (!following) submitFollow(ctx, state.replaySubjectChoice);
-                EditorAction action{EditorActionType::SetFollowThirdPerson};
-                action.value = true;
-                ctx.submitAction(std::move(action));
-            }
-            // Quick access to nearby entities, prioritizing living mobs; players and full search live in the picker
-            // above.
-            if (ImGui::BeginMenu(
-                    "playback.refactorEditor.viewport.nearbyEntities"_tr().c_str(),
-                    state.replayVisible && !state.replayEntities.empty()
-                )) {
-                size_t     shown          = 0;
-                auto const emitEntityItem = [&](state::ReplayEntityView const& entity) {
-                    if (shown >= kNearbyEntityLimit) return;
-                    ++shown;
-                    bool const        selected = following && state.replaySubjectChoice == entity.choice;
-                    std::string const label    = entity.label + "##" + entity.choice;
-                    if (ImGui::MenuItem(label.c_str(), nullptr, selected)) {
-                        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
-                        action.value = !selected;
-                        action.id    = entity.choice;
-                        ctx.submitAction(std::move(action));
-                    }
-                };
-                for (auto const& entity : state.replayEntities) {
-                    if (entity.mob) emitEntityItem(entity);
-                }
-                for (auto const& entity : state.replayEntities) {
-                    if (!entity.mob) emitEntityItem(entity);
-                }
-                ImGui::EndMenu();
-            }
-            widgets::endAnchoredPopup();
-        }
-        if (openPlayerPicker) widgets::openAnchoredPopup("##viewport-player-picker", playerAnchorMin, playerAnchorMax);
-        PlayerPickerResult playerPick;
-        if (drawPlayerPicker(
-                "##viewport-player-picker",
-                PlayerPickerMode::Follow,
-                state.replayPlayers,
-                state.replayEntities,
-                state.replaySubjectChoice,
-                following,
-                playerPick,
-                false,
-                state.replaySubjectLabel
-            )) {
-            EditorAction action{EditorActionType::SetFollowRecordedPlayer};
-            if (playerPick.stop) action.value = false;
-            else {
-                action.value = true;
-                action.id    = std::move(playerPick.uuid);
-            }
-            ctx.submitAction(std::move(action));
-        }
-
-        next();
-    }
-    if (toolbarControl(aspectControl)) widgets::openAnchoredPopup("##viewport-aspect-menu");
-    if (widgets::beginAnchoredPopup("##viewport-aspect-menu")) {
-        for (auto const& preset : widgets::kAspectPresets) {
-            bool const current = std::abs(preset.ratio - ctx.ui.videoAspectRatio) < 0.01f;
-            // Routed through the ViewModel so the choice reaches the persisted layout preferences.
-            if (ImGui::MenuItem(preset.label, nullptr, current)) {
-                ctx.dispatch(state::editor::actions::SetVideoAspectRatio{preset.ratio});
-            }
-        }
-        widgets::endAnchoredPopup();
-    }
-
-    divider();
-    if (toolbarControl(autoControl)) {
-        ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!ctx.ui.autoPreviewEnabled});
-    }
-
-    divider();
-    if (compact) {
-        if (toolbarControl(cameraPathControl)) ctx.dispatch(state::editor::actions::ToggleCameraPath{});
-        next();
-    } else {
-        if (toolbarControl(guidesControl)) widgets::openAnchoredPopup("##viewport-guides-menu");
-        if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
-            // Several guides can be on at once, so ticking one keeps the menu open.
-            ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-            core::ui::guides::GuideSet set = ctx.ui.compositionGuides;
-            ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
-            ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
-            ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
-            ImGui::PopItemFlag();
-            if (!(set == ctx.ui.compositionGuides)) {
-                ctx.dispatch(state::editor::actions::SetCompositionGuides{set});
-            }
-            widgets::endAnchoredPopup();
-        }
-        next();
-    }
-    if (toolbarControl(infoControl)) {
-        ctx.dispatch(state::editor::actions::SetInfoOverlayVisible{!ctx.ui.infoOverlayVisible});
-    }
-
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
 }
 
 void ViewportPanel::drawCompositionGuides(ImDrawList* drawList, core::ui::guides::GuideSet const& guides) const {

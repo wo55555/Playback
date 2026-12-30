@@ -1,6 +1,8 @@
 #include "playback/core/protocol/WorldConfiguration.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/utils/Utf8Truncate.h"
+#include "playback/utils/PathUtf8.h"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -14,12 +16,31 @@ bool fail(std::string* error, char const* message) {
     return false;
 }
 
+bool isDefaultVanillaBounds(int32_t id, DimensionHeightBounds const& bounds) noexcept {
+    if (id == 0) return bounds.minY == -64 && bounds.maxY == 320;
+    if (id == 1) return bounds.minY == 0 && bounds.maxY == 128;
+    if (id == 2) return bounds.minY == 0 && bounds.maxY == 256;
+    return false;
+}
+
 
 } // namespace
 std::vector<DimensionProfile> WorldConfigurationStore::customRegistrationPlan() const {
     std::vector<DimensionProfile> plan;
     for (auto const& p : mProfiles)
         if (p.dimensionId >= kFirstCustomDimensionId) plan.push_back(p);
+    std::ranges::sort(plan, {}, &DimensionProfile::dimensionId);
+    return plan;
+}
+
+std::vector<DimensionProfile> WorldConfigurationStore::dimensionDefinitionPlan() const {
+    std::vector<DimensionProfile> plan;
+    for (auto const& p : mProfiles) {
+        if (p.dimensionId < 0) continue;
+        if (isDefaultVanillaBounds(p.dimensionId, p.bounds)
+            && (p.name.empty() || p.name == worldVanillaDimensionName(p.dimensionId))) continue;
+        plan.push_back(p);
+    }
     std::ranges::sort(plan, {}, &DimensionProfile::dimensionId);
     return plan;
 }
@@ -51,7 +72,7 @@ bool WorldConfigurationStore::applyRecordedDimensions(
     for (auto const& p : dimensions) {
         auto const  id = p.dimensionId;
         auto const& b  = p.bounds;
-        if (id < 0 || (id > 2 && id < kFirstCustomDimensionId) || id >= UINT16_MAX || b.degraded
+        if (classifyWorldDimension(id) == WorldDimensionKind::Invalid || b.degraded
             || !DimensionHeightBounds::validRange(b.minY, b.maxY) || b.minY % 16 || b.maxY % 16)
             return fail(error, "Invalid recorded dimension or height range");
         auto [it, inserted] = recorded.emplace(id, p);
@@ -75,6 +96,7 @@ bool WorldConfigurationStore::applyRecordedDimensions(
             if (it->bounds.custom != p.bounds.custom) return fail(error, "Invalid recorded dimension name");
             it->dimensionId = id;
             it->bounds      = p.bounds;
+            if (!p.name.empty()) it->name = p.name;
         } else {
             if (p.name.empty() && p.bounds.custom) p.name = "playback:custom_" + std::to_string(id);
             profiles.push_back(std::move(p));
@@ -105,15 +127,26 @@ DimensionHeightBounds WorldConfigurationStore::resolveHeightBounds(
     return {-64, 320, id >= 3, true};
 }
 
+core::replay::ReplayWorldSpec makeReplayLaunchSpec(LaunchWorldRequest const& request, std::filesystem::path replayFile) {
+    core::replay::ReplayWorldSpec spec;
+    if (!request.worldName.empty()) spec.levelName = request.worldName;
+    spec.initialDimensionId = request.initialDimensionId;
+    spec.spawnX             = request.spawnX;
+    spec.spawnY             = request.spawnY;
+    spec.spawnZ             = request.spawnZ;
+    spec.timeOfDay          = request.worldTime;
+    spec.randomSeed         = request.seed;
+    spec.useVoidGenerator   = request.voidGenerator;
+    spec.networkVersion     = request.networkVersion;
+    if (request.enableServerResourcePacks) spec.replayFile = std::move(replayFile);
+    return spec;
+}
+
 std::optional<core::replay::ReplayWorldSpec>
 WorldConfigurationStore::buildReplayWorldSpec(LaunchWorldRequest const& request, std::string* outError) const {
     if (outError) outError->clear();
-    auto const& name = request.worldName;
-    if (name.size() > 256 || name.find_first_not_of(' ') == std::string::npos || name == "." || name == ".."
-        || std::any_of(name.begin(), name.end(), [](unsigned char c) {
-               return c < 32 || c == 127 || c == '/' || c == '\\';
-           })) {
-        fail(outError, "Invalid replay world name");
+    if (!core::replay::isReplayWorldId(request.levelId)) {
+        fail(outError, "Invalid replay world id");
         return std::nullopt;
     }
     auto const bounds = resolveHeightBounds(request.initialDimensionId);
@@ -125,18 +158,15 @@ WorldConfigurationStore::buildReplayWorldSpec(LaunchWorldRequest const& request,
         fail(outError, "Invalid network version");
         return std::nullopt;
     }
-    core::replay::ReplayWorldSpec spec;
-    spec.initialDimensionId = request.initialDimensionId;
-    spec.levelName          = name;
+    auto spec = makeReplayLaunchSpec(
+        request,
+        request.enableServerResourcePacks ? core::util::utf8ToPath(request.replayFilePath) : std::filesystem::path{}
+    );
+    spec.levelName = core::utils::sanitizeWorldDisplayName(request.worldName, 256);
     // LaunchWorldRequest already uses integer block positions. The upper height is exclusive.
-    spec.spawnX           = std::clamp(request.spawnX, -30000000, 30000000);
-    spec.spawnY           = std::clamp(request.spawnY, bounds.minY, bounds.maxY - 1);
-    spec.spawnZ           = std::clamp(request.spawnZ, -30000000, 30000000);
-    spec.timeOfDay        = request.worldTime;
-    spec.randomSeed       = request.seed;
-    spec.useVoidGenerator = request.voidGenerator;
-    spec.networkVersion   = request.networkVersion;
-    if (request.enableServerResourcePacks) spec.replayFile = request.replayFilePath;
+    spec.spawnX = std::clamp(request.spawnX, -30000000, 30000000);
+    spec.spawnY = std::clamp(request.spawnY, bounds.minY, bounds.maxY - 1);
+    spec.spawnZ = std::clamp(request.spawnZ, -30000000, 30000000);
     return spec;
 }
 

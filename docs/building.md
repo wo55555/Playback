@@ -85,14 +85,14 @@ cmake -S android -B build-android -G Ninja \
 
 cmake --build build-android --target playback_android playback_android_levipack -j
 cmake --build build-android --target playback_android_unit_tests playback_android_integration_tests -j
-python3 scripts/verify_levipack.py build-android/playback-android-0.5.0-arm64-v8a.levipack --expected-version 0.5.0 --require-stripped
+python3 scripts/verify_levipack.py build-android/playback-android-0.5.1-arm64-v8a.levipack --expected-version 0.5.1 --require-stripped
 ```
 
 Run both test executables on an ARM64 Android device or emulator. The verifier checks the archive and version; omit `--require-stripped` if you disabled `PLAYBACK_STRIP_LEVIPACK`.
 
 The build stages `manifest.json`, `libplayback_android.so`, `fonts/lucide.ttf`, `lang/*.json`, and `resources/` into the universal package at:
 
-- `build-android/playback-android-0.5.0-arm64-v8a.levipack`
+- `build-android/playback-android-0.5.1-arm64-v8a.levipack`
 
 ### Dependencies and Optional Overrides
 
@@ -110,13 +110,13 @@ The build stages `manifest.json`, `libplayback_android.so`, `fonts/lucide.ttf`, 
 Before publishing a unified release, keep these files and checks aligned:
 
 - `version` in `targets/matrix.json`.
-- `version` and per-target `variants` (`client_mc26_10`–`client_mc26_60`) in `tooth.json`.
+- `version` and `variants` (Windows `client_mc26_10`–`client_mc26_60` plus the default `android-arm64` `mcmod` variant) in `lip.toml`.
 - `version` in `android/manifest.json`.
 - The current entry and comparison links in `CHANGELOG.md`.
 - `python3 scripts/check_arch.py` and `git diff --check`.
 - Release badges, compatibility tables, installation commands, and compatibility notes in the bilingual documentation (`README.md`, `README_ZH.md`, `docs/getting-started.md`, `docs/getting-started.zh-CN.md`, `docs/building.md`, and `docs/building.zh-CN.md`).
 - Header and module version arrays in `resources/manifest.json` only when the resource pack itself changes semantically.
 
-External schema fields such as Tooth `format_version`, resource-pack `format_version` are not Playback release versions and must not be changed as part of a version bump.
+External schema fields such as `lip.toml` `format` (`4`) and resource-pack `format_version` are not Playback release versions and must not be changed as part of a version bump.
 
 Before submitting changes, follow the formatting and validation requirements in [CONTRIBUTING.md](../CONTRIBUTING.md).

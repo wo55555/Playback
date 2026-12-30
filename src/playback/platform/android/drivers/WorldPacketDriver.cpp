@@ -1,6 +1,9 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/replay/PacketStreamer.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <type_traits>
 
 namespace playback::game {
@@ -22,15 +25,15 @@ core::protocol::ActorSpawnIds resolveEquipmentRemoval(Context& c, WorldGuard gua
 }
 } // namespace playback::game
 
+namespace playback::platform::android::detail {
+std::optional<bool> divertRecordedHudPacket(game::Context& c, game::WorldGuard g, uint16_t id, std::string_view payload);
+}
+
 namespace playback::platform::android::drivers {
 using namespace game;
 using namespace game::world::internal;
 
 namespace {
-constexpr uint16_t kPlayerHotbarId     = 48;
-constexpr uint16_t kInventoryContentId = 49;
-constexpr uint16_t kInventorySlotId    = 50;
-
 // Non-trivial return selects the AAPCS64 indirect result register (x8) for unique_ptr<Packet>.
 struct RawUniquePtr {
     void* ptr = nullptr;
@@ -118,10 +121,8 @@ void backfillHeldMaps(Runtime& rt, Context& c, WorldGuard g, uint64_t runtimeId,
         };
         auto const mainHand = hand(ids::PlayerEquipment);
         auto const offHand  = hand(uint16_t(ids::PlayerEquipment | 0x8000u));
-        if (reset || (!mainHand && !offHand)) state.heldMaps.erase(runtimeId);
-        if (!mainHand && !offHand) return;
-        if (state.heldMaps.size() >= 256 && !state.heldMaps.contains(runtimeId)) return;
-        reqs = state.heldMaps[runtimeId].update(mainHand, offHand);
+        reqs = core::replay::updateReplayHeldMaps(state.heldMaps, runtimeId, mainHand, offHand, reset);
+        if (!reqs[0] && !reqs[1]) return;
     }
 
     using GetSavedDataFn = void* (*)(void*, int64_t);
@@ -164,57 +165,59 @@ void AndroidWorldPacketDriver::setReplayDefaultGameType(std::int32_t gameType) n
 
 Status AndroidWorldPacketDriver::applyPacket(WorldGuard g, std::uint16_t id, std::string_view data) {
     return onGameThread(mContext, "applyPacket", g, [&](Runtime& rt) -> Status {
-        if (!id || id == ids::FullChunkData || id == ids::SubChunkPacket) return invalid("applyPacket");
+        using Route = core::replay::ReplayPacketRoute;
+        auto const route = core::replay::classifyReplayPacketRoute(id);
+        if (route == Route::RejectInvalid) return invalid("applyPacket");
         if (!rt.isPacketReplayReady()) return unavailable("applyPacket");
         core::protocol::ActorSpawnIds removed{};
         if (id == ids::RemoveActor) removed = game::resolveEquipmentRemoval(mContext, g, data);
-        bool const injected = rt.injectPacketOnGameThread(id, data);
-        if (injected && id == ids::PlayerEquipment && currentGuard(mContext) == g && rt.isPacketCodecReady()) {
-            auto const& p = rt.anchors().packets;
-            if (p.mobEquipmentRuntimeIdOff >= 0 && p.mobEquipmentSelectedSlotOff >= 0
-                && p.mobEquipmentContainerIdOff >= 0) {
-                ScopedMcSharedPtr pktGuard(rt.createNativePacket(ids::PlayerEquipment));
-                if (isSanePtr(pktGuard.sp.ptr) && rt.readNativePacket(pktGuard.sp.ptr, data)) {
-                    auto const* base         = static_cast<std::uint8_t const*>(pktGuard.sp.ptr);
-                    auto const  runtimeId    = readField<std::uint64_t>(base, p.mobEquipmentRuntimeIdOff);
-                    auto const  selectedSlot = readField<std::int32_t>(base, p.mobEquipmentSelectedSlotOff);
-                    auto const  containerId  = readField<std::uint8_t>(base, p.mobEquipmentContainerIdOff);
-                    if (containerId == 0 && selectedSlot >= 0 && selectedSlot <= 8) {
-                        core::replay::PacketStreamer::observeEntityHotbarSlot(
-                            runtimeId,
-                            static_cast<std::uint8_t>(selectedSlot)
-                        );
-                    }
-                }
-            }
+        bool injected = false;
+        if (auto diverted = platform::android::detail::divertRecordedHudPacket(mContext, g, id, data)) {
+            if (!*diverted) return applied(false, "applyPacket");
+            injected = true;
+        } else {
+            injected = rt.injectPacketOnGameThread(id, data);
         }
-        if (injected && core::protocol::isActorEquipmentEvent(id) && currentGuard(mContext) == g) {
+        auto const preview = core::replay::planReplayHeldMap(id, injected, true, true);
+        if (preview.observe || preview.target != core::replay::ReplayHeldMapTarget::None) {
+            bool const current = currentGuard(mContext) == g;
+            if (!current) return applied(injected, "applyPacket");
             std::optional<uint64_t> addPlayerRuntimeId;
-            if (id == ids::AddPlayer) {
+            if (route == Route::AddPlayer) {
                 if (auto player = core::protocol::parseAddPlayerHeader(data);
                     player && player->runtimeId && player->runtimeId != UINT64_MAX)
                     addPlayerRuntimeId = player->runtimeId;
             }
+            core::replay::ReplayHeldMapPlan heldMapPlan{};
             {
                 std::lock_guard lock(mContext.mutex);
                 auto&           state = mContext.observed;
-                if (state.session != g.sessionId) {
+                heldMapPlan = core::replay::planReplayHeldMap(id, injected, current, state.session == g.sessionId);
+                if (heldMapPlan.clearSession) {
                     state.heldMaps.clear();
                     return applied(injected, "applyPacket");
                 }
-                core::protocol::observeActorEquipment(state.equipment, id, data, removed);
-                if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
-                if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
+                if (heldMapPlan.observe) core::protocol::observeActorEquipment(state.equipment, id, data, removed);
+                if (heldMapPlan.evict) {
+                    if (id == ids::RemoveActor) state.heldMaps.erase(removed.runtimeId);
+                    else if (addPlayerRuntimeId) state.heldMaps.erase(*addPlayerRuntimeId);
+                }
             }
-            if (id == ids::PlayerEquipment) {
+            switch (heldMapPlan.target) {
+            case core::replay::ReplayHeldMapTarget::EquipmentActor: {
                 auto bytes = data;
                 if (auto runtimeId = core::protocol::readVarUInt(bytes)) backfillHeldMaps(rt, mContext, g, *runtimeId);
-            } else if (addPlayerRuntimeId) {
-                backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, true);
+                break;
             }
-        } else if (injected && (id == kPlayerHotbarId || id == kInventoryContentId || id == kInventorySlotId)
-                   && currentGuard(mContext) == g) {
-            if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
+            case core::replay::ReplayHeldMapTarget::AddedPlayer:
+                if (addPlayerRuntimeId) backfillHeldMaps(rt, mContext, g, *addPlayerRuntimeId, heldMapPlan.reset);
+                break;
+            case core::replay::ReplayHeldMapTarget::Local:
+                if (auto localId = localPlayerRuntimeId(rt, mContext, g)) backfillHeldMaps(rt, mContext, g, localId);
+                break;
+            case core::replay::ReplayHeldMapTarget::None:
+                break;
+            }
         }
         return applied(injected, "applyPacket");
     });
@@ -228,25 +231,107 @@ std::unique_ptr<game::IWorldPacketCap> makeWorldPacketDriver(game::Context& c) {
 namespace playback::game::world {
 using namespace internal;
 
-void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn) try {
-    // Our synthetic SetActorData also runs the post-dispatch repair hook.
-    static thread_local bool repairing = false;
-    if (repairing) return;
-    struct ScopedFlag {
-        bool& flag;
-        explicit ScopedFlag(bool& f) noexcept : flag(f) { flag = true; }
-        ~ScopedFlag() { flag = false; }
-    } guard(repairing);
+namespace {
+struct AndroidFilteredNameTag {
+    std::string                raw;
+    std::optional<std::string> filtered{};
+};
+static_assert(sizeof(AndroidFilteredNameTag) == 56);
+static_assert(offsetof(AndroidFilteredNameTag, filtered) == 24);
 
-    // Old recordings and minimal spawns may carry only the AddPlayer header name.
-    auto metadata = playerMetadata(player, spawn.name, false, true);
-    if (metadata.empty()) return;
-    if (duplicateDataItemType(rt)) metadata = playerMetadata(player, spawn.name, true, true);
-    auto wire = actorDataPayload(spawn.runtimeId, metadata);
-    if (!validSnapshotPacket(rt, ids::SetActorData, wire) || !rt.injectPacketOnGameThread(ids::SetActorData, wire))
-        log::warn(activeContext(), "Failed to restore replay player nametag for runtime {}", spawn.runtimeId);
-} catch (BadUpdate const&) {
-    log::warn(activeContext(), "Unable to read replay player metadata for runtime {}", spawn.runtimeId);
+// Returns std::nullopt if unreadable (caller must not overwrite), or the live nametag (empty if absent/empty).
+std::optional<std::string> readLivePlayerNametag(void* player) {
+    struct SynchedData {
+        uintptr_t begin, end, capacity;
+        uint64_t  masks[6];
+    } data{};
+    static_assert(sizeof(SynchedData) == 72);
+    auto reader = [](uintptr_t at, size_t n, void* dst) {
+        at = mc::stripTag(at);
+        return isSanePtr(reinterpret_cast<void const*>(at)) && readProcessMemory(at, n, dst);
+    };
+    auto const actor = mc::stripTag(reinterpret_cast<uintptr_t>(player));
+    auto const probe = platform::android::probeEntityComponentBytes(
+        reader, actor, fnv1a32("SynchedActorDataComponent"), sizeof(data), 0, &data, sizeof(data)
+    );
+    if (probe.stage != platform::android::ProbeStage::ok) return std::nullopt;
+    auto const begin    = mc::stripTag(data.begin);
+    auto const end      = mc::stripTag(data.end);
+    auto const capacity = mc::stripTag(data.capacity);
+    if ((data.begin || data.end || data.capacity)
+        && (!isSanePtr(reinterpret_cast<void const*>(begin)) || !isSanePtr(reinterpret_cast<void const*>(end))
+            || !isSanePtr(reinterpret_cast<void const*>(capacity)) || end < begin || capacity < end
+            || (end - begin) % sizeof(uintptr_t) || (capacity - begin) % sizeof(uintptr_t)))
+        return std::nullopt;
+    auto const         count  = (end - begin) / sizeof(uintptr_t);
+    constexpr uint16_t nameId = core::protocol::kActorDataKeyNametag;
+    if (nameId >= count) return std::string{};
+    uintptr_t ptr{};
+    if (!reader(begin + nameId * sizeof(ptr), sizeof(ptr), &ptr)) return std::nullopt;
+    if (!ptr) return std::string{};
+    struct StringItem {
+        uintptr_t      vtable;
+        uint8_t        type;
+        uint16_t       id;
+        McLibcxxString value;
+    } item{};
+    static_assert(offsetof(StringItem, value) == 16);
+    if (!reader(ptr, sizeof(item), &item) || item.id != nameId || item.type != 4) return std::nullopt;
+    uint64_t words[3]{};
+    static_assert(sizeof(words) == sizeof(McLibcxxString));
+    std::memcpy(words, &item.value, sizeof(words));
+    if ((words[0] & 1ULL) == 0ULL) {
+        size_t const len = static_cast<size_t>((words[0] & 0xFFULL) >> 1u);
+        if (len > 22u) return std::nullopt;
+        return std::string(reinterpret_cast<char const*>(words) + 1u, len);
+    }
+    size_t const len     = static_cast<size_t>(words[1]);
+    size_t const cap     = static_cast<size_t>(words[0] & ~uint64_t{1});
+    uintptr_t    rawAddr = mc::stripTag(static_cast<uintptr_t>(words[2]));
+    if (len == 0) return std::string{};
+    if (len > 4096u || len >= cap || !isSaneAddr(rawAddr)) return std::nullopt;
+    std::string out(len, '\0');
+    if (!reader(rawAddr, len, out.data())) return std::nullopt;
+    return out;
+}
+} // namespace
+
+void restoreReplayNametag(Runtime& rt, void* player, core::protocol::AddPlayerHeader const& spawn) {
+    if (!isSanePtr(player) || !rt.isOnGameThread()) return;
+    auto const& a = rt.anchors();
+    auto const  uid =
+        probeEnttActorComponent<int64_t>(mc::stripTag(reinterpret_cast<uintptr_t>(player)), kActorUniqueIdComponentId);
+    auto const liveName = readLivePlayerNametag(player);
+
+    std::optional<std::string> desiredName;
+    if (uid && liveName) {
+        using Action = core::replay::ReplayNametagRepairAction;
+        switch (core::replay::planReplayNametagRepair(*liveName, spawn.name, *uid)) {
+        case Action::ApplyResolvedName:
+            desiredName = core::protocol::resolveSpawnPlayerName(spawn.name, *uid);
+            break;
+        case Action::ReplaceFallbackWithValidName:
+            desiredName = std::string(spawn.name);
+            break;
+        case Action::KeepLive:
+            break;
+        }
+    }
+
+    if (desiredName && isCodePtrInImage(a.actorSetNameTagVa, a)) {
+        AndroidFilteredNameTag tag{.raw = std::move(*desiredName), .filtered = std::nullopt};
+        reinterpret_cast<void (*)(void*, AndroidFilteredNameTag const*)>(mc::stripTag(a.actorSetNameTagVa))(
+            player, &tag
+        );
+    }
+
+    if (isCodePtrInImage(a.entitySetStatusFlagVa, a)) {
+        auto const setStatusFlag =
+            reinterpret_cast<void (*)(void*, int, bool)>(mc::stripTag(a.entitySetStatusFlagVa));
+        auto* const entity = static_cast<std::byte*>(player) + sizeof(void*);
+        setStatusFlag(entity, static_cast<int>(core::protocol::kActorFlagCanShowNametag), true);
+        setStatusFlag(entity, static_cast<int>(core::protocol::kActorFlagAlwaysShowNametag), true);
+    }
 }
 
 } // namespace playback::game::world

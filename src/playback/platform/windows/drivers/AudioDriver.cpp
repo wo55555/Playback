@@ -3,6 +3,7 @@
 #include "mc/deps/core/file/Path.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/platform/windows/WindowsFmodGainStage.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
 #include <Windows.h>
@@ -125,7 +126,7 @@ Status WindowsAudioDriver::setListener(AudioListenerData const& listener) {
         c.listener        = {};
         return okStatus();
     }
-    if (!finite({listener.x, listener.y, listener.z})) return invalid(__func__);
+    if (!core::replay::isValidAudioListenerPos(listener.x, listener.y, listener.z)) return invalid(__func__);
     auto lease = hooks::acquireCurrentSystemLease();
     auto get   = fmodFunction<ListenerFn>("FMOD_System_Get3DListenerAttributes");
     auto set   = fmodFunction<ListenerFn>("FMOD_System_Set3DListenerAttributes");
@@ -151,8 +152,7 @@ Status WindowsAudioDriver::setListener(AudioListenerData const& listener) {
 Status WindowsAudioDriver::playMemorySound(MemorySoundPlayRequest const& r) try {
     auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
-    if (r.bytes.empty() || !std::isfinite(r.pitch) || r.pitch <= 0 || !std::isfinite(r.volume) || r.volume < 0
-        || !std::isfinite(r.minDistance) || !std::isfinite(r.maxDistance))
+    if (!core::replay::isValidMemorySoundRequest({r.bytes.size(), r.volume, r.pitch, r.minDistance, r.maxDistance}))
         return invalid(__func__);
     auto ci = clientInstance();
     if (!ci || !playback::audio::isMemorySoundHooked()) return unavailable(__func__);
@@ -272,7 +272,7 @@ Status WindowsAudioDriver::drainReceipts() {
 Status WindowsAudioDriver::setMasterGain(std::optional<float> gain) {
     auto& c = mContext;
     if (!c.onOwner()) return wrongThread(__func__);
-    if (gain && (!std::isfinite(*gain) || *gain < 0)) return invalid(__func__);
+    if (!core::replay::isValidMasterGain(gain)) return invalid(__func__);
     if (!gain && !c.gain) return okStatus();
     if (!c.gain) c.gain = std::make_shared<platform::windows::WindowsFmodGainStage>();
     if (!c.gain->apply(gain.value_or(1.f), gain.has_value())) return busy(__func__);

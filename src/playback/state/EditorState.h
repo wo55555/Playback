@@ -53,6 +53,15 @@ struct ReplayPlayerView {
     std::string name;
     bool        recorder{};
     bool        present{};
+    float       x{0.0f};
+    float       y{0.0f};
+    float       z{0.0f};
+    bool        sneaking{false};
+    bool        blocking{false};
+    bool        usingItem{false};
+    bool        onFire{false};
+    bool        sleeping{false};
+    bool        suffocating{false};
 };
 
 struct ReplayEntityView {
@@ -99,6 +108,7 @@ struct EditorState {
     std::string replaySubjectLabel;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
+    std::string                                                  selectedCameraId; // Preview selection, empty if none.
     bool                                                         previewFreeView{}; // the free camera covers the clips
     bool                                                         timelinePreviewActive{};
     std::vector<ReplayPlayerView>                                replayPlayers;

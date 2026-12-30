@@ -2,7 +2,7 @@
 
 #include "playback/game/caps/PacketBridgeCap.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"

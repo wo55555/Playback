@@ -25,11 +25,18 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 class MinecraftScreenModel;
 class LegacyClientNetworkHandler;
 class LevelChunk;
+class PackSource;
+class StartGamePacket;
+class ItemRegistryPacket;
+class ResourcePacksInfoPacket;
+class ResourcePackStackPacket;
 namespace playback {
 class Playback;
 namespace core::recording { class Recorder; }
@@ -48,6 +55,28 @@ class WindowsFmodGainStage;
 }
 namespace playback::game {
 struct MixerCapture;
+struct ReplayPackPackets {
+    std::shared_ptr<ResourcePacksInfoPacket const> info;
+    std::shared_ptr<ResourcePackStackPacket const> stack;
+};
+
+struct ReplayLaunchConfig {
+    std::mutex mutex;
+    uint64_t   generation{0};
+    bool       active{false};
+    bool       serverPacksEnabled{false};
+    bool       customBlocksApplied{false};
+    bool       recordedItemRegistry{false}; // Remains set after the pending bytes are consumed.
+    std::string startGameBytes;
+    std::shared_ptr<StartGamePacket const> startGame;
+    std::string itemRegistryBytes;
+    std::string resourcePacksInfoBytes;
+    std::string resourcePackStackBytes;
+    // Publish both packets together so handshake readers never mix launches or take mutex.
+    std::atomic<std::shared_ptr<ReplayPackPackets const>> packPackets;
+    std::vector<std::string> cachedPackKeys;
+};
+
 struct Context {
     explicit Context(uint64_t id) : generation(id) { session.guard.generation = id; }
     std::unique_ptr<IPlatformHost> platformHost;
@@ -80,11 +109,11 @@ struct Context {
     LegacyClientNetworkHandler*                                             networkHandler{};
     inline static thread_local void const*                                  syntheticPacket{};
     LaunchStatus                                                            launch;
-    std::optional<std::chrono::steady_clock::time_point>                    replayReturnToStartDeadline;
+    ReplayLaunchConfig                                                      replayLaunch;
     DimensionStatus                                                         transition;
     uint64_t                                                                transitionTargetSession{};
     std::filesystem::path                                                   worldsRoot;
-    std::vector<void const*>                                                mounted;
+    std::vector<PackSource*>                                                mounted;
     std::map<uint64_t, std::pair<ColumnLease, std::shared_ptr<LevelChunk>>> leases;
     std::map<int64_t, std::pair<void const*, int>>                          itemUse;
     struct Baseline {

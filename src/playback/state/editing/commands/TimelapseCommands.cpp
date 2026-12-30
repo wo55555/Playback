@@ -117,15 +117,23 @@ void SetTimelapseKeyframeOutputTicks::execute(model::EditorStateExt& state) {
     mBefore.reset();
     if (state.timelapseTrack.locked) return;
 
-    auto const it = state.timelapseTrack.keysByTick.find(clampTick(mTick, state.totalTicks));
-    if (it == state.timelapseTrack.keysByTick.end()) return;
-
+    int const tick               = clampTick(mTick, state.totalTicks);
     int const clampedOutputTicks = model::clampTimelapseOutputTicks(mOutputTicks);
-    if (it->second.outputTicks == clampedOutputTicks) return;
+    if (auto const it = state.timelapseTrack.keysByTick.find(tick);
+        it != state.timelapseTrack.keysByTick.end() && it->second.outputTicks == clampedOutputTicks) {
+        return;
+    }
 
     ClipOps::syncActiveSceneFromWorking(state);
-    mBefore                = state;
-    it->second.outputTicks = clampedOutputTicks;
+    mBefore = state;
+    model::TimelapseKeyframe key;
+    if (auto const it = state.timelapseTrack.keysByTick.find(tick); it != state.timelapseTrack.keysByTick.end()) {
+        key = it->second;
+    } else {
+        state.timelapseTrack.present = true;
+    }
+    key.outputTicks = clampedOutputTicks;
+    state.timelapseTrack.keysByTick.insert_or_assign(tick, std::move(key));
     ClipOps::syncActiveSceneFromWorking(state);
 }
 

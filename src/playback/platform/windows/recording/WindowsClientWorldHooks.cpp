@@ -2,7 +2,9 @@
 
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/utils/Log.h"
 
@@ -45,9 +47,18 @@
 #include <utility>
 #include <variant>
 
+namespace playback::platform::windows::mc {
+core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet const&, game::SimulationMode const&);
+}
+
 namespace playback::platform::windows::recording {
 
 namespace {
+
+bool dropNativePacket(::Packet const& packet, uint16_t id) {
+    auto const context = mc::replayIsolationContext(packet, mc::simulationMode());
+    return core::protocol::decideReplayPacketIsolation(context, id) == core::protocol::ReplayPacketIsolation::Drop;
+}
 
 struct ClientWorldHookState {
     bool levelChunk{};
@@ -341,8 +352,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto& c = game::activeContext();
     if (c.onOwner()) c.networkHandler = this;
-    auto mode = mc::simulationMode();
-    if (packet && mode.isolated && mode.joined && packet.get() != game::Context::syntheticPacket) return;
+    if (packet && dropNativePacket(*packet, core::protocol::PacketIds::FullChunkData)) return;
     origin(source, packet);
 }
 
@@ -355,8 +365,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SubChunkPacket const&    packet
 ) {
-    auto mode = mc::simulationMode();
-    if (mode.isolated && mode.joined && &packet != game::Context::syntheticPacket) {
+    if (dropNativePacket(packet, core::protocol::PacketIds::SubChunkPacket)) {
         if (auto level = game::clientLevel()) level->notifySubChunkRequestManager(packet);
         return;
     }
@@ -373,7 +382,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SetTimePacket const&     packet
 ) {
-    if (mc::isolate(&packet)) return;
+    if (dropNativePacket(packet, core::protocol::PacketIds::SetTime)) return;
     origin(source, packet);
 }
 

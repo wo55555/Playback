@@ -214,6 +214,8 @@ struct AndroidGameAnchors {
     uintptr_t sceneStackSchedulePopVa            = 0;
     int       sceneStackGetScheduledPopCountSlot = -1;
     uintptr_t sceneStackGetScheduledPopCountVa   = 0;
+    int32_t   sceneStackIsOnSceneStackSlot       = -1;
+    uint64_t  sceneStackIsOnSceneStackVa         = 0;
 
     // Client-level forwarding entry and the BlockSource path used by InGamePlayScreen::_pick.
     int       levelFetchEntitySlot           = -1;
@@ -227,14 +229,28 @@ struct AndroidGameAnchors {
     int       blockSourceClipParamsSlot      = -1;
     int       blockSourceClipSlot            = -1;
     uintptr_t blockSourceClipVa              = 0;
+    int            blockSourceGetDimensionIdSlot{-1};
+    std::uintptr_t blockSourceGetDimensionIdVa{0};
+    std::ptrdiff_t blockSourceDimensionOff{-1};
+    int            blockSourceGetLevelSlot{-1};
+    std::uintptr_t blockSourceGetLevelVa{0};
+    std::ptrdiff_t blockSourceLevelOff{-1};
+    int32_t        blockSourceGetBlockSlot      = -1;
+    uint64_t       blockSourceGetBlockVa        = 0;
+    int32_t        blockSourceGetExtraBlockSlot = -1;
+    uint64_t       blockSourceGetExtraBlockVa   = 0;
     uintptr_t hitResultWeakRefReleaseVa      = 0;
 
     // Persistent block and item NBT extraction
-    int32_t   levelBlockPaletteOff      = -1;
-    int       levelGetBlockPaletteSlot  = -1;
-    uintptr_t blockPaletteGetBlockVa    = 0;
-    uintptr_t blockGetSerializationIdVa = 0;
-    int32_t   blockSerializationIdOff   = -1;
+    int32_t   levelBlockPaletteOff        = -1;
+    int       levelGetBlockPaletteSlot    = -1;
+    uintptr_t blockPaletteGetBlockVa      = 0;
+    int       blockPaletteIsHashedSlot    = -1;
+    int       blockPaletteGetBlockSlot    = -1;
+    int32_t   blockPaletteSeqVecOff       = -1;
+    uintptr_t blockGetSerializationIdVa   = 0;
+    int32_t   blockSerializationIdOff              = -1;
+    int32_t   blockSerializationIdHashForNetworkOff = -1;
     int       compoundTagWriteSlot      = -1;
     uintptr_t compoundTagWriteVa        = 0;
     uintptr_t nbtIoWriteVa              = 0;
@@ -262,6 +278,9 @@ struct AndroidGameAnchors {
     int       levelGetActiveUsersSlot      = -1;
     uintptr_t levelGetActiveUsersVa        = 0;
     int32_t   levelGameplayUserMgrOff      = -1;
+    int32_t   levelGetLevelIdSlot          = -1;
+    uint64_t  levelGetLevelIdVa            = 0;
+    int32_t   levelIdOff                   = -1;
     uintptr_t itemStackBaseLoadVa          = 0;
     uintptr_t itemStackFromTagVa           = 0;
     uintptr_t itemStackDtorVa              = 0; // D1: caller owns the sret storage.
@@ -275,6 +294,7 @@ struct AndroidGameAnchors {
     // Observer skin and HUD mirroring
     uintptr_t playerGetSkinVa             = 0;
     int32_t   playerSkinOff               = -1;
+    int32_t   playerClientSubIdOff        = -1;
     uintptr_t playerUpdateSkinVa          = 0;
     uintptr_t playerGetSuppliesVa         = 0;
     int32_t   playerSuppliesOff           = -1;
@@ -285,6 +305,7 @@ struct AndroidGameAnchors {
     int       inventoryGetItemSlot        = -1;
     int       inventorySetItemSlot        = -1;
     uintptr_t playerGetGameTypeVa         = 0;
+    uintptr_t gameTypeComponentReadVa     = 0;
     int       playerSetGameTypeSlot       = -1;
     int       levelGetDefaultGameTypeSlot = -1;
 
@@ -358,6 +379,12 @@ struct AndroidGameAnchors {
     int32_t weatherRainTargetOff      = -1;
     int32_t weatherLightningTargetOff = -1;
     int32_t weatherFogLevelOff        = -1;
+    std::uintptr_t blockSourceGetBiomeVa{0};
+    std::uintptr_t biomeGetTemperatureVa{0};
+    int32_t        levelGetBiomeRegistrySlot = -1;
+    uint64_t       biomeRegistryLookupByIdVa = 0;
+    int32_t        biomeRegistryVecOff       = -1;
+    int32_t        biomeRainOff              = -1;
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
@@ -368,6 +395,7 @@ struct AndroidGameAnchors {
     uintptr_t actorSetPosVa         = 0;
     uintptr_t actorSetPosImplVa     = 0;
     uintptr_t actorSetRotVa         = 0;
+    uintptr_t actorSetNameTagVa     = 0;
     uintptr_t actorGetPosPrevVa     = 0;
     uintptr_t actorGetPosDeltaVa    = 0;
 
@@ -393,6 +421,7 @@ struct AndroidGameAnchors {
     int32_t   lrpViewMatrixOff         = -1;
     int32_t   lrpCameraForwardOff      = -1;
     int32_t   lrpCameraUpOff           = -1;
+    std::ptrdiff_t lrpCameraUnderLiquidOff{-1};
     uintptr_t lrRenderLevelVa  = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
@@ -518,6 +547,10 @@ struct AndroidGameAnchors {
     uintptr_t cnhHandleAddPlayerVa   = 0;
     int       necPlayerAuthInputSlot = -1;
 
+    // Both LegacyClientNetworkHandler libc++ map sizes are required for pending chunk load gating.
+    int32_t lcnhPendingChunksSizeOff     = -1;
+    int32_t lcnhDeferredCallbacksSizeOff = -1;
+
     // Native Bedrock JSON UI anchors (optional)
     uintptr_t vtableScreenController      = 0;
     size_t    scSlotCount                 = 0;
@@ -532,6 +565,10 @@ struct AndroidGameAnchors {
     uintptr_t scHandleEventVa          = 0;
     uintptr_t scBind4Va                = 0;
     uintptr_t hscTickVa                = 0;
+    uint64_t  hscShowSurvivalUiVa      = 0;
+    uint64_t  actorIsSpectatorVa       = 0;
+    int32_t   hscIsCreativeOff         = -1;
+    int32_t   hscIsSpectatorOff        = -1;
     uintptr_t uiPropertyBagSetBoolVa   = 0;
     uintptr_t uiPropertyBagSetStringVa = 0;
     int       msmLeaveScreenSlot       = -1;
@@ -628,6 +665,18 @@ struct AndroidGameAnchors {
     int       playerPortalEffectTimeOff         = -1;
     int       playerOPortalEffectTimeOff        = -1;
     uintptr_t hudVignetteRendererRenderVa       = 0;
+    int32_t   hudVignetteBrightnessOff          = -1; // Optional: HudVignetteRenderer brightness float offset
+    uintptr_t uiControlGetPropertyBagVa         = 0;  // Optional: UIControl::getPropertyBag()
+    uintptr_t jsonValueIsNullVa                 = 0;  // Optional: Json::Value::isNull() const
+    uintptr_t jsonValueIsObjectVa               = 0;  // Optional: Json::Value::isObject() const
+    uintptr_t jsonValueIsMemberVa               = 0;  // Optional: Json::Value::isMember(char const*) const
+    uintptr_t jsonValueIndexVa                  = 0;  // Optional: Json::Value::operator[](char const*)
+    uintptr_t jsonValueIsNumericVa              = 0;  // Optional: Json::Value::isNumeric() const
+    uintptr_t jsonValueAsFloatVa                = 0;  // Optional: Json::Value::asFloat(float) const
+    uintptr_t jsonValueCtorDoubleVa             = 0;  // Optional: Json::Value::Value(double)
+    uintptr_t jsonValueMoveAssignVa             = 0;  // Optional: Json::Value::operator=(Json::Value&&)
+    uintptr_t jsonValueDtorVa                   = 0;  // Optional: Json::Value::~Value()
+    uintptr_t jsonValueRemoveMemberVa           = 0;  // Optional: Json::Value::removeMember(char const*)
     uintptr_t mapItemGetMapIdVa                 = 0;
     uintptr_t onScreenEffectRenderVa            = 0;
     uintptr_t itemInHandRendererOverlayRenderVa = 0;
@@ -713,6 +762,7 @@ struct AndroidGameAnchors {
     uintptr_t levelOnSubChunkLoadedVa                  = 0;
     int32_t   levelChunkLoadStateOff                   = -1;
     uint8_t   levelChunkStateLoadedVal                 = 0;
+    std::ptrdiff_t levelChunkIsEmptyClientChunkOff     = -1;
     int32_t   levelChunkSubChunksOff                   = -1;
     int32_t   levelChunkBlockEntitiesOff               = -1;
     uintptr_t levelChunkRecomputeHeightMapVa           = 0;
@@ -730,6 +780,52 @@ struct AndroidGameAnchors {
     int32_t   startGamePayloadOff              = -1;
     int32_t   startGameBlockPropertiesOff      = -1;
     uintptr_t digestServerBlockPropertiesVa    = 0;
+    // Custom block definition registration (Dev-P1-02 / Wave CB-1)
+    int32_t   blockPropertyStride              = -1;
+    int32_t   blockPropertyTagOff              = -1;
+    int32_t   levelInitBlockDefsSlot           = -1;
+    uintptr_t levelInitBlockDefsVa             = 0;
+    int32_t   levelInitFromDefsSlot            = -1;
+    uintptr_t levelInitFromDefsVa              = 0;
+    int32_t   bdgBlockDefsListHeadOff          = -1;
+    int32_t   blockDefNameOff                  = -1;
+    uintptr_t bdgRegisterDataDrivenOneVa       = 0;
+    uintptr_t bdgInitFromDefOneVa              = 0;
+    uintptr_t btrSingletonVa                   = 0;
+    uintptr_t btrForEachBlockTypeVa            = 0;
+    uintptr_t btrLookupByNameVa                = 0;
+    bool      btrLookupReturnsSret             = false;
+    uintptr_t btrFinalizeStorageVa             = 0;
+    uintptr_t blockTypeCreatePermsVa           = 0;
+    int32_t   blockTypeNameOff                 = -1;
+    int32_t   blockTypePermsOff                = -1;
+    uintptr_t levelGetBlockPaletteVa           = 0;
+    int32_t   blockPaletteFromRuntimeIdOff     = -1;
+    uintptr_t blockPaletteInitFromDefsVa       = 0;
+    uintptr_t blockPaletteCacheCompDataVa      = 0;
+    uintptr_t blockCacheCompDataVa             = 0;
+    int32_t   ciGetGeometryGroupSlot           = -1;
+    int32_t   ciGetResourcePackMgrSlot         = -1;
+    int32_t   rpmLoadSlot                      = -1;
+    uintptr_t geometryLoadModelPackSyncVa      = 0;
+    uintptr_t ciGetGeometryGroupVa             = 0;
+    uintptr_t ciGetResourcePackMgrVa           = 0;
+    uintptr_t rpmLoadVa                        = 0;
+    int32_t   rpmStackOff                      = -1;
+    int32_t   packInstanceStride               = -1;
+    int32_t   packInstancePackOff              = -1;
+    int32_t   packInstanceSubpackIdxOff        = -1;
+    uintptr_t packGetResourceVa                = 0;
+    bool      packGetResourceUsesStringView    = false;
+    int32_t   blockDefBaseComponentsOff        = -1;
+    int32_t   blockTypeComponentsOff           = -1;
+    int32_t   blockComponentsOff               = -1;
+    int32_t   bcsAllowModifyingOff             = -1;
+    int32_t   bcsAllowReplacementOff           = -1;
+    uintptr_t vtableBlockMatInstDesc           = 0;
+    uintptr_t blockMatInstCtorVa               = 0;
+    bool      blockMatInstInitUsesCtx          = false;
+    uintptr_t blockTypeFinalizeVa              = 0;
     uintptr_t itemRegistryPacketWriteVa        = 0;
     uintptr_t itemRegistryPacketBuildVa        = 0;
     uintptr_t itemDataFromRegistryVa           = 0;
@@ -815,6 +911,20 @@ struct AndroidGameAnchors {
     uintptr_t ciSetViewportInfoVa    = 0;
     int32_t   ciViewportInfoOff      = -1;
 
+    // Idle route, pause menu, focus state and EcoMode anchors
+    uintptr_t oreUiRouterPushRouteVa       = 0;
+    uintptr_t openPauseMenuVa              = 0; // Captureless std::function::__func::__invoke: void(void* unused, void* clientInstance)
+    int32_t   appPlatformGetFocusStateSlot = -1;
+    uintptr_t appPlatformGetFocusStateVa   = 0;
+    int32_t   appFocusStateFocusedVal      = -1;
+    uintptr_t vtableAppPlatform            = 0; // slot0 VA (primary vtable)
+    uintptr_t vtableAppPlatformAndroid     = 0; // slot0 VA (primary vtable)
+    uintptr_t optionsSetEcoModeVa          = 0;
+    uintptr_t optionsGetEcoModeVa          = 0;
+    int32_t   optionsSetEcoModeSlot        = -1;
+    int32_t   optionsGetEcoModeSlot        = -1;
+    int32_t   optionIdEcoMode              = -1;
+
     AndroidPacketAnchors packets{};
 
     // Diagnostics
@@ -843,6 +953,7 @@ struct AndroidGameAnchors {
     ) const;
     [[nodiscard]] bool hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] bool hasSeekFreezeHooks() const noexcept;
+    [[nodiscard]] bool hasSceneStackHooks() const noexcept;
     [[nodiscard]] bool hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
@@ -855,6 +966,9 @@ struct AndroidGameAnchors {
         return dimensionChunkSourceOff >= 0 && networkChunkSourceGetExistingChunkVa != 0
             && networkChunkSourceStorageOff >= 0;
     }
+    [[nodiscard]] bool hasPendingChunkLoadsAnchors() const noexcept {
+        return lcnhPendingChunksSizeOff >= 0 && lcnhDeferredCallbacksSizeOff >= 0;
+    }
     [[nodiscard]] bool hasChunkDirtyAnchors() const noexcept {
         return levelChunkRecomputeHeightMapVa != 0 && levelRendererGetRenderChunkCoordinatorVa != 0
             && renderChunkCoordinatorSetDirtyVa != 0;
@@ -865,6 +979,35 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasRegistryAnchors() const noexcept {
         return startGameBlockPropertiesOff >= 0 && digestServerBlockPropertiesVa != 0
             && cnhHandleItemRegistryPacketVa != 0 && itemRegistryApplyVa != 0;
+    }
+    [[nodiscard]] bool hasCustomBlockRegistrationAnchors() const noexcept {
+        return blockPropertyStride > 0 && blockPropertyTagOff >= 0 && levelInitBlockDefsSlot >= 0
+            && levelInitBlockDefsVa != 0 && levelInitFromDefsSlot >= 0 && levelInitFromDefsVa != 0
+            && bdgBlockDefsListHeadOff >= 0 && blockDefNameOff >= 0 && bdgRegisterDataDrivenOneVa != 0
+            && bdgInitFromDefOneVa != 0 && btrSingletonVa != 0 && btrForEachBlockTypeVa != 0
+            && btrLookupByNameVa != 0 && btrFinalizeStorageVa != 0 && blockTypeCreatePermsVa != 0
+            && blockTypeNameOff >= 0 && blockTypePermsOff >= 0 && levelGetBlockPaletteSlot >= 0
+            && levelGetBlockPaletteVa != 0 && blockPaletteFromRuntimeIdOff >= 0;
+    }
+    [[nodiscard]] bool hasCustomBlockGeometryPreloadAnchors() const noexcept {
+        return ciGetGeometryGroupSlot >= 0 && ciGetResourcePackMgrSlot >= 0 && rpmLoadSlot >= 0
+            && ciGetGeometryGroupVa != 0 && ciGetResourcePackMgrVa != 0 && rpmLoadVa != 0
+            && geometryLoadModelPackSyncVa != 0;
+    }
+    [[nodiscard]] bool hasCustomBlockVisualSynthesisAnchors() const noexcept {
+        return rpmStackOff >= 0 && packInstanceStride > 0 && packInstancePackOff >= 0
+            && packInstanceSubpackIdxOff >= 0 && packGetResourceVa != 0 && blockDefBaseComponentsOff >= 0
+            && blockTypeComponentsOff >= 0 && blockComponentsOff >= 0 && bcsAllowModifyingOff >= 0
+            && bcsAllowReplacementOff >= 0 && vtableBlockMatInstDesc != 0 && blockMatInstCtorVa != 0
+            && blockTypeFinalizeVa != 0;
+    }
+    [[nodiscard]] bool hasIdleGuardAnchors() const noexcept {
+        return oreUiRouterPushRouteVa != 0 && openPauseMenuVa != 0 && appPlatformGetFocusStateVa != 0
+            && appFocusStateFocusedVal >= 0 && (vtableAppPlatform != 0 || vtableAppPlatformAndroid != 0);
+    }
+    [[nodiscard]] bool hasEcoModeAnchors() const noexcept {
+        return ciGetOptionsSlot >= 0 && ciGetOptionsVa != 0 && optionsSetEcoModeVa != 0 && optionsGetEcoModeVa != 0
+            && optionIdEcoMode > 0;
     }
     [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
         return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;
@@ -932,6 +1075,9 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasLevelChunkGetSubChunkAnchor() const noexcept {
         return levelChunkGetSubChunkVa != 0 || (levelChunkSubChunksOff >= 0 && subChunkStride > 0);
+    }
+    [[nodiscard]] bool hasLevelChunkIsEmptyClientChunkAnchor() const noexcept {
+        return levelChunkIsEmptyClientChunkOff >= 0x1000 && levelChunkIsEmptyClientChunkOff <= 0x2000;
     }
     [[nodiscard]] bool hasPopulateHeightMapAnchor() const noexcept {
         return levelChunkPopulateHeightMapVa != 0 || levelChunkHeightMapOff >= 0;

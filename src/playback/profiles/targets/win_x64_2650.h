@@ -4,8 +4,22 @@
 #include "playback/profiles/ProfileBase.h"
 
 #include <array>
+#include <string_view>
 
 namespace playback::profiles::detail {
+
+// Static coverage metadata for direct SDK calls; never used for runtime lookup.
+inline constexpr std::array<std::string_view, 9> kDirectSdkKeys{
+    game::sym::keys::ContainerScreenIsStillValid,
+    game::sym::keys::DataDrivenModelSetupAttachableNoChecks,
+    game::sym::keys::BgfxContextShutdownBegin,
+    game::sym::keys::GameRulesSetGameRule,
+    game::sig::keys::RenderChunkResetIndices,
+    game::sig::keys::RenderChunkClearMeshData,
+    game::sig::keys::RenderChunkPromoteSortedGeometry,
+    game::sig::keys::RenderChunkGetInstancedAtShared,
+    game::sig::keys::SubChunkReset,
+};
 
 // Unexported byte signatures on Minecraft.Windows.exe 1.26.51.1.
 inline constexpr std::array<SignatureBinding, 2> kSignatures{

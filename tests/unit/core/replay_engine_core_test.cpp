@@ -1,18 +1,23 @@
+#include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/HandSimUnpauseGate.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplaySampleTime.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/Replayer.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/replay/WorldDriver.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ZipArchive.h"
@@ -42,12 +47,17 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/exporting/ExportSession.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/EditorContext.h"
+#include "playback/state/EditorController.h"
+#include "playback/state/UiSemanticTree.h"
 #include "playback/state/editing/models/Track.h"
+#include <nlohmann/json.hpp>
+#include "playback/utils/PathUtf8.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/replay_tick_driver.h"
 #include "testing/test_framework.h"
@@ -656,6 +666,24 @@ TEST(ReplayClockTest, CursorRangeIncludesTotalTicksEndpoint) {
     EXPECT_EQ(clock.currentTick(), 5);
 }
 
+TEST(ReplayTypesTest, ClampReplaySimTimeScaleHandlesNonFiniteAndRangeBounds) {
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(kNaN), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(kInf), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(-kInf), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.0f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(-1.0f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.01f), kMinPlaybackSpeed);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(0.05f), 0.05f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(8.0f), 8.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(10.0f), 10.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(20.0f), 20.0f);
+    EXPECT_FLOAT_EQ(clampReplaySimTimeScale(32.0f), kMaxPlaybackSpeed);
+}
+
 // --- ReplayCameraController tests ---
 
 TEST(ReplayCameraControllerTest, AdjustsFreeCameraAndThirdPersonOrbit) {
@@ -673,6 +701,87 @@ TEST(ReplayCameraControllerTest, AdjustsFreeCameraAndThirdPersonOrbit) {
 
     cam.resetThirdPersonOrbit();
     EXPECT_NEAR(cam.thirdPersonOrbitSnapshot().yaw, 0.0f, 0.01f);
+}
+
+TEST(ReplayCameraControllerTest, FreeCameraRollSanitizesWrapsCapturesAndResets) {
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    float const inf = std::numeric_limits<float>::infinity();
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(190.0f), -170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(-190.0f), 170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(nan, 15.0f), 15.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(inf, 190.0f), -170.0f);
+    EXPECT_FLOAT_EQ(core::camera::sanitizeCameraRoll(nan, nan), 0.0f);
+    EXPECT_FALSE(std::signbit(core::camera::sanitizeCameraRoll(-0.0f)));
+
+    ReplayCameraController cam;
+    cam.seedFreeCamera(10.0f, 75.0f, -5.0f, 0.0f, 0.0f, 70.0f);
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 150.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 150.0f);
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 40.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, -170.0f);
+    cam.adjustFreeCamera(1.0f, 0.0f, 0.0f, 12.0f, -4.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, -170.0f);
+
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, {}).roll, -170.0f);
+    cam.setFullscreenNativeControl(true, true);
+    LivePose const live{10.0f, 75.0f, -5.0f, 12.0f, -4.0f, 70.0f, true};
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, live).roll, -170.0f);
+    EXPECT_FLOAT_EQ(cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live).roll, -170.0f);
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 25.0f, true);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+    EXPECT_FALSE(std::signbit(cam.freeCamera().roll));
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 30.0f);
+    ASSERT_FLOAT_EQ(cam.freeCamera().roll, 30.0f);
+    cam.reset();
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 22.0f);
+    cam.setFollowThirdPerson(true);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(false);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+    EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, {}).roll, 0.0f);
+}
+
+TEST(ReplayCameraControllerTest, FullscreenNativeControlHoldsRollOverrideUntilReset) {
+    ReplayCameraController cam;
+    cam.seedFreeCamera(10.0f, 75.0f, -5.0f, 30.0f, -10.0f, 70.0f);
+    cam.setFullscreenNativeControl(true, true);
+
+    LivePose const matchingLive{10.0f, 75.0f, -5.0f, 30.0f, -10.0f, 70.0f, true};
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f, false);
+
+    // Must keep the roll override active even after the native pose matches (x, y, z, yaw, pitch).
+    for (int i = 0; i < 10; ++i) {
+        auto const out = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, matchingLive);
+        EXPECT_TRUE(out.applyOverride);
+        EXPECT_FALSE(out.clearOverride);
+        EXPECT_FLOAT_EQ(out.roll, 20.0f);
+        EXPECT_FLOAT_EQ(cam.captureClientCamera(std::nullopt, matchingLive).roll, 20.0f);
+    }
+
+    // Native movement still updates x/y/z/yaw/pitch while holding the tilt.
+    LivePose const movedLive{12.0f, 76.0f, -3.0f, 45.0f, -5.0f, 70.0f, true};
+    auto const     movedOut = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_TRUE(movedOut.applyOverride);
+    EXPECT_FALSE(movedOut.clearOverride);
+    EXPECT_FLOAT_EQ(movedOut.x, 12.0f);
+    EXPECT_FLOAT_EQ(movedOut.yaw, 45.0f);
+    EXPECT_FLOAT_EQ(movedOut.roll, 20.0f);
+
+    // Resetting roll pushes the zeroed pose and then clears the override back to native control.
+    cam.adjustFreeCamera(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    auto const resetPush = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_TRUE(resetPush.applyOverride);
+    EXPECT_FALSE(resetPush.clearOverride);
+    EXPECT_FLOAT_EQ(resetPush.roll, 0.0f);
+
+    auto const resetClear = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedLive);
+    EXPECT_FALSE(resetClear.applyOverride);
+    EXPECT_TRUE(resetClear.clearOverride);
+    EXPECT_FLOAT_EQ(resetClear.roll, 0.0f);
 }
 
 TEST(ReplayCameraControllerTest, FollowExitAndTeleportClearThirdPersonAndOrbit) {
@@ -745,6 +854,46 @@ TEST(ReplayCameraControllerTest, OrbitSnapshotAndFollowExitUseSanitizedAnchorFov
         EXPECT_FLOAT_EQ(cam.freeCamera().x, frame.x);
         EXPECT_FLOAT_EQ(cam.freeCamera().fov, expected);
     }
+}
+
+TEST(ReplayCameraControllerTest, FollowThirdPersonWithoutAnchorNeverEmitsFreePose) {
+    // Before any pose has been applied, missing follow anchor leaves applyOverride false.
+    ReplayCameraController waitingCam;
+    waitingCam.setFollowRecordedPlayer(true);
+    waitingCam.setFollowThirdPerson(true);
+    auto const waiting = waitingCam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, {});
+    EXPECT_FALSE(waiting.applyOverride);
+    EXPECT_FALSE(waiting.clearOverride);
+    EXPECT_TRUE(waiting.setThirdPerson);
+    EXPECT_TRUE(waiting.thirdPersonValue);
+    EXPECT_FALSE(waitingCam.hasActiveOverride());
+
+    // After a valid follow anchor has been applied, missing anchors hold mLastAppliedPose rather than mFreePose.
+    ReplayCameraController cam;
+    cam.seedFreeCamera(100.0f, 80.0f, -50.0f, 123.0f, -15.0f, 62.0f);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(true);
+    keyframe::CameraRenderState const anchor{10.0f, 72.0f, 5.0f, 30.0f, 8.0f, 0.0f, 81.0f};
+    auto const                        active = cam.evaluateFrame(true, false, std::nullopt, anchor, {}, {});
+    ASSERT_TRUE(active.applyOverride);
+    EXPECT_NE(active.x, 100.0f);
+    EXPECT_NE(active.y, 80.0f);
+    EXPECT_NE(active.z, -50.0f);
+
+    auto const held = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, {});
+    EXPECT_TRUE(held.applyOverride);
+    EXPECT_FALSE(held.clearOverride);
+    EXPECT_FALSE(held.setThirdPerson);
+    EXPECT_NE(held.x, 100.0f);
+    EXPECT_NE(held.y, 80.0f);
+    EXPECT_NE(held.z, -50.0f);
+    EXPECT_FLOAT_EQ(held.x, active.x);
+    EXPECT_FLOAT_EQ(held.y, active.y);
+    EXPECT_FLOAT_EQ(held.z, active.z);
+    EXPECT_FLOAT_EQ(held.yaw, active.yaw);
+    EXPECT_FLOAT_EQ(held.pitch, active.pitch);
+    EXPECT_FLOAT_EQ(held.roll, active.roll);
+    EXPECT_FLOAT_EQ(held.fov, active.fov);
 }
 
 TEST(ReplayCameraControllerTest, SwitchesOverrideBetweenEditorAndFullscreenNative) {
@@ -1106,6 +1255,807 @@ TEST(ReplayCameraControllerTest, PreviewParkNeverDeadlocksForeverOnUnreachablePo
     EXPECT_FALSE(next.clearOverride);
 }
 
+namespace {
+
+[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator>
+makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode mode) {
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_person";
+    cameraTrack.name = "Person Camera";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode = mode;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+    return std::make_shared<playback::keyframe::CameraTimelineEvaluator>(project, std::string("cam_person"));
+}
+
+} // namespace
+
+TEST(ReplayCameraControllerTest, FirstPersonPauseSeekExitAndResume) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+    LivePose live{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+
+    auto eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_FALSE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(play.x, 10.0f);
+
+    // Pause keeps 1P active.
+    in.isPaused = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FALSE(paused.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(paused.x, 10.0f);
+
+    // Seek while paused and still in 1P stays in 1P at the seeked frame.
+    eye = {50.0f, 72.0f, -10.0f, 90.0f, -4.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedIn1P = eval();
+    EXPECT_TRUE(seekedIn1P.applyOverride);
+    EXPECT_FALSE(seekedIn1P.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(seekedIn1P.x, 50.0f);
+    EXPECT_FLOAT_EQ(seekedIn1P.yaw, 90.0f);
+
+    // Observer arrives at seeked eye: stays in 1P.
+    live = {50.0f, 72.0f, -10.0f, 90.0f, -4.0f, 70.0f, true, true, true};
+    auto const arrived = eval();
+    EXPECT_TRUE(arrived.applyOverride);
+    EXPECT_FALSE(arrived.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // User walks away to free-cam while paused: releases override.
+    live.x = 58.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 58.0f);
+
+    // Seeking while paused after exiting stays in free-cam.
+    eye = {120.0f, 80.0f, 40.0f, 180.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 58.0f);
+
+    // Resuming playback re-applies 1P at the current shot.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(resumed.x, 120.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, ThirdPersonPauseSeekExitAndResume) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::ThirdPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+    LivePose live{0.0f, 70.0f, 0.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+
+    auto eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_TRUE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pause keeps 3P active and at the pulled-back pose.
+    in.isPaused = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FALSE(paused.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(paused.x, play.x);
+    EXPECT_FLOAT_EQ(paused.z, play.z);
+
+    // Seek while paused and still in 3P stays in 3P at the seeked frame.
+    eye = {60.0f, 74.0f, 30.0f, 45.0f, 10.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedIn3P = eval();
+    EXPECT_TRUE(seekedIn3P.applyOverride);
+    EXPECT_FALSE(seekedIn3P.clearOverride);
+    EXPECT_FALSE(seekedIn3P.setThirdPerson);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_NE(seekedIn3P.x, paused.x);
+
+    // User turns away during park to exit 3P into free-cam while paused.
+    live = {seekedIn3P.x, seekedIn3P.y, seekedIn3P.z, seekedIn3P.yaw + 20.0f, seekedIn3P.pitch, 70.0f, true, true, true};
+    auto const waitTurn = eval();
+    EXPECT_TRUE(waitTurn.applyOverride);
+    EXPECT_FALSE(waitTurn.clearOverride);
+
+    live.yaw += 25.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, live.yaw);
+
+    // Seeking while paused after exiting keeps free-cam and third-person off.
+    eye = {150.0f, 80.0f, -50.0f, 120.0f, -5.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(seekedFree.setThirdPerson);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, live.yaw);
+
+    // Resuming playback re-applies 3P.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(resumed.setThirdPerson);
+    EXPECT_TRUE(resumed.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, PausedSeekOrSelectDoesNotEnterFirstPerson) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+    LivePose                           live{0.0f, 72.0f, 0.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = true};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    // Start paused in free-cam, then add/select a 1P shot: must stay in free-cam.
+    EXPECT_FALSE(eval().applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    auto const selected = eval();
+    EXPECT_FALSE(selected.applyOverride);
+    EXPECT_FALSE(selected.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Seeking while paused in free-cam onto a 1P shot must stay in free-cam.
+    eye = {40.0f, 74.0f, -15.0f, 90.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Clicking Play enters 1P immediately.
+    in.isPaused = false;
+    auto const played = eval();
+    EXPECT_TRUE(played.applyOverride);
+    EXPECT_FALSE(played.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(played.x, 40.0f);
+
+    // Pausing while already in 1P stays in 1P, and seeking onto another 1P shot stays in 1P.
+    in.isPaused = true;
+    auto const pausedIn1P = eval();
+    EXPECT_TRUE(pausedIn1P.applyOverride);
+    EXPECT_FALSE(pausedIn1P.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(pausedIn1P.x, 40.0f);
+
+    eye = {75.0f, 78.0f, 25.0f, 180.0f, -5.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedIn1P = eval();
+    EXPECT_TRUE(seekedIn1P.applyOverride);
+    EXPECT_FALSE(seekedIn1P.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(seekedIn1P.x, 75.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, PausedLeavingFirstPersonHoldsUntilPlay) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 70.0f};
+    auto const sampleEye = [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> {
+        return eye;
+    };
+
+    // Removing the 1P timeline while paused holds 1P until Play returns to free-cam.
+    {
+        ReplayCameraController cam;
+        cam.setFullscreenNativeControl(true, false);
+        auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+        playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+        LivePose                           live{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true, true, true};
+        ReplayCameraController::FrameInput in{.isPaused = false};
+        auto                               eval = [&](ReplayCameraController::PreSampledPreview pre = {}) {
+            return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, pre, {}, {}, in);
+        };
+
+        ASSERT_TRUE(eval().applyOverride);
+        ASSERT_TRUE(cam.timelinePreviewActive());
+
+        in.isPaused = true;
+        ASSERT_TRUE(eval().applyOverride);
+        ASSERT_TRUE(cam.timelinePreviewActive());
+
+        playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+        auto const held = eval();
+        EXPECT_TRUE(held.applyOverride);
+        EXPECT_FALSE(held.clearOverride);
+        EXPECT_TRUE(cam.timelinePreviewActive());
+        EXPECT_FLOAT_EQ(held.x, 10.0f);
+
+        in.isPaused = false;
+        auto const played = eval();
+        EXPECT_TRUE(played.clearOverride);
+        EXPECT_FALSE(played.applyOverride);
+        EXPECT_FALSE(cam.timelinePreviewActive());
+    }
+
+    // Switching from 1P to Interpolated while paused holds 1P until Play switches over.
+    {
+        ReplayCameraController cam;
+        cam.setFullscreenNativeControl(true, false);
+        auto const firstPersonTimeline =
+            makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+        playback::state::editing::model::EditorStateExt interpProject;
+        interpProject.totalTicks = 200;
+        playback::state::editing::model::CameraEntity interpTrack;
+        interpTrack.id   = "cam_interp";
+        interpTrack.name = "Interpolated Camera";
+        playback::state::editing::model::Clip interpClip;
+        interpClip.id      = "clip_1";
+        interpClip.inTick  = 0;
+        interpClip.outTick = 200;
+        interpTrack.clips.push_back(interpClip);
+        playback::state::editing::model::CameraKeyframe interpKf;
+        interpKf.mode     = playback::state::editing::model::CameraKeyframeMode::Interpolated;
+        interpKf.position = {80.0f, 75.0f, -30.0f};
+        interpKf.yaw      = 120.0f;
+        interpKf.pitch    = -10.0f;
+        interpKf.fov      = 60.0f;
+        interpTrack.keysByTick.emplace(0, interpKf);
+        interpTrack.keysByTick.emplace(100, interpKf);
+        interpProject.cameras.push_back(std::move(interpTrack));
+        auto const interpTimeline =
+            std::make_shared<playback::keyframe::CameraTimelineEvaluator>(interpProject, std::string("cam_interp"));
+        playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, firstPersonTimeline);
+
+        LivePose                           live{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true, true, true};
+        ReplayCameraController::FrameInput in{.isPaused = false};
+        auto                               eval = [&](ReplayCameraController::PreSampledPreview pre = {}) {
+            return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, pre, {}, {}, in);
+        };
+
+        ASSERT_TRUE(eval().applyOverride);
+        in.isPaused = true;
+        ASSERT_TRUE(eval().applyOverride);
+
+        playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, interpTimeline);
+        keyframe::CameraRenderState interpPose{80.0f, 75.0f, -30.0f, 120.0f, -10.0f, 0.0f, 60.0f};
+        auto const held = eval({.sampled = true, .state = interpPose});
+        EXPECT_TRUE(held.applyOverride);
+        EXPECT_FALSE(held.clearOverride);
+        EXPECT_TRUE(cam.timelinePreviewActive());
+        EXPECT_FLOAT_EQ(held.x, 10.0f);
+
+        in.isPaused = false;
+        auto const played = eval({.sampled = true, .state = interpPose});
+        EXPECT_TRUE(played.applyOverride);
+        EXPECT_FALSE(played.clearOverride);
+        EXPECT_TRUE(cam.timelinePreviewActive());
+        EXPECT_FLOAT_EQ(played.x, 80.0f);
+
+        playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, interpTimeline);
+        playback::keyframe::setPreviewCameraApplied(false);
+    }
+
+    // Actively walking away while held in 1P with the timeline removed still exits immediately to free-cam.
+    {
+        ReplayCameraController cam;
+        cam.setFullscreenNativeControl(true, false);
+        auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+        playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+        LivePose                           live{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true, true, true};
+        ReplayCameraController::FrameInput in{.isPaused = false};
+        auto                               eval = [&]() {
+            return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+        };
+
+        ASSERT_TRUE(eval().applyOverride);
+        in.isPaused = true;
+        ASSERT_TRUE(eval().applyOverride);
+
+        playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+        auto const arrived = eval();
+        ASSERT_TRUE(arrived.applyOverride);
+        ASSERT_TRUE(cam.timelinePreviewActive());
+
+        live.x = 18.0f;
+        auto const exited = eval();
+        EXPECT_TRUE(exited.clearOverride);
+        EXPECT_TRUE(exited.preserveLiveUserInput);
+        EXPECT_FALSE(exited.applyOverride);
+        EXPECT_FALSE(cam.timelinePreviewActive());
+        EXPECT_FLOAT_EQ(cam.freeCamera().x, 18.0f);
+        playback::keyframe::setPreviewCameraApplied(false);
+    }
+}
+
+TEST(ReplayCameraControllerTest, CustomThirdPersonPauseExitSeekAndResume) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_custom_tp";
+    cameraTrack.name = "Custom Third Person";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kf.thirdPersonCustom        = true;
+    kf.thirdPersonDistance      = 6.0f;
+    kf.thirdPersonYaw           = 0.0f;
+    kf.thirdPersonPitch         = 10.0f;
+    kf.thirdPersonFov           = 70.0f;
+    kf.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_custom_tp"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 14.0f, 0.0f, 10.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FALSE(play.clearOverride);
+    EXPECT_TRUE(play.setThirdPerson);
+    EXPECT_TRUE(play.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pause holds custom 3P.
+    in.isPaused       = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Arrive at parked pose, then exit with pure rotation.
+    live              = {paused.x, paused.y, paused.z, paused.yaw, paused.pitch, 70.0f, true, true, true};
+    auto const parked = eval();
+    EXPECT_TRUE(parked.applyOverride);
+    EXPECT_FALSE(parked.clearOverride);
+
+    live.yaw += 18.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Seeking while paused after exiting keeps free-cam and third-person off.
+    eye = {90.0f, 75.0f, -30.0f, 45.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedFree = eval();
+    EXPECT_FALSE(seekedFree.applyOverride);
+    EXPECT_FALSE(seekedFree.clearOverride);
+    EXPECT_FALSE(seekedFree.setThirdPerson);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Resuming playback re-enters custom 3P.
+    in.isPaused        = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(resumed.setThirdPerson);
+    EXPECT_TRUE(resumed.thirdPersonValue);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, PureRotationExitAfterParkArrival) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{20.0f, 70.0f, 30.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{20.0f, 70.0f, 30.0f, 90.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+
+    // Yaw converging toward target during park must NOT exit early.
+    live.yaw         = 45.0f;
+    auto const conv1 = eval();
+    EXPECT_TRUE(conv1.applyOverride);
+    EXPECT_FALSE(conv1.clearOverride);
+    live.yaw         = 10.0f;
+    auto const conv2 = eval();
+    EXPECT_TRUE(conv2.applyOverride);
+    EXPECT_FALSE(conv2.clearOverride);
+
+    // Full arrival clears mPreviewParkPending while staying in 1P.
+    live.yaw           = 0.0f;
+    auto const arrived = eval();
+    EXPECT_TRUE(arrived.applyOverride);
+    EXPECT_FALSE(arrived.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Pure head-turn (position unchanged) after arrival exits into free-cam cleanly.
+    live.yaw          = 12.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().yaw, 12.0f);
+    EXPECT_FLOAT_EQ(cam.freeCamera().x, 20.0f);
+
+    // Also verify pure pitch exit after immediate arrival on a paused 1P shot.
+    in.isPaused = false;
+    ASSERT_TRUE(eval().applyOverride);
+    live = {20.0f, 70.0f, 30.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+    live.pitch             = -10.0f;
+    auto const pitchExited = eval();
+    EXPECT_TRUE(pitchExited.clearOverride);
+    EXPECT_TRUE(pitchExited.preserveLiveUserInput);
+    EXPECT_FALSE(pitchExited.applyOverride);
+    EXPECT_FLOAT_EQ(cam.freeCamera().pitch, -10.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, CrossShotSeekWhilePausedReleasedStaysFree) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 300;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_multi";
+    cameraTrack.name = "Multi Shot";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 180;
+    cameraTrack.clips.push_back(clip);
+
+    playback::state::editing::model::CameraKeyframe kf1p;
+    kf1p.mode = playback::state::editing::model::CameraKeyframeMode::FirstPerson;
+    cameraTrack.keysByTick.emplace(0, kf1p);
+
+    playback::state::editing::model::CameraKeyframe kf3p;
+    kf3p.mode = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    cameraTrack.keysByTick.emplace(40, kf3p);
+
+    playback::state::editing::model::CameraKeyframe kfCustom3p;
+    kfCustom3p.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kfCustom3p.thirdPersonCustom        = true;
+    kfCustom3p.thirdPersonDistance      = 6.0f;
+    kfCustom3p.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(80, kfCustom3p);
+
+    playback::state::editing::model::CameraKeyframe kfInterp;
+    kfInterp.mode     = playback::state::editing::model::CameraKeyframeMode::Interpolated;
+    kfInterp.position = {200.0f, 95.0f, -80.0f};
+    cameraTrack.keysByTick.emplace(120, kfInterp);
+    cameraTrack.keysByTick.emplace(160, kfInterp);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_multi"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               evalAt = [&](int tick) {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{tick, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(evalAt(10).applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(evalAt(10).applyOverride);
+    // Walk away to release 1P while paused.
+    live.x            = 16.0f;
+    auto const exited = evalAt(10);
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Seeking across 3P, custom 3P, Interpolated, and gap must stay in free-cam.
+    for (int tick : {50, 90, 140, 220}) {
+        ++in.seekFinishCount;
+        auto const seekOut = evalAt(tick);
+        EXPECT_FALSE(seekOut.applyOverride) << "tick=" << tick;
+        EXPECT_FALSE(seekOut.clearOverride) << "tick=" << tick;
+        EXPECT_FALSE(cam.timelinePreviewActive()) << "tick=" << tick;
+        EXPECT_FLOAT_EQ(cam.freeCamera().x, 16.0f) << "tick=" << tick;
+    }
+
+    // Resume re-enters the active shot.
+    in.isPaused        = false;
+    auto const resumed = evalAt(140);
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FLOAT_EQ(resumed.x, 200.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, DeferredResumeAfterSeekClearsPausedRelease) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+    // Explicit follow exit while paused stays released across paused seek.
+    cam.setFollowRecordedPlayer(true);
+    ASSERT_TRUE(eval().applyOverride);
+    cam.setFollowRecordedPlayer(false);
+    auto const released = eval();
+    EXPECT_FALSE(released.applyOverride);
+
+    eye = {80.0f, 76.0f, -20.0f, 30.0f, 0.0f, 0.0f, 70.0f};
+    ++in.seekFinishCount;
+    auto const seekedPaused = eval();
+    EXPECT_FALSE(seekedPaused.applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Deferred resume after seek completes clears the released state and re-enters 1P.
+    in.isPaused        = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(resumed.x, 80.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, ExplicitReselectReentersPersonShotWhilePaused) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    keyframe::CameraRenderState eye{30.0f, 72.0f, 10.0f, 15.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{30.0f, 72.0f, 10.0f, 15.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+
+    // Exit 1P via walk-away while paused.
+    live.x = 38.0f;
+    ASSERT_TRUE(eval().clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Toggling preview suppression while paused must not snap back into the released shot.
+    cam.setFullscreenNativeControl(true, true);
+    EXPECT_FALSE(eval().applyOverride);
+    cam.setFullscreenNativeControl(true, false);
+    EXPECT_FALSE(eval().applyOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Explicitly re-selecting / republishing a 1P timeline while paused must not force entry into 1P.
+    auto const reselected = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, reselected);
+    auto const reentered = eval();
+    EXPECT_FALSE(reentered.applyOverride);
+    EXPECT_FALSE(reentered.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Starting playback enters the re-selected 1P camera.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(resumed.x, 30.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, reselected);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayCameraControllerTest, CustomThirdPersonNonZeroRollExitClearsOverride) {
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_custom_tp_roll";
+    cameraTrack.name = "Custom Third Person Roll";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.mode                     = playback::state::editing::model::CameraKeyframeMode::ThirdPerson;
+    kf.thirdPersonCustom        = true;
+    kf.thirdPersonDistance      = 6.0f;
+    kf.thirdPersonYaw           = 0.0f;
+    kf.thirdPersonPitch         = 10.0f;
+    kf.thirdPersonRoll          = 15.0f;
+    kf.thirdPersonFov           = 70.0f;
+    kf.thirdPersonCollideBlocks = false;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::string("cam_custom_tp_roll"),
+        false,
+        std::vector<int>{},
+        playback::keyframe::SubjectViewSampler{},
+        sampleEye
+    );
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    LivePose                           live{10.0f, 70.0f, 14.0f, 0.0f, 10.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{20, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    auto const play = eval();
+    EXPECT_TRUE(play.applyOverride);
+    EXPECT_FLOAT_EQ(play.roll, 15.0f);
+
+    // Pause holds custom 3P with its roll.
+    in.isPaused       = true;
+    auto const paused = eval();
+    EXPECT_TRUE(paused.applyOverride);
+    EXPECT_FALSE(paused.clearOverride);
+    EXPECT_FLOAT_EQ(paused.roll, 15.0f);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Arrive at parked pose, then exit via pure rotation.
+    live              = {paused.x, paused.y, paused.z, paused.yaw, paused.pitch, 70.0f, true, true, true};
+    auto const parked = eval();
+    EXPECT_TRUE(parked.applyOverride);
+    EXPECT_FALSE(parked.clearOverride);
+
+    live.yaw += 18.0f;
+    auto const exited = eval();
+    EXPECT_TRUE(exited.clearOverride);
+    EXPECT_TRUE(exited.preserveLiveUserInput);
+    EXPECT_FALSE(exited.applyOverride);
+    EXPECT_TRUE(exited.setThirdPerson);
+    EXPECT_FALSE(exited.thirdPersonValue);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    // Subsequent paused frame stays in native free-cam without re-engaging roll override.
+    live.yaw += 5.0f;
+    auto const nextFree = eval();
+    EXPECT_FALSE(nextFree.applyOverride);
+    EXPECT_FALSE(nextFree.clearOverride);
+    EXPECT_FLOAT_EQ(cam.freeCamera().roll, 0.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
 TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) {
     ReplayCameraController cam;
     cam.setFullscreenNativeControl(true, true);
@@ -1176,6 +2126,91 @@ TEST(ReplayCameraControllerTest, UsesPreSampledPreviewAndReportsTimelineWant) {
     playback::keyframe::setPreviewCameraApplied(false);
 }
 
+TEST(ReplayCameraControllerTest, NonSpectatorReleasesOverrideAndResyncsLivePose) {
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true);
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(true);
+
+    auto const timeline = makeConstantPreviewTimeline();
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    playback::keyframe::CameraRenderState const anchor{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 0.0f, 75.0f};
+    LivePose const                              oldLive{10.0f, 70.0f, 20.0f, 30.0f, 5.0f, 70.0f, true};
+    auto const activeOut = cam.evaluateFrame(
+        true,
+        false,
+        ReplaySampleTime{20, 1},
+        anchor,
+        {},
+        oldLive,
+        {},
+        {},
+        42,
+        {.isPaused = true}
+    );
+    EXPECT_TRUE(activeOut.applyOverride);
+    EXPECT_TRUE(cam.hasActiveOverride());
+    EXPECT_TRUE(cam.isFollowingRecordedPlayer());
+
+    // Simulate an active roll and paused preview park while following before switching out of Spectator.
+    cam.parkPlayingPreviewAt({15.0f, 80.0f, 25.0f, 40.0f, -10.0f, 18.0f, 65.0f});
+    playback::keyframe::setPreviewCameraApplied(true);
+
+    LivePose const movedLive{55.0f, 64.0f, -40.0f, 125.0f, -15.0f, 72.0f, true};
+    auto const yieldOut = cam.evaluateFrame(
+        true,
+        false,
+        ReplaySampleTime{20, 1},
+        anchor,
+        {},
+        movedLive,
+        {},
+        {},
+        42,
+        {.isPaused = true, .nonSpectator = true}
+    );
+    EXPECT_FALSE(yieldOut.applyOverride);
+    EXPECT_TRUE(yieldOut.clearOverride);
+    EXPECT_TRUE(yieldOut.preserveLiveUserInput);
+    EXPECT_FALSE(cam.hasActiveOverride());
+    EXPECT_FALSE(cam.isFollowingRecordedPlayer());
+    EXPECT_FALSE(cam.timelinePreviewActive());
+    EXPECT_FALSE(playback::keyframe::wasPreviewCameraApplied());
+    auto const yieldedPose = cam.freeCamera();
+    EXPECT_NEAR(yieldedPose.x, 55.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.y, 64.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.z, -40.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.yaw, 125.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.pitch, -15.0f, 1e-3f);
+    EXPECT_NEAR(yieldedPose.fov, 72.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(yieldedPose.roll, 0.0f);
+
+    // Returning to Spectator while paused must not snap back to the stale paused park pose.
+    auto const resumedOut = cam.evaluateFrame(
+        true,
+        false,
+        std::nullopt,
+        std::nullopt,
+        {},
+        movedLive,
+        {},
+        {},
+        std::nullopt,
+        {.isPaused = true, .nonSpectator = false}
+    );
+    EXPECT_FALSE(resumedOut.applyOverride);
+    EXPECT_FALSE(resumedOut.clearOverride);
+    auto const resumedPose = cam.freeCamera();
+    EXPECT_NEAR(resumedPose.x, 55.0f, 1e-3f);
+    EXPECT_NEAR(resumedPose.y, 64.0f, 1e-3f);
+    EXPECT_NEAR(resumedPose.z, -40.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(resumedPose.roll, 0.0f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
 // --- ReplayEntityRoster tests ---
 
 TEST(ReplayEntityRosterTest, TracksPlayersAndActorsFromSpawnPackets) {
@@ -1212,6 +2247,37 @@ TEST(ReplayEntityRosterTest, RemoteAddPlayerWithSameUuidCannotReplaceRecorder) {
     EXPECT_TRUE(entities.front().recorder);
     EXPECT_TRUE(entities.front().choice.empty());
     EXPECT_EQ(entities.front().label, "Original");
+}
+
+TEST(ReplayEntityRosterTest, StartGameDoesNotCreateDuplicatePlayerAlongsideLocalAddPlayer) {
+    ReplayEntityRoster roster;
+    ByteBuffer         sgBuf;
+    sgBuf.writeVarInt64(12345);
+    sgBuf.writeUnsignedVarInt64(987654ULL);
+    sgBuf.writeVarInt(1);
+    sgBuf.writeFloat(10.0f);
+    sgBuf.writeFloat(64.0f);
+    sgBuf.writeFloat(20.0f);
+    sgBuf.writeFloat(0.0f);
+    sgBuf.writeFloat(90.0f);
+    roster.observePacket(PacketIds::StartGame, sgBuf.view(), false);
+    EXPECT_EQ(roster.size(), 0u);
+    EXPECT_FALSE(roster.isKnownPlayer(12345));
+
+    MinimalAddPlayerSpec localPlayer{};
+    localPlayer.uuid      = kSyntheticRecordedPlayerUuid;
+    localPlayer.runtimeId = kRecordedPlayerRuntimeId;
+    localPlayer.uniqueId  = kRecordedPlayerUniqueId;
+    localPlayer.name      = "Recorder";
+    roster.observePacket(PacketIds::AddPlayer, protocol::encodeMinimalAddPlayer(localPlayer), true);
+
+    auto const entities = roster.toWorldEntities();
+    ASSERT_EQ(entities.size(), 1u);
+    EXPECT_TRUE(entities.front().player);
+    EXPECT_TRUE(entities.front().recorder);
+    EXPECT_EQ(roster.resolveRuntimeId(kRecordedPlayerUniqueId), std::optional<uint64_t>{kRecordedPlayerRuntimeId});
+    EXPECT_FALSE(roster.resolveRuntimeId(12345).has_value());
+    EXPECT_EQ(entities.front().label, "Recorder");
 }
 
 TEST(PacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsNewIdentity) {
@@ -1484,6 +2550,15 @@ TEST(ReplayWorldSpecTest, GeneratesReplayWorldIds) {
     EXPECT_TRUE(isReplayWorldId(id2));
     EXPECT_NE(id1, id2);
     EXPECT_FALSE(isReplayWorldId("MyWorld"));
+}
+
+TEST(ReplayWorldSpecTest, WorldLaunchAdmission) {
+    auto const id = createReplayWorldId();
+    for (int const dimension : {-1, 0, 1, 2, 3}) {
+        EXPECT_FALSE(isValidReplayLaunchTarget("", dimension));
+        EXPECT_FALSE(isValidReplayLaunchTarget("MyWorld", dimension));
+        EXPECT_EQ(isValidReplayLaunchTarget(id, dimension), dimension == 0 || dimension == 1 || dimension == 2);
+    }
 }
 
 TEST(ReplayWorldSpecTest, RequiresCanonicalUuidAfterReplayWorldPrefix) {
@@ -2345,6 +3420,97 @@ TEST(ReplayReloadStateTest, EvaluatesBlockingScreenStartMenuAndTimeouts) {
         in.elapsedMs        = kPendingReloadTimeoutMs + 1;
         EXPECT_EQ(evaluatePendingReload(in), PendingReloadAction::AbortTimeout);
     }
+}
+
+TEST(ReplayReloadStateTest, ReturnToStart) {
+    ReturnToStartInputs in;
+    in.outsideWorld      = true;
+    in.leaveDone         = true;
+    in.canPopToStartMenu = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+
+    in.armed = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+    in.sinceLastPopMs = 499;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.sinceLastPopMs = 500;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+
+    in.menu.scheduledPopCount = -1;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.menu.scheduledPopCount = 1;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.menu.scheduledPopCount = 0;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+
+    in.loadingScreenVisible = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.loadingScreenVisible = false;
+    in.canPopToStartMenu    = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.canPopToStartMenu = true;
+    in.leaveDone         = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.leaveDone    = true;
+    in.outsideWorld = false;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Wait);
+    in.inNonReplayWorld = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+
+    in.inNonReplayWorld = false;
+    in.outsideWorld     = true;
+    in.menu.onStartMenu = true;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+    in.menu.onStartMenu = false;
+    in.elapsedMs        = 14999;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::PopToStartMenu);
+    in.elapsedMs = 15000;
+    EXPECT_EQ(evaluateReturnToStart(in), ReturnToStartAction::Finish);
+}
+
+TEST(ReplayReloadStateTest, InfersClientStartMenuOnStackFromPostLeavePoppableScreens) {
+    EXPECT_TRUE(inferClientStartMenuOnStack(true, true, false, true, "hud_screen"));
+    EXPECT_TRUE(inferClientStartMenuOnStack(false, false, true, false, "play_screen"));
+    EXPECT_TRUE(inferClientStartMenuOnStack(false, false, true, false, "ui://play"));
+
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, true, true, false, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, false, false, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, true, "play_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, ""));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, "pause_screen"));
+    EXPECT_FALSE(inferClientStartMenuOnStack(false, false, true, false, "hud_screen"));
+}
+
+TEST(SimulationModePolicyTest, ClearSeekPendingMatchesIsolatedAndJoinedState) {
+    game::SimulationMode previous{};
+    previous.isolated = true;
+    previous.joined   = true;
+
+    for (bool isolated : {false, true}) {
+        for (bool joined : {false, true}) {
+            game::SimulationMode requested{};
+            requested.isolated = isolated;
+            requested.joined   = joined;
+            auto const plan    = planSimulationModeTransition(previous, requested, {}, {});
+            EXPECT_EQ(plan.decision, SimulationModeDecision::Accept);
+            EXPECT_EQ(plan.clearSeekPending, !isolated || !joined);
+        }
+    }
+
+    game::SimulationMode invalid{};
+    invalid.timeScale = 0.f;
+    auto const invalidPlan = planSimulationModeTransition(previous, invalid, {}, {});
+    EXPECT_EQ(invalidPlan.decision, SimulationModeDecision::Invalid);
+    EXPECT_FALSE(invalidPlan.clearSeekPending);
+
+    previous.gateClientTicks = true;
+    previous.grantTick       = 3u;
+    game::SimulationMode busy{};
+    busy.gateClientTicks = true;
+    busy.grantTick       = 4u;
+    auto const busyPlan = planSimulationModeTransition(previous, busy, {}, {});
+    EXPECT_EQ(busyPlan.decision, SimulationModeDecision::Busy);
+    EXPECT_FALSE(busyPlan.clearSeekPending);
 }
 
 TEST(ReplayWorldDriverTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {
@@ -3770,6 +4936,480 @@ TEST(PacketStreamerTest, SuppressesOverriddenUpdateBlockPacket) {
     EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{passthroughPkt});
 }
 
+TEST(BlockOverridePolicyTest, ScopedInternalBlockWriteGuardNestsAndRestores) {
+    EXPECT_FALSE(isInternalBlockWrite());
+    {
+        ScopedInternalBlockWriteGuard outer;
+        EXPECT_TRUE(isInternalBlockWrite());
+        {
+            ScopedInternalBlockWriteGuard inner;
+            EXPECT_TRUE(isInternalBlockWrite());
+        }
+        EXPECT_TRUE(isInternalBlockWrite());
+    }
+    EXPECT_FALSE(isInternalBlockWrite());
+}
+
+TEST(BlockOverridePolicyTest, FilterUpdateSubChunkBlocksHandlesPartialFullWrongScopeAndMalformed) {
+    struct Entry {
+        int32_t  x;
+        int32_t  y;
+        int32_t  z;
+        uint32_t runtimeId;
+        uint32_t flags;
+        uint64_t actorId;
+        uint64_t transition;
+    };
+    auto encode = [](int32_t ox, int32_t oy, int32_t oz, std::vector<Entry> const& stdEntries,
+                     std::vector<Entry> const& extraEntries, bool signedY) {
+        ByteBuffer buf;
+        buf.writeVarInt(ox);
+        buf.writeVarInt(oy);
+        buf.writeVarInt(oz);
+        auto writeList = [&](std::vector<Entry> const& list) {
+            buf.writeUnsignedVarInt(static_cast<uint32_t>(list.size()));
+            for (auto const& e : list) {
+                buf.writeVarInt(e.x);
+                if (signedY) {
+                    buf.writeVarInt(e.y);
+                } else {
+                    buf.writeUnsignedVarInt(static_cast<uint32_t>(e.y));
+                }
+                buf.writeVarInt(e.z);
+                buf.writeUnsignedVarInt(e.runtimeId);
+                buf.writeUnsignedVarInt(e.flags);
+                buf.writeUnsignedVarInt64(e.actorId);
+                buf.writeUnsignedVarInt64(e.transition);
+            }
+        };
+        writeList(stdEntries);
+        writeList(extraEntries);
+        return std::string(buf.view());
+    };
+    auto asString = [](std::vector<uint8_t> const& bytes) {
+        return std::string(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+    };
+
+    Entry const stdDrop{1, -5, 2, 100u, 3u, 11u, 1u};
+    Entry const stdKeep{2, -5, 2, 200u, 1u, 22u, 2u};
+    Entry const extraDrop{1, -5, 2, 300u, 2u, 33u, 0u};
+    Entry const extraKeep{3, 64, 4, 400u, 3u, 44u, 1u};
+
+    auto const fullPayload     = encode(0, 0, 0, {stdDrop, stdKeep}, {extraKeep}, true);
+    auto const expectedPartial = encode(0, 0, 0, {stdKeep}, {extraKeep}, true);
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = 0, .x = 1, .y = -5, .z = 2, .layer = 0u, .canonical = "minecraft:air"});
+
+    // Partial drop preserves non-overridden entries verbatim (same dim & layer only).
+    auto const partial =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, fullPayload, 0, 944, overrides);
+    EXPECT_TRUE(partial.changed);
+    EXPECT_FALSE(partial.suppressAll);
+    EXPECT_EQ(asString(partial.rewrittenPayload), expectedPartial);
+
+    // Wrong dim is untouched.
+    auto const wrongDim =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, fullPayload, 1, 944, overrides);
+    EXPECT_FALSE(wrongDim.changed);
+    EXPECT_FALSE(wrongDim.suppressAll);
+
+    // Wrong layer is untouched.
+    auto const layer1Only = encode(0, 0, 0, {}, {extraDrop}, true);
+    auto const wrongLayer =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, layer1Only, 0, 944, overrides);
+    EXPECT_FALSE(wrongLayer.changed);
+    EXPECT_FALSE(wrongLayer.suppressAll);
+
+    // Full drop across both std and extra sets suppressAll = true.
+    overrides.set({.dim = 0, .x = 1, .y = -5, .z = 2, .layer = 1u, .canonical = "minecraft:air"});
+    auto const bothLayersPayload = encode(0, 0, 0, {stdDrop}, {extraDrop}, true);
+    auto const fullDrop =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bothLayersPayload, 0, 944, overrides);
+    EXPECT_TRUE(fullDrop.changed);
+    EXPECT_TRUE(fullDrop.suppressAll);
+    EXPECT_TRUE(fullDrop.rewrittenPayload.empty());
+
+    // Legacy protocol (<944) uses unsigned Y encoding.
+    Entry const legacyDrop{1, 200, 2, 100u, 3u, 0u, 0u};
+    model::BlockOverrideSet legacyOverrides;
+    legacyOverrides.set({.dim = 0, .x = 1, .y = 200, .z = 2, .layer = 0u, .canonical = "minecraft:stone"});
+    auto const legacyPayload = encode(0, 12, 0, {legacyDrop}, {}, false);
+    auto const legacyResult =
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, legacyPayload, 0, 900, legacyOverrides);
+    EXPECT_TRUE(legacyResult.changed);
+    EXPECT_TRUE(legacyResult.suppressAll);
+
+    // SubChunkPacket (174) must stay completely untouched.
+    auto const subChunkRes =
+        filterUpdateSubChunkBlocksPacket(PacketIds::SubChunkPacket, bothLayersPayload, 0, 944, overrides);
+    EXPECT_FALSE(subChunkRes.changed);
+    EXPECT_FALSE(subChunkRes.suppressAll);
+
+    // Malformed payloads fail-open.
+    EXPECT_FALSE(filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, {}, 0, 944, overrides).changed);
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(
+            PacketIds::UpdateSubChunkBlocks,
+            std::string_view(bothLayersPayload).substr(0, bothLayersPayload.size() - 1),
+            0,
+            944,
+            overrides
+        )
+            .changed
+    );
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bothLayersPayload + "\x01", 0, 944, overrides)
+            .changed
+    );
+    ByteBuffer bogusCount;
+    bogusCount.writeVarInt(0);
+    bogusCount.writeVarInt(0);
+    bogusCount.writeVarInt(0);
+    bogusCount.writeUnsignedVarInt(4097u);
+    EXPECT_FALSE(
+        filterUpdateSubChunkBlocksPacket(PacketIds::UpdateSubChunkBlocks, bogusCount.view(), 0, 944, overrides).changed
+    );
+}
+
+TEST(PacketStreamerTest, FiltersAndSuppressesUpdateSubChunkBlocksPacket) {
+    ReplayTestContext gameTest;
+    PacketStreamer    streamer(gameTest.ctx);
+    auto const        guard   = game::client::sessionState(gameTest.ctx).guard;
+    auto const        proto   = game::system::protocolVersion(gameTest.ctx);
+    bool const        signedY = proto >= kSignedUpdateBlockYProtocolVersion;
+
+    auto encode = [signedY](int32_t x, int32_t y, int32_t z, uint32_t runtimeId, bool includeSecond) {
+        ByteBuffer buf;
+        buf.writeVarInt(0);
+        buf.writeVarInt(4);
+        buf.writeVarInt(0);
+        buf.writeUnsignedVarInt(includeSecond ? 2u : 1u);
+        auto writeEntry = [&](int32_t ex, int32_t ey, int32_t ez, uint32_t rid) {
+            buf.writeVarInt(ex);
+            if (signedY) buf.writeVarInt(ey);
+            else buf.writeUnsignedVarInt(static_cast<uint32_t>(ey));
+            buf.writeVarInt(ez);
+            buf.writeUnsignedVarInt(rid);
+            buf.writeUnsignedVarInt(3u);
+            buf.writeUnsignedVarInt64(0u);
+            buf.writeUnsignedVarInt64(0u);
+        };
+        writeEntry(x, y, z, runtimeId);
+        if (includeSecond) writeEntry(x + 1, y, z, runtimeId + 1u);
+        buf.writeUnsignedVarInt(0u); // extra
+        return std::string(buf.view());
+    };
+
+    auto const mixedPayload    = encode(3, 64, -7, 55u, true);
+    auto const expectedKept    = encode(4, 64, -7, 56u, false);
+    auto const suppressedOnly  = encode(3, 64, -7, 55u, false);
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 3, .y = 64, .z = -7, .layer = 0u, .canonical = "minecraft:air"});
+    streamer.setBlockOverrides(overrides);
+    streamer.beginExternalStream();
+    auto const t1 = streamer.enqueueTrackedPacket(PacketIds::UpdateSubChunkBlocks, suppressedOnly);
+    auto const t2 = streamer.enqueueTrackedPacket(PacketIds::UpdateSubChunkBlocks, mixedPayload);
+    ASSERT_TRUE(t1.has_value());
+    ASSERT_TRUE(t2.has_value());
+    streamer.pumpOnGameThread(guard, true);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t1));
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*t2));
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateSubChunkBlocks), std::vector<std::string>{expectedKept});
+}
+
+TEST(PersistentChunkCodecTest, ClassifiesPersistentBlockAndEquipmentPackets) {
+    using format::PersistentPacketKind;
+    using format::classifyPersistentPacket;
+
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateBlock), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateBlockSynced), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::UpdateSubChunkBlocks), PersistentPacketKind::BlockUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::PlayerEquipment), PersistentPacketKind::ItemUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::MobArmorEquipment), PersistentPacketKind::ItemUpdate);
+    EXPECT_EQ(classifyPersistentPacket(PacketIds::BlockActorData), PersistentPacketKind::Ignore);
+    EXPECT_EQ(classifyPersistentPacket(0), PersistentPacketKind::Ignore);
+}
+
+TEST(PersistentChunkCodecTest, BlockPreflightChecksLayerAndHeightBeforeChunkState) {
+    using Action = format::PersistentBlockPreflightAction;
+    using format::preflightPersistentBlockUpdate;
+
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, -64, -64, 320, true, false), Action::Proceed);
+    EXPECT_EQ(preflightPersistentBlockUpdate(1, 319, -64, 320, true, false), Action::Proceed);
+    EXPECT_EQ(preflightPersistentBlockUpdate(2, 64, -64, 320, true, false), Action::FailInvalidLayer);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, -65, -64, 320, true, false), Action::FailOutOfHeight);
+    EXPECT_EQ(preflightPersistentBlockUpdate(1, 320, -64, 320, false, false), Action::FailOutOfHeight);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, false, false), Action::DeferMissingChunk);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, false, true), Action::DeferMissingChunk);
+    EXPECT_EQ(preflightPersistentBlockUpdate(0, 64, -64, 320, true, true), Action::SkipIdempotent);
+}
+
+TEST(PersistentChunkCodecTest, EffectiveAppliedCountIncludesIdempotentUpdatesAndExcludesFailures) {
+    EXPECT_EQ(format::effectiveAppliedBlockCount({.applied = 3, .idempotent = 2, .failed = 1}), 5u);
+    EXPECT_EQ(format::effectiveAppliedBlockCount({.failed = 4}), 0u);
+}
+
+TEST(PersistentChunkCodecTest, ItemDecodeRequiresNbtOnlyForNonEmptyItems) {
+    using format::PersistentItemDecodeMode;
+    using format::planPersistentItemDecode;
+
+    EXPECT_EQ(planPersistentItemDecode(false, false), PersistentItemDecodeMode::ClearEmpty);
+    EXPECT_EQ(planPersistentItemDecode(false, true), PersistentItemDecodeMode::ClearEmpty);
+    EXPECT_EQ(planPersistentItemDecode(true, true), PersistentItemDecodeMode::DecodeNonEmpty);
+    EXPECT_EQ(planPersistentItemDecode(true, false), PersistentItemDecodeMode::InvalidMissingNbt);
+}
+
+TEST(PersistentChunkCodecTest, EquipmentContainersMapOnlyToHandSlots) {
+    using format::PersistentItemSlotKind;
+    using format::mapEquipmentContainerToPersistentSlot;
+
+    EXPECT_EQ(mapEquipmentContainerToPersistentSlot(0), PersistentItemSlotKind::MainHand);
+    EXPECT_EQ(mapEquipmentContainerToPersistentSlot(119), PersistentItemSlotKind::Offhand);
+    EXPECT_FALSE(mapEquipmentContainerToPersistentSlot(120).has_value());
+    EXPECT_FALSE(mapEquipmentContainerToPersistentSlot(1).has_value());
+}
+
+TEST(PersistentChunkCodecTest, PersistentBlockTargetLayerVersion) {
+    using format::BlockNbtVersionAction;
+    using format::planBlockNbtVersion;
+
+    EXPECT_EQ(planBlockNbtVersion(false, false, std::nullopt, 20, 30).action, BlockNbtVersionAction::Fail);
+    EXPECT_EQ(planBlockNbtVersion(true, true, std::nullopt, 20, 30).action, BlockNbtVersionAction::Fail);
+
+    auto const encoded = planBlockNbtVersion(true, true, 10, 20, 30);
+    EXPECT_EQ(encoded.action, BlockNbtVersionAction::Keep);
+    EXPECT_EQ(encoded.targetVersion, 10);
+
+    auto const existing = planBlockNbtVersion(true, false, std::nullopt, 20, 30);
+    EXPECT_EQ(existing.action, BlockNbtVersionAction::Patch);
+    EXPECT_EQ(existing.targetVersion, 20);
+
+    auto const palette = planBlockNbtVersion(true, false, std::nullopt, std::nullopt, 30);
+    EXPECT_EQ(palette.action, BlockNbtVersionAction::Patch);
+    EXPECT_EQ(palette.targetVersion, 30);
+
+    auto const missing = planBlockNbtVersion(true, false, std::nullopt, std::nullopt, std::nullopt);
+    EXPECT_EQ(missing.action, BlockNbtVersionAction::Defer);
+}
+
+TEST(WorldDriverTest, ApplyPersistentBlockUpdatesFiltersOverriddenEntries) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, true);
+    auto const guard = game::client::sessionState(gameTest.ctx).guard;
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = "minecraft:air"});
+    driver.setBlockOverrides(overrides);
+    EXPECT_TRUE(driver.hasBlockOverrides());
+
+    // Batch with overridden entry, different layer, and different coord.
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = guard.dimensionId,
+            .entries     = {
+                {1, 64, 2, 0u, "drop_layer0"},
+                {1, 64, 2, 1u, "keep_layer1"},
+                {2, 64, 2, 0u, "keep_other_coord"},
+            },
+        }
+    );
+    // Single-entry overload passes dimensionId == -1 and must still resolve against active guard dimension.
+    driver.applyPersistentBlockUpdate({1, 64, 2, 0u, "drop_single"});
+    // Enqueue before override is added, verify flush still filters it.
+    driver.applyPersistentBlockUpdate({5, 65, 6, 0u, "drop_at_flush"});
+    overrides.set({.dim = guard.dimensionId, .x = 5, .y = 65, .z = 6, .layer = 0u, .canonical = "minecraft:stone"});
+    driver.setBlockOverrides(overrides);
+
+    drainWorld(driver);
+    auto const blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 4u);
+    EXPECT_EQ(blocks[0].blockNbt, "keep_layer1");
+    EXPECT_EQ(blocks[1].blockNbt, "keep_other_coord");
+    EXPECT_EQ(blocks[2].x, 1);
+    EXPECT_EQ(blocks[2].y, 64);
+    EXPECT_EQ(blocks[2].z, 2);
+    EXPECT_EQ(blocks[2].layer, 0u);
+    EXPECT_EQ(blocks[2].blockNbt, encodeCanonicalBlockNbt("minecraft:air"));
+    EXPECT_EQ(blocks[3].x, 5);
+    EXPECT_EQ(blocks[3].y, 65);
+    EXPECT_EQ(blocks[3].z, 6);
+    EXPECT_EQ(blocks[3].layer, 0u);
+    EXPECT_EQ(blocks[3].blockNbt, encodeCanonicalBlockNbt("minecraft:stone"));
+}
+
+TEST(BlockOverridePolicyTest, EncodeCanonicalBlockNbtHandlesSimpleStatesAndInvalid) {
+    auto readU16Le = [](std::string_view& bytes) -> std::optional<uint16_t> {
+        if (bytes.size() < 2u) return std::nullopt;
+        auto const lo = static_cast<uint8_t>(bytes[0]);
+        auto const hi = static_cast<uint8_t>(bytes[1]);
+        bytes.remove_prefix(2u);
+        return static_cast<uint16_t>(lo | (hi << 8));
+    };
+    auto readI32Le = [](std::string_view& bytes) -> std::optional<int32_t> {
+        if (bytes.size() < 4u) return std::nullopt;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<std::size_t>(i)])) << (i * 8);
+        }
+        bytes.remove_prefix(4u);
+        return static_cast<int32_t>(v);
+    };
+    auto readStr = [&](std::string_view& bytes) -> std::optional<std::string_view> {
+        auto const len = readU16Le(bytes);
+        if (!len || bytes.size() < *len) return std::nullopt;
+        auto const s = bytes.substr(0, *len);
+        bytes.remove_prefix(*len);
+        return s;
+    };
+
+    // Simple block with empty states compound.
+    auto const airNbt = encodeCanonicalBlockNbt("minecraft:air");
+    ASSERT_FALSE(airNbt.empty());
+    std::string_view airCursor = airNbt;
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x0au);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{""});
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x08u);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"name"});
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"minecraft:air"});
+    ASSERT_EQ(static_cast<uint8_t>(airCursor.front()), 0x0au);
+    airCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(airCursor), std::optional<std::string_view>{"states"});
+    ASSERT_EQ(airCursor.size(), 2u);
+    EXPECT_EQ(static_cast<uint8_t>(airCursor[0]), 0x00u);
+    EXPECT_EQ(static_cast<uint8_t>(airCursor[1]), 0x00u);
+
+    // Block with int and bool states.
+    auto const stairNbt =
+        encodeCanonicalBlockNbt("minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]");
+    ASSERT_FALSE(stairNbt.empty());
+    std::string_view stairCursor = stairNbt;
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x0au);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{""});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x08u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"name"});
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"minecraft:oak_stairs"});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x0au);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"states"});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x03u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"facing_direction"});
+    EXPECT_EQ(readI32Le(stairCursor), std::optional<int32_t>{2});
+    ASSERT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x01u);
+    stairCursor.remove_prefix(1u);
+    EXPECT_EQ(readStr(stairCursor), std::optional<std::string_view>{"upside_down_bit"});
+    ASSERT_FALSE(stairCursor.empty());
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor.front()), 0x01u);
+    stairCursor.remove_prefix(1u);
+    ASSERT_EQ(stairCursor.size(), 2u);
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor[0]), 0x00u);
+    EXPECT_EQ(static_cast<uint8_t>(stairCursor[1]), 0x00u);
+
+    // Empty / invalid inputs return empty string.
+    EXPECT_TRUE(encodeCanonicalBlockNbt("").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("   ").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("[facing_direction=2]").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("minecraft:stone[").empty());
+    EXPECT_TRUE(encodeCanonicalBlockNbt("minecraft:stone[bad_pair]").empty());
+}
+
+TEST(BlockOverridePolicyTest, DecodeCanonicalBlockFromNbtRoundTripsAndRejectsMalformed) {
+    EXPECT_EQ(decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:air")), "minecraft:air");
+    EXPECT_EQ(decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:stone")), "minecraft:stone");
+    EXPECT_EQ(
+        decodeCanonicalBlockFromNbt(
+            encodeCanonicalBlockNbt("minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]")
+        ),
+        "minecraft:oak_stairs[facing_direction=2,upside_down_bit=true]"
+    );
+    EXPECT_EQ(
+        decodeCanonicalBlockFromNbt(encodeCanonicalBlockNbt("minecraft:stone[b=1,a=2]")),
+        "minecraft:stone[a=2,b=1]"
+    );
+
+    auto const airNbt = encodeCanonicalBlockNbt("minecraft:air");
+    ASSERT_GT(airNbt.size(), 1u);
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt("").empty());
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt(std::string_view(airNbt).substr(0, airNbt.size() - 1u)).empty());
+
+    // CompoundTag with empty "states" and missing "name".
+    std::string const missingNameNbt = {
+        '\x0a', '\x00', '\x00',
+        '\x0a', '\x06', '\x00', 's', 't', 'a', 't', 'e', 's',
+        '\x00',
+        '\x00',
+    };
+    EXPECT_TRUE(decodeCanonicalBlockFromNbt(missingNameNbt).empty());
+}
+
+TEST(BlockOverridePolicyTest, LocalBlockOverrideListenerSuppressesInternalWritesAndDeliversOutsideGuard) {
+    struct ScopedListenerReset {
+        ~ScopedListenerReset() { setLocalBlockOverrideListener({}); }
+    } resetGuard;
+
+    std::vector<model::BlockOverrideEntry> captured;
+    setLocalBlockOverrideListener([&captured](model::BlockOverrideEntry entry) {
+        captured.push_back(std::move(entry));
+    });
+
+    {
+        ScopedInternalBlockWriteGuard internal;
+        notifyLocalBlockOverride({.dim = 0, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = "minecraft:stone"});
+    }
+    EXPECT_TRUE(captured.empty());
+
+    notifyLocalBlockOverride({.dim = 0, .x = 1, .y = 64, .z = 2, .layer = 0u, .canonical = ""});
+    EXPECT_TRUE(captured.empty());
+
+    notifyLocalBlockOverride({.dim = 0, .x = 3, .y = 65, .z = -4, .layer = 1u, .canonical = "minecraft:water"});
+    ASSERT_EQ(captured.size(), 1u);
+    EXPECT_EQ(captured[0].dim, 0);
+    EXPECT_EQ(captured[0].x, 3);
+    EXPECT_EQ(captured[0].y, 65);
+    EXPECT_EQ(captured[0].z, -4);
+    EXPECT_EQ(captured[0].layer, 1u);
+    EXPECT_EQ(captured[0].canonical, "minecraft:water");
+}
+
+TEST(WorldDriverTest, ReapplyBlockOverridesFiltersByDimAndWorksInSameVersionMode) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, false); // SameProtocol (mCrossVersionMode == false)
+    auto const guard = game::client::sessionState(gameTest.ctx).guard;
+
+    model::BlockOverrideSet overrides;
+    overrides.set({.dim = guard.dimensionId, .x = 10, .y = 70, .z = -5, .layer = 0u, .canonical = "minecraft:air"});
+    overrides.set(
+        {.dim = guard.dimensionId + 1, .x = 11, .y = 70, .z = -5, .layer = 0u, .canonical = "minecraft:stone"}
+    );
+    overrides.set({.dim = guard.dimensionId, .x = 12, .y = 70, .z = -5, .layer = 0u, .canonical = ""});
+    driver.setBlockOverrides(overrides);
+
+    driver.reapplyBlockOverrides();
+    auto blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 1u);
+    EXPECT_EQ(blocks[0].x, 10);
+    EXPECT_EQ(blocks[0].y, 70);
+    EXPECT_EQ(blocks[0].z, -5);
+    EXPECT_EQ(blocks[0].layer, 0u);
+    EXPECT_EQ(blocks[0].blockNbt, encodeCanonicalBlockNbt("minecraft:air"));
+
+    // Same revision & guard without force must not re-apply.
+    driver.reapplyBlockOverrides(false);
+    EXPECT_EQ(fake::tracePersistentBlocks(gameTest.ctx).size(), 1u);
+
+    // Force re-applies immediately even when revision is unchanged.
+    driver.reapplyBlockOverrides(true);
+    EXPECT_EQ(fake::tracePersistentBlocks(gameTest.ctx).size(), 2u);
+}
+
 TEST(PacketStreamerTest, PumpOnGameThreadDrainsMultipleBatchesUnderDeadlineAndHonorsExpiry) {
     ReplayTestContext gameTest;
     PacketStreamer    streamer(gameTest.ctx);
@@ -3875,6 +5515,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     std::vector<std::string> seenPayloads;
     std::vector<int8_t>      notified;
     int                      applyCalls = 0;
+    int                      dirtyCalls = 0;
 
     ChunkDispatchHooks hooks;
     hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
@@ -3887,7 +5528,10 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
         notified.push_back(y);
         return true;
     };
-    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++dirtyCalls;
+        return true;
+    };
 
     constexpr int64_t kNowNs = 1'000'000'000LL;
     ChunkInjectionQueue queue;
@@ -3900,6 +5544,9 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(applyCalls, 1);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
+    EXPECT_TRUE(notified.empty());
+    EXPECT_EQ(dirtyCalls, 0);
 
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 10'000'000LL, hooks), ChunkDrainStatus::Completed);
     EXPECT_EQ(applyCalls, 2);
@@ -3909,7 +5556,73 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyRetriesWithoutDroppingOrFailing) {
     EXPECT_EQ(queue.pendingPacketCount(), 0u);
     EXPECT_EQ(queue.pendingColumnCount(), 0u);
     EXPECT_TRUE(queue.isSettled());
-    EXPECT_FALSE(notified.empty());
+    EXPECT_EQ(notified.size(), 1u);
+    EXPECT_EQ(dirtyCalls, 1);
+}
+
+TEST(ChunkInjectionQueueTest, SubChunkBusyPreservesPendingAndLeaseWithoutDuplicateApply) {
+    auto col0 = makeTerrainColumn(0);
+    col0.subChunks = {{.offsetY = 0, .serializedSubChunk = "sec0"}};
+    auto col1 = makeTerrainColumn(0);
+    col1.subChunks = {{.offsetY = 1, .serializedSubChunk = "sec1"}};
+    auto const encoded0 = protocol::encodePersistentChunkPackets(col0);
+    auto const encoded1 = protocol::encodePersistentChunkPackets(col1);
+
+    int                 firstCalls  = 0;
+    int                 secondCalls = 0;
+    int                 dirtyCalls  = 0;
+    std::vector<int8_t> notified;
+
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view payload) {
+        if (payload == encoded0.subChunkPayload) {
+            ++firstCalls;
+            return SubChunkApplyResult::Applied;
+        }
+        ++secondCalls;
+        return secondCalls == 1 ? SubChunkApplyResult::Busy : SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t, int32_t, int8_t y) {
+        notified.push_back(y);
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++dirtyCalls;
+        return true;
+    };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, encoded0.levelChunkPayload},
+            {PacketIds::SubChunkPacket, encoded0.subChunkPayload},
+            {PacketIds::SubChunkPacket, encoded1.subChunkPayload},
+        },
+        false
+    ));
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(secondCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 1u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
+    EXPECT_TRUE(notified.empty());
+    EXPECT_EQ(dirtyCalls, 0);
+
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 10'000'000LL, hooks), ChunkDrainStatus::Completed);
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(secondCalls, 2);
+    ASSERT_EQ(notified.size(), 2u);
+    EXPECT_EQ(notified[0], static_cast<int8_t>(col0.minimumSubChunkY));
+    EXPECT_EQ(notified[1], static_cast<int8_t>(col1.minimumSubChunkY + 1));
+    EXPECT_EQ(dirtyCalls, 1);
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
 }
 
 TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
@@ -3927,7 +5640,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
 
     constexpr int64_t kNowNs = 1'000'000'000LL;
-    constexpr int64_t kWaitLimitNs = 10'000'000'000LL;
+    constexpr int64_t kWaitLimitNs = 30'000'000'000LL;
     ChunkInjectionQueue queue;
     ASSERT_TRUE(queue.enqueue(
         0,
@@ -3943,7 +5656,7 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs / 2, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(applyCalls, 2);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);
-    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 1u);
 
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs - 1, hooks), ChunkDrainStatus::StreamingContinue);
     EXPECT_EQ(queue.pendingPacketCount(), 1u);
@@ -3952,6 +5665,26 @@ TEST(ChunkInjectionQueueTest, SubChunkBusyTimesOutMonotonicallyAfterWaitLimit) {
     EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs, hooks), ChunkDrainStatus::Failed);
     EXPECT_EQ(applyCalls, callsBeforeTimeout);
     EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+}
+
+TEST(ChunkInjectionQueueTest, ColumnReadyAtWaitLimitCompletesOnSameDrain) {
+    auto const encoded = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    bool ready = false;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady  = [&](int32_t, int32_t, int32_t) { return ready; };
+    hooks.dispatchPacket = [](uint16_t, std::string_view) { return true; };
+    hooks.markChunkDirty = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+    constexpr int64_t kWaitLimitNs = 30'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, {{PacketIds::FullChunkData, encoded.levelChunkPayload}}, false));
+    ASSERT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::StreamingContinue);
+    ASSERT_EQ(queue.pendingColumnCount(), 1u);
+
+    ready = true;
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + kWaitLimitNs, hooks), ChunkDrainStatus::Completed);
     EXPECT_TRUE(queue.isSettled());
 }
 
@@ -3982,6 +5715,721 @@ TEST(ChunkInjectionQueueTest, SubChunkFailedCancelsImmediately) {
     EXPECT_EQ(queue.pendingPacketCount(), 0u);
     EXPECT_EQ(queue.pendingColumnCount(), 0u);
     EXPECT_TRUE(queue.isSettled());
+}
+
+TEST(ChunkInjectionQueueTest, SnapshotReusesUnchangedColumnsAndFinishesCleanly) {
+    auto makeSnapshot = []() {
+        auto const col0 = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+        auto const col1 = protocol::encodePersistentChunkPackets(makeTerrainColumn(1));
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0.levelChunkPayload},
+            {PacketIds::FullChunkData, col1.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1.subChunkPayload},
+        };
+    };
+
+    int                dispatched = 0;
+    int                applied    = 0;
+    int                notified   = 0;
+    int                marked     = 0;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t, int32_t, int8_t) {
+        ++notified;
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t, int32_t) {
+        ++marked;
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, makeSnapshot(), true));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dispatched, 2);
+    EXPECT_EQ(applied, 2);
+    EXPECT_EQ(notified, 2);
+    EXPECT_EQ(marked, 2);
+
+    dispatched = applied = notified = marked = 0;
+    ASSERT_TRUE(queue.enqueue(0, makeSnapshot(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_EQ(queue.pendingColumnCount(), 0u);
+    EXPECT_FALSE(queue.holdsReplay());
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::Idle);
+    EXPECT_EQ(dispatched, 0);
+    EXPECT_EQ(applied, 0);
+    EXPECT_EQ(notified, 0);
+    EXPECT_EQ(marked, 0);
+}
+
+TEST(ChunkInjectionQueueTest, SnapshotReinjectsChangedAndRemovedColumnsWithoutTouchingUnchanged) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto const col1Spec = makeTerrainColumn(1);
+    auto       col1Mod  = col1Spec;
+    col1Mod.subChunks[0].serializedSubChunk = "changed";
+
+    auto const col0Enc    = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col1Enc    = protocol::encodePersistentChunkPackets(col1Spec);
+    auto const col1ModEnc = protocol::encodePersistentChunkPackets(col1Mod);
+
+    std::vector<int32_t> notifiedCols;
+    std::vector<int32_t> dirtyCols;
+    int                  dispatched = 0;
+    int                  applied    = 0;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk        = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t x, int32_t, int8_t) {
+        notifiedCols.push_back(x);
+        return true;
+    };
+    hooks.markChunkDirty       = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+    dispatched = applied = 0;
+    notifiedCols.clear();
+    dirtyCols.clear();
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1ModEnc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1ModEnc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dispatched, 1);
+    EXPECT_EQ(applied, 1);
+    EXPECT_EQ(notifiedCols, (std::vector<int32_t>{1}));
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+    // Removing column 1 keeps unchanged column 0 intact and drops column 1 cache.
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        {
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+        },
+        true
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+    EXPECT_FALSE(queue.holdsReplay());
+    EXPECT_TRUE(queue.canReload(0, 0, -7, 0));
+    EXPECT_FALSE(queue.canReload(0, 1, -7, 0));
+}
+
+TEST(ChunkInjectionQueueTest, CancelInvalidateAndDimensionSwitchClearSnapshotReuse) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto       col0Dim1 = col0Spec;
+    col0Dim1.dimensionId = 1;
+    auto       col0Mut   = col0Spec;
+    col0Mut.subChunks[0].serializedSubChunk = "streamed";
+
+    auto const col0Enc     = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col0Dim1Enc = protocol::encodePersistentChunkPackets(col0Dim1);
+    auto const col0MutEnc  = protocol::encodePersistentChunkPackets(col0Mut);
+
+    auto makeCol0Batch = [&](protocol::EncodedPersistentChunkPackets const& enc) {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, enc.subChunkPayload},
+        };
+    };
+
+    bool               returnBusy = false;
+    ChunkDispatchHooks hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [&](std::string_view) {
+        return returnBusy ? SubChunkApplyResult::Busy : SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [](int32_t, int32_t, int32_t) { return true; };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+
+    // cancel() invalidates reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        queue.cancel();
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // resetWorldState() invalidates reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        queue.resetWorldState();
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // invalidateReceipt() disqualifies column from reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        EXPECT_TRUE(queue.invalidateReceipt(0, 0, -7, 0));
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Dimension switch clears reuse cache.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(1, makeCol0Batch(col0Dim1Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Streaming non-snapshot update disqualifies mutated column from reuse.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, {{PacketIds::SubChunkPacket, col0MutEnc.subChunkPayload}}, false));
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+
+    // Partial/incomplete column is never reused.
+    {
+        ChunkInjectionQueue queue;
+        returnBusy = true;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::HoldsReplay);
+        returnBusy = false;
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, CancelPendingForSnapshotPreservesOnlySettledColumns) {
+    auto const col0Spec = makeTerrainColumn(0);
+    auto const col1Spec = makeTerrainColumn(1);
+    auto       col0Dim1 = col0Spec;
+    col0Dim1.dimensionId = 1;
+
+    auto const col0Enc     = protocol::encodePersistentChunkPackets(col0Spec);
+    auto const col1Enc     = protocol::encodePersistentChunkPackets(col1Spec);
+    auto const col0Dim1Enc = protocol::encodePersistentChunkPackets(col0Dim1);
+
+    auto makeTwoColSnapshot = [&]() {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+        };
+    };
+    auto makeCol0Batch = [](auto const& enc) {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, enc.subChunkPayload},
+        };
+    };
+
+    bool                 col1Ready  = false;
+    int                  dispatched = 0;
+    int                  applied    = 0;
+    std::vector<int32_t> notifiedCols;
+    std::vector<int32_t> dirtyCols;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady = [&](int32_t, int32_t x, int32_t) { return x == 0 || col1Ready; };
+    hooks.dispatchPacket = [&](uint16_t, std::string_view) {
+        ++dispatched;
+        return true;
+    };
+    hooks.applySubChunk = [&](std::string_view) {
+        ++applied;
+        return SubChunkApplyResult::Applied;
+    };
+    hooks.notifySubChunkLoaded = [&](int32_t, int32_t x, int32_t, int8_t) {
+        notifiedCols.push_back(x);
+        return true;
+    };
+    hooks.markChunkDirty = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t kNowNs = 1'000'000'000LL;
+
+    // Settled col0 is preserved while partially applied col1 is cleared and re-injected.
+    {
+        ChunkInjectionQueue queue;
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::HoldsReplay);
+        EXPECT_EQ(dirtyCols, (std::vector<int32_t>{0}));
+
+        queue.cancelPendingForSnapshot();
+        EXPECT_EQ(queue.pendingPacketCount(), 0u);
+        EXPECT_EQ(queue.pendingColumnCount(), 0u);
+        EXPECT_FALSE(queue.holdsReplay());
+        EXPECT_TRUE(queue.isSettled());
+
+        dispatched = applied = 0;
+        notifiedCols.clear();
+        dirtyCols.clear();
+        col1Ready = true;
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::Idle);
+        EXPECT_EQ(dispatched, 0);
+        EXPECT_EQ(applied, 0);
+
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 2, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        EXPECT_EQ(dispatched, 1);
+        EXPECT_EQ(applied, 1);
+        EXPECT_EQ(notifiedCols, (std::vector<int32_t>{1}));
+        EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+        // Dimension switch after cancelPendingForSnapshot() still clears reuse cache.
+        queue.cancelPendingForSnapshot();
+        ASSERT_TRUE(queue.enqueue(1, makeCol0Batch(col0Dim1Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 3, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 4u);
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 4, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+        // Full cancel() still invalidates settled columns.
+        queue.cancel();
+        ASSERT_TRUE(queue.enqueue(0, makeTwoColSnapshot(), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 4u);
+    }
+
+    // Landing-only (not yet marked dirty) column is never reused after cancelPendingForSnapshot().
+    {
+        ChunkInjectionQueue queue;
+        col1Ready = true;
+        queue.setSeekBulkCatchUp(true);
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::Completed);
+        EXPECT_FALSE(queue.isSettled());
+
+        queue.cancelPendingForSnapshot();
+        EXPECT_TRUE(queue.isSettled());
+        queue.setSeekBulkCatchUp(false);
+
+        ASSERT_TRUE(queue.enqueue(0, makeCol0Batch(col0Enc), true));
+        EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, InvalidateColumnForcesReinjectionAndPreservesSiblings) {
+    auto const col0Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(0));
+    auto const col1Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(1));
+    auto const col2Enc = protocol::encodePersistentChunkPackets(makeTerrainColumn(2));
+
+    auto makeBatch = [&]() {
+        return std::vector<ChunkPacket>{
+            {PacketIds::FullChunkData, col0Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col1Enc.levelChunkPayload},
+            {PacketIds::FullChunkData, col2Enc.levelChunkPayload},
+            {PacketIds::SubChunkPacket, col0Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col1Enc.subChunkPayload},
+            {PacketIds::SubChunkPacket, col2Enc.subChunkPayload},
+        };
+    };
+
+    std::vector<int32_t> dirtyCols;
+    ChunkDispatchHooks   hooks;
+    hooks.isColumnReady        = [](int32_t, int32_t, int32_t) { return true; };
+    hooks.dispatchPacket       = [](uint16_t, std::string_view) { return true; };
+    hooks.applySubChunk        = [](std::string_view) { return SubChunkApplyResult::Applied; };
+    hooks.notifySubChunkLoaded = [](int32_t, int32_t, int32_t, int8_t) { return true; };
+    hooks.markChunkDirty       = [&](int32_t, int32_t x, int32_t) {
+        dirtyCols.push_back(x);
+        return true;
+    };
+
+    constexpr int64_t   kNowNs = 1'000'000'000LL;
+    ChunkInjectionQueue queue;
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+
+    // Invalidating one column re-injects only that column and keeps siblings reused.
+    dirtyCols.clear();
+    queue.invalidateColumn(0, 1, -7);
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 1, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{1}));
+
+    // Once re-injected, the dirty mark is cleared and the next identical snapshot reuses all columns.
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 0u);
+    EXPECT_TRUE(queue.isSettled());
+
+    // Dirty marks survive cancelPendingForSnapshot() and reset on full cancel().
+    dirtyCols.clear();
+    queue.invalidateColumn(0, 2, -7);
+    queue.cancelPendingForSnapshot();
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 2, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{2}));
+
+    // Residency predicate returning false disqualifies only the non-resident column.
+    dirtyCols.clear();
+    ASSERT_TRUE(queue.enqueue(
+        0,
+        makeBatch(),
+        true,
+        [](int32_t, int32_t x, int32_t) { return x != 0; }
+    ));
+    EXPECT_EQ(queue.pendingPacketCount(), 2u);
+    EXPECT_EQ(queue.drain(std::nullopt, false, kNowNs + 3, hooks), ChunkDrainStatus::CompletedYieldOneTick);
+    EXPECT_EQ(dirtyCols, (std::vector<int32_t>{0}));
+
+    // Full cancel() clears both applied signatures and dirty marks.
+    queue.invalidateColumn(0, 1, -7);
+    queue.cancel();
+    ASSERT_TRUE(queue.enqueue(0, makeBatch(), true));
+    EXPECT_EQ(queue.pendingPacketCount(), 6u);
+}
+
+TEST(WorldDriverTest, BlockEditPacketsAndTileEventNeighborsForceSnapshotReinjection) {
+    ReplayTestContext gameTest;
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver, false);
+
+    auto makeCol = [](int32_t x, int32_t z) {
+        return protocol::encodePersistentChunkPackets(
+            format::PersistentChunkColumn{
+                .chunkX           = x,
+                .chunkZ           = z,
+                .dimensionId      = 0,
+                .biomesAndBorders = "bio",
+                .subChunks        = {{.serializedSubChunk = "data"}},
+            }
+        );
+    };
+
+    std::vector<std::pair<int32_t, int32_t>> const coords = {
+        {0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {3, 3},
+    };
+    std::vector<protocol::EncodedPersistentChunkPackets> encoded;
+    for (auto const& [x, z] : coords) {
+        loadColumn(gameTest.ctx, x, z);
+        encoded.push_back(makeCol(x, z));
+    }
+
+    auto applySnapshot = [&]() {
+        auto const prevLevelCount = fake::actions(gameTest.ctx).levelChunks.size();
+        PlaybackSnapshotContext ctx{};
+        ctx.dimensionId = 0;
+        driver.beginSnapshot(0, ctx);
+        for (auto const& col : encoded) {
+            driver.injectGamePacket(PacketIds::FullChunkData, col.levelChunkPayload);
+            driver.injectGamePacket(PacketIds::SubChunkPacket, col.subChunkPayload);
+        }
+        driver.endSnapshot(0);
+        drainWorld(driver);
+
+        std::vector<std::pair<int32_t, int32_t>> reinjected;
+        auto const& levels = fake::actions(gameTest.ctx).levelChunks;
+        for (std::size_t i = prevLevelCount; i < levels.size(); ++i) {
+            auto const parsed = protocol::parseLevelChunkPacket(levels[i]);
+            EXPECT_TRUE(parsed.has_value());
+            if (parsed) reinjected.emplace_back(parsed->chunkX, parsed->chunkZ);
+        }
+        std::sort(reinjected.begin(), reinjected.end());
+        return reinjected;
+    };
+
+    auto encodeUpdateBlock = [](int32_t x, int32_t y, int32_t z, bool synced) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        buf.writeUnsignedVarInt(1u);
+        buf.writeUnsignedVarInt(3u);
+        buf.writeUnsignedVarInt(0u);
+        if (synced) {
+            buf.writeUnsignedVarInt(0u);
+            buf.writeUnsignedVarInt(0u);
+        }
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeUpdateSubChunkBlocks = [](int32_t ox, int32_t oy, int32_t oz, int32_t bx, int32_t by, int32_t bz) {
+        ByteBuffer buf;
+        buf.writeVarInt(ox);
+        buf.writeVarInt(oy);
+        buf.writeVarInt(oz);
+        buf.writeUnsignedVarInt(1u); // standard layer count
+        buf.writeVarInt(bx);
+        buf.writeVarInt(by);
+        buf.writeVarInt(bz);
+        buf.writeUnsignedVarInt(1u); // runtimeId
+        buf.writeUnsignedVarInt(3u); // flags
+        buf.writeUnsignedVarInt(0u); // actorUniqueId
+        buf.writeUnsignedVarInt(0u); // transition
+        buf.writeUnsignedVarInt(0u); // extra layer count
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeBlockActorData = [](int32_t x, int32_t y, int32_t z) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        return std::move(buf.mBuffer);
+    };
+
+    auto encodeTileEvent = [](int32_t x, int32_t y, int32_t z) {
+        ByteBuffer buf;
+        buf.writeVarInt(x);
+        buf.writeVarInt(y);
+        buf.writeVarInt(z);
+        buf.writeVarInt(1);
+        buf.writeVarInt(1);
+        return std::move(buf.mBuffer);
+    };
+
+    // Initial snapshot injects all 6 columns; second identical snapshot reuses all 6.
+    EXPECT_EQ(applySnapshot().size(), 6u);
+    EXPECT_TRUE(applySnapshot().empty());
+
+    // UpdateBlock invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::UpdateBlock, encodeUpdateBlock(2, 64, 3, false));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // UpdateBlockSynced invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::UpdateBlockSynced, encodeUpdateBlock(4, 64, 5, true));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // BlockActorData invalidates only the edited column (0, 0).
+    driver.injectGamePacket(PacketIds::BlockActorData, encodeBlockActorData(1, 64, 1));
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // UpdateSubChunkBlocks invalidates both origin column (0, 0) and edited entry column (-1, 0).
+    driver.injectGamePacket(
+        PacketIds::UpdateSubChunkBlocks, encodeUpdateSubChunkBlocks(0, 64, 0, -1, 64, 0)
+    );
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{-1, 0}, {0, 0}}));
+
+    // TileEvent invalidates center (0, 0) AND its 4 cardinal neighbors while reusing unmodified sibling (3, 3).
+    driver.injectGamePacket(PacketIds::TileEvent, encodeTileEvent(5, 64, 5));
+    drainWorld(driver);
+    EXPECT_EQ(
+        applySnapshot(),
+        (std::vector<std::pair<int32_t, int32_t>>{{-1, 0}, {0, -1}, {0, 0}, {0, 1}, {1, 0}})
+    );
+
+    // Unmodified sibling remains reusable on subsequent identical snapshot.
+    EXPECT_TRUE(applySnapshot().empty());
+}
+
+TEST(WorldDriverTest, CrossVersionDroppedBlockEditAndPersistentUpdatesInvalidateSnapshotColumns) {
+    ReplayTestContext gameTest;
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver, true);
+
+    auto makeCol = [](int32_t x, int32_t z) {
+        return protocol::encodePersistentChunkPackets(
+            format::PersistentChunkColumn{
+                .chunkX           = x,
+                .chunkZ           = z,
+                .dimensionId      = 0,
+                .biomesAndBorders = "bio",
+                .subChunks        = {{.serializedSubChunk = "data"}},
+            }
+        );
+    };
+
+    loadColumn(gameTest.ctx, 0, 0);
+    loadColumn(gameTest.ctx, 1, 0);
+    auto const col0 = makeCol(0, 0);
+    auto const col1 = makeCol(1, 0);
+
+    auto applySnapshot = [&]() {
+        auto const prevLevelCount = fake::actions(gameTest.ctx).levelChunks.size();
+        PlaybackSnapshotContext ctx{};
+        ctx.dimensionId = 0;
+        driver.beginSnapshot(0, ctx);
+        driver.injectGamePacket(PacketIds::FullChunkData, col0.levelChunkPayload);
+        driver.injectGamePacket(PacketIds::SubChunkPacket, col0.subChunkPayload);
+        driver.injectGamePacket(PacketIds::FullChunkData, col1.levelChunkPayload);
+        driver.injectGamePacket(PacketIds::SubChunkPacket, col1.subChunkPayload);
+        driver.endSnapshot(0);
+        drainWorld(driver);
+
+        std::vector<std::pair<int32_t, int32_t>> reinjected;
+        auto const& levels = fake::actions(gameTest.ctx).levelChunks;
+        for (std::size_t i = prevLevelCount; i < levels.size(); ++i) {
+            auto const parsed = protocol::parseLevelChunkPacket(levels[i]);
+            EXPECT_TRUE(parsed.has_value());
+            if (parsed) reinjected.emplace_back(parsed->chunkX, parsed->chunkZ);
+        }
+        std::sort(reinjected.begin(), reinjected.end());
+        return reinjected;
+    };
+
+    EXPECT_EQ(applySnapshot().size(), 2u);
+    EXPECT_TRUE(applySnapshot().empty());
+
+    // Cross-version UpdateBlock dropped by PacketStreamer still invalidates col (0, 0).
+    ByteBuffer dropBlock;
+    dropBlock.writeVarInt(3);
+    dropBlock.writeVarInt(64);
+    dropBlock.writeVarInt(4);
+    dropBlock.writeUnsignedVarInt(1u);
+    dropBlock.writeUnsignedVarInt(3u);
+    dropBlock.writeUnsignedVarInt(0u);
+    driver.injectGamePacket(PacketIds::UpdateBlock, dropBlock.mBuffer);
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{0, 0}}));
+
+    // Persistent block update on col (1, 0) forces re-injection of col (1, 0) only.
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {{16, 64, 0, 0u, "nbt"}},
+        }
+    );
+    drainWorld(driver);
+    EXPECT_EQ(applySnapshot(), (std::vector<std::pair<int32_t, int32_t>>{{1, 0}}));
+}
+
+TEST(WorldDriverTest, TelemetryReportsInitialAndUpdatedCountersReadOnly) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, true);
+
+    auto const initial = driver.telemetry();
+    EXPECT_EQ(initial.currentTick, 0);
+    EXPECT_EQ(initial.totalTicks, 0);
+    EXPECT_FLOAT_EQ(initial.playbackSpeed, 1.0f);
+    EXPECT_FALSE(initial.paused);
+    EXPECT_FALSE(initial.bulkSeekMode);
+    EXPECT_FALSE(initial.inSnapshot);
+    EXPECT_FALSE(initial.seekDrainActive);
+    EXPECT_EQ(initial.seekTargetTick, -1);
+    EXPECT_FALSE(initial.sessionFailed);
+    EXPECT_FALSE(initial.waitingForScreenClose);
+    EXPECT_TRUE(initial.replaySettled);
+    EXPECT_FALSE(initial.chunkInjectionHoldsReplay);
+    EXPECT_EQ(initial.droppedPackets, 0u);
+    EXPECT_EQ(initial.droppedFrames, 0u);
+    EXPECT_EQ(initial.droppedBlocks, 0u);
+    EXPECT_EQ(initial.droppedItems, 0u);
+    EXPECT_EQ(initial.pendingPersistentOps, 0u);
+    EXPECT_EQ(initial.deferredOverrides, 0u);
+    EXPECT_EQ(initial.blockOverrideRetries, 0u);
+    EXPECT_FALSE(initial.blockOverrideFailed);
+    EXPECT_FALSE(initial.blockOverrideExhausted);
+    EXPECT_EQ(initial.pendingChunkPackets, 0u);
+    EXPECT_EQ(initial.pendingChunkColumns, 0u);
+    EXPECT_EQ(initial.dirtyChunkColumns, 0u);
+    EXPECT_FALSE(initial.hasActiveScreenPreview);
+    EXPECT_EQ(initial.screenPreviewTicks, 0);
+    EXPECT_EQ(initial.screenPreviewTriedOpenTick, -1);
+    EXPECT_EQ(initial.screenPreviewCloseWaitTicks, 0);
+    EXPECT_EQ(initial.recordedScreenCount, 0u);
+
+    driver.injectGamePacket(PacketIds::UpdateBlock, "bad", true);
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {{16, 64, 0, 0u, "nbt"}, {32, 64, 0, 0u, "nbt"}},
+        }
+    );
+    driver.applyPersistentBlockUpdates(
+        format::PersistentBlockUpdates{
+            .dimensionId = 99,
+            .entries     = {{0, 64, 0, 0u, "nbt"}},
+        }
+    );
+
+    auto const dirty = driver.telemetry();
+    auto const dirtyRepeat = driver.telemetry();
+    EXPECT_EQ(dirty.droppedPackets, 1u);
+    EXPECT_EQ(dirty.droppedBlocks, 1u);
+    EXPECT_EQ(dirty.droppedFrames, 0u);
+    EXPECT_EQ(dirty.droppedItems, 0u);
+    EXPECT_EQ(dirty.dirtyChunkColumns, 2u);
+    EXPECT_EQ(dirty.pendingPersistentOps, 1u);
+    EXPECT_FALSE(dirty.replaySettled);
+    EXPECT_EQ(dirtyRepeat.dirtyChunkColumns, dirty.dirtyChunkColumns);
+    EXPECT_EQ(dirtyRepeat.pendingPersistentOps, dirty.pendingPersistentOps);
+
+    driver.onPausedChanged(true);
+    driver.onPlaybackSpeedChanged(2.0f);
+    driver.setBulkSeekMode(true);
+    driver.onTickAdvanced(7, true);
+
+    auto const updated = driver.telemetry();
+    EXPECT_EQ(updated.currentTick, 7);
+    EXPECT_FLOAT_EQ(updated.playbackSpeed, 2.0f);
+    EXPECT_TRUE(updated.paused);
+    EXPECT_TRUE(updated.bulkSeekMode);
+    EXPECT_TRUE(updated.seekDrainActive);
+    EXPECT_EQ(updated.dirtyChunkColumns, 2u);
+    EXPECT_EQ(updated.droppedPackets, 1u);
+    EXPECT_EQ(updated.droppedBlocks, 1u);
+    EXPECT_EQ(updated.droppedFrames, 0u);
+    EXPECT_EQ(updated.droppedItems, 0u);
+
+    format::ReplayCompatibilityReport report;
+    driver.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedPackets, updated.droppedPackets);
+    EXPECT_EQ(report.droppedBlocks, updated.droppedBlocks);
+    EXPECT_EQ(report.droppedFrames, updated.droppedFrames);
+    EXPECT_EQ(report.droppedItems, updated.droppedItems);
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
@@ -4574,9 +7022,13 @@ TEST(ReplayerTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
     session.start(8, 1);
     ASSERT_TRUE(engine.requestReloadCurrentReplay(3));
     ASSERT_TRUE(engine.hasPendingReload());
-    auto menu            = game::client::sessionState(ctx);
-    menu.clientAvailable = true;
-    menu.leaveDone       = true;
+    auto menu    = game::client::sessionState(ctx);
+    menu.inWorld = menu.worldReady = menu.networkReady = menu.playerAvailable = false;
+    menu.clientAvailable   = true;
+    menu.leaveDone         = true;
+    menu.onStartMenu       = true;
+    menu.screenModelReady  = true;
+    menu.scheduledPopCount = 0;
     fake::setSessionState(ctx, menu);
     finishWorldCleanup(engine);
     driveUpdate(engine);
@@ -4740,6 +7192,210 @@ TEST(ReplayerTest, ExportCapturesCommittedBoundaryBeforeNextChunkSnapshotIsReady
     EXPECT_EQ(engine.prepareExportTick(3), TickState::Ready);
     EXPECT_EQ(engine.appliedTick(), 3);
     EXPECT_FALSE(engine.hasPendingChunkBoundary());
+    engine.endExportTimeline();
+}
+
+struct ReplayerChestSeekTest : ::testing::Test {
+    ReplaySession session;
+    Replayer&     engine = session.engine;
+    game::Context& ctx   = session.env.ctx;
+
+    void top(std::string name, bool open) {
+        auto state              = game::client::sessionState(ctx);
+        state.screenName        = std::move(name);
+        state.screenOpen        = open;
+        state.scheduledPopCount = 0;
+        fake::setSessionState(ctx, state);
+    }
+
+    enum class MiddleChunk { Ordinary, ForcedSnapshot, DifferentDimension, MissingContext, TimelineTransition };
+
+    void startChest(MiddleChunk middle = MiddleChunk::Ordinary) {
+        ByteBuffer chest;
+        chest.writeByte(2);
+        chest.writeByte(0);
+        chest.writeVarInt(1);
+        chest.writeVarInt(64);
+        chest.writeVarInt(3);
+        chest.writeVarInt64(-1);
+
+        constexpr int ticksPerChunk = 8;
+        constexpr int chunkCount    = 3;
+        format::PlaybackMeta meta;
+        meta.replayUuid      = "chest-seek";
+        meta.name            = "Chest";
+        meta.gameVersion     = "1.26.60";
+        meta.protocolVersion = 944;
+        meta.totalTicks      = ticksPerChunk * chunkCount;
+        std::vector<playback::io::ZipWriteEntry> entries;
+        for (int chunk = 0; chunk < chunkCount; ++chunk) {
+            format::PlaybackChunkWriter writer;
+            writer.startSnapshot();
+            if (chunk != 1 || middle != MiddleChunk::MissingContext) {
+                writer.writeSnapshotContext(PlaybackSnapshotContext{
+                    .dimensionId = chunk == 1 && middle == MiddleChunk::DifferentDimension ? 1 : 0,
+                    .y           = 64.0f,
+                    .hasView     = true,
+                    .viewY       = 65.62f,
+                });
+            }
+            writer.endSnapshot();
+            for (int tick = 0; tick < ticksPerChunk; ++tick) {
+                if (chunk == 0 && tick == 1) writer.writeGamePacket(PacketIds::ContainerOpen, chest.mBuffer);
+                if (chunk == 1 && tick == 1 && middle == MiddleChunk::TimelineTransition) {
+                    writer.writeGamePacket(PacketIds::ChangeDimension, dimensionPacket(1));
+                }
+                writer.writeNextTick();
+            }
+            auto const name  = "chunk_" + std::to_string(chunk) + ".bin";
+            bool const force = chunk == 1 && middle == MiddleChunk::ForcedSnapshot;
+            meta.chunks.insert(name, format::PlaybackChunkMeta{ticksPerChunk, force});
+            entries.push_back({name, toByteVector(writer.popBuffer())});
+        }
+        entries.push_back({"metadata.json", toByteVector(meta.toJson())});
+        std::string error;
+        ASSERT_TRUE(playback::io::writeArchive(session.path, entries, error)) << error;
+        ASSERT_TRUE(engine.start(session.path));
+        makeReadyReplayWorld(engine);
+        top("hud_screen", false);
+    }
+
+    void openInPreview(MiddleChunk middle = MiddleChunk::Ordinary) {
+        startChest(middle);
+        engine.setFollowRecordedPlayer(true);
+        driveTick(engine);
+        engine.requestSeek(3);
+        settleSeek(engine);
+        ASSERT_EQ(engine.appliedTick(), 3);
+        observeChest();
+    }
+
+    void openInExport() {
+        startChest();
+        ASSERT_TRUE(engine.beginExportTimeline(3));
+        engine.setExportCompatCamera(model::CameraKeyframeMode::FirstPerson, std::nullopt);
+        settleSeek(engine);
+        ASSERT_TRUE(engine.finishExportTimelineInitialization());
+        observeChest();
+    }
+
+    void observeChest() {
+        ASSERT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        ASSERT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+        top("small_chest_screen", true);
+        driveTick(engine);
+    }
+
+    void expectReload(int target) {
+        auto const revision = engine.entityBindingRevision();
+        driveTick(engine);
+        ASSERT_TRUE(engine.isWaitingForScreenClose());
+        EXPECT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerClose).size(), 1u);
+        EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 1);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+        top("hud_screen", false);
+        settleSeek(engine);
+        EXPECT_EQ(engine.appliedTick(), target);
+        EXPECT_GT(engine.entityBindingRevision(), revision);
+        EXPECT_FALSE(engine.isWaitingForScreenClose());
+        if (engine.exportPhase() == ReplayExportTimelinePhase::Initializing) {
+            EXPECT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+            EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+            ASSERT_TRUE(engine.finishExportTimelineInitialization());
+        }
+        EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+        std::vector<std::string> const closes{
+            protocol::encodeContainerClose(2, 0, true), protocol::encodeContainerClose(2, -9, false)
+        };
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerClose), closes);
+        EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 2u);
+    }
+};
+
+TEST_F(ReplayerChestSeekTest, NoOpSeekResyncsDismissedPreviewWithoutReplayingArchive) {
+    openInPreview();
+    top("hud_screen", false);
+    driveTicks(engine, 2);
+    ASSERT_FALSE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    ASSERT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    auto const finishes = engine.seekFinishCount();
+    engine.requestSeek(3);
+    driveTick(engine);
+    EXPECT_EQ(engine.seekFinishCount(), finishes + 1);
+    EXPECT_EQ(engine.appliedTick(), 3);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 2u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekRetainsMatchingPreviewWithinLoadedChunk) {
+    openInPreview();
+    engine.requestSeek(6);
+    settleSeek(engine);
+    EXPECT_EQ(engine.appliedTick(), 6);
+    EXPECT_EQ(engine.currentChunkIndex(), 0);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+    EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 0);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossOrdinaryChunksRetainsMatchingPreviewWithoutReload) {
+    openInPreview();
+    auto const revision = engine.entityBindingRevision();
+    engine.requestSeek(19);
+    settleSeek(engine);
+    EXPECT_EQ(engine.appliedTick(), 19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+    EXPECT_EQ(engine.entityBindingRevision(), revision);
+    EXPECT_TRUE(engine.worldDriverTelemetry().hasActiveScreenPreview);
+    EXPECT_EQ(packets(ctx, PacketIds::ContainerOpen).size(), 1u);
+    EXPECT_TRUE(packets(ctx, PacketIds::ContainerClose).empty());
+    EXPECT_EQ(calls(ctx, "popTopScreenIfExpected"), 0);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossIntermediateForcedSnapshotClosesAndReopensMatchingPreview) {
+    openInPreview(MiddleChunk::ForcedSnapshot);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossDifferentDimensionReloadsEvenWhenLandingDimensionMatches) {
+    openInPreview(MiddleChunk::DifferentDimension);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossUnknownDimensionReloads) {
+    openInPreview(MiddleChunk::MissingContext);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForwardSeekAcrossTimelineDimensionChangeReloads) {
+    openInPreview(MiddleChunk::TimelineTransition);
+    engine.requestSeek(19);
+    expectReload(19);
+    EXPECT_EQ(engine.currentChunkIndex(), 2);
+}
+
+TEST_F(ReplayerChestSeekTest, ForcedSameChunkExportCutClosesAndReopensMatchingPreview) {
+    openInExport();
+    ASSERT_TRUE(engine.beginExportCutSeek(6, true));
+    expectReload(6);
+    EXPECT_EQ(engine.currentChunkIndex(), 0);
+    engine.endExportTimeline();
+}
+
+TEST_F(ReplayerChestSeekTest, ForcedCrossChunkExportCutClosesAndReopensMatchingPreview) {
+    openInExport();
+    ASSERT_TRUE(engine.beginExportCutSeek(11, true));
+    expectReload(11);
+    EXPECT_EQ(engine.currentChunkIndex(), 1);
     engine.endExportTimeline();
 }
 
@@ -5590,6 +8246,103 @@ TEST(ReplayerTest, SeekInvalidatesDisplayedPreviewBeforePauseCanParkIt) {
     engine.requestStop();
 }
 
+TEST(ReplayerTest, PauseInTimelineFirstPersonStaysActiveWhenAppliedFlagCleared) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.setFullscreenNativeControl(true, false);
+    auto const timeline = makePersonPreviewTimeline(playback::state::editing::model::CameraKeyframeMode::FirstPerson);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    driveTick(engine);
+    ASSERT_TRUE(engine.timelinePreviewActive());
+    ASSERT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    ASSERT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    ASSERT_TRUE(engine.observerRenderSnapshot().evaluatedCamera.has_value());
+
+    // Simulate a render hook dropping the preview-applied flag right before pausing.
+    (void)keyframe::takeLastPreviewPose();
+    keyframe::setPreviewCameraApplied(false);
+
+    ASSERT_TRUE(engine.setPaused(true));
+    EXPECT_TRUE(engine.observerRenderSnapshot().parkPending);
+    EXPECT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    EXPECT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    EXPECT_TRUE(engine.timelinePreviewActive());
+
+    engine.evaluateCameraPresentation();
+    EXPECT_TRUE(engine.timelinePreviewActive());
+    EXPECT_TRUE(engine.observerRenderSnapshot().followViewActive);
+    EXPECT_FALSE(engine.observerRenderSnapshot().thirdPerson);
+    EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
+    engine.requestStop();
+}
+
+TEST(ReplayerTest, PausedDegradedFollowRetriesWithBackoffAndLatches) {
+    DegradedFollowRetryState state;
+    DegradedFollowKey const  key{
+        .sessionId         = 1,
+        .dimensionId       = 0,
+        .bindingRevision   = 1,
+        .subjectId         = -1,
+        .runtimeId         = 42,
+        .followActive      = true,
+        .followingRecorder = true,
+        .thirdPerson       = false,
+        .paused            = true,
+        .seekFinishCount   = 0,
+    };
+    auto const t0 = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+
+    // Initial paused attempt runs immediately and schedules a 1s retry on failure.
+    auto const initial = state.evaluate(key, t0);
+    EXPECT_FALSE(initial.skip);
+    EXPECT_FALSE(initial.retryDue);
+    state.recordOutcome(key, true, initial.retryDue, t0);
+    EXPECT_EQ(state.retries, 0u);
+    EXPECT_EQ(state.retryAt, t0 + std::chrono::seconds{1});
+
+    // Retry delays follow 1s -> 2s -> 4s backoff while paused.
+    std::array<std::chrono::seconds, 3> const delays{
+        std::chrono::seconds{1}, std::chrono::seconds{2}, std::chrono::seconds{4}
+    };
+    auto expectedAt = t0;
+    for (size_t i = 0; i < delays.size(); ++i) {
+        expectedAt += delays[i];
+        auto const tooEarly = state.evaluate(key, expectedAt - std::chrono::milliseconds{1});
+        EXPECT_TRUE(tooEarly.skip);
+        EXPECT_FALSE(tooEarly.retryDue);
+
+        auto const due = state.evaluate(key, expectedAt);
+        EXPECT_FALSE(due.skip);
+        EXPECT_TRUE(due.retryDue);
+        state.recordOutcome(key, true, due.retryDue, expectedAt);
+        EXPECT_EQ(state.retries, static_cast<uint32_t>(i + 1));
+    }
+
+    // After 3 consecutive retries, the same paused key stays latched.
+    EXPECT_EQ(state.retryAt, std::chrono::steady_clock::time_point{});
+    auto const latched = state.evaluate(key, expectedAt + std::chrono::hours{1});
+    EXPECT_TRUE(latched.skip);
+    EXPECT_FALSE(latched.retryDue);
+
+    // Changing the key (or recovering) clears the latch.
+    auto nextKey = key;
+    ++nextKey.seekFinishCount;
+    auto const changed = state.evaluate(nextKey, expectedAt);
+    EXPECT_FALSE(changed.skip);
+    EXPECT_FALSE(changed.retryDue);
+    state.recordOutcome(nextKey, false, changed.retryDue, expectedAt);
+    EXPECT_FALSE(state.key.has_value());
+    EXPECT_EQ(state.retries, 0u);
+}
+
 TEST(ReplayerTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) {
     ReplaySession session;
     auto&         engine = session.engine;
@@ -5711,6 +8464,25 @@ makeCustomThirdPersonAndLookAtTimeline(Replayer const& engine, int& entitySample
     );
 }
 
+struct ScopedPreviewCameraTimeline {
+    std::shared_ptr<keyframe::CameraTimelineEvaluator> timeline;
+
+    explicit ScopedPreviewCameraTimeline(std::shared_ptr<keyframe::CameraTimelineEvaluator> activeTimeline)
+        : timeline(std::move(activeTimeline)) {}
+    ScopedPreviewCameraTimeline(ScopedPreviewCameraTimeline const&)            = delete;
+    ScopedPreviewCameraTimeline& operator=(ScopedPreviewCameraTimeline const&) = delete;
+    ~ScopedPreviewCameraTimeline() { reset(); }
+
+    void reset() {
+        if (!timeline) {
+            return;
+        }
+        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+        keyframe::setPreviewCameraApplied(false);
+        timeline.reset();
+    }
+};
+
 TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDeadlock) {
     ReplaySession session;
     auto&         engine = session.engine;
@@ -5724,6 +8496,7 @@ TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDead
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    ScopedPreviewCameraTimeline previewTimeline(timeline);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     fake::clearTrace(ctx);
     // Each step publishes time before and after advancing, native follow state, and one camera pose.
@@ -5748,8 +8521,7 @@ TEST(ReplayerTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDead
     EXPECT_NEAR(pose->position.x, 0.0f, 1e-3f);
     EXPECT_NEAR(pose->position.y, 75.0f, 1e-3f);
     EXPECT_NEAR(pose->position.z, 0.0f, 1e-3f);
-    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-    keyframe::setPreviewCameraApplied(false);
+    previewTimeline.reset();
     engine.requestStop();
 }
 
@@ -5766,6 +8538,7 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    ScopedPreviewCameraTimeline previewTimeline(timeline);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     driveTick(engine);
     ASSERT_TRUE(fake::activeCameraOverride(ctx));
@@ -5799,9 +8572,533 @@ TEST(ReplayerTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
     EXPECT_FLOAT_EQ(pose->position.z, -300.0f);
     engine.endExportTimeline();
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
-    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-    keyframe::setPreviewCameraApplied(false);
+    previewTimeline.reset();
     engine.requestStop();
+}
+
+TEST(ReplayCameraControllerTest, UnrelatedAudioEditPreservesPausedRelease) {
+    ReplaySession session;
+    auto&         activeCtx = game::activeContext();
+    auto const    previousStorageResult = game::system::storagePaths(activeCtx);
+    struct RestoreStorage {
+        game::Context&     ctx;
+        game::StoragePaths previous;
+        ~RestoreStorage() { fake::setStoragePaths(ctx, std::move(previous)); }
+    } restoreStorage{
+        activeCtx,
+        game::isOk(previousStorageResult) ? std::get<game::StoragePaths>(previousStorageResult) : game::StoragePaths{},
+    };
+    {
+        auto const root = util::pathToUtf8(session.dir.path());
+        fake::setStoragePaths(
+            activeCtx,
+            {
+                .root    = root,
+                .replays = root,
+                .cache   = util::pathToUtf8(session.dir.child("cache")),
+                .config  = util::pathToUtf8(session.dir.child("config")),
+                .exports = util::pathToUtf8(session.dir.child("exports")),
+            }
+        );
+    }
+    struct RestoreCatalog {
+        playback::i18n::Catalog& catalog;
+        explicit RestoreCatalog(playback::i18n::Catalog& c) : catalog(c) {
+            (void)catalog.loadLocaleJson(
+                "en_US",
+                R"({
+                    "playback": {
+                        "refactorEditor": {
+                            "defaults": {
+                                "camera": "Camera {}",
+                                "clip": "Clip {}",
+                                "scene": "Scene {}",
+                                "sceneCopy": "{} Copy"
+                            },
+                            "audio": {
+                                "defaultTrackName": "Audio {}"
+                            }
+                        }
+                    }
+                })"
+            );
+            catalog.setActiveLocale("en_US");
+        }
+        ~RestoreCatalog() { catalog.clear(); }
+    } restoreCatalog{playback::i18n::Catalog::instance()};
+    auto&         engine = session.engine;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+
+    exporting::ExportSession exports(session.env.ctx, engine);
+    state::EditorContext     context(engine);
+    state::EditorController  editor(context, engine, exports);
+
+    editor.tick(true);
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "Cam1";
+    context.submit(std::move(addCam));
+    editor.tick(true);
+    auto const camSnap = context.snapshot();
+    ASSERT_TRUE(camSnap.project);
+    ASSERT_FALSE(camSnap.project->cameras.empty());
+    auto const camId = camSnap.project->cameras.front().id;
+
+    state::EditorAction addKey{};
+    addKey.type = state::EditorActionType::AddCameraKeyframe;
+    addKey.id   = camId;
+    addKey.tick = 0;
+    state::editing::model::CameraKeyframe kf;
+    kf.mode         = state::editing::model::CameraKeyframeMode::FirstPerson;
+    addKey.keyframe = kf;
+    context.submit(std::move(addKey));
+    editor.tick(true);
+
+    auto const genAfterCamera = keyframe::previewTimelineGeneration();
+    ASSERT_GT(genAfterCamera, 0u);
+
+    ReplayCameraController cam;
+    cam.setFullscreenNativeControl(true, false);
+    keyframe::CameraRenderState eye{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    auto const                  sampleEye =
+        [&](ReplaySampleTime const&, std::string const&) -> std::optional<keyframe::CameraRenderState> { return eye; };
+    LivePose                           live{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 70.0f, true, true, true};
+    ReplayCameraController::FrameInput in{.isPaused = false};
+    auto                               eval = [&]() {
+        return cam.evaluateFrame(true, false, ReplaySampleTime{0, 1}, std::nullopt, sampleEye, live, {}, {}, {}, in);
+    };
+
+    ASSERT_TRUE(eval().applyOverride);
+    in.isPaused = true;
+    ASSERT_TRUE(eval().applyOverride);
+    live.x = 18.0f;
+    ASSERT_TRUE(eval().clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Audio track creation, mute, and volume edits must NOT republish the camera timeline or re-enter 1P.
+    state::EditorAction addAudio{};
+    addAudio.type = state::EditorActionType::AddAudioTrack;
+    addAudio.name = "BGM";
+    context.submit(std::move(addAudio));
+    editor.tick(true);
+    auto const audioSnap = context.snapshot();
+    ASSERT_TRUE(audioSnap.project);
+    ASSERT_FALSE(audioSnap.project->audioTracks.empty());
+    auto const audioId = audioSnap.project->audioTracks.front().id;
+
+    state::EditorAction muteAudio{};
+    muteAudio.type  = state::EditorActionType::SetAudioTrackMuted;
+    muteAudio.id    = audioId;
+    muteAudio.value = true;
+    context.submit(std::move(muteAudio));
+    editor.tick(true);
+
+    state::EditorAction volAudio{};
+    volAudio.type   = state::EditorActionType::SetAudioTrackVolume;
+    volAudio.id     = audioId;
+    volAudio.volume = 0.5f;
+    context.submit(std::move(volAudio));
+    editor.tick(true);
+
+    EXPECT_EQ(keyframe::previewTimelineGeneration(), genAfterCamera);
+    auto const stillFree = eval();
+    EXPECT_FALSE(stillFree.applyOverride);
+    EXPECT_FALSE(stillFree.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Explicit 1P camera re-select while paused keeps free-cam until playback resumes.
+    state::EditorAction reselect{};
+    reselect.type = state::EditorActionType::SetPreviewCamera;
+    reselect.id   = camId;
+    context.submit(std::move(reselect));
+    editor.tick(true);
+
+    auto const genAfterReselect = keyframe::previewTimelineGeneration();
+    EXPECT_GT(genAfterReselect, genAfterCamera);
+    auto const stillReleased = eval();
+    EXPECT_FALSE(stillReleased.applyOverride);
+    EXPECT_FALSE(stillReleased.clearOverride);
+    EXPECT_FALSE(cam.timelinePreviewActive());
+
+    // Resuming playback enters the re-selected 1P camera.
+    in.isPaused = false;
+    auto const resumed = eval();
+    EXPECT_TRUE(resumed.applyOverride);
+    EXPECT_FALSE(resumed.clearOverride);
+    EXPECT_TRUE(cam.timelinePreviewActive());
+
+    // Speed and timelapse track edits affect precomputed unscaled camera spans and must republish.
+    state::EditorAction addSpeed{};
+    addSpeed.type       = state::EditorActionType::AddSpeedKeyframe;
+    addSpeed.tick       = 0;
+    addSpeed.speedValue = 2.0f;
+    context.submit(std::move(addSpeed));
+    editor.tick(true);
+    auto const genAfterSpeed = keyframe::previewTimelineGeneration();
+    EXPECT_GT(genAfterSpeed, genAfterReselect);
+
+    state::EditorAction addTimelapseStart{};
+    addTimelapseStart.type          = state::EditorActionType::AddTimelapseKeyframe;
+    addTimelapseStart.tick          = 0;
+    addTimelapseStart.secondaryTick = 10;
+    context.submit(std::move(addTimelapseStart));
+    editor.tick(true);
+    state::EditorAction addTimelapseEnd{};
+    addTimelapseEnd.type          = state::EditorActionType::AddTimelapseKeyframe;
+    addTimelapseEnd.tick          = 2;
+    addTimelapseEnd.secondaryTick = 20;
+    context.submit(std::move(addTimelapseEnd));
+    editor.tick(true);
+    EXPECT_GT(keyframe::previewTimelineGeneration(), genAfterSpeed);
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    keyframe::setPreviewCameraApplied(false);
+}
+
+TEST(ReplayerTest, EditorContextRevisionAndSubmitBackCompat) {
+    ReplaySession        session;
+    state::EditorContext context(session.engine);
+
+    EXPECT_EQ(context.revision(), 0u);
+    EXPECT_EQ(context.frameSeq(), 0u);
+    context.publish(state::EditorState{});
+    EXPECT_EQ(context.revision(), 1u);
+    EXPECT_EQ(context.frameSeq(), 1u);
+    context.publish(state::EditorState{});
+    EXPECT_EQ(context.revision(), 1u);
+    EXPECT_EQ(context.frameSeq(), 2u);
+    state::EditorState visible{};
+    visible.editorVisible = true;
+    context.publish(visible);
+    EXPECT_EQ(context.revision(), 2u);
+    EXPECT_EQ(context.frameSeq(), 3u);
+
+    state::EditorAction action{};
+    action.type = state::EditorActionType::ToggleEditorUi;
+    context.submit(action);
+    auto const actions = context.takeActions();
+    ASSERT_EQ(actions.size(), 1u);
+    EXPECT_EQ(actions.front().type, state::EditorActionType::ToggleEditorUi);
+
+    context.submit(action);
+    context.reset();
+    EXPECT_EQ(context.revision(), 3u);
+    EXPECT_TRUE(context.takeActions().empty());
+}
+
+namespace {
+
+struct ScopedActiveStoragePaths {
+    game::Context&     ctx;
+    game::StoragePaths previous;
+
+    explicit ScopedActiveStoragePaths(std::filesystem::path const& rootDir)
+        : ctx(game::activeContext()) {
+        auto const existing = game::system::storagePaths(ctx);
+        if (game::isOk(existing)) previous = std::get<game::StoragePaths>(existing);
+        auto const root = util::pathToUtf8(rootDir);
+        fake::setStoragePaths(
+            ctx,
+            {
+                .root    = root,
+                .replays = root,
+                .cache   = util::pathToUtf8(rootDir / "cache"),
+                .config  = util::pathToUtf8(rootDir / "config"),
+                .exports = util::pathToUtf8(rootDir / "exports"),
+            }
+        );
+    }
+
+    ~ScopedActiveStoragePaths() { fake::setStoragePaths(ctx, std::move(previous)); }
+};
+
+} // namespace
+
+TEST(ReplayerTest, EditorControllerEnforcesRevisionAndIdempotencyReceipts) {
+    ReplaySession            session;
+    ScopedActiveStoragePaths storageGuard(session.dir.path());
+    auto&                    engine = session.engine;
+    std::string              err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+
+    exporting::ExportSession exports(session.env.ctx, engine);
+    state::EditorContext     context(engine);
+    state::EditorController  editor(context, engine, exports);
+
+    editor.tick(true);
+    auto const initialRev = context.revision();
+    EXPECT_GT(initialRev, 0u);
+    ASSERT_TRUE(context.snapshot().project);
+    const std::size_t initialCameraCount = context.snapshot().project->cameras.size();
+
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "StaleCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action            = addCam,
+        .request_id        = "req-stale",
+        .expected_revision = initialRev + 99,
+        .idempotency_key   = "idem-rev-retry",
+    });
+    editor.tick(true);
+
+    auto const staleReceipt = context.findReceipt("req-stale");
+    ASSERT_TRUE(staleReceipt.has_value());
+    EXPECT_EQ(staleReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(staleReceipt->error.has_value());
+    EXPECT_EQ(staleReceipt->error->code, state::kRevisionConflict);
+    EXPECT_EQ(staleReceipt->error->next_action, "control.snapshot");
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount);
+
+    // Transient REVISION_CONFLICT must NOT be cached: retrying the same idempotency_key with a fresh revision succeeds.
+    context.submitCommand(state::CommandEnvelope{
+        .action            = addCam,
+        .request_id        = "req-rev-retry-ok",
+        .expected_revision = context.revision(),
+        .idempotency_key   = "idem-rev-retry",
+    });
+    editor.tick(true);
+    auto const retryOkReceipt = context.findReceipt("req-rev-retry-ok");
+    ASSERT_TRUE(retryOkReceipt.has_value());
+    EXPECT_EQ(retryOkReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(retryOkReceipt->error.has_value());
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 1u);
+
+    // Same-batch duplicate idempotency_key: same payload returns 409 conflict; different payload returns 422 mismatch.
+    state::EditorAction addOnce{};
+    addOnce.type = state::EditorActionType::AddFreeCamera;
+    addOnce.name = "IdemCam";
+    state::EditorAction addDifferent{};
+    addDifferent.type = state::EditorActionType::AddFreeCamera;
+    addDifferent.name = "DifferentCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-1",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-dup-batch",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addDifferent,
+        .request_id      = "req-idem-mismatch-inflight",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 2u);
+    auto const firstReceipt = context.findReceipt("req-idem-1");
+    ASSERT_TRUE(firstReceipt.has_value());
+    EXPECT_EQ(firstReceipt->status, state::CommandStatus::Executed);
+    auto const dupBatchReceipt = context.findReceipt("req-idem-dup-batch");
+    ASSERT_TRUE(dupBatchReceipt.has_value());
+    EXPECT_EQ(dupBatchReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(dupBatchReceipt->error.has_value());
+    EXPECT_EQ(dupBatchReceipt->error->code, state::kIdempotencyConflict);
+    auto const mismatchInflightReceipt = context.findReceipt("req-idem-mismatch-inflight");
+    ASSERT_TRUE(mismatchInflightReceipt.has_value());
+    EXPECT_EQ(mismatchInflightReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(mismatchInflightReceipt->error.has_value());
+    EXPECT_EQ(mismatchInflightReceipt->error->code, state::kIdempotencyPayloadMismatch);
+
+    // Post-execution duplicate idempotency_key replays cached receipt for matching payload,
+    // and rejects mismatched payload with kIdempotencyPayloadMismatch.
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-2",
+        .idempotency_key = "idem-add-cam",
+    });
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addDifferent,
+        .request_id      = "req-idem-mismatch-cached",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 2u);
+    auto const replayReceipt = context.findReceipt("req-idem-2");
+    ASSERT_TRUE(replayReceipt.has_value());
+    EXPECT_EQ(replayReceipt->status, state::CommandStatus::Executed);
+    EXPECT_EQ(replayReceipt->revision, firstReceipt->revision);
+    EXPECT_FALSE(replayReceipt->error.has_value());
+    auto const mismatchCachedReceipt = context.findReceipt("req-idem-mismatch-cached");
+    ASSERT_TRUE(mismatchCachedReceipt.has_value());
+    EXPECT_EQ(mismatchCachedReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(mismatchCachedReceipt->error.has_value());
+    EXPECT_EQ(mismatchCachedReceipt->error->code, state::kIdempotencyPayloadMismatch);
+
+    // Failed EditorController actions must report Rejected, never fake Executed.
+    state::EditorAction missingTeleport{};
+    missingTeleport.type = state::EditorActionType::TeleportToEntity;
+    missingTeleport.id   = "entity:999999";
+    context.submitCommand(state::CommandEnvelope{
+        .action     = missingTeleport,
+        .request_id = "req-fail-teleport",
+    });
+    state::EditorAction openWhileActive{};
+    openWhileActive.type = state::EditorActionType::OpenReplayBrowser;
+    context.submitCommand(state::CommandEnvelope{
+        .action     = openWhileActive,
+        .request_id = "req-fail-browser",
+    });
+    state::EditorAction loadEmpty{};
+    loadEmpty.type = state::EditorActionType::LoadProject;
+    context.submitCommand(state::CommandEnvelope{
+        .action     = loadEmpty,
+        .request_id = "req-fail-load",
+    });
+    state::EditorAction badPreview{};
+    badPreview.type = state::EditorActionType::SetPreviewCamera;
+    badPreview.id   = "missing-preview-cam";
+    context.submitCommand(state::CommandEnvelope{
+        .action     = badPreview,
+        .request_id = "req-fail-preview",
+    });
+    editor.tick(true);
+
+    for (char const* reqId : {"req-fail-teleport", "req-fail-browser", "req-fail-load", "req-fail-preview"}) {
+        auto const r = context.findReceipt(reqId);
+        ASSERT_TRUE(r.has_value()) << reqId;
+        EXPECT_EQ(r->status, state::CommandStatus::Rejected) << reqId;
+        ASSERT_TRUE(r->error.has_value()) << reqId;
+        EXPECT_FALSE(r->error->code.empty()) << reqId;
+    }
+
+    // reset() clears receipts/idempotency cache and increments revision().
+    auto const revBeforeReset = context.revision();
+    context.reset();
+    EXPECT_GT(context.revision(), revBeforeReset);
+    EXPECT_FALSE(context.findReceipt("req-idem-1").has_value());
+    editor.tick(true);
+    auto const camsBeforeReexec = context.snapshot().project->cameras.size();
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addOnce,
+        .request_id      = "req-idem-after-reset",
+        .idempotency_key = "idem-add-cam",
+    });
+    editor.tick(true);
+    auto const afterResetReceipt = context.findReceipt("req-idem-after-reset");
+    ASSERT_TRUE(afterResetReceipt.has_value());
+    EXPECT_EQ(afterResetReceipt->status, state::CommandStatus::Executed);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), camsBeforeReexec + 1u);
+}
+
+TEST(ReplayerTest, EditorControllerRejectsNonWhitelistedActionsWhileExportActive) {
+    ReplaySession            session;
+    ScopedActiveStoragePaths storageGuard(session.dir.path());
+    auto&                    engine = session.engine;
+    auto&                    ctx    = session.env.ctx;
+    testing::ScopedTempDir   dir;
+    auto const               archivePath = dir.child("export_contract.playback");
+    PlaybackArchiveWriter    writer;
+    writer.begin({"ExportContract", "1.26.60", 944}, {.dimensionId = 0, .dimensionName = "overworld"});
+    for (int i = 0; i < 40; ++i) writer.recordTick();
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(archivePath, &err)) << err;
+    fake::setSurfaceMetrics(ctx, {16, 16});
+    ASSERT_TRUE(engine.start(archivePath));
+    makeReadyReplayWorld(engine);
+    while (fake::runNextTask(ctx)) {}
+    for (int i = 0; i < 16 && !engine.isReadyForExport(); ++i) {
+        driveTick(engine);
+        driveUpdate(engine);
+        while (fake::runNextTask(ctx)) {}
+    }
+    ASSERT_TRUE(engine.isReadyForExport());
+
+    exporting::ExportSession              exports(ctx, engine);
+    exporting::ExportSettings             settings;
+    state::editing::model::EditorStateExt project;
+    project.totalTicks       = 40;
+    settings.outputDirectory = dir.path();
+    settings.container       = exporting::ExportContainer::PngSequence;
+    settings.videoCodec      = exporting::ExportVideoCodec::Png;
+    settings.rangeMode       = exporting::ExportRangeMode::SequenceInOut;
+    settings.endTick         = 40;
+    settings.frameRate       = {1, 1};
+    settings.audio           = false;
+    settings.externalAudio   = false;
+    ASSERT_TRUE(exports.startExport(settings, project));
+    ASSERT_TRUE(exports.isExportActive());
+
+    state::EditorContext    context(engine);
+    state::EditorController editor(context, engine, exports);
+    editor.tick(true);
+    ASSERT_TRUE(context.snapshot().project);
+    const std::size_t initialCameraCount = context.snapshot().project->cameras.size();
+
+    state::EditorAction addCam{};
+    addCam.type = state::EditorActionType::AddFreeCamera;
+    addCam.name = "BlockedCam";
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addCam,
+        .request_id      = "req-blocked",
+        .idempotency_key = "idem-export-retry",
+    });
+    editor.tick(true);
+
+    auto const blockedReceipt = context.findReceipt("req-blocked");
+    ASSERT_TRUE(blockedReceipt.has_value());
+    EXPECT_EQ(blockedReceipt->status, state::CommandStatus::Rejected);
+    ASSERT_TRUE(blockedReceipt->error.has_value());
+    EXPECT_EQ(blockedReceipt->error->code, state::kExportActive);
+    EXPECT_EQ(blockedReceipt->error->next_action, "export.status");
+    EXPECT_EQ(blockedReceipt->error->valid_options.size(), 4u);
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount);
+
+    context.submitCommand(state::CommandEnvelope{
+        .action     = {state::EditorActionType::PauseExport},
+        .request_id = "req-pause-export",
+    });
+    editor.tick(true);
+    auto const pauseReceipt = context.findReceipt("req-pause-export");
+    ASSERT_TRUE(pauseReceipt.has_value());
+    EXPECT_EQ(pauseReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(pauseReceipt->error.has_value());
+
+    context.submitCommand(state::CommandEnvelope{
+        .action     = {state::EditorActionType::CancelExport},
+        .request_id = "req-cancel-export",
+    });
+    editor.tick(true);
+    auto const cancelReceipt = context.findReceipt("req-cancel-export");
+    ASSERT_TRUE(cancelReceipt.has_value());
+    EXPECT_EQ(cancelReceipt->status, state::CommandStatus::Executed);
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (exports.isExportActive() && std::chrono::steady_clock::now() < deadline) {
+        while (fake::runNextTask(ctx)) {}
+        driveUpdate(engine);
+        exports.onClientUpdate({game::system::steadyNowNs(ctx), game::client::sessionState(ctx).guard});
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(exports.isExportActive());
+
+    // Transient EXPORT_ACTIVE must NOT be cached: retrying the same idempotency_key after export ends succeeds.
+    context.submitCommand(state::CommandEnvelope{
+        .action          = addCam,
+        .request_id      = "req-after-export",
+        .idempotency_key = "idem-export-retry",
+    });
+    editor.tick(true);
+    auto const afterExportReceipt = context.findReceipt("req-after-export");
+    ASSERT_TRUE(afterExportReceipt.has_value());
+    EXPECT_EQ(afterExportReceipt->status, state::CommandStatus::Executed);
+    EXPECT_FALSE(afterExportReceipt->error.has_value());
+    ASSERT_TRUE(context.snapshot().project);
+    EXPECT_EQ(context.snapshot().project->cameras.size(), initialCameraCount + 1u);
 }
 
 TEST(ReplayerTest, StagedReloadPropagatesPackAndScheduleFailures) {
@@ -6364,6 +9661,201 @@ TEST(ReplayerTest, CameraCaptureUnavailableNeverTreatsLivePoseAsFreeCamera) {
             EXPECT_NE(view->x, parked.position.x);
         }
     }
+}
+
+TEST(UiSemanticTreeTest, DisabledByDefaultRecordsNothingAndReportsEmpty) {
+    playback::state::UiSemanticTree tree;
+    EXPECT_FALSE(tree.isEnabled());
+
+    tree.beginFrame(42);
+    tree.record(
+        playback::state::UiWidgetNode{
+            .path  = "editor/play",
+            .id    = "btn_play",
+            .label = "Play",
+            .kind  = "button",
+        }
+    );
+    tree.endFrame();
+
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    auto const doc = nlohmann::json::parse(tree.toJson(), nullptr, false);
+    ASSERT_FALSE(doc.is_discarded());
+    EXPECT_FALSE(doc.at("enabled").get<bool>());
+    EXPECT_EQ(doc.at("frame").get<std::uint64_t>(), 0u);
+    EXPECT_EQ(doc.at("count").get<std::size_t>(), 0u);
+    EXPECT_FALSE(doc.at("truncated").get<bool>());
+    EXPECT_TRUE(doc.at("nodes").empty());
+
+    EXPECT_FALSE(tree.takeCaptureRequested());
+    tree.requestCaptureNextFrame();
+    EXPECT_TRUE(tree.takeCaptureRequested());
+    EXPECT_FALSE(tree.takeCaptureRequested());
+}
+
+TEST(UiSemanticTreeTest, RecordsImmutableSnapshotTruncatesSanitizesAndClearsOnDisable) {
+    playback::state::UiSemanticTree tree;
+    tree.setEnabled(true);
+    EXPECT_TRUE(tree.isEnabled());
+
+    tree.beginFrame(7);
+    tree.record(
+        playback::state::UiWidgetNode{
+            .path    = "modal/confirm",
+            .id      = "btn_ok",
+            .label   = std::string("Play\n\t\x01\x7F") + "Replay",
+            .kind    = "button",
+            .visible = true,
+            .enabled = false,
+            .modal   = true,
+            .value   = std::string("v\r\x1f") + "1",
+            .rect    = playback::state::UiRect{10.0f, 20.0f, 120.0f, 32.0f},
+        }
+    );
+    tree.record(playback::state::UiWidgetNode{.path = "editor/timeline", .id = "tl", .label = "Timeline", .kind = "panel"});
+    tree.record(playback::state::UiWidgetNode{.path = "editor/export", .id = "btn_exp", .label = "Export", .kind = "button"});
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    tree.endFrame();
+
+    auto const snap1 = tree.snapshot();
+    ASSERT_TRUE(snap1 != nullptr);
+    EXPECT_EQ(snap1->frameIndex, 7u);
+    EXPECT_EQ(snap1->nodes.size(), 3u);
+
+    auto const fullJson = tree.toJson();
+    EXPECT_EQ(fullJson.find('\x01'), std::string::npos);
+    EXPECT_EQ(fullJson.find('\x7F'), std::string::npos);
+    EXPECT_EQ(fullJson.find("\\u0001"), std::string::npos);
+    EXPECT_EQ(fullJson.find("\\u001f"), std::string::npos);
+    auto const doc = nlohmann::json::parse(fullJson, nullptr, false);
+    ASSERT_FALSE(doc.is_discarded());
+    EXPECT_TRUE(doc.at("enabled").get<bool>());
+    EXPECT_EQ(doc.at("frame").get<std::uint64_t>(), 7u);
+    EXPECT_EQ(doc.at("count").get<std::size_t>(), 3u);
+    EXPECT_FALSE(doc.at("truncated").get<bool>());
+    auto const& n0 = doc.at("nodes").at(0);
+    EXPECT_EQ(n0.at("path").get<std::string>(), "modal/confirm");
+    EXPECT_EQ(n0.at("id").get<std::string>(), "btn_ok");
+    EXPECT_EQ(n0.at("label").get<std::string>(), "Play    Replay");
+    EXPECT_EQ(n0.at("kind").get<std::string>(), "button");
+    EXPECT_TRUE(n0.at("visible").get<bool>());
+    EXPECT_FALSE(n0.at("enabled").get<bool>());
+    EXPECT_TRUE(n0.at("modal").get<bool>());
+    EXPECT_EQ(n0.at("value").get<std::string>(), "v  1");
+    EXPECT_FLOAT_EQ(n0.at("rect").at("x").get<float>(), 10.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("y").get<float>(), 20.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("w").get<float>(), 120.0f);
+    EXPECT_FLOAT_EQ(n0.at("rect").at("h").get<float>(), 32.0f);
+
+    auto const truncatedDoc = nlohmann::json::parse(tree.toJson(2), nullptr, false);
+    ASSERT_FALSE(truncatedDoc.is_discarded());
+    EXPECT_EQ(truncatedDoc.at("frame").get<std::uint64_t>(), 7u);
+    EXPECT_EQ(truncatedDoc.at("count").get<std::size_t>(), 2u);
+    EXPECT_TRUE(truncatedDoc.at("truncated").get<bool>());
+    EXPECT_EQ(truncatedDoc.at("nodes").size(), 2u);
+
+    tree.beginFrame(8);
+    tree.record(playback::state::UiWidgetNode{.path = "editor/pause", .id = "btn_pause", .label = "Pause", .kind = "button"});
+    tree.endFrame();
+    EXPECT_EQ(snap1->frameIndex, 7u);
+    EXPECT_EQ(snap1->nodes.size(), 3u);
+    ASSERT_TRUE(tree.snapshot() != nullptr);
+    EXPECT_EQ(tree.snapshot()->frameIndex, 8u);
+    EXPECT_EQ(tree.snapshot()->nodes.size(), 1u);
+
+    tree.requestCaptureNextFrame();
+    tree.setEnabled(false);
+    EXPECT_FALSE(tree.isEnabled());
+    EXPECT_FALSE(tree.takeCaptureRequested());
+    EXPECT_EQ(tree.snapshot(), nullptr);
+    auto const clearedDoc = nlohmann::json::parse(tree.toJson(), nullptr, false);
+    ASSERT_FALSE(clearedDoc.is_discarded());
+    EXPECT_FALSE(clearedDoc.at("enabled").get<bool>());
+    EXPECT_EQ(clearedDoc.at("frame").get<std::uint64_t>(), 0u);
+    EXPECT_EQ(clearedDoc.at("count").get<std::size_t>(), 0u);
+    EXPECT_TRUE(clearedDoc.at("nodes").empty());
+}
+
+TEST(HandSimUnpauseGateTest, TriggersOnActiveBlockingOrUsingWhenHoldingItem) {
+    HandSimUnpauseGate gate;
+    HandSimUnpauseKey const idle{
+        .session = 1,
+        .player  = 0x1000,
+        .subject = 0x2000,
+        .bareHand = false,
+        .paused   = true,
+    };
+    EXPECT_FALSE(gate.shouldUnpause(idle));
+
+    auto blocking = idle;
+    blocking.blocking = true;
+    EXPECT_TRUE(gate.shouldUnpause(blocking));
+    EXPECT_FALSE(gate.shouldUnpause(blocking));
+
+    auto transition = idle;
+    transition.transitionBlocking = true;
+    EXPECT_TRUE(gate.shouldUnpause(transition));
+    EXPECT_FALSE(gate.shouldUnpause(transition));
+
+    auto usingItem = idle;
+    usingItem.usingItem = true;
+    EXPECT_TRUE(gate.shouldUnpause(usingItem));
+    EXPECT_FALSE(gate.shouldUnpause(usingItem));
+
+    EXPECT_FALSE(gate.shouldUnpause(idle));
+    EXPECT_TRUE(gate.shouldUnpause(blocking));
+}
+
+TEST(WorldDriverTest, PausedWorldStaysUnfrozenUntilSeekDrainSettles) {
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, false);
+    driver.beginSnapshot(0, {});
+    driver.endSnapshot(0);
+    (void)driver.drainPendingInjection(std::nullopt, false);
+    driver.onPausedChanged(true);
+    EXPECT_TRUE(driver.sync().simulationMode().levelPaused);
+
+    // Hold settlement open by queuing a persistent block update that has not been flushed yet.
+    driver.applyPersistentBlockUpdate({4, 64, 4, 0, "sand"});
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    driver.onSeekFinished(5, false);
+    EXPECT_TRUE(driver.isSeekDrainPending());
+    EXPECT_FALSE(driver.sync().simulationMode().levelPaused);
+
+    // Even if paused is re-notified while draining, simulation must stay unfrozen.
+    driver.onPausedChanged(true);
+    EXPECT_FALSE(driver.sync().simulationMode().levelPaused);
+
+    // Once drainPendingInjection flushes ops and settles, finishSeekDrainIfSettled freezes the paused world.
+    (void)driver.drainPendingInjection(std::nullopt, false);
+    EXPECT_TRUE(driver.isReplaySettled());
+    EXPECT_FALSE(driver.isSeekDrainPending());
+    EXPECT_TRUE(driver.sync().simulationMode().levelPaused);
+}
+
+TEST(RecorderHotbarOverrideTest, SuppressesRestoreWhileActiveThenRestoresOnExit) {
+    RecorderHotbarOverride selection;
+    int                    live = 2;
+    std::vector<int>       writes;
+    auto                   select = [&](int slot) {
+        writes.push_back(slot);
+        live = slot;
+        return true;
+    };
+
+    EXPECT_TRUE(selection.sync(live, 5, select, false));
+    EXPECT_EQ(live, 5);
+    // Transient unset (e.g. snapshot reset during active replay) must not bounce back to slot 2.
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select, false));
+    EXPECT_EQ(live, 5);
+    EXPECT_EQ(writes, (std::vector<int>{5}));
+
+    // Real exit (default restoreWhenUnset = true) restores the original saved slot.
+    EXPECT_TRUE(selection.sync(live, std::nullopt, select));
+    EXPECT_EQ(live, 2);
+    EXPECT_EQ(writes, (std::vector<int>{5, 2}));
 }
 
 } // namespace

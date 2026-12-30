@@ -92,19 +92,7 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
 }
 
 [[nodiscard]] int resolvedGridColumns(core::ui::ListLayoutSolution const& solution) noexcept {
-    if (!solution.fullBleed || solution.safeRect.w >= solution.safeRect.h) {
-        return 3;
-    }
     return std::max(1, solution.gridColumns);
-}
-
-[[nodiscard]] std::string formatRenameInlineError(std::string_view key) {
-    if (key.empty()) return {};
-    std::string const translated = playback::i18n::lookup(key);
-    if (!translated.empty() && translated != key) return translated;
-    if (key == "playback.replayBrowser.renameEmptyError") return "文件名不能为空";
-    if (key == "playback.replayBrowser.renameDuplicateError") return "已存在同名回放";
-    return translated;
 }
 
 void drawPencilGlyph(ImDrawList* draw, ImVec2 center, float size, ImU32 color) {
@@ -219,17 +207,6 @@ applyFloatingPanelLayout(core::ui::ListLayoutSolution& solution, core::ui::UiMet
 }
 
 [[nodiscard]] float textOpticalOffsetY() noexcept { return -std::round(ImGui::GetFontSize() * 0.05f); }
-
-[[nodiscard]] std::string friendlyReplaysLocationLabel() {
-    auto const& catalog = playback::i18n::Catalog::instance();
-    if (catalog.hasKey("browser.local_replays")) {
-        return playback::i18n::tr("browser.local_replays");
-    }
-    if (catalog.hasKey("playback.replayBrowser.localReplays")) {
-        return playback::i18n::tr("playback.replayBrowser.localReplays");
-    }
-    return catalog.activeLocale().starts_with("zh") ? "本地回放" : "Local Replays";
-}
 
 [[nodiscard]] std::string formatSize(std::uintmax_t bytes) {
     constexpr std::array<char const*, 4> units{"B", "KB", "MB", "GB"};
@@ -1559,7 +1536,7 @@ void SelectReplayScreen::drawTopBar(
         cancelPendingDetailOpen();
         ImGui::OpenPopup("##rb-more-menu");
     }
-    tooltip("playback.replayBrowser.navigation.settings"_tr().c_str());
+    tooltip("playback.replayBrowser.more"_tr().c_str());
     std::string const disablePacksLabel = "playback.replayBrowser.navigation.disableServerResourcePacks"_tr();
     float const       moreMinW          = std::max(
         std::round(220.0f * scale),
@@ -1570,14 +1547,15 @@ void SelectReplayScreen::drawTopBar(
     );
     if (beginAnchoredPopup("##rb-more-menu", moreMin, moreMax, solution.safeRect, moreMinW, popItemH)) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, menuSpacing);
-        if (ImGui::MenuItem(gridLabelTx.c_str(), nullptr, uiState.viewMode == browser::BrowserViewMode::Grid)) {
+        bool const showGrid = solution.fullBleed || uiState.viewMode == browser::BrowserViewMode::Grid;
+        if (ImGui::MenuItem(gridLabelTx.c_str(), nullptr, showGrid, !solution.fullBleed)) {
             cancelPendingDetailOpen();
             if (uiState.viewMode != browser::BrowserViewMode::Grid) {
                 vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Grid});
                 mViewTransition = 0.0f;
             }
         }
-        if (ImGui::MenuItem(listLabelTx.c_str(), nullptr, uiState.viewMode == browser::BrowserViewMode::Details)) {
+        if (ImGui::MenuItem(listLabelTx.c_str(), nullptr, !showGrid, !solution.fullBleed)) {
             cancelPendingDetailOpen();
             if (uiState.viewMode != browser::BrowserViewMode::Details) {
                 vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Details});
@@ -1757,7 +1735,7 @@ void SelectReplayScreen::drawContentArea(
         bool const        supportsReveal = playback::ui::traits().supportsRevealPath;
         auto const        replaysDir     = playback::utils::PathUtils::getReplaysDir();
         std::string const replayPath     = replaysDir.generic_string();
-        std::string const shownPath      = supportsReveal ? replayPath : friendlyReplaysLocationLabel();
+        std::string const shownPath      = supportsReveal ? replayPath : "browser.local_replays"_tr();
         float const       pathIconGap    = std::round(6.0f * scale);
         float const       pathMaxW       = std::max(0.0f, summaryX - std::round(16.0f * scale) - (fPos.x + fPadX));
         float const       pathHitW       = std::min(pathMaxW, iconLabelWidth(ICON_OPEN, shownPath, pathIconGap));
@@ -2868,7 +2846,7 @@ void SelectReplayScreen::drawDetailContent(
     mWasInlineRenameOpen         = inlineRename;
 
     std::string const renameErrorKey = inlineRename ? vm.renameInlineError() : std::string{};
-    std::string const renameErrorTxt = formatRenameInlineError(renameErrorKey);
+    std::string const renameErrorTxt = playback::i18n::lookup(renameErrorKey);
     std::string const normalizedName =
         inlineRename ? browser::ReplayBrowserViewModel::normalizeReplayBaseName(ui.renameBuffer) : std::string{};
 
@@ -3335,8 +3313,9 @@ void SelectReplayScreen::drawDetailContent(
         std::vector<DetailFieldRow> rows;
         rows.reserve((inlineRename ? 1 : 0) + (includeFilePath ? 5 : 4));
         if (inlineRename) {
-            std::string const previewName = "新文件名: " + normalizedName + ".playback";
-            ImU32 const       previewCol =
+            std::string const previewName =
+                "playback.replayBrowser.newFileName"_tr() + ": " + normalizedName + ".playback";
+            ImU32 const previewCol =
                 renameErrorKey.empty() && !normalizedName.empty() ? theme::kAccent : theme::kButtonDangerText;
             rows.push_back({"", previewName, previewCol, true});
         }
@@ -3417,7 +3396,7 @@ void SelectReplayScreen::drawDetailContent(
                     playback::ui::ButtonProps{
                         .label            = fittedRename,
                         .variant          = playback::ui::ButtonVariant::Secondary,
-                        .enabled          = replay.canOpen,
+                        .enabled          = replay.canOpen && !inlineRename,
                         .explicitWidthPx  = halfW,
                         .explicitHeightPx = secondaryH,
                     }
@@ -3462,7 +3441,7 @@ void SelectReplayScreen::drawDetailContent(
                     playback::ui::ButtonProps{
                         .label            = fittedRename,
                         .variant          = playback::ui::ButtonVariant::Secondary,
-                        .enabled          = replay.canOpen,
+                        .enabled          = replay.canOpen && !inlineRename,
                         .explicitWidthPx  = renameW,
                         .explicitHeightPx = secondaryH,
                     }

@@ -14,6 +14,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/state/ControlContract.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/ui/HostUi.h"
 #include "playback/utils/Log.h"
@@ -61,33 +62,61 @@ resolveExportJobProject(state::editing::model::EditorStateExt const& project, Qu
     return result;
 }
 
+ControlError exportErrorToControlError(
+    exporting::ExportError error,
+    std::string            reason,
+    std::string_view       nextAction = "export.status"
+) {
+    std::string_view code = kNotReady;
+    switch (error) {
+    case exporting::ExportError::InvalidSettings:
+    case exporting::ExportError::InvalidTimeline:
+    case exporting::ExportError::InvalidOutputPath:
+    case exporting::ExportError::OutputExists:
+        code = kInvalidParams;
+        break;
+    default:
+        code = kNotReady;
+        break;
+    }
+    return ControlError{
+        .code          = std::string(code),
+        .reason        = reason.empty() ? "Export failed to start." : std::move(reason),
+        .valid_options = {},
+        .next_action   = std::string(nextAction),
+    };
+}
+
 std::optional<state::editing::model::EditorStateExt> prepareExportJob(
     exporting::ExportSession&                    session,
     state::editing::model::EditorStateExt const& project,
-    QueuedExportJob const&                       job
+    QueuedExportJob const&                       job,
+    ControlError*                                outError = nullptr
 ) {
     auto jobProject = resolveExportJobProject(project, job);
     if (!jobProject) {
-        session.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
+        std::string const reason = "The selected scene no longer exists";
+        session.failExport(exporting::ExportError::InvalidTimeline, reason);
+        if (outError) *outError = exportErrorToControlError(exporting::ExportError::InvalidTimeline, reason);
         return std::nullopt;
     }
     auto compiled = exporting::ExportPlanCompiler::compile(job.settings, *jobProject);
     if (!compiled) {
+        std::string const reason = compiled.message;
         session.failExport(compiled.error, std::move(compiled.message));
+        if (outError) *outError = exportErrorToControlError(compiled.error, reason);
         return std::nullopt;
     }
     if (compiled.plan->settings.audio && !playback::ui::traits().supportsGameAudioCapture) {
-        session.failExport(
-            exporting::ExportError::CaptureUnavailable,
-            "Game audio capture is unavailable for this export"
-        );
+        std::string const reason = "Game audio capture is unavailable for this export";
+        session.failExport(exporting::ExportError::CaptureUnavailable, reason);
+        if (outError) *outError = exportErrorToControlError(exporting::ExportError::CaptureUnavailable, reason);
         return std::nullopt;
     }
     if (!session.isExportAvailable()) {
-        session.failExport(
-            exporting::ExportError::CaptureUnavailable,
-            "The offline renderer or render clock is unavailable"
-        );
+        std::string const reason = "The offline renderer or render clock is unavailable";
+        session.failExport(exporting::ExportError::CaptureUnavailable, reason);
+        if (outError) *outError = exportErrorToControlError(exporting::ExportError::CaptureUnavailable, reason);
         return std::nullopt;
     }
     return jobProject;
@@ -161,7 +190,19 @@ void EditorController::publishState(bool hudVisible) {
     auto const replayPlayers      = mSession.replayPlayers();
     state.replayPlayers.reserve(replayPlayers.size());
     for (auto const& player : replayPlayers) {
-        state.replayPlayers.push_back({player.uuid, player.name, player.recorder, player.present});
+        state.replayPlayers.push_back(
+            ReplayPlayerView{
+                .uuid      = player.uuid,
+                .name      = player.name,
+                .recorder  = player.recorder,
+                .present   = player.present,
+                .sneaking  = player.sneaking,
+                .blocking  = player.blocking,
+                .usingItem = player.usingItem,
+                .onFire    = player.onFire,
+                .sleeping  = player.sleeping,
+            }
+        );
     }
     auto const replayEntities = mSession.replayEntities();
     auto const sampleTime     = mSession.getEntityRenderSampleTime();
@@ -175,10 +216,25 @@ void EditorController::publishState(bool hudVisible) {
         float vz = entity.z;
         if (sampleTime) {
             if (auto const eye = mSession.sampleEntityAnchor(*sampleTime, entity.choice)) {
-                float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
-                vx                    = eye->x;
-                vy                    = eye->y - eyeHeight;
-                vz                    = eye->z;
+                bool sleeping = false;
+                if (entity.player) {
+                    for (auto const& pv : state.replayPlayers) {
+                        bool const match = (pv.recorder && entity.recorder)
+                                        || (!pv.recorder && !entity.recorder && entity.choice == pv.uuid);
+                        if (match) {
+                            sleeping = pv.sleeping;
+                            break;
+                        }
+                    }
+                }
+                // Sleeping anchors come from the low bed camera rather than standing eye height.
+                constexpr float kPlayerSleepingEyeHeight = 0.2f;
+                float const     eyeHeight =
+                    entity.player ? std::min(sleeping ? kPlayerSleepingEyeHeight : 1.62f, entity.height)
+                                  : entity.height * 0.85f;
+                vx = eye->x;
+                vy = eye->y - eyeHeight;
+                vz = eye->z;
             }
         }
         state.viewportEntities.push_back({
@@ -194,6 +250,18 @@ void EditorController::publishState(bool hudVisible) {
             entity.mob,
             entity.filter,
         });
+    }
+    for (auto& pv : state.replayPlayers) {
+        for (auto const& ve : state.viewportEntities) {
+            if (!ve.player) continue;
+            bool const match = (pv.recorder && ve.recorder) || (!pv.recorder && !ve.recorder && ve.choice == pv.uuid);
+            if (match) {
+                pv.x = ve.x;
+                pv.y = ve.y;
+                pv.z = ve.z;
+                break;
+            }
+        }
     }
     if (state.replaySubjectChoice != mCachedSubjectChoice) {
         mCachedSubjectChoice.clear();
@@ -236,6 +304,8 @@ void EditorController::publishState(bool hudVisible) {
     if (!sessionActive && !mSession.hasPendingReload()) {
         mActiveReplayPath.clear();
         mSession.clearEntityVisibility();
+        mSession.invalidateBlockOverrides();
+        mPushedBlockOverrides.reset();
     } else if (sessionActive && mActiveReplayPath.empty()) {
         auto const replayFilePath = mSession.getReplayFilePath();
         if (!replayFilePath.empty()) {
@@ -243,6 +313,7 @@ void EditorController::publishState(bool hudVisible) {
         }
     }
     ensureProject(state.totalTicks, mActiveReplayPath);
+    drainPendingBlockOverrides();
     if (!mActiveReplayPath.empty() && state.totalTicks == 0) state.totalTicks = mProject.totalTicks;
     mProject.currentTick                        = state.currentTick;
     mProject.playing                            = !state.paused;
@@ -275,14 +346,26 @@ void EditorController::publishState(bool hudVisible) {
         );
         mSession.enforceReplayWorldTime();
         mSession.applyEntityVisibility(mProject.visibility, mSession.entityBindingRevision());
+        if (mProject.blockOverrides.isDefault()) {
+            if (mPushedBlockOverrides.has_value()) {
+                mSession.invalidateBlockOverrides();
+                mPushedBlockOverrides.reset();
+            }
+        } else if (mPushedBlockOverrides != mProject.blockOverrides) {
+            mSession.applyBlockOverrides(mProject.blockOverrides);
+            mPushedBlockOverrides = mProject.blockOverrides;
+        }
     } else {
         // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
         mSession.invalidateEntityVisibility();
+        mSession.invalidateBlockOverrides();
+        mPushedBlockOverrides.reset();
     }
     state.project        = std::make_shared<state::editing::model::EditorStateExt>(mProject);
     state.cameraTimeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
     state.activeCameraId =
         keyframe::resolveActiveCameraId(state.followingRecordedPlayer, state.cameraTimeline.get(), state.currentTick);
+    state.selectedCameraId = mPreviewCameraId.value_or(std::string{});
     if (state.cameraTimeline) {
         auto const shot = state.cameraTimeline->shotAt(state.currentTick);
         if (!state.followingRecordedPlayer || (state.paused && shot && shot.isEvaluatorDriven())) {
@@ -295,7 +378,7 @@ void EditorController::publishState(bool hudVisible) {
             }
         }
     }
-    state.previewFreeView               = mPreviewFreeView;
+    state.previewFreeView               = sessionActive && mPreviewFreeView;
     state.timelinePreviewActive         = mSession.timelinePreviewActive();
     state.canUndo                       = mCommandStack.canUndo();
     state.canRedo                       = mCommandStack.canRedo();
@@ -347,25 +430,41 @@ void EditorController::clearExportBatch() {
     mExportBatchLabel.clear();
 }
 
-void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible) {
+std::optional<ControlError> EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible) {
+    if (mExport.isExportActive()) {
+        return ControlError{
+            .code          = std::string(kExportActive),
+            .reason        = "Cannot start export batch while another export is active.",
+            .valid_options = {"cancel_export", "pause_export", "resume_export", "stop_replay"},
+            .next_action   = "export.status",
+        };
+    }
     clearExportBatch();
     mPreExportTick.reset();
     mResumePlaybackAfterSeek = false;
-    if (jobs.empty()) return;
+    if (jobs.empty()) {
+        return ControlError{
+            .code          = std::string(kInvalidParams),
+            .reason        = "Export batch contains no jobs.",
+            .valid_options = {},
+            .next_action   = "control.snapshot",
+        };
+    }
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
 
     // Preflight pending jobs first so the first job's capability check is current when it starts.
+    ControlError preflightError;
     for (size_t i = 1; i < jobs.size(); ++i) {
-        if (!prepareExportJob(mExport, mProject, jobs[i])) {
+        if (!prepareExportJob(mExport, mProject, jobs[i], &preflightError)) {
             publishState(hudVisible);
-            return;
+            return preflightError;
         }
     }
-    auto firstProject = prepareExportJob(mExport, mProject, jobs.front());
+    auto firstProject = prepareExportJob(mExport, mProject, jobs.front(), &preflightError);
     if (!firstProject) {
         publishState(hudVisible);
-        return;
+        return preflightError;
     }
 
     mExportBatchTotal = static_cast<uint32_t>(jobs.size());
@@ -378,13 +477,19 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
                                   ? mPreviewCameraId
                                   : std::nullopt;
     if (!mExport.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
+        auto const status = mExport.exportStatus();
         clearExportBatch();
         mPreExportTick.reset();
         publishState(hudVisible);
-        return;
+        return exportErrorToControlError(
+            status.error,
+            status.message.empty() ? "Failed to start export." : status.message,
+            "export.status"
+        );
     }
     mPreExportTick = preExportTick;
     publishState(hudVisible);
+    return std::nullopt;
 }
 
 void EditorController::advanceExportBatchIfNeeded() {

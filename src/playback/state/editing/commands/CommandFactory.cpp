@@ -338,8 +338,11 @@ std::unique_ptr<model::IEditCommand> CommandFactory::createSetTimeOfDayTrackEnab
 std::unique_ptr<model::IEditCommand> CommandFactory::createSetTimeOfDayTrackLocked(bool locked) {
     return std::make_unique<SetTimeOfDayTrackLocked>(locked);
 }
-std::unique_ptr<model::IEditCommand>
-CommandFactory::createAddTimeOfDayKeyframe(int tick, int timeOfDay, model::CameraInterpolationType interpolationType) {
+std::unique_ptr<model::IEditCommand> CommandFactory::createAddTimeOfDayKeyframe(
+    int                                           tick,
+    int                                           timeOfDay,
+    std::optional<model::CameraInterpolationType> interpolationType
+) {
     return std::make_unique<AddTimeOfDayKeyframe>(tick, timeOfDay, interpolationType);
 }
 std::unique_ptr<model::IEditCommand> CommandFactory::createRemoveTimeOfDayKeyframe(int tick) {

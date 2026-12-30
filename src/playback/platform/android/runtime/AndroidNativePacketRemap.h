@@ -25,6 +25,8 @@ using McFreeFn = void (*)(void*) noexcept;
     core::protocol::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept;
+[[nodiscard]] bool
+validatePlayerListLayoutInPlace(uint8_t const* packetBase, AndroidPacketAnchors const& anchors) noexcept;
 [[nodiscard]] core::protocol::PacketTransformStatus
 setPlayerSkinTrustedInPlaceStatus(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
 [[nodiscard]] core::protocol::PacketTransformStatus

@@ -722,17 +722,19 @@ void resolveCoreAnchors(ResolveContext& ctx) {
             }
         } else if (matches > 1) {
             slot = tailMatched ? tailSlot : -1;
-        } else if (tailSlot >= 0 && static_cast<size_t>(tailSlot) < lvSlots.size()) {
-            auto const target = lvSlots[static_cast<size_t>(tailSlot)];
-            if (img.isText(target) && (target & 3u) == 0 && !img.isPltStub(target)) slot = tailSlot;
+        } else {
+            slot = -1;
         }
-        if (slot >= 0) {
+        if (slot >= 0 && matches > 0) {
             out.levelSetSimPausedSlot = slot;
             out.levelSetSimPausedVa   = lvSlots[static_cast<size_t>(slot)];
-            if (matches > 0) {
-                auto const st = decStrbUimm(*img.getInsns(out.levelSetSimPausedVa, 1u).first);
-                out.notes.push_back("Level::mSimPaused offset=" + std::to_string(st->off));
-            }
+            auto const st             = decStrbUimm(*img.getInsns(out.levelSetSimPausedVa, 1u).first);
+            out.notes.push_back("Level::mSimPaused offset=" + std::to_string(st->off));
+        } else if (matches == 0 && tailSlot >= 0) {
+            out.notes.push_back(
+                "Level::setSimPaused: unverified tail slot " + std::to_string(tailSlot)
+                + " rejected (no STRB/LDRB pair match)"
+            );
         }
     }
 

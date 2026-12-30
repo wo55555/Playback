@@ -54,13 +54,20 @@ struct ReplayConfigStruct {
     std::vector<std::string> ignoredCustomPackets;
 };
 
+struct AgentControlConfigStruct {
+    bool enabled      = false;
+    bool debugEnabled = false;
+    int  port         = 25695;
+};
+
 struct Config {
     int         version = 1;
     std::string locale  = "zh_CN";
 
-    CommandStruct      command;
-    RecordConfigStruct record;
-    ReplayConfigStruct replay;
+    CommandStruct            command;
+    RecordConfigStruct       record;
+    ReplayConfigStruct       replay;
+    AgentControlConfigStruct agentControl{};
 };
 
 } // namespace playback::configuration

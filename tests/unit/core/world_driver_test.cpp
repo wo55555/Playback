@@ -1,19 +1,25 @@
 #include "playback/CompatApi.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/replay/CameraClearPolicy.h"
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/PreviewFramePolicy.h"
 #include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/ReplayHandPolicy.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/WorldDriver.h"
+#include "playback/game/caps/TerrainAccessCap.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -23,6 +29,7 @@
 #include <vector>
 
 #include "fakes/FakeGame.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -32,6 +39,114 @@ namespace fake = game::fake;
 namespace ids  = protocol::PacketIds;
 using Drain    = ChunkDrainStatus;
 using Mode     = format::ReplayCompatibilityMode;
+
+TEST(WorldConfigurationTest, WorldDimensionIdBoundaries) {
+    using Kind = protocol::WorldDimensionKind;
+    auto const levelId = createReplayWorldId();
+    auto check = [&](std::int32_t id, Kind kind) {
+        EXPECT_EQ(protocol::classifyWorldDimension(id), kind);
+        EXPECT_EQ(isReplayInitialDimension(id), kind == Kind::Vanilla);
+        EXPECT_EQ(isValidReplayLaunchTarget(levelId, id), kind == Kind::Vanilla);
+    };
+    check(-1, Kind::Invalid);
+    check(0, Kind::Vanilla);
+    check(1, Kind::Vanilla);
+    check(2, Kind::Vanilla);
+    check(3, Kind::Invalid);
+    check(999, Kind::Invalid);
+    check(1000, Kind::Custom);
+    check(65534, Kind::Custom);
+    check(65535, Kind::Invalid);
+    EXPECT_EQ(protocol::worldVanillaDimensionName(0), "minecraft:overworld");
+    EXPECT_EQ(protocol::worldVanillaDimensionName(1), "minecraft:nether");
+    EXPECT_EQ(protocol::worldVanillaDimensionName(2), "minecraft:the_end");
+    EXPECT_TRUE(protocol::worldVanillaDimensionName(1000).empty());
+}
+
+TEST(WorldConfigurationTest, WorldDimensionProfileConflicts) {
+    using protocol::DimensionProfile;
+    using Match = protocol::WorldDimensionMatch;
+    DimensionProfile const profile{1000, "test:sky", {-64, 320, true}, 1};
+    EXPECT_TRUE(validWorldCustomProfile(profile));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({999, "test:sky", {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "", {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, std::string("test:\0sky", 9), {}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {-2049, 320}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {-64, 2049}}));
+    EXPECT_FALSE(protocol::validWorldCustomProfile({1000, "test:sky", {64, 64}}));
+    EXPECT_TRUE(protocol::matchesWorldVanillaProfile({1, "minecraft:nether", {}}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1, "minecraft:overworld", {}}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1, "minecraft:nether", {}, 2}));
+    EXPECT_FALSE(protocol::matchesWorldVanillaProfile({1000, "", {}}));
+
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1001, "test:moon"), Match::Missing);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1001, "test:sky"), Match::Conflict);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1000, "test:moon"), Match::Conflict);
+    EXPECT_EQ(matchWorldDimensionIdentity(profile, 1000, "test:sky"), Match::Exact);
+
+    std::vector<DimensionProfile> definitions{{1001, "test:moon", {}}};
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Missing);
+    definitions.push_back({1000, "test:sky", {-64, 320, false, true}, 1});
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Exact);
+    definitions.back().bounds.maxY = 256;
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back() = profile;
+    definitions.back().generatorType = 2;
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back() = profile;
+    definitions.push_back(profile);
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+    definitions.back().name = "test:other";
+    EXPECT_EQ(matchWorldDimensionDefinitions(profile, definitions), Match::Conflict);
+}
+
+TEST(WorldConfigurationTest, ReplayCreationDefaults) {
+    EXPECT_EQ(protocol::kWorldDefaultCloudHeight, 128);
+    EXPECT_EQ(protocol::kWorldDefaultBiome, "minecraft:ocean");
+    for (bool useVoid : {false, true}) {
+        auto const rules = replayCreationRules(useVoid);
+        EXPECT_EQ(rules.mode, ReplayCreationMode::Spectator);
+        EXPECT_EQ(rules.generator, useVoid ? ReplayCreationGenerator::Void : ReplayCreationGenerator::Flat);
+        EXPECT_EQ(rules.commands, ReplayCommandAccess::Owner);
+        EXPECT_EQ(rules.player, ReplayPlayerAccess::Operator);
+        EXPECT_FALSE(rules.forceMode);
+        EXPECT_FALSE(rules.immutable);
+        EXPECT_FALSE(rules.multiplayer);
+        EXPECT_FALSE(rules.lan);
+        EXPECT_FALSE(rules.disableInteractions);
+        EXPECT_TRUE(rules.cheatsEnabled);
+        EXPECT_TRUE(rules.commandsEnabled);
+        EXPECT_TRUE(rules.lockTime);
+        EXPECT_TRUE(rules.lockGameRules);
+    }
+
+    std::filesystem::path const replayFile{"replay.zip"};
+    protocol::LaunchWorldRequest request;
+    auto const defaults = makeReplayLaunchSpec(request, replayFile);
+    EXPECT_EQ(defaults.levelName, "Playback Replay");
+    EXPECT_TRUE(defaults.replayFile.empty());
+    request.worldName                 = "Test world";
+    request.initialDimensionId        = 2;
+    request.spawnX                    = -12;
+    request.spawnY                    = 90;
+    request.spawnZ                    = 17;
+    request.worldTime                 = 12345;
+    request.seed                      = 12345678901LL;
+    request.voidGenerator             = false;
+    request.networkVersion            = 100;
+    request.enableServerResourcePacks = true;
+    auto const spec = makeReplayLaunchSpec(request, replayFile);
+    EXPECT_EQ(spec.levelName, request.worldName);
+    EXPECT_EQ(spec.initialDimensionId, request.initialDimensionId);
+    EXPECT_EQ(spec.spawnX, request.spawnX);
+    EXPECT_EQ(spec.spawnY, request.spawnY);
+    EXPECT_EQ(spec.spawnZ, request.spawnZ);
+    EXPECT_EQ(spec.timeOfDay, request.worldTime);
+    EXPECT_EQ(spec.randomSeed, request.seed);
+    EXPECT_EQ(spec.useVoidGenerator, request.voidGenerator);
+    EXPECT_EQ(spec.networkVersion, request.networkVersion);
+    EXPECT_EQ(spec.replayFile, replayFile);
+}
 
 std::string levelChunk() {
     format::ByteBuffer wire;
@@ -86,6 +201,10 @@ struct BasicWorldDriverTest : ::testing::Test {
         session.worldReady      = true;
         session.networkReady    = true;
         session.playerAvailable = true;
+        session.gameType        = 6;
+        session.screenName      = "hud_screen";
+        session.screenOpen      = false;
+        session.scheduledPopCount = 0;
         session.levelId         = request->levelId;
         session.worldName       = request->worldName;
         fake::setSessionState(ctx, session);
@@ -104,6 +223,14 @@ struct BasicWorldDriverTest : ::testing::Test {
         player.uniqueId  = 5001;
         driver.injectGamePacket(ids::AddPlayer, protocol::encodeMinimalAddPlayer(player));
         driver.streamer().pumpOnGameThread();
+    }
+
+    void setTopScreen(std::string name, bool open, int pops = 0) {
+        auto session              = game::client::sessionState(ctx);
+        session.screenName        = std::move(name);
+        session.screenOpen        = open;
+        session.scheduledPopCount = pops;
+        fake::setSessionState(ctx, session);
     }
 
     void makeColumnReady() {
@@ -266,6 +393,31 @@ TEST_F(WorldDriverTest, DeliversConfigurationSnapshotAndTimelineInOrderAndContro
     EXPECT_FALSE(fake::replayState(ctx).simulation.levelPaused);
 }
 
+TEST_F(WorldDriverTest, NonSpectatorReleasesLevelPauseAndSubTickSuppressionWhilePaused) {
+    join();
+    driver.onPausedChanged(true);
+    driver.endClientTick(true);
+    auto state = fake::replayState(ctx).simulation;
+    EXPECT_TRUE(state.levelPaused);
+    EXPECT_TRUE(state.suppressServerSubTick);
+
+    auto session            = game::client::sessionState(ctx);
+    session.gameType        = 1;
+    session.playerAvailable = true;
+    fake::setSessionState(ctx, session);
+    driver.endClientTick(true);
+    state = fake::replayState(ctx).simulation;
+    EXPECT_FALSE(state.levelPaused);
+    EXPECT_FALSE(state.suppressServerSubTick);
+
+    session.gameType = 6;
+    fake::setSessionState(ctx, session);
+    driver.endClientTick(true);
+    state = fake::replayState(ctx).simulation;
+    EXPECT_TRUE(state.levelPaused);
+    EXPECT_TRUE(state.suppressServerSubTick);
+}
+
 TEST_F(WorldDriverTest, RecorderSlotRequiresAcceptedInventorySelectionAndSurvivesForwardSeek) {
     join();
     auto& stream = driver.streamer();
@@ -367,7 +519,7 @@ TEST_F(WorldDriverTest, RecorderSlotFollowsOnlyTheRecorderHudAndRefreshesCopiedP
 }
 
 TEST(RecorderHotbarOverrideTest, RestoresOnlyItsOwnSelectionAndSkipsRedundantWrites) {
-    game::RecorderHotbarOverride selection;
+    core::replay::RecorderHotbarOverride selection;
     int                          live = 1;
     std::vector<int>             writes;
     auto                         select = [&](int slot) {
@@ -476,6 +628,94 @@ TEST_F(WorldDriverTest, PersistentUpdatesWaitForTerrainAndFlushOnce) {
     EXPECT_EQ(items.front().slot, format::PersistentItemSlotKind::Offhand);
     EXPECT_EQ(items.front().itemNbt, "tool");
     EXPECT_TRUE(driver.isReplaySettled());
+}
+
+TEST_F(WorldDriverTest, ReapplyBlockOverridesRetriesDeferredWithoutDropping) {
+    join(Mode::Upgrade);
+    auto const dim = game::client::sessionState(ctx).guard.dimensionId;
+    model::BlockOverrideSet overrides;
+    overrides.set({dim, 1, 64, 2, 0u, "minecraft:air", std::nullopt});
+    overrides.set({dim, 33, 64, 2, 0u, "minecraft:stone", std::nullopt});
+    overrides.set({dim + 1, 5, 64, 2, 0u, "minecraft:dirt", std::nullopt});
+    driver.setBlockOverrides(overrides);
+
+    constexpr char primitive[] = "applyPersistentBlockUpdates";
+    auto attempts = [&] { return std::ranges::count(fake::traceSnapshot(ctx), primitive); };
+    auto drops    = [&] {
+        format::ReplayCompatibilityReport report{};
+        driver.mergeCompatibilityStats(report);
+        return report.droppedBlocks;
+    };
+    constexpr char appliedTag[]   = "Applied 2 persistent block override(s)";
+    constexpr char failedPrefix[] = "applyPersistentBlockUpdates:";
+    auto countLogs = [&](std::size_t start, char const* needle) {
+        auto const  logs  = fake::logMessages(ctx);
+        std::size_t count = 0;
+        for (std::size_t i = start; i < logs.size(); ++i) {
+            if (logs[i].find(needle) != std::string::npos) ++count;
+        }
+        return count;
+    };
+    auto const before = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Unavailable, "chunk unloaded");
+    driver.reapplyBlockOverrides();
+    ASSERT_EQ(attempts(), 1);
+    EXPECT_TRUE(fake::tracePersistentBlocks(ctx).empty());
+    EXPECT_EQ(drops(), 0u);
+    EXPECT_EQ(countLogs(before, appliedTag), 0u);
+    EXPECT_EQ(countLogs(before, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), before);
+    EXPECT_FALSE(driver.shouldInterruptCurrentTick());
+
+    // Each drain flushes persistent operations once. Retry the same revision after 30 skipped flushes.
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    }
+    EXPECT_EQ(attempts(), 1);
+    ASSERT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    ASSERT_EQ(attempts(), 2);
+    auto const blocks = fake::tracePersistentBlocks(ctx);
+    ASSERT_EQ(blocks.size(), 2u);
+    EXPECT_EQ(blocks[0].x, 1);
+    EXPECT_EQ(blocks[1].x, 33);
+    EXPECT_EQ(countLogs(before, appliedTag), 1u);
+    EXPECT_EQ(countLogs(before, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), before + 1);
+    for (int i = 0; i < 31; ++i) driver.reapplyBlockOverrides();
+    EXPECT_EQ(attempts(), 2);
+
+    overrides.set({dim, 33, 64, 2, 0u, "minecraft:dirt", std::nullopt});
+    driver.setBlockOverrides(overrides);
+    auto const beforeSecondUnavailable = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Unavailable, "chunk unloaded");
+    driver.reapplyBlockOverrides();
+    ASSERT_EQ(attempts(), 3);
+    EXPECT_EQ(drops(), 0u);
+    EXPECT_EQ(countLogs(beforeSecondUnavailable, appliedTag), 0u);
+    EXPECT_EQ(countLogs(beforeSecondUnavailable, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), beforeSecondUnavailable);
+    auto const beforeForcedOk = fake::logMessages(ctx).size();
+    driver.reapplyBlockOverrides(true);
+    ASSERT_EQ(fake::tracePersistentBlocks(ctx).size(), 4u);
+    EXPECT_EQ(countLogs(beforeForcedOk, appliedTag), 1u);
+    EXPECT_EQ(countLogs(beforeForcedOk, failedPrefix), 0u);
+    EXPECT_EQ(fake::logMessages(ctx).size(), beforeForcedOk + 1);
+    driver.reapplyBlockOverrides();
+    EXPECT_EQ(attempts(), 4);
+
+    auto const beforeFailed = fake::logMessages(ctx).size();
+    fake::failNextCall(ctx, primitive, game::ErrorCode::Failed, "block write failed");
+    driver.reapplyBlockOverrides(true);
+    EXPECT_EQ(attempts(), 5);
+    EXPECT_EQ(drops(), 2u); // Only the two entries in the active dimension were submitted.
+    auto const logs = fake::logMessages(ctx);
+    EXPECT_EQ(countLogs(beforeFailed, appliedTag), 0u);
+    EXPECT_EQ(countLogs(beforeFailed, failedPrefix), 1u);
+    EXPECT_EQ(countLogs(before, appliedTag), 2u);
+    ASSERT_EQ(logs.size(), beforeFailed + 2);
+    EXPECT_NE(logs[beforeFailed].find("applyPersistentBlockUpdates: block write failed"), std::string::npos);
+    EXPECT_NE(logs.back().find("Persistent block override revision "), std::string::npos);
+    EXPECT_NE(logs.back().find(" exhausted in dimension " + std::to_string(dim) + " after 0 retries"), std::string::npos);
 }
 
 TEST_F(WorldDriverTest, StaleSessionDropsQueuedUpdatesWithoutRetryingInReplacementWorld) {
@@ -593,34 +833,34 @@ TEST(SubjectHandPassTest, MatchesOnlyTheSameWorldSubjectAndVisibleFirstPersonReq
     game::WorldGuard const guard{1, 2, 3};
     game::Presentation     view;
     view.observer     = {-42, 7, true, true, true, true, std::nullopt};
-    auto const failed = view.subjectHandPass(guard);
+    auto const failed = core::replay::subjectHandPass(view, guard);
     ASSERT_TRUE(failed.has_value());
-    EXPECT_TRUE(failed == view.subjectHandPass(guard));
-    EXPECT_FALSE(failed == view.subjectHandPass({1, 2, 4}));
-    EXPECT_FALSE(failed == view.subjectHandPass({1, 3, 3}));
-    EXPECT_FALSE(failed == view.subjectHandPass({2, 2, 3}));
+    EXPECT_TRUE(failed == core::replay::subjectHandPass(view, guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {1, 2, 4}));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {1, 3, 3}));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(view, {2, 2, 3}));
 
     auto next                    = view;
     next.observer.subjectActorId = -43;
-    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     next                            = view;
     next.observer.followedRuntimeId = 8;
-    EXPECT_FALSE(failed == next.subjectHandPass(guard));
+    EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     for (auto flag :
          {&game::ObserverState::followingRecorder, &game::ObserverState::mirrorSkin, &game::ObserverState::mirrorHud}) {
         next                = view;
         next.observer.*flag = false;
-        EXPECT_FALSE(failed == next.subjectHandPass(guard));
+        EXPECT_FALSE(failed == core::replay::subjectHandPass(next, guard));
     }
     next                    = view;
     next.camera.thirdPerson = true;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
     next                                    = view;
     next.visibility.firstPersonHandsVisible = false;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
     next                       = view;
     next.observer.followActive = false;
-    EXPECT_FALSE(next.subjectHandPass(guard).has_value());
+    EXPECT_FALSE(core::replay::subjectHandPass(next, guard).has_value());
 }
 
 // FakeGame's failNextCall uses the call name as the error primitive. Inject a specific native
@@ -1311,6 +1551,368 @@ TEST(PreviewFramePolicyTest, CameraViewRejectsNonFinitePositionsAndAnglesOnEithe
     }
 }
 
+TEST(PreviewFramePolicyTest, OfflineRenderLimitsApplyAfterSupersamplingWithoutOverflow) {
+    EXPECT_TRUE(validateOfflineRenderSpec({}));
+    EXPECT_FALSE(validateOfflineRenderSpec({.sampleCount = 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 0}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 360, 0}));
+    EXPECT_FALSE(validateOfflineRenderSpec({640, 360, 1, 0}));
+    EXPECT_TRUE(validateOfflineRenderSpec({16384, 16384}));
+    EXPECT_FALSE(validateOfflineRenderSpec({16385, 1}));
+    EXPECT_TRUE(validateOfflineRenderSpec({8192, 8192, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({8193, 8192, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({8192, 8193, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({0x80000000u, 1, 1, 2}));
+    EXPECT_FALSE(validateOfflineRenderSpec({1, 0x80000000u, 1, 2}));
+}
+
+TEST(PreviewFramePolicyTest, ExportCaptureInheritsSizeAndRequiresConsistentOpenTapKey) {
+    using Result = RenderValidationResult;
+    OfflineRenderSpec const offline{640, 360, 1, 2};
+    FrameCaptureSpec        spec{.isExport = true, .hasCallback = true, .alphaKey = 0x123456u};
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, false), Result::Ok);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::AlphaKeyMismatch);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, 0x123457u, true), Result::AlphaKeyMismatch);
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, 0x123456u, true), Result::Ok);
+
+    spec.targetWidth  = 640;
+    spec.targetHeight = 360;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, spec.alphaKey, true), Result::Ok);
+    spec.targetHeight = 361;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, spec.alphaKey, true), Result::SizeMismatch);
+    spec.isExport = false;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::Ok);
+    spec.purposeValid = false;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, true), Result::Invalid);
+    spec.purposeValid = true;
+    spec.alphaKey     = 0x1000000u;
+    EXPECT_EQ(validateFrameCaptureSpec(spec, offline, std::nullopt, false), Result::Invalid);
+}
+
+TEST(PreviewFramePolicyTest, RenderSampleRequiresValidTimesAndMatchingCapturePass) {
+    using Spec = RenderSampleSpec;
+    Spec const valid{true, true, true, true, true, true};
+    EXPECT_TRUE(validateRenderSampleSpec(valid));
+    for (auto field : {&Spec::hasCallback, &Spec::replayTimeValid, &Spec::clientTimeValid, &Spec::hasCapture,
+                       &Spec::passValid, &Spec::passIsCapture}) {
+        auto sample   = valid;
+        sample.*field = false;
+        EXPECT_FALSE(validateRenderSampleSpec(sample));
+    }
+    auto sample          = valid;
+    sample.hasCapture    = false;
+    sample.passIsCapture = false;
+    EXPECT_TRUE(validateRenderSampleSpec(sample));
+    sample.wholeTicks = -1;
+    EXPECT_FALSE(validateRenderSampleSpec(sample));
+    sample.wholeTicks = 0;
+    sample.deltaTicks = -0.5f;
+    EXPECT_FALSE(validateRenderSampleSpec(sample));
+    for (float invalid : nonFiniteValues) {
+        sample.deltaTicks = invalid;
+        EXPECT_FALSE(validateRenderSampleSpec(sample));
+    }
+}
+
+TEST(PreviewFramePolicyTest, DirectScaleRequiresSizedThumbnailWithoutChromaKey) {
+    EXPECT_TRUE(canUseDirectThumbnailScale(true, std::nullopt, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(false, std::nullopt, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, 0u, 160, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, std::nullopt, 0, 90));
+    EXPECT_FALSE(canUseDirectThumbnailScale(true, std::nullopt, 160, 0));
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureSelectionPrefersExportWithoutFallback) {
+    struct Entry {
+        bool thumbnail{};
+        bool submitted{};
+    };
+    std::vector<std::pair<std::uint64_t, Entry>> const queue{
+        {10, {false, false}},
+        {11, {true, true}},
+        {12, {true, false}},
+        {13, {true, false}},
+    };
+    auto const eligible = [](Entry const& entry) { return entry.thumbnail && !entry.submitted; };
+
+    std::size_t predicateCalls = 0;
+    auto const  counting       = [&](Entry const& entry) {
+        ++predicateCalls;
+        return eligible(entry);
+    };
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{42}, queue, counting), std::uint64_t{42});
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{0}, queue, counting), std::uint64_t{0});
+    EXPECT_EQ(predicateCalls, 0u);
+
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, queue, eligible), std::uint64_t{12});
+
+    std::vector<std::pair<std::uint64_t, Entry>> const noneEligible{
+        {20, {false, false}},
+        {21, {true, true}},
+    };
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, noneEligible, eligible), std::nullopt);
+    EXPECT_EQ(selectReplayCaptureSequence(std::uint64_t{99}, noneEligible, eligible), std::uint64_t{99});
+    std::vector<std::pair<std::uint64_t, Entry>> const empty{};
+    EXPECT_EQ(selectReplayCaptureSequence(std::nullopt, empty, eligible), std::nullopt);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionEnforcesCapsAndInheritsOfflineSize) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 320, .targetHeight = 180};
+
+    auto const first = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 0, .exportOpen = false});
+    EXPECT_FALSE(first.busy);
+    EXPECT_TRUE(first.lockKey);
+    EXPECT_EQ(first.width, 640u);
+    EXPECT_EQ(first.height, 360u);
+
+    auto const secondLocked = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 1, .exportOpen = true});
+    EXPECT_FALSE(secondLocked.busy);
+    EXPECT_FALSE(secondLocked.lockKey);
+    EXPECT_EQ(secondLocked.width, 640u);
+    EXPECT_EQ(secondLocked.height, 360u);
+
+    auto const exportFull = planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 2, .exportOpen = false});
+    EXPECT_TRUE(exportFull.busy);
+    EXPECT_FALSE(exportFull.lockKey);
+
+    auto const noOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, {.exportCount = 0, .exportOpen = false});
+    EXPECT_TRUE(noOffline.busy);
+    EXPECT_FALSE(noOffline.lockKey);
+
+    auto const keepZeroOffline =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 0, 1, 1}, {.exportCount = 0, .exportOpen = false});
+    EXPECT_FALSE(keepZeroOffline.busy);
+    EXPECT_TRUE(keepZeroOffline.lockKey);
+    EXPECT_EQ(keepZeroOffline.width, 320u);
+    EXPECT_EQ(keepZeroOffline.height, 180u);
+
+    auto const partialWidth =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{640, 0, 1, 1}, {.exportCount = 0, .exportOpen = false});
+    EXPECT_EQ(partialWidth.width, 320u);
+    EXPECT_EQ(partialWidth.height, 180u);
+
+    auto const partialHeight =
+        planReplayCaptureAdmission(exportSpec, OfflineRenderSpec{0, 360, 1, 1}, {.exportCount = 0, .exportOpen = false});
+    EXPECT_EQ(partialHeight.width, 320u);
+    EXPECT_EQ(partialHeight.height, 180u);
+
+    FrameCaptureSpec const thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+    auto const             thumbOk = planReplayCaptureAdmission(thumbSpec, offline, {});
+    EXPECT_FALSE(thumbOk.busy);
+    EXPECT_FALSE(thumbOk.lockKey);
+    EXPECT_EQ(thumbOk.width, 160u);
+    EXPECT_EQ(thumbOk.height, 90u);
+
+    auto const thumbFull = planReplayCaptureAdmission(thumbSpec, offline, {.thumbnailPending = true});
+    EXPECT_TRUE(thumbFull.busy);
+    EXPECT_FALSE(thumbFull.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionEnforcesCrossPurposeMutex) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+    FrameCaptureSpec const  thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+
+    auto const thumbWithExportQueued =
+        planReplayCaptureAdmission(thumbSpec, offline, {.exportCount = 1, .exportOpen = false});
+    EXPECT_TRUE(thumbWithExportQueued.busy);
+    EXPECT_FALSE(thumbWithExportQueued.lockKey);
+
+    auto const thumbWhileExportOpenAfterDrain =
+        planReplayCaptureAdmission(thumbSpec, offline, {.exportCount = 0, .exportOpen = true});
+    EXPECT_TRUE(thumbWhileExportOpenAfterDrain.busy);
+    EXPECT_FALSE(thumbWhileExportOpenAfterDrain.lockKey);
+
+    auto const exportWithThumbPending =
+        planReplayCaptureAdmission(exportSpec, offline, {.thumbnailPending = true, .exportOpen = false});
+    EXPECT_TRUE(exportWithThumbPending.busy);
+    EXPECT_FALSE(exportWithThumbPending.lockKey);
+
+    auto const exportAfterDrainWhileOpen =
+        planReplayCaptureAdmission(exportSpec, offline, {.exportCount = 0, .exportOpen = true});
+    EXPECT_FALSE(exportAfterDrainWhileOpen.busy);
+    EXPECT_FALSE(exportAfterDrainWhileOpen.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionRejectsDuplicateZeroFrameAndAllowsReuse) {
+    struct Entry {
+        bool          isExport{};
+        std::uint64_t frameIndex{};
+        bool          submitted{};
+        bool          armed{};
+    };
+    auto const isExport     = [](Entry const& entry) { return entry.isExport; };
+    auto const frameIndexOf = [](Entry const& entry) { return entry.frameIndex; };
+
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+
+    std::vector<std::pair<std::uint64_t, Entry>> const thumbOnly{{1, {false, 0, false, false}}};
+    EXPECT_FALSE(hasDuplicateExportFrameIndex(thumbOnly, 0, isExport, frameIndexOf));
+
+    for (Entry const existing : {Entry{true, 0, false, false}, Entry{true, 0, true, false}, Entry{true, 0, false, true}}) {
+        std::vector<std::pair<std::uint64_t, Entry>> queue{{2, existing}};
+        bool const duplicate = hasDuplicateExportFrameIndex(queue, 0, isExport, frameIndexOf);
+        EXPECT_TRUE(duplicate);
+        auto const rejected = planReplayCaptureAdmission(
+            exportSpec, offline, {.exportCount = queue.size(), .duplicateExportFrame = duplicate, .exportOpen = true}
+        );
+        EXPECT_TRUE(rejected.busy);
+        EXPECT_FALSE(rejected.lockKey);
+
+        EXPECT_FALSE(hasDuplicateExportFrameIndex(queue, 1, isExport, frameIndexOf));
+        auto const nextFrame = planReplayCaptureAdmission(
+            exportSpec, offline, {.exportCount = queue.size(), .duplicateExportFrame = false, .exportOpen = true}
+        );
+        EXPECT_FALSE(nextFrame.busy);
+        EXPECT_FALSE(nextFrame.lockKey);
+
+        queue.clear();
+        bool const duplicateAfterDone = hasDuplicateExportFrameIndex(queue, 0, isExport, frameIndexOf);
+        EXPECT_FALSE(duplicateAfterDone);
+        auto const reused = planReplayCaptureAdmission(
+            exportSpec,
+            offline,
+            {.exportCount = queue.size(), .duplicateExportFrame = duplicateAfterDone, .exportOpen = true}
+        );
+        EXPECT_FALSE(reused.busy);
+        EXPECT_FALSE(reused.lockKey);
+    }
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureAdmissionRejectsReentryWhileEnding) {
+    OfflineRenderSpec const offline{640, 360, 2, 1};
+    FrameCaptureSpec const  exportSpec{.isExport = true, .hasCallback = true, .targetWidth = 640, .targetHeight = 360};
+    FrameCaptureSpec const  thumbSpec{.isExport = false, .hasCallback = true, .targetWidth = 160, .targetHeight = 90};
+
+    auto const exportEnding = planReplayCaptureAdmission(exportSpec, offline, {.ending = true});
+    EXPECT_TRUE(exportEnding.busy);
+    EXPECT_FALSE(exportEnding.lockKey);
+
+    auto const thumbEnding = planReplayCaptureAdmission(thumbSpec, offline, {.ending = true});
+    EXPECT_TRUE(thumbEnding.busy);
+    EXPECT_FALSE(thumbEnding.lockKey);
+
+    auto const exportEndingNoOffline = planReplayCaptureAdmission(exportSpec, std::nullopt, {.ending = true});
+    EXPECT_TRUE(exportEndingNoOffline.busy);
+    EXPECT_FALSE(exportEndingNoOffline.lockKey);
+}
+
+TEST(PreviewFramePolicyTest, ReplayCaptureKeyLocksOnFirstExportIncludingNullopt) {
+    ReplayCaptureKey nullKey{};
+    commitReplayCaptureKey(nullKey, {.isExport = false, .alphaKey = 0x112233u});
+    EXPECT_FALSE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    commitReplayCaptureKey(nullKey, {.isExport = true, .alphaKey = std::nullopt});
+    EXPECT_TRUE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    commitReplayCaptureKey(nullKey, {.isExport = true, .alphaKey = 0x445566u});
+    EXPECT_TRUE(nullKey.locked);
+    EXPECT_FALSE(nullKey.value.has_value());
+
+    ReplayCaptureKey rgbKey{};
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = 0x00ff00u});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = std::nullopt});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+
+    commitReplayCaptureKey(rgbKey, {.isExport = true, .alphaKey = 0xff00ffu});
+    EXPECT_TRUE(rgbKey.locked);
+    EXPECT_EQ(rgbKey.value, std::optional<std::uint32_t>{0x00ff00u});
+}
+
+TEST(PreviewFramePolicyTest, RenderUiRequiresEveryStabilityCondition) {
+    using Inputs = RenderUiStabilityInputs;
+    Inputs const ready{true, true, true, true, true, true};
+    EXPECT_TRUE(isRenderUiStable(ready));
+    for (auto field : {&Inputs::clockApplied, &Inputs::inWorldNoMenu, &Inputs::noLoadingScreen,
+                       &Inputs::noProgressScreen, &Inputs::noWorldProgressScreen, &Inputs::noPendingAck}) {
+        auto inputs   = ready;
+        inputs.*field = false;
+        EXPECT_FALSE(isRenderUiStable(inputs));
+    }
+}
+
+TEST(PreviewFramePolicyTest, ChromaKeyClearsOnlyAlphaOfExactRgbMatches) {
+    using B = std::byte;
+    std::vector<B> pixels{B{0x12}, B{0x34}, B{0x56}, B{128}, B{0x12}, B{0x34}, B{0x57}, B{255}};
+    auto           expected = pixels;
+    expected[3]             = B{0};
+    applyChromaKeyRgba(pixels, 0x123456u);
+    EXPECT_EQ(pixels, expected);
+}
+
+TEST(PreviewFramePolicyTest, BoxDownsampleAveragesEachChannelInPlace) {
+    using B = std::byte;
+    std::vector<B> pixels{
+        B{0}, B{10}, B{20}, B{0}, B{4}, B{14}, B{24}, B{255},
+        B{8}, B{18}, B{28}, B{0}, B{12}, B{22}, B{32}, B{255}
+    };
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 2, 0, 1, pixels));
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 2, 3, 1, pixels));
+    EXPECT_FALSE(boxDownsampleRgba(pixels, 2, 3, 1, 1, pixels));
+    ASSERT_TRUE(boxDownsampleRgba(pixels, 2, 2, 1, 1, pixels));
+    EXPECT_EQ(pixels, (std::vector<B>{B{6}, B{16}, B{26}, B{127}}));
+}
+
+TEST(PreviewFramePolicyTest, CapturedRowsCheckPitchSkipPaddingAndConvertBgra) {
+    using B      = std::byte;
+    using Format = CapturePixelFormat;
+    std::vector<B> const src{B{1}, B{2}, B{3}, B{4}, B{99}, B{5}, B{6}, B{7}, B{8}, B{99}};
+    std::vector<B>       dst;
+    EXPECT_FALSE(copyCapturedRowsToRgba(src, 1, 2, 3, Format::Rgba8, dst));
+    EXPECT_FALSE(copyCapturedRowsToRgba(src, 1, 2, 6, Format::Rgba8, dst));
+    ASSERT_TRUE(copyCapturedRowsToRgba(src, 1, 2, 5, Format::Rgba8, dst));
+    EXPECT_EQ(dst, (std::vector<B>{B{1}, B{2}, B{3}, B{4}, B{5}, B{6}, B{7}, B{8}}));
+    ASSERT_TRUE(copyCapturedRowsToRgba(src, 1, 2, 5, Format::Bgra8, dst));
+    EXPECT_EQ(dst, (std::vector<B>{B{3}, B{2}, B{1}, B{4}, B{7}, B{6}, B{5}, B{8}}));
+}
+
+TEST(PreviewFramePolicyTest, NonSpectatorClearsSamplesAndPassesNativePartial) {
+    PreviewFrameState state{};
+    state.source                   = {.generation = 1, .sessionId = 2, .hasTimeline = true};
+    state.worldPause.frozenPartial = 0.75f;
+    state.cameraPause.frozenPartial = 0.5f;
+    state.camera                   = {.tick = 10, .partial = 0.4f};
+    state.entity                   = {.tick = 10, .partial = 0.6f};
+    state.initialSubject           = {.tick = 0, .partial = 0.2f};
+    state.slowEntity               = true;
+
+    PreviewFrameInputs inputs{};
+    inputs.clock         = {.playheadTick = 10, .appliedTick = 10, .effectiveSpeed = 0.5f};
+    inputs.source        = {.generation = 1, .sessionId = 2, .following = true, .hasTimeline = true};
+    inputs.simPaused     = true;
+    inputs.levelPaused   = true;
+    inputs.previewPaused = true;
+    inputs.nonSpectator  = true;
+
+    auto const out = resolvePreviewFrame(state, inputs, 0.375f);
+    EXPECT_FLOAT_EQ(out.worldPartial, 0.375f);
+    EXPECT_FALSE(out.worldPaused);
+    EXPECT_FALSE(out.cameraPaused);
+    EXPECT_FALSE(out.cameraTime);
+    EXPECT_FALSE(out.entityTime);
+    EXPECT_FALSE(out.followTime);
+    EXPECT_EQ(state.source, inputs.source);
+    EXPECT_FALSE(state.worldPause.frozenPartial);
+    EXPECT_FALSE(state.cameraPause.frozenPartial);
+    EXPECT_EQ(state.camera.tick, -1);
+    EXPECT_EQ(state.entity.tick, -1);
+    EXPECT_EQ(state.initialSubject.tick, -1);
+    EXPECT_FALSE(state.slowEntity);
+
+    auto const nonFinite = resolvePreviewFrame(state, inputs, std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FLOAT_EQ(nonFinite.worldPartial, 0.0f);
+    EXPECT_FALSE(nonFinite.worldPaused);
+    EXPECT_FALSE(nonFinite.cameraPaused);
+}
+
 TEST_F(WorldDriverTest, EnteringPausedOverrideDoesNotInheritNativeDaylightFraction) {
     join();
     driver.setTimeOfDayOverride(6000.25);
@@ -1490,6 +2092,7 @@ TEST_F(WorldDriverTest, MissingPreviewEntityLogsOncePerIntervalAndRetriesWhenAva
     for (int tick = 1; tick <= 3; ++tick) {
         driver.onTickAdvanced(tick, false);
         driver.afterReplayTickAdvanced(false);
+        driver.endClientTick(false);
         EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
     }
     EXPECT_EQ(missingLogs(), 1);
@@ -1501,6 +2104,7 @@ TEST_F(WorldDriverTest, MissingPreviewEntityLogsOncePerIntervalAndRetriesWhenAva
     fake::setLiveActors(ctx, {actor});
     driver.onTickAdvanced(4, false);
     driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
     EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
     EXPECT_EQ(missingLogs(), 2);
 }
@@ -1520,6 +2124,7 @@ TEST_F(WorldDriverTest, MissingBlockEntityLogsOnceAndRetriesPreviewWhenAvailable
     EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
     driver.onTickAdvanced(1, false);
     driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
     EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
     EXPECT_EQ(std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
         return message.find("action=skip:blockEntityMissing") != std::string::npos;
@@ -1528,6 +2133,7 @@ TEST_F(WorldDriverTest, MissingBlockEntityLogsOnceAndRetriesPreviewWhenAvailable
     fake::setBlockEntityPresence(ctx, -3, 64, 7, true);
     driver.onTickAdvanced(2, false);
     driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
     EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
 }
 
@@ -1553,9 +2159,543 @@ TEST_F(WorldDriverTest, UnknownBlockEntityAllowsPreviewAndSnapshotPopsResidualSc
     session = game::client::sessionState(ctx);
     EXPECT_FALSE(session.screenOpen);
     EXPECT_TRUE(session.screenName.empty());
+    driver.endClientTick(false);
+    EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
     EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Ready);
     EXPECT_FALSE(driver.isWaitingForScreenClose());
     EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+}
+
+struct ScreenPreviewOrderHost final : game::IPlatformHost,
+                                      game::ICameraPresentationCap,
+                                      game::IWorldPacketCap,
+                                      game::ITerrainAccessCap {
+    explicit ScreenPreviewOrderHost(game::IPlatformHost& target) : base(target) {}
+
+    game::IPlatformHost&       base;
+    std::optional<game::Error> presentationFailure;
+    bool                       failNextContainerOpen{false};
+    bool                       failNextScreenPreviewDisable{false};
+    bool                       lastScreenPreview{false};
+    std::optional<bool>        sectionReady;
+    std::optional<bool>        pendingChunkLoads;
+    std::vector<std::string>   events;
+
+    game::Status applyPresentation(game::WorldGuard guard, game::Presentation const& value) override {
+        bool const screenPreviewChanged = value.visibility.screenPreview != lastScreenPreview;
+        if (screenPreviewChanged) {
+            events.push_back(value.visibility.screenPreview ? "screenPreview:true" : "screenPreview:false");
+            if (!value.visibility.screenPreview && std::exchange(failNextScreenPreviewDisable, false)) {
+                return game::makeError(game::ErrorCode::Unavailable, {}, "screenPreview", "disable failed");
+            }
+            if (auto error = std::exchange(presentationFailure, std::nullopt)) return *error;
+        }
+        auto status = base.camera().applyPresentation(guard, value);
+        if (game::isOk(status)) lastScreenPreview = value.visibility.screenPreview;
+        return status;
+    }
+
+    void setReplayDefaultGameType(std::int32_t gameType) noexcept override {
+        base.worldPackets().setReplayDefaultGameType(gameType);
+    }
+
+    game::Status applyPacket(game::WorldGuard guard, std::uint16_t id, std::string_view payload) override {
+        if (id == 49 || id == 50) events.push_back(std::to_string(id) + ":" + std::string(payload));
+        if (id == ids::ContainerOpen) {
+            events.push_back("packet:ContainerOpen");
+            if (std::exchange(failNextContainerOpen, false)) {
+                return game::makeError(game::ErrorCode::Failed, {}, "applyPacket", "container open failed");
+            }
+        }
+        return base.worldPackets().applyPacket(guard, id, payload);
+    }
+
+    game::Context&                 context() noexcept override { return base.context(); }
+    game::Context const&           context() const noexcept override { return std::as_const(base).context(); }
+    game::ISystemCap&              system() noexcept override { return base.system(); }
+    game::IClientSessionCap&       clientSession() noexcept override { return base.clientSession(); }
+    game::IWorldSessionCap&        worldSession() noexcept override { return base.worldSession(); }
+    game::IClientPacketCap&        clientPackets() noexcept override { return base.clientPackets(); }
+    game::IWorldPacketCap&         worldPackets() noexcept override { return *this; }
+    game::IActorAccessCap&         actors() noexcept override { return base.actors(); }
+    game::ITerrainAccessCap&       terrain() noexcept override { return *this; }
+    game::IPersistentWorldCap&     persistentWorld() noexcept override { return base.persistentWorld(); }
+    game::ICameraPresentationCap&  camera() noexcept override { return *this; }
+    game::IRenderCap&              render() noexcept override { return base.render(); }
+    game::IAudioCap&               audio() noexcept override { return base.audio(); }
+    game::Result<game::PlayerPose> readPlayerPose(game::WorldGuard g) override {
+        return base.camera().readPlayerPose(g);
+    }
+    game::Result<game::RenderedCamera> readRenderedCamera(game::WorldGuard g) override {
+        return base.camera().readRenderedCamera(g);
+    }
+    game::Result<float> readRenderedFov(game::WorldGuard g, uint64_t frame) override {
+        return base.camera().readRenderedFov(g, frame);
+    }
+    game::Status setObserverFeet(game::WorldGuard g, model::Vec3 feet, float yaw, float pitch) override {
+        return base.camera().setObserverFeet(g, feet, yaw, pitch);
+    }
+    game::Result<game::Ticket> setServerObserverFeet(
+        game::WorldGuard                  g,
+        model::Vec3                       feet,
+        float                             yaw,
+        float                             pitch,
+        std::function<void(game::Status)> done
+    ) override {
+        return base.camera().setServerObserverFeet(g, feet, yaw, pitch, std::move(done));
+    }
+    game::Status resetMovementCorrection(game::WorldGuard g) override {
+        return base.camera().resetMovementCorrection(g);
+    }
+    game::Status setInputAuthority(game::InputAuthorityState const& state) override {
+        return base.camera().setInputAuthority(state);
+    }
+    game::Status clearParticles(game::WorldGuard g) override { return base.camera().clearParticles(g); }
+
+    game::SubChunkPresence readSubChunkPresence(game::WorldGuard g, game::ColumnKey key, std::int8_t y) override {
+        if (sectionReady && key == game::ColumnKey{-1, 0} && y == 4) {
+            return {.state = game::SubChunkResidency::Resident, .sectionReady = sectionReady};
+        }
+        return base.terrain().readSubChunkPresence(g, key, y);
+    }
+    std::optional<bool> hasPendingChunkLoads(game::WorldGuard g) override {
+        return pendingChunkLoads ? pendingChunkLoads : base.terrain().hasPendingChunkLoads(g);
+    }
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override { return std::nullopt; }
+    std::optional<bool> hasBlockEntity(game::WorldGuard g, int x, int y, int z) override {
+        return base.terrain().hasBlockEntity(g, x, y, z);
+    }
+    game::Result<game::WorldSample> sampleWorld(game::WorldGuard g) override { return base.terrain().sampleWorld(g); }
+    game::Result<game::BlockPickResult> pickBlock(game::WorldGuard g, game::Vec3 start, game::Vec3 end) override {
+        return base.terrain().pickBlock(g, start, end);
+    }
+    game::Result<std::vector<game::ColumnKey>> enumerateLoadedColumns(
+        game::WorldGuard g, game::ColumnKey center, std::int32_t radius
+    ) override {
+        return base.terrain().enumerateLoadedColumns(g, center, radius);
+    }
+    game::Result<game::ColumnState> readColumnState(game::WorldGuard g, game::ColumnKey key) override {
+        return base.terrain().readColumnState(g, key);
+    }
+    game::Result<bool> isColumnReadyForInjection(game::WorldGuard g, game::ColumnKey key) override {
+        return base.terrain().isColumnReadyForInjection(g, key);
+    }
+    game::Result<game::SerializedColumn> serializeColumn(game::WorldGuard g, game::ColumnKey key, bool persistent) override {
+        return base.terrain().serializeColumn(g, key, persistent);
+    }
+    game::Status applyLevelChunk(game::WorldGuard g, std::string_view payload) override {
+        return base.terrain().applyLevelChunk(g, payload);
+    }
+    game::Status applySubChunk(game::WorldGuard g, std::string_view payload) override {
+        return base.terrain().applySubChunk(g, payload);
+    }
+    game::Status notifySubChunkLoaded(game::WorldGuard g, game::ColumnKey key, std::int8_t y) override {
+        return base.terrain().notifySubChunkLoaded(g, key, y);
+    }
+    game::Status markChunkDirty(game::WorldGuard g, game::ColumnKey key) override {
+        return base.terrain().markChunkDirty(g, key);
+    }
+    game::Result<game::ColumnLease> retainColumn(game::WorldGuard g, game::ColumnKey key) override {
+        return base.terrain().retainColumn(g, key);
+    }
+    game::Status releaseColumn(game::ColumnLease const& lease) override { return base.terrain().releaseColumn(lease); }
+};
+
+using ScreenPreviewOrderTest = BasicWorldDriverTest<ScreenPreviewOrderHost>;
+
+format::ByteBuffer makeContainerOpenPacket(uint8_t containerId, int8_t containerType, int x, int y, int z) {
+    format::ByteBuffer open;
+    open.writeByte(containerId);
+    open.writeByte(static_cast<uint8_t>(containerType));
+    open.writeVarInt(x);
+    open.writeVarInt(y);
+    open.writeVarInt(z);
+    open.writeVarInt64(-1);
+    return open;
+}
+
+std::vector<std::string> containerClosePayloads(game::Context& ctx) {
+    std::vector<std::string> payloads;
+    for (auto const& packet : fake::traceSentPackets(ctx)) {
+        if (packet.packetId == ids::ContainerClose) payloads.push_back(packet.payload);
+    }
+    return payloads;
+}
+
+TEST_F(ScreenPreviewOrderTest, ContinuousPlaybackPumpsPendingInventoryBeforeOpeningChest) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onTickAdvanced(1, false);
+    ASSERT_TRUE(driver.isReplaySettled());
+    driver.injectGamePacket(ReplayScreenPreviewState::kInventorySlotId, "\003slot");
+    ASSERT_FALSE(driver.isSeekDrainPending());
+    ASSERT_FALSE(driver.chunkInjectionHoldsReplay());
+    ASSERT_FALSE(driver.streamer().isSettled());
+
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    EXPECT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"50:\003slot", "screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(WorldDriverTest, RecordedCloseImmediatelyCancelsUnobservedChestDuringOpenGrace) {
+    EXPECT_EQ(ReplayScreenPreviewState::kNativeOpenGraceDuration, std::chrono::seconds(8));
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    driver.onTickAdvanced(2, false);
+    ASSERT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    ASSERT_FALSE(game::client::sessionState(ctx).screenOpen);
+
+    auto const close = protocol::encodeContainerClose(2, 0, true);
+    driver.injectGamePacket(ids::ContainerClose, close);
+    EXPECT_FALSE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(containerClosePayloads(ctx), (std::vector<std::string>{close}));
+}
+
+TEST_F(WorldDriverTest, ChestCloseWaitsForIdleHudAndAcknowledgesOnceEvenAfterWaitExpires) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(5, 0, 1, 64, 3).view());
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(false);
+    ASSERT_TRUE(driver.telemetry().hasActiveScreenPreview);
+
+    // A pending native pop keeps the chest visible beyond the mutation wait budget.
+    setTopScreen("small_chest_screen", true, 1);
+    ASSERT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+    std::vector<std::string> expected{protocol::encodeContainerClose(5, 0, true)};
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    for (int i = 0; i < ReplayScreenPreviewState::kMaxCloseWaitTicks; ++i) driver.endClientTick(false);
+    EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Ready);
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    setTopScreen("hud_screen", false, 1);
+    driver.endClientTick(false);
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
+    expected.push_back(protocol::encodeContainerClose(5, -9, false));
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    EXPECT_EQ(driver.telemetry().screenPreviewCloseWaitTicks, 0);
+    driver.endClientTick(false);
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+}
+
+TEST_F(WorldDriverTest, UnobservedChestAcknowledgesOnFinalIdleWatchTick) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    ASSERT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+    for (int i = 1; i < ReplayScreenPreviewState::kMaxCloseWaitTicks; ++i) driver.endClientTick(false);
+    std::vector<std::string> expected{protocol::encodeContainerClose(2, 0, true)};
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    driver.endClientTick(false);
+    EXPECT_FALSE(driver.isWaitingForScreenClose());
+    expected.push_back(protocol::encodeContainerClose(2, -9, false));
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    driver.endClientTick(false);
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+}
+
+TEST_F(WorldDriverTest, OnlyContainerPreviewsRequestKeepOpen) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    auto const chest = fake::replayState(ctx).view.visibility;
+    ASSERT_TRUE(chest.screenPreview);
+    EXPECT_TRUE(chest.containerKeepOpen);
+
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(false);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
+    auto const closed = fake::replayState(ctx).view.visibility;
+    ASSERT_FALSE(closed.screenPreview);
+    EXPECT_FALSE(closed.containerKeepOpen);
+
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ShowModalForm, "\x01\x02{}");
+    auto const form = fake::replayState(ctx).view.visibility;
+    ASSERT_TRUE(form.screenPreview);
+    EXPECT_FALSE(form.containerKeepOpen);
+}
+
+TEST_F(WorldDriverTest, ModalPreviewClosesWithoutContainerPackets) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.injectGamePacket(ids::ShowModalForm, "\x01\x02{}");
+    ASSERT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    setTopScreen("third_party_server_screen", true);
+    driver.endClientTick(false);
+    ASSERT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
+    EXPECT_FALSE(driver.isWaitingForScreenClose());
+    auto const sent = fake::traceSentPackets(ctx);
+    EXPECT_EQ(std::ranges::count(sent, ids::ClientboundCloseScreen, &fake::SentPacket::packetId), 1);
+    EXPECT_TRUE(containerClosePayloads(ctx).empty());
+}
+
+TEST_F(WorldDriverTest, PausedClientTicksObserveDismissAndCloseWithoutAdvancingReplay) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onPausedChanged(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    driver.onTickAdvanced(1, false);
+    for (int i = 0; i < 6; ++i) driver.endClientTick(true);
+    EXPECT_EQ(driver.telemetry().screenPreviewTicks, 6);
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(true);
+    setTopScreen("hud_screen", false, -1);
+    driver.endClientTick(true);
+    EXPECT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(true);
+    EXPECT_FALSE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.syncPreviewAfterSeek();
+    ASSERT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    ASSERT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+    driver.endClientTick(true);
+    EXPECT_TRUE(driver.isWaitingForScreenClose());
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(true);
+    EXPECT_FALSE(game::client::sessionState(ctx).screenOpen);
+    EXPECT_TRUE(driver.isWaitingForScreenClose());
+    std::vector<std::string> expected{protocol::encodeContainerClose(2, 0, true)};
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(true);
+    EXPECT_FALSE(driver.isWaitingForScreenClose());
+    EXPECT_EQ(driver.telemetry().currentTick, 1);
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "popTopScreenIfExpected"), 1);
+    expected.push_back(protocol::encodeContainerClose(2, -9, false));
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+    driver.endClientTick(true);
+    EXPECT_EQ(containerClosePayloads(ctx), expected);
+}
+
+TEST_F(WorldDriverTest, UserMenusOnlyBlockMutationsForOneClientTickBudgetWithoutPopping) {
+    join();
+    for (auto menu : {"inventory_screen", "trade_screen"}) {
+        setTopScreen(menu, true);
+        for (int i = 0; i < ReplayScreenPreviewState::kMaxCloseWaitTicks; ++i) {
+            EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Wait);
+            EXPECT_EQ(driver.prepareMutationForSeek(5, true), MutationGateStatus::Wait);
+            EXPECT_EQ(driver.telemetry().screenPreviewCloseWaitTicks, i);
+            driver.endClientTick(false);
+        }
+        EXPECT_FALSE(driver.isWaitingForScreenClose());
+        EXPECT_EQ(driver.prepareMutationForSnapshot(), MutationGateStatus::Ready);
+        EXPECT_EQ(driver.prepareMutationForSeek(5, true), MutationGateStatus::Ready);
+        EXPECT_EQ(game::client::sessionState(ctx).screenName, menu);
+        setTopScreen("hud_screen", false);
+        driver.endClientTick(false);
+        EXPECT_EQ(driver.telemetry().screenPreviewCloseWaitTicks, 0);
+    }
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "popTopScreenIfExpected"), 0);
+}
+
+TEST_F(ScreenPreviewOrderTest, SeekReopensWithKeepOpenThenOpenerBaselineAndOnlyPastSlots) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.onSeekRequested(20, false, false);
+    driver.onTickAdvanced(10, true);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    driver.injectGamePacket(49, "\002base");
+    driver.onTickAdvanced(15, true);
+    driver.injectGamePacket(50, "\002past");
+    driver.onTickAdvanced(16, true);
+    driver.injectGamePacket(50, "\002atLanding");
+    driver.onTickAdvanced(19, true);
+    driver.injectGamePacket(50, "\002future");
+    driver.streamer().pumpOnGameThread();
+    driver.onSeekFinished(20, false);
+    driver.onSeekRequested(16, false, false);
+    driver.onSeekFinished(16, false);
+    platform.events.clear();
+    driver.syncPreviewAfterSeek();
+    EXPECT_EQ(platform.events, (std::vector<std::string>{
+        "screenPreview:true", "packet:ContainerOpen", "49:\002base", "50:\002past"
+    }));
+}
+
+TEST_F(ScreenPreviewOrderTest, SetScreenPreviewPrecedesContainerOpenAndRollsBackOnFailure) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    platform.failNextContainerOpen = true;
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    ASSERT_EQ(platform.events.size(), 3u);
+    EXPECT_EQ(platform.events[0], "screenPreview:true");
+    EXPECT_EQ(platform.events[1], "packet:ContainerOpen");
+    EXPECT_EQ(platform.events[2], "screenPreview:false");
+
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    ASSERT_EQ(platform.events.size(), 2u);
+    EXPECT_EQ(platform.events[0], "screenPreview:true");
+    EXPECT_EQ(platform.events[1], "packet:ContainerOpen");
+}
+
+TEST_F(ScreenPreviewOrderTest, TransientScreenPreviewFailureDoesNotLockTriedOpenTick) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    platform.presentationFailure =
+        game::makeError(game::ErrorCode::Unavailable, {}, "screenPreview", "transient failure");
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true"}));
+
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(ScreenPreviewOrderTest, ChestPreviewRetriesUnreadySectionWithoutMarkingTriedOpenTick) {
+    join();
+    driver.setFollowingRecorder(true);
+    fake::setBlockEntityPresence(ctx, -3, 64, 7, true);
+    platform.sectionReady = false;
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, -3, 64, 7).view());
+    EXPECT_TRUE(platform.events.empty());
+    EXPECT_FALSE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(driver.telemetry().screenPreviewTriedOpenTick, -1);
+
+    platform.sectionReady = true;
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
+    EXPECT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(driver.telemetry().screenPreviewTriedOpenTick, 1);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(ScreenPreviewOrderTest, ChestPreviewRetriesAsSoonAsPendingChunkLoadsClear) {
+    join();
+    driver.setFollowingRecorder(true);
+    fake::setBlockEntityPresence(ctx, -3, 64, 7, true);
+    platform.sectionReady      = true;
+    platform.pendingChunkLoads = true;
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, -3, 64, 7).view());
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
+    EXPECT_TRUE(platform.events.empty());
+    EXPECT_FALSE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(driver.telemetry().screenPreviewTriedOpenTick, -1);
+
+    platform.pendingChunkLoads = false;
+    driver.endClientTick(false);
+    EXPECT_TRUE(driver.telemetry().hasActiveScreenPreview);
+    EXPECT_EQ(driver.telemetry().screenPreviewTriedOpenTick, 1);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST(ReplayScreenPreviewStateTest, PendingChunkLoadWaitEndsAtFiveSecondsPerOpener) {
+    ReplayScreenPreviewState state;
+    ReplayScreenPreviewState::Clock::time_point const start{std::chrono::seconds(10)};
+    EXPECT_TRUE(state.shouldWaitForChunkLoads(1, start));
+    EXPECT_TRUE(state.shouldWaitForChunkLoads(1, start + std::chrono::milliseconds(4999)));
+    EXPECT_FALSE(state.shouldWaitForChunkLoads(1, start + std::chrono::seconds(5)));
+    EXPECT_FALSE(state.shouldWaitForChunkLoads(1, start + std::chrono::seconds(6)));
+    EXPECT_TRUE(state.shouldWaitForChunkLoads(2, start + std::chrono::seconds(6)));
+}
+
+TEST_F(ScreenPreviewOrderTest, RollbackFailureRetriesInTickScreenPreview) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest = makeContainerOpenPacket(2, 0, 1, 64, 3);
+
+    platform.events.clear();
+    driver.onTickAdvanced(1, false);
+    platform.failNextContainerOpen        = true;
+    platform.failNextScreenPreviewDisable = true;
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(
+        platform.events,
+        (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen", "screenPreview:false"})
+    );
+
+    setTopScreen("inventory_screen", true);
+    platform.events.clear();
+    driver.onTickAdvanced(2, false);
+    driver.afterReplayTickAdvanced(false);
+    driver.endClientTick(false);
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:false"}));
+    setTopScreen("hud_screen", false);
+    platform.events.clear();
+    driver.endClientTick(false);
+    EXPECT_EQ(platform.events, (std::vector<std::string>{"screenPreview:true", "packet:ContainerOpen"}));
+}
+
+TEST_F(WorldDriverTest, PlayerInventoryOpenDoesNotShadowChestAcrossBackwardSeek) {
+    join();
+    driver.setFollowingRecorder(true);
+    auto const chest     = makeContainerOpenPacket(2, 0, 1, 64, 3);
+    auto const inventory = makeContainerOpenPacket(0, -1, 0, 0, 0);
+
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, chest.view());
+    ASSERT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.onTickAdvanced(3, false);
+    driver.injectGamePacket(ids::ContainerOpen, inventory.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(false);
+    EXPECT_EQ(driver.prepareMutationForSeek(0, false), MutationGateStatus::Wait);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
+    ASSERT_EQ(driver.prepareMutationForSeek(0, false), MutationGateStatus::Ready);
+    driver.onSeekRequested(0, false, false);
+    driver.onSeekFinished(0, true);
+    driver.syncPreviewAfterSeek();
+    EXPECT_FALSE(fake::replayState(ctx).view.visibility.screenPreview);
+
+    driver.onSeekRequested(4, false, false);
+    driver.onSeekFinished(4, true);
+    driver.syncPreviewAfterSeek();
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
+    EXPECT_EQ(std::ranges::count_if(fake::logMessages(ctx), [](std::string const& message) {
+        return message.find("action=skip:inventory") != std::string::npos;
+    }), 0);
+}
+
+TEST_F(WorldDriverTest, NonBlockEntityContainerOpensWithoutBlockEntity) {
+    join();
+    driver.setFollowingRecorder(true);
+    fake::setBlockEntityPresence(ctx, 4, 64, 5, false);
+    auto const craftingTable = makeContainerOpenPacket(3, 1, 4, 64, 5);
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ContainerOpen, craftingTable.view());
+    EXPECT_TRUE(fake::replayState(ctx).view.visibility.screenPreview);
 }
 
 TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
@@ -1587,6 +2727,403 @@ TEST_F(WorldDriverTest, ListenerAndMemorySoundRespectPauseAndSessionCleanup) {
     EXPECT_TRUE(fake::replayState(ctx).memorySoundCache.contains(17));
     driver.requestStop();
     EXPECT_FALSE(fake::replayState(ctx).listener.valid);
+}
+
+struct PersistentOutcomeHost final : game::IPlatformHost, game::IPersistentWorldCap {
+    explicit PersistentOutcomeHost(game::IPlatformHost& target) : base(target) {}
+
+    struct Call {
+        game::WorldGuard                                guard{};
+        std::vector<format::PersistentBlockUpdateEntry> updates;
+    };
+
+    game::IPlatformHost& base;
+    std::vector<Call>    calls;
+    std::function<game::Result<game::PersistentBlockApplyOutcome>(
+        game::WorldGuard, std::span<format::PersistentBlockUpdateEntry const>
+    )>
+        handler;
+
+    game::Context&                context() noexcept override { return base.context(); }
+    game::Context const&          context() const noexcept override { return std::as_const(base).context(); }
+    game::ISystemCap&             system() noexcept override { return base.system(); }
+    game::IClientSessionCap&      clientSession() noexcept override { return base.clientSession(); }
+    game::IWorldSessionCap&       worldSession() noexcept override { return base.worldSession(); }
+    game::IClientPacketCap&       clientPackets() noexcept override { return base.clientPackets(); }
+    game::IWorldPacketCap&        worldPackets() noexcept override { return base.worldPackets(); }
+    game::IActorAccessCap&        actors() noexcept override { return base.actors(); }
+    game::ITerrainAccessCap&      terrain() noexcept override { return base.terrain(); }
+    game::IPersistentWorldCap&    persistentWorld() noexcept override { return *this; }
+    game::ICameraPresentationCap& camera() noexcept override { return base.camera(); }
+    game::IRenderCap&             render() noexcept override { return base.render(); }
+    game::IAudioCap&              audio() noexcept override { return base.audio(); }
+
+    game::Result<game::PersistentUpdates> readPersistentUpdates(
+        game::WorldGuard g, std::uint16_t id, std::string_view payload
+    ) override {
+        return base.persistentWorld().readPersistentUpdates(g, id, payload);
+    }
+    game::Result<game::PersistentBlockApplyOutcome> applyPersistentBlockUpdates(
+        game::WorldGuard g, std::span<format::PersistentBlockUpdateEntry const> updates
+    ) override {
+        calls.push_back({g, {updates.begin(), updates.end()}});
+        if (handler) return handler(g, updates);
+        return base.persistentWorld().applyPersistentBlockUpdates(g, updates);
+    }
+    game::Status applyPersistentItemUpdate(
+        game::WorldGuard g, format::PersistentItemUpdateEntry const& update
+    ) override {
+        return base.persistentWorld().applyPersistentItemUpdate(g, update);
+    }
+};
+
+using PersistentOutcomeTest = BasicWorldDriverTest<PersistentOutcomeHost>;
+
+std::string buildStartGamePayload(int32_t playerGameType, int32_t levelGameType) {
+    format::ByteBuffer buf;
+    buf.writeVarInt64(-1);
+    buf.writeUnsignedVarInt64(1ULL);
+    buf.writeVarInt(playerGameType);
+    buf.writeFloat(1.0f);
+    buf.writeFloat(64.0f);
+    buf.writeFloat(-2.0f);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(90.0f);
+    buf.writeUnsignedInt64(7ULL);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeString("minecraft:plains");
+    buf.writeVarInt(0);
+    buf.writeVarInt(1);
+    buf.writeVarInt(levelGameType);
+    buf.writeBool(false);
+    buf.writeVarInt(2);
+    buf.writeVarInt(0);
+    buf.writeVarInt(64);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeVarInt(-1);
+    buf.writeUnsignedVarInt(0u);
+    buf.writeBool(false);
+    buf.writeString("");
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeUnsignedVarInt(0u);
+    return std::move(buf.mBuffer);
+}
+
+TEST_F(WorldDriverTest, PrepareSnapshotConvertsEyeHeightToClampedFeetHeight) {
+    join();
+
+    format::PlaybackSnapshotContext snapshot{};
+    snapshot.dimensionId        = 1;
+    snapshot.dimensionMinHeight = 0;
+    snapshot.dimensionMaxHeight = 128;
+    snapshot.x                  = 12.5f;
+    snapshot.y                  = 65.62f;
+    snapshot.z                  = -4.0f;
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    auto req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_EQ(req->targetDimensionId, 1);
+    EXPECT_FLOAT_EQ(req->spawnPos.x, 12.5f);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 64.0f);
+    EXPECT_FLOAT_EQ(req->spawnPos.z, -4.0f);
+
+    driver.sync().resetDimensionTracking();
+    snapshot.dimensionMinHeight = 16;
+    snapshot.y                  = 17.0f; // 17.0 - 1.62 = 15.38 < 16
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 16.0f);
+
+    driver.sync().resetDimensionTracking();
+    snapshot.dimensionId        = 2;
+    snapshot.dimensionMinHeight = 0;
+    snapshot.dimensionMaxHeight = 256;
+    snapshot.y                  = 260.0f; // 260.0 - 1.62 = 258.38 > 255
+    ASSERT_EQ(driver.prepareSnapshot(0, snapshot), SnapshotPrepareResult::Deferred);
+    req = fake::replayState(ctx).dimensionRequest;
+    ASSERT_TRUE(req);
+    EXPECT_EQ(req->targetDimensionId, 2);
+    EXPECT_FLOAT_EQ(req->spawnPos.y, 255.0f);
+}
+
+TEST_F(PersistentOutcomeTest, FlushRequeuesDeferredPreservingGuardAndOrderCountsFailedAndDropsAfterCap) {
+    join(Mode::Upgrade);
+    auto const guard = driver.sync().activeGuard();
+    auto drops = [&] {
+        format::ReplayCompatibilityReport report{};
+        driver.mergeCompatibilityStats(report);
+        return report.droppedBlocks;
+    };
+
+    driver.applyPersistentBlockUpdates({
+        0,
+        {{1, 2, 3, 0, "a"}, {4, 5, 6, 0, "b"}, {7, 8, 9, 0, "c"}}
+    });
+    driver.applyPersistentBlockUpdates({
+        0,
+        {{10, 11, 12, 0, "d"}}
+    });
+
+    std::size_t flushCall = 0;
+    platform.handler = [&](game::WorldGuard, std::span<format::PersistentBlockUpdateEntry const> updates) {
+        game::PersistentBlockApplyOutcome outcome;
+        ++flushCall;
+        if (flushCall == 1) {
+            outcome.deferred = {updates[2], updates[0]};
+            outcome.failed   = 1;
+        } else if (flushCall == 2) {
+            outcome.deferred = {updates[0]};
+        } else if (flushCall == 4) {
+            outcome.applied = updates.size();
+        } else {
+            outcome.deferred.assign(updates.begin(), updates.end());
+        }
+        return outcome;
+    };
+
+    // Flush 1: batch 1 fails 1 and defers {7, 1}; batch 2 defers {10}.
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
+    ASSERT_EQ(platform.calls.size(), 2u);
+    EXPECT_EQ(platform.calls[0].guard, guard);
+    EXPECT_EQ(platform.calls[1].guard, guard);
+    EXPECT_EQ(drops(), 1u);
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    // Flush 2: preserves guard, batch order, and deferred element order; batch 2 succeeds.
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
+    ASSERT_EQ(platform.calls.size(), 4u);
+    EXPECT_EQ(platform.calls[2].guard, guard);
+    ASSERT_EQ(platform.calls[2].updates.size(), 2u);
+    EXPECT_EQ(platform.calls[2].updates[0].x, 7);
+    EXPECT_EQ(platform.calls[2].updates[1].x, 1);
+    EXPECT_EQ(platform.calls[3].guard, guard);
+    ASSERT_EQ(platform.calls[3].updates.size(), 1u);
+    EXPECT_EQ(platform.calls[3].updates[0].x, 10);
+    EXPECT_EQ(drops(), 1u);
+    EXPECT_FALSE(driver.isReplaySettled());
+
+    // Flushes 3..120 keep deferring without inflating droppedBlocks or settling.
+    for (int flush = 3; flush <= 120; ++flush) {
+        static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
+        EXPECT_EQ(drops(), 1u);
+        EXPECT_FALSE(driver.isReplaySettled());
+    }
+
+    // Flush 121 hits kMaxBlockRetries (120), drops the 2 remaining entries, and settles.
+    static_cast<void>(driver.drainPendingInjection(std::nullopt, false));
+    EXPECT_EQ(drops(), 3u);
+    EXPECT_TRUE(driver.isReplaySettled());
+    auto const finalCallCount = platform.calls.size();
+    EXPECT_EQ(driver.drainPendingInjection(std::nullopt, false), Drain::Idle);
+    EXPECT_EQ(platform.calls.size(), finalCallCount);
+}
+
+TEST_F(WorldDriverTest, ObserveStartGameTypePrefersExplicitWorldDefaultGameType) {
+    join();
+
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/6, /*levelGameType=*/1));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 1);
+
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/5, /*levelGameType=*/2));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 2);
+
+    // Non-explicit worldDefaultGameType (5) falls back to explicit player identity gameType (6).
+    driver.applyConfigurationPacket(ids::StartGame, buildStartGamePayload(/*playerGameType=*/6, /*levelGameType=*/5));
+    EXPECT_EQ(fake::replayState(ctx).replayDefaultGameType, 6);
+}
+
+TEST_F(WorldDriverTest, RequestStopClearsSessionFailureAfterCleanup) {
+    join();
+    driver.onSessionFailure("simulated failure");
+    EXPECT_TRUE(driver.telemetry().sessionFailed);
+    EXPECT_TRUE(driver.worldState().failed);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Leaving);
+
+    driver.requestStop();
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Leaving);
+
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    driver.tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+    for (int i = 0; i < 5 && driver.sync().phase() != WorldSync::Phase::Idle; ++i) {
+        driver.tickWorldLifecycle(0.25f);
+    }
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_FALSE(driver.worldState().failed);
+
+    // Stopping after a failure raised while already Idle also clears both failure latches.
+    driver.onSessionFailure("idle failure");
+    EXPECT_TRUE(driver.telemetry().sessionFailed);
+    EXPECT_TRUE(driver.worldState().failed);
+    driver.requestStop();
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(driver.telemetry().sessionFailed);
+    EXPECT_FALSE(driver.worldState().failed);
+}
+
+TEST_F(WorldDriverTest, CleanupWaitsWhileDeleteIsBusyAndCompletesOnOk) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const levelId  = game::client::sessionState(ctx).levelId;
+    auto const worldDir = dir.path() / levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    driver.leaveReplayWorld();
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+    driver.sync().tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+
+    // Must not bypass LevelListCache with raw remove_all after 1.0s while Busy.
+    for (int i = 0; i < 4; ++i) {
+        fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(std::filesystem::exists(worldDir));
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+
+    // Must retain ownership and not run raw remove_all even past kDeleteTimeoutSec while Busy.
+    for (int i = 0; i < 120; ++i) {
+        fake::failNextCall(
+            ctx,
+            "deleteReplayWorld",
+            game::ErrorCode::Busy,
+            (i % 2 == 0) ? "Delete pending" : "Server active: hasLocalServer=true"
+        );
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(std::filesystem::exists(worldDir));
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+    std::string relaunchError;
+    EXPECT_FALSE(driver.enterReplayWorld({}, &relaunchError));
+
+    // Must not finish cleanup early on disk removal alone while cache eviction is still Busy.
+    std::filesystem::remove_all(worldDir);
+    ASSERT_FALSE(std::filesystem::exists(worldDir));
+    for (int i = 0; i < 4; ++i) {
+        fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "cache eviction pending");
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+
+    auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{levelId});
+}
+
+TEST_F(WorldDriverTest, LocalServerBusyRetainsCleanupAndBlocksRelaunchUntilIdle) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const levelId  = game::client::sessionState(ctx).levelId;
+    auto const worldDir = dir.path() / levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    driver.leaveReplayWorld();
+    auto session            = game::client::sessionState(ctx);
+    session.inWorld         = false;
+    session.inServer        = false;
+    session.leaveDone       = true;
+    session.localServerBusy = false;
+    fake::setSessionState(ctx, session);
+
+    // Enter CleaningUp first, then observe localServerBusy returning true during teardown.
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Busy, "Delete pending");
+    driver.sync().tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+
+    session.localServerBusy = true;
+    fake::setSessionState(ctx, session);
+    fake::clearTrace(ctx);
+
+    // Must stay in CleaningUp with no delete dispatch or raw remove_all past kDeleteTimeoutSec.
+    for (int i = 0; i < 125; ++i) {
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+        EXPECT_TRUE(std::filesystem::exists(worldDir));
+        EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
+    }
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "deleteReplayWorld"), 0);
+    std::string error;
+    EXPECT_FALSE(driver.enterReplayWorld({}, &error));
+
+    session.localServerBusy = false;
+    fake::setSessionState(ctx, session);
+    // FakeGame::deleteReplayWorld does not remove worldDir, so cleanup waits for kDeleteGraceSec (1.0s).
+    for (int i = 0; i < 3; ++i) {
+        auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+        EXPECT_FALSE(outcome.justFinishedCleanup);
+        EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+    }
+    auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, std::vector<std::string>{levelId});
+}
+
+TEST_F(WorldDriverTest, CleanupFallsBackToRemoveAllWhenDeleteIsUnavailable) {
+    playback::testing::ScopedTempDir dir;
+    game::StoragePaths               paths;
+    paths.worldsRoot = dir.path().string();
+    fake::setStoragePaths(ctx, paths);
+
+    join();
+    auto const levelId  = game::client::sessionState(ctx).levelId;
+    auto const worldDir = dir.path() / levelId;
+    std::filesystem::create_directories(worldDir / "db");
+    ASSERT_TRUE(std::filesystem::exists(worldDir));
+
+    driver.leaveReplayWorld();
+    auto session      = game::client::sessionState(ctx);
+    session.inWorld   = false;
+    session.leaveDone = true;
+    fake::setSessionState(ctx, session);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Unavailable, "no llc hooks");
+    driver.sync().tickWorldLifecycle(0.25f);
+    ASSERT_EQ(driver.sync().phase(), WorldSync::Phase::CleaningUp);
+
+    fake::failNextCall(ctx, "deleteReplayWorld", game::ErrorCode::Unavailable, "no llc hooks");
+    auto const outcome = driver.sync().tickWorldLifecycle(0.25f);
+    EXPECT_TRUE(outcome.justFinishedCleanup);
+    EXPECT_EQ(driver.sync().phase(), WorldSync::Phase::Idle);
+    EXPECT_FALSE(std::filesystem::exists(worldDir));
+    EXPECT_TRUE(fake::replayState(ctx).deletedLevels.empty());
 }
 
 } // namespace

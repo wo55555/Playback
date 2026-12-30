@@ -1,12 +1,11 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/events/LifecycleBus.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +14,12 @@
 #include <span>
 #include <string_view>
 #include <utility>
+
+namespace playback::platform::android::detail {
+enum class LevelSimPauseResult : uint8_t { Applied, NoLevel, Failed };
+LevelSimPauseResult trySetLevelSimPausedWithStatus(AndroidGameRuntime& rt, bool paused);
+bool                trySetReplaySimTimeScale(AndroidGameRuntime& rt, float scale);
+} // namespace playback::platform::android::detail
 
 namespace playback::platform::android::mc::detail {
 game::LocalPlayerRemapResult remapNativeLocalPlayerPacket(
@@ -84,6 +89,12 @@ Status AndroidClientPacketDriver::uninstallEvents() {
     decltype(c.tasks)              pending;
     std::function<void(Status)>    observer;
     std::shared_ptr<std::atomic_bool> observerCancel;
+    bool                           wasGated = false;
+    bool                           wasLevelPaused = false;
+    bool                           wasSimPaused = false;
+    bool                           wasIsolated = false;
+    bool                           wasJoined = false;
+    bool                           resetTimeScale = false;
     {
         std::lock_guard lock(c.mutex);
         fence = c.fence;
@@ -93,12 +104,28 @@ Status AndroidClientPacketDriver::uninstallEvents() {
         if (fence->active) return failure(ErrorCode::Busy, "uninstallEvents", "Callbacks in flight");
         old.swap(c.events);
         c.seekPending.reset();
-        c.returnToStartScreenDeadline.reset();
+        wasGated       = c.simulation.gateClientTicks;
+        wasLevelPaused = c.simulation.levelPaused;
+        wasSimPaused   = c.simulation.paused;
+        wasIsolated    = c.simulation.isolated;
+        wasJoined      = c.simulation.joined;
+        resetTimeScale = c.simulation.timeScale != 1.f;
+        c.simulation   = {};
+        c.claimedGrant.reset();
+        c.consumedGrant.reset();
         pending.swap(c.tasks);
         observerCancel.swap(c.observerCancel);
         observer = std::move(c.observerDone);
     }
-    runtime().cancelObserverServerTeleport(observerCancel);
+    auto& rt = runtime();
+    rt.cancelObserverServerTeleport(observerCancel);
+    if (wasGated) rt.endOfflineTickGate();
+    if (wasIsolated || wasJoined) rt.setReplayIsolation(false, false, false);
+    if (rt.isInitialized() && !rt.isStopping()) {
+        if (wasLevelPaused) rt.setLevelSimPaused(false);
+        if (wasSimPaused) rt.setSimPaused(false);
+        if (resetTimeScale) rt.setSimTimeScale(1.f);
+    }
     for (auto& [id, done] : pending)
         if (done) try {
                 done(TaskOutcome::Shutdown);
@@ -124,29 +151,76 @@ Status AndroidClientSessionDriver::setSimulationMode(SimulationMode const& next)
     return onGameThread(c, "setSimulationMode", {}, [&](Runtime& rt) -> Status {
         core::replay::SimulationModeTransition plan;
         bool wasGated;
+        bool prevLevelPaused;
+        bool timeScaleChanged;
         {
             std::lock_guard lock(c.mutex);
-            wasGated = c.simulation.gateClientTicks;
+            wasGated         = c.simulation.gateClientTicks;
+            prevLevelPaused  = c.simulation.levelPaused;
+            timeScaleChanged = c.simulation.timeScale != next.timeScale;
             plan = core::replay::planSimulationModeTransition(
-                c.simulation, next, c.claimedGrant, c.consumedGrant, /*allowZeroGrantTick=*/false
+                c.simulation, next, c.claimedGrant, c.consumedGrant, core::replay::kPlatformAllowZeroGrantTick
             );
         }
         if (plan.decision == core::replay::SimulationModeDecision::Invalid)
             return failure(ErrorCode::InvalidArgument, "setSimulationMode", "Invalid tick grant or scale");
         if (plan.decision == core::replay::SimulationModeDecision::Busy)
             return failure(ErrorCode::Busy, "setSimulationMode", "Tick grant pending");
-        if (next.gateClientTicks && !wasGated && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        bool const beganGate = next.gateClientTicks && !wasGated;
+        if (beganGate && !rt.beginOfflineTickGate()) return unavailable("beginOfflineTickGate");
+        bool appliedLevelPaused = false;
+        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession) {
+            static std::atomic<bool> sLoggedLevelPauseFail{false};
+            using platform::android::detail::LevelSimPauseResult;
+            auto const pauseResult = platform::android::detail::trySetLevelSimPausedWithStatus(rt, next.levelPaused);
+            auto const pauseApply  = pauseResult == LevelSimPauseResult::Applied
+                                       ? core::replay::LevelSimPauseApplyResult::Applied
+                                   : pauseResult == LevelSimPauseResult::NoLevel
+                                       ? core::replay::LevelSimPauseApplyResult::NoLevel
+                                       : core::replay::LevelSimPauseApplyResult::Failed;
+            bool const pauseOk = core::replay::shouldCommitLevelSimPause(pauseApply, next.levelPaused);
+            if (!pauseOk) {
+                if (beganGate) rt.endOfflineTickGate();
+                if (!sLoggedLevelPauseFail.exchange(true, std::memory_order_acq_rel)) {
+                    playback::log::error(
+                        c,
+                        "AndroidClientSessionDriver: setLevelSimPaused({}) failed; leaving simulation mode uncommitted for retry",
+                        next.levelPaused
+                    );
+                }
+                return failure(ErrorCode::Failed, "setSimulationMode", "setLevelSimPaused failed");
+            }
+            appliedLevelPaused = pauseApply == core::replay::LevelSimPauseApplyResult::Applied
+                              && next.levelPaused != prevLevelPaused;
+            sLoggedLevelPauseFail.store(false, std::memory_order_release);
+        }
+        if (timeScaleChanged || plan.startingSession) {
+            static std::atomic<bool> sLoggedTimeScaleFail{false};
+            bool const timeScaleOk = platform::android::detail::trySetReplaySimTimeScale(rt, next.timeScale);
+            if (!timeScaleOk) {
+                if (appliedLevelPaused) {
+                    (void)platform::android::detail::trySetLevelSimPausedWithStatus(rt, prevLevelPaused);
+                }
+                if (beganGate) rt.endOfflineTickGate();
+                if (!sLoggedTimeScaleFail.exchange(true, std::memory_order_acq_rel)) {
+                    playback::log::warn(
+                        c,
+                        "AndroidClientSessionDriver: setSimTimeScale({}) failed; leaving simulation mode uncommitted for retry",
+                        next.timeScale
+                    );
+                }
+                return failure(ErrorCode::Failed, "setSimulationMode", "setSimTimeScale failed");
+            }
+            sLoggedTimeScaleFail.store(false, std::memory_order_release);
+        }
         if (wasGated && !next.gateClientTicks) rt.endOfflineTickGate();
         rt.setReplayIsolation(next.isolated, next.joined, next.suppressServerSubTick);
-        rt.setSimTimeScale(next.timeScale);
         if (plan.simPausedChanged || plan.startingSession) rt.setSimPaused(next.paused);
-        if (plan.levelPausedChanged || plan.simPausedChanged || plan.startingSession)
-            rt.setLevelSimPaused(next.levelPaused);
         std::lock_guard lock(c.mutex);
         c.simulation    = plan.nextMode;
         c.claimedGrant  = plan.nextClaimedGrant;
         c.consumedGrant = plan.nextConsumedGrant;
-        if (!next.isolated || !next.joined) c.seekPending.reset();
+        if (plan.clearSeekPending) c.seekPending.reset();
         return okStatus();
     });
 }
@@ -238,17 +312,28 @@ SessionState AndroidClientSessionDriver::sessionState() {
     const auto   identity  = rt.readLocalIdentity();
     const auto   dimension = rt.readDimensionTransitionSnapshot();
     SessionState state;
-    state.inWorld        = rt.isInWorld();
-    state.inServer       = rt.isInServer();
-    state.leaveDone      = rt.isLeaveGameDone();
+    state.inWorld         = rt.isInWorld();
+    state.inServer        = rt.isInServer();
+    state.localServerBusy = rt.isAnyServerActive();
+    state.leaveDone       = rt.isLeaveGameDone();
     state.networkReady   = rt.isPacketReplayReady() && !rt.isStopping();
     const auto sessionId = rt.worldSessionId();
     {
         std::lock_guard lock(ctx.mutex);
-        state.guard = {ctx.generation, sessionId, dimension.localDimensionId};
+        state.guard         = {ctx.generation, sessionId, dimension.localDimensionId};
+        state.replayPreview = ctx.presentationGuard == state.guard && ctx.presentation.visibility.screenPreview;
     }
-    state.screenName             = rt.currentTopScreen();
-    state.screenOpen             = !state.screenName.empty() && state.screenName != "hud_screen";
+    state.screenName = rt.currentTopScreen();
+    // Unknown must not look like an idle queue to evaluatePendingReload. Only the
+    // game thread can dereference the live scene stack.
+    state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
+        rt, ctx.clientInstance.load(std::memory_order_acquire)
+    );
+    auto const flags      = rt.topScreenFlags();
+    bool const prevNonHud = (flags & rt.kTopScreenFlagNonHud) != 0;
+    state.screenOpen = state.scheduledPopCount > 0
+                    || (!state.screenName.empty() && state.screenName != "hud_screen")
+                    || (state.screenName.empty() && prevNonHud);
     state.localViewSampleRate    = rt.localViewSampleRate();
     state.connectionId           = rt.connectionId();
     state.loadingScreenVisible   = dimension.loadingScreenVisible;
@@ -257,67 +342,26 @@ SessionState AndroidClientSessionDriver::sessionState() {
     state.clientAvailable        = dimension.clientAvailable;
     state.readyToRender          = dimension.readyToRender;
     bool const hasWorldIdentity  = state.guard.sessionId && world.worldSessionId == state.guard.sessionId;
-    constexpr auto                                              kPopCooldown = std::chrono::milliseconds(500);
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartPop;
-    static std::optional<std::chrono::steady_clock::time_point> lastReturnToStartDeadline;
-    bool                                                        checkReturnToStart = false;
-    {
-        std::string_view const activeLevelId =
-            hasWorldIdentity ? std::string_view(world.levelId) : std::string_view{};
-        std::lock_guard lock(ctx.mutex);
-        if (auto& deadline = ctx.returnToStartScreenDeadline; deadline) {
-            if (lastReturnToStartDeadline != deadline) {
-                lastReturnToStartDeadline = deadline;
-                lastReturnToStartPop.reset();
-            }
-            auto const now = std::chrono::steady_clock::now();
-            bool const arrivedStart =
-                !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
-            bool const isNormalWorld =
-                state.inWorld && !activeLevelId.empty() && !core::replay::isReplayWorldId(activeLevelId);
-            bool const isPlayOrOreUi =
-                state.screenName == "play_screen" || state.screenName == "ui://./hbui/index.html";
-            bool const popReady = !lastReturnToStartPop || (now - *lastReturnToStartPop) >= kPopCooldown;
-            if (arrivedStart || now >= *deadline || isNormalWorld) {
-                deadline.reset();
-                lastReturnToStartPop.reset();
-                lastReturnToStartDeadline.reset();
-            } else if (rt.isOnGameThread() && !state.inWorld && state.leaveDone && !state.loadingScreenVisible
-                       && isPlayOrOreUi && popReady) {
-                checkReturnToStart = true;
-            }
-        } else if (lastReturnToStartPop || lastReturnToStartDeadline) {
-            lastReturnToStartPop.reset();
-            lastReturnToStartDeadline.reset();
-        }
+    state.screenModelReady       = !rt.isStopping() && rt.capabilityFlags().hasScreenModel;
+    state.onStartMenu            = state.screenName == "start_screen";
+    state.startMenuOnStack = rt.isOnGameThread()
+                               ? rt.isOnSceneStack(rt.kStartMenuScene).value_or(false)
+                               : !rt.isStopping() && (flags & rt.kTopScreenFlagStartMenuOnStack) != 0;
+    state.gameType = -1;
+    if (!hasWorldIdentity) {
+        return state;
     }
-    if (checkReturnToStart) {
-        bool const popped = rt.popTopScreenIfExpected("play_screen")
-                         || rt.popTopScreenIfExpected("ui://./hbui/index.html");
-        auto refreshedScreen = rt.currentTopScreen();
-        if (refreshedScreen != state.screenName) {
-            state.screenName = std::move(refreshedScreen);
-            state.screenOpen = !state.screenName.empty() && state.screenName != "hud_screen";
-        }
-        bool const arrivedStart =
-            !state.inWorld && state.leaveDone && !state.loadingScreenVisible && state.screenName == "start_screen";
-        std::lock_guard lock(ctx.mutex);
-        if (arrivedStart) {
-            ctx.returnToStartScreenDeadline.reset();
-            lastReturnToStartPop.reset();
-            lastReturnToStartDeadline.reset();
-        } else if (popped) {
-            lastReturnToStartPop = std::chrono::steady_clock::now();
-        }
-    }
-    if (!hasWorldIdentity) return state;
     state.worldName  = world.worldName;
     state.levelId    = world.levelId;
-    state.worldReady = state.inWorld && rt.isClientTickReady() && state.readyToRender && state.playerAvailable
-                    && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
-                    && state.guard.dimensionId >= 0;
+    state.worldReady = core::events::isClientWorldReady(
+        state,
+        {.identity       = hasWorldIdentity,
+         .tickReady      = rt.isClientTickReady(),
+         .chunkReady     = true,
+         .dimensionValid = state.guard.dimensionId >= 0}
+    );
     if (identity.worldSessionId == state.guard.sessionId) {
-        state.gameType       = identity.gameType;
+        state.gameType       = identity.playerAvailable ? identity.gameType : -1;
         state.localActorId   = identity.uniqueId.value_or(0);
         state.localRuntimeId = identity.runtimeId.value_or(0);
         if (identity.uuid)

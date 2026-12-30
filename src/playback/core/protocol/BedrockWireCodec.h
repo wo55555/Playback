@@ -66,4 +66,13 @@ encodeMoveActorAbsolutePacket(format::EntityMoveSample const& sample, uint64_t r
 [[nodiscard]] std::optional<std::string>
 adaptLevelChunkClientBiomeUpdate(std::string_view payload, bool targetIncludesClientBiomeUpdate);
 
+// Returns deduplicated player inventory slots (cid=0, 0..35) cleared (amount==0) by an ItemStackResponse (148).
+// Fails closed (empty) on malformed, truncated, trailing-byte, or unsupported protocol payloads.
+[[nodiscard]] std::vector<uint8_t>
+parseItemStackResponseClears(std::string_view payload, int protocolVersion);
+
+// Encodes a minimal empty InventorySlot (50) packet for (containerId, slot) matching the protocol's descriptor width.
+[[nodiscard]] format::SerializedPacket
+encodeEmptyInventorySlotPacket(uint32_t containerId, uint32_t slot, int protocolVersion);
+
 } // namespace playback::core::protocol

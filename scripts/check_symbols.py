@@ -36,6 +36,10 @@ BINDING_ARRAY_RE = re.compile(
     r'\barray\s*<\s*(Symbol|Signature|Field)Binding\s*,\s*(\d+)\s*>\s*(\w+)\s*'
     r'(?:=\s*)?\{\s*\{(.*?)\}\s*\}\s*;', re.DOTALL
 )
+DIRECT_SDK_RE = re.compile(
+    r'\binline\s+constexpr\s+std::array\s*<\s*std::string_view\s*,\s*(0|[1-9][0-9]*)\s*>\s*'
+    r'kDirectSdkKeys\s*(?:=\s*)?\{([^{};]*)\}\s*;'
+)
 ANDROID_BASELINE_RE = re.compile(
     r'\bnamespace\s+offline_baseline\s*\{\s*inline\s+constexpr\s+FieldBinding\s+'
     r'kOfflineBaselineFields\s*\[\s*\]\s*=\s*\{([^;]*)\}\s*;\s*\}'
@@ -104,6 +108,15 @@ def parse_game_symbols(
     return name_to_lit, lit_to_name, optional_names, errors
 
 
+def _qualified_game_symbols() -> dict[str, str]:
+    declarations = strip_cpp_comments(GAME_SYMBOL_KEYS_PATH.read_text(encoding="utf-8"))
+    qualified = {}
+    for namespace, body in re.findall(r'namespace\s+playback::game::(sym|sig)\s*\{\s*namespace\s+keys\s*\{([^}]*)', declarations):
+        for name, literal in KEY_DECL_RE.findall(body):
+            qualified[f"{namespace}::keys::{name}"] = literal
+    return qualified
+
+
 class LogicalContract(NamedTuple):
     logical: str
     scope: str
@@ -122,11 +135,7 @@ def parse_symbol_contracts(path: pathlib.Path) -> tuple[list[LogicalContract], l
     if not block:
         return [], [f"{prefix}: missing or malformed kLogicalContracts"]
 
-    declarations = strip_cpp_comments(GAME_SYMBOL_KEYS_PATH.read_text(encoding="utf-8"))
-    qualified = {}
-    for namespace, body in re.findall(r'namespace\s+playback::game::(sym|sig)\s*\{\s*namespace\s+keys\s*\{([^}]*)', declarations):
-        for name, literal in KEY_DECL_RE.findall(body):
-            qualified[f"{namespace}::keys::{name}"] = literal
+    qualified = _qualified_game_symbols()
     optional = parse_game_symbols()[2]
     literal = r'"[^"\\]*"'
     win = rf'(?:{literal}|\{{\}}|(?:(?:playback::)?game::)?(?:sym|sig)::keys::\w+)'
@@ -188,6 +197,34 @@ def _validate_contracts(contracts: list[LogicalContract], windows: set[str], and
     return errors
 
 
+def parse_direct_sdk_keys(path: pathlib.Path, qualified: dict[str, str], optional: set[str]) -> tuple[set[str], list[str]]:
+    prefix = f"[check_symbols] {path.name}: kDirectSdkKeys"
+    code = CPP_COMMENT_OR_STR_RE.sub('""', strip_cpp_comments(path.read_text(encoding="utf-8")))
+    block = DIRECT_SDK_RE.search(code)
+    if not block or len(re.findall(r'\bkDirectSdkKeys\b', code)) != 1:
+        return set(), [f"{prefix}: expected exactly one metadata declaration and no other uses"]
+
+    body = block[2].strip()
+    entries = body.removesuffix(',').split(',') if body else []
+    errors = []
+    keys = set()
+    if len(entries) != int(block[1]):
+        errors.append(f"{prefix}: incorrect initializer count ({len(entries)}/{block[1]})")
+    for entry in entries:
+        ref = entry.strip()
+        if not ref.startswith('game::') or ref.removeprefix('game::') not in qualified:
+            errors.append(f"{prefix}: invalid or unknown qualified key {ref!r}")
+            continue
+        name = ref.split('::')[-1]
+        if name in optional:
+            errors.append(f"{prefix}: optional key '{name}'")
+        elif name in keys:
+            errors.append(f"{prefix}: duplicate key '{name}'")
+        else:
+            keys.add(name)
+    return keys, errors
+
+
 def parse_profile_bindings(
     profile_path: pathlib.Path,
     name_to_lit: dict[str, str],
@@ -207,7 +244,10 @@ def parse_profile_bindings(
     cleaned = NAMESPACE_ALIAS_RE.sub("", cleaned)
 
     bound_names: set[str] = set()
-    for lineno, line in enumerate(CPP_COMMENT_OR_STR_RE.sub('""', cleaned).splitlines(), 1):
+    code = CPP_COMMENT_OR_STR_RE.sub('""', cleaned)
+    # SDK metadata must never satisfy a physical fallback reference in a compiled object.
+    code = DIRECT_SDK_RE.sub(lambda m: '\n' * m[0].count('\n'), code)
+    for lineno, line in enumerate(code.splitlines(), 1):
         for match in PROFILE_SYM_RE.finditer(line):
             name = match.group(1)
             if name not in name_to_lit:
@@ -252,6 +292,20 @@ def _validate_arrays(filename: str, cleaned: str, platform: str,
         if (len(re.findall(r'\bfields\b', code)) != 1
                 or not re.search(r'\bprofile\s*\.\s*fields\s*=\s*\{\s*\}\s*;', code)):
             errors.append(f"[check_symbols] {filename}: require exactly one profile.fields = {{}};")
+        base_call = re.search(r'\bmakeAndroidArm64ProfileBase\s*\(([^)]*)\)', code)
+        if not base_call:
+            errors.append(f"[check_symbols] {filename}: missing makeAndroidArm64ProfileBase(...) call")
+        else:
+            args = [arg.strip() for arg in base_call[1].split(',')]
+            proto_raw = args[3] if len(args) >= 4 else "0"
+            proto_override = re.search(r'\bprofile\s*\.\s*networkProtocolVersion\s*=\s*([^;]+);', code)
+            if proto_override:
+                proto_raw = proto_override[1].strip()
+            proto = UINT_RE.fullmatch(proto_raw)
+            if not proto or int(proto[1], 0) <= 0:
+                errors.append(
+                    f"[check_symbols] {filename}: networkProtocolVersion must be > 0 (got {proto_raw!r})"
+                )
         baseline = ANDROID_BASELINE_RE.search(cleaned)
         if not baseline or len(re.findall(r'\bkOfflineBaselineFields\b', code)) != 1:
             errors.append(f"[check_symbols] {filename}: require one offline_baseline::kOfflineBaselineFields definition only")
@@ -395,6 +449,8 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
         active[path] = platform
     if not active:
         errors.append("[check_symbols] no active profiles in targets/matrix.json")
+    if 'windows' not in active.values():
+        errors.append("[check_symbols] no active Windows profiles in targets/matrix.json")
 
     referenced_keys: set[str] = set()
     unconditional: set[str] = set()
@@ -422,11 +478,7 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
                         unconditional.add(key_name)
 
     required = set(name_to_lit) - optional_names
-    # The nine required SDK fallbacks must each exist somewhere. SDK versions
-    # instantiate different branches, so --build-dir / --all-builds --require-all
-    # check the surviving references in each target's .obj files. A single
-    # unconditional use makes a key mandatory on every active Windows target.
-    windows_bindings: set[str] = set()
+    qualified = _qualified_game_symbols()
     android_fields: dict[pathlib.Path, set[str]] = {}
     headers = set(PROFILE_TARGETS_DIR.glob("*.h"))
     for path in sorted(headers - registered):
@@ -434,15 +486,37 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
     for path in sorted(headers.union(active)):
         platform = active.get(path)
         bound, profile_errors = parse_profile_bindings(path, name_to_lit, active_os=platform)
-        if platform == "windows":
-            windows_bindings.update(bound)
+        breakdown = ""
+        if platform == "windows" and path.is_file():
+            prefix = f"[check_symbols] {path.name}"
             for key in sorted(unconditional - bound):
-                profile_errors.append(f"[check_symbols] {path.name}: missing unconditional key '{key}'")
+                profile_errors.append(f"{prefix}: missing unconditional key '{key}'")
+            physical = required & bound
+            direct, sdk_errors = parse_direct_sdk_keys(path, qualified, optional_names)
+            profile_errors.extend(sdk_errors)
+            for key in sorted(physical & direct):
+                profile_errors.append(f"{prefix}: conflicting physical and direct SDK key '{key}'")
+
+            # RenderChunkEvictionHooks selects one mesh-clear implementation per SDK.
+            reset, clear = 'RenderChunkResetIndices', 'RenderChunkClearMeshData'
+            covered = physical | direct
+            if reset in physical and clear in physical:
+                profile_errors.append(f"{prefix}: mutually exclusive physical bindings '{reset}' and '{clear}'")
+            if reset in physical:
+                covered.add(clear)
+            elif clear in covered:
+                covered.add(reset)
+            missing = required - covered
+            if not required or missing:
+                profile_errors.append(f"{prefix}: missing required keys: {', '.join(sorted(missing)) or 'empty required set'}")
+            alternative = (required & covered) - physical - direct
+            breakdown = (f" required={len(required)} physical={len(physical)} sdk={len(direct)}"
+                         f" alternative={len(alternative)} missing={len(missing)}")
         if path.match('android_arm64_*.h'):
             android_fields[path] = bound
         errors.extend(profile_errors)
         if platform and not profile_errors and summaries is not None:
-            summaries.append(f"[check_symbols] {path.name}: OK")
+            summaries.append(f"[check_symbols] {path.name}: OK{breakdown}")
 
     referenced_android_fields: set[str] = set()
     for scan_dir in (SRC_PLAYBACK_DIR / "platform" / "android", PROFILES_DIR):
@@ -465,9 +539,6 @@ def check_all_profiles(*, summaries: list[str] | None = None) -> list[str]:
         for field in sorted(canonical - fields):
             errors.append(f"[check_symbols] {path.name}: missing required field '{field}'")
 
-    missing = sorted(required - windows_bindings)
-    if missing:
-        errors.append(f"[check_symbols] required keys unbound in all active Windows profiles: {', '.join(missing)}")
     for dead_key in sorted(required - referenced_keys):
         errors.append(
             f'[check_symbols] {GAME_SYMBOL_KEYS_PATH.name}: dead key \'{dead_key}\' ("{name_to_lit[dead_key]}") '

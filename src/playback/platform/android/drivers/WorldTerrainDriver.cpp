@@ -1,4 +1,6 @@
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/platform/android/drivers/WorldInternal.h"
+#include <optional>
 #include <vector>
 
 namespace playback::game::world {
@@ -6,6 +8,38 @@ using namespace internal;
 
 namespace {
 using Pin = std::shared_ptr<ScopedMcSharedPtr>;
+
+constexpr core::replay::TerrainSectionState sectionState(int32_t state) noexcept {
+    using State = core::replay::TerrainSectionState;
+    switch (state) {
+    case 0: return State::Normal;
+    case 2: return State::NeedsRequest;
+    case 3: return State::Received;
+    case 4: return State::Processing;
+    case 5: return State::WaitingCache;
+    case 6: return State::Processed;
+    case 7: return State::Finished;
+    default: return State::Other;
+    }
+}
+
+constexpr core::replay::TerrainSectionResult sectionResult(uint8_t result) noexcept {
+    using SectionResult = core::replay::TerrainSectionResult;
+    switch (result) {
+    case core::protocol::kSubChunkResultSuccess: return SectionResult::Success;
+    case core::protocol::kSubChunkResultSuccessAllAir: return SectionResult::AllAir;
+    default: return SectionResult::Other;
+    }
+}
+
+core::replay::TerrainSectionPosition sectionPosition(
+    core::protocol::SubChunkPacket const& packet, core::protocol::SubChunkEntry const& entry
+) noexcept {
+    return core::replay::terrainSectionPosition(
+        packet.originX, packet.originY, packet.originZ, entry.dx, entry.dy, entry.dz
+    );
+}
+
 Result<Pin> fetch(WorldGuard g, ColumnKey key) {
     auto const& a     = runtime().anchors();
     auto        level = liveLevel(g);
@@ -29,31 +63,46 @@ Result<Pin> fetch(WorldGuard g, ColumnKey key) {
     ChunkPosData pos{key.first, key.second};
     return std::make_shared<ScopedMcSharedPtr>(get(source, &pos));
 }
-Result<ColumnState> inspect(WorldGuard g, Pin const& pin) {
+Result<ColumnState> inspect(WorldGuard g, Pin const& pin, bool serializing = false) {
     auto const& a = runtime().anchors();
     if (!columnStateReady(runtime()))
         return unavailable("readColumnState", "Unverified chunk load state");
+    if (a.levelChunkIsEmptyClientChunkOff <= 0)
+        return unavailable("readColumnState", "Unverified empty client chunk flag");
     auto ptr = static_cast<uint8_t*>(pin->sp.ptr);
     if (!ptr) return ColumnState{false, true, {}};
     if (!isSanePtr(ptr)) return failed("readColumnState");
-    auto state = __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE);
-    if (state != a.levelChunkStateLoadedVal) return ColumnState{false, true, {}};
-    // Replay worlds inject request-mode FullChunkData (-2) whose subchunks stay placeholders
-    // until ChunkInjectionQueue applies SubChunkPacket (174) after isColumnReady() succeeds.
-    if (runtime().isReplayIsolationActive()) return ColumnState{true, false, {}};
+    ColumnState const column{
+        __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE) == a.levelChunkStateLoadedVal,
+        ptr[a.levelChunkIsEmptyClientChunkOff] != 0,
+        {}
+    };
+    if (!serializing || !core::replay::terrainSerializationColumnReady(column.loaded, column.empty)) return column;
+
+    // The native serializer walks the entire column. Check all non-placeholder sections first.
     bool degraded{};
     auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
     if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
+    bool hasSerializableSection = false;
     for (int y = low / 16; y < high / 16; ++y) {
         auto sub = runtime().getLevelChunkSubChunk(ptr, static_cast<int16_t>(y));
-        if (sub && !runtime().isSubChunkPlaceHolder(sub)) return ColumnState{true, false, {}};
+        bool const placeholder = !sub || runtime().isSubChunkPlaceHolder(sub);
+        if (!placeholder && a.subChunkStateOff < 0) return unavailable("serializeColumn", "Unverified section state");
+        auto const section = placeholder ? core::replay::TerrainSectionState::Other
+                                         : sectionState(readField<int32_t>(sub, a.subChunkStateOff));
+        switch (core::replay::planTerrainSerialization(placeholder, section)) {
+        case core::replay::TerrainSerializeAction::SkipPlaceholder: continue;
+        case core::replay::TerrainSerializeAction::Busy:
+            return failure(ErrorCode::Busy, "serializeColumn", "SubChunk busy");
+        case core::replay::TerrainSerializeAction::Serialize: hasSerializableSection = true; break;
+        }
     }
-    return ColumnState{true, true, {}};
+    if (!hasSerializableSection) return failure(ErrorCode::Busy, "serializeColumn", "No serializable sections");
+    return column;
 }
-SubChunkPresence inspectSection(Runtime& rt, void* sub) {
+std::optional<bool> inspectSection(Runtime& rt, void* sub) {
     auto const& a = rt.anchors();
-    if (isCodePtrInImage(a.subChunkIsPlaceHolderVa, a))
-        return {rt.isSubChunkPlaceHolder(sub) ? SubChunkResidency::Missing : SubChunkResidency::Resident};
+    if (isCodePtrInImage(a.subChunkIsPlaceHolderVa, a)) return rt.isSubChunkPlaceHolder(sub);
 
     // The runtime's inline boolean fallback also returns true on lookup failure. Keep that case unknown here.
     using Lookup = void const* (*)(void const*, void const*, uint8_t);
@@ -68,18 +117,22 @@ SubChunkPresence inspectSection(Runtime& rt, void* sub) {
         if (!isSanePtr(layer)) return {};
         auto uniform = reinterpret_cast<Uniform>(resolveInstanceVtableFn(layer, 2, 0, a));
         if (!uniform) return {};
-        if (!uniform(layer, block)) return {SubChunkResidency::Resident};
+        if (!uniform(layer, block)) return false;
     }
-    return {SubChunkResidency::Missing};
+    return true;
 }
 
-Result<Pin> ready(Context&, WorldGuard g, ColumnKey key) {
+Result<Pin> ready(Context&, WorldGuard g, ColumnKey key, bool serializing = false, bool allowPlaceholder = false) {
     auto pin = fetch(g, key);
     if (auto e = errorOf(pin)) return *e;
-    auto state = inspect(g, std::get<Pin>(pin));
+    auto state = inspect(g, std::get<Pin>(pin), serializing);
     if (auto e = errorOf(state)) return *e;
-    if (!std::get<ColumnState>(state).ready())
-        return failure(ErrorCode::Busy, "readColumnState", "Column unloading or not ready");
+    auto const& column = std::get<ColumnState>(state);
+    bool const  ok     = serializing
+        ? core::replay::terrainSerializationColumnReady(column.loaded, column.empty)
+        : core::replay::terrainInjectionColumnReady(column.loaded, column.empty, allowPlaceholder);
+    if (!ok)
+        return failure(ErrorCode::Busy, serializing ? "serializeColumn" : "readColumnState", "Column unloading or not ready");
     return pin;
 }
 } // namespace
@@ -101,6 +154,7 @@ public:
     Result<BlockPickResult> pickBlock(WorldGuard, Vec3 start, Vec3 end) override;
     Result<std::vector<ColumnKey>> enumerateLoadedColumns(WorldGuard, ColumnKey center, std::int32_t radius) override;
     Result<ColumnState> readColumnState(WorldGuard, ColumnKey) override;
+    Result<bool> isColumnReadyForInjection(WorldGuard, ColumnKey) override;
     SubChunkPresence readSubChunkPresence(WorldGuard, ColumnKey, int8_t) override;
     Result<SerializedColumn> serializeColumn(WorldGuard, ColumnKey, bool persistent) override;
     Status applyLevelChunk(WorldGuard, std::string_view payload) override;
@@ -110,6 +164,12 @@ public:
     Result<ColumnLease> retainColumn(WorldGuard, ColumnKey) override;
     Status releaseColumn(ColumnLease const&) override;
     std::optional<bool> hasBlockEntity(WorldGuard, int x, int y, int z) override;
+    std::optional<bool> hasPendingChunkLoads(WorldGuard) override;
+    std::optional<uint64_t> terrainRenderProgress() const noexcept override {
+        auto const& rt = runtime();
+        if (!rt.isRenderChunkHooksInstalled()) return std::nullopt;
+        return rt.renderChunkRebuildCount();
+    }
 };
 
 std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int x, int y, int z) try {
@@ -138,6 +198,22 @@ std::optional<bool> AndroidWorldTerrainDriver::hasBlockEntity(WorldGuard g, int 
         auto entity = reinterpret_cast<GetBlockEntity>(fn)(source, &pos);
         if (entity && !isSanePtr(entity)) return failed("hasBlockEntity");
         return entity != nullptr;
+    });
+    if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return std::nullopt;
+    return std::get<bool>(result);
+} catch (...) {
+    return std::nullopt;
+}
+
+std::optional<bool> AndroidWorldTerrainDriver::hasPendingChunkLoads(WorldGuard g) try {
+    auto result = onGameThread<bool>(mContext, __func__, g, [&](Runtime& rt) -> Result<bool> {
+        auto const& a = rt.anchors();
+        auto* lcnh = mContext.networkHandler.load(std::memory_order_acquire);
+        if (g.dimensionId < 0 || !a.hasPendingChunkLoadsAnchors() || !isSanePtr(lcnh))
+            return unavailable("hasPendingChunkLoads");
+        uint64_t const pending  = readField<uint64_t>(lcnh, a.lcnhPendingChunksSizeOff);
+        uint64_t const deferred = readField<uint64_t>(lcnh, a.lcnhDeferredCallbacksSizeOff);
+        return pending != 0 || deferred != 0;
     });
     if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return std::nullopt;
     return std::get<bool>(result);
@@ -174,26 +250,55 @@ Result<ColumnState> AndroidWorldTerrainDriver::readColumnState(WorldGuard g, Col
         return inspect(g, std::get<Pin>(pin));
     });
 }
+Result<bool> AndroidWorldTerrainDriver::isColumnReadyForInjection(WorldGuard g, ColumnKey key) {
+    auto& c = mContext;
+    return onGameThread<bool>(c, "isColumnReadyForInjection", g, [&](Runtime& rt) -> Result<bool> {
+        auto pin = fetch(g, key);
+        if (auto e = errorOf(pin)) return *e;
+        auto state = inspect(g, std::get<Pin>(pin));
+        if (auto e = errorOf(state)) return *e;
+        auto const& column = std::get<ColumnState>(state);
+        return core::replay::terrainInjectionColumnReady(
+            column.loaded, column.empty, rt.isReplayIsolationActive()
+        );
+    });
+}
 SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, ColumnKey key, int8_t y) try {
     auto result = onGameThread<SubChunkPresence>(mContext, __func__, g, [&](Runtime& rt) -> Result<SubChunkPresence> {
+        auto const& a = rt.anchors();
+        if (!a.hasLevelChunkIsEmptyClientChunkAnchor()) return SubChunkPresence{};
         auto pin = fetch(g, key);
         if (auto e = errorOf(pin)) return *e;
         auto* ptr = static_cast<uint8_t*>(std::get<Pin>(pin)->sp.ptr);
-        if (!ptr) return SubChunkPresence{SubChunkResidency::Missing, true};
-        auto const& a = rt.anchors();
+        if (!ptr) return SubChunkPresence{SubChunkResidency::Missing, true, false};
         if (!isSanePtr(ptr) || !columnStateReady(rt) || !subChunkAccessReady(a) || a.subChunkStateOff < 0)
             return SubChunkPresence{};
         auto loaded = [&] {
             return __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE) == a.levelChunkStateLoadedVal;
         };
         if (!loaded()) return SubChunkPresence{};
-        auto* sub = rt.getLevelChunkSubChunk(ptr, y);
-        if (!sub) return SubChunkPresence{};
-        auto state = readField<int32_t>(sub, a.subChunkStateOff);
-        // SubChunkState: Normal, NeedsRequest, RequestFinished. Never inspect layers during processing.
-        if (state != 0 && state != 2 && state != 7) return SubChunkPresence{};
-        auto presence = inspectSection(rt, sub);
-        if (!loaded() || readField<int32_t>(sub, a.subChunkStateOff) != state) return SubChunkPresence{};
+        bool const empty  = ptr[a.levelChunkIsEmptyClientChunkOff] != 0;
+        auto*      sub    = rt.getLevelChunkSubChunk(ptr, y);
+        auto const stable = [&] {
+            return loaded() && (ptr[a.levelChunkIsEmptyClientChunkOff] != 0) == empty
+                && rt.getLevelChunkSubChunk(ptr, y) == sub;
+        };
+        SubChunkPresence presence{SubChunkResidency::Unknown, false, false};
+        if (!sub) return stable() ? presence : SubChunkPresence{};
+        auto const state         = readField<int32_t>(sub, a.subChunkStateOff);
+        auto const section       = sectionState(state);
+        auto const sectionStable = [&] {
+            return stable() && readField<int32_t>(sub, a.subChunkStateOff) == state;
+        };
+        if (core::replay::terrainSectionReadable(section)) {
+            auto const placeholder = inspectSection(rt, sub);
+            if (!placeholder || !sectionStable() || inspectSection(rt, sub) != placeholder) return SubChunkPresence{};
+            // As on Windows, empty client columns still report readiness, but cannot establish residency.
+            if (!empty) presence.state = *placeholder ? SubChunkResidency::Missing : SubChunkResidency::Resident;
+            presence.sectionReady = !*placeholder && core::replay::terrainSectionOpenReady(section);
+            presence.needsRequest = (section == core::replay::TerrainSectionState::NeedsRequest);
+        }
+        if (!sectionStable()) return SubChunkPresence{};
         return presence;
     });
     if (errorOf(result) || runtime().isStopping() || currentGuard(mContext) != g) return {};
@@ -203,8 +308,8 @@ SubChunkPresence AndroidWorldTerrainDriver::readSubChunkPresence(WorldGuard g, C
 }
 Result<ColumnLease> AndroidWorldTerrainDriver::retainColumn(WorldGuard g, ColumnKey key) {
     auto& c = mContext;
-    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime&) -> Result<ColumnLease> {
-        auto pin = ready(c, g, key);
+    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime& rt) -> Result<ColumnLease> {
+        auto pin = ready(c, g, key, false, rt.isReplayIsolationActive());
         if (auto e = errorOf(pin)) return *e;
         ColumnLease     lease{c.ticket(), g, key};
         std::lock_guard lock(c.mutex);
@@ -249,20 +354,22 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
         ? reinterpret_cast<LevelChunkSerializeSubChunkBlockEntitiesFn>(mc::stripTag(a.levelChunkSerializeSubChunkBlockEntitiesVa))
         : nullptr;
     // The snapshot path already checked that the block entity list is empty if this hook is absent.
-    std::unordered_set<int32_t> seen;
+    std::unordered_set<int64_t> seen;
     for (auto const& packet : packets.subs) {
         auto sub = core::protocol::parseSubChunkPacket(packet.payload);
         if (!sub || sub->cacheEnabled || sub->dimensionId != column.dimensionId) return {};
         for (auto const& entry : sub->entries) {
-            int64_t const y = int64_t{sub->originY} + entry.dy;
-            if (int64_t{sub->originX} + entry.dx != column.chunkX || int64_t{sub->originZ} + entry.dz != column.chunkZ
-                || y < column.minimumSubChunkY || y >= high / 16 || !std::in_range<int16_t>(y)
-                || !std::in_range<int8_t>(y - column.minimumSubChunkY) || !seen.insert(static_cast<int32_t>(y)).second)
-                return {};
+            auto const position = sectionPosition(*sub, entry);
+            auto const plan = core::format::planPersistentSection(
+                position.x, position.y, position.z, column.chunkX, column.chunkZ, column.minimumSubChunkY, high / 16,
+                entry.result == core::protocol::kSubChunkResultSuccess,
+                entry.result == core::protocol::kSubChunkResultSuccessAllAir,
+                !seen.insert(position.y).second
+            );
+            if (!plan) return {};
             auto& data = column.subChunks.emplace_back();
-            data.offsetY = static_cast<int8_t>(y - column.minimumSubChunkY);
-            data.allAir = entry.result == core::protocol::kSubChunkResultSuccessAllAir;
-            if (!data.allAir && entry.result != core::protocol::kSubChunkResultSuccess) return {};
+            data.offsetY = plan->offsetY;
+            data.allAir  = plan->allAir;
             if (entry.heightMap.type <= 3) data.heightMapType = static_cast<int8_t>(entry.heightMap.type);
             if (data.heightMapType == 1) {
                 if (entry.heightMap.bytes.size() != 256) return {};
@@ -272,18 +379,18 @@ std::string encodePersistentColumnFromPackets(Runtime& rt, void* chunk, Serializ
             PersistentOutput buffer(rt);
             auto& out = buffer.output;
             if (!data.allAir) {
-                auto native = rt.getLevelChunkSubChunk(chunk, static_cast<int16_t>(y));
+                auto native = rt.getLevelChunkSubChunk(chunk, plan->absoluteY);
                 if (!isSanePtr(native)) return {};
                 serialize(native, &out, false);
             }
             if (entities) {
-                BlockPosData const pos{column.chunkX, static_cast<int32_t>(y), column.chunkZ};
+                BlockPosData const pos{column.chunkX, plan->absoluteY, column.chunkZ};
                 uint8_t const networkSaveContext = 1;
                 entities(chunk, &out, &pos, &networkSaveContext);
             }
             if (buffer.stream.mHasOverflowed) return {};
             data.serializedSubChunk = buffer.take();
-            if (!data.allAir && data.serializedSubChunk.empty()) return {};
+            if (!core::format::persistentSectionBytesValid(data.allAir, data.serializedSubChunk)) return {};
         }
     }
     if (column.subChunks.empty()) return {};
@@ -299,7 +406,7 @@ Result<SerializedColumn> AndroidWorldTerrainDriver::serializeColumn(WorldGuard g
     return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
         if (persistent ? !mc::persistentChunksBound(rt) : !rt.hasWorldSnapshotBinding())
             return unavailable("serializeColumn");
-        auto pin = ready(c, g, key);
+        auto pin = ready(c, g, key, true);
         if (auto e = errorOf(pin)) return *e;
         auto level = rt.serializeLiveLevelChunkPacket(g.dimensionId, key.first, key.second);
         if (!level) return failed("serializeColumn");
@@ -307,13 +414,19 @@ Result<SerializedColumn> AndroidWorldTerrainDriver::serializeColumn(WorldGuard g
         result.level = {level->packetId, std::move(level->payload)};
         for (auto& sub : rt.serializeLiveSubChunkPackets(g.dimensionId, key.first, key.second))
             result.subs.push_back({sub.packetId, std::move(sub.payload)});
-        if (result.subs.empty() || !result.validFor(g.dimensionId, key.first, key.second))
+        if (result.subs.empty()) {
+            auto recheck = ready(c, g, key, true);
+            if (auto e = errorOf(recheck)) return *e;
+            if (std::get<Pin>(recheck)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
+                return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
             return failed("serializeColumn");
+        }
+        if (!result.validFor(g.dimensionId, key.first, key.second)) return failed("serializeColumn");
         if (persistent) {
             result.persistentChunk = encodePersistentColumnFromPackets(rt, std::get<Pin>(pin)->sp.ptr, result);
             if (result.persistentChunk.empty()) return failed("serializeColumn");
         }
-        auto check = ready(c, g, key);
+        auto check = ready(c, g, key, true);
         if (auto e = errorOf(check)) return *e;
         if (std::get<Pin>(check)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
             return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
@@ -335,18 +448,21 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
         auto packet = core::protocol::parseSubChunkPacket(data);
         if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId || packet->entries.empty())
             return invalid("applySubChunk");
+        using Action = core::replay::TerrainInjectionAction;
         std::map<ColumnKey, Pin> pins;
+        std::vector<core::replay::TerrainSectionPosition> targets;
         for (auto const& e : packet->entries) {
-            if (e.result != core::protocol::kSubChunkResultSuccess
-                && e.result != core::protocol::kSubChunkResultSuccessAllAir)
-                continue;
-            auto x = int64_t(packet->originX) + e.dx, z = int64_t(packet->originZ) + e.dz;
-            if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)
-                || !std::in_range<int8_t>(int64_t(packet->originY) + e.dy))
-                return invalid("applySubChunk");
-            ColumnKey key{x, z};
+            auto const pos    = sectionPosition(*packet, e);
+            auto const action = core::replay::planTerrainInjection(
+                pos, sectionResult(e.result), !e.payload || e.payload->empty()
+            );
+            if (action == Action::Ignore) continue;
+            if (action == Action::Invalid) return invalid("applySubChunk");
+            // The native packet handler performs both ordinary and all-air updates.
+            targets.push_back(pos);
+            ColumnKey key{pos.x, pos.z};
             if (pins.contains(key)) continue;
-            auto pin = ready(c, g, key);
+            auto pin = ready(c, g, key, false, rt.isReplayIsolationActive());
             if (auto err = errorOf(pin)) return *err;
             pins.emplace(key, std::get<Pin>(pin));
         }
@@ -363,47 +479,36 @@ Status AndroidWorldTerrainDriver::applySubChunk(WorldGuard g, std::string_view d
             else
                 writeField<int32_t>(sub, a.subChunkStateOff, state);
         };
+        bool const hasStateFn =
+            isCodePtrInImage(a.subChunkStateGetVa, a) && isCodePtrInImage(a.subChunkStateSetVa, a);
+        if ((!hasStateFn && a.subChunkStateOff < 0) || !subChunkAccessReady(a) || !columnStateReady(rt))
+            return unavailable("applySubChunk", "SubChunk state or access anchors unavailable");
         std::vector<std::pair<void*, int32_t>> savedStates;
-        if (a.subChunkStateOff >= 0 && subChunkAccessReady(a) && columnStateReady(rt)) {
-            // Pass 1: validate every target subchunk read-only before mutating any state.
-            for (auto const& e : packet->entries) {
-                if (e.result != core::protocol::kSubChunkResultSuccess
-                    && e.result != core::protocol::kSubChunkResultSuccessAllAir)
-                    continue;
-                auto const x = int64_t(packet->originX) + e.dx;
-                auto const z = int64_t(packet->originZ) + e.dz;
-                auto* chunkPtr = static_cast<uint8_t*>(pins.at(ColumnKey{x, z})->sp.ptr);
-                if (!isSanePtr(chunkPtr)
-                    || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
-                        != a.levelChunkStateLoadedVal)
-                    return failure(ErrorCode::Busy, "applySubChunk", "Column unloading or not ready");
-                auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(int64_t(packet->originY) + e.dy));
-                if (!sub) return failure(ErrorCode::Busy, "applySubChunk", "SubChunk unavailable");
-                auto const state = getState(sub);
-                // Bedrock SubChunk::SubChunkState: 3=ReceivedResponseFromServer,
-                // 4=ProcessingSubChunk, 5=WaitingForCacheResponse, 6=ProcessedSubChunk.
-                switch (state) {
-                case 3:
-                case 4:
-                case 5:
-                case 6:
-                    return failure(ErrorCode::Busy, "applySubChunk", "SubChunk busy");
-                default:
+        // Pass 1: validate every target subchunk read-only before mutating any state.
+        for (auto const& pos : targets) {
+            auto* chunkPtr = static_cast<uint8_t*>(pins.at(ColumnKey{pos.x, pos.z})->sp.ptr);
+            if (!isSanePtr(chunkPtr)
+                || __atomic_load_n(chunkPtr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE)
+                    != a.levelChunkStateLoadedVal)
+                return failure(ErrorCode::Busy, "applySubChunk", "Column unloading or not ready");
+            auto* sub = rt.getLevelChunkSubChunk(chunkPtr, static_cast<int8_t>(pos.y));
+            if (!sub) return failure(ErrorCode::Busy, "applySubChunk", "SubChunk unavailable");
+            auto const state   = getState(sub);
+            auto const section = sectionState(state);
+            if (core::replay::terrainInjectionBusy(section))
+                return failure(ErrorCode::Busy, "applySubChunk", "SubChunk busy");
+            if (section == core::replay::TerrainSectionState::NeedsRequest) continue;
+            bool seen = false;
+            for (auto const& [savedSub, _] : savedStates) {
+                if (savedSub == sub) {
+                    seen = true;
                     break;
                 }
-                if (state == 2) continue; // Already NeedsRequest.
-                bool seen = false;
-                for (auto const& [savedSub, _] : savedStates) {
-                    if (savedSub == sub) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) savedStates.emplace_back(sub, state);
             }
-            // Pass 2: mark NeedsRequest (2) and roll back on synchronous injection failure.
-            for (auto const& [sub, _] : savedStates) setState(sub, 2);
+            if (!seen) savedStates.emplace_back(sub, state);
         }
+        // Pass 2: mark NeedsRequest (2) and roll back on synchronous injection failure.
+        for (auto const& [sub, _] : savedStates) setState(sub, 2);
         bool const ok = rt.injectPacketOnGameThread(ids::SubChunkPacket, data);
         if (!ok) {
             for (auto const& [sub, prevState] : savedStates) setState(sub, prevState);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/model/BlockOverride.h"
 #include "playback/core/model/CameraKeyframeMode.h"
 
 #include "playback/core/replay/CameraSubjectPolicy.h"
@@ -21,6 +22,7 @@
 #include <memory>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -31,6 +33,55 @@
 #include <vector>
 
 namespace playback::core::replay {
+
+struct WorldDriverTelemetry {
+    // Timing / playback.
+    int32_t currentTick{};
+    int32_t totalTicks{};
+    float   playbackSpeed{1.0f};
+    bool    paused{};
+    bool    bulkSeekMode{};
+    bool    inSnapshot{};
+    bool    seekDrainActive{};
+    int     seekTargetTick{-1};
+    bool    sessionFailed{};
+    bool    waitingForScreenClose{};
+    bool    replaySettled{};
+    bool    chunkInjectionHoldsReplay{};
+
+    // Dropped counters.
+    uint32_t droppedPackets{};
+    uint32_t droppedFrames{};
+    uint32_t droppedBlocks{};
+    uint32_t droppedItems{};
+
+    // Queue / override counters.
+    std::size_t pendingPersistentOps{};
+    std::size_t deferredOverrides{};
+    uint32_t    blockOverrideRetries{};
+    bool        blockOverrideFailed{};
+    bool        blockOverrideExhausted{};
+
+    // Chunk injection summary.
+    std::size_t pendingChunkPackets{};
+    std::size_t pendingChunkColumns{};
+    std::size_t dirtyChunkColumns{};
+
+    // Native terrain observations.
+    std::optional<bool>     terrainLoadsPending;
+    std::optional<uint64_t> terrainRenderProgress;
+
+    // Screen preview summary.
+    std::string topScreen;
+    bool        screenOpen{false};
+    int         scheduledPopCount{-1};
+    bool        replayPreview{false};
+    bool        hasActiveScreenPreview{};
+    int         screenPreviewTicks{};
+    int         screenPreviewTriedOpenTick{-1};
+    int         screenPreviewCloseWaitTicks{};
+    std::size_t recordedScreenCount{};
+};
 
 // The game thread owns world mutations. The context outlives the driver and its stream.
 class WorldDriver final {
@@ -85,8 +136,8 @@ public:
     void               setBulkSeekMode(bool active);
     void               clearPendingDispatches();
     [[nodiscard]] MutationGateStatus prepareMutationForSnapshot();
-    [[nodiscard]] MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward);
-    [[nodiscard]] bool               canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const;
+    [[nodiscard]] MutationGateStatus prepareMutationForSeek(int targetTick, bool inPlace);
+    [[nodiscard]] bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection, bool inPlacePlan = true) const;
     void                             onSeekRedirectedInPlace(int newTargetTick);
     void               beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp);
     [[nodiscard]] bool flushSeekLandingChunks();
@@ -124,6 +175,9 @@ public:
     void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch);
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry);
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry);
+    void               setBlockOverrides(model::BlockOverrideSet overrides);
+    [[nodiscard]] bool hasBlockOverrides() const noexcept;
+    void               reapplyBlockOverrides(bool force = false);
     void               applyEntityMoves(std::span<format::EntityMoveSample const> moves);
     void               queueRecordedCamera(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view);
     void               commitEntityPoses(int64_t tick);
@@ -135,6 +189,10 @@ public:
     [[nodiscard]] std::vector<WorldEntitySnapshot> queryWorldEntities() const;
     [[nodiscard]] uint64_t                         entityBindingRevision() const;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const;
+    // Game-thread only: reads non-atomic counters, containers, and screen preview state.
+    // Phase 2 HTTP must read an immutable value-copied CQRS ControlSnapshot published from
+    // the game thread, never call telemetry() directly from another thread.
+    [[nodiscard]] WorldDriverTelemetry telemetry() const;
     void publishCompatSnapshot() const;
 
     // WorldDriverPresentation.cpp: camera, follow, visibility and screen preview.
@@ -187,20 +245,22 @@ private:
     );
     void               resetScreenPreview();
     void               trackScreenPacket(uint16_t packetId, std::string_view payload);
-    [[nodiscard]] bool canOpenScreenPreview() const;
-    void               openScreenPreview(RecordedScreen const& screen);
+    [[nodiscard]] bool canOpenScreenPreview(game::SessionState const& top) const;
+    void               openScreenPreview(RecordedScreen const& screen, game::SessionState const& top, bool reopen);
     bool               closeScreenPreview();
+    bool               closeScreenPreview(game::SessionState const& top);
     void               tickScreenPreview();
 
     // WorldDriverEnvironment.cpp: restore provider overrides before leaving the world.
     void               resetEnvironment();
     bool               commit(game::Presentation next);
-    void               setScreenPreview(bool active);
+    bool               setScreenPreview(ActiveScreenPreview const* preview);
     void               resetObserver(game::WorldGuard guard);
     bool               syncObserver(bool force = false, bool clientTick = true);
     void               finishServerObserver();
     bool               flushServerObserver();
     void               cancelTerrain();
+    void               cancelTerrainForSnapshot();
     bool               enqueueTerrain(std::vector<ChunkPacket> packets);
     ChunkDispatchHooks chunkHooks(game::WorldGuard guard);
 
@@ -239,6 +299,14 @@ private:
     void                              discardQueuedDispatches();
     void                              clearPendingPersistentOps();
     void                              flushPendingPersistentOps();
+    // Returns false on terminal losses; remaining entries still need retrying.
+    bool applyBlockBatch(
+        game::WorldGuard guard, std::vector<format::PersistentBlockUpdateEntry>& updates, uint32_t retries, uint32_t limit
+    );
+    [[nodiscard]] std::vector<format::PersistentBlockUpdateEntry> filterPersistentBlockUpdates(
+        int32_t                                             dimensionId,
+        std::span<format::PersistentBlockUpdateEntry const> entries
+    ) const;
     void                              resetSeekState();
     void                              finishSeekDrainIfSettled();
     [[nodiscard]] bool                shouldFreezeLevel() const noexcept;
@@ -291,9 +359,34 @@ private:
     float                                        mPlaybackSpeed{1.0f};
     std::mutex                                   mAudioListenerMutex;
     AudioListenerSample                          mAudioListenerSample{};
+    std::atomic<bool>                            mHasBlockOverrides{false};
+    mutable std::mutex                           mBlockOverridesMutex;
+    model::BlockOverrideSet                      mBlockOverrides;
+    void resetAppliedBlockOverrides() noexcept {
+        mAppliedBlockOverridesRevision = 0;
+        mAppliedBlockOverridesGuard    = {};
+        mBlockOverridesRetryCooldown   = 0;
+        mBlockOverridesRetryRevision   = 0;
+        mBlockOverridesRetryGuard      = {};
+        mBlockOverridesRetries         = 0;
+        mBlockOverridesFailed          = false;
+        mBlockOverridesExhausted       = false;
+        mDeferredOverrides.clear();
+    }
+
+    uint64_t                                     mBlockOverridesRevision{0};
+    uint64_t                                     mAppliedBlockOverridesRevision{0};
+    game::WorldGuard                             mAppliedBlockOverridesGuard{};
+    uint32_t                                     mBlockOverridesRetryCooldown{0};
+    uint64_t                                     mBlockOverridesRetryRevision{0};
+    game::WorldGuard                             mBlockOverridesRetryGuard{};
+    uint32_t                                     mBlockOverridesRetries{};
+    bool                                         mBlockOverridesFailed{}, mBlockOverridesExhausted{};
+    std::vector<format::PersistentBlockUpdateEntry> mDeferredOverrides;
     struct PersistentOp {
         game::WorldGuard                                                                                 guard;
         std::variant<std::vector<format::PersistentBlockUpdateEntry>, format::PersistentItemUpdateEntry> data;
+        uint32_t retries{};
     };
     std::vector<PersistentOp> mPendingPersistentOps;
     uint32_t                  mDroppedPackets{};

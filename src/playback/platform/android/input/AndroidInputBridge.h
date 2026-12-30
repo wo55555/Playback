@@ -56,7 +56,8 @@ public:
     [[nodiscard]] uint64_t touchEventCount() const noexcept;
     [[nodiscard]] uint64_t keyEventCount() const noexcept;
 
-    void drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
+    [[nodiscard]] bool
+    drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
 
     void               releaseAllForPause();
     void               enqueueKey(int keyCode, uint32_t unicodeChar, bool down);
@@ -83,8 +84,6 @@ private:
 
     void               inspectJavaMouseMotionEvent(void* env, void* motionEvent);
     [[nodiscard]] bool ensureMotionEventJni(void* env);
-    [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
-    [[nodiscard]] bool isInPassthroughExclusion(float x, float y) const noexcept;
     bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
@@ -105,19 +104,6 @@ private:
     mutable std::mutex            mPointerMutex;
     core::ui::TouchPointerTracker mPointerTracker;
 
-    // Cross-thread mouse position, button state, and deduplication state.
-    std::atomic<bool>     mHasMousePos{false};
-    std::atomic<float>    mLastMouseX{0.0f};
-    std::atomic<float>    mLastMouseY{0.0f};
-    std::atomic<uint64_t> mLastJavaMouseEventMs{0};
-    std::atomic<bool>     mLastJavaMouseConsumed{false};
-    std::atomic<bool>     mSawJavaMouseButtons{false};
-    std::atomic<uint64_t> mLastJavaMouseButtonMs{0};
-    std::atomic<int>      mLastJavaMouseButtonMask{0};
-    std::atomic<uint64_t> mLastFallbackMouseButtonMs{0};
-    std::atomic<int>      mLastFallbackMouseButtonMask{0};
-    std::atomic<int>      mActiveMouseOverlayButtons{0};
-    std::atomic<int>      mOverlayMouseButtonMask{0};
     std::atomic<bool>     mSoftKeyboardActive{false};
     std::atomic<uint64_t> mSoftKeyboardLastActiveMs{0};
 
@@ -126,6 +112,9 @@ private:
     std::vector<QueuedTouch> mPassthroughTouchQueue;
     std::vector<int>         mActivePassthroughPointers;
     core::ui::KeyInputRouter mKeyRouter;
+    bool                     mF1RecoveryHeld{false};
+    struct MouseState;
+    std::unique_ptr<MouseState> mMouse;
     std::vector<QueuedMouse> mMouseQueue;
 
     // EGL render thread state for ImGui pointer and gesture tracking.

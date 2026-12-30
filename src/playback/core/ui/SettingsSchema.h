@@ -1,10 +1,35 @@
 #pragma once
 
+#include "playback/game/System.h"
+
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace playback::core::ui {
+
+[[nodiscard]] inline std::string_view preferenceFileName(game::PreferenceFile file) noexcept {
+    switch (file) {
+    case game::PreferenceFile::EditorLayout: return "editor-layout.json";
+    case game::PreferenceFile::RecordingIndicator: return "recording-indicator.json";
+    case game::PreferenceFile::Replay: return "replay.json";
+    case game::PreferenceFile::Config: return "config.json";
+    }
+    return "";
+}
+
+[[nodiscard]] constexpr bool usesLegacyModRootFallback(game::PreferenceFile file) noexcept {
+    return file == game::PreferenceFile::EditorLayout;
+}
+
+[[nodiscard]] inline std::string normalizeLocaleTag(std::string_view raw) {
+    if (raw.empty()) return "en_US";
+    std::string tag(raw);
+    std::ranges::replace(tag, '-', '_');
+    return tag;
+}
 
 enum class SettingGroup : uint8_t { Interface, Recording, Replay, Audio, Viewport };
 

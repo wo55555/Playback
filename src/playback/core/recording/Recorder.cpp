@@ -3,7 +3,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/format/ActionRegistry.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingNaming.h"
@@ -1683,8 +1683,14 @@ bool Recorder::commitChunkSnapshotLocked(WorldSnapshotStepResult&& bundle) {
     int32_t worldDefaultGameType = 0;
     for (auto const& packet : bundle.configurationPackets) {
         if (packet.packetId != protocol::PacketIds::StartGame) continue;
-        if (auto const start = protocol::parseStartGameIdentity(packet.payload))
-            worldDefaultGameType = protocol::resolvePlayerGameType(start->gameType);
+        protocol::StartGameEnvironmentValues env{};
+        if (protocol::parseStartGameEnvironment(packet.payload, env)
+            && protocol::isExplicitPlayerGameType(env.worldDefaultGameType)) {
+            worldDefaultGameType = env.worldDefaultGameType;
+        } else if (auto const start = protocol::parseStartGameIdentity(packet.payload);
+                   start && protocol::isExplicitPlayerGameType(start->gameType)) {
+            worldDefaultGameType = start->gameType;
+        }
     }
     // Use the mode captured with the spawn, even if the live player has changed mode since then.
     int32_t recordedGameType = worldDefaultGameType;

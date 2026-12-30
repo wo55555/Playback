@@ -13,6 +13,7 @@
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/Env.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
@@ -40,12 +42,15 @@ namespace playback::platform::android {
 
 namespace {
 
-enum class Action { Browser, Editor, Toggle, Finish, Cancel };
+enum class Action { Browser, Toggle, Finish, Cancel };
 struct HudFrame {
     NativeUiSnapshot native;
     game::WorldGuard guard{};
-    bool inWorld{}, showPill{}, canEdit{};
-    bool screenPreview{}, dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
+    bool inWorld{}, showPill{}, browserVisible{};
+    bool dialogVisible{}, consumeAllInput{};
+    bool suppressEditorDraw{};
+    bool nativeMenuOpen{}, exportingNow{}, replayOrExportActive{};
+    bool baseSuppressEditorDraw{};
     std::string banner;
 };
 
@@ -59,12 +64,30 @@ struct OverlaySurfaces {
 };
 OverlaySurfaces renderedSurfaces;
 bool wasPauseScreenOpen = false;
-bool pendingRestoreEditorUi = false;
+bool wasNativeMenuOpen = false;
 std::vector<Action> pending;
 
+void warnBrowserRejected(std::string_view reason) {
+    static thread_local std::chrono::steady_clock::time_point nextWarning{};
+    auto const now = std::chrono::steady_clock::now();
+    if (now < nextWarning) return;
+    nextWarning = now + std::chrono::seconds(5);
+    playback::log::warn(game::activeContext(), "AndroidHudOverlay: OpenReplayBrowser rejected: {}", reason);
+}
+
 void submit(Action action) {
-    std::lock_guard lock(hudMutex);
-    if (published.native.recordState != NativeRecordUiState::Hidden) pending.push_back(action);
+    {
+        std::lock_guard lock(hudMutex);
+        if (action != Action::Browser) {
+            if (published.native.recordState != NativeRecordUiState::Hidden) pending.push_back(action);
+            return;
+        }
+        if (!published.replayOrExportActive) {
+            pending.push_back(action);
+            return;
+        }
+    }
+    warnBrowserRejected("replay or export active");
 }
 
 NativeIndicatorPos indicatorPosition() {
@@ -98,8 +121,7 @@ void drawFloatingGlassPill(
     bool                         recording,
     int                          recordedTicks,
     bool                         inWorld,
-    core::ui::FloatingPillState& pill,
-    bool                         canEdit
+    core::ui::FloatingPillState& pill
 ) {
     core::ui::FloatingPillInput const input{
         .surfaceW      = surfaceW,
@@ -237,23 +259,6 @@ void drawFloatingGlassPill(
             }
             ImGui::SameLine();
 
-            if (inWorld && canEdit) {
-                std::string const editorLabel = localizedHudLabel("android.hud.editor", "Editor");
-                if (playback::ui::button(
-                        "##pill_editor",
-                        playback::ui::ButtonProps{
-                            .label            = editorLabel,
-                            .icon             = ICON_PLAY,
-                            .variant          = playback::ui::ButtonVariant::Primary,
-                            .size             = core::ui::ButtonSize::Sm,
-                            .shape            = core::ui::ShapeRole::Pill,
-                            .explicitHeightPx = layout.visualButtonHeightPx,
-                        }
-                    )) {
-                    submit(Action::Editor);
-                }
-                ImGui::SameLine();
-            }
             if (inWorld) {
                 if (playback::ui::button(
                         "##pill_rec",
@@ -342,58 +347,6 @@ void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, 
     ImGui::PopStyleVar(3);
 }
 
-void drawEditorUiRecoveryPill(int surfaceW, int surfaceH, float dpiScale) {
-    if (surfaceW <= 0 || surfaceH <= 0) {
-        return;
-    }
-
-    float const scale  = std::max(1.0f, dpiScale);
-    auto const  safe   = AndroidEglOverlay::instance().safeAreaInsets();
-    float const margin = 10.0f * scale;
-    auto const& colors = playback::ui::ctx().theme.colors;
-
-    ImGui::SetNextWindowPos(
-        ImVec2(static_cast<float>(surfaceW) - safe.right - margin, safe.top + margin),
-        ImGuiCond_Always,
-        ImVec2(1.0f, 0.0f)
-    );
-
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.55f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f * scale, 4.0f * scale));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, playback::ui::toImVec4(colors.glassSurfaceElevated));
-    ImGui::PushStyleColor(ImGuiCol_Border, playback::ui::toImVec4(colors.outlineVariant));
-
-    constexpr ImGuiWindowFlags kRecoveryFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
-                                              | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
-                                              | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
-                                              | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
-                                              | ImGuiWindowFlags_AlwaysAutoResize;
-
-    if (ImGui::Begin("##playback_editor_ui_recovery", nullptr, kRecoveryFlags)) {
-        std::string const label = localizedHudLabel("android.hud.showUi", "UI");
-        if (playback::ui::button(
-                "##restore_editor_ui",
-                playback::ui::ButtonProps{
-                    .label            = label,
-                    .icon             = ICON_EYE,
-                    .variant          = playback::ui::ButtonVariant::Glass,
-                    .size             = core::ui::ButtonSize::Sm,
-                    .shape            = core::ui::ShapeRole::Pill,
-                    .explicitHeightPx = 32.0f * scale,
-                }
-            )) {
-            std::lock_guard lock(hudMutex);
-            if (published.showEditorUiRecovery) pendingRestoreEditorUi = true;
-        }
-    }
-    ImGui::End();
-
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(4);
-}
-
 } // namespace
 
 NativeUiCallbacks makeHudCallbacks() {
@@ -416,14 +369,17 @@ NativeUiCallbacks makeHudCallbacks() {
 }
 
 void resetHudOverlay() {
+    bool droppedBrowser;
     {
         std::lock_guard lock(hudMutex);
+        droppedBrowser = std::find(pending.begin(), pending.end(), Action::Browser) != pending.end();
         pending.clear();
         published = {};
         renderedSurfaces = {};
         wasPauseScreenOpen = false;
-        pendingRestoreEditorUi = false;
+        wasNativeMenuOpen = false;
     }
+    if (droppedBrowser) warnBrowserRejected("HUD reset");
     setKeyRouteFlags(false, false, false);
     visuals::setReplayHudContextActive(false);
 }
@@ -448,34 +404,26 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
 
     std::vector<Action> actions;
     OverlaySurfaces surfaces;
-    bool restoreEditorUi = false;
+    bool sameGuard;
+    bool firstMenuFrame;
     {
         std::lock_guard lock(hudMutex);
-        if (published.guard == session.guard) {
-            surfaces = renderedSurfaces;
-            restoreEditorUi = std::exchange(pendingRestoreEditorUi, false);
-        } else {
-            pendingRestoreEditorUi = false;
-        }
-        if (published.guard == session.guard && !blocked) actions.swap(pending);
-        else pending.clear();
-    }
-    if (restoreEditorUi) {
-        binding->editorContext.submit({.type = state::EditorActionType::ToggleEditorUi});
+        sameGuard = published.guard == session.guard;
+        // StartMenu can dispatch before the first HUD snapshot has a session guard.
+        firstMenuFrame = !session.inWorld && published.guard == game::WorldGuard{};
+        if (sameGuard) surfaces = renderedSurfaces;
+        actions.swap(pending);
     }
     using Dialog = state::recording::RecordDialogKind;
     using core::recording::RecordingCommand;
     using core::recording::RecordingDialogAction;
     for (auto action : actions) {
-        if (binding->recordingVm.isDialogVisible()) break;
         if (action == Action::Browser) {
-            binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
-        } else if (session.inWorld) {
-            if (action == Action::Editor && replayer && !recorder.isActive()) {
-                binding->editorContext.submit({.type = state::EditorActionType::CloseReplayBrowser});
-                replayer->enterLiveSession();
-                break;
-            }
+            if (blocked) warnBrowserRejected("replay or export active");
+            else if (!sameGuard && !firstMenuFrame) warnBrowserRejected("session changed");
+            else if (binding->recordingVm.isDialogVisible()) warnBrowserRejected("recording dialog open");
+            else binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
+        } else if (sameGuard && !blocked && session.inWorld && !binding->recordingVm.isDialogVisible()) {
             RecordingCommand command;
             switch (action) {
             case Action::Toggle: command = RecordingCommand::Toggle; break;
@@ -505,30 +453,40 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     HudFrame frame;
     frame.guard = session.guard;
     frame.inWorld = session.inWorld;
-    // Only the game thread reads the live presentation and recording dialog state.
-    frame.screenPreview = context.presentationGuard == session.guard && context.presentation.visibility.screenPreview;
+    // Only the game thread reads the live recording dialog state.
     frame.dialogVisible = binding->recordingVm.isDialogVisible();
-    frame.canEdit = replayer && !recorder.isActive();
+    auto const snap = binding->editorContext.snapshot();
+    frame.browserVisible = snap.browser.visible;
     if (replayer) frame.banner = replayer->replayWorldStatusBanner();
     else if (simulation.isolated && !simulation.joined)
         frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
     auto&                  runtime   = AndroidGameRuntime::instance();
     std::string_view const topScreen = session.screenName;
-    bool const nonHudGameScreen = replay && session.inWorld && !topScreen.empty() && topScreen != "hud_screen";
-    bool const replayScreenPreview =
-        nonHudGameScreen && frame.screenPreview && core::replay::isReplayPoppableScreen(topScreen);
-    bool const nativeMenuOpen = nonHudGameScreen && !replayScreenPreview && !frame.dialogVisible;
+    bool                   prevNativeMenu = false;
+    {
+        std::lock_guard lock(hudMutex);
+        prevNativeMenu = wasNativeMenuOpen;
+    }
+    bool const nativeMenuOpen = core::ui::evaluateNativeMenuOpen({
+        .inWorld             = session.inWorld,
+        .browserVisible      = snap.browser.visible,
+        .recordDialogVisible = frame.dialogVisible,
+        .screenOpen          = session.screenOpen,
+        .screenName          = topScreen,
+        .scheduledPopCount   = session.scheduledPopCount,
+        .prevNativeMenuOpen  = prevNativeMenu,
+    });
     bool const pauseScreenOpen = replay && session.inWorld && topScreen == "pause_screen";
     bool pauseEdge = false;
     {
         std::lock_guard lock(hudMutex);
         pauseEdge = pauseScreenOpen && !wasPauseScreenOpen && !exportingNow;
         wasPauseScreenOpen = pauseScreenOpen;
+        wasNativeMenuOpen  = nativeMenuOpen;
     }
     if (pauseEdge && replayer && !replayer->isPaused()) {
         (void)replayer->setPaused(true);
     }
-    auto const snap = binding->editorContext.snapshot();
     bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
     bool const nonSpectatorMode =
         editorVisible && session.inWorld && session.playerAvailable && session.gameType >= 0 && session.gameType != 6;
@@ -549,8 +507,12 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
         .nonSpectatorMode    = nonSpectatorMode,
     });
     frame.consumeAllInput = decision.consumeAllInput;
-    frame.showEditorUiRecovery =
-        decision.editorUiHiddenYield && !decision.nonSpectatorYield && !nativeMenuOpen && !exportingNow;
+    frame.nativeMenuOpen = nativeMenuOpen;
+    frame.exportingNow = exportingNow;
+    frame.replayOrExportActive = blocked;
+    frame.baseSuppressEditorDraw = decision.editorUiHiddenYield || decision.nonSpectatorYield;
+    frame.suppressEditorDraw =
+        decision.nativeMenuYield || frame.baseSuppressEditorDraw;
     bool const editorConsumesEscape =
         !nativeMenuOpen && (surfaces.modalOpen || frame.dialogVisible || decision.browserOpen);
     setKeyRouteFlags(editorConsumesEscape, exportingNow, nativeMenuOpen);
@@ -585,11 +547,13 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
             "AndroidHudOverlay: PauseScreenController opened without #playback_record_controls_visible binding; enabling in-world fallback pill"
         );
     }
-    bool const nativeUiAvailable = packPresent && runtime.isNativeUiHooked() && !(session.inWorld && pauseUiMissing);
+    bool const nativeUiAvailable = packPresent
+                                && (session.inWorld ? runtime.isNativeUiHooked() && !pauseUiMissing
+                                                    : mc::isStartMenuNativeUiHooked());
     bool const thumbnailPending = recorder.isThumbnailPending();
     frame.showPill = core::ui::fallbackPillAllowed({
         .nativeUiAvailable     = nativeUiAvailable,
-        .recordControlsEnabled = runtime.isRecordControlsEnabled(),
+        .recordControlsEnabled = !session.inWorld || runtime.isRecordControlsEnabled(),
         .blocked               = blocked,
         .browserOpen           = snap.browser.visible,
         .editorOpen            = editorVisible,
@@ -619,18 +583,73 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     published = std::move(frame);
 }
 
+void refreshHudOverlayScreenSuppression(
+    bool             inWorld,
+    std::string_view topScreen,
+    bool             screenOpen,
+    int32_t          scheduledPopCount,
+    uint64_t         sessionId
+) {
+    bool updateKeyRoute = false;
+    bool editorConsumesEscape = false;
+    bool exportingNow = false;
+    bool nextNativeMenu = false;
+    {
+        std::lock_guard lock(hudMutex);
+        if (published.guard.sessionId != sessionId) return;
+        nextNativeMenu = core::ui::evaluateNativeMenuOpen({
+            .inWorld             = inWorld,
+            .browserVisible      = published.browserVisible,
+            .recordDialogVisible = published.dialogVisible,
+            .screenOpen          = screenOpen,
+            .screenName          = topScreen,
+            .scheduledPopCount   = scheduledPopCount,
+            .prevNativeMenuOpen  = wasNativeMenuOpen,
+        });
+        wasNativeMenuOpen = nextNativeMenu;
+        published.inWorld = inWorld;
+        published.nativeMenuOpen = nextNativeMenu;
+        published.suppressEditorDraw =
+            (nextNativeMenu && !published.exportingNow) || published.baseSuppressEditorDraw;
+        if (nextNativeMenu && !published.exportingNow) {
+            published.consumeAllInput = false;
+        }
+        updateKeyRoute = true;
+        exportingNow = published.exportingNow;
+        editorConsumesEscape = !nextNativeMenu
+                            && (renderedSurfaces.modalOpen || published.dialogVisible
+                                || (published.browserVisible && !published.suppressEditorDraw));
+    }
+    if (updateKeyRoute) {
+        setKeyRouteFlags(editorConsumesEscape, exportingNow, nextNativeMenu);
+    }
+}
+
+bool suppressHudOverlayForNativeMenu() {
+    auto const sessionId = AndroidGameRuntime::instance().worldSessionId();
+    std::lock_guard lock(hudMutex);
+    return published.inWorld && published.nativeMenuOpen && !published.exportingNow
+        && published.guard.sessionId == sessionId;
+}
+
 bool suppressOverlayForGameScreen() {
     auto const& runtime = AndroidGameRuntime::instance();
     if (!runtime.isInWorld()) return false;
     uint8_t const flags = runtime.topScreenFlags();
-    if ((flags & AndroidGameRuntime::kTopScreenFlagNonHud) == 0) return false;
+    bool const nonHudFlag = (flags & AndroidGameRuntime::kTopScreenFlagNonHud) != 0;
     if (exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive()) return false;
 
     auto const sessionId = runtime.worldSessionId();
     std::lock_guard lock(hudMutex);
+    if (!nonHudFlag && !(published.nativeMenuOpen && published.guard.sessionId == sessionId)) return false;
     if (published.guard.sessionId != sessionId) return true;
-    if (published.dialogVisible) return false;
-    return !(published.screenPreview && (flags & AndroidGameRuntime::kTopScreenFlagReplayPoppable) != 0);
+    if (published.dialogVisible || published.browserVisible) return false;
+    return true;
+}
+
+bool suppressEditorOverlayForPolicy() {
+    std::lock_guard lock(hudMutex);
+    return published.suppressEditorDraw;
 }
 
 void drawHudOverlay(int width, int height, float scale) {
@@ -639,15 +658,14 @@ void drawHudOverlay(int width, int height, float scale) {
         std::lock_guard lock(hudMutex);
         frame = published;
     }
+    bool const hideForNativeMenu = frame.inWorld && frame.nativeMenuOpen && !frame.exportingNow;
+    if (hideForNativeMenu) return;
     if (!frame.banner.empty()) {
         drawReplayWorldTransitionToast(width, height, scale, frame.banner);
     } else if (frame.showPill && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
         static core::ui::FloatingPillState pill;
         drawFloatingGlassPill(width, height, scale, core::ui::isRecordingActiveState(frame.native.recordState),
-                              frame.native.recordedTicks, frame.inWorld, pill, frame.canEdit);
-    }
-    if (frame.showEditorUiRecovery && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
-        drawEditorUiRecoveryPill(width, height, scale);
+                              frame.native.recordedTicks, frame.inWorld, pill);
     }
 }
 

@@ -669,6 +669,13 @@
                 "viewport": "Maximize / restore viewport",
                 "uiScale": "Smaller / larger interface",
                 "uiScaleReset": "Reset interface scale",
+                "freeCamera": "Free Camera",
+                "cameraRoll": "Roll camera left / right (hold)",
+                "cameraRollFine": "Roll camera slowly (fine)",
+                "cameraRollReset": "Reset camera roll to 0°",
+                "cameraRollDrag": "Drag horizontally to roll camera",
+                "cameraRotateNumpad": "Rotate yaw / pitch 15° (Alt: 5°)",
+                "cameraRotateFallback": "Rotate yaw / pitch 15° (laptop / TKL)",
                 "close": "Close"
             },
             "timeline": {
@@ -1243,6 +1250,7 @@
                 "properties": "Properties",
                 "export": "Export",
                 "settings": "Settings",
+                "scene": "Scene",
                 "showTimeline": "Show Timeline",
                 "hideTimeline": "Hide Timeline",
                 "addKeyframe": "Add Keyframe",
@@ -1385,6 +1393,7 @@
         "hud": {
             "recordStartFailed": "Failed to start recording",
             "openingReplay": "Opening replay world...",
+            "closingReplay": "Closing replay world...",
             "replays": "Replays",
             "editor": "Editor",
             "rec": "REC"

@@ -1,5 +1,6 @@
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/audio/AndroidFmodGainStage.h"
 #include "playback/platform/android/mc/Context.h"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <dlfcn.h>
 #include <optional>
@@ -190,8 +190,7 @@ Status AndroidAudioDriver::setListener(AudioListenerData const& listener) {
     auto& c = mContext;
     std::lock_guard lock(c.audioMutex);
     if (!listener.valid) return restoreListenerLocked(c);
-    if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
-        return invalid("setListener");
+    if (!core::replay::isValidAudioListenerPos(listener.x, listener.y, listener.z)) return invalid("setListener");
     hooks::FmodCallScope call;
     if (!call) return unavailable("setListener");
     auto lease = hooks::acquireCurrentSystemLease();
@@ -213,15 +212,16 @@ Status AndroidAudioDriver::setListener(AudioListenerData const& listener) {
 }
 Status AndroidAudioDriver::playMemorySound(MemorySoundPlayRequest const& sound) {
     auto& c = mContext;
-    if (sound.bytes.empty() || sound.bytes.size() > 16u * 1024 * 1024 || !std::isfinite(sound.volume)
-        || !std::isfinite(sound.pitch) || sound.volume < 0 || sound.pitch <= 0)
+    if (!core::replay::isValidMemorySoundRequest({
+            sound.bytes.size(), sound.volume, sound.pitch, sound.minDistance, sound.maxDistance
+        }))
         return invalid("playMemorySound");
     if (!memoryAudioAvailable()) return unavailable("playMemorySound");
     std::lock_guard      lock(c.audioMutex);
     auto&                voices = state(c).voices;
     hooks::FmodCallScope call;
     if (!call) return unavailable("playMemorySound");
-    if (voices.size() >= 64) {
+    if (core::replay::shouldEvictMemorySoundVoice(voices.size())) {
         if (!retire(voices.front())) return busy();
         voices.erase(voices.begin());
     }
@@ -311,7 +311,7 @@ Status AndroidAudioDriver::stopCapture() {
 }
 Status AndroidAudioDriver::setMasterGain(std::optional<float> gain) {
     auto& c = mContext;
-    if (gain && (!std::isfinite(*gain) || *gain < 0)) return invalid("setMasterGain");
+    if (!core::replay::isValidMasterGain(gain)) return invalid("setMasterGain");
     std::lock_guard lock(c.audioMutex);
     auto&           a = state(c);
     if (!gain && !a.gainActive) return okStatus();

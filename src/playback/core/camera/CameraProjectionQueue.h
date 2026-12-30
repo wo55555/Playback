@@ -59,14 +59,17 @@ buildViewProjection(glm::mat4x4 const& view, glm::mat4x4 const& projection, floa
     return ViewProjection{transform, nearClipW};
 }
 
+inline constexpr float kMinProjectionAspect  = 0.01f;
+inline constexpr float kDefaultProjectionFar = 4096.0f;
+
 [[nodiscard]] inline std::optional<ViewProjection> synthesizeViewProjection(
     keyframe::CameraRenderState const& state,
     float                              aspect,
     float                              zNear = 0.05f,
-    float                              zFar  = 4096.0f
+    float                              zFar  = kDefaultProjectionFar
 ) noexcept {
-    if (!isFiniteCameraState(state) || !std::isfinite(aspect) || aspect <= 0.01f || !std::isfinite(zNear)
-        || zNear <= 0.0f || !std::isfinite(zFar) || zFar <= zNear) {
+    if (!isFiniteCameraState(state) || !std::isfinite(aspect) || aspect <= kMinProjectionAspect
+        || !std::isfinite(zNear) || zNear <= 0.0f || !std::isfinite(zFar) || zFar <= zNear) {
         return std::nullopt;
     }
     auto const basis      = basisFromState(state);

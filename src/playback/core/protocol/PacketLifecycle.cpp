@@ -1,6 +1,6 @@
 ﻿#include "PacketLifecycle.h"
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/CustomPacketFilter.h"
 
 #include <cstdint>

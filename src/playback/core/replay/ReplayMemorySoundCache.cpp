@@ -10,6 +10,21 @@
 
 namespace playback::core::replay {
 
+bool isValidMemorySoundRequest(MemorySoundRequestSpec const& spec) noexcept {
+    return spec.byteSize > 0 && spec.byteSize <= kMaxMemorySoundPayloadBytes
+        && std::isfinite(spec.volume) && spec.volume >= 0.f && std::isfinite(spec.pitch) && spec.pitch > 0.f
+        && std::isfinite(spec.minDistance) && spec.minDistance >= 0.f
+        && std::isfinite(spec.maxDistance) && spec.maxDistance >= 0.f;
+}
+
+bool isValidAudioListenerPos(float x, float y, float z) noexcept {
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+bool isValidMasterGain(std::optional<float> gain) noexcept {
+    return !gain.has_value() || (std::isfinite(*gain) && *gain >= 0.f);
+}
+
 bool shouldDispatchReplayMemorySounds(MemorySoundDispatchState const& state) noexcept {
     bool const pausedNonExport = state.paused && !state.continuousExport;
     return !state.seekPending && !state.processingSnapshot && !pausedNonExport && !state.dropNewPreviewSounds;

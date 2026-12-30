@@ -12,6 +12,7 @@
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/platform/windows/mc/Context.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/game/caps/SessionCap.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -375,6 +376,7 @@ struct ImGuiRenderer::Impl {
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
     bool                                 recordDialogActive{};
     bool                                 wasPauseScreenOpen{};
+    bool                                 wasNativeMenuOpen{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -885,7 +887,8 @@ struct ImGuiRenderer::Impl {
         EditorState const&           state,
         bool                         exportFrame     = false,
         std::optional<std::uint32_t> backBufferIndex = std::nullopt,
-        bool                         skipGameCopy    = false
+        bool                         skipGameCopy    = false,
+        bool                         allowEditor     = false
     ) {
         auto const geometry = querySwapChainGeometry(sc);
         if (!geometry || geometry->width == 0 || geometry->height == 0) return false;
@@ -956,7 +959,7 @@ struct ImGuiRenderer::Impl {
             drawOverlayUiFrame(
                 state,
                 io.DeltaTime,
-                state.editorVisible || exportFrame,
+                allowEditor,
                 static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get()))
             );
         }
@@ -1660,7 +1663,8 @@ bool ImGuiRenderer::captureSubmittedScene() {
     IDXGISwapChain* swapChain{};
     {
         std::scoped_lock lock(mImpl->mutex);
-        if (mImpl->initialized) swapChain = mImpl->swapChain;
+        swapChain =
+            mImpl->initialized ? mImpl->swapChain : (mImpl->d3d11Initialized ? mImpl->d3d11SwapChain : nullptr);
     }
     bool const captured = swapChain && mImpl->frameTap.hasArmedCapture()
                        && renderInternal(swapChain, false, true, false);
@@ -1670,7 +1674,7 @@ bool ImGuiRenderer::captureSubmittedScene() {
 
 bool ImGuiRenderer::canCaptureSubmittedScene() const {
     std::scoped_lock lock(mImpl->mutex);
-    return mImpl->initialized && mImpl->swapChain;
+    return (mImpl->initialized && mImpl->swapChain) || (mImpl->d3d11Initialized && mImpl->d3d11SwapChain);
 }
 
 void ImGuiRenderer::pollFrameCapture() {
@@ -1694,7 +1698,10 @@ bool ImGuiRenderer::renderInternal(
     if (!swapChain) return false;
     // A pass without UI is not at a Present, so it may only use the backend the last Present left running; building
     // one is left to the next Present, which is handed a swap chain that is known to exist.
-    if (!allowUi && (!p.initialized || swapChain != p.swapChain)) return false;
+    if (!allowUi
+        && !((p.initialized && swapChain == p.swapChain) || (p.d3d11Initialized && swapChain == p.d3d11SwapChain))) {
+        return false;
+    }
     mShutdownComplete.store(false, std::memory_order_release);
     if (p.exportSurface.retiring && !p.destroyExportSurface()) return false;
 
@@ -1715,11 +1722,16 @@ bool ImGuiRenderer::renderInternal(
         auto const session = game::client::sessionState(game::activeContext());
         bool const pauseScreenOpen =
             state.editorVisible && session.inWorld && session.screenName == "pause_screen";
-        nativeMenuOpen = session.inWorld && !state.browser.visible && !recordDialogVisible && session.screenOpen
-                      && !session.screenName.empty() && session.screenName != "hud_screen"
-                      && !(session.replayPreview && core::replay::isReplayPoppableScreen(session.screenName));
-        nonSpectatorMode =
-            state.editorVisible && session.inWorld && session.gameType >= 0 && session.gameType != 6;
+        nativeMenuOpen = core::ui::evaluateNativeMenuOpen({
+            .inWorld             = session.inWorld,
+            .browserVisible      = state.browser.visible,
+            .recordDialogVisible = recordDialogVisible,
+            .screenOpen          = session.screenOpen,
+            .screenName          = session.screenName,
+            .scheduledPopCount   = session.scheduledPopCount,
+            .prevNativeMenuOpen  = p.wasNativeMenuOpen,
+        });
+        nonSpectatorMode = state.editorVisible && playback::core::replay::isNonSpectatorSession(session);
         if (pauseScreenOpen && !p.wasPauseScreenOpen && !exportActive && !state.paused && p.editorContext) {
             EditorAction pauseAction{};
             pauseAction.type  = EditorActionType::SetPaused;
@@ -1727,8 +1739,10 @@ bool ImGuiRenderer::renderInternal(
             p.editorContext->submit(std::move(pauseAction));
         }
         p.wasPauseScreenOpen = pauseScreenOpen;
+        p.wasNativeMenuOpen  = nativeMenuOpen;
     } else if (allowUi) {
         p.wasPauseScreenOpen = false;
+        p.wasNativeMenuOpen  = false;
     }
     core::ui::OverlayFrameInputs frameInputs{};
     frameInputs.allowUi             = allowUi && p.editorContext;
@@ -1806,7 +1820,16 @@ bool ImGuiRenderer::renderInternal(
         if (p.initialized && !p.shutdown()) return false;
         if (uiActive) {
             MouseInputAttempt inputAttempt;
-            if (!p.renderD3D11(swapChain, true, captureActive, state, forceExportOverlay && exportOverlay)) {
+            if (!p.renderD3D11(
+                    swapChain,
+                    true,
+                    captureActive,
+                    state,
+                    forceExportOverlay && exportOverlay,
+                    std::nullopt,
+                    false,
+                    frameDecision.editorOpen || exportOverlay
+                )) {
                 return false;
             }
             inputAttempt.commit();
@@ -1925,7 +1948,7 @@ bool ImGuiRenderer::renderInternal(
             p.drawOverlayUiFrame(
                 state,
                 io.DeltaTime,
-                state.editorVisible || exportOverlay,
+                frameDecision.editorOpen || exportOverlay,
                 textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
             );
         }

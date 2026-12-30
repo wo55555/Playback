@@ -38,6 +38,7 @@
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/ReplayBrowserViewModel.h"
+#include "playback/state/UiSemanticTree.h"
 #include "playback/state/editor/EditorViewModel.h"
 #include "playback/ui/HostUi.h"
 #include "playback/ui/foundation/Context.h"
@@ -88,6 +89,7 @@ struct CliOptions {
     PresetFilter          preset{PresetFilter::All};
     std::string           lang{"zh_CN"};
     std::filesystem::path backdropPath;
+    std::filesystem::path dumpUiTreePath;
     bool                  showHelp{false};
 };
 
@@ -118,6 +120,7 @@ void printUsage() {
         "  --preset <all|pc|android>  Scene subset to capture in headless mode (default: all)\n"
         "  --lang <zh_CN|en_US>       Locale code (default: zh_CN)\n"
         "  --backdrop <png>           Optional PNG image used for viewport & card thumbnails\n"
+        "  --dump-ui-tree <path>      Dump semantic UI tree JSON snapshot for preview state\n"
         "  -h, --help                 Show this help message\n"
     );
 }
@@ -173,6 +176,10 @@ bool parseCli(int argc, char** argv, CliOptions& opts) {
             auto val = nextValue(arg);
             if (!val) return false;
             opts.backdropPath = std::filesystem::path(std::string(*val));
+        } else if (arg == "--dump-ui-tree") {
+            auto val = nextValue(arg);
+            if (!val) return false;
+            opts.dumpUiTreePath = std::filesystem::path(std::string(*val));
         } else {
             std::fprintf(stderr, "Unknown argument: %.*s\n", static_cast<int>(arg.size()), arg.data());
             return false;
@@ -2217,6 +2224,149 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
 
 } // namespace
 
+static bool dumpPreviewUiTree(PreviewApp const& app, std::filesystem::path const& outPath) {
+    using namespace playback;
+    state::UiSemanticTree tree;
+    tree.setEnabled(true);
+
+    auto const& dm           = app.styleTracker.lastDisplayMetrics;
+    float const screenWidth  = dm.framebufferWidth > 0.0f ? dm.framebufferWidth : 1600.0f;
+    float const screenHeight = dm.framebufferHeight > 0.0f ? dm.framebufferHeight : 900.0f;
+    state::UiRect const screenRect{0.0f, 0.0f, screenWidth, screenHeight};
+    auto const& model       = app.mock.editorState;
+    auto const& ui          = app.editorViewModel.uiState();
+    bool const  editorShown = model.editorVisible && !model.editorUiHidden;
+    bool const  exportOn    = exporting::isExportActive(model.exportStatus.state);
+
+    auto inspectorName = [](state::editor::InspectorPage page) -> char const* {
+        switch (page) {
+        case state::editor::InspectorPage::Selection: return "selection";
+        case state::editor::InspectorPage::World:     return "world";
+        case state::editor::InspectorPage::Export:    return "export";
+        case state::editor::InspectorPage::Settings:  return "settings";
+        }
+        return "unknown";
+    };
+    auto modalName = [](state::editor::EditorModal modal) -> char const* {
+        switch (modal) {
+        case state::editor::EditorModal::None:          return "none";
+        case state::editor::EditorModal::Export:        return "export";
+        case state::editor::EditorModal::ExportReceipt: return "export_receipt";
+        case state::editor::EditorModal::Settings:      return "settings";
+        case state::editor::EditorModal::CompactMenu:  return "compact_menu";
+        }
+        return "unknown";
+    };
+
+    tree.beginFrame(1);
+    tree.record({
+        .path    = "/root",
+        .id      = "playback.root",
+        .label   = "Playback",
+        .kind    = "root",
+        .visible = true,
+        .enabled = true,
+        .value   = model.browser.visible ? "browser" : (model.editorVisible ? "editor" : "hidden"),
+        .rect    = screenRect,
+    });
+    tree.record({
+        .path    = "/browser",
+        .id      = "playback.browser",
+        .label   = "Replay Browser",
+        .kind    = "screen",
+        .visible = model.browser.visible,
+        .enabled = !model.browser.busy(),
+        .value   = model.browser.visible ? (model.browser.busy() ? "busy" : "open") : "closed",
+        .rect    = model.browser.visible ? screenRect : state::UiRect{},
+    });
+    tree.record({
+        .path    = "/editor",
+        .id      = "playback.editor",
+        .label   = "Replay Editor",
+        .kind    = "screen",
+        .visible = editorShown,
+        .enabled = model.editorVisible,
+        .value   = model.editorVisible
+                     ? (model.editorUiHidden
+                            ? "ui_hidden"
+                            : (ui.mode == state::editor::EditorWorkspaceMode::Render ? "render" : "edit"))
+                     : "closed",
+        .rect    = editorShown ? screenRect : state::UiRect{},
+    });
+    tree.record({
+        .path    = "/replay",
+        .id      = "playback.replay",
+        .label   = model.activeReplayWorldName.empty() ? "Replay" : model.activeReplayWorldName,
+        .kind    = "status",
+        .visible = model.replayVisible,
+        .enabled = model.replayVisible,
+        .value   = model.replayVisible ? "active" : "inactive",
+    });
+    tree.record({
+        .path    = "/editor/playback",
+        .id      = "playback.transport",
+        .label   = "Playback",
+        .kind    = "transport",
+        .visible = model.editorVisible,
+        .enabled = model.replayVisible,
+        .value   = model.paused ? "paused" : "playing",
+    });
+    tree.record({
+        .path    = "/editor/inspector",
+        .id      = "playback.inspector",
+        .label   = "Inspector",
+        .kind    = "tab",
+        .visible = editorShown,
+        .enabled = model.editorVisible,
+        .value   = inspectorName(ui.inspectorPage),
+    });
+    tree.record({
+        .path    = "/editor/export",
+        .id      = "playback.export",
+        .label   = "Export",
+        .kind    = "status",
+        .visible = exportOn || model.editorVisible,
+        .enabled = model.capabilities.videoExport,
+        .value   = exportOn ? "active" : "idle",
+    });
+    if (ui.activeModal != state::editor::EditorModal::None) {
+        tree.record({
+            .path    = "/editor/modal",
+            .id      = "playback.modal",
+            .label   = modalName(ui.activeModal),
+            .kind    = "modal",
+            .visible = true,
+            .enabled = true,
+            .modal   = true,
+            .value   = modalName(ui.activeModal),
+        });
+    }
+    tree.endFrame();
+
+    std::error_code       ec;
+    std::filesystem::path targetPath = outPath;
+    if (std::filesystem::is_directory(targetPath, ec)) {
+        targetPath /= "ui_tree.json";
+    }
+    if (targetPath.has_parent_path()) {
+        std::filesystem::create_directories(targetPath.parent_path(), ec);
+        if (ec) {
+            std::fprintf(stderr, "Failed to create directory for %s\n", targetPath.string().c_str());
+            return false;
+        }
+    }
+    std::ofstream ofs(targetPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        std::fprintf(stderr, "Failed to write UI tree JSON to %s\n", targetPath.string().c_str());
+        return false;
+    }
+    auto const json = tree.toJson();
+    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+    ofs.put('\n');
+    std::printf("Dumped UI tree to %s\n", targetPath.string().c_str());
+    return static_cast<bool>(ofs);
+}
+
 int main(int argc, char** argv) {
     CliOptions opts;
     if (!parseCli(argc, argv, opts)) {
@@ -2267,7 +2417,11 @@ int main(int argc, char** argv) {
     }
 
     int exitCode = 0;
-    if (opts.gallery) {
+    if (!opts.dumpUiTreePath.empty() && !opts.headless && !opts.gallery) {
+        if (!dumpPreviewUiTree(app, opts.dumpUiTreePath)) {
+            exitCode = 1;
+        }
+    } else if (opts.gallery) {
         auto const startTime = std::chrono::steady_clock::now();
         if (!app.d3d.initHeadless()) {
             std::fprintf(stderr, "Failed to initialize D3D11 headless device\n");
@@ -2292,6 +2446,9 @@ int main(int argc, char** argv) {
             ImGui_ImplDX11_Init(app.d3d.device.Get(), app.d3d.context.Get());
             loadPreviewFonts();
             if (!app.initTextures(opts.backdropPath) || !app.runHeadlessSuite(opts)) {
+                exitCode = 1;
+            }
+            if (exitCode == 0 && !opts.dumpUiTreePath.empty() && !dumpPreviewUiTree(app, opts.dumpUiTreePath)) {
                 exitCode = 1;
             }
             ImGui_ImplDX11_Shutdown();

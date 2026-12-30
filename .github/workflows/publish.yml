@@ -25,9 +25,9 @@ jobs:
           if ((Get-Content CHANGELOG.md -Raw) -notmatch "(?m)^## \[$([regex]::Escape($version))\]") {
             throw "CHANGELOG.md has no section for $version"
           }
-          $tooth = (Get-Content tooth.json -Raw | ConvertFrom-Json).version
-          if ($tooth -ne $version) {
-            throw "tooth.json version $tooth does not match targets/matrix.json $version; run xmake f and commit it"
+          $lip = (python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('lip.toml').read_text(encoding='utf-8'))['version'])")
+          if ($LASTEXITCODE -or "$lip".Trim() -ne $version) {
+            throw "lip.toml version $lip does not match targets/matrix.json $version; run xmake f and commit it"
           }
           $androidManifest = (Get-Content android/manifest.json -Raw | ConvertFrom-Json).version
           if ($androidManifest -ne $version) {

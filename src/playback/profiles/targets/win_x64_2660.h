@@ -4,8 +4,15 @@
 #include "playback/profiles/ProfileBase.h"
 
 #include <array>
+#include <string_view>
 
 namespace playback::profiles::detail {
+
+// Static coverage metadata for direct SDK calls; never used for runtime lookup.
+inline constexpr std::array<std::string_view, 2> kDirectSdkKeys{
+    game::sym::keys::DataDrivenModelSetupAttachableNoChecks,
+    game::sig::keys::RenderChunkPromoteSortedGeometry,
+};
 
 // Unexported game functions on Minecraft.Windows.exe 1.26.60.5.
 inline constexpr std::array<SymbolBinding, 3> kSymbols{

@@ -27,6 +27,17 @@ constexpr auto kSeekFrameBudget           = 100ms;
 constexpr auto kSeekCatchUpBudget         = 2000ms;
 constexpr auto kOuterChunkInjectionBudget = 4ms;
 
+SeekPlan clientSeekPlan(ReplayArchiveDispatch const& dispatch, int target, bool primed, bool forceSnapshot) {
+    auto const chunk = static_cast<std::size_t>(std::max(0, dispatch.currentChunkIndex()));
+    auto plan = dispatch.schedule().planSeek(chunk, dispatch.currentTick(), target, primed, dispatch.snapshotContexts());
+    if (forceSnapshot) plan.strategy = SeekStrategy::ReloadChunkSnapshot;
+    return plan;
+}
+
+bool preservesPreview(SeekPlan const& plan) noexcept {
+    return plan.strategy == SeekStrategy::NoOp || plan.strategy == SeekStrategy::InPlaceForward;
+}
+
 void invalidateSeekLandingLocked(
     ObserverRenderSnapshot&                     render,
     std::optional<keyframe::CameraRenderState>& pendingPark
@@ -82,8 +93,9 @@ bool Replayer::beginClientTickSeek(
         }
         int const totalTicks = std::max(0, mClock.totalTicks());
         clampedTarget        = std::clamp(targetTick, 0, totalTicks);
+        auto const plan      = clientSeekPlan(*mDispatch, clampedTarget, mSnapshotPrimed, forceSnapshot);
 
-        if (!exportSeek && !forceSnapshot && mExport.phase() == ReplayExportTimelinePhase::Inactive
+        if (!exportSeek && plan.strategy == SeekStrategy::NoOp && mExport.phase() == ReplayExportTimelinePhase::Inactive
             && mActiveSeekTarget < 0 && !world.dimensionTransitionPending && !injectionHolds
             && !mDispatch->hasDeferredSnapshot() && !mDispatch->hasPendingChunkBoundary()
             && clampedTarget == mDispatch->currentTick()) {
@@ -104,13 +116,6 @@ bool Replayer::beginClientTickSeek(
             mClientTickSeekWindowEntered = false;
             hadBulkCatchUp               = std::exchange(mClientTickBulkCatchUpActive, false);
 
-            auto const currentChunkIdx = static_cast<std::size_t>(std::max(0, mDispatch->currentChunkIndex()));
-            SeekPlan   plan            = mDispatch->schedule()
-                                .planSeek(currentChunkIdx, mDispatch->currentTick(), clampedTarget, mSnapshotPrimed);
-            if (forceSnapshot
-                && (plan.strategy == SeekStrategy::NoOp || plan.strategy == SeekStrategy::InPlaceForward)) {
-                plan.strategy = SeekStrategy::ReloadChunkSnapshot;
-            }
             if (plan.strategy == SeekStrategy::ReloadChunkSnapshot) {
                 needSnapshotReload = true;
                 targetChunkIndex   = static_cast<int>(plan.targetChunkIndex);
@@ -123,6 +128,7 @@ bool Replayer::beginClientTickSeek(
     if (noOpLanding) {
         mSeekFinishCount.fetch_add(1, std::memory_order_release);
         mDriver.onSeekFinished(clampedTarget, resumeAfterNoOp);
+        mDriver.syncPreviewAfterSeek();
         return true;
     }
 
@@ -201,10 +207,12 @@ void Replayer::finishClientTickSeek() {
 bool Replayer::tryRedirectClientTickSeek(bool duringChunkInjection) {
     int pendingRawSnapshot = -1;
     int candidateTarget    = 0;
+    bool inPlacePlan       = false;
     {
         std::lock_guard lock(mMutex);
         if (mExport.seekRequested() || mExport.phase() != ReplayExportTimelinePhase::Inactive || mActiveSeekTarget < 0
-            || !mPendingSeekTick.has_value() || !mDispatch->isOpen() || mDispatch->hasDeferredSnapshot()) {
+            || !mPendingSeekTick.has_value() || !mDispatch->isOpen() || mDispatch->hasDeferredSnapshot()
+            || mExportForceSnapshot) {
             return false;
         }
 
@@ -216,6 +224,8 @@ bool Replayer::tryRedirectClientTickSeek(bool duringChunkInjection) {
         if (candidateTarget < currentTick) {
             return false;
         }
+        inPlacePlan = preservesPreview(clientSeekPlan(*mDispatch, candidateTarget, mSnapshotPrimed, false));
+        if (!inPlacePlan) return false;
 
         auto const& schedule     = mDispatch->schedule();
         auto const  loc          = schedule.locateTick(candidateTarget);
@@ -245,7 +255,7 @@ bool Replayer::tryRedirectClientTickSeek(bool duringChunkInjection) {
     if (mDriver.worldState().dimensionTransitionPending) {
         return false;
     }
-    if (!mDriver.canRedirectSeekInPlace(candidateTarget, duringChunkInjection)) {
+    if (!mDriver.canRedirectSeekInPlace(candidateTarget, duringChunkInjection, inPlacePlan)) {
         return false;
     }
 
@@ -497,7 +507,7 @@ void Replayer::tickClientTickOwned() {
 
             bool needDequeueSeek  = false;
             int  gateTargetTick   = 0;
-            bool gateFastForward  = false;
+            bool gateInPlace      = false;
             bool gateExportSeek   = false;
             bool gateExportActive = false;
             {
@@ -513,11 +523,13 @@ void Replayer::tickClientTickOwned() {
                     gateTargetTick   = (!gateExportSeek && !gateExportActive)
                                          ? previewWorldTargetTickLocked(std::clamp(raw, 0, total))
                                          : std::clamp(raw, 0, total);
-                    gateFastForward  = gateTargetTick >= mDispatch->currentTick();
+                    gateInPlace = preservesPreview(
+                        clientSeekPlan(*mDispatch, gateTargetTick, mSnapshotPrimed, mExportForceSnapshot)
+                    );
                 }
             }
             if (needDequeueSeek) {
-                auto const seekGate = mDriver.prepareMutationForSeek(gateTargetTick, gateFastForward);
+                auto const seekGate = mDriver.prepareMutationForSeek(gateTargetTick, gateInPlace);
                 if (seekGate == MutationGateStatus::Failed) {
                     failReplaySession("Driver failed to prepare mutation for seek");
                     return;
@@ -749,7 +761,8 @@ void Replayer::tickClientTickOwned() {
                 }
                 finishClientTickSeek();
                 std::lock_guard lock(mMutex);
-                guard.freezeLevel = mClock.isPaused() && mExport.phase() == ReplayExportTimelinePhase::Inactive;
+                guard.freezeLevel = mClock.isPaused() && !mDriver.isSeekDrainPending()
+                                 && mExport.phase() == ReplayExportTimelinePhase::Inactive;
             }
             return;
         }
@@ -804,6 +817,19 @@ void Replayer::tickClientTickOwned() {
             return;
         }
 
+        auto const prepareFreezeSeek = [&](int target) {
+            bool inPlace;
+            {
+                std::lock_guard lock(mMutex);
+                inPlace = preservesPreview(clientSeekPlan(*mDispatch, target, mSnapshotPrimed, false));
+            }
+            auto const gate = mDriver.prepareMutationForSeek(target, inPlace);
+            if (gate == MutationGateStatus::Failed) failReplaySession("Driver failed to prepare freeze-track seek");
+            if (gate != MutationGateStatus::Ready) return false;
+            mDriver.onSeekRequested(target, false, false);
+            return true;
+        };
+
         {
             int  desiredWorldTick = 0;
             int  currentTick      = 0;
@@ -818,6 +844,7 @@ void Replayer::tickClientTickOwned() {
             }
             if (currentTick != desiredWorldTick && !mDriver.chunkInjectionHoldsReplay()
                 && !mDriver.worldState().dimensionTransitionPending && !hasDef) {
+                if (!prepareFreezeSeek(desiredWorldTick)) return;
                 {
                     std::lock_guard lock(mMutex);
                     mActivePauseOnLanding = mClock.isPaused();
@@ -984,6 +1011,7 @@ void Replayer::tickClientTickOwned() {
                 if (mDriver.chunkInjectionHoldsReplay()) {
                     break;
                 }
+                if (!prepareFreezeSeek(nextWorldTick)) return;
                 {
                     std::lock_guard lock(mMutex);
                     mPreviewPlayheadTick  = nextPlayhead;

@@ -21,7 +21,9 @@
     "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
     "src/playback/core/i18n/I18n.cpp",
+    "src/playback/core/model/ReplayWorldSpec.cpp",
     "src/playback/core/protocol/BedrockWireCodec.cpp",
+    "src/playback/core/protocol/LocalPlayerRemap.cpp",
     "src/playback/core/protocol/PacketCodec.cpp",
     "src/playback/core/protocol/PacketLifecycle.cpp",
     "src/playback/core/protocol/PlayerNametagCodec.cpp",
@@ -30,8 +32,6 @@
     "src/playback/core/recording/ConfigurationPacketStore.cpp",
     "src/playback/core/recording/DeferredSensitivePacketQueue.cpp",
     "src/playback/core/recording/EntityDeltaTracker.cpp",
-    "src/playback/core/recording/EntityMovementTracker.cpp",
-    "src/playback/core/recording/LocalPlayerRemap.cpp",
     "src/playback/core/recording/LocalViewTracker.cpp",
     "src/playback/core/recording/MemorySoundRecorder.cpp",
     "src/playback/core/recording/ModDataRecorder.cpp",
@@ -68,12 +68,9 @@
     "src/playback/core/replay/ReplayPlaybackClock.cpp",
     "src/playback/core/replay/ReplayScreenPreviewState.cpp",
     "src/playback/core/replay/ReplaySeekDeferralState.cpp",
-    "src/playback/core/replay/ReplayStartGameEnvironment.cpp",
-    "src/playback/core/replay/ReplayWorldSpec.cpp",
     "src/playback/core/replay/Replayer.cpp",
     "src/playback/core/replay/ReplayerClientTick.cpp",
     "src/playback/core/replay/SeekFreezeController.cpp",
-    "src/playback/core/replay/TerrainChunkInjectionPlan.cpp",
     "src/playback/core/replay/WorldDriver.cpp",
     "src/playback/core/replay/WorldDriverEnvironment.cpp",
     "src/playback/core/replay/WorldDriverPresentation.cpp",
@@ -87,7 +84,6 @@
     "src/playback/core/ui/PointerOwnership.cpp",
     "src/playback/core/ui/RecordingHudModel.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
-    "src/playback/core/ui/TouchDisambiguator.cpp",
     "src/playback/core/ui/UiFontPlan.cpp",
     "src/playback/editor/graphics/ReplayUILayout.cpp",
     "src/playback/editor/input/EditorInputState.cpp",
@@ -136,6 +132,8 @@
     "src/playback/media/ImageCodec.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/screen/RecordIndicatorState.cpp",
+    "src/playback/state/ControlHost.cpp",
+    "src/playback/state/ControlHttpCore.cpp",
     "src/playback/state/EditorContext.cpp",
     "src/playback/state/RecordingViewModel.cpp",
     "src/playback/state/ReplayBrowserViewModel.cpp",
@@ -167,10 +165,12 @@
   ],
   "core_platform": {
     "windows": [
+      "src/playback/platform/windows/ControlTransportWin.cpp",
       "src/playback/platform/windows/io/FilePublicationWindows.cpp",
       "src/playback/platform/windows/utils/TimeUtilsWindows.cpp"
     ],
     "android": [
+      "src/playback/platform/android/ControlTransportAndroid.cpp",
       "src/playback/platform/android/io/FilePublicationAndroid.cpp",
       "src/playback/platform/android/utils/TimeUtilsAndroid.cpp"
     ]
@@ -262,6 +262,7 @@
       "src/playback/platform/windows/drivers/WorldTerrainDriver.cpp",
       "src/playback/platform/windows/game/compat/McSdkCompat.cpp",
       "src/playback/platform/windows/game/sym/GameSymbols.cpp",
+      "src/playback/platform/windows/hooks/BlockOverrideHooks.cpp",
       "src/playback/platform/windows/hooks/CameraRenderHooks.cpp",
       "src/playback/platform/windows/hooks/EditorInput.cpp",
       "src/playback/platform/windows/hooks/ExportEcoMode.cpp",
@@ -328,6 +329,7 @@
       "src/playback/platform/android/mc/ClientGameAdapter.cpp",
       "src/playback/platform/android/mc/ClientRenderClock.cpp",
       "src/playback/platform/android/mc/ClientSessionHooks.cpp",
+      "src/playback/platform/android/mc/CustomBlocks.cpp",
       "src/playback/platform/android/mc/Entities.cpp",
       "src/playback/platform/android/mc/Env.cpp",
       "src/playback/platform/android/mc/Packets.cpp",
@@ -352,6 +354,7 @@
       "src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp",
       "src/playback/platform/android/renderer/AndroidHudOverlay.cpp",
       "src/playback/platform/android/runtime/AndroidActivityLifecycleHook.cpp",
+      "src/playback/platform/android/runtime/AndroidBlockOverrideHooks.cpp",
       "src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp",
       "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     ]
@@ -390,6 +393,7 @@
       "tests/unit/audio/preview_audio_test.cpp",
       "tests/unit/audio/wav_decode_test.cpp",
       "tests/unit/core/action_registry_test.cpp",
+      "tests/unit/core/actor_pose_write_plan_test.cpp",
       "tests/unit/core/adaptive_ui_core_test.cpp",
       "tests/unit/core/audio_and_visuals_state_test.cpp",
       "tests/unit/core/byte_buffer_test.cpp",
@@ -397,6 +401,7 @@
       "tests/unit/core/camera_projection_queue_test.cpp",
       "tests/unit/core/compat_api_test.cpp",
       "tests/unit/core/configuration_packet_store_test.cpp",
+      "tests/unit/core/control_host_test.cpp",
       "tests/unit/core/entity_pose_interpolation_test.cpp",
       "tests/unit/core/event_bus_test.cpp",
       "tests/unit/core/export_audio_ledger_test.cpp",
@@ -406,6 +411,7 @@
       "tests/unit/core/game_runtime_replay_support_test.cpp",
       "tests/unit/core/hud_and_overlay_policy_test.cpp",
       "tests/unit/core/input_routing_test.cpp",
+      "tests/unit/core/interruption_and_ecomode_test.cpp",
       "tests/unit/core/local_player_remap_test.cpp",
       "tests/unit/core/offline_tick_gate_test.cpp",
       "tests/unit/core/player_nametag_codec_test.cpp",
@@ -427,9 +433,7 @@
       "tests/unit/core/replay_playback_clock_test.cpp",
       "tests/unit/core/replay_seek_deferral_state_test.cpp",
       "tests/unit/core/replay_snapshot_pose_test.cpp",
-      "tests/unit/core/replay_start_game_environment_test.cpp",
       "tests/unit/core/seek_freeze_controller_test.cpp",
-      "tests/unit/core/terrain_chunk_injection_plan_test.cpp",
       "tests/unit/core/touch_and_input_core_test.cpp",
       "tests/unit/core/ui_font_plan_test.cpp",
       "tests/unit/core/world_driver_test.cpp",
@@ -471,7 +475,8 @@
     ],
     "contract": [
       "tests/contract/capabilities_contract_test.cpp",
-      "tests/contract/events_and_hotpath_contract_test.cpp"
+      "tests/contract/events_and_hotpath_contract_test.cpp",
+      "tests/contract/observer_presentation_contract_test.cpp"
     ],
     "integration": [
       "tests/integration/archive_roundtrip_test.cpp",

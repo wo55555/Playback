@@ -1,5 +1,9 @@
 #include "playback/platform/android/drivers/WorldInternal.h"
 
+#include "playback/core/utils/Utf8Truncate.h"
+
+#include <chrono>
+
 namespace playback::platform::android::detail {
 
 [[nodiscard]] bool hasPersistentNbtHooks(AndroidGameAnchors const& a) noexcept {
@@ -32,13 +36,82 @@ namespace playback::platform::android::detail {
     return isSanePtr(llc) ? llc : nullptr;
 }
 
+struct ServerBusyReason {
+    bool    hasLocalServer{};
+    bool    reportsInServer{};
+    bool    igssCanStartKnown{};
+    bool    igssCanStartLocalServer{true};
+    bool    hasIgssByte4c8{};
+    uint8_t igssByte4c8{};
+    bool    hasIgssInt4cc{};
+    int32_t igssInt4cc{};
+
+    [[nodiscard]] bool busy() const noexcept {
+        return hasLocalServer || reportsInServer || (igssCanStartKnown && !igssCanStartLocalServer);
+    }
+};
+
+[[nodiscard]] ServerBusyReason
+inspectServerBusyReason(void* mg, AndroidGameAnchors const& a, bool probeDiagnostics) noexcept {
+    ServerBusyReason reason{};
+    if (!isSanePtr(mg)) return reason;
+    reason.hasLocalServer = hasLocalServerInstance(mg, a);
+    if (!probeDiagnostics && reason.hasLocalServer) return reason;
+    reason.reportsInServer = reportsInServer(mg, a);
+    if (!probeDiagnostics && reason.reportsInServer) return reason;
+    if (a.mgGameServerStartupOff >= 0) {
+        uintptr_t const igssAddr = mc::stripTag(reinterpret_cast<uintptr_t>(mg)) + a.mgGameServerStartupOff;
+        if (isSaneAddr(igssAddr)) {
+            if (isCodePtrInImage(a.igssCanStartLocalServerVa, a)) {
+                reason.igssCanStartKnown       = true;
+                reason.igssCanStartLocalServer = reinterpret_cast<MgBoolFn>(mc::stripTag(a.igssCanStartLocalServerVa))(
+                    reinterpret_cast<void*>(igssAddr)
+                );
+            }
+            if (probeDiagnostics) {
+                // Diagnostic-only fault-safe probes of IGSS teardown fields (never used for gating).
+                reason.hasIgssByte4c8 =
+                    readProcessMemory(igssAddr + 0x4c8u, sizeof(reason.igssByte4c8), &reason.igssByte4c8);
+                reason.hasIgssInt4cc =
+                    readProcessMemory(igssAddr + 0x4ccu, sizeof(reason.igssInt4cc), &reason.igssInt4cc);
+            }
+        }
+    }
+    return reason;
+}
+
+[[nodiscard]] std::string formatServerBusyReason(AndroidGameRuntime const& rt, void* ci) {
+    if (!rt.isOnGameThread()) {
+        return std::string("offGameThread=true,inServer=") + (rt.isInServer() ? "true" : "false");
+    }
+    if (!isSanePtr(ci)) {
+        return std::string("clientInstance=invalid,inServer=") + (rt.isInServer() ? "true" : "false");
+    }
+    AndroidGameAnchors const& a  = rt.anchors();
+    void* const               mg = getMinecraftGamePtr(ci, a);
+    if (!isSanePtr(mg)) {
+        return std::string("minecraftGame=invalid,inServer=") + (rt.isInServer() ? "true" : "false");
+    }
+    auto const  r = inspectServerBusyReason(mg, a, /*probeDiagnostics=*/true);
+    std::string out;
+    out += "hasLocalServer=";
+    out += r.hasLocalServer ? "true" : "false";
+    out += ",reportsInServer=";
+    out += r.reportsInServer ? "true" : "false";
+    out += ",igssCanStartLocalServer=";
+    out += r.igssCanStartKnown ? (r.igssCanStartLocalServer ? "true" : "false") : "unknown";
+    if (r.hasIgssByte4c8) {
+        out += ",igssByte4c8=" + std::to_string(r.igssByte4c8);
+    }
+    if (r.hasIgssInt4cc) {
+        out += ",igssInt4cc=" + std::to_string(r.igssInt4cc);
+    }
+    return out;
+}
+
 [[nodiscard]] bool isAnyServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
     if (!isSanePtr(mg)) return false;
-    if (hasLocalServerInstance(mg, a) || reportsInServer(mg, a)) return true;
-    // Launch and deletion must also wait for integrated server startup/teardown.
-    if (a.mgGameServerStartupOff < 0 || !isCodePtrInImage(a.igssCanStartLocalServerVa, a)) return false;
-    void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
-    return !reinterpret_cast<MgBoolFn>(mc::stripTag(a.igssCanStartLocalServerVa))(igss);
+    return inspectServerBusyReason(mg, a, /*probeDiagnostics=*/false).busy();
 }
 
 [[nodiscard]] uintptr_t
@@ -163,6 +236,20 @@ bool AndroidGameRuntime::canLaunchReplayWorld() const noexcept {
         && mHasWorldLaunchHooks.load(std::memory_order_acquire)
         && isSanePtr(mClientInstance.load(std::memory_order_acquire))
         && isSanePtr(mScreenModel.load(std::memory_order_acquire));
+}
+
+bool AndroidGameRuntime::isAnyServerActive() const noexcept {
+    if (isOnGameThread()) {
+        void* const ci = mClientInstance.load(std::memory_order_acquire);
+        if (isSanePtr(ci)) {
+            AndroidGameAnchors const& a  = mDetourAnchors;
+            void* const               mg = getMinecraftGamePtr(ci, a);
+            if (isSanePtr(mg)) {
+                return detail::isAnyServerActive(mg, a);
+            }
+        }
+    }
+    return mInServer.load(std::memory_order_acquire);
 }
 
 bool AndroidGameRuntime::isLeaveGameDone() const noexcept { return mIsLeaveGameDone.load(std::memory_order_acquire); }
@@ -317,7 +404,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         void* mg          = getMinecraftGamePtr(ci, a);
         bool  inServerNow = mInServer.load(std::memory_order_acquire);
         if (isSanePtr(mg)) {
-            inServerNow = isAnyServerActive(mg, a);
+            inServerNow = detail::isAnyServerActive(mg, a);
         }
         if (inGameNow || inServerNow) {
             finish(false, "Cannot launch while in world/server");
@@ -331,22 +418,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             return;
         }
 
-        std::string sanitizedName;
-        sanitizedName.reserve(22);
-        for (unsigned char ch : spec.levelName) {
-            if (ch >= 0x20u && ch <= 0x7Eu) {
-                sanitizedName.push_back(static_cast<char>(ch));
-                if (sanitizedName.size() >= 22u) {
-                    break;
-                }
-            }
-        }
-        while (!sanitizedName.empty() && sanitizedName.back() == ' ') {
-            sanitizedName.pop_back();
-        }
-        if (sanitizedName.empty()) {
-            sanitizedName = "Playback Replay";
-        }
+        std::string const sanitizedName = core::utils::sanitizeWorldDisplayName(spec.levelName, 22);
 
         McLibcxxString levelNameStr{};
         {
@@ -476,71 +548,258 @@ void AndroidGameRuntime::deleteWorldAsync(
         return !ec;
     };
 
-    enqueueGameTask([this,
-                     levelId    = std::move(levelId),
-                     worldsRoot = std::move(worldsRoot),
-                     completion = std::move(completion),
-                     validateWorldDeletePath,
-                     removeDirSafe](void* ci) {
-        AndroidGameAnchors const& a                  = mDetourAnchors;
-        bool                      nativeDeleteCalled = false;
-        std::filesystem::path     targetPath;
-        if (!isSanePtr(ci)) return;
-        {
-            void* mg = getMinecraftGamePtr(ci, a);
-            if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
-                {
-                    game::system::log(
-                        game::activeContext(),
-                        game::LogLevel::Warn,
-                        "AndroidGameRuntime: skipped deleting replay world while server active id=" + levelId
-                    );
-                }
-                completion->settle(false);
-                return;
-            }
-            if (!validateWorldDeletePath(levelId, worldsRoot, targetPath)) {
-                game::system::log(
-                    game::activeContext(),
-                    game::LogLevel::Warn,
-                    "AndroidGameRuntime: rejected unsafe replay world delete target id=" + levelId
+    constexpr auto kCacheEvictRetryInterval = std::chrono::milliseconds(250);
+    constexpr auto kCacheEvictLogInterval   = std::chrono::milliseconds(1000);
+    constexpr auto kMaxDeleteRetryDuration  = std::chrono::seconds(15);
+
+    struct DeleteOp {
+        std::string                                        levelId;
+        std::filesystem::path                              worldsRoot;
+        std::shared_ptr<DeleteCompletion>                  completion;
+        std::chrono::steady_clock::time_point              startedAt{};
+        std::chrono::steady_clock::time_point              nextCheckAt{};
+        std::chrono::steady_clock::time_point              lastRefreshLogAt{};
+        std::chrono::steady_clock::time_point              lastPreCallLogAt{};
+        int                                                attempts{0};
+        bool                                               loggedRefresh{false};
+        bool                                               loggedMissingHasFn{false};
+    };
+
+    auto const startNow = std::chrono::steady_clock::now();
+    auto       op       = std::make_shared<DeleteOp>();
+    op->levelId         = std::move(levelId);
+    op->worldsRoot      = std::move(worldsRoot);
+    op->completion      = std::move(completion);
+    op->startedAt       = startNow;
+    op->nextCheckAt     = startNow;
+
+    auto stepFn = std::make_shared<std::function<void(std::shared_ptr<DeleteOp>, void*)>>();
+    *stepFn     = [this,
+               stepWeak = std::weak_ptr<std::function<void(std::shared_ptr<DeleteOp>, void*)>>(stepFn),
+               validateWorldDeletePath,
+               removeDirSafe,
+               kCacheEvictRetryInterval,
+               kCacheEvictLogInterval,
+               kMaxDeleteRetryDuration](std::shared_ptr<DeleteOp> state, void* ci) {
+        auto requeue = [&] {
+            if (auto selfStep = stepWeak.lock()) {
+                enqueueGameTask(
+                    [state, selfStep](void* nextCi) { (*selfStep)(state, nextCi); },
+                    /*notifyOnDiscard=*/true
                 );
-                completion->settle(false);
-                return;
+            } else {
+                state->completion->settle(false);
             }
-            void* llc = getLevelListCachePtr(mg, a);
-            if (isSanePtr(llc) && a.llcDeleteLevelSlot >= 0) {
-                uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
-                if (isSaneAddr(llcVt)) {
-                    uintptr_t const delFn = readField<uintptr_t>(
-                        reinterpret_cast<void const*>(mc::stripTag(llcVt)),
-                        a.llcDeleteLevelSlot * 8
-                    );
-                    if (isCodePtrInImage(delFn, a)) {
-                        using LlcDeleteFn = void (*)(void*, std::string const*);
-                        reinterpret_cast<LlcDeleteFn>(mc::stripTag(delFn))(llc, &levelId);
-                        nativeDeleteCalled = true;
-                    }
-                }
-            }
+        };
+
+        if (mStopping.load(std::memory_order_acquire)) {
+            state->completion->settle(false);
+            return;
         }
-        bool ok = false;
-        if (nativeDeleteCalled) {
-            std::error_code ec;
-            bool const      stillExists = std::filesystem::exists(targetPath, ec);
-            ok                          = !ec && (!stillExists || removeDirSafe(levelId, worldsRoot));
+        auto const now = std::chrono::steady_clock::now();
+        if (state->attempts > 0 && now < state->nextCheckAt) {
+            requeue();
+            return;
+        }
+
+        AndroidGameAnchors const& a = mDetourAnchors;
+        if (!isSanePtr(ci)) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: delete replay world skipped because ClientInstance is invalid id="
+                    + state->levelId
+            );
+            state->completion->settle(false);
+            return;
+        }
+
+        void* mg = getMinecraftGamePtr(ci, a);
+        if (isSanePtr(mg) && detail::isAnyServerActive(mg, a)) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: skipped deleting replay world while server active id=" + state->levelId
+            );
+            state->completion->settle(false);
+            return;
+        }
+
+        std::filesystem::path targetPath;
+        if (!validateWorldDeletePath(state->levelId, state->worldsRoot, targetPath)) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: rejected unsafe replay world delete target id=" + state->levelId
+            );
+            state->completion->settle(false);
+            return;
+        }
+
+        auto resolveLlcSlot = [&](void* llcPtr, int slot) -> uintptr_t {
+            if (!isSanePtr(llcPtr) || slot < 0 || (a.llcSlotCount > 0 && slot >= a.llcSlotCount)) return 0;
+            uintptr_t const llcVt = readField<uintptr_t>(llcPtr, 0);
+            if (!isSaneAddr(llcVt)) return 0;
+            uintptr_t const fn = readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(llcVt)), slot * 8);
+            return isCodePtrInImage(fn, a) ? mc::stripTag(fn) : 0;
+        };
+        using LlcHasLevelFn = bool (*)(void*, McLibcxxString const*);
+        using LlcDeleteFn   = void (*)(void*, McLibcxxString const*);
+        using LlcRefreshFn  = void (*)(void*, McLibcxxString const*);
+
+        void*      llc   = getLevelListCachePtr(mg, a);
+        auto const hasFn = reinterpret_cast<LlcHasLevelFn>(resolveLlcSlot(llc, a.llcHasLevelWithIdSlot));
+        auto const delFn = reinterpret_cast<LlcDeleteFn>(resolveLlcSlot(llc, a.llcDeleteLevelSlot));
+        auto const refFn = reinterpret_cast<LlcRefreshFn>(resolveLlcSlot(llc, a.llcRefreshLevelSlot));
+
+        // Match the read-only libc++ string ABI layout used by applyWorldResourcePacksOnGameThread.
+        // Note: replay world IDs are 61 bytes (__playback_replay_world__ + UUID), always long-mode (> 22B).
+        McLibcxxString levelIdArg{};
+        std::string    ownedLevelId;
+        if (state->levelId.size() <= 22u) {
+            auto* bytes = reinterpret_cast<uint8_t*>(&levelIdArg);
+            bytes[0]    = static_cast<uint8_t>(state->levelId.size() << 1u);
+            std::memcpy(bytes + 1, state->levelId.data(), state->levelId.size());
+            bytes[1u + state->levelId.size()] = '\0';
         } else {
-            ok = removeDirSafe(levelId, worldsRoot);
+            ownedLevelId.assign(state->levelId);
+            levelIdArg.words[0] = static_cast<uint64_t>((ownedLevelId.size() + 1u) | 1ULL);
+            levelIdArg.words[1] = static_cast<uint64_t>(ownedLevelId.size());
+            levelIdArg.words[2] = reinterpret_cast<uint64_t>(ownedLevelId.c_str());
         }
-        {
+
+        std::error_code existsEc;
+        bool const      existsBefore = std::filesystem::exists(targetPath, existsEc);
+        bool const      shouldLogPre =
+            state->attempts == 0 || (now - state->lastPreCallLogAt >= kCacheEvictLogInterval);
+        if (shouldLogPre) {
+            state->lastPreCallLogAt = now;
             game::system::log(
                 game::activeContext(),
                 game::LogLevel::Info,
-                "AndroidGameRuntime: deleted replay world id=" + levelId + (ok ? " ok=true" : " ok=false")
+                "AndroidGameRuntime: deleteWorldAsync pre-check id=" + state->levelId
+                    + " attempt=" + std::to_string(state->attempts + 1)
+                    + " existsBefore=" + (existsBefore ? "true" : "false")
+                    + " hasFn=" + (hasFn ? "true" : "false")
+                    + " delFn=" + (delFn ? "true" : "false")
+                    + " refFn=" + (refFn ? "true" : "false")
+                    + " len=" + std::to_string(state->levelId.size())
             );
         }
-        completion->settle(ok);
-    });
+        if (!hasFn && (!state->loggedMissingHasFn || shouldLogPre)) {
+            state->loggedMissingHasFn = true;
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: LevelListCache::hasLevelWithId unavailable; cannot verify cache eviction id="
+                    + state->levelId + " attempt=" + std::to_string(state->attempts + 1)
+            );
+        }
+        bool const cachedBefore = hasFn ? hasFn(llc, &levelIdArg) : false;
+
+        bool const willCallDelete = delFn
+            && ((!hasFn && state->attempts == 0) || (hasFn && cachedBefore && (state->attempts == 0 || existsBefore)));
+        bool nativeDeleteCalled = false;
+        if (willCallDelete) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Info,
+                "AndroidGameRuntime: calling LevelListCache::deleteLevel id=" + state->levelId
+                    + " attempt=" + std::to_string(state->attempts + 1)
+                    + " existsBefore=" + (existsBefore ? "true" : "false")
+                    + " cachedBefore=" + (cachedBefore ? "true" : "false")
+            );
+            delFn(llc, &levelIdArg);
+            nativeDeleteCalled = true;
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Info,
+                "AndroidGameRuntime: LevelListCache::deleteLevel returned id=" + state->levelId
+                    + " attempt=" + std::to_string(state->attempts + 1)
+            );
+        }
+
+        bool            removedDirectly = false;
+        std::error_code postEc;
+        bool const      stillExists = std::filesystem::exists(targetPath, postEc);
+        bool            diskClear   = !postEc && !stillExists;
+        if (!diskClear) {
+            if (removeDirSafe(state->levelId, state->worldsRoot)) {
+                std::error_code recheckEc;
+                diskClear       = !std::filesystem::exists(targetPath, recheckEc) && !recheckEc;
+                removedDirectly = true;
+            }
+        }
+
+        bool       stillCached = hasFn ? hasFn(llc, &levelIdArg) : false;
+        bool const shouldLogRefresh =
+            !state->loggedRefresh || (now - state->lastRefreshLogAt >= kCacheEvictLogInterval);
+        if (refFn && ((stillCached && (diskClear || removedDirectly)) || (removedDirectly && !hasFn))) {
+            if (shouldLogRefresh) {
+                state->loggedRefresh    = true;
+                state->lastRefreshLogAt = now;
+                game::system::log(
+                    game::activeContext(),
+                    game::LogLevel::Info,
+                    "AndroidGameRuntime: refreshing LevelListCache for deleted replay world id=" + state->levelId
+                        + " attempt=" + std::to_string(state->attempts + 1)
+                        + " diskClear=" + (diskClear ? "true" : "false")
+                        + " stillCachedBefore=" + (stillCached ? "true" : "false")
+                );
+            }
+            refFn(llc, &levelIdArg);
+            if (hasFn) stillCached = hasFn(llc, &levelIdArg);
+            if (shouldLogRefresh) {
+                game::system::log(
+                    game::activeContext(),
+                    game::LogLevel::Info,
+                    "AndroidGameRuntime: LevelListCache::refreshLevel returned id=" + state->levelId
+                        + " attempt=" + std::to_string(state->attempts + 1)
+                        + " stillCachedAfter=" + (stillCached ? "true" : "false")
+                );
+            }
+        } else if (stillCached && shouldLogRefresh) {
+            state->loggedRefresh    = true;
+            state->lastRefreshLogAt = now;
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: replay world still cached in LevelListCache without refresh slot id="
+                    + state->levelId
+            );
+        }
+
+        if (diskClear && !stillCached) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Info,
+                "AndroidGameRuntime: deleted replay world id=" + state->levelId
+                    + " ok=true attempts=" + std::to_string(state->attempts + 1)
+                    + " nativeDelete=" + (nativeDeleteCalled ? "true" : "false")
+                    + " removedDirectly=" + (removedDirectly ? "true" : "false")
+            );
+            state->completion->settle(true);
+            return;
+        }
+
+        if (now - state->startedAt >= kMaxDeleteRetryDuration) {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Warn,
+                "AndroidGameRuntime: timed out deleting replay world id=" + state->levelId
+                    + " diskClear=" + (diskClear ? "true" : "false")
+                    + " stillCached=" + (stillCached ? "true" : "false")
+            );
+            state->completion->settle(false);
+            return;
+        }
+
+        ++state->attempts;
+        state->nextCheckAt = now + kCacheEvictRetryInterval;
+        requeue();
+    };
+
+    enqueueGameTask([op, stepFn](void* ci) { (*stepFn)(op, ci); }, /*notifyOnDiscard=*/true);
 }
 
 void AndroidGameRuntime::captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors) {
@@ -603,6 +862,16 @@ bool AndroidGameRuntime::hasPersistentItemHooks() const noexcept {
 
 bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) {
     if (!isOnGameThread() || !hasPersistentItemHooks()) return false;
+    using Mode = core::format::PersistentItemDecodeMode;
+    auto const mode = core::format::planPersistentItemDecode(entry.wasNonEmpty, !entry.itemNbt.empty());
+    constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
+    std::string_view nbt;
+    switch (mode) {
+    case Mode::ClearEmpty: nbt = emptyCompound; break;
+    case Mode::DecodeNonEmpty: nbt = entry.itemNbt; break;
+    case Mode::InvalidMissingNbt: return false;
+    }
+
     auto const& a  = mDetourAnchors;
     void* const ci = mClientInstance.load();
     if (!isSanePtr(ci)) return false;
@@ -629,8 +898,8 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
     if (!isSanePtr(actor)) return false;
 
     try {
-        constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
-        auto const tag = readPersistentTag(a, entry.wasNonEmpty ? std::string_view{entry.itemNbt} : emptyCompound);
+        ScopedCapturedItemRegistry registry(*this);
+        auto const tag = readPersistentTag(a, nbt);
         if (!tag) return false;
 
         using FromTag = McItemStackSret (*)(void const*);
@@ -640,7 +909,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
             item.bytes,
             reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa))
         };
-        if (entry.wasNonEmpty) {
+        if (mode == Mode::DecodeNonEmpty) {
             void const* itemPtr = nullptr;
             std::memcpy(&itemPtr, item.bytes + 0x08, sizeof(itemPtr));
             if (item.bytes[0x23] == 0 || (!itemPtr && item.bytes[0x22] == 0)) return false;
@@ -725,6 +994,10 @@ bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
     return mDimensionTransitionScreen.load(std::memory_order_acquire);
 }
 
+bool AndroidGameRuntime::isWaitingForDimensionAck() const noexcept {
+    return mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
+}
+
 auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
     -> decltype(std::declval<AndroidGameRuntime const&>().readDimensionTransitionSnapshot()) {
     std::lock_guard                             lock(mDimensionMutex);
@@ -732,7 +1005,7 @@ auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
     snapshot.localDimensionId     = readLocalDimensionId();
     snapshot.playerAvailable      = mLocalPlayerAvailable;
     snapshot.clientAvailable      = mClientAvailable;
-    snapshot.waitingForAck        = mLocalDimensionWaitingForAck;
+    snapshot.waitingForAck        = mLocalDimensionWaitingForAck.load(std::memory_order_acquire);
     snapshot.loadingScreenVisible = isDimensionTransitionScreenVisible();
     snapshot.readyToRender        = isInWorld() && snapshot.clientAvailable && !snapshot.loadingScreenVisible;
     return snapshot;
@@ -748,6 +1021,10 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
             mWorldSessionId.store(0, std::memory_order_release);
             mObservedLevelId.clear();
             mObservedWorldName.clear();
+            mLocalGameType.store(-1, std::memory_order_release);
+            setLevelDefaultGameType(-1);
+            mPauseScreenSeen.store(false, std::memory_order_release);
+            mPauseControlsBound.store(false, std::memory_order_release);
         }
         mClientLevel.store(nullptr, std::memory_order_release);
         game::publishLevel(mClientLevel.load(), mClientNetworkHandler.load(), worldSessionId());
@@ -757,7 +1034,7 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
         mDimensionTransitionScreen.store(false, std::memory_order_release);
         mClientAvailable             = false;
         mLocalPlayerAvailable        = false;
-        mLocalDimensionWaitingForAck = false;
+        mLocalDimensionWaitingForAck.store(false, std::memory_order_release);
         mLocalIdentityWorldSessionId = 0;
         mLocalPlayerUniqueId.reset();
         mLocalPlayerRuntimeId = 0;
@@ -1040,7 +1317,7 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
     if (mStopping.load(std::memory_order_acquire)) return;
     mClientAvailable             = clientAvailable;
     mLocalPlayerAvailable        = isSanePtr(lp);
-    mLocalDimensionWaitingForAck = waiting != 0;
+    mLocalDimensionWaitingForAck.store(waiting != 0, std::memory_order_release);
     mLocalIdentityWorldSessionId = mWorldSessionId.load(std::memory_order_acquire);
     mLocalPlayerUniqueId         = uniqueId;
     mLocalPlayerRuntimeId        = runtimeId;

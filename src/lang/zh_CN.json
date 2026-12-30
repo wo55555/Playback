@@ -669,6 +669,13 @@
                 "viewport": "最大化 / 还原视口",
                 "uiScale": "缩小 / 放大界面",
                 "uiScaleReset": "重置界面缩放",
+                "freeCamera": "自由视角",
+                "cameraRoll": "向左 / 向右横滚（长按）",
+                "cameraRollFine": "慢速微调横滚",
+                "cameraRollReset": "重置横滚为 0°",
+                "cameraRollDrag": "水平拖动横滚镜头",
+                "cameraRotateNumpad": "偏航 / 俯仰旋转 15°（Alt：5°）",
+                "cameraRotateFallback": "偏航 / 俯仰旋转 15°（便携键盘）",
                 "close": "关闭"
             },
             "timeline": {
@@ -1243,6 +1250,7 @@
                 "properties": "属性",
                 "export": "导出",
                 "settings": "设置",
+                "scene": "场景",
                 "showTimeline": "显示时间轴",
                 "hideTimeline": "隐藏时间轴",
                 "addKeyframe": "添加关键帧",
@@ -1385,6 +1393,7 @@
         "hud": {
             "recordStartFailed": "无法开始录制",
             "openingReplay": "正在打开回放世界…",
+            "closingReplay": "正在关闭回放世界…",
             "replays": "回放",
             "editor": "编辑器",
             "rec": "录制"

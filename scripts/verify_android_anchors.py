@@ -15,6 +15,124 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINS = ROOT / "bins"
 # These fields are emitted at the top level of the verifier report.
 LAYOUTS = {"hasAllPacketLayouts", "hasRemapAllPacketLayouts"}
+# New anchor fields mapped to their AnchorReport JSON (section, key) location.
+NEW_ANCHOR_REPORT_FIELDS = {
+    "biomeGetTemperatureVa": ("rvas", "biomeGetTemperature"),
+    "blockSourceGetBiomeVa": ("rvas", "blockSourceGetBiome"),
+    "lrpCameraUnderLiquidOff": ("offsets", "lrpCameraUnderLiquidOff"),
+    "blockSourceGetDimensionIdSlot": ("slots", "blockSourceGetDimensionId"),
+    "blockSourceGetDimensionIdVa": ("rvas", "blockSourceGetDimensionId"),
+    "blockSourceDimensionOff": ("offsets", "blockSourceDimensionOff"),
+    "blockSourceGetLevelSlot": ("slots", "blockSourceGetLevel"),
+    "blockSourceGetLevelVa": ("rvas", "blockSourceGetLevel"),
+    "blockSourceLevelOff": ("offsets", "blockSourceLevelOff"),
+    "blockSourceGetBlockSlot": ("slots", "blockSourceGetBlock"),
+    "blockSourceGetBlockVa": ("rvas", "blockSourceGetBlock"),
+    "blockSourceGetExtraBlockSlot": ("slots", "blockSourceGetExtraBlock"),
+    "blockSourceGetExtraBlockVa": ("rvas", "blockSourceGetExtraBlock"),
+    "levelGetLevelIdSlot": ("slots", "levelGetLevelId"),
+    "levelGetLevelIdVa": ("rvas", "levelGetLevelId"),
+    "levelIdOff": ("offsets", "levelIdOff"),
+    "levelGetBiomeRegistrySlot": ("slots", "levelGetBiomeRegistry"),
+    "biomeRegistryLookupByIdVa": ("rvas", "biomeRegistryLookupById"),
+    "biomeRegistryVecOff": ("offsets", "biomeRegistryVecOff"),
+    "biomeRainOff": ("offsets", "biomeRainOff"),
+}
+CUSTOM_BLOCK_CORE_FIELDS = {
+    "blockPropertyStride": ("offsets", "blockPropertyStride"),
+    "blockPropertyTagOff": ("offsets", "blockPropertyTagOff"),
+    "levelInitBlockDefsSlot": ("slots", "levelInitBlockDefsSlot"),
+    "levelInitBlockDefsVa": ("rvas", "levelInitBlockDefs"),
+    "levelInitFromDefsSlot": ("slots", "levelInitFromDefsSlot"),
+    "levelInitFromDefsVa": ("rvas", "levelInitFromDefs"),
+    "bdgBlockDefsListHeadOff": ("offsets", "bdgBlockDefsListHeadOff"),
+    "blockDefNameOff": ("offsets", "blockDefNameOff"),
+    "bdgRegisterDataDrivenOneVa": ("rvas", "bdgRegisterDataDrivenOne"),
+    "bdgInitFromDefOneVa": ("rvas", "bdgInitFromDefOne"),
+    "btrSingletonVa": ("rvas", "btrSingleton"),
+    "btrForEachBlockTypeVa": ("rvas", "btrForEachBlockType"),
+    "btrLookupByNameVa": ("rvas", "btrLookupByName"),
+    "btrLookupReturnsSret": ("top", "btrLookupReturnsSret"),
+    "btrFinalizeStorageVa": ("rvas", "btrFinalizeStorage"),
+    "blockTypeCreatePermsVa": ("rvas", "blockTypeCreatePerms"),
+    "blockTypeNameOff": ("offsets", "blockTypeNameOff"),
+    "blockTypePermsOff": ("offsets", "blockTypePermsOff"),
+    "levelGetBlockPaletteSlot": ("slots", "levelGetBlockPaletteSlot"),
+    "levelGetBlockPaletteVa": ("rvas", "levelGetBlockPalette"),
+    "blockPaletteFromRuntimeIdOff": ("offsets", "blockPaletteFromRuntimeIdOff"),
+}
+CUSTOM_BLOCK_GEOM_FIELDS = {
+    "ciGetGeometryGroupSlot": ("slots", "ciGetGeometryGroupSlot"),
+    "ciGetResourcePackMgrSlot": ("slots", "ciGetResourcePackMgrSlot"),
+    "rpmLoadSlot": ("slots", "rpmLoadSlot"),
+    "ciGetGeometryGroupVa": ("rvas", "ciGetGeometryGroup"),
+    "ciGetResourcePackMgrVa": ("rvas", "ciGetResourcePackMgr"),
+    "rpmLoadVa": ("rvas", "rpmLoad"),
+    "geometryLoadModelPackSyncVa": ("rvas", "geometryLoadModelPackSync"),
+}
+CUSTOM_BLOCK_VISUAL_FIELDS = {
+    "rpmStackOff": ("offsets", "rpmStackOff"),
+    "packInstanceStride": ("offsets", "packInstanceStride"),
+    "packInstancePackOff": ("offsets", "packInstancePackOff"),
+    "packInstanceSubpackIdxOff": ("offsets", "packInstanceSubpackIdxOff"),
+    "packGetResourceVa": ("rvas", "packGetResource"),
+    "packGetResourceUsesStringView": ("top", "packGetResourceUsesStringView"),
+    "blockDefBaseComponentsOff": ("offsets", "blockDefBaseComponentsOff"),
+    "blockTypeComponentsOff": ("offsets", "blockTypeComponentsOff"),
+    "blockComponentsOff": ("offsets", "blockComponentsOff"),
+    "bcsAllowModifyingOff": ("offsets", "bcsAllowModifyingOff"),
+    "bcsAllowReplacementOff": ("offsets", "bcsAllowReplacementOff"),
+    "vtableBlockMatInstDesc": ("vtables", "BlockMatInstDesc"),
+    "blockMatInstCtorVa": ("rvas", "blockMatInstCtor"),
+    "blockMatInstInitUsesCtx": ("top", "blockMatInstInitUsesCtx"),
+    "blockTypeFinalizeVa": ("rvas", "blockTypeFinalize"),
+}
+CUSTOM_BLOCK_OPTIONAL_FIELDS = {
+    "blockPaletteInitFromDefsVa": ("rvas", "blockPaletteInitFromDefs"),
+    "blockPaletteCacheCompDataVa": ("rvas", "blockPaletteCacheCompData"),
+    "blockCacheCompDataVa": ("rvas", "blockCacheCompData"),
+}
+IDLE_GUARD_FIELDS = {
+    "oreUiRouterPushRouteVa": ("rvas", "oreUiRouterPushRoute"),
+    "openPauseMenuVa": ("rvas", "openPauseMenu"),
+    "appPlatformGetFocusStateSlot": ("slots", "appPlatformGetFocusStateSlot"),
+    "appPlatformGetFocusStateVa": ("rvas", "appPlatformGetFocusState"),
+    "appFocusStateFocusedVal": ("top_nonneg_int", "appFocusStateFocusedVal"),
+}
+ECO_MODE_FIELDS = {
+    "optionsSetEcoModeVa": ("rvas", "optionsSetEcoMode"),
+    "optionsGetEcoModeVa": ("rvas", "optionsGetEcoMode"),
+    "optionsSetEcoModeSlot": ("slots", "optionsSetEcoModeSlot"),
+    "optionsGetEcoModeSlot": ("slots", "optionsGetEcoModeSlot"),
+    "optionIdEcoMode": ("top_pos_int", "optionIdEcoMode"),
+}
+# Verified runtime offsets, packet layout fields, and fallback/hook RVAs required on all versions.
+# Note: AnchorReport emits mobEquipment*Off at top level of summary.anchors (no anchors.packets table).
+REQUIRED_RUNTIME_FIELDS = {
+    "startGamePayloadOff": ("offsets", "startGamePayloadOff"),
+    "startGameBlockPropertiesOff": ("offsets", "startGameBlockPropertiesOff"),
+    "mobEquipmentSelectedSlotOff": ("top_nonneg_int", "mobEquipmentSelectedSlotOff"),
+    "mobEquipmentContainerIdOff": ("top_nonneg_int", "mobEquipmentContainerIdOff"),
+    "actorSetPosImplVa": ("rvas", "actorSetPosImpl"),
+    "actorGetEffectVa": ("rvas", "actorGetEffect"),
+    "lrpGetFovVa": ("rvas", "lrpGetFov"),
+}
+# Runtime anchor fields required only from a verified binary version boundary onward.
+# gameTypeComponentReadVa is an outlined ActorGameTypeComponent helper (0xc4 B) in >= 1.26.40
+# and is inlined into playerGetGameType/actorIsSpectator in 1.26.10-1.26.33.
+VERSIONED_REQUIRED_RUNTIME_FIELDS = {
+    "gameTypeComponentReadVa": (("rvas", "gameTypeComponentRead"), (1, 26, 40)),
+}
+REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
+STRICT_RUNTIME_FIELDS = {
+    "actorSetNameTagVa": ("rvas", "actorSetNameTag"),
+    "sceneStackIsOnSceneStackSlot": ("slots", "sceneStackIsOnSceneStack"),
+    "sceneStackIsOnSceneStackVa": ("rvas", "sceneStackIsOnSceneStack"),
+    "lcnhPendingChunksSizeOff": ("top_nonneg_int", "lcnhPendingChunksSizeOff"),
+    "lcnhDeferredCallbacksSizeOff": ("top_nonneg_int", "lcnhDeferredCallbacksSizeOff"),
+    "levelChunkIsEmptyClientChunkOff": ("offsets", "levelChunkIsEmptyClientChunkOff"),
+}
+STRICT_RUNTIME_PREDICATES = {"hasPendingChunkLoadsAnchors", "hasSceneStackHooks"}
 
 
 def version_key(name):
@@ -94,11 +212,13 @@ def find_exe():
                     path = ROOT / path
                 if path.is_dir():
                     configured.extend(p for p in path.rglob(name) if p.is_file())
+    # A copied xmake.conf can still point at an older worktree's build.
+    if os.name == "nt":
+        configured.extend(p for p in Path(r"E:\build").glob(f"{ROOT.name}/**/{name}") if p.is_file())
     if configured:
         return max(configured, key=lambda p: p.stat().st_mtime_ns)
     candidates = [p for p in (ROOT / "build").rglob(name) if p.is_file()]
     if os.name == "nt":
-        candidates.extend(p for p in Path(r"E:\build").glob(f"{ROOT.name}/**/{name}") if p.is_file())
         candidates.extend(p for p in Path(r"E:\build").glob(f"pb-arch-unified*/**/{name}") if p.is_file())
     exe = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
     if exe is None:
@@ -106,8 +226,71 @@ def find_exe():
     return exe
 
 
-def evaluate(data, version, policy):
+def _valid_anchor_value(section, value):
+    if section == "top":
+        return type(value) is bool
+    if section == "top_nonneg_int":
+        return type(value) is int and value >= 0
+    if section == "top_pos_int":
+        return type(value) is int and value > 0
+    if section == "slots":
+        return type(value) is int and value >= 0
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
+        return False
+    return section not in ("rvas", "vtables") or int(value, 16) != 0
+
+
+def _missing_fields(data, missing, field_map, strict=False):
+    bad = missing & set(field_map)
+    anchors = data.get("anchors")
+    if not isinstance(anchors, dict):
+        anchors = {}
+    is_top = lambda s: s in ("top", "top_nonneg_int", "top_pos_int")
+    if strict or any(
+        (key in anchors if is_top(section) else isinstance(anchors.get(section), dict) and key in anchors[section])
+        for section, key in field_map.values()
+    ):
+        for field, (section, key) in field_map.items():
+            table = anchors if is_top(section) else anchors.get(section)
+            if not isinstance(table, dict) or not _valid_anchor_value(section, table.get(key)):
+                bad.add(field)
+            elif field == "levelChunkIsEmptyClientChunkOff" and not 0x1000 <= int(table[key], 16) <= 0x2000:
+                bad.add(field)
+    return sorted(bad)
+
+
+def missing_new_anchors(data, missing, strict=False, version=None):
+    required_map = {
+        **NEW_ANCHOR_REPORT_FIELDS,
+        **CUSTOM_BLOCK_CORE_FIELDS,
+        **CUSTOM_BLOCK_GEOM_FIELDS,
+        **CUSTOM_BLOCK_VISUAL_FIELDS,
+        **IDLE_GUARD_FIELDS,
+        **ECO_MODE_FIELDS,
+        **REQUIRED_RUNTIME_FIELDS,
+    }
+    if strict:
+        required_map.update(STRICT_RUNTIME_FIELDS)
+    if version is not None:
+        for field, (spec, min_version) in VERSIONED_REQUIRED_RUNTIME_FIELDS.items():
+            if version >= min_version:
+                required_map[field] = spec
+    return _missing_fields(data, missing, required_map, strict)
+
+
+def missing_optional_anchors(data, missing, version=None):
+    optional_map = dict(CUSTOM_BLOCK_OPTIONAL_FIELDS)
+    if version is not None:
+        for field, (spec, min_version) in VERSIONED_REQUIRED_RUNTIME_FIELDS.items():
+            if version < min_version:
+                optional_map[field] = spec
+    return _missing_fields(data, missing, optional_map, strict=True)
+
+
+def evaluate(data, version, policy, strict=False):
     required, boundaries, _ = policy
+    if strict:
+        required = required | STRICT_RUNTIME_PREDICATES
     failures = []
     if data.get("mcpeFound") is not True:
         failures.append("mcpeFound is not true")
@@ -118,35 +301,44 @@ def evaluate(data, version, policy):
     false = {key for key, value in preds.items() if not value} | {key for key in LAYOUTS if not data.get(key)}
     if false != names(data["falsePredicates"]):
         failures.append("falsePredicates disagrees with predicates")
-    allowed = {key for key, start in boundaries.items() if version < start} - required
-    needed = required | {key for key, start in boundaries.items() if version >= start}
+    allowed = {key for key, start in boundaries.items() if version < start} - required - REQUIRED_NEW_PREDICATES
+    needed = required | REQUIRED_NEW_PREDICATES | {key for key, start in boundaries.items() if version >= start}
     bad = (false - allowed) | {key for key in needed if (data if key in LAYOUTS else preds).get(key) is not True}
     if bad:
         failures.append("false or missing: " + ", ".join(sorted(bad)))
     if names(data["missingRemapAllGroups"]):
         failures.append("missing remap groups: " + ", ".join(data["missingRemapAllGroups"]))
     resolved, total = data["resolved"], data["total"]
-    names(data["missing"])
+    missing = names(data["missing"])
     if type(total) is not int or type(resolved) is not int or not 0 <= resolved <= total or total <= 0:
         raise ValueError("invalid anchor counts")
-    if len(data["missing"]) != total - resolved:
+    if len(missing) != total - resolved:
         failures.append("missing anchors disagree with counts")
-    return failures, sorted(bad)
+    bad_new = missing_new_anchors(data, missing, strict, version)
+    if bad_new:
+        failures.append("missing required anchors: " + ", ".join(bad_new))
+    opt_missing = missing_optional_anchors(data, missing, version) if strict or isinstance(data.get("anchors"), dict) else []
+    return failures, sorted(bad), bad_new, opt_missing
 
 
-def verify(exe, binary, policy):
+def verify(exe, binary, policy, strict=False):
     version = binary.parent.name
     row = {"version": version, "binary": str(binary), "failures": []}
     try:
-        result = subprocess.run([exe, binary, "--summary-only", "--report-only"], capture_output=True, timeout=180)
+        # --summary-only omits the anchor tables needed for strict validation.
+        command = [exe, binary, "--report-only"]
+        if not strict:
+            command.append("--summary-only")
+        result = subprocess.run(command, capture_output=True, timeout=180)
         if result.returncode:
             detail = result.stderr.decode(errors="replace").strip()
             row["failures"].append(f"verifier exited {result.returncode}: {detail}".rstrip(": "))
         data = load_json_strict(result.stdout.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
-        failures, bad = evaluate(data, version_key(version), policy)
-        row.update(summary=data, errors=len(data["errors"]), missing_required=len(bad), false_required_preds=bad)
+        failures, bad, bad_new, opt_missing = evaluate(data, version_key(version), policy, strict)
+        row.update(summary=data, errors=len(data["errors"]), missing_required=len(bad) + len(bad_new),
+                   false_required_preds=bad, optional_missing=opt_missing)
         row["failures"].extend(failures)
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
         row["failures"].append(f"invalid verifier result: {exc}")
@@ -186,7 +378,7 @@ def run(args, report):
     report["exe"] = str(exe)
     # Each process holds an entire library and its resolver indexes in memory.
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        report["results"] = list(pool.map(lambda p: verify(exe, p, policy), binaries))
+        report["results"] = list(pool.map(lambda p: verify(exe, p, policy, args.strict), binaries))
 
 
 def main():
@@ -208,13 +400,17 @@ def main():
         run(args, report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         report["failures"].append(str(exc))
-    print("Version    | Resolved/Total | Errors | False Predicates | Status")
+    print("Version    | Resolved/Total | Errors | ReqFail | AllFalsePreds | Status")
     for row in report["results"]:
         data = row.get("summary", {})
         counts = f"{data.get('resolved', '-')}/{data.get('total', '-')}"
+        req_fail = row.get("missing_required", "-")
         false = len(data["falsePredicates"]) if data else "-"
-        print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {false:16} | {row['status']}")
+        print(f"{row['version']:10} | {counts:14} | {row.get('errors', '-'):6} | {req_fail:7} | {false:13} | {row['status']}")
+        if row.get("optional_missing"):
+            print(f"  optional_missing ({row['version']}): {', '.join(row['optional_missing'])}")
         report["failures"].extend(f"{row['version']}: {msg}" for msg in row["failures"])
+    print("Note: Resolved/Total counts mutually-exclusive version-specific/inlined anchors; Status == PASS and ReqFail == 0 is the gate.")
     for failure in report["failures"]:
         print(f"FAIL: {failure}", file=sys.stderr)
     report["status"] = "FAIL" if report["failures"] else "PASS"

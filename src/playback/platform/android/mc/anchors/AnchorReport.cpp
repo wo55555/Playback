@@ -112,10 +112,10 @@ namespace {
     return std::string(buf);
 }
 
-[[nodiscard]] std::string formatSignedHex(int32_t val) {
+[[nodiscard]] std::string formatSignedHex(int64_t val) {
     if (val < 0) return "null";
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "\"0x%x\"", static_cast<unsigned int>(val));
+    std::snprintf(buf, sizeof(buf), "\"0x%llx\"", static_cast<unsigned long long>(val));
     return std::string(buf);
 }
 
@@ -239,6 +239,7 @@ namespace {
     X(ciGetCurrentSceneStackVa)                                                                                        \
     X(sceneStackSchedulePopVa)                                                                                         \
     X(sceneStackGetScheduledPopCountVa)                                                                                \
+    X(sceneStackIsOnSceneStackVa)                                                                                      \
     X(levelFetchEntityVa)                                                                                              \
     X(levelGetRuntimeEntityVa)                                                                                         \
     X(levelGetRuntimeEntityImplVa)                                                                                     \
@@ -264,6 +265,14 @@ namespace {
     X(dimGetBlockSourceVa)                                                                                             \
     X(blockSourceGetBlockEntityVa)                                                                                     \
     X(blockSourceClipVa)                                                                                               \
+    X(blockSourceGetDimensionIdVa)                                                                                     \
+    X(blockSourceGetLevelVa)                                                                                           \
+    X(blockSourceGetBlockVa)                                                                                           \
+    X(blockSourceGetExtraBlockVa)                                                                                      \
+    X(levelGetLevelIdVa)                                                                                               \
+    X(blockSourceGetBiomeVa)                                                                                           \
+    X(biomeGetTemperatureVa)                                                                                           \
+    X(biomeRegistryLookupByIdVa)                                                                                       \
     X(hitResultWeakRefReleaseVa)                                                                                       \
     X(actorGetPositionVa)                                                                                              \
     X(actorGetYawLeafVa)                                                                                               \
@@ -334,6 +343,8 @@ namespace {
     X(scHandleEventVa)                                                                                                 \
     X(scBind4Va)                                                                                                       \
     X(hscTickVa)                                                                                                       \
+    X(hscShowSurvivalUiVa)                                                                                             \
+    X(actorIsSpectatorVa)                                                                                              \
     X(uiPropertyBagSetBoolVa)                                                                                          \
     X(uiPropertyBagSetStringVa)                                                                                        \
     X(msmLeaveScreenVa)                                                                                                \
@@ -410,6 +421,9 @@ namespace {
     X(mgGetResourcePackRepoVa)                                                                                         \
     X(ciGetResourcePackRepoVa)                                                                                         \
     X(vtableResourcePackRepository)                                                                                    \
+    X(vtableBlockMatInstDesc)                                                                                          \
+    X(vtableAppPlatform)                                                                                               \
+    X(vtableAppPlatformAndroid)                                                                                        \
     X(rprRefreshPacksVa)                                                                                               \
     X(rprIsResourcePackLoadedVa)                                                                                       \
     X(rprAddWorldPackSourceVa)                                                                                         \
@@ -505,6 +519,7 @@ namespace {
     X(ciGetCurrentSceneStackSlot)                                                                                      \
     X(sceneStackSchedulePopSlot)                                                                                       \
     X(sceneStackGetScheduledPopCountSlot)                                                                              \
+    X(sceneStackIsOnSceneStackSlot)                                                                                    \
     X(levelFetchEntitySlot)                                                                                            \
     X(levelGetRuntimeEntitySlot)                                                                                       \
     X(levelGetRuntimeActorListSlot)                                                                                    \
@@ -527,6 +542,17 @@ namespace {
     X(blockSourceGetBlockEntitySlot)                                                                                   \
     X(blockSourceClipParamsSlot)                                                                                       \
     X(blockSourceClipSlot)                                                                                             \
+    X(blockSourceGetDimensionIdSlot)                                                                                   \
+    X(blockSourceDimensionOff)                                                                                         \
+    X(blockSourceGetLevelSlot)                                                                                         \
+    X(blockSourceLevelOff)                                                                                             \
+    X(blockSourceGetBlockSlot)                                                                                         \
+    X(blockSourceGetExtraBlockSlot)                                                                                    \
+    X(levelGetLevelIdSlot)                                                                                             \
+    X(levelIdOff)                                                                                                      \
+    X(levelGetBiomeRegistrySlot)                                                                                       \
+    X(biomeRegistryVecOff)                                                                                             \
+    X(biomeRainOff)                                                                                                    \
     X(actorGetPositionSlot)                                                                                            \
     X(actorStateVectorOff)                                                                                             \
     X(actorGetYawLeafSlot)                                                                                             \
@@ -547,6 +573,7 @@ namespace {
     X(lrpViewMatrixOff)                                                                                                \
     X(lrpCameraForwardOff)                                                                                             \
     X(lrpCameraUpOff)                                                                                                  \
+    X(lrpCameraUnderLiquidOff)                                                                                         \
     X(lrpPreRenderUpdateSlot)                                                                                          \
     X(lrcRenderSlot)                                                                                                   \
     X(optionsSetPlayerViewPerspectiveSlot)                                                                             \
@@ -554,6 +581,8 @@ namespace {
     X(optIdHideHud)                                                                                                    \
     X(optionsGetHideHudSlot)                                                                                           \
     X(optionsSetHideHudSlot)                                                                                           \
+    X(appFocusStateFocusedVal)                                                                                         \
+    X(optionIdEcoMode)                                                                                                 \
     X(mscTickSlot)                                                                                                     \
     X(smscTickSlot)                                                                                                    \
     X(mscScreenModelOff)                                                                                               \
@@ -591,9 +620,13 @@ namespace {
     X(necAddActorSlot)                                                                                                 \
     X(necAddPlayerSlot)                                                                                                \
     X(necPlayerAuthInputSlot)                                                                                          \
+    X(lcnhPendingChunksSizeOff)                                                                                        \
+    X(lcnhDeferredCallbacksSizeOff)                                                                                    \
     X(scTickSlot)                                                                                                      \
     X(scHandleEventSlot)                                                                                               \
     X(scBind4Slot)                                                                                                     \
+    X(hscIsCreativeOff)                                                                                                \
+    X(hscIsSpectatorOff)                                                                                               \
     X(msmLeaveScreenSlot)                                                                                              \
     X(theEndDimensionTickSlot)                                                                                         \
     X(theEndDimensionDragonFightOff)                                                                                   \
@@ -674,6 +707,26 @@ namespace {
     X(renderChunkCoordinatorSetDirtyVa)                                                                                \
     X(levelGetBlockDefinitionsVa)                                                                                      \
     X(digestServerBlockPropertiesVa)                                                                                   \
+    X(levelInitBlockDefsVa)                                                                                            \
+    X(levelInitFromDefsVa)                                                                                             \
+    X(bdgRegisterDataDrivenOneVa)                                                                                      \
+    X(bdgInitFromDefOneVa)                                                                                             \
+    X(btrSingletonVa)                                                                                                  \
+    X(btrForEachBlockTypeVa)                                                                                           \
+    X(btrLookupByNameVa)                                                                                               \
+    X(btrFinalizeStorageVa)                                                                                            \
+    X(blockTypeCreatePermsVa)                                                                                          \
+    X(levelGetBlockPaletteVa)                                                                                          \
+    X(blockPaletteInitFromDefsVa)                                                                                      \
+    X(blockPaletteCacheCompDataVa)                                                                                     \
+    X(blockCacheCompDataVa)                                                                                            \
+    X(geometryLoadModelPackSyncVa)                                                                                     \
+    X(ciGetGeometryGroupVa)                                                                                            \
+    X(ciGetResourcePackMgrVa)                                                                                          \
+    X(rpmLoadVa)                                                                                                       \
+    X(packGetResourceVa)                                                                                               \
+    X(blockMatInstCtorVa)                                                                                              \
+    X(blockTypeFinalizeVa)                                                                                             \
     X(itemRegistryPacketWriteVa)                                                                                       \
     X(itemRegistryPacketBuildVa)                                                                                       \
     X(itemDataFromRegistryVa)                                                                                          \
@@ -713,11 +766,13 @@ namespace {
     X(inGamePlayScreenShouldRenderItemInHandVa)                                                                        \
     X(inGamePlayScreenRenderItemInHandVa)                                                                              \
     X(itemInHandRendererRenderVa)                                                                                      \
+    X(actorSetNameTagVa)                                                                                               \
     X(playerGetSkinVa)                                                                                                 \
     X(playerUpdateSkinVa)                                                                                              \
     X(playerGetSuppliesVa)                                                                                             \
     X(playerInventorySelectSlotVa)                                                                                     \
     X(playerGetGameTypeVa)                                                                                             \
+    X(gameTypeComponentReadVa)                                                                                         \
     X(ssfPlayAtVa)                                                                                                     \
     X(fmodChannelSet3DAttributesPltVa)                                                                                 \
     X(fmodSoundSet3DMinMaxDistancePltVa)                                                                               \
@@ -728,7 +783,12 @@ namespace {
     X(playerInvGetSelectedItemVa)                                                                                      \
     X(itemStackGetMaxUseDurationVa)                                                                                    \
     X(playerStartUsingItemVa)                                                                                          \
-    X(playerStopUsingItemVa)
+    X(playerStopUsingItemVa)                                                                                           \
+    X(oreUiRouterPushRouteVa)                                                                                          \
+    X(openPauseMenuVa)                                                                                                 \
+    X(appPlatformGetFocusStateVa)                                                                                      \
+    X(optionsSetEcoModeVa)                                                                                             \
+    X(optionsGetEcoModeVa)
 
 #define PLAYBACK_WORLD_SHORT_SLOTS(X)                                                                                  \
     X(networkChunkSourceGetExistingChunkSlot)                                                                          \
@@ -737,22 +797,33 @@ namespace {
     X(renderChunkCoordinatorOnAreaChangedSlot)                                                                         \
     X(cnhHandleItemRegistryPacketSlot)                                                                                 \
     X(levelGetItemRegistrySlot)                                                                                        \
-    X(cnhHandleDimensionDataPacketSlot)
+    X(cnhHandleDimensionDataPacketSlot)                                                                                \
+    X(blockPaletteIsHashedSlot)                                                                                        \
+    X(blockPaletteGetBlockSlot)
 
 #define PLAYBACK_WORLD_FULL_SLOTS(X)                                                                                   \
     X(levelGetBlockPaletteSlot)                                                                                        \
+    X(levelInitBlockDefsSlot)                                                                                          \
+    X(levelInitFromDefsSlot)                                                                                           \
+    X(ciGetGeometryGroupSlot)                                                                                          \
+    X(ciGetResourcePackMgrSlot)                                                                                        \
+    X(rpmLoadSlot)                                                                                                     \
     X(compoundTagWriteSlot)                                                                                            \
     X(inventoryGetItemSlot)                                                                                            \
     X(inventorySetItemSlot)                                                                                            \
     X(playerSetGameTypeSlot)                                                                                           \
     X(levelGetDefaultGameTypeSlot)                                                                                     \
-    X(ssfPlayAtSlot)
+    X(ssfPlayAtSlot)                                                                                                   \
+    X(appPlatformGetFocusStateSlot)                                                                                    \
+    X(optionsSetEcoModeSlot)                                                                                           \
+    X(optionsGetEcoModeSlot)
 
 #define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \
     X(dimensionChunkSourceOff)                                                                                         \
     X(networkChunkSourceStorageOff)                                                                                    \
     X(clientLevelSubChunkManagerOff)                                                                                   \
     X(levelChunkLoadStateOff)                                                                                          \
+    X(levelChunkIsEmptyClientChunkOff)                                                                                 \
     X(levelChunkSubChunksOff)                                                                                          \
     X(levelChunkBlockEntitiesOff)                                                                                      \
     X(levelRendererCoordinatorMapOff)                                                                                  \
@@ -761,6 +832,22 @@ namespace {
     X(levelBlockDefinitionsOff)                                                                                        \
     X(startGamePayloadOff)                                                                                             \
     X(startGameBlockPropertiesOff)                                                                                     \
+    X(blockPropertyStride)                                                                                             \
+    X(blockPropertyTagOff)                                                                                             \
+    X(bdgBlockDefsListHeadOff)                                                                                         \
+    X(blockDefNameOff)                                                                                                 \
+    X(blockTypeNameOff)                                                                                                \
+    X(blockTypePermsOff)                                                                                               \
+    X(blockPaletteFromRuntimeIdOff)                                                                                    \
+    X(rpmStackOff)                                                                                                     \
+    X(packInstanceStride)                                                                                              \
+    X(packInstancePackOff)                                                                                             \
+    X(packInstanceSubpackIdxOff)                                                                                       \
+    X(blockDefBaseComponentsOff)                                                                                       \
+    X(blockTypeComponentsOff)                                                                                          \
+    X(blockComponentsOff)                                                                                              \
+    X(bcsAllowModifyingOff)                                                                                            \
+    X(bcsAllowReplacementOff)                                                                                          \
     X(itemRegistryPacketItemsOff)                                                                                      \
     X(dimensionManagerDefGroupOff)                                                                                     \
     X(cnhDimensionDefGroupOff)                                                                                         \
@@ -773,11 +860,14 @@ namespace {
     X(levelDimensionMgrSubOff)                                                                                         \
     X(dimensionManagerFactoryOff)                                                                                      \
     X(levelBlockPaletteOff)                                                                                            \
+    X(blockPaletteSeqVecOff)                                                                                           \
     X(blockSerializationIdOff)                                                                                         \
+    X(blockSerializationIdHashForNetworkOff)                                                                           \
     X(weatherFogLevelOff)                                                                                              \
     X(screenContextFrameAlphaOff)                                                                                      \
     X(screenContextFrameAlphaIdxOff)                                                                                   \
     X(playerSkinOff)                                                                                                   \
+    X(playerClientSubIdOff)                                                                                            \
     X(playerSuppliesOff)                                                                                               \
     X(playerInventorySelectedOff)                                                                                      \
     X(playerInventoryContainerOff)                                                                                     \
@@ -799,9 +889,16 @@ namespace {
 
 #define PLAYBACK_WORLD_READINESS(X)                                                                                    \
     X(hasChunkSourceAnchors)                                                                                           \
+    X(hasPendingChunkLoadsAnchors)                                                                                     \
     X(hasChunkDirtyAnchors)                                                                                            \
     X(hasSubChunkRequestAnchors)                                                                                       \
     X(hasRegistryAnchors)                                                                                              \
+    X(hasCustomBlockRegistrationAnchors)                                                                               \
+    X(hasCustomBlockGeometryPreloadAnchors)                                                                            \
+    X(hasCustomBlockVisualSynthesisAnchors)                                                                            \
+    X(hasIdleGuardAnchors)                                                                                             \
+    X(hasSceneStackHooks)                                                                                              \
+    X(hasEcoModeAnchors)                                                                                               \
     X(hasDimensionProfileAnchors)                                                                                      \
     X(hasChunkSerializationAnchors)                                                                                    \
     X(hasDimensionManagerAnchors)                                                                                      \
@@ -888,6 +985,17 @@ AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors) {
             --summary.total;
             continue;
         }
+        // Mutually-exclusive else-if fallback rows in ResolveEntitiesRender.cpp are only populated
+        // when their paired primary VA is unresolved.
+        if ((row.name == "playerFirstPersonAnimFlagOff" && anchors.playerSetFirstPersonAnimFlagVa != 0)
+            || (row.name == "itemStackIsNullVa" && anchors.playerIsUsingItemVa != 0)
+            || ((row.name == "suppliesGateOff" || row.name == "suppliesContainerOff"
+                 || row.name == "suppliesSelectedSlotOff" || row.name == "containerGetItemSlotOff")
+                && anchors.playerInvGetSelectedItemVa != 0)
+            || (row.name == "itemGetMaxUseDurationSlotOff" && anchors.itemStackGetMaxUseDurationVa != 0)) {
+            --summary.total;
+            continue;
+        }
         if (row.resolved(anchors)) {
             ++summary.resolved;
         } else {
@@ -931,6 +1039,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"mobEquipmentRuntimeIdOff\": " << packets.mobEquipmentRuntimeIdOff << ",\n";
     os << "  \"mobEquipmentSelectedSlotOff\": " << packets.mobEquipmentSelectedSlotOff << ",\n";
     os << "  \"mobEquipmentContainerIdOff\": " << packets.mobEquipmentContainerIdOff << ",\n";
+    os << "  \"lcnhPendingChunksSizeOff\": " << lcnhPendingChunksSizeOff << ",\n";
+    os << "  \"lcnhDeferredCallbacksSizeOff\": " << lcnhDeferredCallbacksSizeOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
@@ -968,7 +1078,12 @@ std::string AndroidGameAnchors::toJson() const {
        << ",\n";
     os << "  \"playerStartUsingItemHasSource\": " << (playerStartUsingItemHasSource ? "true" : "false") << ",\n";
     os << "  \"suppliesGateSkipIfNonZero\": " << (suppliesGateSkipIfNonZero ? "true" : "false") << ",\n";
+    os << "  \"btrLookupReturnsSret\": " << (btrLookupReturnsSret ? "true" : "false") << ",\n";
+    os << "  \"packGetResourceUsesStringView\": " << (packGetResourceUsesStringView ? "true" : "false") << ",\n";
+    os << "  \"blockMatInstInitUsesCtx\": " << (blockMatInstInitUsesCtx ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
+    os << "  \"appFocusStateFocusedVal\": " << appFocusStateFocusedVal << ",\n";
+    os << "  \"optionIdEcoMode\": " << optionIdEcoMode << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
     os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
@@ -1014,7 +1129,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << ",\n";
     os << "    \"ParticleEngine\": " << formatRvaHex(vtableParticleEngine, loadBias) << ",\n";
     os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << ",\n";
-    os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << "\n";
+    os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << ",\n";
+    os << "    \"BlockMatInstDesc\": " << formatRvaHex(vtableBlockMatInstDesc, loadBias) << ",\n";
+    os << "    \"AppPlatform\": " << formatRvaHex(vtableAppPlatform, loadBias) << ",\n";
+    os << "    \"AppPlatform_android\": " << formatRvaHex(vtableAppPlatformAndroid, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     auto emitSlot = [&](std::string_view name, int32_t slot) {
@@ -1057,6 +1175,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ciGetCurrentSceneStack\": " << ciGetCurrentSceneStackSlot << ",\n";
     os << "    \"sceneStackSchedulePop\": " << sceneStackSchedulePopSlot << ",\n";
     os << "    \"sceneStackGetScheduledPopCount\": " << sceneStackGetScheduledPopCountSlot << ",\n";
+    os << "    \"sceneStackIsOnSceneStack\": " << sceneStackIsOnSceneStackSlot << ",\n";
     os << "    \"levelFetchEntity\": " << levelFetchEntitySlot << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << levelGetRuntimeEntitySlot << ",\n";
     os << "    \"levelGetRuntimeActorList\": " << levelGetRuntimeActorListSlot << ",\n";
@@ -1075,6 +1194,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"blockSourceGetBlockEntity\": " << blockSourceGetBlockEntitySlot << ",\n";
     os << "    \"blockSourceClipParams\": " << blockSourceClipParamsSlot << ",\n";
     os << "    \"blockSourceClip\": " << blockSourceClipSlot << ",\n";
+    os << "    \"blockSourceGetDimensionId\": " << blockSourceGetDimensionIdSlot << ",\n";
+    os << "    \"blockSourceGetLevel\": " << blockSourceGetLevelSlot << ",\n";
+    os << "    \"blockSourceGetBlock\": " << blockSourceGetBlockSlot << ",\n";
+    os << "    \"blockSourceGetExtraBlock\": " << blockSourceGetExtraBlockSlot << ",\n";
+    os << "    \"levelGetLevelId\": " << levelGetLevelIdSlot << ",\n";
+    os << "    \"levelGetBiomeRegistry\": " << levelGetBiomeRegistrySlot << ",\n";
     os << "    \"dimensionGetId\": " << dimensionGetIdSlot << ",\n";
     os << "    \"dimensionGetTimeOfDay\": " << dimensionGetTimeOfDaySlot << ",\n";
     os << "    \"theEndDimensionTick\": " << theEndDimensionTickSlot << ",\n";
@@ -1190,11 +1315,19 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lrpViewMatrixOff\": " << formatSignedHex(lrpViewMatrixOff) << ",\n";
     os << "    \"lrpCameraForwardOff\": " << formatSignedHex(lrpCameraForwardOff) << ",\n";
     os << "    \"lrpCameraUpOff\": " << formatSignedHex(lrpCameraUpOff) << ",\n";
+    os << "    \"lrpCameraUnderLiquidOff\": " << formatSignedHex(lrpCameraUnderLiquidOff) << ",\n";
+    os << "    \"blockSourceDimensionOff\": " << formatSignedHex(blockSourceDimensionOff) << ",\n";
+    os << "    \"blockSourceLevelOff\": " << formatSignedHex(blockSourceLevelOff) << ",\n";
+    os << "    \"levelIdOff\": " << formatSignedHex(levelIdOff) << ",\n";
+    os << "    \"biomeRegistryVecOff\": " << formatSignedHex(biomeRegistryVecOff) << ",\n";
+    os << "    \"biomeRainOff\": " << formatSignedHex(biomeRainOff) << ",\n";
     os << "    \"mscScreenModelOff\": " << formatSignedHex(mscScreenModelOff) << ",\n";
     os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";
     os << "    \"mgServerInstanceOff\": " << formatSignedHex(mgServerInstanceOff) << ",\n";
     os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << ",\n";
+    os << "    \"hscIsCreativeOff\": " << formatSignedHex(hscIsCreativeOff) << ",\n";
+    os << "    \"hscIsSpectatorOff\": " << formatSignedHex(hscIsSpectatorOff) << ",\n";
     os << "    \"screenViewCurrentTimeOff\": " << formatSignedHex(screenViewCurrentTimeOff) << ",\n";
     os << "    \"particleEngineInitializedOff\": " << formatSignedHex(particleEngineInitializedOff) << ",\n";
     os << "    \"particleEngineLastTickTimeOff\": " << formatSignedHex(particleEngineLastTickTimeOff) << ",\n";
@@ -1242,6 +1375,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneStackSchedulePop\": " << formatRvaHex(sceneStackSchedulePopVa, loadBias) << ",\n";
     os << "    \"sceneStackGetScheduledPopCount\": " << formatRvaHex(sceneStackGetScheduledPopCountVa, loadBias)
        << ",\n";
+    os << "    \"sceneStackIsOnSceneStack\": " << formatRvaHex(sceneStackIsOnSceneStackVa, loadBias) << ",\n";
     os << "    \"levelFetchEntity\": " << formatRvaHex(levelFetchEntityVa, loadBias) << ",\n";
     os << "    \"levelSetSimPaused\": " << formatRvaHex(levelSetSimPausedVa, loadBias) << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << formatRvaHex(levelGetRuntimeEntityVa, loadBias) << ",\n";
@@ -1268,6 +1402,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"dimGetBlockSource\": " << formatRvaHex(dimGetBlockSourceVa, loadBias) << ",\n";
     os << "    \"blockSourceGetBlockEntity\": " << formatRvaHex(blockSourceGetBlockEntityVa, loadBias) << ",\n";
     os << "    \"blockSourceClip\": " << formatRvaHex(blockSourceClipVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetDimensionId\": " << formatRvaHex(blockSourceGetDimensionIdVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetLevel\": " << formatRvaHex(blockSourceGetLevelVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetBlock\": " << formatRvaHex(blockSourceGetBlockVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetExtraBlock\": " << formatRvaHex(blockSourceGetExtraBlockVa, loadBias) << ",\n";
+    os << "    \"levelGetLevelId\": " << formatRvaHex(levelGetLevelIdVa, loadBias) << ",\n";
+    os << "    \"blockSourceGetBiome\": " << formatRvaHex(blockSourceGetBiomeVa, loadBias) << ",\n";
+    os << "    \"biomeGetTemperature\": " << formatRvaHex(biomeGetTemperatureVa, loadBias) << ",\n";
+    os << "    \"biomeRegistryLookupById\": " << formatRvaHex(biomeRegistryLookupByIdVa, loadBias) << ",\n";
     os << "    \"hitResultWeakRefRelease\": " << formatRvaHex(hitResultWeakRefReleaseVa, loadBias) << ",\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
     os << "    \"loopbackSendToClient\": " << formatRvaHex(loopbackSendToClientVa, loadBias) << ",\n";
@@ -1317,6 +1459,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
     os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";
+    os << "    \"hscShowSurvivalUi\": " << formatRvaHex(hscShowSurvivalUiVa, loadBias) << ",\n";
+    os << "    \"actorIsSpectator\": " << formatRvaHex(actorIsSpectatorVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetBool\": " << formatRvaHex(uiPropertyBagSetBoolVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetString\": " << formatRvaHex(uiPropertyBagSetStringVa, loadBias) << ",\n";
     os << "    \"msmLeaveScreen\": " << formatRvaHex(msmLeaveScreenVa, loadBias) << ",\n";
@@ -1357,6 +1501,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"hashedStringCopyAssign\": " << formatRvaHex(hashedStringCopyAssignVa, loadBias) << ",\n";
     os << "    \"fullScreenEffectRendererRender\": " << formatRvaHex(fullScreenEffectRendererRenderVa, loadBias) << ",\n";
     os << "    \"playerIsScoping\": " << formatRvaHex(playerIsScopingVa, loadBias) << ",\n";
+    os << "    \"actorSetPos\": " << formatRvaHex(actorSetPosVa, loadBias) << ",\n";
+    os << "    \"actorSetPosImpl\": " << formatRvaHex(actorSetPosImplVa, loadBias) << ",\n";
+    os << "    \"actorSetRot\": " << formatRvaHex(actorSetRotVa, loadBias) << ",\n";
+    os << "    \"lrpGetFov\": " << formatRvaHex(lrpGetFovVa, loadBias) << ",\n";
     os << "    \"actorGetEffect\": " << formatRvaHex(actorGetEffectVa, loadBias) << ",\n";
     os << "    \"actorHasEffect\": " << formatRvaHex(actorHasEffectVa, loadBias) << ",\n";
     os << "    \"hudVignetteRendererRender\": " << formatRvaHex(hudVignetteRendererRenderVa, loadBias) << ",\n";
@@ -1497,11 +1645,17 @@ std::string AndroidGameAnchors::summaryString() const {
     os << " mobEquipmentRuntimeIdOff=" << packets.mobEquipmentRuntimeIdOff;
     os << " mobEquipmentSelectedSlotOff=" << packets.mobEquipmentSelectedSlotOff;
     os << " mobEquipmentContainerIdOff=" << packets.mobEquipmentContainerIdOff;
+    os << " lcnhPendingChunksSizeOff=" << lcnhPendingChunksSizeOff;
+    os << " lcnhDeferredCallbacksSizeOff=" << lcnhDeferredCallbacksSizeOff;
 #define PLAYBACK_TEXT_READY(method) os << " " #method "=" << (method() ? 1 : 0);
 #define PLAYBACK_TEXT_INT(field)    os << " " #field "=" << field;
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
+    PLAYBACK_TEXT_INT(sceneStackIsOnSceneStackSlot)
+    PLAYBACK_TEXT_VA(sceneStackIsOnSceneStackVa)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
+    os << " appFocusStateFocusedVal=" << appFocusStateFocusedVal;
+    os << " optionIdEcoMode=" << optionIdEcoMode;
     os << " levelChunkSerializeBiomesIsClosure=" << (levelChunkSerializeBiomesIsClosure ? 1 : 0);
     os << " playerStartUsingItemHasSource=" << (playerStartUsingItemHasSource ? 1 : 0);
     os << " itemInUseTypeHash=0x" << std::hex << itemInUseTypeHash << std::dec;

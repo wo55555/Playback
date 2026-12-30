@@ -1,6 +1,6 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -757,6 +758,294 @@ TEST(EntityPoseInterpolationTest, PublishRidingAttachmentsUpdatesAndRemovesInBat
     EXPECT_FLOAT_EQ(freed2->position.y, 2.0f);
     EXPECT_FLOAT_EQ(freed3->position.x, 4.0f);
     EXPECT_FLOAT_EQ(freed3->position.y, 5.0f);
+}
+
+TEST(ReplayActorAnimPolicyTest, GuardStoreAndRewindResetTracksBeforeCheckingTickBoundary) {
+    auto const guard = planReplayAnimSync(true, false, 8, 8, std::nullopt, true);
+    EXPECT_EQ(guard.action, ReplayAnimSyncAction::ResetAndHold);
+    EXPECT_TRUE(guard.resetTracks);
+    EXPECT_FALSE(guard.beginTick);
+    EXPECT_FALSE(guard.advanceIdle);
+    EXPECT_TRUE(guard.runItemUse);
+
+    auto const store = planReplayAnimSync(false, true, 8, 8, false, false);
+    EXPECT_EQ(store.action, ReplayAnimSyncAction::AdvanceTick);
+    EXPECT_TRUE(store.resetTracks);
+    EXPECT_TRUE(store.beginTick);
+    EXPECT_TRUE(store.advanceIdle);
+    EXPECT_TRUE(store.runItemUse);
+
+    auto const rewind = planReplayAnimSync(false, false, 7, 8, std::nullopt, false);
+    EXPECT_EQ(rewind.action, ReplayAnimSyncAction::ResetAndHold);
+    EXPECT_TRUE(rewind.resetTracks);
+    EXPECT_FALSE(rewind.runItemUse);
+}
+
+TEST(ReplayActorAnimPolicyTest, BulkCatchUpSkipsIdleAndCommittedTicksOnlyHoldOnRequest) {
+    auto const bulk = planReplayAnimSync(false, false, 9, 8, true, false);
+    EXPECT_EQ(bulk.action, ReplayAnimSyncAction::AdvanceTick);
+    EXPECT_FALSE(bulk.resetTracks);
+    EXPECT_TRUE(bulk.beginTick);
+    EXPECT_FALSE(bulk.advanceIdle);
+    EXPECT_TRUE(bulk.runItemUse);
+
+    auto const hold = planReplayAnimSync(false, false, 9, 9, false, true);
+    EXPECT_EQ(hold.action, ReplayAnimSyncAction::HoldBetweenTicks);
+    EXPECT_FALSE(hold.resetTracks);
+    EXPECT_FALSE(hold.beginTick);
+    EXPECT_FALSE(hold.advanceIdle);
+    EXPECT_TRUE(hold.runItemUse);
+
+    auto const noop = planReplayAnimSync(false, false, 9, 9, false, false);
+    EXPECT_EQ(noop.action, ReplayAnimSyncAction::Noop);
+    EXPECT_FALSE(noop.resetTracks);
+    EXPECT_FALSE(noop.beginTick);
+    EXPECT_FALSE(noop.advanceIdle);
+    EXPECT_FALSE(noop.runItemUse);
+}
+
+TEST(ReplayActorAnimPolicyTest, GlideStepsOnlyRecordedPlayersAndAvoidsRepeatingMovementOutsideCatchUp) {
+    EXPECT_TRUE(shouldStepReplayGlide(true, false, false));
+    EXPECT_FALSE(shouldStepReplayGlide(true, true, false));
+    EXPECT_TRUE(shouldStepReplayGlide(true, true, true));
+    EXPECT_FALSE(shouldStepReplayGlide(false, false, false));
+    EXPECT_FALSE(shouldStepReplayGlide(false, true, true));
+}
+
+TEST(ReplayActorAnimPolicyTest, TrackReplacementDropsOldBaseline) {
+    EXPECT_EQ(planReplayTrack(false, true, true), ReplayTrackAction::Drop);
+    EXPECT_EQ(planReplayTrack(false, false, false), ReplayTrackAction::Drop);
+    EXPECT_EQ(planReplayTrack(true, true, false), ReplayTrackAction::Keep);
+    EXPECT_EQ(planReplayTrack(true, true, true), ReplayTrackAction::Keep);
+    EXPECT_EQ(planReplayTrack(true, false, false), ReplayTrackAction::Drop);
+
+    ItemUseTickTracker use;
+    int                item{};
+    use.beginTick(false);
+    EXPECT_EQ(use.step(7, true, &item, 9, true), 8);
+    EXPECT_EQ(use.holdBaseline(7, true, &item, 3), 8);
+    ASSERT_EQ(planReplayTrack(true, false, true), ReplayTrackAction::Replace);
+    use.endUse(7);
+    EXPECT_EQ(use.holdBaseline(7, true, &item, 3), 3);
+}
+
+TEST(ReplayActorAnimPolicyTest, DuplicateMoveRefreshesFlagsOnly) {
+    ReplayTrackState state;
+    auto const first = beginReplayMove(state, true, true, false);
+    ASSERT_TRUE(first.firstMove);
+    EXPECT_TRUE(first.stepGlide);
+    EXPECT_TRUE(state.recordedPlayer);
+    EXPECT_FALSE(state.grounded);
+    ASSERT_TRUE(stepReplayMoveWalk(state, 1, 0, true, false, 4).publish);
+
+    auto const duplicateLive = beginReplayMove(state, true, true, true);
+    EXPECT_FALSE(duplicateLive.firstMove);
+    EXPECT_FALSE(duplicateLive.stepGlide);
+    EXPECT_TRUE(state.recordedPlayer);
+    EXPECT_TRUE(state.grounded);
+
+    auto const duplicate = beginReplayMove(state, true, false, false);
+    EXPECT_FALSE(duplicate.firstMove);
+    EXPECT_FALSE(duplicate.stepGlide);
+    EXPECT_FALSE(state.recordedPlayer);
+    EXPECT_FALSE(state.grounded);
+    EXPECT_TRUE(state.moved);
+    EXPECT_TRUE(state.walking);
+    EXPECT_FLOAT_EQ(state.walk.pos, 0.4f);
+    EXPECT_EQ(state.walk.lastTick, 4);
+
+    ReplayTrackState nonPlayer;
+    auto const mob = beginReplayMove(nonPlayer, true, false, false);
+    EXPECT_TRUE(mob.firstMove);
+    EXPECT_FALSE(mob.stepGlide);
+    EXPECT_FALSE(nonPlayer.recordedPlayer);
+
+    ReplayTrackState nonSamplePlayer;
+    auto const entity = beginReplayMove(nonSamplePlayer, false, true, true);
+    EXPECT_TRUE(entity.firstMove);
+    EXPECT_FALSE(entity.stepGlide);
+    EXPECT_FALSE(nonSamplePlayer.recordedPlayer);
+}
+
+TEST(ReplayActorAnimPolicyTest, RidingAndMissingPreviousSuppressDistance) {
+    ReplayTrackState state;
+    auto const walk = stepReplayMoveWalk(state, -3, 4, true, false, 1);
+    ASSERT_TRUE(walk.publish);
+    ASSERT_TRUE(walk.distance.has_value());
+    EXPECT_FLOAT_EQ(*walk.distance, 5.0f);
+
+    auto const riding = stepReplayMoveWalk(state, -3, 4, true, true, 2);
+    EXPECT_TRUE(riding.publish);
+    EXPECT_FALSE(riding.distance.has_value());
+    EXPECT_FLOAT_EQ(riding.previousSpeed, 0.4f);
+    EXPECT_FLOAT_EQ(riding.previousPos, 0.4f);
+    EXPECT_FLOAT_EQ(state.walk.speedNew, 0.24f);
+
+    auto const missing = stepReplayMoveWalk(state, -3, 4, false, false, 3);
+    EXPECT_TRUE(missing.publish);
+    EXPECT_FALSE(missing.distance.has_value());
+    EXPECT_FLOAT_EQ(state.walk.speedNew, 0.144f);
+    EXPECT_EQ(state.walk.lastTick, 3);
+}
+
+TEST(ReplayActorAnimPolicyTest, FinishConsumesMoveOnceAndPublishesSettledWalk) {
+    ReplayTrackState state;
+    ASSERT_TRUE(beginReplayMove(state, true, true, true).firstMove);
+    ASSERT_TRUE(stepReplayMoveWalk(state, 0.0001f, 0, true, false, 4).publish);
+    auto finish = [&](int tick) {
+        auto const sync = planReplayAnimSync(false, false, tick, tick - 1, false, false);
+        return finishReplayTrack(state, sync, tick, false, true, true, false, true);
+    };
+    auto const moved = finish(5);
+    EXPECT_FALSE(state.moved);
+    EXPECT_EQ(state.walk.lastTick, 5);
+    EXPECT_FALSE(moved.walk.publish);
+    EXPECT_FALSE(moved.stepGlide);
+    EXPECT_TRUE(moved.runItemUse);
+    EXPECT_TRUE(moved.capturePosture);
+
+    auto const idle = finish(6);
+    EXPECT_TRUE(idle.stepGlide);
+    EXPECT_TRUE(idle.walk.publish);
+    EXPECT_FALSE(idle.walk.distance.has_value());
+    EXPECT_TRUE(state.walking);
+    auto const previous = state.walk;
+    auto const settled  = finish(7);
+    EXPECT_TRUE(settled.walk.publish);
+    EXPECT_FLOAT_EQ(settled.walk.previousSpeed, previous.speedNew);
+    EXPECT_FLOAT_EQ(settled.walk.previousPos, previous.pos);
+    EXPECT_FLOAT_EQ(state.walk.speedNew, 0.0f);
+    EXPECT_FALSE(state.walking);
+    EXPECT_FALSE(finish(8).walk.publish);
+}
+
+TEST(ReplayActorAnimPolicyTest, HoldPreservesPendingMovement) {
+    ReplayTrackState state;
+    ASSERT_TRUE(beginReplayMove(state, true, true, false).firstMove);
+    ASSERT_TRUE(stepReplayMoveWalk(state, 1, 0, true, false, 4).publish);
+    auto const hold = planReplayAnimSync(false, false, 5, 4, std::nullopt, true);
+    auto const held = finishReplayTrack(state, hold, 5, false, true, true, false, true);
+    EXPECT_TRUE(held.runItemUse);
+    EXPECT_FALSE(held.stepGlide);
+    EXPECT_FALSE(held.capturePosture);
+    EXPECT_FALSE(held.walk.publish);
+    EXPECT_TRUE(state.moved);
+    EXPECT_EQ(state.walk.lastTick, 4);
+    EXPECT_FLOAT_EQ(state.walk.pos, 0.4f);
+
+    auto const bulk = planReplayAnimSync(false, false, 5, 4, true, false);
+    auto const snap = finishReplayTrack(state, bulk, 5, true, true, true, false, false);
+    EXPECT_TRUE(snap.stepGlide);
+    EXPECT_FALSE(snap.capturePosture);
+    EXPECT_FALSE(state.moved);
+    EXPECT_EQ(state.walk.lastTick, 5);
+    EXPECT_FALSE(finishReplayTrack(state, bulk, 6, true, true, true, false, false).walk.publish);
+    EXPECT_EQ(state.walk.lastTick, 5);
+}
+
+TEST(ReplayActorAnimPolicyTest, SubjectUseFallbackRunsOnceForValidIds) {
+    ReplayTrackState state;
+    auto const hold = planReplayAnimSync(false, false, 5, 5, std::nullopt, true);
+    EXPECT_FALSE(finishReplayTrack(state, hold, 5, false, true, true, false, false).runItemUse);
+    EXPECT_FALSE(finishReplayTrack(state, hold, 5, false, false, true, true, false).runItemUse);
+    EXPECT_FALSE(finishReplayTrack(state, hold, 5, false, true, false, true, false).runItemUse);
+    auto const subject = finishReplayTrack(state, hold, 5, false, true, true, true, false);
+    ASSERT_TRUE(subject.runItemUse);
+    EXPECT_TRUE(needsReplaySubjectUse(true, true, false, 7));
+    EXPECT_FALSE(needsReplaySubjectUse(true, true, subject.runItemUse, 7));
+    EXPECT_FALSE(needsReplaySubjectUse(false, true, false, 7));
+    EXPECT_FALSE(needsReplaySubjectUse(true, false, false, 7));
+    EXPECT_FALSE(needsReplaySubjectUse(true, true, false, std::nullopt));
+    EXPECT_FALSE(needsReplaySubjectUse(true, true, false, 0));
+    EXPECT_FALSE(needsReplaySubjectUse(true, true, false, -1));
+    EXPECT_TRUE(needsReplaySubjectUse(true, true, false, -2));
+}
+
+TEST(ReplayActorAnimPolicyTest, FollowerExcludesRecorderAndSnapsAcrossTickGaps) {
+    auto const next = planReplayAnimCommit(true, true, true, false, false, 8, 7);
+    EXPECT_TRUE(next.captureFollower);
+    EXPECT_FALSE(next.snapFollower);
+    EXPECT_FALSE(planReplayAnimCommit(true, true, true, true, false, 8, 7).captureFollower);
+    EXPECT_FALSE(planReplayAnimCommit(true, false, true, false, false, 8, 7).captureFollower);
+    EXPECT_FALSE(planReplayAnimCommit(true, true, false, false, false, 8, 7).captureFollower);
+    EXPECT_TRUE(planReplayAnimCommit(true, true, true, false, false, 0, -1).snapFollower);
+    EXPECT_TRUE(planReplayAnimCommit(true, true, true, false, false, 9, 7).snapFollower);
+    EXPECT_TRUE(planReplayAnimCommit(true, true, true, false, false, 6, 7).snapFollower);
+    constexpr int first = std::numeric_limits<int>::min();
+    constexpr int last  = std::numeric_limits<int>::max();
+    EXPECT_TRUE(planReplayAnimCommit(true, true, true, false, false, first, last).snapFollower);
+}
+
+TEST(ReplayActorAnimPolicyTest, CommitOnlyAfterBeginTickIncludingBulk) {
+    auto const hold = planReplayAnimCommit(false, true, true, false, true, 7, 7);
+    EXPECT_FALSE(hold.commit);
+    EXPECT_FALSE(hold.captureFollower);
+    EXPECT_TRUE(hold.snapFollower);
+    EXPECT_TRUE(planReplayAnimCommit(true, false, false, false, false, 8, 7).commit);
+    auto const bulk = planReplayAnimCommit(true, true, true, false, true, 8, 7);
+    EXPECT_TRUE(bulk.commit);
+    EXPECT_TRUE(bulk.captureFollower);
+    EXPECT_TRUE(bulk.snapFollower);
+}
+
+TEST(ReplayActorAnimPolicyTest, ActorCaptureReadsUnknownMetadataEvenWithoutSpawn) {
+    auto const unknown = planActorCapture(false, false, false, true, true, false);
+    EXPECT_TRUE(unknown.includeActor);
+    EXPECT_FALSE(unknown.captureLocal);
+    EXPECT_TRUE(unknown.readMetadata);
+    EXPECT_FALSE(unknown.emitActorSpawn);
+    EXPECT_FALSE(unknown.emitLocalSpawn);
+
+    auto const known = planActorCapture(true, false, true, false, true, true);
+    EXPECT_TRUE(known.includeActor);
+    EXPECT_FALSE(known.captureLocal);
+    EXPECT_FALSE(known.readMetadata);
+    EXPECT_FALSE(known.emitActorSpawn);
+    EXPECT_FALSE(known.emitLocalSpawn);
+
+    auto const excluded = planActorCapture(false, true, false, true, true, true);
+    EXPECT_FALSE(excluded.includeActor);
+    EXPECT_FALSE(excluded.readMetadata);
+    EXPECT_FALSE(excluded.emitActorSpawn);
+}
+
+TEST(ReplayActorAnimPolicyTest, LocalCaptureKeepsSpawnFlagsIndependentWhenSharingActorState) {
+    auto const local = planActorCapture(true, false, true, true, true, true);
+    EXPECT_TRUE(local.includeActor);
+    EXPECT_TRUE(local.captureLocal);
+    EXPECT_TRUE(local.readMetadata);
+    EXPECT_TRUE(local.emitLocalSpawn);
+    EXPECT_FALSE(local.emitActorSpawn);
+    EXPECT_FALSE(local.stripLocalSpawn);
+    EXPECT_TRUE(local.stripActorSpawn);
+
+    auto const actor = planActorCapture(true, false, false, true, false, true);
+    EXPECT_FALSE(actor.emitLocalSpawn);
+    EXPECT_TRUE(actor.emitActorSpawn);
+    EXPECT_TRUE(actor.stripLocalSpawn);
+    EXPECT_FALSE(actor.stripActorSpawn);
+
+    auto const excluded = planActorCapture(true, true, false, true, true, true);
+    EXPECT_FALSE(excluded.includeActor);
+    EXPECT_TRUE(excluded.captureLocal);
+    EXPECT_TRUE(excluded.emitLocalSpawn);
+    EXPECT_FALSE(excluded.emitActorSpawn);
+    EXPECT_FALSE(excluded.stripLocalSpawn);
+    EXPECT_FALSE(excluded.stripActorSpawn);
+}
+
+TEST(ReplayActorAnimPolicyTest, ObservedEquipmentOnlyFillsMissingOffhandInventory) {
+    EXPECT_TRUE(shouldUseObservedEquipmentSlot(true, false));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(true, true));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(false, false));
+    EXPECT_FALSE(shouldUseObservedEquipmentSlot(false, true));
+}
+
+TEST(ReplayActorAnimPolicyTest, HotbarSlotsRangeFromZeroThroughEight) {
+    EXPECT_FALSE(isValidHotbarSlot(-1));
+    EXPECT_TRUE(isValidHotbarSlot(0));
+    EXPECT_TRUE(isValidHotbarSlot(8));
+    EXPECT_FALSE(isValidHotbarSlot(9));
 }
 
 TEST(ReplayActorAnimPolicyTest, WalkUsesHorizontalDistanceAndDecaysOnceWhenIdle) {

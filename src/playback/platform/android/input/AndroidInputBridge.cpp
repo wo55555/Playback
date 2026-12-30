@@ -6,6 +6,13 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/EditorInputState.h"
+#include "playback/editor/input/MouseButtonRouter.h"
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/exporting/ExportActivity.h"
+#include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/state/EditorContext.h"
+#endif
 #include "playback/utils/Log.h"
 
 #include "imgui.h"
@@ -18,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <chrono>
@@ -30,6 +38,8 @@
 namespace playback::platform::android {
 
 namespace {
+
+using editor::input::MouseButtonRoute;
 
 constexpr size_t   kMaxQueuedTouchEvents    = 512;
 constexpr size_t   kMaxQueuedMouseEvents    = 512;
@@ -305,7 +315,100 @@ struct AndroidInputBridge::HookOwner {
 #endif
 };
 
-AndroidInputBridge::AndroidInputBridge() : mHookOwner(std::make_unique<HookOwner>()) {}
+// Both Android callbacks can report the same physical button. Serialize their
+// edges, the matching touch decision and pause cleanup with mQueueMutex.
+struct AndroidInputBridge::MouseState {
+    struct Feed {
+        editor::input::MouseButtonRouter<ImGuiMouseButton_COUNT> buttons;
+        int held{};
+    } java, fallback;
+
+    // A MotionEvent has one position for all buttons. Keep each press route
+    // available for motion and for the other callback's duplicate edge.
+    std::array<MouseButtonRoute, ImGuiMouseButton_COUNT> owners{};
+    std::array<uint64_t, ImGuiMouseButton_COUNT>         releasedMs{};
+    int                                                 pendingJavaUps{};
+    float                                               x{}, y{};
+    uint64_t                                            javaEventMs{};
+    bool                                                javaConsumed{};
+
+    [[nodiscard]] int held() const noexcept { return java.held | fallback.held; }
+
+    [[nodiscard]] MouseButtonRoute currentRoute(core::ui::TouchPointerTracker const& tracker, bool uiVisible) const {
+        bool const hasPos  = javaEventMs != 0;
+        bool const overlay = core::ui::overlayOwnsPointerDown(
+            tracker.overlayConsumeAll(),
+            hasPos && tracker.hitTestOverlay(x, y),
+            hasPos && tracker.isInPassthroughExclusion(x, y)
+        );
+        if (overlay) return MouseButtonRoute::Overlay;
+        // AndroidHudOverlay blocks native pause during export. Swallow clicks
+        // outside the export overlay without sending them to either UI.
+        if (gBlockNativePause.load(std::memory_order_acquire)) return MouseButtonRoute::Consume;
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+        uiVisible = (uiVisible || editor::input::isUiVisible()) && !editor::input::isGameInputCaptured();
+#endif
+        return !hasPos && uiVisible ? MouseButtonRoute::Overlay : MouseButtonRoute::Game;
+    }
+
+    [[nodiscard]] bool includes(int mask, MouseButtonRoute owner) const noexcept {
+        for (int btn = 0; btn < ImGuiMouseButton_COUNT; ++btn) {
+            if ((mask & (1 << btn)) && owners[btn] == owner) return true;
+        }
+        return false;
+    }
+
+    MouseButtonRoute route(
+        Feed&                     source,
+        int                       button,
+        bool                      down,
+        MouseButtonRoute          current,
+        uint64_t                  nowMs,
+        std::vector<QueuedMouse>& queue
+    ) {
+        int const bit   = 1 << button;
+        auto&     owner = owners[button];
+        if (down) {
+            if (source.held & bit) return owner;
+            pendingJavaUps &= ~bit;
+            bool const duplicate = (held() & bit) != 0;
+            owner = source.buttons.route(button, true, duplicate ? owner : current);
+            source.held |= bit;
+            if (duplicate) return owner;
+        } else {
+            if (!(held() & bit)) {
+                auto const released = releasedMs[button];
+                if (released && nowMs >= released && nowMs - released <= kMouseDedupeWindowMs) return owner;
+                return source.buttons.route(button, false, current);
+            }
+            // Either feed may be the only one to report the release. If Java
+            // follows, its matching touch callback must still see this owner.
+            if (&source == &fallback) pendingJavaUps |= bit;
+            for (Feed* feed : {&java, &fallback}) {
+                if (!(feed->held & bit)) continue;
+                owner = feed->buttons.route(button, false, current);
+                feed->held &= ~bit;
+            }
+            releasedMs[button] = nowMs;
+        }
+        if (owner == MouseButtonRoute::Overlay) {
+            if (queue.size() >= kMaxQueuedMouseEvents) queue.erase(queue.begin());
+            queue.push_back({
+                .hasPos    = javaEventMs != 0,
+                .x         = x,
+                .y         = y,
+                .hasButton = true,
+                .button    = button,
+                .down      = down,
+                .timeMs    = nowMs,
+            });
+        }
+        return owner;
+    }
+};
+
+AndroidInputBridge::AndroidInputBridge()
+: mHookOwner(std::make_unique<HookOwner>()), mMouse(std::make_unique<MouseState>()) {}
 
 AndroidInputBridge::~AndroidInputBridge() = default;
 
@@ -442,16 +545,6 @@ bool AndroidInputBridge::uninstallLocked() {
         std::lock_guard lock(mPointerMutex);
         mPointerTracker.setOverlayHitRects({}, false);
     }
-    mHasMousePos.store(false, std::memory_order_release);
-    mLastJavaMouseEventMs.store(0, std::memory_order_release);
-    mLastJavaMouseConsumed.store(false, std::memory_order_release);
-    mSawJavaMouseButtons.store(false, std::memory_order_release);
-    mLastJavaMouseButtonMs.store(0, std::memory_order_release);
-    mLastJavaMouseButtonMask.store(0, std::memory_order_release);
-    mLastFallbackMouseButtonMs.store(0, std::memory_order_release);
-    mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
-    mActiveMouseOverlayButtons.store(0, std::memory_order_release);
-    mOverlayMouseButtonMask.store(0, std::memory_order_release);
     mCoordScaleX.store(1.0f, std::memory_order_release);
     mCoordScaleY.store(1.0f, std::memory_order_release);
 
@@ -504,19 +597,6 @@ uint64_t AndroidInputBridge::touchEventCount() const noexcept {
 }
 
 uint64_t AndroidInputBridge::keyEventCount() const noexcept { return mKeyEventCount.load(std::memory_order_relaxed); }
-
-bool AndroidInputBridge::hitTestOverlay(float x, float y) const noexcept {
-    std::lock_guard lock(mPointerMutex);
-    if (mPointerTracker.isInPassthroughExclusion(x, y)) {
-        return false;
-    }
-    return mPointerTracker.hitTestOverlay(x, y);
-}
-
-bool AndroidInputBridge::isInPassthroughExclusion(float x, float y) const noexcept {
-    std::lock_guard lock(mPointerMutex);
-    return mPointerTracker.isInPassthroughExclusion(x, y);
-}
 
 bool AndroidInputBridge::clearCapturedPointers() noexcept {
     std::lock_guard lock(mPointerMutex);
@@ -647,53 +727,38 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
     float const    x     = static_cast<float>(rawX) * mCoordScaleX.load(std::memory_order_relaxed);
     float const    y     = static_cast<float>(rawY) * mCoordScaleY.load(std::memory_order_relaxed);
     uint64_t const nowMs = monotonicNowMs();
-    mLastMouseX.store(x, std::memory_order_relaxed);
-    mLastMouseY.store(y, std::memory_order_relaxed);
-    mHasMousePos.store(true, std::memory_order_release);
-    mLastJavaMouseEventMs.store(nowMs, std::memory_order_release);
+    std::scoped_lock lock(mPointerMutex, mQueueMutex);
+    if (!mInstalled.load()) return;
+    auto& mouse       = *mMouse;
+    mouse.x           = x;
+    mouse.y           = y;
+    mouse.javaEventMs = nowMs;
 
-    int const  buttonMask           = (actionMasked == kActionCancel) ? 0 : (static_cast<int>(buttonState) & 0x7);
-    int const  prevButtons          = mOverlayMouseButtonMask.load(std::memory_order_acquire);
-    int const  activeOverlayButtons = mActiveMouseOverlayButtons.load(std::memory_order_acquire);
-    bool const inExclusion          = isInPassthroughExclusion(x, y);
-    bool const consumeAll           = !inExclusion && mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const overOverlay          = !inExclusion && hitTestOverlay(x, y);
-    bool const consume =
-        consumeAll || overOverlay || (activeOverlayButtons != 0) || (prevButtons != 0 && buttonMask == 0);
-
-    mLastJavaMouseConsumed.store(consume, std::memory_order_release);
-    if (!consume) {
-        if (prevButtons != 0) {
-            std::lock_guard lock(mQueueMutex);
-            for (int btn = 0; btn < 3; ++btn) {
-                if ((prevButtons & (1 << btn)) != 0 && mMouseQueue.size() < kMaxQueuedMouseEvents) {
-                    QueuedMouse rel{};
-                    rel.hasButton = true;
-                    rel.button    = btn;
-                    rel.down      = false;
-                    rel.timeMs    = nowMs;
-                    mMouseQueue.push_back(rel);
-                }
-            }
-            mOverlayMouseButtonMask.store(0, std::memory_order_release);
+    auto const    current    = mouse.currentRoute(mPointerTracker, mUiVisible.load());
+    constexpr int allButtons = (1 << ImGuiMouseButton_COUNT) - 1;
+    bool const    cancel     = actionMasked == kActionCancel;
+    int const     mask       = cancel ? 0 : (buttonState & allButtons);
+    int const     previous   = (cancel || actionMasked == kActionUp) ? mouse.held() : mouse.java.held;
+    int           changed    = previous ^ mask;
+    int const     pendingUps = std::exchange(mouse.pendingJavaUps, 0);
+    for (int btn = 0; btn < ImGuiMouseButton_COUNT; ++btn) {
+        int const bit = 1 << btn;
+        if (changed & bit) {
+            mouse.route(mouse.java, btn, (mask & bit) != 0, current, nowMs, mMouseQueue);
+        } else if ((pendingUps & bit) && nowMs - mouse.releasedMs[btn] <= kMouseDedupeWindowMs) {
+            changed |= bit;
         }
-        mActiveMouseOverlayButtons.store(0, std::memory_order_release);
-        return;
     }
 
-    mActiveMouseOverlayButtons.store(consumeAll ? 0 : buttonMask, std::memory_order_release);
+    // For a mixed drag, forward motion to both owners. A button edge follows
+    // only the changed buttons, including the last release outside the overlay.
+    int const routed   = changed ? changed : mouse.held();
+    mouse.javaConsumed = routed ? !mouse.includes(routed, MouseButtonRoute::Game) : current != MouseButtonRoute::Game;
+    int const moving   = mouse.held() | changed;
+    bool const sendPos = moving ? mouse.includes(moving, MouseButtonRoute::Overlay)
+                                : current == MouseButtonRoute::Overlay;
+    if (!sendPos) return;
 
-    mSawJavaMouseButtons.store(true, std::memory_order_release);
-    int const prevJavaBtns = mLastJavaMouseButtonMask.exchange(buttonMask, std::memory_order_acq_rel);
-    if (prevJavaBtns != buttonMask) {
-        mLastJavaMouseButtonMs.store(nowMs, std::memory_order_release);
-    }
-
-    int const      fallbackMask   = mLastFallbackMouseButtonMask.load(std::memory_order_acquire);
-    uint64_t const fallbackMs     = mLastFallbackMouseButtonMs.load(std::memory_order_acquire);
-    bool const     recentFallback = (nowMs >= fallbackMs) && ((nowMs - fallbackMs) <= kMouseDedupeWindowMs);
-
-    std::lock_guard lock(mQueueMutex);
     if (!mMouseQueue.empty() && mMouseQueue.back().hasPos && !mMouseQueue.back().hasButton
         && mMouseQueue.back().scrollX == 0.0f && mMouseQueue.back().scrollY == 0.0f) {
         mMouseQueue.back().x      = x;
@@ -707,26 +772,6 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
         posEv.timeMs = nowMs;
         mMouseQueue.push_back(posEv);
     }
-
-    for (int btn = 0; btn < 3; ++btn) {
-        bool const wasDown = (prevButtons & (1 << btn)) != 0;
-        bool const isDown  = (buttonMask & (1 << btn)) != 0;
-        if (wasDown != isDown) {
-            bool const fallbackAlreadyEmitted = recentFallback && (((fallbackMask >> btn) & 1) == (isDown ? 1 : 0));
-            if (!fallbackAlreadyEmitted && mMouseQueue.size() < kMaxQueuedMouseEvents) {
-                QueuedMouse btnEv{};
-                btnEv.hasPos    = true;
-                btnEv.x         = x;
-                btnEv.y         = y;
-                btnEv.hasButton = true;
-                btnEv.button    = btn;
-                btnEv.down      = isDown;
-                btnEv.timeMs    = nowMs;
-                mMouseQueue.push_back(btnEv);
-            }
-        }
-    }
-    mOverlayMouseButtonMask.store(buttonMask, std::memory_order_release);
 
     if (actionMasked == kActionScroll && (hScroll != 0.0f || vScroll != 0.0f)
         && mMouseQueue.size() < kMaxQueuedMouseEvents) {
@@ -782,16 +827,14 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
 
     uint64_t const nowMs        = monotonicNowMs();
     int const      maskedAction = action & 0xFF;
-    if (maskedAction != kActionCancel && mHasMousePos.load(std::memory_order_acquire)) {
-        uint64_t const lastMouseMs = mLastJavaMouseEventMs.load(std::memory_order_acquire);
-        if (nowMs >= lastMouseMs && (nowMs - lastMouseMs) <= kMouseDedupeWindowMs) {
-            float const dx = x - mLastMouseX.load(std::memory_order_relaxed);
-            float const dy = y - mLastMouseY.load(std::memory_order_relaxed);
+    if (maskedAction != kActionCancel) {
+        std::lock_guard lock(mQueueMutex);
+        uint64_t const lastMouseMs = mMouse->javaEventMs;
+        if (lastMouseMs && nowMs >= lastMouseMs && (nowMs - lastMouseMs) <= kMouseDedupeWindowMs) {
+            float const dx = x - mMouse->x;
+            float const dy = y - mMouse->y;
             if ((dx * dx + dy * dy) <= kMouseTouchMatchRadiusSq) {
-                bool const inExclusion = isInPassthroughExclusion(x, y);
-                return (!inExclusion && (mOverlayConsumeAll.load(std::memory_order_acquire) || hitTestOverlay(x, y)))
-                    || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0)
-                    || (!inExclusion && mLastJavaMouseConsumed.load(std::memory_order_acquire));
+                return mMouse->javaConsumed;
             }
         }
     }
@@ -852,57 +895,12 @@ bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar
 
 bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
     HookOwner::Dispatch dispatch(*mHookOwner);
-    if (!mInstalled.load()) {
-        return false;
-    }
-
-    bool const  hasPos         = mHasMousePos.load(std::memory_order_acquire);
-    float const lastX          = mLastMouseX.load(std::memory_order_relaxed);
-    float const lastY          = mLastMouseY.load(std::memory_order_relaxed);
-    bool const  inExclusion    = hasPos && isInPassthroughExclusion(lastX, lastY);
-    bool const  overlayVisible = !inExclusion && mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const  overlayActive  = (!inExclusion && hasPos && hitTestOverlay(lastX, lastY))
-                            || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0);
-#if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const uiHandlesMouse =
-        overlayVisible || overlayActive
-        || (playback::editor::input::isUiVisible() && !playback::editor::input::isGameInputCaptured());
-#else
-    bool const uiHandlesMouse = overlayVisible || overlayActive;
-#endif
-    if (!uiHandlesMouse) {
-        return false;
-    }
-
-    uint64_t const nowMs = monotonicNowMs();
-    if (button >= 0 && button < 3) {
-        uint64_t const lastJavaBtnMs = mLastJavaMouseButtonMs.load(std::memory_order_acquire);
-        int const      lastJavaBtns  = mLastJavaMouseButtonMask.load(std::memory_order_acquire);
-        bool const     bitMatches    = ((lastJavaBtns >> button) & 1) == (down ? 1 : 0);
-        if (mSawJavaMouseButtons.load(std::memory_order_acquire) && nowMs >= lastJavaBtnMs
-            && (nowMs - lastJavaBtnMs) <= kMouseDedupeWindowMs && bitMatches) {
-            return true;
-        }
-        int const prevMask = mLastFallbackMouseButtonMask.load(std::memory_order_acquire);
-        int const nextMask = down ? (prevMask | (1 << button)) : (prevMask & ~(1 << button));
-        mLastFallbackMouseButtonMask.store(nextMask, std::memory_order_release);
-        mLastFallbackMouseButtonMs.store(nowMs, std::memory_order_release);
-    }
-
-    QueuedMouse ev{};
-    ev.hasPos    = hasPos;
-    ev.x         = lastX;
-    ev.y         = lastY;
-    ev.hasButton = true;
-    ev.button    = button;
-    ev.down      = down;
-    ev.timeMs    = nowMs;
-
-    std::lock_guard lock(mQueueMutex);
-    if (mMouseQueue.size() < kMaxQueuedMouseEvents) {
-        mMouseQueue.push_back(ev);
-    }
-    return true;
+    if (button < 0 || button >= ImGuiMouseButton_COUNT) return false;
+    std::scoped_lock lock(mPointerMutex, mQueueMutex);
+    if (!mInstalled.load()) return false;
+    auto const current = mMouse->currentRoute(mPointerTracker, mUiVisible.load());
+    auto const owner   = mMouse->route(mMouse->fallback, button, down, current, monotonicNowMs(), mMouseQueue);
+    return owner != MouseButtonRoute::Game;
 }
 
 void AndroidInputBridge::enqueueKey(int keyCode, uint32_t unicodeChar, bool down) {
@@ -933,12 +931,51 @@ bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t uni
     ctx.uiVisible          = ctx.uiVisible || playback::editor::input::isUiVisible();
     ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();
     ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
+    // AndroidModEntry clears editorContext under this lock before stopping playback.
+    std::unique_lock<std::mutex> contextLock;
+    if (keyCode == kKeyCodeF1 && down) contextLock = std::unique_lock(game::activeContext().mutex);
 #endif
     std::lock_guard lock(mQueueMutex);
     bool const      ctrl = mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeCtrlLeft))
                         || mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeCtrlRight));
     bool const      alt  = mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeAltLeft))
                         || mKeyRouter.isPhysicalKeyDown(static_cast<uint32_t>(kKeyCodeAltRight));
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    if (keyCode == kKeyCodeF1) {
+        if (mF1RecoveryHeld) {
+            mF1RecoveryHeld = down;
+            return false;
+        }
+        bool const held = mKeyRouter.isPhysicalKeyDown(keyCode);
+        if (held && !mKeyRouter.hasGamePressedKey(keyCode)) {
+            // Hiding releases ImGui's keys before the physical up can arrive.
+            if (!down) (void)mKeyRouter.routeKey(keyCode, false, 0, ctx);
+            return false;
+        }
+        bool const shift = mKeyRouter.isPhysicalKeyDown(kKeyCodeShiftLeft)
+                        || mKeyRouter.isPhysicalKeyDown(kKeyCodeShiftRight);
+        if (down && !held && !ctrl && !alt && !shift && !ctx.nativeMenuOpen && !ctx.uiKeyboardCaptured
+            && !ctx.blockNativePause && !exporting::isExportActivityActive()
+            && !exporting::isOfflineRenderActivityActive()) {
+            auto* editor = game::activeContext().editorContext;
+            if (editor && editor->editorVisible()) {
+                // Hidden frames skip EditorRootView. Recover here and keep the
+                // entire press out of ImGui, including repeats after recovery.
+                if (editor->editorUiHidden()) {
+                    state::EditorAction action{};
+                    action.type  = state::EditorActionType::SetEditorUiHidden;
+                    action.value = false;
+                    editor->submit(std::move(action));
+                    mF1RecoveryHeld = true;
+                    return false;
+                }
+                // The visible editor owns the ordinary F1 shortcut even when
+                // Android otherwise passes non-modal keys through to the game.
+                ctx.allowPassthroughKeys = false;
+            }
+        }
+    }
+#endif
     ctx.isChatOrCommandKey =
         !ctrl && !alt
         && (keyCode == static_cast<uint32_t>(kKeyCodeT) || keyCode == static_cast<uint32_t>(kKeyCodeSlash));
@@ -966,6 +1003,8 @@ void AndroidInputBridge::clearQueuesAndPointers() {
         mTouchQueue.clear();
         mPassthroughTouchQueue.clear();
         mKeyRouter.reset();
+        mF1RecoveryHeld = false;
+        *mMouse         = {};
         mMouseQueue.clear();
     }
     (void)clearCapturedPointers();
@@ -987,10 +1026,7 @@ void AndroidInputBridge::clearQueuesAndPointers() {
 
 void AndroidInputBridge::releaseAllForPause() {
     (void)clearCapturedPointers();
-    mActiveMouseOverlayButtons.store(0, std::memory_order_release);
-    mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
-    int const      heldButtons = mOverlayMouseButtonMask.exchange(0, std::memory_order_acq_rel);
-    uint64_t const nowMs       = monotonicNowMs();
+    uint64_t const nowMs = monotonicNowMs();
 
     mPendingPointerReset.store(true, std::memory_order_release);
 
@@ -1000,8 +1036,14 @@ void AndroidInputBridge::releaseAllForPause() {
     mActivePassthroughPointers.clear();
     playback::editor::input::setGameTouchActive(false);
     mKeyRouter.onFocusLost();
+    mF1RecoveryHeld = false;
+    // Include releases pending delivery to EGL, even on a second pause before drain.
+    int heldButtons = mMouse->held();
+    for (auto const& ev : mMouseQueue) {
+        if (ev.hasButton && !ev.down) heldButtons |= 1 << ev.button;
+    }
     mMouseQueue.clear();
-    for (int btn = 0; btn < 3; ++btn) {
+    for (int btn = 0; btn < ImGuiMouseButton_COUNT; ++btn) {
         if ((heldButtons & (1 << btn)) != 0) {
             QueuedMouse rel{};
             rel.hasButton = true;
@@ -1011,12 +1053,13 @@ void AndroidInputBridge::releaseAllForPause() {
             mMouseQueue.push_back(rel);
         }
     }
+    *mMouse = {};
     QueuedTouch const cancel{kActionCancel, 0, 0.0f, 0.0f, nowMs};
     mTouchQueue.push_back(cancel);
     mPassthroughTouchQueue.push_back(cancel);
 }
 
-void AndroidInputBridge::drainFrameToImGui(
+bool AndroidInputBridge::drainFrameToImGui(
     ImGuiIO& io,
     float    surfaceWidth,
     float    surfaceHeight,
@@ -1048,6 +1091,11 @@ void AndroidInputBridge::drainFrameToImGui(
         mGesture.reset();
         mPassthroughGesture.reset();
     }
+
+    bool const drainedPointerEvent = !touches.empty() || !passthroughTouches.empty()
+                                  || std::any_of(mice.begin(), mice.end(), [](QueuedMouse const& ev) {
+                                         return ev.hasButton || ev.scrollX != 0.0f || ev.scrollY != 0.0f;
+                                     });
 
     auto& tracker = core::ui::globalInputModeTracker();
     if (!touches.empty() || !passthroughTouches.empty()) {
@@ -1291,6 +1339,9 @@ void AndroidInputBridge::drainFrameToImGui(
         }
         mParkCursorNextFrame = false;
     }
+
+    return drainedPointerEvent || !mActivePointers.empty() || mPrimaryPointerId.has_value()
+        || mPassthroughGesture.activeTouchCount() > 0;
 }
 
 } // namespace playback::platform::android
@@ -1304,6 +1355,9 @@ void syncFrame() {}
 void setUiVisible(bool visible) {
     detail::storeUiVisible(visible);
     platform::android::AndroidInputBridge::instance().onUiVisibleChanged(visible);
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(
+        isUiVisible(), isGameInputCaptured()
+    );
 }
 
 void setGameInputCaptured(bool captured) {
@@ -1311,6 +1365,9 @@ void setGameInputCaptured(bool captured) {
     if (captured && changed) {
         platform::android::AndroidInputBridge::instance().onGameInputCapturedChanged(true);
     }
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(
+        isUiVisible(), isGameInputCaptured()
+    );
 }
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
@@ -1322,6 +1379,7 @@ void releaseKeysForFocusLoss() { platform::android::AndroidInputBridge::instance
 void resetInputState() {
     detail::resetVisibilityAtomics();
     platform::android::AndroidInputBridge::instance().releaseAllForPause();
+    platform::android::AndroidGameRuntime::instance().setInterruptionInputState(false, false);
 }
 
 } // namespace playback::editor::input

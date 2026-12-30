@@ -5,8 +5,9 @@
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/replay/EntityRenderPoseStore.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ObserverStateLease.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/model/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -44,6 +45,10 @@ struct Context;
 }
 
 namespace playback::platform::android {
+
+namespace detail {
+struct ScopedMcSharedPtr;
+}
 
 // Player state vectors use eye height; teleport requests and observer samples use feet.
 [[nodiscard]] constexpr float playerFeetToEyeY(float feetY) noexcept { return feetY + core::camera::kPlayerEyeHeight; }
@@ -100,7 +105,8 @@ struct DimensionTeleportResult {
 using DimensionCompletion = std::function<void(DimensionTeleportResult)>;
 
 struct PersistentBlockApplyResult {
-    uint32_t applied{}, wrongDimension{}, deferred{}, dropped{};
+    uint32_t                                              applied{}, wrongDimension{}, dropped{};
+    std::vector<core::format::PersistentBlockUpdateEntry> deferred;
 };
 
 // View supplies level names as an additional check for queued native writes.
@@ -292,6 +298,9 @@ public:
     [[nodiscard]] bool                      canLaunchReplayWorld() const noexcept;
     [[nodiscard]] bool                      canChangeDimension() const noexcept;
     [[nodiscard]] bool                      isInServer() const noexcept;
+    // On the game thread, covers remote server, local integrated server, and startup/teardown;
+    // off-thread callers fall back to the cached remote-only flag.
+    [[nodiscard]] bool                      isAnyServerActive() const noexcept;
     [[nodiscard]] bool                      isLeaveGameDone() const noexcept;
     [[nodiscard]] bool                      isPacketCaptureReady() const noexcept;
     [[nodiscard]] bool                      isPacketReplayReady() const noexcept;
@@ -313,6 +322,7 @@ public:
     static void commitObserverPark() noexcept {
         if (gActiveRenderPoseScope) gActiveRenderPoseScope->abandonRestore();
     }
+    void resetTurnTrackingState() noexcept;
     [[nodiscard]] uint64_t              worldSessionId() const noexcept;
     [[nodiscard]] uint64_t              connectionId() const noexcept { return mConnectionId.load(std::memory_order_acquire); }
     [[nodiscard]] uint64_t              ensureConnectionId() noexcept;
@@ -322,10 +332,15 @@ public:
     [[nodiscard]] bool                  hasIndependentClientTick() const noexcept {
         return mClientInstanceOnTickHooked.load(std::memory_order_acquire);
     }
-    static constexpr uint8_t kTopScreenFlagPause          = 1u << 0;
-    static constexpr uint8_t kTopScreenFlagNonHud         = 1u << 1;
-    static constexpr uint8_t kTopScreenFlagNonEmpty       = 1u << 2;
-    static constexpr uint8_t kTopScreenFlagReplayPoppable = 1u << 3;
+    static constexpr uint8_t kTopScreenFlagPause            = 1u << 0;
+    static constexpr uint8_t kTopScreenFlagNonHud           = 1u << 1;
+    static constexpr uint8_t kTopScreenFlagNonEmpty         = 1u << 2;
+    static constexpr uint8_t kTopScreenFlagReplayPoppable   = 1u << 3;
+    static constexpr uint8_t kTopScreenFlagStartMenuOnStack = 1u << 4;
+
+    // ::ui::SceneType::StartMenuScene alone. MultiControllerInputScene is shared with OreUI.
+    static constexpr uint32_t kStartMenuScene = 0x10u;
+    [[nodiscard]] std::optional<bool> isOnSceneStack(uint32_t sceneTypeMask) const noexcept;
 
     [[nodiscard]] std::string currentTopScreen() const;
     [[nodiscard]] uint8_t     topScreenFlags() const noexcept {
@@ -339,6 +354,9 @@ public:
     }
     [[nodiscard]] bool                      hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool                      isOnGameThread() const noexcept;
+    // A non-explicit baseline (including -1) still masks the temporary native mode.
+    [[nodiscard]] std::optional<int32_t>
+    observerBaselineGameType(core::replay::ObserverOwnerIdentity const& current) const noexcept;
     bool                                    popTopScreenIfExpected(std::string_view expected);
     [[nodiscard]] bool                      hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<game::Vec3> clipCameraRay(game::Vec3 anchor, game::Vec3 target) const;
@@ -389,6 +407,93 @@ public:
     [[nodiscard]] PersistentBlockApplyResult
                        applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
     [[nodiscard]] bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
+
+    struct PendingItemRegistry {
+        uint64_t    generation{};
+        std::string bytes;
+    };
+
+    void setReplayLaunchConfig(
+        std::string startGame,
+        std::string itemRegistry,
+        std::string resourcePacksInfo,
+        std::string resourcePackStack,
+        bool        enableServerResourcePacks
+    ) {
+        std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
+        std::lock_guard registryLock(mRegistryMutex);
+        std::lock_guard lock(mReplayLaunchMutex);
+        auto packs = enableServerResourcePacks && !resourcePacksInfo.empty() && !resourcePackStack.empty()
+            ? std::make_shared<ReplayPackSnapshot const>(ReplayPackSnapshot{
+                  mReplayLaunchGeneration + 1, std::move(resourcePacksInfo), std::move(resourcePackStack)
+              })
+            : nullptr;
+        auto startGameSnap = !startGame.empty()
+            ? std::make_shared<ReplayStartGameSnapshot const>(
+                  ReplayStartGameSnapshot{mReplayLaunchGeneration + 1, std::move(startGame)}
+              )
+            : nullptr;
+        ++mReplayLaunchGeneration;
+        mReplayLaunchActive              = true;
+        mReplayEnableServerResourcePacks = enableServerResourcePacks;
+        mReplayStartGame                 = std::move(startGameSnap);
+        mReplayItemRegistryBytes         = std::move(itemRegistry);
+        mReplayPacks                     = std::move(packs);
+        resetCustomBlockState();
+        retiredStack                     = std::move(mPendingReplayStack);
+        mHasRecordedItemRegistry.store(!mReplayItemRegistryBytes.empty(), std::memory_order_release);
+        mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
+        mLoggedStartGameAnchorWarning.store(false, std::memory_order_release);
+    }
+
+    void clearReplayLaunchConfig() {
+        std::shared_ptr<detail::ScopedMcSharedPtr> retiredStack;
+        std::lock_guard registryLock(mRegistryMutex);
+        std::lock_guard lock(mReplayLaunchMutex);
+        ++mReplayLaunchGeneration;
+        mReplayLaunchActive              = false;
+        mReplayEnableServerResourcePacks = false;
+        mReplayStartGame.reset();
+        mReplayItemRegistryBytes.clear();
+        mReplayPacks.reset();
+        resetCustomBlockState();
+        retiredStack = std::move(mPendingReplayStack);
+        mHasRecordedItemRegistry.store(false, std::memory_order_release);
+        mLoggedItemRegistrySubWarning.store(false, std::memory_order_release);
+        mLoggedStartGameAnchorWarning.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool hasRecordedItemRegistry() const noexcept {
+        return mHasRecordedItemRegistry.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::optional<PendingItemRegistry> claimPendingItemRegistry() {
+        std::lock_guard lock(mReplayLaunchMutex);
+        if (!mReplayLaunchActive || mReplayItemRegistryBytes.empty()) return std::nullopt;
+        return PendingItemRegistry{mReplayLaunchGeneration, std::exchange(mReplayItemRegistryBytes, {})};
+    }
+
+    void restorePendingItemRegistry(PendingItemRegistry pending) {
+        if (pending.bytes.empty()) return;
+        std::lock_guard lock(mReplayLaunchMutex);
+        if (!mReplayLaunchActive || mReplayLaunchGeneration != pending.generation) return;
+        if (!mReplayItemRegistryBytes.empty()) return;
+        mReplayItemRegistryBytes = std::move(pending.bytes);
+    }
+
+    [[nodiscard]] bool takeStartGameAnchorWarningOnce() noexcept {
+        return !mLoggedStartGameAnchorWarning.exchange(true, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] bool hasRecordedStartGame() const noexcept {
+        std::lock_guard lock(mReplayLaunchMutex);
+        return mReplayLaunchActive && mReplayStartGame && !mStartGameDispatchBlocked;
+    }
+    void               beginRecordedCustomBlocks() noexcept;
+    void               applyRecordedCustomBlocks(void* level = nullptr) noexcept;
+    [[nodiscard]] bool hasPendingCustomBlocks() const noexcept {
+        return mHasPendingCustomBlocks.load(std::memory_order_acquire);
+    }
 
     using LaunchWorldCallback = std::function<void(bool, std::string)>;
     void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);
@@ -450,6 +555,14 @@ public:
     void                                                 grantPendingOfflineReplayTick();
     void                                                 endOfflineReplayTickGrant();
     void                                                 setExportThrottlingDisabled(bool disable);
+    void setInterruptionInputState(bool uiVisible, bool gameInputCaptured) noexcept;
+    void                                                 allowNextPauseMenu() noexcept;
+    void                                                 clearAllowNextPauseMenu() noexcept;
+    void                                                 requestNativePauseMenuOpen() noexcept;
+    void                                                 flushPendingNativePauseMenu(void* ci) noexcept;
+    void                                                 applyExportEcoMode(bool active) noexcept;
+    void                                                 recoverEcoModeAfterInterruptedExport() noexcept;
+    [[nodiscard]] bool                                   hasIdleGuardHooks() const noexcept;
 
     [[nodiscard]] bool configureExportRenderSize(uint32_t width, uint32_t height);
     void               restoreExportRenderSize();
@@ -547,6 +660,7 @@ public:
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool                        hasObservedLocalDimension() const noexcept;
     [[nodiscard]] bool                        isDimensionTransitionScreenVisible() const noexcept;
+    [[nodiscard]] bool                        isWaitingForDimensionAck() const noexcept;
     [[nodiscard]] DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
     void               requestDimensionTeleport(DimensionTeleportRequest request, DimensionCompletion completion);
     void               cancelObserverServerTeleport(std::shared_ptr<std::atomic_bool> const& cancel) noexcept;
@@ -638,6 +752,7 @@ public:
     void onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting);
 
 private:
+    [[nodiscard]] static uint64_t observerRuntimeId(void* player) noexcept;
     bool emitClientTick(bool authorized);
     AndroidGameRuntime();
     ~AndroidGameRuntime();
@@ -743,7 +858,7 @@ private:
     ) const;
     void processPendingBlockPick();
     void clearBlockPickState();
-    void publishPacket(uint16_t id, game::PacketDirection direction, std::string_view payload, void const* packet);
+    bool publishPacket(uint16_t id, game::PacketDirection direction, std::string_view payload, void const* packet);
     struct PendingDimensionTeleport {
         DimensionTeleportRequest request;
         DimensionCompletion      completion;
@@ -756,7 +871,6 @@ private:
     bool executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
     void refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
-    void resetTurnTrackingState() noexcept;
     void const*        getOrCreateProxyDispatcher(void const* origHandler);
     uintptr_t          getOrCreateProxyPacketVtable(uintptr_t origVtable);
     void               clearCapturedNetworkState();
@@ -893,7 +1007,7 @@ private:
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
     std::atomic<int32_t> mLocalDimensionId{-1};
-    std::atomic<int32_t> mLocalGameType{};
+    std::atomic<int32_t> mLocalGameType{-1};
     // Stays false until a real id is published, then true until the world is left or reset.
     LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
     std::atomic<bool>                       mDimensionTransitionScreen{false};
@@ -903,7 +1017,7 @@ private:
     std::string                             mObservedWorldName;
     bool                                    mClientAvailable{false};
     bool                                    mLocalPlayerAvailable{false};
-    bool                                    mLocalDimensionWaitingForAck{false};
+    std::atomic<bool>                       mLocalDimensionWaitingForAck{false};
     uint64_t                                mLocalIdentityWorldSessionId{0};
     std::optional<int64_t>                  mLocalPlayerUniqueId;
     uint64_t                                mLocalPlayerRuntimeId{0};
@@ -1149,6 +1263,41 @@ private:
     std::unique_ptr<PackOwnership> mPackOwnership;
     std::filesystem::path          mActivePackMountDir;
     std::filesystem::path          mActivePackSharedTempDir;
+
+    // Always acquire registry before launch when both are needed. Native calls can reenter
+    // on this thread; never hold the launch mutex across them.
+    std::recursive_mutex mRegistryMutex;
+    enum class BlockPhase { Idle, Pending, Applying, Applied, Failed };
+    BlockPhase mBlockPhase{BlockPhase::Idle};
+    bool       mStartGameDispatchBlocked{false}; // protected by mReplayLaunchMutex
+
+    void resetCustomBlockState() noexcept { // both locks held
+        mBlockPhase               = BlockPhase::Idle;
+        mStartGameDispatchBlocked = false;
+        mHasPendingCustomBlocks.store(false, std::memory_order_release);
+    }
+
+    mutable std::mutex mReplayLaunchMutex;
+    uint64_t           mReplayLaunchGeneration{0};
+    bool               mReplayLaunchActive{false};
+    bool               mReplayEnableServerResourcePacks{false};
+    struct ReplayStartGameSnapshot {
+        uint64_t    generation{};
+        std::string bytes;
+    };
+    std::shared_ptr<ReplayStartGameSnapshot const> mReplayStartGame;
+    std::string                                    mReplayItemRegistryBytes;
+    struct ReplayPackSnapshot {
+        uint64_t    generation;
+        std::string info;
+        std::string stack;
+    };
+    std::shared_ptr<ReplayPackSnapshot const>  mReplayPacks;
+    std::shared_ptr<detail::ScopedMcSharedPtr> mPendingReplayStack;
+    std::atomic<bool>                          mHasRecordedItemRegistry{false};
+    std::atomic<bool>                          mHasPendingCustomBlocks{false};
+    std::atomic<bool>                          mLoggedItemRegistrySubWarning{false};
+    std::atomic<bool>                          mLoggedStartGameAnchorWarning{false};
 };
 
 } // namespace playback::platform::android

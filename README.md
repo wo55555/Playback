@@ -5,7 +5,7 @@
   <p>An open-source Minecraft Bedrock replay recorder and cinematic camera editor for LeviLamina on Windows x64 and experimental PreLoader on Android ARM64, with experimental video export on both platforms.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.5.0-4c8bf5?style=flat-square" alt="Playback v0.5.0">
+    <img src="https://img.shields.io/badge/release-v0.5.1-4c8bf5?style=flat-square" alt="Playback v0.5.1">
     <img src="https://img.shields.io/badge/Minecraft%20Bedrock-Windows%20x64-62b47a?style=flat-square" alt="Minecraft Bedrock for Windows x64">
     <img src="https://img.shields.io/badge/Android%20ARM64-experimental-e69f00?style=flat-square" alt="Android ARM64 experimental">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 license"></a>
@@ -48,13 +48,13 @@ Playback records client-visible Minecraft Bedrock sessions into portable replay 
 ### Windows x64 (LeviLamina)
 
 1. Create or select a clean LeviLamina client instance for the target Minecraft version.
-2. Install the matching Playback variant through LeviLauncher/Lip (for example `lip install github.com/wo55555/Playback@0.5.0#client_mc26_20`) or extract `Playback-mc<ver>-windows-x64.zip` from Releases.
+2. Install the matching Playback variant through LeviLauncher/Lip (for example `lip install github.com/wo55555/Playback@0.5.1#client_mc26_20`) or extract `Playback-mc<ver>-windows-x64.zip` from Releases.
 3. Launch the game, record with `record start` / `record pause` / `record stop` (or the pause-menu recording buttons), then open the exported replay from the main-menu **Playback** browser.
 
 ### Android ARM64 (Experimental, LeviLauncher / PreLoader)
 
 1. Install a supported Minecraft Bedrock `arm64-v8a` (`1.26.1x`–`1.26.6x`) instance in LeviLauncher with PreLoader enabled.
-2. Import the universal `playback-android-0.5.0-arm64-v8a.levipack` package as a native preload mod.
+2. Import the universal `playback-android-0.5.1-arm64-v8a.levipack` package as a native preload mod.
 3. Launch the game and use the floating launcher pill or main-menu **Playback** entry to record, browse replays, and edit cameras in the touch-first workspace.
 
 See the [installation and usage guide](docs/getting-started.md) for screenshots, exact Lip commands, manual installation, Android touch controls, recording, and replay instructions.
@@ -120,7 +120,7 @@ See the [installation and usage guide](docs/getting-started.md) for screenshots,
 
 ## Latest Changes
 
-`v0.5.0` brings Windows x64 and experimental Android ARM64 builds together in one release. On Android, start recording from the floating pill, drag the timeline to scrub through a replay, and frame shots with the virtual joystick and orbit pad. You can export video and audio directly on the device.
+`v0.5.1` adds free-camera roll and precise rotation shortcuts, improves first-person replay and terrain recovery, and makes the compact editor more responsive. Android now supports recorded custom blocks and installation through Lip.
 
 > [!CAUTION]
 > Playback releases are still prereleases and may make incompatible format or configuration changes. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up existing recordings and projects before upgrading; no migration is provided.
@@ -134,7 +134,7 @@ See the full [changelog](CHANGELOG.md) for release history and detailed changes.
 
 ### Windows x64 (LeviLamina)
 
-The `v0.5.0` release includes five Windows ZIPs, `playback-ui.mcpack`, and the universal Android `.levipack`. Choose the Windows variant that matches your Minecraft and LeviLamina versions.
+The `v0.5.1` release includes five Windows ZIPs, `playback-ui.mcpack`, and the universal Android `.levipack`. Choose the Windows variant that matches your Minecraft and LeviLamina versions.
 
 | Target ID | Minecraft / LeviLamina | Lip variant | Windows ZIP asset | Status |
 | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ All Windows targets run as client-only LeviLamina mods on Windows x64. The `win-
 
 | Package | ABI / Loader | Supported Minecraft Bedrock Android | Status |
 | --- | --- | --- | --- |
-| `playback-android-0.5.0-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) | Experimental |
+| `playback-android-0.5.1-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) | Experimental |
 
 The Android package is a single universal binary that adapts across `1.26.1x`–`1.26.6x` via runtime symbol resolution.
 
@@ -215,7 +215,7 @@ No. Every recorded dimension change splits the camera timeline, including transi
 
 ### Which Playback build should I install?
 
-Use the matching entry in [Compatibility](#compatibility). On Windows, match your Minecraft and LeviLamina version (`26.51.*` uses `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`, and `win-x64-26.60` / `client_mc26_60` supports only Minecraft `1.26.60.5` with LeviLamina `>=26.60.12 <26.61.0`). On Android ARM64, install the single universal `playback-android-0.5.0-arm64-v8a.levipack` package for `1.26.1x`–`1.26.6x`.
+Use the matching entry in [Compatibility](#compatibility). On Windows, match your Minecraft and LeviLamina version (`26.51.*` uses `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`, and `win-x64-26.60` / `client_mc26_60` supports only Minecraft `1.26.60.5` with LeviLamina `>=26.60.12 <26.61.0`). On Android ARM64, install the single universal `playback-android-0.5.1-arm64-v8a.levipack` package for `1.26.1x`–`1.26.6x`.
 
 ## Development Status and Roadmap
 

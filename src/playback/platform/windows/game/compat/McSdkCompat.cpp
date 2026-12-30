@@ -12,7 +12,8 @@
 #include "mc-external/IOptionRegistry.h"
 #endif
 
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/utils/AbiCompat.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/sym/GameSymbols.h"
@@ -156,6 +157,10 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace playback::platform::windows::mc {
+core::protocol::ReplayPacketIsolationContext replayIsolationContext(::Packet const&, game::SimulationMode const&);
+}
 
 namespace playback::game::compat {
 
@@ -555,8 +560,8 @@ struct PlaybackCorrectPlayerMovePredictionHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
-        core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive = platform::windows::mc::isolate(&packet);
+        auto const mode = platform::windows::mc::simulationMode();
+        auto const context = platform::windows::mc::replayIsolationContext(packet, mode);
         if (core::protocol::decideReplayPacketIsolation(
                 context,
                 static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
@@ -584,11 +589,7 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
 
     void detour(NetworkIdentifier const& source, MovePlayerPacket const& packet) {
         auto const mode = platform::windows::mc::simulationMode();
-        core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive               = mode.isolated;
-        context.worldJoined                = mode.joined;
-        context.dimensionTransitionPending = mode.joined && !mode.suppressServerSubTick;
-        context.injected                   = game::Context::syntheticPacket == &packet;
+        auto const context = platform::windows::mc::replayIsolationContext(packet, mode);
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {
             return;
@@ -1107,8 +1108,14 @@ bool hookClientMoveIsolation(bool enable) {
         if (correctMoveInstalled && CorrectMoveHook::unhook()) correctMoveInstalled = false;
         return !correctMoveInstalled && !movePlayerInstalled;
 #else
-        (void)enable;
-        return true;
+        if (!enable) return true;
+        playback::log::error(
+            game::activeContext(),
+            "Cannot install client movement isolation for {}: required network handler or movement packet SDK headers "
+            "are missing and dispatcher movement filtering is disabled",
+            profiles::kActiveProfile.targetId
+        );
+        return false;
 #endif
     }
 }

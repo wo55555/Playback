@@ -3,8 +3,9 @@
 #include "testing/replay_tick_driver.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -292,6 +293,112 @@ TEST(ReplayCameraControllerTest, ThirdPersonPreviewClipsAlongSubjectViewRay) {
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     EXPECT_TRUE(frame.thirdPersonValue);
     expectClippedFollow(frame, followEye.yaw, followEye.pitch);
+}
+
+TEST(ChunkInjectionQueueTest, TerrainColumnReadiness) {
+    for (bool allowPlaceholder : {false, true}) {
+        EXPECT_FALSE(terrainColumnReady(false, false, allowPlaceholder));
+        EXPECT_FALSE(terrainColumnReady(false, true, allowPlaceholder));
+        EXPECT_TRUE(terrainColumnReady(true, false, allowPlaceholder));
+        EXPECT_EQ(terrainColumnReady(true, true, allowPlaceholder), allowPlaceholder);
+        EXPECT_EQ(
+            terrainInjectionColumnReady(false, false, allowPlaceholder),
+            terrainColumnReady(false, false, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(false, true, allowPlaceholder),
+            terrainColumnReady(false, true, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(true, false, allowPlaceholder),
+            terrainColumnReady(true, false, allowPlaceholder)
+        );
+        EXPECT_EQ(
+            terrainInjectionColumnReady(true, true, allowPlaceholder),
+            terrainColumnReady(true, true, allowPlaceholder)
+        );
+    }
+    EXPECT_FALSE(terrainSerializationColumnReady(false, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(false, true));
+    EXPECT_TRUE(terrainSerializationColumnReady(true, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(true, true));
+    EXPECT_FALSE((core::recording::ColumnState{false, false, {}}.ready()));
+    EXPECT_FALSE((core::recording::ColumnState{false, true, {}}.ready()));
+    EXPECT_TRUE((core::recording::ColumnState{true, false, {}}.ready()));
+    EXPECT_FALSE((core::recording::ColumnState{true, true, {}}.ready()));
+}
+
+TEST(ChunkInjectionQueueTest, TerrainSerializationPlaceholderAndRealAirMatrix) {
+    using State  = TerrainSectionState;
+    using Action = TerrainSerializeAction;
+    // Loaded placeholder column is injection-ready only during isolated replay, never serializable.
+    EXPECT_TRUE(terrainInjectionColumnReady(true, true, true));
+    EXPECT_FALSE(terrainInjectionColumnReady(true, true, false));
+    EXPECT_FALSE(terrainSerializationColumnReady(true, true));
+    // Real air section is non-placeholder, so serialization stays enabled for Normal/Processed/Finished.
+    EXPECT_TRUE(terrainSerializationColumnReady(true, false));
+    for (State state : {State::Normal, State::Processed, State::Finished}) {
+        EXPECT_EQ(planTerrainSerialization(false, state), Action::Serialize);
+        EXPECT_EQ(planTerrainSerialization(true, state), Action::SkipPlaceholder);
+    }
+    for (State state : {State::NeedsRequest, State::Received, State::Processing, State::WaitingCache, State::Other}) {
+        EXPECT_EQ(planTerrainSerialization(false, state), Action::Busy);
+        EXPECT_EQ(planTerrainSerialization(true, state), Action::SkipPlaceholder);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, TerrainSectionStateMatrix) {
+    using State  = TerrainSectionState;
+    using Action = TerrainSerializeAction;
+    struct Case {
+        State  state;
+        bool   readable;
+        Action serialization;
+        bool   injectionBusy;
+    };
+    constexpr Case cases[]{
+        {State::Normal, true, Action::Serialize, false},
+        {State::NeedsRequest, true, Action::Busy, false},
+        {State::Received, false, Action::Busy, true},
+        {State::Processing, false, Action::Busy, true},
+        {State::WaitingCache, false, Action::Busy, true},
+        {State::Processed, false, Action::Serialize, true},
+        {State::Finished, true, Action::Serialize, false},
+        {State::Other, false, Action::Busy, false},
+    };
+    for (auto const& c : cases) {
+        EXPECT_EQ(terrainSectionReadable(c.state), c.readable);
+        EXPECT_EQ(planTerrainSerialization(false, c.state), c.serialization);
+        EXPECT_EQ(planTerrainSerialization(true, c.state), Action::SkipPlaceholder);
+        EXPECT_EQ(terrainInjectionBusy(c.state), c.injectionBusy);
+    }
+}
+
+TEST(ChunkInjectionQueueTest, TerrainInjectionAdmission) {
+    using Result = TerrainSectionResult;
+    using Action = TerrainInjectionAction;
+    constexpr auto low  = std::numeric_limits<std::int32_t>::min();
+    constexpr auto high = std::numeric_limits<std::int32_t>::max();
+    constexpr auto wide = terrainSectionPosition(high, low, low, 1, -1, -1);
+    EXPECT_EQ(wide.x, std::int64_t{high} + 1);
+    EXPECT_EQ(wide.y, std::int64_t{low} - 1);
+    EXPECT_EQ(wide.z, std::int64_t{low} - 1);
+    EXPECT_EQ(planTerrainInjection(wide, Result::Other, true), Action::Ignore);
+    EXPECT_EQ(planTerrainInjection({wide.x, 0, 0}, Result::Success, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, 0, wide.z}, Result::AllAir, true), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, -129, 0}, Result::Success, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({0, 128, 0}, Result::AllAir, false), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({low, -128, high}, Result::Success, false), Action::Apply);
+    EXPECT_EQ(planTerrainInjection({high, 127, low}, Result::Success, true), Action::Invalid);
+    EXPECT_EQ(planTerrainInjection({high, 127, low}, Result::AllAir, true), Action::ResetAir);
+    EXPECT_EQ(planTerrainInjection({}, Result::AllAir, false), Action::ResetAirAndApply);
+}
+
+TEST(ChunkInjectionQueueTest, TerrainAllAirWireLayout) {
+    EXPECT_TRUE(terrainEncodeAllAir(false, true));
+    EXPECT_FALSE(terrainEncodeAllAir(false, false));
+    EXPECT_FALSE(terrainEncodeAllAir(true, true));
+    EXPECT_FALSE(terrainEncodeAllAir(true, false));
 }
 
 TEST(ReplayChunkScheduleTest, LocatesTicksAcrossMultiChunkScheduleAndClampsOutOfRange) {
@@ -631,6 +738,45 @@ TEST(DeferredSeekMoveCoalescerTest, CoalescesPerActorToLatestSamplePreservingFir
     auto const remaining = coalescer.takeLatestMoves();
     ASSERT_EQ(remaining.size(), 1u);
     EXPECT_EQ(remaining[0].actorUniqueId, 300);
+}
+
+TEST(ReplayMemorySoundCacheTest, ValidatesPayloadSizeAndSoundParameters) {
+    using Spec = MemorySoundRequestSpec;
+    constexpr std::size_t limit = 16u * 1024u * 1024u;
+    EXPECT_FALSE(isValidMemorySoundRequest({0}));
+    EXPECT_TRUE(isValidMemorySoundRequest({limit}));
+    EXPECT_FALSE(isValidMemorySoundRequest({limit + 1}));
+    EXPECT_TRUE(isValidMemorySoundRequest({.byteSize = 1, .volume = 0.0f}));
+    EXPECT_FALSE(isValidMemorySoundRequest({.byteSize = 1, .pitch = 0.0f}));
+    for (auto field : {&Spec::volume, &Spec::pitch, &Spec::minDistance, &Spec::maxDistance}) {
+        Spec request{1};
+        request.*field = -1.0f;
+        EXPECT_FALSE(isValidMemorySoundRequest(request));
+        request.*field = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_FALSE(isValidMemorySoundRequest(request));
+    }
+}
+
+TEST(ReplayMemorySoundCacheTest, ValidatesFiniteListenerCoordinatesAndOptionalMasterGain) {
+    auto const nan = std::numeric_limits<float>::quiet_NaN();
+    auto const inf = std::numeric_limits<float>::infinity();
+    EXPECT_TRUE(isValidAudioListenerPos(-1.0f, 0.0f, 1.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(nan, 0.0f, 0.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(0.0f, inf, 0.0f));
+    EXPECT_FALSE(isValidAudioListenerPos(0.0f, 0.0f, -inf));
+
+    EXPECT_TRUE(isValidMasterGain(std::nullopt));
+    EXPECT_TRUE(isValidMasterGain(0.0f));
+    EXPECT_TRUE(isValidMasterGain(1.0f));
+    EXPECT_FALSE(isValidMasterGain(-1.0f));
+    EXPECT_FALSE(isValidMasterGain(nan));
+    EXPECT_FALSE(isValidMasterGain(inf));
+}
+
+TEST(ReplayMemorySoundCacheTest, EvictsAtActiveVoiceLimit) {
+    EXPECT_FALSE(shouldEvictMemorySoundVoice(63));
+    EXPECT_TRUE(shouldEvictMemorySoundVoice(64));
+    EXPECT_TRUE(shouldEvictMemorySoundVoice(65));
 }
 
 TEST(ReplayMemorySoundCacheTest, FormatsContentAddressedArchivePath) {

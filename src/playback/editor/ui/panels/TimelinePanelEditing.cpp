@@ -792,7 +792,7 @@ bool TimelinePanel::addTimeOfDayKeyframeAt(EditorFrameContext const& ctx, int ti
     EditorAction action{EditorActionType::AddTimeOfDayKeyframe};
     action.tick          = tick;
     action.secondaryTick = timeOfDay;
-    action.kind          = static_cast<int>(state::editing::model::CameraInterpolationType::Linear);
+    action.interpolation = state::editing::model::CameraInterpolationType::Linear;
     ctx.submitAction(std::move(action));
     queueTimeOfDayKeyframeSelection(tick);
     return true;

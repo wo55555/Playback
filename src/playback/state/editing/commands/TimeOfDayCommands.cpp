@@ -95,7 +95,11 @@ void SetTimeOfDayTrackLocked::execute(model::EditorStateExt& state) {
 void        SetTimeOfDayTrackLocked::undo(model::EditorStateExt& state) { restore(mBefore, state); }
 std::string SetTimeOfDayTrackLocked::label() const { return "playback.refactorEditor.history.setTimeOfDayTrackLocked"; }
 
-AddTimeOfDayKeyframe::AddTimeOfDayKeyframe(int tick, int timeOfDay, model::CameraInterpolationType interpolationType)
+AddTimeOfDayKeyframe::AddTimeOfDayKeyframe(
+    int                                           tick,
+    int                                           timeOfDay,
+    std::optional<model::CameraInterpolationType> interpolationType
+)
 : mTick(tick),
   mTimeOfDay(timeOfDay),
   mInterpolationType(interpolationType) {}
@@ -114,12 +118,11 @@ void AddTimeOfDayKeyframe::execute(model::EditorStateExt& state) {
     if (existing != state.timeOfDayTrack.keysByTick.end()) {
         mReplaced = true;
         key       = existing->second;
-        if (mInterpolationType != model::CameraInterpolationType::Linear
-            && isValidInterpolationType(mInterpolationType)) {
-            key.interpolationType = mInterpolationType;
+        if (mInterpolationType.has_value() && isValidInterpolationType(*mInterpolationType)) {
+            key.interpolationType = *mInterpolationType;
         }
-    } else if (isValidInterpolationType(mInterpolationType)) {
-        key.interpolationType = mInterpolationType;
+    } else if (mInterpolationType.has_value() && isValidInterpolationType(*mInterpolationType)) {
+        key.interpolationType = *mInterpolationType;
     }
     key.timeOfDay = model::clampTimeOfDayTicks(mTimeOfDay);
 

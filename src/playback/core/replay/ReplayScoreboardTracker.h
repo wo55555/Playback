@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <cstddef>

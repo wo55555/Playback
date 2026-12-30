@@ -33,6 +33,7 @@ struct StartGameEnvironmentValues {
     float   rainLevel{0.0f};
     float   lightningLevel{0.0f};
     int64_t randomSeed{0};
+    int32_t worldDefaultGameType{-1};
 };
 
 struct AddPlayerHeader {

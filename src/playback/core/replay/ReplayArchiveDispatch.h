@@ -191,9 +191,20 @@ private:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const;
 
+    struct ActorStatusFlags {
+        bool sneaking{false};
+        bool blocking{false};
+        bool usingItem{false};
+        bool onFire{false};
+        bool sleeping{false};
+    };
+
+    void observeSetActorDataFlags(std::string_view payload);
+
     format::PlaybackArchiveReader     mReader;
     format::ReplayCompatibilityReport mCompatibilityReport{};
     bool                              mUsingPersistentChunks{false};
+    bool                              mDuplicateDataItemType{false};
     // Batch-local receipts survive interruption until the same tick resumes.
     std::optional<TerrainCoverage> mTerrainCoverage;
     ReplayChunkSchedule            mSchedule;
@@ -224,6 +235,7 @@ private:
     int64_t                                        mPoseCommitTick{-1};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
     std::unordered_map<std::string, int64_t>       mPlayerUuidChoices;
+    std::unordered_map<uint64_t, ActorStatusFlags> mActorStatusFlags;
 };
 
 } // namespace playback::core::replay

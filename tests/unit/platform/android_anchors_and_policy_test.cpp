@@ -110,6 +110,69 @@ TEST(AndroidAnchorsTest, EmptyImageResolvesNothing) {
     EXPECT_EQ(summary.missing.size(), summary.total);
 }
 
+TEST(AndroidAnchorsTest, ScreenPreviewChecksKeepOpenTargetCount) {
+    Anchors a;
+    a.mcpeFound                          = true;
+    a.ciGetCurrentSceneStackVa           = 0x1000;
+    a.sceneStackGetTopScreenNameVa       = 0x2000;
+    a.sceneStackSchedulePopVa            = 0x3000;
+    a.sceneStackGetScheduledPopCountVa   = 0x4000;
+    a.sceneStackSchedulePopSlot          = 0;
+    a.sceneStackGetScheduledPopCountSlot = 1;
+    a.sceneStackIsOnSceneStackSlot       = 64;
+    a.sceneStackIsOnSceneStackVa         = 0x8000;
+
+    EXPECT_TRUE(a.hasSceneStackHooks());
+    EXPECT_FALSE(a.hasScreenPreviewHooks());
+    a.containerIsStillValidVas.push_back(0x5000);
+    EXPECT_TRUE(a.hasScreenPreviewHooks());
+
+    auto missingSlot = a;
+    missingSlot.sceneStackIsOnSceneStackSlot = -1;
+    EXPECT_FALSE(missingSlot.hasSceneStackHooks());
+    EXPECT_FALSE(missingSlot.hasScreenPreviewHooks());
+
+    auto missingVa = a;
+    missingVa.sceneStackIsOnSceneStackVa = 0;
+    EXPECT_FALSE(missingVa.hasSceneStackHooks());
+    EXPECT_FALSE(missingVa.hasScreenPreviewHooks());
+
+    a.containerIsStillValidVas.resize(32, 0x6000);
+    EXPECT_TRUE(a.hasScreenPreviewHooks());
+    a.containerIsStillValidVas.push_back(0x7000);
+    EXPECT_FALSE(a.hasScreenPreviewHooks());
+}
+
+TEST(AndroidAnchorsTest, PendingChunkLoadsRequireBothSizeOffsets) {
+    Anchors a;
+    a.lcnhPendingChunksSizeOff = 0;
+    EXPECT_FALSE(a.hasPendingChunkLoadsAnchors());
+    a.lcnhDeferredCallbacksSizeOff = 0;
+    EXPECT_TRUE(a.hasPendingChunkLoadsAnchors());
+    a.lcnhPendingChunksSizeOff = -1;
+    EXPECT_FALSE(a.hasPendingChunkLoadsAnchors());
+}
+
+TEST(AndroidAnchorsTest, EmptyClientChunkRequiresVerifiedByteOffset) {
+    Anchors a;
+    auto const reportedOffset = [&] {
+        return nlohmann::json::parse(a.toJson()).at("offsets").at("levelChunkIsEmptyClientChunkOff");
+    };
+    EXPECT_EQ(a.levelChunkIsEmptyClientChunkOff, -1);
+    EXPECT_FALSE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    EXPECT_TRUE(reportedOffset().is_null());
+    for (auto off : {0, 0xfff, 0x2001}) {
+        a.levelChunkIsEmptyClientChunkOff = off;
+        EXPECT_FALSE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    }
+    for (auto off : {0x1000, 0x14ea, 0x154e, 0x151e, 0x1526, 0x15ae, 0x2000}) {
+        a.levelChunkIsEmptyClientChunkOff = off;
+        EXPECT_TRUE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    }
+    a.levelChunkIsEmptyClientChunkOff = 0x15ae;
+    EXPECT_EQ(reportedOffset().get<std::string>(), "0x15ae");
+}
+
 // Use zero for every valid slot/offset to catch accidental truthiness checks.
 struct Requirement {
     char const* name;
@@ -129,7 +192,8 @@ constexpr Requirement sky[] = {
     VA(sceneClearPassExecuteVa),
     REQUIRED(sceneClearPassNameArgIndex, 1),
     VA(lrcRenderSkyVa),
-    VA(lrcRenderCloudsVa)
+    VA(lrcRenderCloudsVa),
+    SLOT(lrpCameraUnderLiquidOff)
 };
 constexpr Requirement frame[] = {
     REQUIRED(mcpeFound, true),
@@ -215,6 +279,14 @@ constexpr Requirement raycast[] = {
 };
 constexpr Requirement blocks[] = {
     REQUIRED(mcpeFound, true),
+    VA(ciGetLevelVa),
+    VA(clientLevelGetDimensionVa),
+    SLOT(dimensionChunkSourceOff),
+    VA(networkChunkSourceGetExistingChunkVa),
+    SLOT(networkChunkSourceStorageOff),
+    SLOT(levelChunkLoadStateOff),
+    REQUIRED(levelChunkStateLoadedVal, 1),
+    SLOT(dimensionHeightRangeOff),
     VA(ciGetLocalPlayerVa),
     VA(actorGetDimensionBlockSourceVa),
     VA(vtableBlockSource),
@@ -222,7 +294,15 @@ constexpr Requirement blocks[] = {
     VA(vtableCompoundTag),
     VA(compoundTagDeletingDtorVa),
     VA(nbtIoReadVa),
+    SLOT(blockSerializationIdOff),
+    VA(vtableBinaryStream),
+    VA(vtableVarIntDataOutput),
+    VA(compoundTagWriteVa),
     VA(tryGetBlockFromNbtVa),
+    SLOT(blockSourceGetBlockSlot),
+    VA(blockSourceGetBlockVa),
+    SLOT(blockSourceGetExtraBlockSlot),
+    VA(blockSourceGetExtraBlockVa),
     SLOT(blockSourceSetBlockSlot),
     VA(blockSourceSetBlockVa),
     SLOT(blockSourceSetExtraBlockSlot),
@@ -324,6 +404,10 @@ TEST(AndroidAnchorsTest, RenderingPacksAndAudioRequireEachIndependentField) {
 TEST(AndroidAnchorsTest, WorldOperationsRequireEachIndependentField) {
     checkEachRequired(raycast, &Anchors::hasBlockRaycastHooks);
     checkEachRequired(blocks, &Anchors::hasPersistentBlockHooks);
+    auto block               = resolved(blocks);
+    block.compoundTagWriteVa = 0;
+    block.nbtIoWriteVa       = 0x1234;
+    EXPECT_TRUE(block.hasPersistentBlockHooks());
     checkEachRequired(serialization, &Anchors::hasChunkSerializationAnchors);
     checkEachRequired(dimensions, &Anchors::hasDimensionManagerAnchors);
 }
@@ -481,12 +565,10 @@ Anchors policyAnchors() {
     add(blocks);
     add(raycast);
     add(serialization);
-    a.vtableBinaryStream = 1;
-    a.ciGetLevelVa = a.clientLevelGetDimensionVa = a.levelChunkSerializeSubChunkBlockEntitiesVa = 1;
-    a.dimensionChunkSourceOff = a.networkChunkSourceStorageOff = a.startGameBlockPropertiesOff = 0;
-    a.networkChunkSourceGetExistingChunkVa = a.digestServerBlockPropertiesVa = 1;
+    a.levelChunkSerializeSubChunkBlockEntitiesVa = 1;
+    a.startGameBlockPropertiesOff = 0;
+    a.digestServerBlockPropertiesVa = 1;
     a.cnhHandleItemRegistryPacketVa = a.itemRegistryApplyVa = 1;
-    a.dimensionHeightRangeOff                               = 0;
     a.cnhHandleDimensionDataPacketVa = a.dimensionDefGroupLookupVa = a.levelGetRuntimeActorListVa = 1;
     a.levelRuntimeActorMgrOff = a.levelRuntimeActorListOff = a.actorIsAliveSlot = 0;
     a.actorRemovedOff = a.actorTryCreateAddActorPacketSlot = 0;
@@ -578,7 +660,7 @@ void expectOnlyUnavailable(Input const& p, std::initializer_list<Field> affected
         } else if (entry.primitive == "playMemorySound") {
             EXPECT_EQ(state.reason, "Memory audio not ready");
         } else if (entry.primitive == "captureLiveWorldSnapshot") {
-            EXPECT_EQ(state.reason, "subChunkSerialize unresolved");
+            EXPECT_EQ(state.reason, p.worldSnapshotPrereqError);
         } else {
             EXPECT_EQ(state.reason, "Required anchor unresolved for " + state.primitive);
         }
@@ -589,20 +671,43 @@ TEST(AndroidAnchorPolicyTest, SingleAnchorLossAffectsOnlyConsumersAndTheirAggreg
     using S          = game::CapabilitySnapshot;
     auto const ready = policyAnchors();
     expectOnlyUnavailable(probeInput(ready), {});
-    auto drop = [&](auto member, std::initializer_list<Field> affected) {
+    auto drop = [&](auto member, std::initializer_list<Field> affected, char const* snapshotError = nullptr) {
         auto a    = ready;
         a.*member = Anchors{}.*member;
+        if (snapshotError) EXPECT_STREQ(a.worldSnapshotAnchorError(), snapshotError);
         expectOnlyUnavailable(probeInput(a), affected);
     };
     drop(&Anchors::particleSystemEngineRenderVa, {&S::hideParticles});
     drop(&Anchors::sceneClearPassNameArgIndex, {&S::solidSky});
+    drop(&Anchors::lrpCameraUnderLiquidOff, {&S::solidSky});
     drop(&Anchors::gameRendererLowFreqUIRenderOff, {&S::exportClock, &S::offlineRender});
     drop(&Anchors::actorSpatialNetworkDataOff, {&S::subjectHidden});
     drop(&Anchors::subChunkStateOff, {&S::chunkInjection});
     drop(&Anchors::rprRefreshPacksVa, {&S::resourcePacks, &S::packEmbedding});
     drop(&Anchors::blockSourceClipVa, {&S::blockRaycast});
     drop(&Anchors::nbtIoReadVa, {&S::persistentBlocks});
-    drop(&Anchors::subChunkSerializeVa, {&S::persistentChunks, &S::worldSnapshot});
+    drop(&Anchors::blockSerializationIdOff, {&S::persistentBlocks});
+    drop(&Anchors::compoundTagWriteVa, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetBlockSlot, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetBlockVa, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetExtraBlockSlot, {&S::persistentBlocks});
+    drop(&Anchors::blockSourceGetExtraBlockVa, {&S::persistentBlocks});
+    drop(&Anchors::vtableBinaryStream, {&S::persistentBlocks, &S::persistentChunks});
+    drop(
+        &Anchors::vtableVarIntDataOutput,
+        {&S::persistentBlocks, &S::persistentChunks, &S::worldSnapshot},
+        "VarIntDataOutput vtable unresolved"
+    );
+    drop(&Anchors::levelChunkLoadStateOff, {&S::persistentBlocks});
+    drop(&Anchors::levelChunkStateLoadedVal, {&S::persistentBlocks});
+    std::initializer_list<Field> const shared = {&S::persistentBlocks, &S::worldSnapshot};
+    drop(&Anchors::ciGetLevelVa, shared, "ciGetLevel unresolved");
+    drop(&Anchors::clientLevelGetDimensionVa, shared, "clientLevelGetDimension unresolved");
+    drop(&Anchors::dimensionChunkSourceOff, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::networkChunkSourceGetExistingChunkVa, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::networkChunkSourceStorageOff, shared, "Chunk source anchors unresolved");
+    drop(&Anchors::dimensionHeightRangeOff, shared, "Dimension profile anchors unresolved");
+    drop(&Anchors::subChunkSerializeVa, {&S::persistentChunks, &S::worldSnapshot}, "subChunkSerialize unresolved");
     drop(&Anchors::ssfStreamPauseVa, {&S::fmodCapture});
     drop(&Anchors::ssfSetOutputDeviceVa, {&S::fmodCapture});
     // The capture policy consumes full export readiness, independently of NRT-only slots.

@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -592,9 +592,8 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
             if (!openChunk(nextIndex, error)) {
                 return false;
             }
-            auto dict                    = mChunkReader.readSnapshotModChannelDict();
             outBatch.resetModChannelDict = true;
-            outBatch.modChannelDict      = std::move(dict);
+            outBatch.modChannelDict      = mChunkReader.readSnapshotModChannelDict(&outBatch.modStateBaselines);
             continue;
         }
 

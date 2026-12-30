@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ActionRegistry.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/utils/PathUtils.h"
 
 #include <snappy.h>

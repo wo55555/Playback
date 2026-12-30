@@ -164,7 +164,7 @@ struct ExportSettings {
     AudioCodec audioCodec{AudioCodec::Aac};
     uint32_t   audioBitrateKbps{192};
     // Leave the whole HUD out of the captured frames, whatever the preview shows.
-    bool                     hideHud{false};
+    bool                     hideHud{true};
     ExportRangeMode          rangeMode{ExportRangeMode::EnabledClips};
     std::vector<std::string> selectedClipIds;
     bool                     timelapse{false};

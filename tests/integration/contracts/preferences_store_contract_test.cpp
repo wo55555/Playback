@@ -7,11 +7,17 @@
 #include <string>
 #include <vector>
 
+#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editor/EditorUiAction.h"
 #include "playback/state/editor/EditorViewModel.h"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
 #include "fakes/FakeGame.h"
 #include "testing/builders/test_data_builders.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::configuration {
@@ -278,6 +284,61 @@ TEST(PreferencesStoreContractTest, EditorViewModelHudPreviewAudioAndIndicatorCal
     ASSERT_TRUE(observedIndicator.has_value());
     EXPECT_EQ(*observedIndicator, playback::configuration::RecordingIndicatorPosition::Hidden);
     EXPECT_EQ(store.loadRecordingIndicator(), playback::configuration::RecordingIndicatorPosition::Hidden);
+}
+
+TEST(PreferencesStoreContractTest, EditorLayoutFallsBackToLegacyRootAndWritesConfigSubdir) {
+    struct StoragePathsRestore {
+        game::Context&     ctx;
+        game::StoragePaths previous;
+        ~StoragePathsRestore() { game::fake::setStoragePaths(ctx, previous); }
+    };
+
+    playback::testing::ScopedTempDir temp("editor_layout_legacy_fallback");
+    auto const                       modRoot    = temp.path();
+    auto const                       configDir  = temp.child("config");
+    auto const                       legacyFile = modRoot / "editor-layout.json";
+    auto const                       configFile = configDir / "editor-layout.json";
+
+    auto& ctx      = game::activeContext();
+    auto  prevRes  = game::system::storagePaths(ctx);
+    StoragePathsRestore restore{ctx, game::isOk(prevRes) ? std::get<0>(prevRes) : game::StoragePaths{}};
+
+    game::StoragePaths paths;
+    paths.root   = modRoot.string();
+    paths.config = configDir.string();
+    game::fake::setStoragePaths(ctx, paths);
+
+    std::string const legacyJson = R"({"detailsWidthRatio":0.37,"showCameraPath":false,"legacyMarker":"keep"})";
+    {
+        std::ofstream out(legacyFile, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << legacyJson;
+    }
+    ASSERT_TRUE(std::filesystem::exists(legacyFile));
+    ASSERT_FALSE(std::filesystem::exists(configFile));
+
+    playback::state::FilePreferencesStore store;
+    auto const loaded = store.loadEditorLayout();
+    EXPECT_NEAR(loaded.detailsWidthRatio, 0.37f, 1e-4f);
+    EXPECT_FALSE(loaded.cameraPathVisible);
+
+    auto updated              = loaded;
+    updated.detailsWidthRatio = 0.28f;
+    updated.cameraPathVisible = true;
+    store.saveEditorLayout(updated);
+
+    EXPECT_TRUE(std::filesystem::exists(configFile));
+    auto readText = [](std::filesystem::path const& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    EXPECT_EQ(readText(legacyFile), legacyJson);
+    auto const writtenConfig = readText(configFile);
+    EXPECT_NE(writtenConfig.find("\"legacyMarker\""), std::string::npos);
+
+    auto const reloaded = store.loadEditorLayout();
+    EXPECT_NEAR(reloaded.detailsWidthRatio, 0.28f, 1e-4f);
+    EXPECT_TRUE(reloaded.cameraPathVisible);
 }
 
 } // namespace

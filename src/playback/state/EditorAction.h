@@ -154,7 +154,7 @@ enum class EditorActionType {
     ClearTimelapseKeyframes,
     AddTimeOfDayTrack,
     RemoveTimeOfDayTrack,
-    // tick + secondaryTick (timeOfDay) + kind (CameraInterpolationType).
+    // tick + secondaryTick (timeOfDay) + interpolation (optional CameraInterpolationType).
     AddTimeOfDayKeyframe,
     // tick (fromTick) + secondaryTick (toTick).
     MoveTimeOfDayKeyframe,
@@ -279,9 +279,12 @@ struct EditorAction {
     std::vector<state::editing::model::SelectedClipCut> clipCuts;
     std::vector<int>                                    ticks;
     std::vector<std::string>                            entityKeys;
-    std::optional<editing::model::SceneVisibility>      visibility;
+    std::optional<editing::model::SceneVisibility>         visibility;
+    std::optional<editing::model::CameraInterpolationType> interpolation;
     size_t                                   historySteps{1};
     bool                                     preserveLiveCameraInput{false};
+    float                                    freeCamDeltaRoll{0.0f};
+    bool                                     freeCamResetRoll{false};
 };
 
 } // namespace playback::state

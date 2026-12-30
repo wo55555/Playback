@@ -1,0 +1,82 @@
+format = 4
+id = "github.com/wo55555/Playback"
+version = "0.5.1"
+
+[info]
+name = "Playback"
+description = "Open-source Minecraft Bedrock replay mod for Windows and Android with recording, cinematic camera keyframes, and experimental video export."
+tags = ["replay", "recording", "camera-editor", "video-export", "android", "windows"]
+logo = "https://raw.githubusercontent.com/wo55555/Playback/main/assets/pack_icon.png"
+
+[[variants.client_mc26_10]]
+side = "client"
+platform = "win-x64"
+preserve = ["mods/playback/data/"]
+
+[variants.client_mc26_10.deps]
+"github.com/LiteLDev/LeviLamina#client" = "26.10.*"
+
+[[variants.client_mc26_10.assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-mc26.10-windows-x64.zip"]
+place = [{ src = "playback/", dest = "mods/playback/" }]
+
+[[variants.client_mc26_20]]
+side = "client"
+platform = "win-x64"
+preserve = ["mods/playback/data/"]
+
+[variants.client_mc26_20.deps]
+"github.com/LiteLDev/LeviLamina#client" = "26.20.*"
+
+[[variants.client_mc26_20.assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-mc26.20-windows-x64.zip"]
+place = [{ src = "playback/", dest = "mods/playback/" }]
+
+[[variants.client_mc26_40]]
+side = "client"
+platform = "win-x64"
+preserve = ["mods/playback/data/"]
+
+[variants.client_mc26_40.deps]
+"github.com/LiteLDev/LeviLamina#client" = ">=26.40.5 <26.41.0"
+
+[[variants.client_mc26_40.assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-mc26.40-windows-x64.zip"]
+place = [{ src = "playback/", dest = "mods/playback/" }]
+
+[[variants.client_mc26_50]]
+side = "client"
+platform = "win-x64"
+preserve = ["mods/playback/data/"]
+
+[variants.client_mc26_50.deps]
+"github.com/LiteLDev/LeviLamina#client" = "26.51.*"
+
+[[variants.client_mc26_50.assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-mc26.50-windows-x64.zip"]
+place = [{ src = "playback/", dest = "mods/playback/" }]
+
+[[variants.client_mc26_60]]
+side = "client"
+platform = "win-x64"
+preserve = ["mods/playback/data/"]
+
+[variants.client_mc26_60.deps]
+"github.com/LiteLDev/LeviLamina" = ">=26.60.12 <26.61.0"
+
+[[variants.client_mc26_60.assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-mc26.60-windows-x64.zip"]
+place = [{ src = "playback/", dest = "mods/playback/" }]
+
+[[variants.""]]
+side = "client"
+platform = "android-arm64"
+
+[[variants."".assets]]
+type = "mcmod"
+urls = ["https://{{id}}/releases/download/v{{version}}/Playback-client-android-arm64.mcmod"]

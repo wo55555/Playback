@@ -22,6 +22,9 @@ struct PacketView {
     std::string_view payload;
     std::optional<std::uint32_t> serializationMode;
     bool synthetic{};
+    // Optional game-thread out parameter, valid only during synchronous dispatch. Only the replay
+    // consumer may confirm admission; copying bytes for a later tick does not establish delivery.
+    bool* replayRequestAccepted{};
 };
 struct MemorySoundEvent {
     WorldGuard guard{};

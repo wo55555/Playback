@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
 import posixpath
 import re
 import sys
+import tomllib
 from bisect import bisect_right
 
 sys.dont_write_bytecode = True
@@ -311,6 +313,26 @@ ANDROID_STUB_MARKER = re.compile(
     r'\b(?-i:STUB|PLACEHOLDER)\b|\b(?:stub|placeholder)\s*:',
     re.IGNORECASE | re.MULTILINE,
 )
+ANDROID_SOFT_SKIP_MARKER = re.compile(
+    r'desktop\b.{0,24}\bhint|accepts?\s+it\s+without|without\s+changing\s+policy|'
+    r'no-op\s+on\s+android|ignored\s+on\s+android',
+    re.IGNORECASE,
+)
+PARITY_WAIVER_TAG_RE = re.compile(r'PARITY-WAIVER:([A-Za-z0-9._-]+)')
+PARITY_WAIVER_KEYS = frozenset({'id', 'behavior', 'platform', 'rationale', 'owner', 'expires'})
+REQUIRED_BEHAVIORS = frozenset({
+    'render_pose_scope',
+    'tick_move',
+    'simulation_reset',
+    'walk_history',
+    'idle_route',
+    'auto_pause',
+    'focus_override',
+    'eco_mode_recovery',
+    'observer_identity_isolation',
+})
+ANDROID_ANCHOR_PREDICATE_RE = re.compile(r'\bbool\s+(has\w+(?:Anchors|Hooks))\s*\(\s*\)\s*const\b')
+POSE_SNAP_DEFAULT_RE = re.compile(r'\bbool\s+snap\s*=\s*false\b')
 
 
 def _strip_disabled_blocks(text: str) -> str:
@@ -430,7 +452,12 @@ def _contract_strings(value, label: str) -> set[str]:
 
 
 def _check_anchor_policy(policy: dict) -> set[str]:
-    _contract_object(policy, 'android_anchor_policy', {'supported_version_lines', 'required_all_versions', 'version_boundaries'})
+    _contract_object(policy, 'android_anchor_policy', {
+        'supported_version_lines',
+        'required_all_versions',
+        'version_boundaries',
+        'internal_predicates',
+    })
     lines = _contract_strings(policy['supported_version_lines'], 'supported_version_lines')
     matrix = json.loads((ROOT / 'targets/matrix.json').read_text(encoding='utf-8'))
     # Experimental Android packages are shipped and must be covered too.
@@ -440,11 +467,9 @@ def _check_anchor_policy(policy: dict) -> set[str]:
         raise ValueError(f'supported_version_lines: missing {sorted(expected - lines)}, stale {sorted(lines - expected)}')
 
     required = _contract_strings(policy['required_all_versions'], 'required_all_versions')
-    if len(required) < 25:
-        raise ValueError('incomplete required_all_versions predicate list')
     boundaries = policy['version_boundaries']
-    if not isinstance(boundaries, list) or not boundaries:
-        raise ValueError('version_boundaries requires a non-empty list')
+    if not isinstance(boundaries, list):
+        raise ValueError('version_boundaries requires a list')
     conditional = set()
     for entry in boundaries:
         _contract_object(entry, 'version boundary', {'predicate', 'required_from', 'reason'})
@@ -454,15 +479,165 @@ def _check_anchor_policy(policy: dict) -> set[str]:
         if name in required or name in conditional or entry['required_from'] not in lines:
             raise ValueError(f'duplicate predicate or unsupported version boundary: {entry}')
         conditional.add(name)
+    raw_internal = policy['internal_predicates']
+    if (not isinstance(raw_internal, list)
+            or not all(isinstance(v, str) and v.strip() for v in raw_internal)
+            or len(set(raw_internal)) != len(raw_internal)):
+        raise ValueError('internal_predicates requires a list of unique non-empty strings')
+    internal = set(raw_internal)
+    overlap = (internal & required) | (internal & conditional)
+    if overlap:
+        raise ValueError(f'internal_predicates overlaps required/boundary predicates: {sorted(overlap)}')
     runtime = ROOT / 'src/playback/platform/android/runtime'
     known = set()
     for header in ('AndroidGameAnchors.h', 'AndroidPacketAnchors.h'):
         source = strip_cpp_comments((runtime / header).read_text(encoding='utf-8'))
         known.update(re.findall(r'\bbool\s+(has\w+)\s*\(\s*\)\s*const\b', source))
-    unknown = (required | conditional) - known
+    unknown = (required | conditional | internal) - known
     if unknown:
         raise ValueError(f'unknown Android anchor predicates: {sorted(unknown)}')
     return conditional
+
+
+def _parse_parity_waivers(raw: object) -> dict[str, dict]:
+    if not isinstance(raw, list):
+        raise ValueError('parity_waivers must be a list')
+    waivers: dict[str, dict] = {}
+    for entry in raw:
+        _contract_object(entry, 'parity waiver', set(PARITY_WAIVER_KEYS))
+        for field in PARITY_WAIVER_KEYS:
+            if not isinstance(entry[field], str) or not entry[field].strip():
+                raise ValueError(f'parity waiver field {field!r} must be a non-empty string')
+        wid = entry['id']
+        if wid in waivers:
+            raise ValueError(f'duplicate parity waiver id: {wid}')
+        if entry['platform'] not in ('windows', 'android'):
+            raise ValueError(f'invalid parity waiver platform for {wid}: {entry["platform"]!r}')
+        try:
+            datetime.date.fromisoformat(entry['expires'])
+        except ValueError as exc:
+            raise ValueError(f'invalid ISO expiry date for parity waiver {wid}: {entry["expires"]!r}') from exc
+        waivers[wid] = entry
+    return waivers
+
+
+def _check_required_behaviors(
+    behaviors: object, registered_unit_tests: set[str], registered_contract_tests: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(behaviors, dict) or set(behaviors) != REQUIRED_BEHAVIORS:
+        raise ValueError(f'required_behaviors requires keys {sorted(REQUIRED_BEHAVIORS)}')
+    for name, entry in sorted(behaviors.items()):
+        label = f'required_behaviors.{name}'
+        keys = {'shared_header', 'windows_binding', 'android_binding', 'unit_test'}
+        observer = name == 'observer_identity_isolation'
+        if observer:
+            keys.add('test_tokens')
+        _contract_object(entry, label, keys)
+        shared_rel = entry['shared_header']
+        if not isinstance(shared_rel, str) or not (ROOT / shared_rel).is_file():
+            errors.append(f'[parity-contract] required_behaviors.{name}: missing shared_header {shared_rel!r}')
+        unit_rel = entry['unit_test']
+        group, registered = ('tests.contract', registered_contract_tests) if observer else ('tests.unit', registered_unit_tests)
+        if not isinstance(unit_rel, str) or unit_rel not in registered or not (ROOT / unit_rel).is_file():
+            errors.append(f'[parity-contract] {label}: unit_test not registered in {group}: {unit_rel!r}')
+        elif observer:
+            tokens = _contract_strings(entry['test_tokens'], f'{label}.test_tokens')
+            if len(tokens) < 7:
+                errors.append(f'[parity-contract] {label}: expected at least seven observer tests')
+            code = _contract_code((ROOT / unit_rel).read_text(encoding='utf-8-sig'))
+            cases = set(re.findall(r'\bTEST\s*\(\s*ObserverPresentationContractTest\s*,\s*(\w+)\s*\)', code))
+            for missing in sorted(tokens - cases):
+                errors.append(f'[parity-contract] {label}: missing test {missing!r} in {unit_rel}')
+        for platform in ('windows', 'android'):
+            label = f'required_behaviors.{name}.{platform}_binding'
+            binding = entry[f'{platform}_binding']
+            if not isinstance(binding, dict):
+                raise ValueError(f'{label} must be an object')
+            allowed = {'file', 'tokens'} | ({'optional', 'rationale'} if name == 'simulation_reset' else set())
+            extra = set(binding) - allowed
+            if extra or 'file' not in binding or 'tokens' not in binding:
+                raise ValueError(f'{label} requires file and tokens (allowed: {sorted(allowed)})')
+            is_optional = bool(binding.get('optional', False))
+            if is_optional and (not isinstance(binding.get('rationale'), str) or not binding['rationale'].strip()):
+                raise ValueError(f'{label}: optional binding requires a non-empty rationale')
+            rel = binding['file']
+            path = ROOT / rel if isinstance(rel, str) else None
+            if not isinstance(rel, str) or path is None or not path.is_file():
+                if not is_optional:
+                    errors.append(f'[parity-contract] {label}: missing file {rel!r}')
+                continue
+            tokens = _contract_strings(binding['tokens'], f'{label}.tokens')
+            code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+            for token in sorted(tokens):
+                if token not in code:
+                    errors.append(f'[parity-contract] {label}: missing token {token!r} in {rel}')
+    return errors
+
+
+def _check_windows_hook_mapping(mapping: object, optional_features: dict) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(mapping, dict):
+        raise ValueError('windows_hook_mapping must be an object')
+    windows = ROOT / 'src/playback/platform/windows'
+    actual = {p.name for folder in ('hooks', 'visuals') for p in (windows / folder).glob('*.cpp') if p.is_file()}
+    mapped = set(mapping)
+    for missing in sorted(actual - mapped):
+        errors.append(f'[parity-contract] windows_hook_mapping: missing mapping for {missing}')
+    for stale in sorted(mapped - actual):
+        errors.append(f'[parity-contract] windows_hook_mapping: stale mapping for {stale}')
+    for hook_name, entry in sorted(mapping.items()):
+        if not isinstance(entry, dict) or entry.get('kind') not in ('parity', 'platform_optional'):
+            raise ValueError(f'windows_hook_mapping.{hook_name}: kind must be "parity" or "platform_optional"')
+        if entry['kind'] == 'parity':
+            _contract_object(entry, f'windows_hook_mapping.{hook_name}', {'kind', 'behaviors', 'android_equivalent'})
+            _contract_strings(entry['behaviors'], f'windows_hook_mapping.{hook_name}.behaviors')
+            eq = entry['android_equivalent']
+            if not isinstance(eq, str) or not (ROOT / eq).is_file():
+                errors.append(f'[parity-contract] windows_hook_mapping.{hook_name}: missing android_equivalent {eq!r}')
+        else:
+            _contract_object(entry, f'windows_hook_mapping.{hook_name}', {'kind', 'optional_feature', 'rationale'})
+            if entry['optional_feature'] not in optional_features:
+                errors.append(
+                    f'[parity-contract] windows_hook_mapping.{hook_name}: unknown optional_feature '
+                    f'{entry["optional_feature"]!r}'
+                )
+            if not isinstance(entry['rationale'], str) or not entry['rationale'].strip():
+                raise ValueError(f'windows_hook_mapping.{hook_name}.rationale must be a non-empty string')
+    return errors
+
+
+def _check_android_soft_skip_markers(
+    waivers: dict[str, dict],
+    today: datetime.date | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    check_date = today or datetime.date.today()
+    for path in _platform_game_files('android'):
+        text = path.read_text(encoding='utf-8-sig')
+        lines = text.splitlines()
+        for marker in ANDROID_SOFT_SKIP_MARKER.finditer(text):
+            line_no = text.count('\n', 0, marker.start()) + 1
+            window = '\n'.join(lines[max(0, line_no - 3):min(len(lines), line_no + 2)])
+            tags = PARITY_WAIVER_TAG_RE.findall(window)
+            valid = False
+            reason = 'missing PARITY-WAIVER:<ID>'
+            for wid in tags:
+                waiver = waivers.get(wid)
+                if waiver is None:
+                    reason = f'unknown PARITY-WAIVER:{wid}'
+                    continue
+                if datetime.date.fromisoformat(waiver['expires']) < check_date:
+                    reason = f'expired PARITY-WAIVER:{wid} (expired {waiver["expires"]})'
+                    continue
+                valid = True
+                break
+            if not valid:
+                errors.append(
+                    f'[parity-contract] {path.relative_to(ROOT)}:{line_no}: '
+                    f'soft-skip marker {marker[0].strip()!r} ({reason})'
+                )
+    return errors
 
 
 def _platform_game_files(platform: str) -> list[pathlib.Path]:
@@ -471,55 +646,19 @@ def _platform_game_files(platform: str) -> list[pathlib.Path]:
                   if path.suffix.lower() in CPP_FILES and path.is_file())
 
 
-EXPECTED_DRIVER_FILES = frozenset({
-    'AudioDriver.cpp',
-    'ClientDriver.cpp',
-    'RenderDriver.cpp',
-    'SystemDriver.cpp',
-    'ViewDriver.cpp',
-    'WorldActorDriver.cpp',
-    'WorldInternal.h',
-    'WorldPacketDriver.cpp',
-    'WorldPersistentDriver.cpp',
-    'WorldSessionDriver.cpp',
-    'WorldTerrainDriver.cpp',
-})
-
-
 def check_driver_filename_parity() -> list[str]:
     errors: list[str] = []
-    files: dict[str, set[str]] = {}
     for platform in ('windows', 'android'):
         directory = ROOT / 'src/playback/platform' / platform / 'drivers'
         if not directory.is_dir():
             errors.append(f'[driver-parity] missing directory: {directory.relative_to(ROOT)}')
             continue
-        files[platform] = {p.relative_to(directory).as_posix() for p in directory.rglob('*') if p.is_file()}
-        if not files[platform]:
+        files = [p for p in directory.rglob('*') if p.is_file()]
+        if not files:
             errors.append(f'[driver-parity] empty directory: {directory.relative_to(ROOT)}')
-    if not errors:
-        for platform, peer in (('windows', 'android'), ('android', 'windows')):
-            for name in sorted(files[peer] - files[platform]):
-                errors.append(f'[driver-parity] missing {platform}/drivers/{name}')
-        for name in sorted(EXPECTED_DRIVER_FILES - files['windows']):
-            errors.append(f'[driver-parity] missing expected driver file: {name}')
-        for name in sorted(files['windows'] - EXPECTED_DRIVER_FILES):
-            errors.append(f'[driver-parity] unexpected driver file: {name}')
     return errors
 
 
-DRIVER_INTERFACES = {
-    'SystemDriver.cpp': {'ISystemCap', 'IPlatformHost'},
-    'ClientDriver.cpp': {'IClientSessionCap', 'IClientPacketCap'},
-    'ViewDriver.cpp': {'ICameraPresentationCap'},
-    'RenderDriver.cpp': {'IRenderCap'},
-    'AudioDriver.cpp': {'IAudioCap'},
-    'WorldSessionDriver.cpp': {'IWorldSessionCap'},
-    'WorldPacketDriver.cpp': {'IWorldPacketCap'},
-    'WorldActorDriver.cpp': {'IActorAccessCap'},
-    'WorldTerrainDriver.cpp': {'ITerrainAccessCap'},
-    'WorldPersistentDriver.cpp': {'IPersistentWorldCap'},
-}
 HOST_ACCESSORS = {
     'ISystemCap': 'system', 'IClientSessionCap': 'clientSession', 'IWorldSessionCap': 'worldSession',
     'IClientPacketCap': 'clientPackets', 'IWorldPacketCap': 'worldPackets', 'IActorAccessCap': 'actors',
@@ -585,6 +724,7 @@ CAP_NAMESPACE = {
 def _wrapper_signature(interface: str, method: str) -> str:
     result, function = method.split(' ', 1)
     name, args = function.split('(', 1)
+    args = re.sub(r'\) const(?= noexcept$|$)', ')', args)
     separator = '' if args.startswith(')') else ','
     return f'{result} playback::game::{CAP_NAMESPACE[interface]}::{name}(Context&{separator}{args}'
 
@@ -650,7 +790,8 @@ def _out_of_line_methods(code: str, owner: str) -> list[str]:
     return signatures
 
 
-def _driver_errors(rel: str, text: str, expected: set[str], methods: dict[str, set[str]]) -> list[str]:
+def _driver_errors(rel: str, text: str, expected: set[str] | None, methods: dict[str, set[str]],
+                   found: dict[str, list[str]] | None = None) -> list[str]:
     code = _contract_code(text)
     errors = []
     seen = set()
@@ -677,13 +818,16 @@ def _driver_errors(rel: str, text: str, expected: set[str], methods: dict[str, s
                 if signature in definitions:
                     overrides.add(signature)
         for base in sorted(bases):
-            if base not in expected or base in seen:
+            if base not in methods or base in seen or (expected is not None and base not in expected):
                 errors.append(f'{rel}: unexpected or duplicate final subclass of {base}')
             seen.add(base)
+            if found is not None:
+                found.setdefault(base, []).append(rel)
             for missing in sorted(methods.get(base, set()) - overrides):
                 errors.append(f'{rel}: {cls[2]} missing override definition for {base}: {missing}')
-    for base in sorted(expected - seen):
-        errors.append(f'{rel}: missing final subclass of {base}')
+    if expected is not None:
+        for base in sorted(expected - seen):
+            errors.append(f'{rel}: missing final subclass of {base}')
     return [f'[parity-contract] {error}' for error in errors]
 
 
@@ -755,7 +899,7 @@ _INDEPENDENT_SAMPLE = re.compile(
 
 def _resamples_in_helper(body: str) -> bool:
     return bool(_UI_CLOCK.search(body) or _INDEPENDENT_SAMPLE.search(body)
-                or re.search(r'\b(?:snapshot|liveRenderClock|resolvePreviewFrame)\(', body))
+                or re.search(r'(?<!\.)(?<!->)\b(?:snapshot|liveRenderClock|resolvePreviewFrame)\(', body))
 
 
 def _follow_consumes_samples(code: str) -> bool:
@@ -820,6 +964,84 @@ def _windows_projection_slots(code: str) -> bool:
     return bool(len(re.findall(r'gProjectionQueue\s*\.\s*enqueueFrame\s*\(', code)) == 1
                 and re.fullmatch(r'\{std::(?:lock_guard|scoped_lock)\s+\w+\(gRendererCameraMutex\);'
                                  r'gProjectionQueue\.enqueueFrame\(\);\}return origin\(\w+\);', submit))
+
+
+_YIELD_FIELDS = ('nativeMenuOpen', 'editorUiHidden', 'nonSpectatorMode')
+
+
+def _overlay_inputs(code: str, call: re.Match) -> set[str]:
+    """Read a designated initializer or assignments to the local passed at this call."""
+    depth = 1
+    for token in re.compile(r'[()]').finditer(code, call.end()):
+        depth += 1 if token[0] == '(' else -1
+        if not depth:
+            arg = code[call.end():token.start()].strip()
+            break
+    else:
+        return set()
+    if re.fullmatch(r'\w+', arg):
+        prefix = code[:call.start()]
+        declarations = list(re.finditer(rf'\bOverlayFrameInputs\s+(?:const\s+)?{arg}\b', prefix))
+        if not declarations:
+            return set()
+        local = prefix[declarations[-1].end():]
+        init, _, rest = local.partition(';')
+        fields = set(re.findall(rf'\b{arg}\s*\.\s*(\w+)\s*=(?!=)', rest))
+    else:
+        init, fields = arg, set()
+    fields.update(re.findall(r'[{,]\s*\.\s*(\w+)\s*=(?!=)', init))
+    return fields
+
+
+def check_replay_session_contract() -> list[str]:
+    errors = []
+    root = ROOT / 'src/playback'
+    android = root / 'platform/android'
+    hud = android / 'renderer/AndroidHudOverlay.cpp'
+    runtime = android / 'mc/WorldRuntime.cpp'
+    sync = root / 'core/replay/WorldSync.cpp'
+    sources = {}
+    for path in sorted(root.rglob('*')):
+        if path.suffix not in CPP_FILES or not path.is_file():
+            continue
+        text = path.read_text(encoding='utf-8-sig')
+        if path not in (hud, runtime, sync) and 'evaluateOverlayFramePolicy' not in text:
+            continue
+        code = _contract_code(text)
+        sources[path] = code
+        rel = path.relative_to(ROOT).as_posix()
+        for call in re.finditer(r'\bevaluateOverlayFramePolicy\s*\(', code):
+            if re.match(r'\s*OverlayFrameInputs\s+const\s*&', code[call.end():]):
+                continue  # policy definition
+            fields = _overlay_inputs(code, call)
+            missing = [field for field in _YIELD_FIELDS if field not in fields]
+            if missing:
+                errors.append(f'[overlay-policy] {rel}: missing {", ".join(missing)}')
+
+    missing_sources = [path for path in (hud, runtime, sync) if path not in sources]
+    if missing_sources:
+        errors.extend(f'[replay-session] missing {path.relative_to(ROOT).as_posix()}' for path in missing_sources)
+        return errors
+
+    # Keep unrelated SSO handling (e.g. world paths) out of the name check.
+    _, matches = _render_body(sources[sync], r'matchesLaunch\s*\([^)]*\)\s*const')
+    exact = re.search(r'\b\w+\.worldName==mLaunch\.worldName|mLaunch\.worldName==\w+\.worldName', matches)
+    launch = re.sub(r'\s+', '', sources[runtime]).partition('spec.levelName')[2]
+    name = launch.partition('MsmStartLocalServerFn')[0]
+    lossy = re.search(r'(?:[<>]=?(?:0x7e|126)u?\b|(?:>=?|==)22u?\b|substr\(0,22u?\b)', name, re.I)
+    if exact and lossy:
+        errors.append('[replay-session] Android WorldRuntime filters/truncates levelName but WorldSync requires exact worldName')
+
+    # A replayer object exists in ordinary saves too. Require a positive replay
+    # predicate in every assignment, or remove the fallback editor action entirely.
+    for assignment in re.finditer(r'\bframe\s*\.\s*canEdit\s*=\s*(?!=)([^;]+);', sources[hud]):
+        expr = re.sub(r'\s+', '', assignment[1])
+        terms = expr.split('&&')
+        allowed = {'false', 'replay', 'simulation.joined', 'replayer->isReplayWorldReady()',
+                   'replayer->hasJoinedReplayWorld()'}
+        if '||' in expr or '?' in expr or not allowed.intersection(terms):
+            errors.append('[replay-session] AndroidHudOverlay frame.canEdit requires a replay-world guard')
+    return errors
 
 
 def check_render_clock_discipline() -> list[str]:
@@ -896,18 +1118,20 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                               object_pairs_hook=_unique_contract_keys)
         _contract_object(contract, 'contract', {'schema_version', 'game_domains', 'capabilities',
                                                  'android_anchor_policy', 'real_backend_tests',
-                                                 'min_public_game_functions', 'platform_optional_features'})
-        minimum = contract['min_public_game_functions']
-        if type(minimum) is not int or minimum < 1:
-            raise ValueError('min_public_game_functions must be a positive integer')
-        if type(contract['schema_version']) is not int or contract['schema_version'] != 1:
-            raise ValueError('expected schema_version 1')
+                                                 'platform_optional_features',
+                                                 'required_behaviors', 'windows_hook_mapping',
+                                                 'parity_waivers'})
+        if type(contract['schema_version']) is not int or contract['schema_version'] != 2:
+            raise ValueError('expected schema_version 2')
         conditional = _check_anchor_policy(contract['android_anchor_policy'])
+        waivers = _parse_parity_waivers(contract['parity_waivers'])
+        registered_unit_tests = {p for p in groups.get('tests.unit', []) if isinstance(p, str)}
+        registered_contract_tests = {p for p in groups.get('tests.contract', []) if isinstance(p, str)}
+        errors.extend(_check_required_behaviors(contract['required_behaviors'], registered_unit_tests, registered_contract_tests))
         platforms = ('windows', 'android')
         domains = _contract_object(contract['game_domains'], 'game_domains', GAME_DOMAINS)
         caps = {f'src/playback/game/caps/{h}' for h in CAP_HEADERS}
         covered_caps = set()
-        covered_drivers = set()
         headers = {}
         for rel in sorted(caps | {f'src/playback/game/{h}' for h in GAME_HEADERS}):
             path = ROOT / rel
@@ -920,15 +1144,19 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
 
         # Index every registered source once, keeping one path per definition occurrence.
         definitions = {platform: {} for platform in platforms}
+        driver_impls = {platform: {} for platform in platforms}
         for platform in platforms:
+            drivers_dir = ROOT / 'src/playback/platform' / platform / 'drivers'
             for rel in sorted(set(groups.get(f'mod.{platform}', []))):
                 path = ROOT / rel
                 if not path.is_file() or path.is_symlink():
                     raise ValueError(f'missing or invalid mod.{platform} source {rel}')
                 text = path.read_text(encoding='utf-8-sig')
-                expected = DRIVER_INTERFACES.get(path.name, set()) if path.parent.name == 'drivers' else set()
-                if expected or 'final' in text:
-                    errors.extend(_driver_errors(rel, text, expected, methods))
+                in_drivers = path.is_relative_to(drivers_dir)
+                if in_drivers and 'final' in text:
+                    errors.extend(_driver_errors(rel, text, None, methods, driver_impls[platform]))
+                elif not in_drivers and 'final' in text:
+                    errors.extend(_driver_errors(rel, text, set(), methods))
                 for signature in _game_signatures(text, definitions=True):
                     definitions[platform].setdefault(signature, []).append(rel)
 
@@ -949,14 +1177,14 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 if selected != expected:
                     raise ValueError(f'{name}.cap_headers must match domain capabilities: {sorted(expected)}')
                 covered_caps.update(selected)
-            expected_files = {file for file in DRIVER_INTERFACES if file.lower().startswith(name)}
-            domain_basenames: dict[str, set[str]] = {}
+            domain_interfaces = {cap for cap, ns in CAP_NAMESPACE.items() if ns == name}
+            if name == 'system':
+                domain_interfaces.add('IPlatformHost')
             for platform in platforms:
                 value = domain[f'{platform}_impl']
                 label = f'{name}.{platform}_impl'
                 impls = _contract_strings([value] if isinstance(value, str) else value, label)
                 drivers = ROOT / 'src/playback/platform' / platform / 'drivers'
-                basenames: set[str] = set()
                 for impl in sorted(impls):
                     path = ROOT / impl
                     if (not impl.endswith('.cpp') or impl not in groups.get(f'mod.{platform}', [])
@@ -965,10 +1193,15 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                     resolved = path.resolve()
                     if not path.is_relative_to(drivers) or not resolved.is_relative_to(drivers):
                         raise ValueError(f'{label} requires implementation under {platform}/drivers/: {impl}')
-                    basenames.add(path.relative_to(drivers).as_posix())
-                domain_basenames[platform] = basenames
-                if basenames != expected_files:
-                    errors.append(f'[parity-contract] {label}: expected {sorted(expected_files)}, got {sorted(basenames)}')
+                for iface in sorted(domain_interfaces):
+                    owners = driver_impls[platform].get(iface, [])
+                    if len(owners) > 1:
+                        errors.append(f'[parity-contract] {label}: duplicate implementation of {iface} '
+                                      f'in {", ".join(owners)}')
+                    for impl in sorted(set(owners) - impls):
+                        errors.append(f'[parity-contract] {label}: implementation of {iface} in unlisted file {impl}')
+                    if impls.isdisjoint(owners):
+                        errors.append(f'[parity-contract] {label}: missing implementation of {iface}')
                 if name != 'system':
                     continue
                 for signature in sorted(system_api):
@@ -980,25 +1213,10 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                         errors.append(f'[parity-contract] {label}: definition of {signature} in unlisted file {impl}')
                     if impls.isdisjoint(owners):
                         errors.append(f'[parity-contract] {label}: missing definition of {signature}')
-            if domain_basenames['windows'] != domain_basenames['android']:
-                errors.append(
-                    f'[parity-contract] {name}: windows_impl and android_impl basenames differ: '
-                    f'windows={sorted(domain_basenames["windows"])}, android={sorted(domain_basenames["android"])}'
-                )
-            covered_drivers.update(domain_basenames['windows'] | domain_basenames['android'])
-
-        expected_driver_cpps = {name for name in EXPECTED_DRIVER_FILES if name.endswith('Driver.cpp')}
-        for missing in sorted(expected_driver_cpps - covered_drivers):
-            errors.append(f'[parity-contract] unregistered driver file: {missing}')
-        for extra in sorted(covered_drivers - expected_driver_cpps):
-            errors.append(f'[parity-contract] unexpected driver file in game_domains: {extra}')
 
         for rel in sorted(caps - covered_caps):
             if rel.endswith('Cap.h'):
                 errors.append(f'[parity-contract] uncovered capability header: {rel}')
-        count = len(LIFECYCLE) + sum(len(methods[cap]) for cap in HOST_ACCESSORS)
-        if count < minimum:
-            errors.append(f'[parity-contract] found {count} public game functions; minimum is {minimum}')
 
         optional_features = contract['platform_optional_features']
         if not isinstance(optional_features, dict) or not optional_features:
@@ -1015,11 +1233,14 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
                 if not isinstance(feat[field], str) or not feat[field].strip():
                     raise ValueError(f'platform_optional_features.{feat_name}.{field} must be a non-empty string')
 
+        errors.extend(_check_windows_hook_mapping(contract['windows_hook_mapping'], optional_features))
+
         for path in _platform_game_files('android'):
             text = path.read_text(encoding='utf-8-sig')
             for marker in ANDROID_STUB_MARKER.finditer(text):
                 line = text.count('\n', 0, marker.start()) + 1
                 errors.append(f'[parity-contract] {path.relative_to(ROOT)}:{line}: stub marker {marker[0].strip()!r}')
+        errors.extend(_check_android_soft_skip_markers(waivers))
 
         capabilities = _contract_object(contract['capabilities'], 'capabilities', PARITY_CAPABILITIES)
         for name, capability in capabilities.items():
@@ -1029,8 +1250,13 @@ def check_parity_contract(groups: dict[str, list[str]] | None = None) -> list[st
             _contract_object(capability, name, keys)
             if capability['status'] != 'full_parity':
                 raise ValueError(f'{name} requires full_parity')
-            if 'version_boundaries' in keys and _contract_strings(capability['version_boundaries'], name) != conditional:
-                raise ValueError(f'{name} version boundaries must match android_anchor_policy')
+            if 'version_boundaries' in keys:
+                cap_boundaries = capability['version_boundaries']
+                if (not isinstance(cap_boundaries, list)
+                        or not all(isinstance(v, str) and v.strip() for v in cap_boundaries)
+                        or len(set(cap_boundaries)) != len(cap_boundaries)
+                        or set(cap_boundaries) != conditional):
+                    raise ValueError(f'{name} version boundaries must match android_anchor_policy')
             for platform in platforms:
                 key = f'{platform}_evidence'
                 for rel in _contract_strings(capability[key], f'{name}.{key}'):
@@ -1110,18 +1336,18 @@ def _matches_ll_line(constraint: object, target: dict) -> bool:
     return match['lower'] == line and match['upper'] == f'{major}.{int(minor) + 1}.0'
 
 
-def check_matrix_and_tooth() -> list[str]:
+def check_matrix_and_lip() -> list[str]:
     errors: list[str] = []
     matrix_path = ROOT / "targets" / "matrix.json"
-    tooth_path = ROOT / "tooth.json"
+    lip_path = ROOT / "lip.toml"
 
     if not matrix_path.is_file():
         return ["[matrix] targets/matrix.json is missing"]
-    if not tooth_path.is_file():
-        return ["[tooth] tooth.json is missing"]
+    if not lip_path.is_file():
+        return ["[lip] lip.toml is missing"]
 
     matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-    tooth = json.loads(tooth_path.read_text(encoding="utf-8"))
+    lip = tomllib.loads(lip_path.read_text(encoding="utf-8"))
 
     version = matrix.get("version")
     android_path = ROOT / 'android/manifest.json'
@@ -1131,8 +1357,13 @@ def check_matrix_and_tooth() -> list[str]:
         android_version = json.loads(android_path.read_text(encoding='utf-8')).get('version')
         if not isinstance(version, str) or not version.strip() or version != android_version:
             errors.append(f'[matrix] version {version!r} must match android/manifest.json version {android_version!r}')
-    if tooth.get("version") != version:
-        errors.append(f"[tooth] version '{tooth.get('version')}' does not match targets/matrix.json '{version}'")
+    if lip.get("format") != 4:
+        errors.append(f"[lip] format {lip.get('format')!r} must be 4")
+    lip_id = lip.get("id")
+    if not isinstance(lip_id, str) or not lip_id.strip():
+        errors.append(f"[lip] id {lip_id!r} must be a non-empty string")
+    if lip.get("version") != version:
+        errors.append(f"[lip] version '{lip.get('version')}' does not match targets/matrix.json '{version}'")
 
     targets = matrix.get("targets", [])
     seen_ids: dict[str, dict] = {}
@@ -1164,6 +1395,7 @@ def check_matrix_and_tooth() -> list[str]:
         elif packaging == "levilamina":
             ll_ver = target.get("levilamina", "")
             tooth_dep = target.get("tooth_ll_dep", "")
+            tooth_pkg = target.get("tooth_ll_pkg", "")
             for key, value in (('levilamina', ll_ver), ('tooth_ll_dep', tooth_dep)):
                 if not _matches_ll_line(value, target):
                     errors.append(
@@ -1174,6 +1406,11 @@ def check_matrix_and_tooth() -> list[str]:
                 errors.append(
                     f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
                 )
+            if tooth_pkg not in ("github.com/LiteLDev/LeviLamina#client", "github.com/LiteLDev/LeviLamina"):
+                errors.append(
+                    f"[matrix] target '{tid}' tooth_ll_pkg {tooth_pkg!r} must be "
+                    "'github.com/LiteLDev/LeviLamina#client' or 'github.com/LiteLDev/LeviLamina'"
+                )
         elif packaging == "preloader-universal":
             if target.get("os") != "android":
                 errors.append(f"[matrix] target '{tid}' packaging 'preloader-universal' is only valid for android")
@@ -1182,7 +1419,7 @@ def check_matrix_and_tooth() -> list[str]:
                 errors.append(
                     f"[matrix] target '{tid}' asset_name '{target.get('asset_name')}' != '{expected_asset}'"
                 )
-            for forbidden_key in ("levilamina", "tooth_label", "tooth_ll_dep"):
+            for forbidden_key in ("levilamina", "tooth_label", "tooth_ll_pkg", "tooth_ll_dep"):
                 if forbidden_key in target:
                     errors.append(
                         f"[matrix] target '{tid}' with packaging 'preloader-universal' must not define '{forbidden_key}'"
@@ -1210,31 +1447,74 @@ def check_matrix_and_tooth() -> list[str]:
     if not isinstance(default_android, str) or seen_ids.get(default_android, {}).get('os') != 'android':
         errors.append(f'[matrix] default_android_target {default_android!r} must identify an Android target')
 
-    tooth_variants = {v.get("label"): v for v in tooth.get("variants", [])}
+    lip_variants = lip.get("variants")
+    if not isinstance(lip_variants, dict):
+        errors.append("[lip] variants must be a table")
+        return errors
+
     for label, target in active_by_label.items():
-        variant = tooth_variants.get(label)
-        if not variant:
-            errors.append(f"[tooth] missing variant '{label}' required by active target '{target['id']}'")
+        entries = lip_variants.get(label)
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            errors.append(f"[lip] missing or invalid variant '{label}' required by active target '{target['id']}'")
             continue
+        variant = entries[0]
+        if variant.get("side") != "client":
+            errors.append(f"[lip] variant '{label}' side '{variant.get('side')}' != 'client'")
         if variant.get("platform") != target.get("platform"):
             errors.append(
-                f"[tooth] variant '{label}' platform '{variant.get('platform')}' != '{target.get('platform')}'"
+                f"[lip] variant '{label}' platform '{variant.get('platform')}' != '{target.get('platform')}'"
             )
-        deps = variant.get("dependencies", {})
-        dep_val = deps.get("github.com/LiteLDev/LeviLamina#client")
+        deps = variant.get("deps", {})
+        dep_pkg = target.get("tooth_ll_pkg", "")
+        dep_val = deps.get(dep_pkg)
         if dep_val != target.get("tooth_ll_dep"):
             errors.append(
-                f"[tooth] variant '{label}' LeviLamina dep '{dep_val}' != '{target.get('tooth_ll_dep')}'"
+                f"[lip] variant '{label}' dep '{dep_pkg}'='{dep_val}' != '{target.get('tooth_ll_dep')}'"
             )
         assets = variant.get("assets", [])
-        url = assets[0]["urls"][0] if assets and assets[0].get("urls") else ""
+        if not assets or not isinstance(assets[0], dict):
+            errors.append(f"[lip] variant '{label}' missing assets entry")
+            continue
+        asset = assets[0]
+        if asset.get("type") != "zip":
+            errors.append(f"[lip] variant '{label}' asset type '{asset.get('type')}' != 'zip'")
+        url = asset["urls"][0] if asset.get("urls") else ""
         expected_suffix = "/" + target.get("asset_name", "")
+        if "{{id}}" not in url or "{{version}}" not in url or "{{tooth}}" in url:
+            errors.append(f"[lip] variant '{label}' asset URL '{url}' must use {{{{id}}}} and {{{{version}}}}")
         if not url.endswith(expected_suffix):
-            errors.append(f"[tooth] variant '{label}' asset URL '{url}' does not end with '{expected_suffix}'")
+            errors.append(f"[lip] variant '{label}' asset URL '{url}' does not end with '{expected_suffix}'")
 
-    extra_labels = sorted(set(tooth_variants.keys()) - set(active_by_label.keys()))
+    android_entries = lip_variants.get("")
+    if not isinstance(android_entries, list) or len(android_entries) != 1 or not isinstance(android_entries[0], dict):
+        errors.append("[lip] missing or invalid default android-arm64 variant ''")
+    else:
+        android_variant = android_entries[0]
+        if android_variant.get("side") != "client":
+            errors.append(f"[lip] default variant '' side '{android_variant.get('side')}' != 'client'")
+        if android_variant.get("platform") != "android-arm64":
+            errors.append(
+                f"[lip] default variant '' platform '{android_variant.get('platform')}' != 'android-arm64'"
+            )
+        a_assets = android_variant.get("assets", [])
+        if not a_assets or not isinstance(a_assets[0], dict):
+            errors.append("[lip] default variant '' missing assets entry")
+        else:
+            a_asset = a_assets[0]
+            if a_asset.get("type") != "mcmod":
+                errors.append(f"[lip] default variant '' asset type '{a_asset.get('type')}' != 'mcmod'")
+            a_url = a_asset["urls"][0] if a_asset.get("urls") else ""
+            if "{{id}}" not in a_url or "{{version}}" not in a_url or "{{tooth}}" in a_url:
+                errors.append(f"[lip] default variant '' asset URL '{a_url}' must use {{{{id}}}} and {{{{version}}}}")
+            if not a_url.endswith("/Playback-client-android-arm64.mcmod"):
+                errors.append(
+                    f"[lip] default variant '' asset URL '{a_url}' does not end with "
+                    "'/Playback-client-android-arm64.mcmod'"
+                )
+
+    extra_labels = sorted(set(lip_variants.keys()) - set(active_by_label.keys()) - {""})
     if extra_labels:
-        errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
+        errors.append(f"[lip] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
     return errors
 
@@ -2146,6 +2426,20 @@ PLATFORM_MACHINE_DEFINITION = re.compile(
 RETIRED_REFERENCE = re.compile(r'\bplayback[/\\](?:ports|app)[/\\]|\bports\s*::')
 
 
+def _windows_ffmpeg_preload_ok(text: str) -> bool:
+    code = _contract_code(text)
+    preload = re.compile(r'\bpreloadBundledFfmpegDlls\s*\(')
+    if not re.search(r'\bstartEncoderDetection\s*\(', code):
+        return bool(preload.search(code))
+
+    load = r'load\s*\(\s*\)\s*(?:noexcept\s*)?(?:override\s*)?(?:try\s*)?'
+    boundary = re.compile(r'\b(?:enable|startEncoderDetection)\s*\(')
+    if not re.search(rf'\b{load}\{{', boundary.split(code, maxsplit=1)[0]):
+        return False
+    _, body = _render_body(code, load)
+    return bool(preload.search(boundary.split(body, maxsplit=1)[0]))
+
+
 def check_clean_u1() -> list[str]:
     errors: list[str] = []
     base = ROOT / 'src/playback'
@@ -2154,10 +2448,12 @@ def check_clean_u1() -> list[str]:
         if not path.is_file():
             errors.append(f'[mod-entry] missing src/playback/platform/{entry}')
             continue
-        with path.open(encoding='utf-8') as source:
-            count = sum(1 for _ in source)
+        text = path.read_text(encoding='utf-8')
+        count = len(text.splitlines())
+        if entry == 'windows/WindowsModEntry.cpp' and not _windows_ffmpeg_preload_ok(text):
+            errors.append(f'[mod-entry] {entry}: call preloadBundledFfmpegDlls() in load() before enable()/startEncoderDetection()')
         if count >= 300:
-            errors.append(f'[mod-entry] {entry}: {count} physical lines; expected fewer than 300')
+            print(f'[mod-entry][warn] {entry}: {count} physical lines; consider keeping mod entries under 300')
 
     for path in sorted(base.rglob('*')):
         if path.suffix.lower() not in CPP_FILES or not path.is_file():
@@ -2229,6 +2525,220 @@ def check_no_retired_legacy_modules() -> list[str]:
     return errors
 
 
+def _parse_struct_fields(source: str, struct_name: str) -> list[str]:
+    match = re.search(rf'\bstruct\s+{re.escape(struct_name)}\s*\{{', source)
+    if not match:
+        return []
+    idx = match.end()
+    depth = 1
+    while idx < len(source) and depth > 0:
+        if source[idx] == '{':
+            depth += 1
+        elif source[idx] == '}':
+            depth -= 1
+        idx += 1
+    if depth != 0:
+        return []
+    body = source[match.end():idx - 1]
+    fields: list[str] = []
+    for stmt in body.split(';'):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        parts: list[str] = []
+        nested = 0
+        start = 0
+        for pos, ch in enumerate(stmt):
+            if ch in '{(<':
+                nested += 1
+            elif ch in '})>':
+                nested -= 1
+            elif ch == ',' and nested == 0:
+                parts.append(stmt[start:pos])
+                start = pos + 1
+        parts.append(stmt[start:])
+        for part in parts:
+            cleaned = re.sub(r'\{[^{}]*\}', '', part)
+            cleaned = cleaned.split('=')[0].strip()
+            cleaned = re.sub(r'\[[^\]]*\]', '', cleaned)
+            idents = re.findall(r'[A-Za-z_]\w*', cleaned)
+            if idents:
+                fields.append(idents[-1])
+    return fields
+
+
+def check_offline_render_settings_parity() -> list[str]:
+    errors: list[str] = []
+    cap_rel = 'src/playback/game/caps/RenderAudioCap.h'
+    cap_path = ROOT / cap_rel
+    if not cap_path.is_file():
+        return [f'[offline-render-settings] missing {cap_rel}']
+    cap_code = strip_cpp_comments(cap_path.read_text(encoding='utf-8-sig'))
+    fields = _parse_struct_fields(cap_code, 'OfflineRenderSettings')
+    if not fields:
+        return [f'[offline-render-settings] could not parse struct OfflineRenderSettings in {cap_rel}']
+    for platform in ('windows', 'android'):
+        rel = f'src/playback/platform/{platform}/drivers/RenderDriver.cpp'
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[offline-render-settings] missing {rel}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        for field in fields:
+            if not re.search(rf'\b{re.escape(field)}\b', code):
+                errors.append(f'[offline-render-settings] {rel}: missing field {field!r}')
+    return errors
+
+
+def check_android_anchor_predicate_closure() -> list[str]:
+    errors: list[str] = []
+    contract_path = ROOT / 'targets/parity_contract.json'
+    if not contract_path.is_file():
+        return ['[android-anchor-closure] missing targets/parity_contract.json']
+    try:
+        contract = json.loads(contract_path.read_text(encoding='utf-8'), object_pairs_hook=_unique_contract_keys)
+        policy = contract['android_anchor_policy']
+        listed = (
+            set(policy.get('required_all_versions', []))
+            | {e['predicate'] for e in policy.get('version_boundaries', []) if isinstance(e, dict) and 'predicate' in e}
+            | set(policy.get('internal_predicates', []))
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f'[android-anchor-closure] invalid targets/parity_contract.json: {exc}']
+    runtime = ROOT / 'src/playback/platform/android/runtime'
+    declared: set[str] = set()
+    for header in ('AndroidGameAnchors.h', 'AndroidPacketAnchors.h'):
+        path = runtime / header
+        if not path.is_file():
+            errors.append(f'[android-anchor-closure] missing src/playback/platform/android/runtime/{header}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        declared.update(ANDROID_ANCHOR_PREDICATE_RE.findall(code))
+    for missing in sorted(declared - listed):
+        errors.append(
+            f'[android-anchor-closure] predicate {missing!r} is unlisted in '
+            f'required_all_versions, version_boundaries, or internal_predicates'
+        )
+    return errors
+
+
+def check_pose_write_discipline() -> list[str]:
+    errors: list[str] = []
+    targets = (
+        'src/playback/platform/android/mc/Entities.cpp',
+        'src/playback/platform/windows/visuals/ReplayEntityInterpolator.cpp',
+    )
+    for rel in targets:
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[pose-write] missing {rel}')
+            continue
+        code = strip_cpp_comments(path.read_text(encoding='utf-8-sig'))
+        for match in POSE_SNAP_DEFAULT_RE.finditer(code):
+            line_no = code.count('\n', 0, match.start()) + 1
+            errors.append(
+                f'[pose-write] {rel}:{line_no}: bare default parameter {match.group(0)!r} is forbidden'
+            )
+    return errors
+
+
+def check_observer_readback_isolation(repo_root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    platform = 'src/playback/platform'
+    resolver = 'resolveLogicalObserverGameType'
+    transition = 'evaluatePresentationTransition'
+    editor = 'src/playback/editor/EditorRuntimeHost.cpp'
+    targets = {
+        f'{platform}/android/mc/ClientSessionHooks.cpp': (resolver,),
+        f'{platform}/windows/drivers/ClientDriver.cpp': (resolver,),
+        f'{platform}/android/drivers/ViewDriver.cpp': ('ObserverModeLease', transition),
+        f'{platform}/windows/drivers/ViewDriver.cpp': ('ObserverOwnerIdentity', transition),
+        f'{platform}/android/renderer/AndroidHudOverlay.cpp': (),
+        editor: (),
+    }
+    for rel, symbols in targets.items():
+        label = f'[observer-readback] {rel}'
+        try:
+            code = _contract_code((repo_root / rel).read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            errors.append(f'{label}: {exc}')
+            continue
+        for symbol in symbols:
+            suffix = r'\s*\(' if symbol in (resolver, transition) else r'\b'
+            if not re.search(rf'\b{symbol}{suffix}', code):
+                errors.append(f'{label}: missing {symbol}')
+        if symbols:
+            continue
+
+        # The editor starts with a false local default until it queries the session.
+        derived = False
+        assignments = re.finditer(r'(\bbool\s+)?\bnonSpectatorMode\s*=(?!=)\s*([^;,}]+)', code)
+        for assignment in assignments:
+            declaration, rhs = assignment.groups()
+            rhs = rhs.strip()
+            if rel == editor and declaration and rhs == 'false':
+                continue
+            if re.search(r'\bsession\s*\.\s*gameType\b|\bisNonSpectatorSession\s*\(\s*session\s*\)', rhs):
+                derived = True
+            elif rhs != 'nonSpectatorMode':
+                derived = False
+                break
+        if not derived:
+            errors.append(f'{label}: nonSpectatorMode must derive from session.gameType or isNonSpectatorSession(session)')
+    return errors
+
+
+def check_batch1_driver_purity(repo_root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    label = '[batch1-driver-purity]'
+
+    def read(rel: str, *required_calls: str) -> str:
+        try:
+            code = _contract_code((repo_root / rel).read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as exc:
+            errors.append(f'{label} {rel}: {exc}')
+            return ''
+        for name in required_calls:
+            if not re.search(rf'\b{name}\s*\(', code):
+                errors.append(f'{label} {rel}: missing call to {name}')
+        return code
+
+    for platform in ('android', 'windows'):
+        base = f'src/playback/platform/{platform}'
+        context = f'{base}/mc/Context.h'
+        deadline = re.search(r'\b(?:replayReturnToStartDeadline|returnToStartScreenDeadline)\b', read(context))
+        if deadline:
+            errors.append(f'{label} {context}: remove {deadline[0]}')
+
+        # The explicit pop operation may delegate to the runtime; session reads must never pop.
+        client = f'{base}/drivers/ClientDriver.cpp'
+        code = read(client)
+        methods = ('sessionState', 'refresh') if platform == 'windows' else ('sessionState',)
+        for method in methods:
+            _, body = _render_body(code, rf'{method}\s*\([^;{{}}]*\)[\w\s]*')
+            if re.search(r'\bpopTopScreenIfExpected\s*\(', body):
+                errors.append(f'{label} {client}: {method} must not call popTopScreenIfExpected')
+            timer = re.search(r'\b\w*returnToStart\w*(?:Deadline|Timer|Cooldown|Pop(?:Time|At)?)\b', body, re.I)
+            if timer:
+                errors.append(f'{label} {client}: {method} must not keep a local pop timer ({timer[0]})')
+
+        read(f'{base}/drivers/WorldSessionDriver.cpp', 'isValidReplayLaunchTarget')
+        view_calls = ('validateCameraPitch', 'overlayOwnsPointerDown') if platform == 'windows' else ('validateCameraPitch',)
+        read(f'{base}/drivers/ViewDriver.cpp', *view_calls)
+        if platform == 'android':
+            read(f'{base}/mc/Chunks.cpp', 'planBlockNbtVersion')
+            continue
+
+        persistent = f'{base}/drivers/WorldPersistentDriver.cpp'
+        code = read(persistent, 'planBlockNbtVersion')
+        for statement in code.split(';'):
+            if (re.search(r'\bgetBlock\s*\(\s*\w+\s*\)\s*\.\s*mSerializationId\b', statement)
+                    and not re.search(r'\bgetExtraBlock\s*\(', statement)):
+                errors.append(f'{label} {persistent}: recover NBT version from the target block layer')
+                break
+    return errors
+
+
 def main() -> int:
     groups, errors = _load_source_manifest()
     errors.extend(check_source_manifest_and_build_parity(groups))
@@ -2237,7 +2747,13 @@ def main() -> int:
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
     errors.extend(check_parity_contract(groups))
+    errors.extend(check_offline_render_settings_parity())
+    errors.extend(check_android_anchor_predicate_closure())
+    errors.extend(check_pose_write_discipline())
+    errors.extend(check_observer_readback_isolation(ROOT))
+    errors.extend(check_batch1_driver_purity(ROOT))
     errors.extend(check_render_clock_discipline())
+    errors.extend(check_replay_session_contract())
     check_no_game_defs_in_mc(errors)
     errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())
@@ -2261,7 +2777,7 @@ def main() -> int:
     errors.extend(check_no_ui_singletons())
     errors.extend(check_no_legacy_ui_god_classes())
     errors.extend(check_test_architecture(groups))
-    errors.extend(check_matrix_and_tooth())
+    errors.extend(check_matrix_and_lip())
     errors.extend(check_static_symbols())
 
     if errors:

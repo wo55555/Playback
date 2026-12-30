@@ -17,11 +17,12 @@ ImU32 lerpColor(ImU32 from, ImU32 to, float amount) {
 }
 
 float advanceAnimation(float current, float target, float deltaTime) {
+    float const diff = target - current;
+    if (std::abs(diff) < 0.001f) return target;
     float const step = std::min(1.0f, std::max(0.0f, deltaTime) / kAnimationDuration);
-    if (step >= 1.0f) return target;
-    current += target > current ? step : -step;
-    current  = std::clamp(current, 0.0f, 1.0f);
-    return std::abs(target - current) < 0.001f ? target : current;
+    if (step >= 1.0f || std::abs(diff) <= step) return target;
+    current += diff > 0.0f ? step : -step;
+    return std::clamp(current, 0.0f, 1.0f);
 }
 
 float Animator::animate(uint64_t key, float target, bool snapOnCreate) {

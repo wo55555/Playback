@@ -1,7 +1,7 @@
 #include "playback/core/recording/SnapshotStepper.h"
 
 #include "playback/core/protocol/BedrockWireCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 
 #include <algorithm>
 #include <chrono>
@@ -35,18 +35,53 @@ struct TileEvent {
     int32_t  z, type, data;
 };
 
+bool readVarInt32(std::string_view& bytes, int32_t& value) {
+    auto const raw = protocol::readVarUInt(bytes);
+    if (!raw || *raw > UINT32_MAX) return false;
+    value = static_cast<int32_t>(*raw >> 1) ^ -static_cast<int32_t>(*raw & 1u);
+    return true;
+}
+
+bool readVarUint32(std::string_view& bytes, uint32_t& value) {
+    auto const raw = protocol::readVarUInt(bytes);
+    if (!raw || *raw > UINT32_MAX) return false;
+    value = static_cast<uint32_t>(*raw);
+    return true;
+}
+
+std::optional<std::vector<std::pair<int32_t, int32_t>>> parseUpdateSubChunkBlockColumns(std::string_view bytes) {
+    constexpr uint32_t kMaxSubChunkBlockEntries = 4096u;
+    int32_t            ox{}, oy{}, oz{};
+    if (!readVarInt32(bytes, ox) || !readVarInt32(bytes, oy) || !readVarInt32(bytes, oz)) return {};
+
+    std::vector<std::pair<int32_t, int32_t>> columns;
+    columns.emplace_back(ox >> 4, oz >> 4);
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        uint32_t count{};
+        if (!readVarUint32(bytes, count) || count > kMaxSubChunkBlockEntries || count > bytes.size() / 7u) return {};
+        columns.reserve(columns.size() + count);
+        for (uint32_t i = 0; i < count; ++i) {
+            int32_t  x{}, z{};
+            uint32_t y{}, runtimeId{}, flags{};
+            if (!readVarInt32(bytes, x) || !readVarUint32(bytes, y) || !readVarInt32(bytes, z)
+                || !readVarUint32(bytes, runtimeId) || !readVarUint32(bytes, flags) || !protocol::readVarUInt(bytes)
+                || !protocol::readVarUInt(bytes)) {
+                return {};
+            }
+            columns.emplace_back(x >> 4, z >> 4);
+        }
+    }
+    if (!bytes.empty()) return {};
+    std::sort(columns.begin(), columns.end());
+    columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+    return columns;
+}
+
 std::optional<TileEvent> parseTileEvent(std::string_view bytes) {
-    auto readInt = [&bytes](int32_t& value) {
-        auto const raw = protocol::readVarUInt(bytes);
-        if (!raw || *raw > UINT32_MAX) return false;
-        value = static_cast<int32_t>(*raw >> 1) ^ -static_cast<int32_t>(*raw & 1u);
-        return true;
-    };
     TileEvent event;
-    if (!readInt(event.x)) return {};
-    auto const y = protocol::readVarUInt(bytes);
-    if (!y || *y > UINT32_MAX || !readInt(event.z) || !readInt(event.type) || !readInt(event.data)) return {};
-    event.y = static_cast<uint32_t>(*y);
+    if (!readVarInt32(bytes, event.x) || !readVarUint32(bytes, event.y) || !readVarInt32(bytes, event.z)
+        || !readVarInt32(bytes, event.type) || !readVarInt32(bytes, event.data))
+        return {};
     return event;
 }
 } // namespace
@@ -104,6 +139,11 @@ void SnapshotStepper::markColumnsDirtyFromPacket(uint16_t id, std::string_view p
             if (lid || (event->x & 15) == 15) markColumnDirty(dim, cx + 1, cz);
             if (lid || (event->z & 15) == 0) markColumnDirty(dim, cx, cz - 1);
             if (lid || (event->z & 15) == 15) markColumnDirty(dim, cx, cz + 1);
+            return;
+        }
+    } else if (id == ids::UpdateSubChunkBlocks) {
+        if (auto columns = parseUpdateSubChunkBlockColumns(payload)) {
+            for (auto const& [cx, cz] : *columns) markColumnDirty(dim, cx, cz);
             return;
         }
     } else if (auto key = protocol::parseBlockUpdateColumn(id, payload)) {

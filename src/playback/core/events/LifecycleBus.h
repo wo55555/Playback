@@ -10,6 +10,82 @@
 
 namespace playback::core::events {
 
+struct ClientWorldReadyInputs {
+    bool identity{};
+    bool tickReady{};
+    bool chunkReady{};
+    bool dimensionValid{};
+};
+
+[[nodiscard]] inline bool
+isClientWorldReady(game::SessionState const& state, ClientWorldReadyInputs const& in) noexcept {
+    return state.inWorld && state.playerAvailable && state.clientAvailable && state.readyToRender
+        && !state.loadingScreenVisible && !state.waitingForDimensionAck && in.identity && in.tickReady && in.chunkReady
+        && in.dimensionValid;
+}
+
+[[nodiscard]] inline bool isClientWorldReadyForDimensionTransition(
+    game::SessionState const& state, ClientWorldReadyInputs const& in, bool allowPendingAck
+) noexcept {
+    if (allowPendingAck) {
+        return state.inWorld && state.playerAvailable && state.clientAvailable && state.readyToRender
+            && !state.loadingScreenVisible && in.identity && in.tickReady && in.chunkReady && in.dimensionValid;
+    }
+    return isClientWorldReady(state, in);
+}
+
+enum class ClientConnectionAction : std::uint8_t { Keep, Advance, Clear };
+
+struct ClientRefreshFacts {
+    bool          newConnection{};
+    bool          newDimension{};
+    bool          levelChanged{};
+    bool          hasLevel{};
+    std::uint64_t transitionSession{};
+    std::int32_t  targetDimension{};
+};
+
+struct ClientRefreshPlan {
+    ClientConnectionAction connection{ClientConnectionAction::Keep};
+    bool                   advanceEpoch{};
+    bool                   bindTransition{};
+};
+
+[[nodiscard]] inline ClientRefreshPlan planClientRefresh(
+    game::SessionState const& oldState,
+    game::SessionState const& nextState,
+    ClientRefreshFacts const& facts
+) noexcept {
+    ClientRefreshPlan plan{};
+    if (facts.newConnection || (!oldState.connectionId && (nextState.inWorld || nextState.inServer))) {
+        plan.connection = ClientConnectionAction::Advance;
+    } else if (!oldState.inWorld || nextState.inWorld) {
+        plan.connection = ClientConnectionAction::Keep;
+    } else {
+        plan.connection = ClientConnectionAction::Clear;
+    }
+    plan.advanceEpoch = facts.newDimension || facts.newConnection || facts.levelChanged
+                     || oldState.guard.dimensionId != nextState.guard.dimensionId
+                     || oldState.levelId != nextState.levelId;
+    plan.bindTransition = plan.advanceEpoch && facts.transitionSession == oldState.guard.sessionId
+                       && nextState.guard.dimensionId == facts.targetDimension && facts.hasLevel
+                       && !facts.newConnection;
+    return plan;
+}
+
+[[nodiscard]] inline bool shouldAnnounceClientCapabilities(
+    game::CapabilitySnapshot const& oldCaps,
+    game::CapabilitySnapshot const& nextCaps,
+    bool                            force,
+    bool                            sessionChanged
+) noexcept {
+    return force || sessionChanged || !oldCaps.revision
+        || nextCaps.fmodCapture.available != oldCaps.fmodCapture.available
+        || nextCaps.frameCapture.available != oldCaps.frameCapture.available
+        || nextCaps.worldLaunch.available != oldCaps.worldLaunch.available
+        || nextCaps.exportClock.available != oldCaps.exportClock.available;
+}
+
 class LifecycleBus {
 public:
     [[nodiscard]] Subscription subscribeSessionChanged(std::function<void(game::SessionState const&)> cb) {

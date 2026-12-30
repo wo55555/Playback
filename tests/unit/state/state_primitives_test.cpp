@@ -1,6 +1,8 @@
 #include "playback/configuration/ConfigStore.h"
 #include "playback/utils/StateStore.h"
 #include "playback/editor/ui/components/PopupEscape.h"
+#include "playback/exporting/ExportSession.h"
+#include "playback/state/EditorController.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectSerializer.h"
 #include "playback/state/editing/TimelineNavigation.h"
@@ -13,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "testing/replay_tick_driver.h"
 #include "testing/test_framework.h"
 
 namespace playback {
@@ -64,6 +67,35 @@ EditorStateExt makeProjectState(int totalTicks = 200) {
     state.cameras.push_back(cam);
     ClipOps::ensureDefaultScene(state, "Scene 1", "Clip 1");
     return state;
+}
+
+TEST(EditorControllerTest, PausedFreeViewClearsOnStopOrExternalSessionExit) {
+    testing::ReplayTestContext env;
+    testing::makeReadyReplayWorld(env.ctx);
+    core::replay::Replayer   session(env.ctx);
+    exporting::ExportSession exports(env.ctx, session);
+    state::EditorContext     context(session);
+    state::EditorController  editor(context, session, exports);
+
+    for (bool const stopViaEditor : {true, false}) {
+        session.enterLiveSession();
+        editor.tick(true);
+        EXPECT_TRUE(session.isPaused());
+        EXPECT_FALSE(context.previewFlags().previewFreeView);
+        context.submit({.type = state::EditorActionType::SetFollowRecordedPlayer, .value = true});
+        editor.tick(true);
+        context.submit({.type = state::EditorActionType::SetFollowRecordedPlayer, .value = false});
+        editor.tick(true);
+        EXPECT_TRUE(context.previewFlags().previewFreeView);
+
+        if (stopViaEditor) context.submit({state::EditorActionType::StopReplay});
+        else session.requestStop();
+        editor.tick(false);
+        EXPECT_FALSE(session.isActive());
+        EXPECT_FALSE(context.snapshot().previewFreeView);
+        EXPECT_FALSE(context.previewFlags().previewFreeView);
+    }
+    editor.reset();
 }
 
 TEST(StateStoreTest, NotifiesSubscribersAndIncrementsVersionOnChanges) {

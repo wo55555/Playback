@@ -16,6 +16,500 @@
 
 namespace playback::platform::android::anchors_detail {
 
+static void resolveIdlePauseFocusEcoAnchors(RuntimeImage const& img, AndroidGameAnchors& out, ResolveContext& ctx) {
+    constexpr std::string_view kIdleRouteStr         = "/idle-route";
+    constexpr std::string_view kEcoModeOptStr        = "options.enableEcoMode";
+    constexpr std::string_view kPauseLamLegacySub    = "13MinecraftGame13openPauseMenuEvE3$_0";
+    constexpr std::string_view kPauseLamModernSub    = "20SceneStackNavigation13openPauseMenuER14IMinecraftGameE3$_0";
+    constexpr std::string_view kEcoInitLamSub        = "18_initEcoModeSystemEvE3$_0";
+
+    auto const exactHits = img.findRodataCstrExactBatch({kIdleRouteStr, kEcoModeOptStr});
+    auto const getExact  = [&](std::string_view s) -> std::vector<uintptr_t> {
+        if (auto it = exactHits.find(s); it != exactHits.end()) return it->second;
+        return {};
+    };
+    auto const idleRouteStrs = getExact(kIdleRouteStr);
+    auto const ecoOptStrs    = getExact(kEcoModeOptStr);
+
+    auto const lamSubHits = img.findRodataCstrSubstrBatch({
+        {kPauseLamLegacySub, 16u},
+        {kPauseLamModernSub, 16u},
+        {kEcoInitLamSub, 16u},
+    });
+
+    std::set<uintptr_t> ecoInitSlot6Fns;
+    for (auto const& [va, ztsStr] : lamSubHits[2]) {
+        (void)va;
+        if (ztsStr.rfind("NSt", 0) != 0) continue;
+        for (auto const& cand : img.resolvePrimaryVtable(ztsStr, nullptr, false)) {
+            if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
+                ecoInitSlot6Fns.insert(img.resolveVeneer(cand.slots[6]));
+            }
+        }
+    }
+
+    std::vector<uintptr_t> xrefTargets;
+    xrefTargets.reserve(idleRouteStrs.size() + ecoOptStrs.size());
+    xrefTargets.insert(xrefTargets.end(), idleRouteStrs.begin(), idleRouteStrs.end());
+    xrefTargets.insert(xrefTargets.end(), ecoOptStrs.begin(), ecoOptStrs.end());
+    auto const xrefMap = img.findAdrpAddXrefsBatch(xrefTargets);
+    auto const getXrefs = [&](uintptr_t va) -> std::vector<uintptr_t> const* {
+        auto it = xrefMap.find(va);
+        return (it != xrefMap.end()) ? &it->second : nullptr;
+    };
+
+    // 1. oreUiRouterPushRouteVa via "/idle-route" inside a small caller (direct mov w2, wzr/#1; bl OR 2-insn thunk).
+    {
+        auto followBoolThunk = [&](uintptr_t target) -> std::optional<uintptr_t> {
+            uintptr_t const thunk = img.resolveVeneer(target);
+            if (!img.isText(thunk) || img.isPltStub(thunk)) return std::nullopt;
+            auto const [ins, cnt] = img.getInsns(thunk, 2u);
+            if (!ins || cnt != 2u) return std::nullopt;
+            bool const setsW2 = (decMovWWzr(ins[0]) == 2u) || (decMovWImm1(ins[0]) == 2u);
+            if (!setsW2) return std::nullopt;
+            auto const br = decBBl(ins[1], thunk + 4u);
+            if (!br || br->isBl) return std::nullopt;
+            uintptr_t const impl = img.resolveVeneer(br->target);
+            if (!img.isText(impl) || img.isPltStub(impl) || img.funcSize(impl) < 0x100u) return std::nullopt;
+            return impl;
+        };
+
+        std::set<uintptr_t> allCands;
+        std::set<uintptr_t> preferredCands;
+        for (uintptr_t strVa : idleRouteStrs) {
+            auto const* pcs = getXrefs(strVa);
+            if (!pcs) continue;
+            for (uintptr_t xpc : *pcs) {
+                auto const [fnStart, fnEnd] = img.funcBounds(xpc);
+                if (!img.isText(fnStart) || fnEnd <= fnStart) continue;
+                size_t const fnSz = static_cast<size_t>(fnEnd - fnStart);
+                if (fnSz > 0x280u) continue;
+                size_t const maxInsns = std::min<size_t>(24u, static_cast<size_t>((fnEnd - xpc) / 4u));
+                auto const [ins, cnt] = img.getInsns(xpc, maxInsns);
+                if (!ins || cnt == 0u) continue;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    if (ins[i] == kInsnRet) break;
+                    auto const br = decBBl(ins[i], xpc + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    std::optional<uintptr_t> impl = followBoolThunk(br->target);
+                    if (!impl) {
+                        bool hasW2Bool = false;
+                        bool hasX1Addr = false;
+                        for (size_t k = i; k > 0u && i - k < 4u;) {
+                            uint32_t const prev = ins[--k];
+                            if (prev == kInsnRet || decBBl(prev, xpc + k * 4u).has_value() || decBrBlr(prev)) break;
+                            if (decMovWWzr(prev) == 2u || decMovWImm1(prev) == 2u) hasW2Bool = true;
+                            if (auto const add = decAddXUimm(prev); add && add->rd == 1u && add->rn == 31u) {
+                                hasX1Addr = true;
+                            }
+                            if (auto const sub = decSubXUimm(prev); sub && sub->rd == 1u && sub->rn == 29u) {
+                                hasX1Addr = true;
+                            }
+                        }
+                        if (hasW2Bool && hasX1Addr) {
+                            uintptr_t const direct = img.resolveVeneer(br->target);
+                            if (img.isText(direct) && !img.isPltStub(direct) && img.funcSize(direct) >= 0x100u) {
+                                impl = direct;
+                            }
+                        }
+                    }
+                    if (impl) {
+                        allCands.insert(*impl);
+                        if (ecoInitSlot6Fns.count(img.resolveVeneer(fnStart)) != 0u) {
+                            preferredCands.insert(*impl);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        auto const& chosen = (preferredCands.size() == 1u) ? preferredCands : allCands;
+        if (chosen.size() == 1u) {
+            out.oreUiRouterPushRouteVa = *chosen.begin();
+        } else {
+            out.notes.push_back(
+                "OreUI Router::_pushRoute: expected 1 candidate, got " + std::to_string(allCands.size())
+            );
+        }
+    }
+
+    // 2. openPauseMenuVa via captureless std::function::__func::__invoke (slot[6]) of the openPauseMenu lambda.
+    {
+        std::set<uintptr_t> pauseCands;
+        for (size_t idx : {size_t{0}, size_t{1}}) {
+            for (auto const& [va, ztsStr] : lamSubHits[idx]) {
+                (void)va;
+                if (ztsStr.rfind("NSt", 0) != 0) continue;
+                for (auto const& cand : img.resolvePrimaryVtable(ztsStr, nullptr, false)) {
+                    if (cand.slots.size() < 8u || !img.isText(cand.slots[6])) continue;
+                    uintptr_t const invokeFn = img.resolveVeneer(cand.slots[6]);
+                    if (!img.isText(invokeFn)) continue;
+                    size_t const invokeSz = img.funcSize(invokeFn);
+                    if (invokeSz < 0x80u || invokeSz > 0x280u) continue;
+                    // Stateless check: slot[4] (destroy) must be a bare ret (optional leading BTI c).
+                    uintptr_t const destroyFn = img.resolveVeneer(cand.slots[4]);
+                    if (!img.isText(destroyFn)) continue;
+                    auto const [dIns, dCnt] = img.getInsns(destroyFn, 2u);
+                    size_t const dIdx       = (dIns && dCnt >= 1u && dIns[0] == 0xD503245Fu) ? 1u : 0u;
+                    if (!dIns || dCnt <= dIdx || dIns[dIdx] != kInsnRet) continue;
+                    pauseCands.insert(invokeFn);
+                }
+            }
+        }
+        if (pauseCands.size() == 1u) {
+            out.openPauseMenuVa = *pauseCands.begin();
+        } else {
+            out.notes.push_back("openPauseMenu: expected 1 candidate, got " + std::to_string(pauseCands.size()));
+        }
+    }
+
+    // 3. AppPlatform::getFocusState slot/VA & focused enum value (direct and pimpl layouts, full vtable > 256).
+    {
+        auto [apName, apCand] =
+            img.resolvePrimaryFromAlternates({"11AppPlatform", "19AppPlatform_android"}, &ctx.exactCache);
+        (void)apName;
+        if (!apCand || apCand->slots.size() < 2u) {
+            out.notes.push_back("AppPlatform::getFocusState: primary vtable not found or too short");
+        } else {
+            auto const& apSlots      = apCand->slots;
+            auto        makeFieldKey = [](int32_t pimplOff, int32_t focusOff) -> uint64_t {
+                return (static_cast<uint64_t>(static_cast<uint32_t>(pimplOff)) << 32u)
+                     | static_cast<uint64_t>(static_cast<uint32_t>(focusOff));
+            };
+
+            struct GetterCand {
+                int       slot     = -1;
+                uintptr_t va       = 0;
+                int32_t   pimplOff = -1;
+                int32_t   focusOff = -1;
+            };
+            std::vector<GetterCand> getters;
+            std::vector<uint64_t>   getterKeys;
+            for (size_t idx = 0u; idx < apSlots.size(); ++idx) {
+                uintptr_t const fn = img.resolveVeneer(apSlots[idx]);
+                if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, 4u);
+                if (!ins || sz > 0x10u) continue;
+                int32_t pimplOff = -1;
+                int32_t focusOff = -1;
+                if (cnt == 2u && ins[1] == kInsnRet) {
+                    if (auto const ld = decLdrWUimm(ins[0]); ld && ld->rt == 0u && ld->rn == 0u && ld->off > 0) {
+                        focusOff = ld->off;
+                    }
+                } else if (cnt == 3u && ins[2] == kInsnRet) {
+                    auto const lp = decLdrXUimm(ins[0]);
+                    auto const ld = decLdrWUimm(ins[1]);
+                    if (lp && ld && lp->rn == 0u && lp->rt != 0u && lp->rt < 31u && lp->off >= 0 && ld->rt == 0u
+                        && ld->rn == lp->rt && ld->off > 0) {
+                        pimplOff = lp->off;
+                        focusOff = ld->off;
+                    }
+                }
+                if (focusOff <= 0) continue;
+                getters.push_back({static_cast<int>(idx), fn, pimplOff, focusOff});
+                getterKeys.push_back(makeFieldKey(pimplOff, focusOff));
+            }
+            std::sort(getterKeys.begin(), getterKeys.end());
+            getterKeys.erase(std::unique(getterKeys.begin(), getterKeys.end()), getterKeys.end());
+
+            using SlotStoreMap = std::unordered_map<uint64_t, std::set<int32_t>>;
+            auto collectStores = [&](uintptr_t fn) -> SlotStoreMap {
+                SlotStoreMap    vals;
+                uintptr_t const entry = img.resolveVeneer(fn);
+                if (!img.isText(entry) || img.isPltStub(entry)) return vals;
+                auto const [sz, ins, cnt] = img.getFuncInsns(entry, 128u);
+                if (!ins || cnt == 0u || sz > 0x200u) return vals;
+
+                std::array<bool, 32>    regIsThis{};
+                std::array<int32_t, 32> regPimpl{};
+                std::array<int32_t, 32> regConstW{};
+                regPimpl.fill(-1);
+                regConstW.fill(-1);
+                regIsThis[0]  = true;
+                regConstW[31] = 0;
+
+                auto clearReg = [&](uint8_t r) {
+                    if (r >= 31u) return;
+                    regIsThis[r] = false;
+                    regPimpl[r]  = -1;
+                    regConstW[r] = -1;
+                };
+                auto clearCallerSaved = [&]() {
+                    for (uint8_t r = 0u; r < 19u; ++r) clearReg(r);
+                };
+
+                for (size_t i = 0u; i < cnt; ++i) {
+                    uint32_t const w = ins[i];
+                    if (auto const st = decStrWUimm(w)) {
+                        if (st->rn < 31u && st->off > 0) {
+                            int32_t pimplOff = -2;
+                            if (regIsThis[st->rn]) {
+                                pimplOff = -1;
+                            } else if (regPimpl[st->rn] >= 0) {
+                                pimplOff = regPimpl[st->rn];
+                            }
+                            if (pimplOff >= -1) {
+                                uint64_t const key = makeFieldKey(pimplOff, st->off);
+                                if (std::binary_search(getterKeys.begin(), getterKeys.end(), key)) {
+                                    int32_t const val = (st->rt == 31u) ? 0 : regConstW[st->rt];
+                                    if (val >= 0) vals[key].insert(val);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (decBBl(w, entry + i * 4u) || decBrBlr(w)) {
+                        if (auto const br = decBBl(w, entry + i * 4u); br && br->isBl) {
+                            clearCallerSaved();
+                        } else if (auto const rb = decBrBlr(w); rb && rb->isBlr) {
+                            clearCallerSaved();
+                        }
+                        continue;
+                    }
+                    if (auto const mx = decMovXReg(w)) {
+                        if (mx->dst < 31u) {
+                            bool const    srcThis  = (mx->src < 31u) && regIsThis[mx->src];
+                            int32_t const srcPimpl = (mx->src < 31u) ? regPimpl[mx->src] : -1;
+                            clearReg(mx->dst);
+                            regIsThis[mx->dst] = srcThis;
+                            regPimpl[mx->dst]  = srcPimpl;
+                        }
+                        continue;
+                    }
+                    if (auto const lx = decLdrXUimm(w)) {
+                        if (lx->rt < 31u) {
+                            bool const srcThis = (lx->rn < 31u) && regIsThis[lx->rn];
+                            clearReg(lx->rt);
+                            if (srcThis && lx->off >= 0) regPimpl[lx->rt] = lx->off;
+                        }
+                        continue;
+                    }
+                    if (auto const mw = decMovWWzr(w)) {
+                        if (*mw < 31u) {
+                            clearReg(*mw);
+                            regConstW[*mw] = 0;
+                        }
+                        continue;
+                    }
+                    if (auto const m1 = decMovWImm1(w)) {
+                        if (*m1 < 31u) {
+                            clearReg(*m1);
+                            regConstW[*m1] = 1;
+                        }
+                        continue;
+                    }
+                    if (auto const mz = decMovzW(w)) {
+                        if (mz->rd < 31u) {
+                            clearReg(mz->rd);
+                            regConstW[mz->rd] = (mz->imm16 <= 16u) ? static_cast<int32_t>(mz->imm16) : -1;
+                        }
+                        continue;
+                    }
+                    if (auto const mw = decMovWReg(w)) {
+                        if (mw->dst < 31u) {
+                            int32_t const val = (mw->src == 31u) ? 0 : regConstW[mw->src];
+                            clearReg(mw->dst);
+                            regConstW[mw->dst] = val;
+                        }
+                        continue;
+                    }
+                    if (auto const add = decAddXUimm(w)) {
+                        clearReg(add->rd);
+                        continue;
+                    }
+                    if (auto const sub = decSubXUimm(w)) {
+                        clearReg(sub->rd);
+                        continue;
+                    }
+                    if (auto const lw = decLdrWUimm(w)) {
+                        clearReg(lw->rt);
+                        continue;
+                    }
+                    if (auto const lb = decLdrbUimm(w)) {
+                        clearReg(lb->rt);
+                        continue;
+                    }
+                    if (auto const ldp = decLdpXSigned(w)) {
+                        clearReg(ldp->rt1);
+                        clearReg(ldp->rt2);
+                        continue;
+                    }
+                    if (auto const ad = decAdrp(w, entry + i * 4u)) {
+                        clearReg(ad->rd);
+                        continue;
+                    }
+                }
+                return vals;
+            };
+
+            struct FocusCand {
+                int       slot       = -1;
+                uintptr_t va         = 0;
+                int32_t   focusedVal = -1;
+            };
+            std::vector<FocusCand> focusCands;
+            if (!getters.empty()) {
+                std::vector<SlotStoreMap> slotStores(apSlots.size());
+                for (size_t k = 0u; k < apSlots.size(); ++k) {
+                    slotStores[k] = collectStores(apSlots[k]);
+                }
+                for (auto const& g : getters) {
+                    uint64_t const    key = makeFieldKey(g.pimplOff, g.focusOff);
+                    std::set<int32_t> focusedVals;
+                    for (size_t k = 0u; k + 1u < apSlots.size(); ++k) {
+                        auto const itLost = slotStores[k].find(key);
+                        if (itLost == slotStores[k].end() || itLost->second.size() != 1u) continue;
+                        auto const itGained = slotStores[k + 1u].find(key);
+                        if (itGained == slotStores[k + 1u].end() || itGained->second.size() != 1u) continue;
+                        int32_t const lostVal   = *itLost->second.begin();
+                        int32_t const gainedVal = *itGained->second.begin();
+                        if (lostVal == gainedVal) continue;
+                        if ((lostVal != 0 && lostVal != 1) || (gainedVal != 0 && gainedVal != 1)) continue;
+                        focusedVals.insert(gainedVal);
+                    }
+                    if (focusedVals.size() == 1u) {
+                        focusCands.push_back({g.slot, g.va, *focusedVals.begin()});
+                    }
+                }
+            }
+            if (focusCands.size() == 1u) {
+                out.appPlatformGetFocusStateSlot = focusCands[0].slot;
+                out.appPlatformGetFocusStateVa   = focusCands[0].va;
+                out.appFocusStateFocusedVal      = focusCands[0].focusedVal;
+                auto const slotIdx               = static_cast<size_t>(out.appPlatformGetFocusStateSlot);
+                auto       resolveMatchingVtable = [&](std::string_view ztsName) -> uintptr_t {
+                    auto cands = img.resolvePrimaryVtable(ztsName, &ctx.exactCache, false);
+                    if (cands.empty()) {
+                        cands = img.resolvePrimaryVtable(ztsName, &ctx.exactCache, true);
+                    }
+                    std::vector<uintptr_t> matches;
+                    for (auto const& cand : cands) {
+                        if (cand.slots.size() <= slotIdx) continue;
+                        uintptr_t const slotFn = cand.slots[slotIdx];
+                        if (slotFn == out.appPlatformGetFocusStateVa
+                            || img.resolveVeneer(slotFn) == out.appPlatformGetFocusStateVa) {
+                            matches.push_back(cand.vtable);
+                        }
+                    }
+                    return (matches.size() == 1u) ? matches[0] : 0u;
+                };
+                out.vtableAppPlatform        = resolveMatchingVtable("11AppPlatform");
+                out.vtableAppPlatformAndroid = resolveMatchingVtable("19AppPlatform_android");
+                if (out.vtableAppPlatform == 0 && out.vtableAppPlatformAndroid == 0) {
+                    out.notes.push_back(
+                        "AppPlatform::getFocusState: neither primary vtable matched slot "
+                        + std::to_string(out.appPlatformGetFocusStateSlot)
+                    );
+                }
+            } else {
+                out.notes.push_back(
+                    "AppPlatform::getFocusState: expected 1 candidate, got " + std::to_string(focusCands.size())
+                );
+            }
+        }
+    }
+
+    // 4. optionIdEcoMode & Options/OptionRegistry::{setEcoMode,getEcoMode} (full vtable > 256).
+    {
+        std::set<int32_t> foundEcoIds;
+        for (uintptr_t strVa : ecoOptStrs) {
+            auto const* pcs = getXrefs(strVa);
+            if (!pcs) continue;
+            for (uintptr_t xpc : *pcs) {
+                auto const [fnStart, fnEnd] = img.funcBounds(xpc);
+                if (!img.isText(fnStart) || fnEnd <= fnStart) continue;
+                size_t const maxInsns = std::min<size_t>(32u, static_cast<size_t>((fnEnd - xpc) / 4u));
+                auto const [ins, cnt] = img.getInsns(xpc, maxInsns);
+                if (!ins || cnt == 0u) continue;
+                int32_t lastW1 = -1;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    uint32_t const w = ins[i];
+                    if (w == kInsnRet) break;
+                    if (auto const mz = decMovzW(w); mz && mz->rd == 1u) {
+                        lastW1 = (mz->imm16 >= 0x200u && mz->imm16 < 0x500u) ? static_cast<int32_t>(mz->imm16) : -1;
+                    } else if (decMovWWzr(w) == 1u) {
+                        lastW1 = -1;
+                    }
+                    if (auto const br = decBBl(w, xpc + i * 4u); br && br->isBl && lastW1 >= 0) {
+                        if (img.funcSize(img.resolveVeneer(br->target)) >= 0x40u) {
+                            foundEcoIds.insert(lastW1);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (foundEcoIds.size() != 1u) {
+            out.notes.push_back(
+                "options.enableEcoMode OptionID: expected 1 id, got " + std::to_string(foundEcoIds.size())
+            );
+        } else {
+            int32_t const          ecoId = *foundEcoIds.begin();
+            std::vector<uintptr_t> optSlots = ctx.getSlots("Options");
+            if (optSlots.empty()) {
+                auto [optName, optCand] = img.resolvePrimaryFromAlternates(
+                    {"14OptionRegistry", "18BaseOptionRegistry", "7Options"},
+                    &ctx.exactCache
+                );
+                (void)optName;
+                if (optCand) optSlots = std::move(optCand->slots);
+            }
+
+            auto hasVcallWithId = [&](uintptr_t fn, size_t maxSize, size_t scanLimit, int32_t minVoff, int32_t maxVoff) {
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, scanLimit);
+                if (!ins || sz > maxSize) return false;
+                bool hasId    = false;
+                bool hasVcall = false;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    if (auto const mz = decMovzW(ins[i]);
+                        mz && mz->rd == 1u && mz->imm16 == static_cast<uint16_t>(ecoId)) {
+                        hasId = true;
+                    }
+                    if (auto const br = decBrBlr(ins[i]); br && br->isBlr) {
+                        for (size_t k = i; k > 0u && i - k <= 6u;) {
+                            uint32_t const prev = ins[--k];
+                            if (prev == kInsnRet || decBrBlr(prev)) break;
+                            if (auto const ld = decLdrXUimm(prev); ld && ld->rt == br->rn) {
+                                if (ld->off >= minVoff && ld->off <= maxVoff) hasVcall = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return hasId && hasVcall;
+            };
+
+            struct EcoPair {
+                int       setSlot = -1;
+                uintptr_t setVa   = 0;
+                int       getSlot = -1;
+                uintptr_t getVa   = 0;
+            };
+            std::vector<EcoPair> ecoCands;
+            for (size_t idx = 0u; idx + 1u < optSlots.size(); ++idx) {
+                uintptr_t const fn0 = img.resolveVeneer(optSlots[idx]);
+                uintptr_t const fn1 = img.resolveVeneer(optSlots[idx + 1u]);
+                if (!img.isText(fn0) || img.isPltStub(fn0) || !img.isText(fn1) || img.isPltStub(fn1)) continue;
+                if (!hasVcallWithId(fn1, 0x60u, 16u, 0x10, 0x10)) continue;
+                if (!hasVcallWithId(fn0, 0x120u, 24u, 0x40, 0x200)) continue;
+                ecoCands.push_back({static_cast<int>(idx), fn0, static_cast<int>(idx + 1u), fn1});
+            }
+            if (ecoCands.size() == 1u) {
+                out.optionIdEcoMode       = ecoId;
+                out.optionsSetEcoModeSlot = ecoCands[0].setSlot;
+                out.optionsSetEcoModeVa   = ecoCands[0].setVa;
+                out.optionsGetEcoModeSlot = ecoCands[0].getSlot;
+                out.optionsGetEcoModeVa   = ecoCands[0].getVa;
+            } else {
+                out.notes.push_back(
+                    "Options::setEcoMode/getEcoMode: expected 1 pair, got " + std::to_string(ecoCands.size())
+                );
+            }
+        }
+    }
+}
+
 void resolveUiAndOfflineTimeAnchors(ResolveContext& ctx) {
     auto&       img          = ctx.img;
     auto&       out          = ctx.out;
@@ -165,6 +659,336 @@ void resolveUiAndOfflineTimeAnchors(ResolveContext& ctx) {
         };
         collectBls(mscSlots[static_cast<size_t>(out.scBind4Slot)]);
         collectBls(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
+
+        // First-person survival HUD anchors:
+        // Inside HSC[scBind4Slot], match fnv1a32("#show_survival_ui") == 0x73b32181 via movz+movk+cmp+b.eq,
+        // then follow the unique external bl (<= 0x80 bytes) to hscShowSurvivalUiVa.
+        {
+            constexpr uint32_t kHashShowSurvivalUi = 0x73b32181u;
+            constexpr uint16_t kHashLo             = static_cast<uint16_t>(kHashShowSurvivalUi & 0xFFFFu);
+            constexpr uint16_t kHashHi             = static_cast<uint16_t>(kHashShowSurvivalUi >> 16);
+
+            auto decMovkW16 = [](uint32_t w) noexcept -> std::optional<MovzImm> {
+                if ((w & 0xFFE00000u) == 0x72A00000u) {
+                    return MovzImm{
+                        static_cast<uint8_t>(w & 0x1Fu),
+                        static_cast<uint16_t>((w >> 5) & 0xFFFFu),
+                    };
+                }
+                return std::nullopt;
+            };
+            auto decCmpWReg = [](uint32_t w, uint8_t reg) noexcept -> bool {
+                if ((w & 0xFFE0FC1Fu) != 0x6B00001Fu) return false;
+                auto const rn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+                auto const rm = static_cast<uint8_t>((w >> 16) & 0x1Fu);
+                return rn == reg || rm == reg;
+            };
+            auto decBEq = [](uint32_t w, uintptr_t pc) noexcept -> std::optional<uintptr_t> {
+                if ((w & 0xFF00001Fu) != 0x54000000u) return std::nullopt;
+                int64_t const disp = signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+                return static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp);
+            };
+            auto isCbzW0 = [](uint32_t w) noexcept -> bool { return (w & 0x7F00001Fu) == 0x34000000u; };
+
+            uintptr_t const hscBind4Fn          = img.resolveVeneer(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
+            auto const [bindSz, bindIns, bindCnt] = img.getFuncInsns(hscBind4Fn, 8192u);
+            if (bindIns && bindCnt > 0u) {
+                std::set<uintptr_t> showSurvivalCands;
+                std::array<size_t, 32> movzLoAt{};
+                movzLoAt.fill(static_cast<size_t>(-1));
+                for (size_t j = 0; j < bindCnt; ++j) {
+                    uint32_t const w = bindIns[j];
+                    if (auto const mz = decMovzW(w); mz && mz->rd < 31u) {
+                        movzLoAt[mz->rd] = (mz->imm16 == kHashLo) ? j : static_cast<size_t>(-1);
+                        continue;
+                    }
+                    auto const mk = decMovkW16(w);
+                    if (!mk || mk->rd >= 31u) continue;
+                    size_t const loIdx = movzLoAt[mk->rd];
+                    movzLoAt[mk->rd]   = static_cast<size_t>(-1);
+                    if (mk->imm16 != kHashHi || loIdx == static_cast<size_t>(-1) || j - loIdx > 8u) continue;
+
+                    size_t const cmpEnd = std::min<size_t>(bindCnt, j + 7u);
+                    for (size_t k = j + 1u; k < cmpEnd; ++k) {
+                        if (!decCmpWReg(bindIns[k], mk->rd)) continue;
+                        size_t const beqEnd = std::min<size_t>(bindCnt, k + 5u);
+                        for (size_t m = k + 1u; m < beqEnd; ++m) {
+                            auto const caseTgt = decBEq(bindIns[m], hscBind4Fn + m * 4u);
+                            if (!caseTgt) continue;
+                            if (*caseTgt < hscBind4Fn || *caseTgt >= hscBind4Fn + bindSz) continue;
+                            size_t const caseIdx = (*caseTgt - hscBind4Fn) / 4u;
+                            size_t const caseEnd = std::min<size_t>(bindCnt, caseIdx + 24u);
+                            std::set<uintptr_t> caseBls;
+                            for (size_t n = caseIdx; n < caseEnd; ++n) {
+                                uint32_t const cw = bindIns[n];
+                                if (cw == kInsnRet) break;
+                                auto const br = decBBl(cw, hscBind4Fn + n * 4u);
+                                if (!br) continue;
+                                if (!br->isBl) break;
+                                uintptr_t const tgt = img.resolveVeneer(br->target);
+                                if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                                if (tgt >= hscBind4Fn && tgt < hscBind4Fn + bindSz) continue;
+                                size_t const tsz = img.funcSize(tgt);
+                                if (tsz > 0u && tsz <= 0x180u) {
+                                    caseBls.insert(tgt);
+                                }
+                            }
+                            if (caseBls.size() == 1u) {
+                                showSurvivalCands.insert(*caseBls.begin());
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                }
+                if (showSurvivalCands.size() == 1u) {
+                    out.hscShowSurvivalUiVa = static_cast<uint64_t>(*showSurvivalCands.begin());
+                }
+            }
+
+            uintptr_t inlinedGameTypeCompVa = 0;
+            if (out.hscShowSurvivalUiVa != 0) {
+                auto const showFn                  = static_cast<uintptr_t>(out.hscShowSurvivalUiVa);
+                auto const [sSz, sIns, sCnt]       = img.getFuncInsns(showFn, 128u);
+                (void)sSz;
+                if (sIns && sCnt > 0u) {
+                    uint32_t            thisMask = 1u; // x0 on entry
+                    std::set<int32_t>   creativeOffs;
+                    std::set<uintptr_t> specBoolTested;
+                    std::set<uintptr_t> gameTypeCompCands;
+                    size_t              cbzX0At   = static_cast<size_t>(-1);
+                    size_t              addX0_8At = static_cast<size_t>(-1);
+
+                    for (size_t j = 0; j < sCnt; ++j) {
+                        uint32_t const  w  = sIns[j];
+                        uintptr_t const pc = showFn + j * 4u;
+                        if (auto const mv = decMovXReg(w); mv && mv->dst < 29u) {
+                            if (mv->src < 29u && (thisMask & (1u << mv->src))) {
+                                thisMask |= (1u << mv->dst);
+                            } else {
+                                thisMask &= ~(1u << mv->dst);
+                            }
+                        } else if (auto const ld = decLdrbUimm(w)) {
+                            if (ld->rn < 29u && (thisMask & (1u << ld->rn)) && ld->off > 0) {
+                                creativeOffs.insert(ld->off);
+                            }
+                            if (ld->rt < 29u) thisMask &= ~(1u << ld->rt);
+                        } else if (auto const lx = decLdrXUimm(w); lx && lx->rt < 29u) {
+                            thisMask &= ~(1u << lx->rt);
+                        }
+
+                        if (auto const cbz = decCbzX(w, pc); cbz && cbz->reg == 0u) {
+                            cbzX0At = j;
+                        }
+                        if (auto const ad = decAddXUimm(w); ad && ad->rd == 0u && ad->rn == 0u && ad->imm == 8) {
+                            addX0_8At = j;
+                        }
+                        if (auto const br = decBBl(w, pc); br && br->isBl) {
+                            uintptr_t const tgt = img.resolveVeneer(br->target);
+                            if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                                bool const afterAdd8 = (addX0_8At != static_cast<size_t>(-1) && j == addX0_8At + 1u);
+                                bool const afterCbz  = (cbzX0At != static_cast<size_t>(-1) && j > cbzX0At
+                                                        && j - cbzX0At <= 4u);
+                                bool       boolTest  = false;
+                                size_t const tEnd    = std::min<size_t>(sCnt, j + 5u);
+                                for (size_t k = j + 1u; k < tEnd; ++k) {
+                                    uint32_t const tw = sIns[k];
+                                    if (auto const eo = isEorWImm1(tw); eo && eo->src == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (auto const tb = decTbzBit0W(tw, showFn + k * 4u, false); tb && tb->reg == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (auto const tbn = decTbzBit0W(tw, showFn + k * 4u, true); tbn && tbn->reg == 0u) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                    if (isCbzW0(tw)) {
+                                        boolTest = true;
+                                        break;
+                                    }
+                                }
+                                if (afterAdd8 && afterCbz && !boolTest) {
+                                    gameTypeCompCands.insert(tgt);
+                                } else if (afterCbz && !afterAdd8 && boolTest) {
+                                    specBoolTested.insert(tgt);
+                                }
+                            }
+                            thisMask &= ~((1u << 19u) - 1u); // clear caller-saved x0..x18
+                            cbzX0At   = static_cast<size_t>(-1);
+                            addX0_8At = static_cast<size_t>(-1);
+                        }
+                    }
+
+                    if (creativeOffs.size() == 1u) {
+                        out.hscIsCreativeOff = *creativeOffs.begin();
+                    }
+                    if (specBoolTested.size() == 1u) {
+                        out.actorIsSpectatorVa = static_cast<uint64_t>(*specBoolTested.begin());
+                    } else if (gameTypeCompCands.size() == 1u) {
+                        inlinedGameTypeCompVa = *gameTypeCompCands.begin();
+                    }
+                }
+            }
+
+            if (out.hscTickVa != 0
+                && (out.actorIsSpectatorVa != 0 || inlinedGameTypeCompVa != 0 || out.hscIsCreativeOff >= 0)) {
+                uintptr_t const specFn = img.resolveVeneer(static_cast<uintptr_t>(out.actorIsSpectatorVa));
+                uintptr_t const gtFn   = img.resolveVeneer(inlinedGameTypeCompVa);
+                std::unordered_map<uintptr_t, bool> callsSpecCache;
+                auto callsActorIsSpectator = [&](uintptr_t rawFn) -> bool {
+                    uintptr_t const fn = img.resolveVeneer(rawFn);
+                    if (specFn != 0 && fn == specFn) return true;
+                    if (!img.isText(fn) || img.isPltStub(fn)) return false;
+                    if (auto const it = callsSpecCache.find(fn); it != callsSpecCache.end()) return it->second;
+                    bool         found = false;
+                    size_t const fsz   = img.funcSize(fn);
+                    if (specFn != 0 && fsz > 0u && fsz <= 0x100u) {
+                        auto const [hSz, hIns, hCnt] = img.getFuncInsns(fn, 64u);
+                        (void)hSz;
+                        if (hIns) {
+                            for (size_t k = 0; k < hCnt; ++k) {
+                                auto const br = decBBl(hIns[k], fn + k * 4u);
+                                if (!br) continue;
+                                if (!br->isBl && br->target >= fn && br->target < fn + fsz) continue;
+                                if (img.resolveVeneer(br->target) == specFn) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    callsSpecCache.emplace(fn, found);
+                    return found;
+                };
+                auto isStandaloneSpectatorFn = [&](uintptr_t rawFn) -> uintptr_t {
+                    uintptr_t const fn = img.resolveVeneer(rawFn);
+                    if (!img.isText(fn) || img.isPltStub(fn)) return 0;
+                    size_t const fsz = img.funcSize(fn);
+                    if (fsz == 0u || fsz > 0x180u) return 0;
+                    auto const [sSz, sIns, sCnt] = img.getFuncInsns(fn, 128u);
+                    (void)sSz;
+                    if (!sIns) return 0;
+                    bool hasCmp5 = false;
+                    bool hasCmp6 = false;
+                    for (size_t k = 0; k < sCnt; ++k) {
+                        if (decCmpWImm(sIns[k], 5u)) hasCmp5 = true;
+                        if (decCmpWImm(sIns[k], 6u)) hasCmp6 = true;
+                    }
+                    return (hasCmp5 && hasCmp6) ? fn : 0;
+                };
+
+                uintptr_t const tickFn            = img.resolveVeneer(out.hscTickVa);
+                auto const [tSz, tIns, tCnt]      = img.getFuncInsns(tickFn, 8192u);
+                (void)tSz;
+                if (tIns && tCnt > 0u) {
+                    uint8_t thisReg = 0u;
+                    size_t const proEnd = std::min<size_t>(tCnt, 32u);
+                    for (size_t j = 0; j < proEnd; ++j) {
+                        if (auto const mv = decMovXReg(tIns[j]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+                            thisReg = mv->dst;
+                            break;
+                        }
+                    }
+                    if (thisReg != 0u) {
+                        std::set<int32_t> strbOffs;
+                        std::set<int32_t> specFieldCands;
+                        for (size_t j = 0; j < tCnt; ++j) {
+                            if (auto const st = decStrbUimm(tIns[j]); st && st->rn == thisReg && st->off > 0) {
+                                strbOffs.insert(st->off);
+                            }
+                        }
+                        if (specFn == 0 && out.hscIsCreativeOff >= 0) {
+                            // 26.2x-26.3x: hscTick checks hscIsSpectatorOff right after storing hscIsCreativeOff,
+                            // calling a NonOwnerPointer helper that tail-calls standalone actorIsSpectator.
+                            std::set<uintptr_t> helperSpecCands;
+                            std::set<int32_t>   helperOffCands;
+                            for (size_t j = 0; j < tCnt; ++j) {
+                                auto const st = decStrbUimm(tIns[j]);
+                                if (!st || st->rn != thisReg || st->off != out.hscIsCreativeOff) continue;
+                                size_t const ldEnd = std::min<size_t>(tCnt, j + 6u);
+                                for (size_t k = j + 1u; k < ldEnd; ++k) {
+                                    auto const ld = decLdrbUimm(tIns[k]);
+                                    if (!ld || ld->rn != thisReg || ld->off <= 0 || ld->off == out.hscIsCreativeOff
+                                        || strbOffs.count(ld->off) == 0u) {
+                                        continue;
+                                    }
+                                    size_t const blEnd = std::min<size_t>(tCnt, k + 5u);
+                                    for (size_t m = k + 1u; m < blEnd; ++m) {
+                                        auto const br = decBBl(tIns[m], tickFn + m * 4u);
+                                        if (!br || !br->isBl) continue;
+                                        uintptr_t const hfn = img.resolveVeneer(br->target);
+                                        size_t const    hfs = img.funcSize(hfn);
+                                        if (!img.isText(hfn) || img.isPltStub(hfn) || hfs == 0u || hfs > 0x100u) break;
+                                        auto const [hSz, hIns, hCnt] = img.getFuncInsns(hfn, 64u);
+                                        (void)hSz;
+                                        if (!hIns) break;
+                                        for (size_t n = 0; n < hCnt; ++n) {
+                                            auto const hbr = decBBl(hIns[n], hfn + n * 4u);
+                                            if (!hbr || hbr->isBl) continue;
+                                            if (hbr->target >= hfn && hbr->target < hfn + hfs) continue;
+                                            if (auto const sfn = isStandaloneSpectatorFn(hbr->target); sfn != 0) {
+                                                helperSpecCands.insert(sfn);
+                                                helperOffCands.insert(ld->off);
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (helperSpecCands.size() == 1u && helperOffCands.size() == 1u) {
+                                out.actorIsSpectatorVa = static_cast<uint64_t>(*helperSpecCands.begin());
+                                out.hscIsSpectatorOff  = *helperOffCands.begin();
+                            }
+                        }
+                        if (out.hscIsSpectatorOff < 0) {
+                            for (size_t j = 0; j < tCnt; ++j) {
+                                auto const br = decBBl(tIns[j], tickFn + j * 4u);
+                                if (!br || !br->isBl) continue;
+                                if (specFn != 0 && callsActorIsSpectator(br->target)) {
+                                    size_t const backStart = (j >= 4u) ? (j - 4u) : 0u;
+                                    for (size_t k = j; k > backStart;) {
+                                        auto const ld = decLdrbUimm(tIns[--k]);
+                                        if (ld && ld->rn == thisReg && ld->off > 0 && ld->off != out.hscIsCreativeOff
+                                            && strbOffs.count(ld->off) != 0u) {
+                                            specFieldCands.insert(ld->off);
+                                            break;
+                                        }
+                                    }
+                                } else if (specFn == 0 && gtFn != 0 && img.resolveVeneer(br->target) == gtFn) {
+                                    // Inlined actorIsSpectator (26.1x): check cmp w_, #6 after bl getGameTypeComp
+                                    bool         hasCmp6 = false;
+                                    size_t const fwdEnd  = std::min<size_t>(tCnt, j + 16u);
+                                    for (size_t k = j + 1u; k < fwdEnd; ++k) {
+                                        if (decCmpWImm(tIns[k], 6u)) {
+                                            hasCmp6 = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!hasCmp6) continue;
+                                    size_t const backStart = (j >= 12u) ? (j - 12u) : 0u;
+                                    for (size_t k = j; k > backStart;) {
+                                        auto const ld = decLdrbUimm(tIns[--k]);
+                                        if (ld && ld->rn == thisReg && ld->off > 0 && ld->off != out.hscIsCreativeOff
+                                            && strbOffs.count(ld->off) != 0u) {
+                                            specFieldCands.insert(ld->off);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (specFieldCands.size() == 1u) {
+                                out.hscIsSpectatorOff = *specFieldCands.begin();
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
         uintptr_t const isBoolVa   = img.jsonIsBoolVa;
@@ -567,6 +1391,8 @@ void resolveUiAndOfflineTimeAnchors(ResolveContext& ctx) {
             }
         }
     }
+
+    resolveIdlePauseFocusEcoAnchors(img, out, ctx);
 }
 
 void resolveFmodAnchors(ResolveContext& ctx) {

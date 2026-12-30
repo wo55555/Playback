@@ -1,7 +1,7 @@
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
-#include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/model/PacketIds.h"
+#include "playback/core/protocol/LocalPlayerRemap.h"
 
 #include <algorithm>
 #include <array>
@@ -386,26 +386,42 @@ setPlayerSkinTrustedInPlaceStatus(uint8_t* p, AndroidPacketAnchors const& a, boo
     return trustSkinRefInPlaceStatus(p, a.playerSkinRefOff, a, trusted);
 }
 
-core::protocol::PacketTransformStatus
-setPlayerListSkinsTrustedInPlaceStatus(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
-    if (!p || !a.hasPlayerListSkinLayout()) return core::protocol::PacketTransformStatus::Invalid;
+bool validatePlayerListLayoutInPlace(uint8_t const* p, AndroidPacketAnchors const& a) noexcept {
+    if (!p || !a.hasPlayerListPacketLayout()) return false;
     auto const stride  = a.playerListEntryStride;
     bool const variant = a.playerListIsVariantLayout;
+    if (stride <= 0) return false;
     if (variant
         && (a.playerListVariantTagOff > stride - 4 || a.playerListVariantAddTag == a.playerListVariantRemoveTag)) {
-        return core::protocol::PacketTransformStatus::Invalid;
+        return false;
     }
     if (!variant && p[a.playerListActionOff] != 0 && p[a.playerListActionOff] != 1) {
+        return false;
+    }
+    auto const entries = load<Entries>(p, a.playerListEntriesVecOff);
+    if (!entries.valid(stride)) return false;
+    for (auto pos = entries.begin; pos != entries.end; pos += stride) {
+        auto const* e   = reinterpret_cast<uint8_t const*>(pos);
+        int const   tag = variant ? load<int32_t>(e, a.playerListVariantTagOff) : p[a.playerListActionOff];
+        if (tag == (variant ? a.playerListVariantRemoveTag : 1)) continue;
+        if (tag != (variant ? a.playerListVariantAddTag : 0)) return false;
+    }
+    return true;
+}
+
+core::protocol::PacketTransformStatus
+setPlayerListSkinsTrustedInPlaceStatus(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    if (!a.hasPlayerListSkinLayout() || !validatePlayerListLayoutInPlace(p, a)) {
         return core::protocol::PacketTransformStatus::Invalid;
     }
-    auto entries = load<Entries>(p, a.playerListEntriesVecOff);
-    if (!entries.valid(stride)) return core::protocol::PacketTransformStatus::Invalid;
-    bool changed = false;
+    auto const stride  = a.playerListEntryStride;
+    bool const variant = a.playerListIsVariantLayout;
+    auto const entries = load<Entries>(p, a.playerListEntriesVecOff);
+    bool       changed = false;
     for (auto pos = entries.begin; pos != entries.end; pos += stride) {
         auto* e   = reinterpret_cast<uint8_t*>(pos);
         int   tag = variant ? load<int32_t>(e, a.playerListVariantTagOff) : p[a.playerListActionOff];
         if (tag == (variant ? a.playerListVariantRemoveTag : 1)) continue;
-        if (tag != (variant ? a.playerListVariantAddTag : 0)) return core::protocol::PacketTransformStatus::Invalid;
         if (load<uintptr_t>(e, a.playerListAddSkinRefOff) == 0) continue;
         auto const st = trustSkinRefInPlaceStatus(e, a.playerListAddSkinRefOff, a, trusted);
         if (st == core::protocol::PacketTransformStatus::Invalid) return core::protocol::PacketTransformStatus::Invalid;

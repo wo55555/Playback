@@ -118,6 +118,20 @@ struct ShortcutGroup {
               "playback.refactorEditor.shortcuts.uiScale"_tr()},
              {key(EditorKeybind::ResetUiScale), "playback.refactorEditor.shortcuts.uiScaleReset"_tr()},
          }},
+        {"playback.refactorEditor.shortcuts.freeCamera"_tr(),
+         {
+             {shortcutPair(EditorKeybind::RollLeft, EditorKeybind::RollRight),
+              "playback.refactorEditor.shortcuts.cameraRoll"_tr()},
+             {"Alt+" + key(EditorKeybind::RollLeft) + " / Alt+" + key(EditorKeybind::RollRight),
+              "playback.refactorEditor.shortcuts.cameraRollFine"_tr()},
+             {key(EditorKeybind::ResetCameraRoll),
+              "playback.refactorEditor.shortcuts.cameraRollReset"_tr()},
+             {"RMB Drag", "playback.refactorEditor.shortcuts.cameraRollDrag"_tr()},
+             {key(EditorKeybind::RotateCameraLeft) + "/" + key(EditorKeybind::RotateCameraRight) + "/"
+                  + key(EditorKeybind::RotateCameraUp) + "/" + key(EditorKeybind::RotateCameraDown),
+              "playback.refactorEditor.shortcuts.cameraRotateNumpad"_tr()},
+             {"Alt+Arrows / Alt+WASD", "playback.refactorEditor.shortcuts.cameraRotateFallback"_tr()},
+         }},
     };
 }
 
@@ -574,9 +588,9 @@ void EditorMenuBar::drawShortcutDialog() {
         column.width = std::max(column.width, column.keyWidth + cellPadding.x * 2.0f + descriptionWidth + 2.0f * scale);
         return column;
     };
-    // Playback and application shortcuts together are about as tall as the editing list.
-    ShortcutColumn const stacked = buildColumn({0, 1, 2});
-    ShortcutColumn const left    = buildColumn({0, 2});
+    // Playback, free camera, and application shortcuts together balance the editing list.
+    ShortcutColumn const stacked = buildColumn({0, 1, 2, 3});
+    ShortcutColumn const left    = buildColumn({0, 3, 2});
     ShortcutColumn const right   = buildColumn({1});
 
     auto const* const viewport  = ImGui::GetMainViewport();

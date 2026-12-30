@@ -217,9 +217,13 @@ jobs:
       - name: Run unit & integration tests
         run: |
           xmake build playback_unit_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake build playback_integration_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake run playback_unit_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake run playback_integration_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - run: |
           xmake -v -y

@@ -1,6 +1,32 @@
 #pragma once
 
+#include <cstdint>
+#include <string_view>
+
 namespace playback::core::ui {
+
+struct NativeMenuOpenInputs {
+    bool             inWorld{false};
+    bool             browserVisible{false};
+    bool             recordDialogVisible{false};
+    bool             screenOpen{false};
+    std::string_view screenName{};
+    std::int32_t     scheduledPopCount{-1};
+    bool             prevNativeMenuOpen{false};
+};
+
+[[nodiscard]] constexpr bool evaluateNativeMenuOpen(NativeMenuOpenInputs const& in) noexcept {
+    if (!in.inWorld || in.browserVisible || in.recordDialogVisible) {
+        return false;
+    }
+    if (in.screenOpen || in.scheduledPopCount > 0) {
+        return true;
+    }
+    if (!in.screenName.empty()) {
+        return in.screenName != "hud_screen";
+    }
+    return in.prevNativeMenuOpen;
+}
 
 struct OverlayFrameInputs {
     bool allowUi{true};
@@ -41,8 +67,8 @@ struct OverlayFrameDecision {
 
 [[nodiscard]] constexpr OverlayFrameDecision evaluateOverlayFramePolicy(OverlayFrameInputs const& in) noexcept {
     bool const           nativeMenuYield     = in.nativeMenuOpen && !in.forceExportOverlay;
-    bool const           editorUiHiddenYield = in.editorUiHidden && !in.forceExportOverlay && !in.nativeMenuOpen;
-    bool const           nonSpectatorYield   = in.nonSpectatorMode && !in.forceExportOverlay && !in.nativeMenuOpen;
+    bool const           editorUiHiddenYield = in.editorUiHidden && !in.forceExportOverlay;
+    bool const           nonSpectatorYield   = in.nonSpectatorMode && !in.forceExportOverlay;
     bool const           yieldOverlay        = nativeMenuYield || editorUiHiddenYield || nonSpectatorYield;
     bool const           surfacesAllowed     = in.allowUi && !in.transitioning && !yieldOverlay;
     OverlayFrameDecision d{};

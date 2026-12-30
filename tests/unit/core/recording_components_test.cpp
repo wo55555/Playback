@@ -1,18 +1,17 @@
 #include "fakes/FakeGame.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/recording/DeferredSensitivePacketQueue.h"
 #include "playback/core/recording/DimensionTransitionStaging.h"
-#include "playback/core/recording/EntityMovementTracker.h"
+#include "playback/core/recording/EntityDeltaTracker.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingCommandFlow.h"
 #include "playback/core/recording/RecordingNaming.h"
-#include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/core/recording/TerrainReconstruction.h"
 #include "playback/game/caps/SessionCap.h"
 #include "playback/game/caps/WorldTypes.h"
@@ -549,77 +548,6 @@ TEST(LocalViewTrackerTest, DiscardFramesDropsBufferedFrames) {
     EXPECT_EQ(tracker.recordedSamples(), 0u);
 }
 
-TEST(EntityMovementTrackerTest, EmitsNewSuppressesUnchangedAndDetectsBitwiseChanges) {
-    // Arrange
-    EntityMovementTracker          tracker;
-    core::format::EntityMoveSample e1{
-        .actorUniqueId = 1,
-        .x             = 1.0f,
-        .y             = 2.0f,
-        .z             = 3.0f,
-        .pitch         = 0.0f,
-        .yaw           = 90.0f,
-        .headYaw       = 90.0f,
-        .bodyYaw       = 90.0f,
-        .onGround      = true,
-        .isPlayer      = false,
-    };
-    core::format::EntityMoveSample e2{
-        .actorUniqueId = 2,
-        .x             = +0.0f,
-        .y             = 5.0f,
-        .z             = 6.0f,
-        .pitch         = 0.0f,
-        .yaw           = 0.0f,
-        .headYaw       = 0.0f,
-        .bodyYaw       = 0.0f,
-        .onGround      = false,
-        .isPlayer      = true,
-    };
-
-    // Act
-    auto const tick1 = tracker.filterChanged(std::array{e1, e2});
-    auto const tick2 = tracker.filterChanged(std::array{e1, e2});
-
-    e1.onGround      = false;
-    auto const tick3 = tracker.filterChanged(std::array{e1, e2});
-
-    e2.x             = -0.0f;
-    auto const tick4 = tracker.filterChanged(std::array{e1, e2});
-
-    // Assert
-    EXPECT_EQ(tick1.size(), 2u);
-    EXPECT_TRUE(tick2.empty());
-
-    ASSERT_EQ(tick3.size(), 1u);
-    EXPECT_EQ(tick3[0].actorUniqueId, 1);
-    EXPECT_FALSE(tick3[0].onGround);
-
-    ASSERT_EQ(tick4.size(), 1u);
-    EXPECT_EQ(tick4[0].actorUniqueId, 2);
-}
-
-TEST(EntityMovementTrackerTest, DropsDespawnedEntitiesSoReappearingEmitsAgain) {
-    // Arrange
-    EntityMovementTracker                tracker;
-    core::format::EntityMoveSample const entity{.actorUniqueId = 42, .x = 1.0f, .y = 64.0f, .z = -3.0f};
-
-    // Act
-    auto const initial    = tracker.filterChanged(std::array{entity});
-    auto const despawned  = tracker.filterChanged({});
-    auto const reappeared = tracker.filterChanged(std::array{entity});
-    tracker.clear();
-    auto const afterClear = tracker.filterChanged(std::array{entity});
-
-    // Assert
-    EXPECT_EQ(initial.size(), 1u);
-    EXPECT_TRUE(despawned.empty());
-    ASSERT_EQ(reappeared.size(), 1u);
-    EXPECT_EQ(reappeared[0].actorUniqueId, 42);
-    ASSERT_EQ(afterClear.size(), 1u);
-    EXPECT_EQ(afterClear[0].actorUniqueId, 42);
-}
-
 TEST(RecordingNamingTest, SanitizesInvalidCharactersAndFallsBackToReplay) {
     // Arrange & Act & Assert
     EXPECT_EQ(sanitizeReplayFileName("a<b>c:d\"e/f\\g|h?i*j"), "a_b_c_d_e_f_g_h_i_j");
@@ -814,136 +742,6 @@ TEST(DeferredSensitivePacketQueueTest, HoldsResolvedPacketsUntilDimensionPromoti
     ASSERT_EQ(ready.size(), 1u);
     EXPECT_EQ(ready.front().payload, protocol::encodeRemoveActor(7));
     EXPECT_EQ(queue.pendingBytes(), 0u);
-}
-
-TEST(RecordingSnapshotReadinessTest, SessionStateDistinguishesTransitionAndMissingPrerequisites) {
-    using Session = game::SessionState;
-    using Status  = RecordingSnapshotStatus;
-    Session ready;
-    ready.inWorld = ready.playerAvailable = ready.clientAvailable = ready.readyToRender = true;
-    for (bool pending : {false, true}) {
-        auto const result = evaluateSnapshotReadiness(ready, pending);
-        EXPECT_EQ(result.status, Status::Ready);
-        EXPECT_TRUE(result.reason.empty());
-        auto outside                 = ready;
-        outside.inWorld              = false;
-        outside.loadingScreenVisible = true;
-        EXPECT_EQ(evaluateSnapshotReadiness(outside, pending).status, Status::NotReady);
-        for (auto flag : {&Session::loadingScreenVisible, &Session::waitingForDimensionAck}) {
-            auto transitioning            = ready;
-            transitioning.*flag           = true;
-            transitioning.playerAvailable = false;
-            EXPECT_EQ(evaluateSnapshotReadiness(transitioning, pending).status, Status::Pending);
-        }
-        auto const waiting = pending ? Status::Pending : Status::NotReady;
-        for (auto flag : {&Session::playerAvailable, &Session::clientAvailable, &Session::readyToRender}) {
-            auto missing  = ready;
-            missing.*flag = false;
-            EXPECT_EQ(evaluateSnapshotReadiness(missing, pending).status, waiting);
-        }
-        auto invalid        = ready;
-        invalid.guard.dimensionId = -1;
-        EXPECT_EQ(evaluateSnapshotReadiness(invalid, pending).status, waiting);
-    }
-}
-
-TEST(RecordingSnapshotReadinessTest, SessionStateHonorsHeightRangeAndDegradationFlags) {
-    game::DimensionProfile session;
-    session.dimensionId        = 42;
-    session.name      = "Extended";
-    session.bounds.minY = -16;
-    session.bounds.maxY = 512;
-    auto const fallback        = resolveRecordingDimensionInfo(session.dimensionId);
-    EXPECT_TRUE(fallback.valid);
-    EXPECT_TRUE(fallback.degradedDimensionRange);
-    EXPECT_EQ(fallback.name, "unknown:42");
-    EXPECT_EQ(fallback.minHeight, -64);
-    EXPECT_EQ(fallback.maxHeight, 320);
-    for (bool degraded : {false, true}) {
-        session.bounds.degraded = degraded;
-        auto const info                = resolveRecordingDimensionInfo(session.dimensionId, &session);
-        EXPECT_TRUE(info.valid);
-        EXPECT_EQ(info.dimensionId, session.dimensionId);
-        EXPECT_EQ(info.degradedDimensionRange, degraded);
-        EXPECT_EQ(info.name, session.name);
-        EXPECT_EQ(info.minHeight, -16);
-        EXPECT_EQ(info.maxHeight, 512);
-    }
-    session.bounds.degraded = false;
-    session.bounds.maxY     = session.bounds.minY;
-    EXPECT_TRUE(resolveRecordingDimensionInfo(42, &session).degradedDimensionRange);
-    session.name.clear();
-    auto const nether = resolveRecordingDimensionInfo(1, &session);
-    EXPECT_EQ(nether.name, "Nether");
-    EXPECT_EQ(nether.minHeight, 0);
-    EXPECT_EQ(nether.maxHeight, 128);
-    EXPECT_FALSE(resolveRecordingDimensionInfo(-1, &session).valid);
-}
-
-TEST(RecordingSnapshotReadinessTest, DistinguishesInitialAndPendingDimensionSnapshots) {
-    using Status   = RecordingSnapshotStatus;
-    using Snapshot = game::SessionState;
-    Snapshot ready{};
-    ready.guard.dimensionId = 0;
-    ready.playerAvailable = ready.clientAvailable = ready.readyToRender = true;
-    ready.loadingScreenVisible = ready.waitingForDimensionAck = false;
-    for (bool pending : {false, true}) {
-        ready.inWorld = false;
-        EXPECT_EQ(evaluateSnapshotReadiness(ready, pending).status, Status::NotReady);
-        ready.inWorld = true;
-        EXPECT_EQ(evaluateSnapshotReadiness(ready, pending).status, Status::Ready);
-        for (auto flag : {&Snapshot::loadingScreenVisible, &Snapshot::waitingForDimensionAck}) {
-            auto snapshot  = ready;
-            snapshot.*flag = true;
-            EXPECT_EQ(evaluateSnapshotReadiness(snapshot, pending).status, Status::Pending);
-        }
-        auto const waiting = pending ? Status::Pending : Status::NotReady;
-        for (auto flag : {&Snapshot::playerAvailable, &Snapshot::clientAvailable, &Snapshot::readyToRender}) {
-            auto snapshot  = ready;
-            snapshot.*flag = false;
-            EXPECT_EQ(evaluateSnapshotReadiness(snapshot, pending).status, waiting);
-        }
-        auto unknown             = ready;
-        unknown.guard.dimensionId = -1;
-        EXPECT_EQ(evaluateSnapshotReadiness(unknown, pending).status, waiting);
-    }
-}
-
-TEST(RecordingSnapshotReadinessTest, ResolvesDefaultRuntimeAndDegradedDimensionBounds) {
-    auto const check = [](int id, int low, int high, std::string_view name) {
-        auto const info = resolveRecordingDimensionInfo(id);
-        EXPECT_TRUE(info.valid);
-        EXPECT_FALSE(info.degradedDimensionRange);
-        EXPECT_EQ(info.dimensionId, id);
-        EXPECT_EQ(info.minHeight, low);
-        EXPECT_EQ(info.maxHeight, high);
-        EXPECT_EQ(info.name, name);
-    };
-    check(0, -64, 320, "Overworld");
-    check(1, 0, 128, "Nether");
-    check(2, 0, 256, "TheEnd");
-    game::DimensionProfile runtime{};
-    runtime.bounds.minY = -16;
-    runtime.bounds.maxY = 512;
-    runtime.name      = "Extended";
-    for (int id : {1, 42}) {
-        runtime.dimensionId = id;
-        auto const info          = resolveRecordingDimensionInfo(id, &runtime);
-        EXPECT_TRUE(info.valid);
-        EXPECT_FALSE(info.degradedDimensionRange);
-        EXPECT_EQ(info.minHeight, -16);
-        EXPECT_EQ(info.maxHeight, 512);
-        EXPECT_EQ(info.name, "Extended");
-    }
-    runtime.bounds.maxY = -16;
-    auto const fallback        = resolveRecordingDimensionInfo(42, &runtime);
-    EXPECT_TRUE(fallback.valid);
-    EXPECT_TRUE(fallback.degradedDimensionRange);
-    EXPECT_EQ(fallback.minHeight, -64);
-    EXPECT_EQ(fallback.maxHeight, 320);
-    EXPECT_EQ(fallback.name, "unknown:42");
-    EXPECT_TRUE(resolveRecordingDimensionInfo(42).degradedDimensionRange);
-    EXPECT_FALSE(resolveRecordingDimensionInfo(-1).valid);
 }
 
 TEST(DimensionTransitionStagingTest, SupersedingTargetCommitsOnlyLatestPackets) {
@@ -1340,6 +1138,86 @@ TEST(PassiveWorldCacheTest, DefersLocalIdentityUntilStartGameMatchesObservedPlay
     EXPECT_EQ(postStartSpec.sourceRuntimeId, std::optional<uint64_t>{7ULL});
     std::optional<std::array<uint8_t, 16>> const kExpectedUuid{kLocalUuid};
     EXPECT_EQ(postStartSpec.sourceUuid, kExpectedUuid);
+}
+
+TEST(EntityDeltaTrackerTest, ObservesOnlyPortableEmptyEquipmentLayouts) {
+    namespace ids = core::protocol::PacketIds;
+    using Slot    = format::PersistentItemSlotKind;
+
+    EntityDeltaTracker             tracker;
+    protocol::LocalPlayerRemapSpec spec;
+
+    format::ByteBuffer addActor;
+    addActor.writeVarInt64(10);
+    addActor.writeUnsignedVarInt64(20);
+    tracker.observePacket(ids::AddActor, addActor.view(), 0, spec);
+
+    auto const sendEquip = [&](uint16_t id, std::string_view tail) {
+        format::ByteBuffer buf;
+        buf.writeUnsignedVarInt64(20);
+        buf.write(tail.data(), tail.size());
+        tracker.observePacket(id, buf.view(), 0, spec);
+    };
+    auto const emptyEntry = [](Slot slot) {
+        return format::PersistentItemUpdateEntry{10, 20, slot, false, {}};
+    };
+    auto const expectItems = [&](std::vector<format::PersistentItemUpdateEntry> const& expected) {
+        auto const actual = tracker.drainPersistentUpdates().persistentItemUpdates;
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(actual[i].actorUniqueId, expected[i].actorUniqueId);
+            EXPECT_EQ(actual[i].actorRuntimeId, expected[i].actorRuntimeId);
+            EXPECT_EQ(static_cast<unsigned>(actual[i].slot), static_cast<unsigned>(expected[i].slot));
+            EXPECT_EQ(actual[i].wasNonEmpty, expected[i].wasNonEmpty);
+            EXPECT_EQ(actual[i].itemNbt, expected[i].itemNbt);
+        }
+    };
+
+    // ManualOnly empty PlayerEquipment (4B) for container 0 (MainHand) and 119 (Offhand).
+    sendEquip(ids::PlayerEquipment, std::string(4, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string("\x00\x00\x00\x77", 4));
+    // ManualOnly empty MobArmorEquipment (5B).
+    sendEquip(ids::MobArmorEquipment, std::string(5, '\0'));
+    // CerealOnly empty PlayerEquipment (11B: 8 zero bytes + 3 trailing bytes).
+    sendEquip(ids::PlayerEquipment, std::string(8, '\0') + std::string("\x01\x02\x00", 3));
+    sendEquip(ids::PlayerEquipment, std::string(8, '\0') + std::string("\x01\x02\x77", 3));
+    // CerealOnly empty MobArmorEquipment (40B all zero).
+    sendEquip(ids::MobArmorEquipment, std::string(40, '\0'));
+
+    expectItems({
+        emptyEntry(Slot::MainHand),
+        emptyEntry(Slot::Offhand),
+        emptyEntry(Slot::ArmorHead),
+        emptyEntry(Slot::ArmorChest),
+        emptyEntry(Slot::ArmorLegs),
+        emptyEntry(Slot::ArmorFeet),
+        emptyEntry(Slot::ArmorBody),
+        emptyEntry(Slot::MainHand),
+        emptyEntry(Slot::Offhand),
+        emptyEntry(Slot::ArmorHead),
+        emptyEntry(Slot::ArmorChest),
+        emptyEntry(Slot::ArmorLegs),
+        emptyEntry(Slot::ArmorFeet),
+        emptyEntry(Slot::ArmorBody),
+    });
+
+    // Non-empty, wrong container, and wrong length payloads must not emit clears.
+    sendEquip(ids::PlayerEquipment, std::string("\x01\x00\x00\x00", 4));
+    sendEquip(ids::PlayerEquipment, std::string(7, '\0') + std::string("\x01\x00\x00\x00", 4));
+    sendEquip(ids::PlayerEquipment, std::string("\x00\x00\x00\x01", 4));
+    sendEquip(ids::PlayerEquipment, std::string(10, '\0') + std::string("\x01", 1));
+    sendEquip(ids::PlayerEquipment, std::string(3, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(5, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(10, '\0'));
+    sendEquip(ids::PlayerEquipment, std::string(12, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(4, '\0') + std::string("\x01", 1));
+    sendEquip(ids::MobArmorEquipment, std::string(39, '\0') + std::string("\x01", 1));
+    sendEquip(ids::MobArmorEquipment, std::string(4, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(6, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(39, '\0'));
+    sendEquip(ids::MobArmorEquipment, std::string(41, '\0'));
+
+    expectItems({});
 }
 
 } // namespace

@@ -305,9 +305,15 @@ core::ui::UiFontPaths uiFontPaths() {
     return paths;
 }
 
-bool requestDeferredWindowClose() {
+bool requestDeferredWindowClose(void* window) {
+    if (window != nullptr) {
+        auto const target = static_cast<HWND>(window);
+        DWORD      pid{};
+        return IsWindow(target) && GetWindowThreadProcessId(target, &pid) && pid == GetCurrentProcessId()
+            && PostMessageW(target, WM_CLOSE, 0, 0) != 0;
+    }
     // The client tick may run on a different thread from the game window.
-    HWND       window{};
+    HWND       matched{};
     auto const unique = EnumWindows(
         [](HWND hwnd, LPARAM param) -> BOOL {
             DWORD pid{};
@@ -320,11 +326,13 @@ bool requestDeferredWindowClose() {
             match = hwnd;
             return TRUE;
         },
-        reinterpret_cast<LPARAM>(&window)
+        reinterpret_cast<LPARAM>(&matched)
     );
     DWORD pid{};
-    return unique && window && GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId()
-        && PostMessageW(window, WM_CLOSE, 0, 0) != 0;
+    return unique && matched && GetWindowThreadProcessId(matched, &pid) && pid == GetCurrentProcessId()
+        && PostMessageW(matched, WM_CLOSE, 0, 0) != 0;
 }
+
+bool requestDeferredWindowClose() { return requestDeferredWindowClose(nullptr); }
 
 } // namespace playback::ui

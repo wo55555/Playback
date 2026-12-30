@@ -37,6 +37,19 @@ public:
         mHasPending = true;
     }
 
+    void queueWalkAnimation(
+        std::int64_t uid, float previousSpeed, float currentSpeed, float previousPos, float currentPos
+    ) {
+        std::lock_guard lock(mMutex);
+        mHistory.queueWalkAnimation(keyForActor(uid), previousSpeed, currentSpeed, previousPos, currentPos);
+        mHasPending = true;
+    }
+
+    void removeWalkAnimation(std::int64_t uid) {
+        std::lock_guard lock(mMutex);
+        mHistory.removeWalkAnimation(keyForActor(uid));
+    }
+
     void queueCameraOffset(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view = std::nullopt) {
         std::lock_guard lock(mMutex);
         mHistory.queueCameraOffset(offset, fov, view);
@@ -72,6 +85,14 @@ public:
         return pose;
     }
 
+    [[nodiscard]] std::optional<EntityWalkAnimationSample>
+    sampleWalkAnimation(std::int64_t uid, ReplaySampleTime const& time) const {
+        std::lock_guard lock(mMutex);
+        auto const walk = mHistory.sampleWalkAnimation(keyForActor(uid), time);
+        if (!walk || !std::isfinite(walk->speed) || !std::isfinite(walk->pos)) return std::nullopt;
+        return walk;
+    }
+
     [[nodiscard]] std::optional<CameraOffsetSample> sampleCameraOffset(ReplaySampleTime const& time) const {
         std::lock_guard lock(mMutex);
         return mHistory.sampleCameraOffset(time);
@@ -102,6 +123,11 @@ struct EntityPoseSampler {
 
     [[nodiscard]] std::optional<EntityRenderPose> sample(std::int64_t actorUniqueId, ReplaySampleTime const& time) const {
         return store ? store->samplePose(actorUniqueId, time) : std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<EntityWalkAnimationSample>
+    sampleWalkAnimation(std::int64_t actorUniqueId, ReplaySampleTime const& time) const {
+        return store ? store->sampleWalkAnimation(actorUniqueId, time) : std::nullopt;
     }
 
     [[nodiscard]] bool hasCommittedPoses() const noexcept { return store && store->hasCommittedPoses(); }

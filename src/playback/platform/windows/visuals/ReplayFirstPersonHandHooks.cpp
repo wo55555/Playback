@@ -56,6 +56,7 @@
 #include "mc/world/item/HandSlot.h"
 #endif
 #include "mc/world/item/ItemStack.h"
+#include "mc/world/level/Level.h"
 
 
 #include <algorithm>
@@ -96,6 +97,28 @@ bool subjectSleepSuppressesHand() {
     if (!isReplayFirstPersonHandsInstalled()) return false;
     auto const signals = replaySubjectSleepInScope();
     return signals && signals->sleeping();
+}
+
+std::int32_t resolveSubjectHandGameType(Player& subject) {
+    static_assert(static_cast<std::int32_t>(GameType::Survival) == 0);
+    static_assert(static_cast<std::int32_t>(GameType::Creative) == 1);
+    static_assert(static_cast<std::int32_t>(GameType::Adventure) == 2);
+    static_assert(static_cast<std::int32_t>(GameType::Default) == 5);
+    static_assert(static_cast<std::int32_t>(GameType::Spectator) == 6);
+    auto const raw = static_cast<std::int32_t>(subject.getPlayerGameType());
+    auto const levelDefault =
+        raw == static_cast<std::int32_t>(GameType::Default)
+            ? static_cast<std::int32_t>(subject.getLevel().getDefaultGameType())
+            : -1;
+    return core::replay::resolveHandPassGameType(raw, levelDefault);
+}
+
+bool shouldHideSubjectHand(Player& subject) {
+    return core::replay::evaluateHandPassSelection({
+               .subjectSleeping = subjectSleepSuppressesHand(),
+               .subjectGameType = resolveSubjectHandGameType(subject),
+           })
+        .hideHand;
 }
 
 // The vanilla hand mesh only exists for the local player. The pass copies the subject's items onto the observer
@@ -319,9 +342,10 @@ LL_TYPE_INSTANCE_HOOK(HandGameTypeHook, ll::memory::HookPriority::High, Player, 
     if (gPassDepth > 0 && isLocalPlayer()) {
         auto* subject = subjectPlayer();
         if (subject && subject != this) {
-            auto const type = subject->getPlayerGameType();
-            if (type != GameType::Spectator && type != GameType::Default && type != GameType::Undefined) return type;
-            return GameType::Survival;
+            auto const mode = resolveSubjectHandGameType(*subject);
+            return core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand
+                     ? GameType::Spectator
+                     : static_cast<GameType>(mode);
         }
     }
     return origin();
@@ -334,11 +358,12 @@ public:
     ScopedObserverGameType(Player& observer, Player& subject)
     : mComponent(observer.getEntityContext().tryGetComponent<ActorGameTypeComponent>().as_ptr()) {
         if (!mComponent) return;
-        mSaved                = mComponent->mGameType;
-        auto const type       = subject.getPlayerGameType();
-        mComponent->mGameType = type != GameType::Spectator && type != GameType::Default && type != GameType::Undefined
-                                  ? type
-                                  : GameType::Survival;
+        mSaved          = mComponent->mGameType;
+        auto const mode = resolveSubjectHandGameType(subject);
+        mComponent->mGameType =
+            core::replay::evaluateHandPassSelection({.subjectGameType = mode}).hideHand
+                ? GameType::Spectator
+                : static_cast<GameType>(mode);
     }
 
     ~ScopedObserverGameType() {
@@ -378,6 +403,30 @@ public:
         };
         swapSwinging(observer, subject);
 
+        mSavedSneaking           = observer.getStatusFlag(ActorFlags::Sneaking);
+        mSavedBlocking           = observer.getStatusFlag(ActorFlags::Blocking);
+        mSavedTransitionBlocking = observer.getStatusFlag(ActorFlags::TransitionBlocking);
+        auto const flagSelection = core::replay::evaluateHandPassSelection({
+            .sameActor                 = &observer == &subject,
+            .subjectSneaking           = subject.getStatusFlag(ActorFlags::Sneaking),
+            .subjectBlocking           = subject.getStatusFlag(ActorFlags::Blocking),
+            .subjectTransitionBlocking = subject.getStatusFlag(ActorFlags::TransitionBlocking),
+        });
+        auto mirrorFlag = [&](ActorFlags flag, bool savedValue, bool wantValue, bool& changed) {
+            if (wantValue != savedValue) {
+                game::compat::setActorStatusFlag(observer, flag, wantValue);
+                changed = true;
+            }
+        };
+        mirrorFlag(ActorFlags::Sneaking, mSavedSneaking, flagSelection.mirrorSneaking, mChangedSneaking);
+        mirrorFlag(ActorFlags::Blocking, mSavedBlocking, flagSelection.mirrorBlocking, mChangedBlocking);
+        mirrorFlag(
+            ActorFlags::TransitionBlocking,
+            mSavedTransitionBlocking,
+            flagSelection.mirrorTransitionBlocking,
+            mChangedTransitionBlocking
+        );
+
         auto& context = observer.getEntityContext();
         if (auto current = context.tryGetComponent<ItemInUseComponent>()) mSavedUse = *current;
         if (auto use = subject.getEntityContext().tryGetComponent<ItemInUseComponent>()) {
@@ -388,6 +437,13 @@ public:
     }
 
     ~ScopedHandAction() {
+        if (mChangedTransitionBlocking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::TransitionBlocking, mSavedTransitionBlocking);
+        if (mChangedBlocking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::Blocking, mSavedBlocking);
+        if (mChangedSneaking)
+            game::compat::setActorStatusFlag(mObserver, ActorFlags::Sneaking, mSavedSneaking);
+
         mObserver.mAttackAnim  = mAttackAnim;
         mObserver.mOAttackAnim = mOAttackAnim;
         mObserver.mSwingTime   = mSwingTime;
@@ -415,6 +471,12 @@ private:
     float   mOAttackAnim{};
     int     mSwingTime{};
     bool    mSwinging{};
+    bool    mSavedSneaking{};
+    bool    mChangedSneaking{};
+    bool    mSavedBlocking{};
+    bool    mChangedBlocking{};
+    bool    mSavedTransitionBlocking{};
+    bool    mChangedTransitionBlocking{};
 #if __has_include("mc/world/item/HandSlot.h")
     std::optional<HandSlot> mSwingingHand;
 #endif
@@ -462,7 +524,7 @@ LL_TYPE_INSTANCE_HOOK(
         origin(screenContext, player);
         return;
     }
-    if (subjectSleepSuppressesHand()) return;
+    if (shouldHideSubjectHand(*subject)) return;
     ScopedObserverItems    items(player, *subject);
     ScopedHandPass         pass(*subject);
     ScopedObserverGameType gameType(player, *subject);
@@ -534,7 +596,10 @@ private:
     bool    mSavedUpdateBonesAndEffects{};
 };
 
-bool hasSubjectPlayer() { return subjectPlayer() != nullptr; }
+bool hasSubjectPlayer() {
+    auto* subject = subjectPlayer();
+    return subject && !shouldHideSubjectHand(*subject);
+}
 
 template <typename OriginFn>
 void withRenderFirstPerson(
@@ -548,7 +613,7 @@ void withRenderFirstPerson(
         invokeOrigin();
         return;
     }
-    if (subjectSleepSuppressesHand()) return;
+    if (shouldHideSubjectHand(*subject)) return;
     syncRenderer(renderer, *subject);
     ScopedHandPass pass(*subject);
     if (auto* observer = context.mClientInstance.getLocalPlayer()) {
@@ -902,6 +967,45 @@ constexpr float SleepFadeRed   = 16.0f / 255.0f;
 constexpr float SleepFadeGreen = 16.0f / 255.0f;
 constexpr float SleepFadeBlue  = 32.0f / 255.0f;
 
+template <typename T>
+inline constexpr bool kHasRenderVignette = requires(
+    T&                        r,
+    MinecraftUIRenderContext& renderContext,
+    IClientInstance&          client,
+    float                     undergroundness,
+    int                       w,
+    int                       h
+) { r._renderVignette(renderContext, client, undergroundness, w, h); };
+
+template <typename T = HudVignetteRenderer>
+struct SleepVignetteBoostHook : game::MemberHookBase<
+                                    SleepVignetteBoostHook<T>,
+                                    T,
+                                    ll::memory::HookPriority::High,
+                                    bool(MinecraftUIRenderContext&, IClientInstance&, float, int, int)> {
+    static auto identifier() { return &T::_renderVignette; }
+
+    bool detour(
+        MinecraftUIRenderContext& renderContext,
+        IClientInstance&          client,
+        float                     undergroundness,
+        int                       w,
+        int                       h
+    ) {
+        auto lease = handHooks().tryEnter();
+        if (!lease) return this->origin(renderContext, client, undergroundness, w, h);
+        bool const thirdPersonFollow = isReplaySubjectThirdPerson() && isReplaySubjectFollowed();
+        bool const following         = isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven();
+        if (core::replay::shouldRenderSleepVignette(following, thirdPersonFollow, replaySubjectViewWeight())) {
+            float const sleepTicks = replaySubjectSleepTicks();
+            if (sleepTicks > 0.0f) {
+                undergroundness = std::max(undergroundness, core::replay::computeSleepVignetteBoost(sleepTicks));
+            }
+        }
+        return this->origin(renderContext, client, undergroundness, w, h);
+    }
+};
+
 LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
     ll::memory::HookPriority::High,
@@ -944,24 +1048,31 @@ LL_TYPE_STATIC_HOOK(
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(client);
     bool const installed = isReplayFirstPersonHandsInstalled();
-    if (!installed) {
+    if (!installed || !platform::windows::mc::simulationMode().joined) {
         origin(client);
         return;
     }
-    bool const  following     = isReplaySubjectFollowed();
-    auto* const editorContext = game::activeContext().editorContext;
-    if (following) {
-        if (editorContext && !exporting::isExportActivityActive()) {
-            state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
-            action.value = !editorContext->followThirdPerson();
-            editorContext->submit(std::move(action));
-        }
-        if (core::replay::shouldBlockTogglePerspective(installed, following)) return;
-    } else if (core::replay::shouldForceFreeCamFirstPerson(
-                   true, false, editorContext && editorContext->allowFreeCamThirdPerson()
-               )) {
-        return;
+    auto&       ctx                  = game::activeContext();
+    auto const  view                 = ctx.presentation.load();
+    bool const  following            = view && view->observer.followActive;
+    auto* const editorContext        = ctx.editorContext;
+    bool const  cameraOverrideActive = view && view->camera.mode != game::CameraMode::NativeFree;
+    bool const  freeView             = editorContext && editorContext->previewFlags().previewFreeView;
+    auto const  decision             = core::replay::evaluateTogglePerspective({
+        .hooksInstalled          = installed,
+        .following               = following,
+        .exportActive            = exporting::isExportActivityActive(),
+        .offlineRender           = exporting::isOfflineRenderActivityActive(),
+        .cameraOverrideActive    = cameraOverrideActive,
+        .freeView                = freeView,
+        .allowFreeCamThirdPerson = editorContext && editorContext->allowFreeCamThirdPerson(),
+    });
+    if (decision.submitFollowThirdPersonToggle && editorContext) {
+        state::EditorAction action{state::EditorActionType::SetFollowThirdPerson};
+        action.value = !editorContext->followThirdPerson();
+        editorContext->submit(std::move(action));
     }
+    if (decision.blockNativeToggle) return;
     origin(client);
 }
 
@@ -1121,12 +1232,8 @@ LL_TYPE_INSTANCE_HOOK(
         return;
     }
     auto const sample = sampleReplaySubjectNausea();
-    if (!sample) {
-        resetWarp();
-        origin(screenContext, levelRenderer);
-        return;
-    }
-    float const portal = gWarp.advancePortal(sample->tick, sample->present, sample->insidePortal);
+    if (!sample) resetWarp();
+    float const portal = sample ? gWarp.advancePortal(sample->tick, sample->present, sample->insidePortal) : 0.0f;
     auto        client = playback::game::clientInstance();
     auto*       local  = client ? client->getLocalPlayer() : nullptr;
     if (!local) {
@@ -1150,45 +1257,85 @@ bool isReplayNauseaDistortionActive() {
 
 namespace {
 
-game::HookGroup& handHooks() {
-    static game::HookGroup hooks = [] {
-        std::vector<game::HookSlot> slots{
-            game::makeHookSlot<HandGameTypeHook>("gameType"),
-            game::makeHookSlot<HandItemInHandHook>("itemInHand"),
-        };
+struct HandHookTable {
+    game::HookGroup group;
+    bool            allResolvable{false};
+};
+
+template <typename HookType, typename Identifier>
+void appendHandHook(
+    std::vector<game::HookSlot>& slots,
+    bool&                        resolvable,
+    char const*                  name,
+    Identifier                   identifier
+) {
+    slots.push_back(game::makeHookSlot<HookType>(name));
+    resolvable = resolvable && (ll::memory::resolveIdentifier(identifier) != nullptr);
+}
+
+template <typename HookType>
+void appendHandMemberHook(std::vector<game::HookSlot>& slots, bool& resolvable, char const* name) {
+    appendHandHook<HookType>(slots, resolvable, name, HookType::identifier());
+}
+
+HandHookTable& handHookTable() {
+    static HandHookTable table = [] {
+        std::vector<game::HookSlot> slots;
+        bool                        resolvable = true;
+        appendHandHook<HandGameTypeHook>(slots, resolvable, "gameType", &Player::getPlayerGameType);
+        appendHandHook<HandItemInHandHook>(slots, resolvable, "itemInHand", &InGamePlayScreen::$_renderItemInHand);
         if constexpr (kHasModernRenderFirstPerson<ItemInHandRenderer>) {
-            slots.push_back(game::makeHookSlot<HandRenderFirstPersonModernHook<>>("renderFirstPerson"));
+            appendHandMemberHook<HandRenderFirstPersonModernHook<>>(slots, resolvable, "renderFirstPerson");
             if constexpr (kHasRenderOffhandItem<ItemInHandRenderer>) {
-                slots.push_back(game::makeHookSlot<HandOffhandItemModernHook<>>("offhandItem"));
+                appendHandMemberHook<HandOffhandItemModernHook<>>(slots, resolvable, "offhandItem");
             }
         } else {
-            slots.push_back(game::makeHookSlot<HandShowHook<>>("showHand"));
-            slots.push_back(game::makeHookSlot<HandRenderFirstPersonLegacyHook<>>("renderFirstPerson"));
-            slots.push_back(game::makeHookSlot<HandHandsHook<>>("hands"));
-            slots.push_back(game::makeHookSlot<HandMainHandHook<>>("mainHand"));
-            slots.push_back(game::makeHookSlot<HandOffhandHook<>>("offhand"));
-            slots.push_back(game::makeHookSlot<HandShouldRenderOffhandHook<>>("shouldRenderOffhand"));
-            slots.push_back(game::makeHookSlot<HandMainhandItemHook<>>("mainhandItem"));
-            slots.push_back(game::makeHookSlot<HandOffhandItemLegacyHook<>>("offhandItem"));
+            appendHandMemberHook<HandShowHook<>>(slots, resolvable, "showHand");
+            appendHandMemberHook<HandRenderFirstPersonLegacyHook<>>(slots, resolvable, "renderFirstPerson");
+            appendHandMemberHook<HandHandsHook<>>(slots, resolvable, "hands");
+            appendHandMemberHook<HandMainHandHook<>>(slots, resolvable, "mainHand");
+            appendHandMemberHook<HandOffhandHook<>>(slots, resolvable, "offhand");
+            appendHandMemberHook<HandShouldRenderOffhandHook<>>(slots, resolvable, "shouldRenderOffhand");
+            appendHandMemberHook<HandMainhandItemHook<>>(slots, resolvable, "mainhandItem");
+            appendHandMemberHook<HandOffhandItemLegacyHook<>>(slots, resolvable, "offhandItem");
         }
-        slots.push_back(game::makeHookSlot<HandMiniMapHook>("miniMap"));
-        slots.push_back(game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"));
-        slots.push_back(game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"));
-        slots.push_back(game::makeHookSlot<CameraTargetHook>("cameraTarget"));
-        slots.push_back(game::makeHookSlot<BobViewHook>("bobView"));
-        slots.push_back(game::makeHookSlot<PortalDataHook>("portalData"));
-        slots.push_back(game::makeHookSlot<TransparentOverlayHook>("transparentOverlay"));
-        slots.push_back(game::makeHookSlot<OverlayOnFireHook>("onFire"));
-        slots.push_back(game::makeHookSlot<PlayerIsScopingHook>("isScoping"));
-        slots.push_back(game::makeHookSlot<SleepVignetteHook>("sleepVignette"));
-        slots.push_back(game::makeHookSlot<TogglePerspectiveHook>("togglePerspective"));
+        appendHandHook<HandMiniMapHook>(slots, resolvable, "miniMap", &ItemInHandRenderer::_renderMiniMapHand);
+        appendHandHook<OverlayRenderLevelPrepHook>(
+            slots, resolvable, "overlayRenderLevelPrep", &InGamePlayScreen::$_renderLevelPrep
+        );
+        appendHandHook<OverlayShouldRenderFirstPersonObjectsHook>(
+            slots, resolvable, "overlayShouldRenderFpObjects", &InGamePlayScreen::$_shouldRenderFirstPersonObjects
+        );
+        appendHandHook<CameraTargetHook>(slots, resolvable, "cameraTarget", &ClientInstance::$getCameraTargetActor);
+        appendHandHook<BobViewHook>(slots, resolvable, "bobView", &LevelRendererPlayer::bobView);
+        appendHandHook<PortalDataHook>(slots, resolvable, "portalData", &VanillaCameraAPI::$tryGetPortalData);
+        appendHandHook<TransparentOverlayHook>(
+            slots, resolvable, "transparentOverlay", &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects
+        );
+        appendHandHook<OverlayOnFireHook>(slots, resolvable, "onFire", &Actor::$isOnFire);
+        appendHandHook<PlayerIsScopingHook>(slots, resolvable, "isScoping", &Player::isScoping);
+        appendHandHook<SleepVignetteHook>(slots, resolvable, "sleepVignette", &HudVignetteRenderer::$render);
+        if constexpr (kHasRenderVignette<HudVignetteRenderer>) {
+            appendHandMemberHook<SleepVignetteBoostHook<>>(slots, resolvable, "sleepVignetteBoost");
+        }
+        appendHandHook<TogglePerspectiveHook>(
+            slots, resolvable, "togglePerspective", &ClientInputCallbacks::handleTogglePerspectiveButtonPress
+        );
         if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
-            slots.push_back(game::makeHookSlot<OverlayEyeSampleHook>("eyeSample"));
+            appendHandHook<OverlayEyeSampleHook>(
+                slots,
+                resolvable,
+                "eyeSample",
+                static_cast<Vec3 (*)(Actor const&, float)>(&VanillaOffsetSystem::getCameraPosition)
+            );
         }
-        return game::HookGroup{std::move(slots)};
+        bool const nonEmpty = !slots.empty();
+        return HandHookTable{game::HookGroup{std::move(slots)}, resolvable && nonEmpty};
     }();
-    return hooks;
+    return table;
 }
+
+game::HookGroup& handHooks() { return handHookTable().group; }
 
 bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
     static std::mutex mutex;
@@ -1230,6 +1377,15 @@ bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
 }
 
 } // namespace
+
+bool canHookReplayFirstPersonHands() noexcept {
+    if (isReplayFirstPersonHandsInstalled()) return true;
+    try {
+        return handHookTable().allResolvable;
+    } catch (...) {
+        return false;
+    }
+}
 
 bool hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     return updateReplayFirstPersonHands(enable, static_cast<uint8_t>(owner));

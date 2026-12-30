@@ -3,16 +3,22 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/protocol/WorldConfiguration.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/replay/SimulationModePolicy.h"
+#include "playback/core/utils/Utf8Truncate.h"
+#include "playback/game/caps/SessionCap.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "playback/core/format/ByteBuffer.h"
@@ -2224,6 +2231,237 @@ TEST(ReplayScreenPreviewStateTest, TracksScreenPreviewIntervalsAndPoppableScreen
     EXPECT_TRUE(state.shouldLogSkip(51, "blocked"));
 }
 
+using replay::PreviewTransition;
+using replay::ReplayScreenPreviewState;
+
+game::SessionState previewTop(std::string name, bool open, int pops = 0) {
+    game::SessionState top;
+    top.inWorld           = true;
+    top.screenName        = std::move(name);
+    top.screenOpen        = open;
+    top.scheduledPopCount = pops;
+    return top;
+}
+
+struct ChestPreviewTest : ::testing::Test {
+    ReplayScreenPreviewState state;
+    ReplayScreenPreviewState::Clock::time_point const start{};
+    game::SessionState const hud   = previewTop("hud_screen", false);
+    game::SessionState const chest = previewTop("small_chest_screen", true);
+
+    void SetUp() override { state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start); }
+};
+
+TEST_F(ChestPreviewTest, DelayedNativePushSurvivesFastReplayTicks) {
+    using std::chrono::milliseconds;
+    for (int delay : {430, 477}) {
+        state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start);
+        for (int tick = 1; tick <= 8; ++tick) {
+            EXPECT_EQ(state.advanceActive(hud, false, start + milliseconds(50 * tick)), PreviewTransition::Unchanged);
+        }
+        ASSERT_TRUE(state.active());
+        EXPECT_FALSE(state.active()->nativeOpenObserved);
+        EXPECT_EQ(state.advanceActive(chest, false, start + milliseconds(delay)), PreviewTransition::Observed);
+        EXPECT_TRUE(state.active()->nativeOpenObserved);
+    }
+}
+
+TEST_F(ChestPreviewTest, NativeOpenGraceDeadlineStartsLatePushWatch) {
+    auto const deadline = start + ReplayScreenPreviewState::kNativeOpenGraceDuration;
+    EXPECT_EQ(state.advanceActive(hud, false, deadline - std::chrono::milliseconds(1)), PreviewTransition::Unchanged);
+    EXPECT_EQ(state.advanceActive(hud, false, deadline), PreviewTransition::TimedOut);
+    EXPECT_FALSE(state.active());
+    ASSERT_TRUE(state.closing());
+    EXPECT_TRUE(state.closing()->latePushWatch);
+    EXPECT_TRUE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.endCloseTick());
+    EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("trade_screen", true)));
+    EXPECT_TRUE(state.shouldPopClosingScreen(chest));
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.closing()->latePushWatch);
+    EXPECT_FALSE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(chest));
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+}
+
+TEST_F(ChestPreviewTest, CloseAckRequiresClosePacketAndConfirmedIdleHud) {
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    ASSERT_TRUE(state.takeClosePacket());
+    auto outside = hud;
+    outside.inWorld = false;
+    for (auto const& top : {chest, outside, previewTop("", false), previewTop("hud_screen", true),
+                            previewTop("hud_screen", false, -1), previewTop("hud_screen", false, 1)}) {
+        EXPECT_FALSE(state.takeCloseAck(top));
+    }
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.closing()->closeAckSent);
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_TRUE(state.closing()->closeAckSent);
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+}
+
+TEST_F(ChestPreviewTest, ModalCloseFinishesWithoutContainerAck) {
+    state.setActive({PacketIds::ShowModalForm, 7, -1, 11}, start);
+    auto const form = previewTop("third_party_server_screen", true);
+    ASSERT_EQ(state.advanceActive(form, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    ASSERT_TRUE(state.takeClosePacket());
+    EXPECT_FALSE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+}
+
+TEST_F(ChestPreviewTest, OnlyUnnamedOpenScreenWithoutPendingPopCanSubstituteForChest) {
+    for (auto const& top : {previewTop("inventory_screen", true), previewTop("pause_screen", true),
+                            previewTop("hud_screen", true), previewTop("", false), previewTop("", true, 1)}) {
+        EXPECT_EQ(state.advanceActive(top, false, start), PreviewTransition::Unchanged);
+        ASSERT_TRUE(state.active());
+        EXPECT_FALSE(state.active()->nativeOpenObserved);
+    }
+    EXPECT_EQ(state.advanceActive(previewTop("", true), false, start), PreviewTransition::Observed);
+    state.setActive({PacketIds::ContainerOpen, 2, 0, 10}, start);
+    EXPECT_EQ(state.advanceActive(previewTop("", true, -1), false, start), PreviewTransition::Observed);
+}
+
+TEST_F(ChestPreviewTest, ObservedRequiresConfirmedIdleHudOutsideSeekToDismiss) {
+    auto const later = start + std::chrono::seconds(4);
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    auto outside = hud;
+    outside.inWorld = false;
+    for (auto const& top : {outside, previewTop("", false), previewTop("hud_screen", true),
+                            previewTop("hud_screen", false, -1), previewTop("hud_screen", false, 1)}) {
+        EXPECT_EQ(state.advanceActive(top, false, later), PreviewTransition::Unchanged);
+        ASSERT_TRUE(state.active());
+        EXPECT_TRUE(state.active()->nativeOpenObserved);
+    }
+    EXPECT_EQ(state.advanceActive(hud, true, later), PreviewTransition::Unchanged);
+    EXPECT_EQ(state.advanceActive(hud, false, later), PreviewTransition::Dismissed);
+    EXPECT_FALSE(state.active());
+    EXPECT_FALSE(state.closing());
+}
+
+TEST_F(ChestPreviewTest, CloseTimeoutStopsPopsButKeepsAckUntilIdleHud) {
+    ASSERT_EQ(state.advanceActive(chest, false, start), PreviewTransition::Observed);
+    state.beginClose();
+    EXPECT_TRUE(state.takeClosePacket());
+    state.setActive({PacketIds::ContainerOpen, 3, 1, 12}, start);
+    EXPECT_FALSE(state.active());
+    for (int tick = 0; tick < 20; ++tick) {
+        state.beginClose();
+        ASSERT_TRUE(state.closing());
+        EXPECT_EQ(state.closing()->id, 2);
+        EXPECT_FALSE(state.takeClosePacket());
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("inventory_screen", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("trade_screen", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("", true)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("hud_screen", false, -1)));
+        EXPECT_FALSE(state.shouldPopClosingScreen(previewTop("small_chest_screen", true, 1)));
+        EXPECT_EQ(state.shouldPopClosingScreen(chest), tick < 3);
+        EXPECT_FALSE(state.shouldPopClosingScreen(chest));
+        EXPECT_EQ(state.endCloseTick(), tick == 19);
+    }
+    ASSERT_TRUE(state.closing());
+    EXPECT_FALSE(state.waitingForClose());
+    EXPECT_FALSE(state.takeCloseAck(chest));
+    EXPECT_FALSE(state.shouldPopClosingScreen(chest));
+    EXPECT_TRUE(state.takeCloseAck(hud));
+    EXPECT_FALSE(state.shouldPopClosingScreen(hud));
+    EXPECT_FALSE(state.closing());
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+}
+
+TEST(ReplayScreenPreviewStateTest, DynamicContentsUseExclusiveCursorAndDeduplicateBackwardReads) {
+    ReplayScreenPreviewState state;
+    for (int id : {0, 119, 120}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, id, 10, "open", true).screen);
+        std::string const payload(2, static_cast<char>(id));
+        state.recordContainerContents(49, payload, 10);
+        state.recordContainerContents(50, payload, 15);
+        EXPECT_TRUE(state.containerContentsForInterval(10, 16).empty());
+        state.reset();
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+        state.recordContainerContents(49, "\002base", 10);
+        state.recordContainerContents(50, "\003other", 11);
+        state.recordContainerContents(50, "\002slot", 15);
+        state.recordContainerContents(49, "\002replacement", 18);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(10, 10).empty());
+    auto const before = state.containerContentsForInterval(10, 15);
+    ASSERT_EQ(before.size(), 1u);
+    EXPECT_EQ(before.front().payload, "\002base");
+    auto const after = state.containerContentsForInterval(10, 16);
+    ASSERT_EQ(after.size(), 2u);
+    EXPECT_EQ(after.back().payload, "\002slot");
+    auto const latest = state.containerContentsForInterval(10, 19);
+    ASSERT_EQ(latest.size(), 1u);
+    EXPECT_EQ(latest.front().payload, "\002replacement");
+}
+
+TEST(ReplayScreenPreviewStateTest, CacheBoundsPacketsBytesAndIntervalsWhilePreservingLatestBaseline) {
+    ReplayScreenPreviewState state;
+    for (int tick : {0, 200, 400}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, "\002base", tick);
+        for (int i = 1; i <= 128; ++i) state.recordContainerContents(50, "\002slot", tick + i);
+        auto const contents = state.containerContentsForInterval(tick, tick + 129);
+        ASSERT_EQ(contents.size(), 128u);
+        EXPECT_EQ(contents.front().packetId, 49);
+        EXPECT_EQ(contents[1].tick, tick + 2);
+        EXPECT_EQ(contents.back().tick, tick + 128);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 129).empty());
+    EXPECT_EQ(state.containerContentsForInterval(200, 329).size(), 128u);
+    state.reset();
+    std::string const large(128 * 1024, '\002');
+    for (int tick : {0, 10, 20}) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, large, tick);
+        state.recordContainerContents(50, large, tick + 1);
+        state.recordContainerContents(50, large, tick + 2);
+        auto const contents = state.containerContentsForInterval(tick, tick + 3);
+        ASSERT_EQ(contents.size(), 2u);
+        EXPECT_EQ(contents.back().tick, tick + 2);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 3).empty());
+    EXPECT_EQ(state.containerContentsForInterval(10, 13).size(), 2u);
+    state.reset();
+    for (int tick = 0; tick <= 64; ++tick) {
+        ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, tick, "open", true).screen);
+        state.recordContainerContents(49, "\002base", tick);
+    }
+    EXPECT_TRUE(state.containerContentsForInterval(0, 1).empty());
+    EXPECT_EQ(state.containerContentsForInterval(1, 2).size(), 1u);
+    EXPECT_EQ(state.containerContentsForInterval(64, 65).size(), 1u);
+}
+
+TEST_F(ChestPreviewTest, ResetDropsClosingAndCachedContentsEvenWhenIntervalIdentityIsReused) {
+    ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+    state.recordContainerContents(49, "\002base", 10);
+    ASSERT_EQ(state.containerContentsForInterval(10, 11).size(), 1u);
+    state.beginClose();
+    ASSERT_TRUE(state.closing());
+    state.reset();
+    EXPECT_FALSE(state.closing());
+    EXPECT_FALSE(state.takeClosePacket());
+    ASSERT_TRUE(state.recordOpen(PacketIds::ContainerOpen, 2, 10, "open", true).screen);
+    state.recordContainerContents(50, "\002slot", 11);
+    EXPECT_TRUE(state.containerContentsForInterval(10, 12).empty());
+}
+
 TEST(PacketCodecTest, RemapsStartGameAndUpdateTradeAndRejectsUnknownPlayerListAction) {
     game::fake::ScopedFakeContext ctx;
     auto const native = game::fake::nativeRemap(ctx);
@@ -2471,6 +2709,354 @@ TEST(TerrainPacketFilterTest, ClassifiesFullChunkDataAndSubChunkPackets) {
     preserved.dimension = 99;
     EXPECT_FALSE(parseSubChunkPacket(std::string_view("\x00\x00", 2), preserved));
     EXPECT_EQ(preserved.dimension, 99);
+}
+
+[[nodiscard]] bool isValidUtf8(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        auto const b0 = static_cast<std::uint8_t>(s[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= s.size() || (static_cast<std::uint8_t>(s[i + 1]) & 0xC0u) != 0x80u) return false;
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= s.size()) return false;
+            auto const b1 = static_cast<std::uint8_t>(s[i + 1]);
+            auto const b2 = static_cast<std::uint8_t>(s[i + 2]);
+            bool const b1Ok = b0 == 0xE0u ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                            : b0 == 0xEDu ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                          : ((b1 & 0xC0u) == 0x80u);
+            if (!b1Ok || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= s.size()) return false;
+            auto const b1 = static_cast<std::uint8_t>(s[i + 1]);
+            auto const b2 = static_cast<std::uint8_t>(s[i + 2]);
+            auto const b3 = static_cast<std::uint8_t>(s[i + 3]);
+            bool const b1Ok = b0 == 0xF0u ? (b1 >= 0x90u && b1 <= 0xBFu)
+                            : b0 == 0xF4u ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                          : ((b1 & 0xC0u) == 0x80u);
+            if (!b1Ok || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::string repeatUtf8(std::string_view unit, std::size_t count) {
+    std::string out;
+    out.reserve(unit.size() * count);
+    for (std::size_t i = 0; i < count; ++i) out.append(unit);
+    return out;
+}
+
+[[nodiscard]] std::string buildStartGameEnvironmentPayload(
+    int32_t  playerGameType,
+    int32_t  levelGameType,
+    uint64_t seed             = 7ULL,
+    int32_t  dayCycleStopTime = -1,
+    float    rainLevel        = 0.25f,
+    float    lightningLevel   = 0.5f
+) {
+    ByteBuffer buf;
+    buf.writeVarInt64(-1);
+    buf.writeUnsignedVarInt64(1ULL);
+    buf.writeVarInt(playerGameType);
+    buf.writeFloat(1.0f);
+    buf.writeFloat(64.0f);
+    buf.writeFloat(-2.0f);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(90.0f);
+    buf.writeUnsignedInt64(seed);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeString("minecraft:plains");
+    buf.writeVarInt(0);
+    buf.writeVarInt(1);
+    buf.writeVarInt(levelGameType);
+    buf.writeBool(false);
+    buf.writeVarInt(2);
+    buf.writeVarInt(0);
+    buf.writeVarInt(64);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeVarInt(dayCycleStopTime);
+    buf.writeUnsignedVarInt(0u);
+    buf.writeBool(false);
+    buf.writeString("");
+    buf.writeFloat(rainLevel);
+    buf.writeFloat(lightningLevel);
+    buf.writeUnsignedVarInt(0u);
+    return std::move(buf.mBuffer);
+}
+
+TEST(Utf8TruncateTest, TruncatesOnCodePointBoundariesAndStripsInvalidSequences) {
+    using core::utils::truncateUtf8Bytes;
+
+    // Empty / zero budget
+    EXPECT_EQ(truncateUtf8Bytes("", 256), "");
+    EXPECT_EQ(truncateUtf8Bytes("abc", 0), "");
+
+    // ASCII around SSO (22) and 255/256/257 byte boundaries
+    std::string const ascii260(260, 'x');
+    for (std::size_t maxBytes : {std::size_t{22}, std::size_t{255}, std::size_t{256}, std::size_t{257}}) {
+        auto const res = truncateUtf8Bytes(ascii260, maxBytes);
+        EXPECT_TRUE(isValidUtf8(res));
+        EXPECT_EQ(res.size(), maxBytes);
+    }
+
+    // 2-byte UTF-8 (é = 0xC3 0xA9) around SSO (22) and 255/256/257
+    std::string const twoByte260 = repeatUtf8("\xC3\xA9", 130);
+    for (auto const [maxBytes, expectedLen] :
+         std::array<std::pair<std::size_t, std::size_t>, 4>{{{22, 22}, {255, 254}, {256, 256}, {257, 256}}}) {
+        auto const res = truncateUtf8Bytes(twoByte260, maxBytes);
+        EXPECT_TRUE(isValidUtf8(res));
+        EXPECT_LE(res.size(), maxBytes);
+        EXPECT_EQ(res.size(), expectedLen);
+    }
+
+    // 3-byte UTF-8 (Chinese "中" = 0xE4 0xB8 0xAD) around SSO (22) and 255/256/257
+    std::string const zh258 = repeatUtf8("\xE4\xB8\xAD", 86);
+    for (auto const [maxBytes, expectedLen] :
+         std::array<std::pair<std::size_t, std::size_t>, 4>{{{22, 21}, {255, 255}, {256, 255}, {257, 255}}}) {
+        auto const res = truncateUtf8Bytes(zh258, maxBytes);
+        EXPECT_TRUE(isValidUtf8(res));
+        EXPECT_LE(res.size(), maxBytes);
+        EXPECT_EQ(res.size(), expectedLen);
+    }
+    std::string const zhOffset = "a" + zh258;
+    for (auto const [maxBytes, expectedLen] :
+         std::array<std::pair<std::size_t, std::size_t>, 4>{{{22, 22}, {255, 253}, {256, 256}, {257, 256}}}) {
+        auto const res = truncateUtf8Bytes(zhOffset, maxBytes);
+        EXPECT_TRUE(isValidUtf8(res));
+        EXPECT_LE(res.size(), maxBytes);
+        EXPECT_EQ(res.size(), expectedLen);
+    }
+
+    // 4-byte UTF-8 (emoji 😀 = 0xF0 0x9F 0x98 0x80) around SSO (22) and 255/256/257
+    std::string const emoji260 = repeatUtf8("\xF0\x9F\x98\x80", 65);
+    for (auto const [maxBytes, expectedLen] :
+         std::array<std::pair<std::size_t, std::size_t>, 4>{{{22, 20}, {255, 252}, {256, 256}, {257, 256}}}) {
+        auto const res = truncateUtf8Bytes(emoji260, maxBytes);
+        EXPECT_TRUE(isValidUtf8(res));
+        EXPECT_LE(res.size(), maxBytes);
+        EXPECT_EQ(res.size(), expectedLen);
+    }
+
+    // Strips invalid UTF-8 sequences: stray continuation, overlongs, surrogate, > U+10FFFF, truncated tail
+    std::string_view const dirty(
+        "A\x80"
+        "\xC0\xAF"
+        "\xE0\x80\xAF"
+        "\xED\xA0\x80"
+        "\xF4\x90\x80\x80"
+        "B"
+        "\xE4\xB8"
+        "\xF0\x9F\x98"
+    );
+    auto const cleaned = truncateUtf8Bytes(dirty, 64);
+    EXPECT_TRUE(isValidUtf8(cleaned));
+    EXPECT_LE(cleaned.size(), 64u);
+    EXPECT_EQ(cleaned, "AB");
+}
+
+TEST(WorldConfigurationTest, SanitizesWorldDisplayNameAndValidatesReplayWorldSpec) {
+    using core::utils::sanitizeWorldDisplayName;
+
+    EXPECT_EQ(sanitizeWorldDisplayName(""), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName("   "), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName("\x01\x1F\x7F"), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName("."), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName(".."), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName(" . "), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName(" .. "), "Playback Replay");
+    EXPECT_EQ(sanitizeWorldDisplayName("  \tHello\r\nWorld\x7F  "), "Hello  World");
+    EXPECT_EQ(sanitizeWorldDisplayName("\xE4\xB8\x96\xE7\x95\x8C/a\\b"), "\xE4\xB8\x96\xE7\x95\x8C/a\\b");
+
+    // Trailing space revealed by truncation is trimmed cleanly.
+    std::string const spacedCutoff = std::string(255, 'a') + " \xE4\xB8\xAD";
+    auto const        trimmedCut   = sanitizeWorldDisplayName(spacedCutoff, 256);
+    EXPECT_TRUE(isValidUtf8(trimmedCut));
+    EXPECT_EQ(trimmedCut.size(), 255u);
+
+    WorldConfigurationStore store;
+    std::string             error;
+    std::string const       validLevelId = core::replay::createReplayWorldId();
+
+    LaunchWorldRequest longReq;
+    longReq.levelId   = validLevelId;
+    longReq.worldName = "  \x07\xE4\xB8\xAD/\\_" + repeatUtf8("\xF0\x9F\x98\x80", 70);
+    auto const spec   = store.buildReplayWorldSpec(longReq, &error);
+    ASSERT_TRUE(spec.has_value());
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(isValidUtf8(spec->levelName));
+    EXPECT_LE(spec->levelName.size(), 256u);
+    EXPECT_EQ(spec->levelName, sanitizeWorldDisplayName(longReq.worldName, 256));
+
+    LaunchWorldRequest dotNameReq;
+    dotNameReq.levelId   = validLevelId;
+    dotNameReq.worldName = "..";
+    auto const dotSpec   = store.buildReplayWorldSpec(dotNameReq, &error);
+    ASSERT_TRUE(dotSpec.has_value());
+    EXPECT_EQ(dotSpec->levelName, "Playback Replay");
+
+    LaunchWorldRequest invalidIdReq;
+    invalidIdReq.levelId   = "not-a-replay-world";
+    invalidIdReq.worldName = "Valid Name";
+    EXPECT_FALSE(store.buildReplayWorldSpec(invalidIdReq, &error).has_value());
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(SessionCapHelpersTest, EvaluatesDefaultsExportGuardChangesAndPoppableScreens) {
+    game::SessionState const defaults{};
+    EXPECT_EQ(defaults.gameType, -1);
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorSession(defaults));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorInteractiveSession(defaults, game::SimulationMode{}));
+
+    game::SessionState creative{};
+    creative.inWorld         = true;
+    creative.playerAvailable = true;
+    creative.gameType        = 1;
+    EXPECT_TRUE(playback::core::replay::isNonSpectatorInteractiveSession(creative, game::SimulationMode{}));
+    EXPECT_FALSE(
+        playback::core::replay::isNonSpectatorInteractiveSession(creative, game::SimulationMode{.exportTimeline = true})
+    );
+
+    game::SessionState survival = creative;
+    survival.gameType           = 0;
+    EXPECT_TRUE(playback::core::replay::isNonSpectatorInteractiveSession(survival, game::SimulationMode{}));
+    EXPECT_FALSE(
+        playback::core::replay::isNonSpectatorInteractiveSession(survival, game::SimulationMode{.exportTimeline = true})
+    );
+
+    game::SessionState spectator = creative;
+    spectator.gameType           = 6;
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorSession(spectator));
+    EXPECT_FALSE(playback::core::replay::isNonSpectatorInteractiveSession(spectator, game::SimulationMode{}));
+
+    game::SessionState base{};
+    EXPECT_FALSE(playback::core::replay::hasSessionStateChanged(base, base));
+    auto checkChanged = [&](auto mutate) {
+        game::SessionState copy = base;
+        mutate(copy);
+        EXPECT_TRUE(playback::core::replay::hasSessionStateChanged(base, copy));
+    };
+    checkChanged([](auto& s) { s.guard.generation = 1; });
+    checkChanged([](auto& s) { s.networkReady = true; });
+    checkChanged([](auto& s) { s.inWorld = true; });
+    checkChanged([](auto& s) { s.inServer = true; });
+    checkChanged([](auto& s) { s.playerAvailable = true; });
+    checkChanged([](auto& s) { s.worldReady = true; });
+    checkChanged([](auto& s) { s.screenOpen = true; });
+    checkChanged([](auto& s) { s.screenName = "hud_screen"; });
+    checkChanged([](auto& s) { s.waitingForDimensionAck = true; });
+    checkChanged([](auto& s) { s.leaveDone = true; });
+    checkChanged([](auto& s) { s.localRuntimeId = 42ULL; });
+    checkChanged([](auto& s) { s.gameType = 0; });
+    checkChanged([](auto& s) { s.replayPreview = true; });
+    checkChanged([](auto& s) { s.levelId = "world_1"; });
+    checkChanged([](auto& s) { s.worldName = "My World"; });
+
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("play_screen"));
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("ui://./hbui/index.html"));
+    EXPECT_TRUE(playback::core::replay::isReturnToStartPoppableScreen("ui://./hbui/index.html#/play"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen("start_screen"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen("hud_screen"));
+    EXPECT_FALSE(playback::core::replay::isReturnToStartPoppableScreen(""));
+}
+
+TEST(WorldConfigurationTest, DimensionDefinitionPlanIncludesModifiedVanillaWhileCustomPlanStaysNonVanilla) {
+    WorldConfigurationStore store;
+    std::string             error;
+
+    std::array<DimensionProfile, 3> const defaultVanilla{{
+        {0, "", {-64, 320}},
+        {1, "", {0, 128}},
+        {2, "", {0, 256}},
+    }};
+    ASSERT_TRUE(store.applyRecordedDimensions(defaultVanilla, &error));
+    EXPECT_TRUE(store.dimensionDefinitionPlan().empty());
+    EXPECT_TRUE(store.customRegistrationPlan().empty());
+
+    std::array<DimensionProfile, 4> const mixed{{
+        {0, "", {-64, 384}},
+        {1, "minecraft:nether", {0, 128}},
+        {2, "", {0, 256}},
+        {kFirstCustomDimensionId, "test:sky", {-64, 256}},
+    }};
+    ASSERT_TRUE(store.applyRecordedDimensions(mixed, &error));
+
+    auto const defPlan = store.dimensionDefinitionPlan();
+    ASSERT_EQ(defPlan.size(), 2u);
+    EXPECT_EQ(defPlan[0].dimensionId, 0);
+    EXPECT_EQ(defPlan[0].bounds.maxY, 384);
+    EXPECT_EQ(defPlan[1].dimensionId, kFirstCustomDimensionId);
+    EXPECT_EQ(defPlan[1].name, "test:sky");
+
+    auto const customPlan = store.customRegistrationPlan();
+    ASSERT_EQ(customPlan.size(), 1u);
+    EXPECT_GE(customPlan[0].dimensionId, 3);
+    EXPECT_EQ(customPlan[0].dimensionId, kFirstCustomDimensionId);
+
+    std::array<DimensionProfile, 1> const modifiedEnd{{
+        {2, "", {0, 320}},
+    }};
+    ASSERT_TRUE(store.applyRecordedDimensions(modifiedEnd, &error));
+    auto const defPlanWithEnd = store.dimensionDefinitionPlan();
+    ASSERT_EQ(defPlanWithEnd.size(), 3u);
+    EXPECT_EQ(defPlanWithEnd[0].dimensionId, 0);
+    EXPECT_EQ(defPlanWithEnd[1].dimensionId, 2);
+    EXPECT_EQ(defPlanWithEnd[1].bounds.maxY, 320);
+    EXPECT_EQ(defPlanWithEnd[2].dimensionId, kFirstCustomDimensionId);
+    EXPECT_EQ(store.customRegistrationPlan().size(), 1u);
+}
+
+TEST(PacketCodecTest, ParseStartGameEnvironmentCapturesWorldDefaultGameTypeSeparately) {
+    {
+        auto const payload = buildStartGameEnvironmentPayload(/*playerGameType=*/6, /*levelGameType=*/1);
+        auto const id      = parseStartGameIdentity(payload);
+        ASSERT_TRUE(id.has_value());
+        EXPECT_EQ(id->gameType, 6);
+
+        StartGameEnvironmentValues env;
+        ASSERT_TRUE(parseStartGameEnvironment(payload, env));
+        EXPECT_EQ(env.worldDefaultGameType, 1);
+        EXPECT_EQ(env.randomSeed, 7);
+        EXPECT_FALSE(env.daylightLocked);
+        EXPECT_NEAR(env.rainLevel, 0.25f, 1e-4f);
+        EXPECT_NEAR(env.lightningLevel, 0.5f, 1e-4f);
+    }
+    {
+        auto const payload = buildStartGameEnvironmentPayload(/*playerGameType=*/5, /*levelGameType=*/2, 99ULL, 6000);
+        auto const id      = parseStartGameIdentity(payload);
+        ASSERT_TRUE(id.has_value());
+        EXPECT_EQ(id->gameType, 5);
+
+        StartGameEnvironmentValues env;
+        ASSERT_TRUE(parseStartGameEnvironment(payload, env));
+        EXPECT_EQ(env.worldDefaultGameType, 2);
+        EXPECT_EQ(resolvePlayerGameType(id->gameType, env.worldDefaultGameType), 2);
+        EXPECT_TRUE(env.daylightLocked);
+    }
+    {
+        StartGameEnvironmentValues preserved;
+        preserved.worldDefaultGameType = 2;
+        EXPECT_FALSE(parseStartGameEnvironment(std::string_view{"\x01\x02", 2}, preserved));
+        EXPECT_EQ(preserved.worldDefaultGameType, 2);
+    }
 }
 
 } // namespace

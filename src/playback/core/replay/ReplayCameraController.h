@@ -1,9 +1,9 @@
 #pragma once
 
 #include "playback/core/model/Vec3.h"
-#include "playback/core/replay/CameraClearPolicy.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/game/caps/CameraPresentationCap.h"
 #include "playback/keyframe/CameraRenderState.h"
 
 #include <cstdint>
@@ -12,6 +12,17 @@
 #include <string>
 
 namespace playback::core::replay {
+
+struct CameraClearContext {
+    bool userTakeoverActive{false};
+    bool teardownOrReset{false};
+};
+
+[[nodiscard]] constexpr game::ClearCameraMode resolveCameraClearMode(CameraClearContext const& ctx) noexcept {
+    if (ctx.teardownOrReset) return game::ClearCameraMode::RestoreAndCancel;
+    if (ctx.userTakeoverActive) return game::ClearCameraMode::PreserveLiveUserInput;
+    return game::ClearCameraMode::ParkAtPose;
+}
 
 struct PreSampledPreview {
     bool                                       sampled{false};
@@ -22,6 +33,7 @@ struct CameraFrameInput {
     bool     isPaused{false};
     uint64_t seekFinishCount{0};
     bool     observerSyncPending{false};
+    bool     nonSpectator{false};
 };
 
 /// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator
@@ -35,6 +47,7 @@ public:
         float yaw{0.0f};
         float pitch{0.0f};
         float fov{70.0f};
+        float roll{0.0f};
     };
 
     struct FrameCameraOutput {
@@ -45,6 +58,7 @@ public:
         float yaw{0.0f};
         float pitch{0.0f};
         float fov{70.0f};
+        float roll{0.0f};
         bool  clearOverride{false};
         bool  preserveLiveUserInput{false};
         bool  setThirdPerson{false};
@@ -88,7 +102,15 @@ public:
                                         ) noexcept;
     void resetThirdPersonOrbit() noexcept;
 
-    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
+    void adjustFreeCamera(
+        float forward,
+        float right,
+        float up,
+        float deltaYaw,
+        float deltaPitch,
+        float deltaRoll = 0.0f,
+        bool  resetRoll = false
+    ) noexcept;
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
     void confirmOverrideCleared() noexcept;
     [[nodiscard]] bool hasActiveOverride() const noexcept { return mWasApplyingOverride; }
@@ -156,10 +178,13 @@ private:
     bool                       mWasApplyingOverride{false};
     std::optional<game::ClearCameraMode> mPendingClearOverride;
     bool                       mPreviewTimelineApplied{false};
+    bool                       mWasInFirstPersonShot{false};
     bool                       mWasPaused{false};
     std::optional<keyframe::CameraRenderState> mPausedAppliedPose;
     std::optional<keyframe::CameraRenderState> mPausedAppliedTickPose;
     bool                       mPausedFromPreviewLock{false};
+    bool                       mPausedPreviewReleasedToFree{false};
+    uint64_t                   mPausedReleasedTimelineGen{0};
     uint64_t                   mPausedAppliedSeekCount{0};
     bool                       mPreviewParkPending{false};
     bool                       mParkPosArrived{false};

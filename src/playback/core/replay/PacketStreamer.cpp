@@ -3,7 +3,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
-#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/model/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/BlockOverridePolicy.h"
 #include "playback/core/replay/ChunkInjectionQueue.h"
@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <format>
@@ -28,7 +29,62 @@ namespace {
 // Serialize callback access to the streamer with teardown. Never hold this across runtime injection.
 std::mutex streamerLifetimeMutex;
 
-constexpr uint16_t kPlayerHotbar = 48;
+constexpr uint16_t kPlayerHotbar       = 48;
+constexpr uint16_t kInventoryContentId = 49;
+constexpr uint16_t kInventorySlotId    = 50;
+
+[[nodiscard]] std::optional<std::string> updateRecordedArmorFromPacket(
+    protocol::ArmorWireMode&    mode,
+    std::array<std::string, 5>& slots,
+    bool&                       hasArmor,
+    uint16_t                    packetId,
+    std::string_view            payload,
+    int32_t                     protocolVersion
+) {
+    if (packetId == protocol::PacketIds::MobArmorEquipment) {
+        auto const detected = protocol::detectMobArmorEquipmentMode(payload);
+        if (detected == protocol::ArmorWireMode::Unknown) return std::nullopt;
+        auto parsed = protocol::parseMobArmorEquipment(payload, detected);
+        if (!parsed || parsed->runtimeId != protocol::kRecordedPlayerRuntimeId) return std::nullopt;
+        mode     = parsed->mode;
+        slots    = std::move(parsed->slots);
+        hasArmor = true;
+        return std::nullopt;
+    }
+    if (packetId != kInventorySlotId && packetId != kInventoryContentId) return std::nullopt;
+
+    auto const effectiveMode =
+        mode != protocol::ArmorWireMode::Unknown ? mode : protocol::inferArmorWireModeForProtocol(protocolVersion);
+    if (effectiveMode == protocol::ArmorWireMode::Unknown) return std::nullopt;
+
+    auto const emptyDesc = protocol::emptyItemStackDescriptor(effectiveMode);
+    if (emptyDesc.empty()) return std::nullopt;
+
+    if (packetId == kInventorySlotId) {
+        auto parsed = protocol::parseInventorySlotArmor(payload, effectiveMode);
+        if (!parsed) return std::nullopt;
+        if (mode != effectiveMode || !hasArmor) {
+            for (auto& slot : slots) slot.assign(emptyDesc);
+            mode     = effectiveMode;
+            hasArmor = true;
+        } else {
+            for (auto& slot : slots) {
+                if (slot.empty()) slot.assign(emptyDesc);
+            }
+        }
+        slots[parsed->slot] = std::move(parsed->descriptor);
+    } else {
+        auto parsed = protocol::parseInventoryContentArmor(payload, effectiveMode);
+        if (!parsed) return std::nullopt;
+        mode     = effectiveMode;
+        slots    = std::move(*parsed);
+        hasArmor = true;
+    }
+    for (auto& slot : slots) {
+        if (slot.empty()) slot.assign(emptyDesc);
+    }
+    return protocol::encodeMobArmorEquipment(protocol::kRecordedPlayerRuntimeId, slots);
+}
 
 // applyPacket is synchronous and may re-enter replay. Never expose a streamer pointer to the driver.
 struct EquipmentObservation {
@@ -40,6 +96,14 @@ struct EquipmentObservation {
 };
 thread_local EquipmentObservation* EquipmentObservation::current = nullptr;
 
+constexpr std::size_t kMaxQueuedSubChunkRequests = 512u;
+
+bool validRequestOffset(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
+    return std::in_range<int32_t>(int64_t{req.centerX} + off.dx)
+        && std::in_range<int32_t>(int64_t{req.centerY} + off.dy)
+        && std::in_range<int32_t>(int64_t{req.centerZ} + off.dz);
+}
+
 // Offsets are checked for overflow once, when the request enters the queue.
 protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
@@ -47,6 +111,10 @@ protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req
 
 [[nodiscard]] bool isUpdateBlockPacket(uint16_t packetId) noexcept {
     return packetId == protocol::PacketIds::UpdateBlock || packetId == protocol::PacketIds::UpdateBlockSynced;
+}
+
+[[nodiscard]] bool isUpdateSubChunkBlocksPacket(uint16_t packetId) noexcept {
+    return packetId == protocol::PacketIds::UpdateSubChunkBlocks;
 }
 
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
@@ -398,6 +466,8 @@ void PacketStreamer::beginExternalSnapshot(
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        mRecordedHotbarSlot.reset();
+        mEntityHotbarSlots.clear();
         resetSubChunkWaveState(currentSubChunkReqCount);
         staleActorIds = mAcceptedRoster.spawnedEntityUniqueIds();
         mEntityRoster.clear();
@@ -492,10 +562,13 @@ void PacketStreamer::endExternalSnapshot() {
         mInitialSnapshotQueued = true;
     }
     mFirstExternalSnapshotDone = true;
-    mInExternalSnapshot        = false;
     mExternalSnapshotBuffer.clear();
     // Requests received while buffering the snapshot can only be resolved against the completed index.
     std::erase_if(mQueuedSubChunkRequests, [this](auto const& req) { return discardUnserviceableRequest(req); });
+    {
+        std::lock_guard lock(streamerLifetimeMutex);
+        mInExternalSnapshot = false;
+    }
     mHost.system().log(
         game::LogLevel::Info,
         std::format(
@@ -550,7 +623,8 @@ bool PacketStreamer::discardUnserviceableRequest(protocol::DecodedSubChunkReques
 }
 
 void PacketStreamer::bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept {
-    mNativeTerrain = queue;
+    std::lock_guard lock(streamerLifetimeMutex);
+    mNativeTerrain      = queue;
     mNativeTerrainGuard = guard;
 }
 
@@ -563,9 +637,7 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
         auto const coord = requestCoord(request, off);
         if (!std::in_range<int8_t>(coord.y)) continue;
         auto const y = static_cast<int8_t>(coord.y);
-        if (mNativeTerrain) {
-            if (!mNativeTerrain->canReload(coord.dimension, coord.x, coord.z, y)) continue;
-        } else {
+        if (!mNativeTerrain) {
             std::lock_guard lock(streamerLifetimeMutex);
             if (guard != mAnsweredGuard) return;
             if (!mSubChunkIndex.contains(coord) || !mAnsweredSubChunks.contains(coord) || mPendingSubChunks.contains(coord))
@@ -575,10 +647,16 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
         game::ColumnKey key{coord.x, coord.z};
         auto presence = mPresenceProbe ? mPresenceProbe(guard, key, y) : mHost.terrain().readSubChunkPresence(guard, key, y);
         if (generation != currentStreamGeneration() || mHost.clientSession().sessionState().guard != guard) return;
-        if (presence.state != game::SubChunkResidency::Missing) continue;
+        bool const needsRecovery =
+            presence.state == game::SubChunkResidency::Missing || presence.needsRequest;
+        if (!needsRecovery) continue;
         if (mNativeTerrain) {
-            if (mNativeTerrainGuard == guard)
-                mNativeTerrain->reloadMissing(coord.dimension, coord.x, coord.z, y, presence.columnMissing);
+            if (mNativeTerrainGuard != guard) return;
+            bool const allowUnreceipted = presence.needsRequest;
+            if (!mNativeTerrain->canReload(coord.dimension, coord.x, coord.z, y, allowUnreceipted)) continue;
+            mNativeTerrain->reloadMissing(
+                coord.dimension, coord.x, coord.z, y, presence.columnMissing, allowUnreceipted
+            );
         } else {
             std::lock_guard lock(streamerLifetimeMutex);
             if (generation == currentStreamGeneration() && mSubChunkIndex.contains(coord) && !mPendingSubChunks.contains(coord))
@@ -587,8 +665,27 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
     }
 }
 
+bool PacketStreamer::tryQueueIndexedSubChunkRequest(std::string_view payload, int32_t dimension) {
+    auto decoded = protocol::decodeSubChunkRequestPacket(payload);
+    if (!decoded || decoded->dimension != dimension || decoded->offsets.empty()) return false;
+
+    // A send may re-enter the driver. Only admit from the completed index, without native calls or
+    // the archive owner lock. Partial matches must still reach the server for the missing offsets.
+    std::lock_guard lock(streamerLifetimeMutex);
+    if (!mStreamActive->load(std::memory_order_acquire) || mInExternalSnapshot || mNativeTerrain
+        || mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests) return false;
+    for (auto const& off : decoded->offsets) {
+        if (!validRequestOffset(*decoded, off)) return false;
+        auto const coord = requestCoord(*decoded, off);
+        if (!mSubChunkIndex.contains(coord) || mAnsweredSubChunks.contains(coord) || mPendingSubChunks.contains(coord))
+            return false;
+    }
+    mQueuedSubChunkRequests.push_back(std::move(*decoded));
+    return true;
+}
+
 void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
-    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= 512u
+    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests
         || (!mNativeTerrain && !mInExternalSnapshot && mSubChunkIndex.empty())) {
         ++mDiscardedSubChunkRequests;
         return;
@@ -605,15 +702,16 @@ void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
         }
         return;
     }
-    std::erase_if(decoded->offsets, [&](auto const& off) {
-        return !std::in_range<int32_t>(int64_t{decoded->centerX} + off.dx)
-            || !std::in_range<int32_t>(int64_t{decoded->centerY} + off.dy)
-            || !std::in_range<int32_t>(int64_t{decoded->centerZ} + off.dz);
-    });
+    std::erase_if(decoded->offsets, [&](auto const& off) { return !validRequestOffset(*decoded, off); });
     if (!mInExternalSnapshot) {
         auto const generation = currentStreamGeneration();
         refreshMissingSections(*decoded);
         if (generation != currentStreamGeneration() || mNativeTerrain || discardUnserviceableRequest(*decoded)) return;
+        // A presence probe can re-enter the send hook and fill the remaining slots.
+        if (mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests) {
+            ++mDiscardedSubChunkRequests;
+            return;
+        }
     }
     mQueuedSubChunkRequests.push_back(std::move(*decoded));
 }
@@ -760,8 +858,9 @@ void PacketStreamer::discardQueuedDispatches() noexcept {
 
 void PacketStreamer::clearPendingQueuesLocked() noexcept {
     mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
-    mRecordedHotbarSlot.reset();
-    mEntityHotbarSlots.clear();
+    mRecordedArmorMode  = protocol::ArmorWireMode::Unknown;
+    mRecordedArmorSlots = {};
+    mHasRecordedArmor   = false;
     mInExternalSnapshot   = false;
     mSnapshotOrSeekPrimed = false;
     mNextPostOrderSeq     = 0;
@@ -807,6 +906,9 @@ void PacketStreamer::clearAcceptedNativeEntities() noexcept {
     ++mNativeWorldGeneration;
     mRecordedHotbarSlot.reset();
     mEntityHotbarSlots.clear();
+    mRecordedArmorMode  = protocol::ArmorWireMode::Unknown;
+    mRecordedArmorSlots = {};
+    mHasRecordedArmor   = false;
     mAcceptedRoster.clear();
     mAcceptedPlayerUuidChoices.clear();
 }
@@ -816,6 +918,8 @@ void PacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReqCount)
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        mRecordedHotbarSlot.reset();
+        mEntityHotbarSlots.clear();
         resetSubChunkWaveState(currentSubChunkReqCount);
         mEntityRoster.clear();
         mPlayerUuidChoices.clear();
@@ -928,10 +1032,14 @@ bool PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
             if (streamIsStale()) {
                 break;
             }
-            bool const needsSubChunkCheck = !pkt.subChunkCoords.empty();
+            bool const needsSubChunkCheck     = !pkt.subChunkCoords.empty();
+            bool const isSingleBlockUpdate    = isUpdateBlockPacket(pkt.packetId);
+            bool const isSubChunkBlocksUpdate = isUpdateSubChunkBlocksPacket(pkt.packetId);
             bool const needsBlockOverrideCheck =
-                isUpdateBlockPacket(pkt.packetId) && mHasBlockOverrides.load(std::memory_order_acquire);
-            bool suppressBlock = false;
+                (isSingleBlockUpdate || isSubChunkBlocksUpdate) && mHasBlockOverrides.load(std::memory_order_acquire);
+            bool             suppressBlock = false;
+            std::string      rewrittenPayload;
+            std::string_view effectivePayload = pkt.payload;
             if (needsSubChunkCheck || needsBlockOverrideCheck) {
                 std::lock_guard lifetimeLock(streamerLifetimeMutex);
                 if (streamIsStale()) break;
@@ -944,63 +1052,123 @@ bool PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                 }
                 if (needsBlockOverrideCheck && mHasBlockOverrides.load(std::memory_order_acquire)) {
                     std::lock_guard rosterLock(mRosterMutex);
-                    suppressBlock = shouldSuppressRecordedBlockPacket(
-                        pkt.packetId,
-                        pkt.payload,
-                        guard.dimensionId,
-                        protocolVersion,
-                        mBlockOverrides
-                    );
+                    if (isSingleBlockUpdate) {
+                        suppressBlock = shouldSuppressRecordedBlockPacket(
+                            pkt.packetId,
+                            pkt.payload,
+                            guard.dimensionId,
+                            protocolVersion,
+                            mBlockOverrides
+                        );
+                    } else {
+                        auto const filtered = filterUpdateSubChunkBlocksPacket(
+                            pkt.packetId,
+                            pkt.payload,
+                            guard.dimensionId,
+                            protocolVersion,
+                            mBlockOverrides
+                        );
+                        if (filtered.suppressAll) {
+                            suppressBlock = true;
+                        } else if (filtered.changed) {
+                            rewrittenPayload.assign(
+                                reinterpret_cast<char const*>(filtered.rewrittenPayload.data()),
+                                filtered.rewrittenPayload.size()
+                            );
+                            effectivePayload = rewrittenPayload;
+                        }
+                    }
                 }
             }
             std::optional<EquipmentObservation> equipment;
             if (pkt.packetId == protocol::PacketIds::PlayerEquipment) equipment.emplace();
-            bool const accepted =
-                suppressBlock || game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, pkt.payload));
-            std::lock_guard lifetimeLock(streamerLifetimeMutex);
-            if (!alive->load(std::memory_order_acquire)) break;
-            bool const stale        = streamIsStale();
-            bool const hasEquipment = !stale && accepted && equipment && equipment->runtimeId;
-            // PlayerHotbar: a one-byte slot, Inventory container and an explicit selection request.
-            bool const hasHotbar = !stale && accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
-                                && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0
-                                && pkt.payload[2] == 1;
-            if (pkt.rosterTicket || hasEquipment || hasHotbar) {
-                std::lock_guard rosterLock(mRosterMutex);
-                bool const      sameWorld = worldGeneration == mNativeWorldGeneration;
-                if (pkt.rosterTicket) {
-                    // Cancellation can race the native call. Its side effects still belong to this world.
-                    if (accepted && sameWorld) {
-                        observeRosterPacket(
-                            mAcceptedRoster,
-                            mAcceptedPlayerUuidChoices,
-                            pkt.packetId,
-                            pkt.payload,
-                            pkt.isLocalPlayer
+            bool accepted = suppressBlock;
+            if (!accepted) {
+                ScopedInternalBlockWriteGuard internalWriteGuard;
+                accepted = game::isOk(host.worldPackets().applyPacket(guard, pkt.packetId, effectivePayload));
+            }
+            std::optional<std::string> synthesizedArmor;
+            bool                       shouldBreak = false;
+            {
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                if (!alive->load(std::memory_order_acquire)) break;
+                bool const stale        = streamIsStale();
+                bool const hasEquipment = !stale && accepted && equipment && equipment->runtimeId;
+                // PlayerHotbar: a one-byte slot, Inventory container and an explicit selection request.
+                bool const hasHotbar = !stale && accepted && pkt.packetId == kPlayerHotbar && pkt.payload.size() == 3
+                                    && static_cast<uint8_t>(pkt.payload[0]) < 9 && pkt.payload[1] == 0
+                                    && pkt.payload[2] == 1;
+                bool const isArmorSource = !stale && accepted
+                                        && (pkt.packetId == protocol::PacketIds::MobArmorEquipment
+                                            || pkt.packetId == kInventorySlotId
+                                            || pkt.packetId == kInventoryContentId);
+                if (pkt.rosterTicket || hasEquipment || hasHotbar || isArmorSource) {
+                    std::lock_guard rosterLock(mRosterMutex);
+                    bool const      sameWorld = worldGeneration == mNativeWorldGeneration;
+                    if (pkt.rosterTicket) {
+                        // Cancellation can race the native call. Its side effects still belong to this world.
+                        if (accepted && sameWorld) {
+                            observeRosterPacket(
+                                mAcceptedRoster,
+                                mAcceptedPlayerUuidChoices,
+                                pkt.packetId,
+                                pkt.payload,
+                                pkt.isLocalPlayer
+                            );
+                        }
+                        if (!stale) finishRosterTicket(pkt.rosterTicket, accepted);
+                    }
+                    if (sameWorld) {
+                        if (hasEquipment) mEntityHotbarSlots.insert_or_assign(equipment->runtimeId, equipment->slot);
+                        if (hasHotbar) mRecordedHotbarSlot = pkt.payload[0];
+                        if (isArmorSource) {
+                            synthesizedArmor = updateRecordedArmorFromPacket(
+                                mRecordedArmorMode,
+                                mRecordedArmorSlots,
+                                mHasRecordedArmor,
+                                pkt.packetId,
+                                pkt.payload,
+                                protocolVersion
+                            );
+                        }
+                    }
+                }
+                if (stale) break;
+                if (accepted && pkt.isConfiguration) mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
+                if (accepted && !pkt.subChunkCoords.empty() && mAnsweredSubChunks.empty()) mAnsweredGuard = guard;
+                finishSubChunkResponse(pkt, accepted);
+                if (!synthesizedArmor) {
+                    if (pkt.outcome) {
+                        pkt.outcome->store(
+                            accepted ? PacketTicketState::Completed : PacketTicketState::Rejected,
+                            std::memory_order_release
                         );
                     }
-                    if (!stale) finishRosterTicket(pkt.rosterTicket, accepted);
+                    if (accepted) {
+                        mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
-                if (sameWorld) {
-                    if (hasEquipment) mEntityHotbarSlots.insert_or_assign(equipment->runtimeId, equipment->slot);
-                    if (hasHotbar) mRecordedHotbarSlot = pkt.payload[0];
+            }
+            if (synthesizedArmor) {
+                if (!streamIsStale()) {
+                    (void)host.worldPackets().applyPacket(
+                        guard, protocol::PacketIds::MobArmorEquipment, *synthesizedArmor
+                    );
+                }
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                if (!alive->load(std::memory_order_acquire)) break;
+                if (streamIsStale()) {
+                    shouldBreak = true;
+                } else {
+                    if (pkt.outcome) {
+                        pkt.outcome->store(PacketTicketState::Completed, std::memory_order_release);
+                    }
+                    mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            if (stale) break;
-            if (accepted && pkt.isConfiguration) mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
-            if (accepted && !pkt.subChunkCoords.empty() && mAnsweredSubChunks.empty()) mAnsweredGuard = guard;
-            finishSubChunkResponse(pkt, accepted);
-            if (pkt.outcome) {
-                pkt.outcome->store(
-                    accepted ? PacketTicketState::Completed : PacketTicketState::Rejected,
-                    std::memory_order_release
-                );
-            }
-            if (accepted) {
-                mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
-            }
+            if (shouldBreak) break;
         }
     };
     inFlight->fetch_add(1, std::memory_order_acq_rel);
@@ -1019,6 +1187,7 @@ std::size_t PacketStreamer::pendingNormalCount() const noexcept { return mPendin
 std::size_t PacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
 PacketStreamer::DrainState PacketStreamer::drainState() const noexcept {
+    std::lock_guard lock(streamerLifetimeMutex);
     return {
         .phase1Pending                 = mInExternalSnapshot || (mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone),
         .queuedSubChunkRequestsPending = !mSubChunkIndex.empty() && !mQueuedSubChunkRequests.empty(),
@@ -1165,7 +1334,8 @@ void PacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCount) no
     mAnsweredSubChunks.clear();
     mAnsweredGuard = {};
     mPendingSubChunks.clear();
-    bindNativeTerrain(nullptr, {});
+    mNativeTerrain      = nullptr;
+    mNativeTerrainGuard = {};
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
     mDeferredSnapshotSubChunkCount = 0;
@@ -1300,9 +1470,9 @@ void PacketStreamer::enqueueFilteredPackets(
                             return false;
                         });
                     }
-                }
-                for (auto& entry : parsedEntries) {
-                    mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
+                    for (auto& entry : parsedEntries) {
+                        mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
+                    }
                 }
                 if (deferSubChunks) {
                     // The cache consumes the original; later request responses are independent packets.
