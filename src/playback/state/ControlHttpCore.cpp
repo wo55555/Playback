@@ -614,6 +614,7 @@ json buildCameraJson(st::ControlSnapshot const& snap) {
     json out = {
         {"mode", sanitizeUntrustedText(snap.cameraMode, 32)},
         {"active_camera_id", sanitizeUntrustedText(snap.editor.activeCameraId, 128)},
+        {"selected_camera_id", sanitizeUntrustedText(snap.editor.selectedCameraId, 128)},
         {"following_recorded_player", snap.editor.followingRecordedPlayer},
         {"follow_third_person", snap.editor.followThirdPerson},
         {"preview_free_view", snap.editor.previewFreeView},
@@ -927,6 +928,7 @@ json buildEditorJson(st::ControlSnapshot const& snap) {
         {"subject_choice", sanitizeUntrustedText(ed.replaySubjectChoice, 128)},
         {"subject_label", sanitizeUntrustedText(ed.replaySubjectLabel, 128)},
         {"active_camera_id", sanitizeUntrustedText(ed.activeCameraId, 128)},
+        {"selected_camera_id", sanitizeUntrustedText(ed.selectedCameraId, 128)},
         {"world_name", sanitizeUntrustedText(ed.activeReplayWorldName, 128)},
         {"recorded_game_version", sanitizeUntrustedText(ed.recordedGameVersion, 64)},
         {"can_undo", ed.canUndo},
@@ -985,6 +987,7 @@ json buildSnapshotSummaryJson(st::ControlSnapshot const& snap, bool debugEnabled
          {
              {"mode", sanitizeUntrustedText(snap.cameraMode, 32)},
              {"active_camera_id", sanitizeUntrustedText(ed.activeCameraId, 128)},
+             {"selected_camera_id", sanitizeUntrustedText(ed.selectedCameraId, 128)},
              {"following_recorded_player", ed.followingRecordedPlayer},
              {"follow_third_person", ed.followThirdPerson},
              {"preview_free_view", ed.previewFreeView},

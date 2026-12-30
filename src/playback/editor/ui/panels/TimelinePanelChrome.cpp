@@ -281,7 +281,7 @@ bool toolbarChip(char const* id, char const* label, float width, char const* too
 }
 
 struct TransportCamera {
-    state::editing::model::CameraEntity const* camera{};
+    state::editing::model::CameraEntity const* checkedCamera{};
     std::string                                label;
 };
 
@@ -307,13 +307,14 @@ TransportCamera transportCamera(EditorFrameContext const& ctx) {
             auto const it = std::ranges::find(cameras, id, &state::editing::model::CameraEntity::id);
             return it == cameras.end() ? nullptr : &*it;
         };
-        auto const* camera = findCamera(state.activeCameraId);
-        if (!camera) {
-            if (auto const* selected = ctx.selection.getAs<state::editing::model::SelectedCamera>()) {
-                camera = findCamera(selected->cameraId);
-            }
+        // The timeline shot owns the view, but the menu remembers the explicit preview selection.
+        auto const* active   = findCamera(state.activeCameraId);
+        auto const* selected = findCamera(state.selectedCameraId);
+        if (!active && !selected && ctx.ui.autoPreviewEnabled) {
+            selected = state::editing::ClipOps::selectedCamera(*state.project, ctx.selection);
         }
-        if (camera) return {camera, camera->name};
+        if (active) return {selected ? selected : active, active->name};
+        if (selected) return {selected, selected->name};
     }
     return {nullptr, "playback.refactorEditor.viewport.freeCamera"_tr()};
 }
@@ -370,7 +371,7 @@ void drawCameraSelector(
         if (ImGui::MenuItem(
                 "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
                 nullptr,
-                !camera.camera && !following
+                !camera.checkedCamera && !following
             )) {
             ctx.selection.clear();
             ctx.submitAction({EditorActionType::ClearPreviewCamera});
@@ -379,7 +380,7 @@ void drawCameraSelector(
         if (project) {
             for (auto const& entry : project->cameras) {
                 std::string const label = entry.name + "##transport-cam-" + entry.id;
-                if (ImGui::MenuItem(label.c_str(), nullptr, camera.camera == &entry)) {
+                if (ImGui::MenuItem(label.c_str(), nullptr, camera.checkedCamera == &entry)) {
                     ctx.selection.select(state::editing::model::SelectedCamera{entry.id});
                     ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                     EditorAction action{EditorActionType::SetPreviewCamera};

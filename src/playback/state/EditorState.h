@@ -108,6 +108,7 @@ struct EditorState {
     std::string replaySubjectLabel;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
+    std::string                                                  selectedCameraId; // Preview selection, empty if none.
     bool                                                         previewFreeView{}; // the free camera covers the clips
     bool                                                         timelinePreviewActive{};
     std::vector<ReplayPlayerView>                                replayPlayers;

@@ -365,6 +365,7 @@ void EditorController::publishState(bool hudVisible) {
     state.cameraTimeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
     state.activeCameraId =
         keyframe::resolveActiveCameraId(state.followingRecordedPlayer, state.cameraTimeline.get(), state.currentTick);
+    state.selectedCameraId = mPreviewCameraId.value_or(std::string{});
     if (state.cameraTimeline) {
         auto const shot = state.cameraTimeline->shotAt(state.currentTick);
         if (!state.followingRecordedPlayer || (state.paused && shot && shot.isEvaluatorDriven())) {

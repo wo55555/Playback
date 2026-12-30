@@ -741,17 +741,20 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
     float const groupGap = std::round((compact ? 6.0f : 10.0f) * scale);
     ImGui::SetCursorPos({pad, controlY});
 
-    auto const* selectedCamera   = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
     bool const  following        = state.followingRecordedPlayer;
     bool        openPlayerPicker = false;
     ImVec2      playerAnchorMin{};
     ImVec2      playerAnchorMax{};
-    // Follow mode owns the viewport when active; otherwise the track at the playhead (or selected/free camera) does.
-    state::editing::model::CameraEntity const* activeCamera = nullptr;
-    if (!following && !state.previewFreeView && project && !state.activeCameraId.empty()) {
-        auto const camera =
-            std::ranges::find(project->cameras, state.activeCameraId, &state::editing::model::CameraEntity::id);
-        if (camera != project->cameras.end()) activeCamera = &*camera;
+    bool const useCamera = project && !following && !state.previewFreeView;
+    auto findCamera = [&](auto const& id) -> state::editing::model::CameraEntity const* {
+        if (!useCamera || id.empty()) return nullptr;
+        auto const it = std::ranges::find(project->cameras, id, &state::editing::model::CameraEntity::id);
+        return it == project->cameras.end() ? nullptr : &*it;
+    };
+    auto const* activeCamera   = findCamera(state.activeCameraId);
+    auto const* selectedCamera = findCamera(state.selectedCameraId);
+    if (useCamera && !activeCamera && !selectedCamera && ctx.ui.autoPreviewEnabled) {
+        selectedCamera = state::editing::ClipOps::selectedCamera(*project, ctx.selection);
     }
     auto const modeIcon = [](state::editing::model::CameraKeyframeMode mode) -> char const* {
         using Mode = state::editing::model::CameraKeyframeMode;
@@ -767,8 +770,8 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
     };
     std::string cameraLabel = "playback.refactorEditor.viewport.freeCamera"_tr();
     char const* cameraIcon  = ICON_CAMERA;
-    // The camera the chip names; the dropdown checks the same one.
-    state::editing::model::CameraEntity const* chipCamera = activeCamera;
+    // The timeline shot owns the view, but the menu remembers the explicit preview selection.
+    auto const* checkedCamera = selectedCamera ? selectedCamera : activeCamera;
     if (activeCamera) {
         cameraLabel           = activeCamera->name;
         auto const activeMode = state.cameraTimeline ? state.cameraTimeline->shotAt(state.currentTick).mode
@@ -784,8 +787,7 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
         cameraLabel = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
                                               : "playback.refactorEditor.viewport.followSubject"_tr(subject);
         cameraIcon  = state.followThirdPerson ? ICON_USER : ICON_EYE;
-    } else if (selectedCamera && !state.previewFreeView) {
-        chipCamera  = selectedCamera;
+    } else if (selectedCamera) {
         cameraLabel = selectedCamera->name;
         if (!selectedCamera->keysByTick.empty()) {
             auto const upper = selectedCamera->keysByTick.upper_bound(state.currentTick);
@@ -897,7 +899,7 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
             if (ImGui::MenuItem(
                     "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
                     nullptr,
-                    !chipCamera && !following
+                    !checkedCamera && !following
                 )) {
                 ctx.selection.clear();
                 ctx.submitAction({EditorActionType::ClearPreviewCamera});
@@ -905,7 +907,7 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
             if (project && !project->cameras.empty()) ImGui::Separator();
             if (project) {
                 for (auto const& camera : project->cameras) {
-                    bool const        current = !following && chipCamera && chipCamera->id == camera.id;
+                    bool const        current = checkedCamera == &camera;
                     std::string const label   = camera.name + "##cam-" + camera.id;
                     if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
                         ctx.selection.select(state::editing::model::SelectedCamera{camera.id});

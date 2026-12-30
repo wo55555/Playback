@@ -138,6 +138,7 @@ enum PreviewBit : std::uint8_t {
         || prev.previewFreeView != next.previewFreeView || prev.timelinePreviewActive != next.timelinePreviewActive
         || prev.replaySubjectChoice != next.replaySubjectChoice || prev.replaySubjectLabel != next.replaySubjectLabel
         || prev.recordedGameVersion != next.recordedGameVersion || prev.activeCameraId != next.activeCameraId
+        || prev.selectedCameraId != next.selectedCameraId
         || prev.activeReplayWorldName != next.activeReplayWorldName || prev.playbackSpeed != next.playbackSpeed
         || prev.totalTicks != next.totalTicks || prev.canUndo != next.canUndo || prev.canRedo != next.canRedo
         || prev.undoCount != next.undoCount || prev.redoCount != next.redoCount || prev.undoLabel != next.undoLabel
