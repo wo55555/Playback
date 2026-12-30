@@ -367,9 +367,10 @@ void Replayer::onSessionChanged(game::SessionState const& session) {
     std::lock_guard lock(mRequestMutex);
     if (mRequestGuard != session.guard || mConnectionId != session.connectionId || !session.inWorld) {
         mRequests.clear();
-        mRequestBytes = 0;
-        mRequestGuard = session.guard;
-        mConnectionId = session.connectionId;
+        mAdmittedRequests = 0;
+        mRequestBytes     = 0;
+        mRequestGuard     = session.guard;
+        mConnectionId     = session.connectionId;
     }
 }
 
@@ -387,17 +388,25 @@ void Replayer::onPacket(game::PacketView const& packet) {
         mRequestOverflow = true;
         return;
     }
+    if (packet.replayRequestAccepted && packet.guard.sessionId
+        && mDriver.streamer().tryQueueIndexedSubChunkRequest(packet.payload, packet.guard.dimensionId)) {
+        ++mAdmittedRequests;
+        *packet.replayRequestAccepted = true;
+        return;
+    }
     mRequests.emplace_back(packet.payload);
     mRequestBytes += sizeof(std::string) + packet.payload.size();
 }
 
 bool Replayer::drainRequests(game::WorldGuard guard) {
     std::vector<std::string> requests;
+    std::size_t              admitted;
     bool                     overflow;
     {
         std::lock_guard lock(mRequestMutex);
         if (guard != mRequestGuard) return true;
         requests.swap(mRequests);
+        admitted      = std::exchange(mAdmittedRequests, 0);
         mRequestBytes = 0;
         overflow      = std::exchange(mRequestOverflow, false);
     }
@@ -405,8 +414,8 @@ bool Replayer::drainRequests(game::WorldGuard guard) {
         failReplaySession("Replay subchunk request queue exceeded 64 MiB");
         return false;
     }
-    if (!requests.empty()) {
-        mRequestCount += requests.size();
+    if (admitted || !requests.empty()) {
+        mRequestCount += admitted + requests.size();
         mDriver.streamer().tickSubChunkWaves(0.f, mRequestCount, requests);
     }
     return true;
@@ -846,6 +855,7 @@ void Replayer::stopOwned() {
     {
         std::lock_guard lock(mRequestMutex);
         mRequests.clear();
+        mAdmittedRequests             = 0;
         mRequestBytes = mRequestCount = 0;
         mRequestOverflow              = false;
     }

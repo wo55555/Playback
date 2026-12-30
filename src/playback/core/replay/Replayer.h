@@ -366,11 +366,12 @@ private:
     bool                              mShuttingDown{};
     bool                              mShutdownComplete{};
 
-    // Network callbacks only append owned bytes. The game thread consumes a detached batch.
+    // Only game-thread sends can confirm indexed admission. Network callbacks append owned bytes for the next tick.
     std::mutex               mRequestMutex;
     game::WorldGuard         mRequestGuard{};
     std::uint64_t            mConnectionId{}, mRequestCount{};
     std::vector<std::string> mRequests;
+    std::size_t              mAdmittedRequests{};
     std::size_t              mRequestBytes{};
     bool                     mRequestOverflow{};
 

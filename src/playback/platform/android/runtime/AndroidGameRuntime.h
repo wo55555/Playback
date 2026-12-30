@@ -853,7 +853,7 @@ private:
     ) const;
     void processPendingBlockPick();
     void clearBlockPickState();
-    void publishPacket(uint16_t id, game::PacketDirection direction, std::string_view payload, void const* packet);
+    bool publishPacket(uint16_t id, game::PacketDirection direction, std::string_view payload, void const* packet);
     struct PendingDimensionTeleport {
         DimensionTeleportRequest request;
         DimensionCompletion      completion;

@@ -96,6 +96,14 @@ struct EquipmentObservation {
 };
 thread_local EquipmentObservation* EquipmentObservation::current = nullptr;
 
+constexpr std::size_t kMaxQueuedSubChunkRequests = 512u;
+
+bool validRequestOffset(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
+    return std::in_range<int32_t>(int64_t{req.centerX} + off.dx)
+        && std::in_range<int32_t>(int64_t{req.centerY} + off.dy)
+        && std::in_range<int32_t>(int64_t{req.centerZ} + off.dz);
+}
+
 // Offsets are checked for overflow once, when the request enters the queue.
 protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
@@ -554,10 +562,13 @@ void PacketStreamer::endExternalSnapshot() {
         mInitialSnapshotQueued = true;
     }
     mFirstExternalSnapshotDone = true;
-    mInExternalSnapshot        = false;
     mExternalSnapshotBuffer.clear();
     // Requests received while buffering the snapshot can only be resolved against the completed index.
     std::erase_if(mQueuedSubChunkRequests, [this](auto const& req) { return discardUnserviceableRequest(req); });
+    {
+        std::lock_guard lock(streamerLifetimeMutex);
+        mInExternalSnapshot = false;
+    }
     mHost.system().log(
         game::LogLevel::Info,
         std::format(
@@ -612,7 +623,8 @@ bool PacketStreamer::discardUnserviceableRequest(protocol::DecodedSubChunkReques
 }
 
 void PacketStreamer::bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept {
-    mNativeTerrain = queue;
+    std::lock_guard lock(streamerLifetimeMutex);
+    mNativeTerrain      = queue;
     mNativeTerrainGuard = guard;
 }
 
@@ -653,8 +665,27 @@ void PacketStreamer::refreshMissingSections(protocol::DecodedSubChunkRequest con
     }
 }
 
+bool PacketStreamer::tryQueueIndexedSubChunkRequest(std::string_view payload, int32_t dimension) {
+    auto decoded = protocol::decodeSubChunkRequestPacket(payload);
+    if (!decoded || decoded->dimension != dimension || decoded->offsets.empty()) return false;
+
+    // A send may re-enter the driver. Only admit from the completed index, without native calls or
+    // the archive owner lock. Partial matches must still reach the server for the missing offsets.
+    std::lock_guard lock(streamerLifetimeMutex);
+    if (!mStreamActive->load(std::memory_order_acquire) || mInExternalSnapshot || mNativeTerrain
+        || mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests) return false;
+    for (auto const& off : decoded->offsets) {
+        if (!validRequestOffset(*decoded, off)) return false;
+        auto const coord = requestCoord(*decoded, off);
+        if (!mSubChunkIndex.contains(coord) || mAnsweredSubChunks.contains(coord) || mPendingSubChunks.contains(coord))
+            return false;
+    }
+    mQueuedSubChunkRequests.push_back(std::move(*decoded));
+    return true;
+}
+
 void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
-    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= 512u
+    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests
         || (!mNativeTerrain && !mInExternalSnapshot && mSubChunkIndex.empty())) {
         ++mDiscardedSubChunkRequests;
         return;
@@ -671,15 +702,16 @@ void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
         }
         return;
     }
-    std::erase_if(decoded->offsets, [&](auto const& off) {
-        return !std::in_range<int32_t>(int64_t{decoded->centerX} + off.dx)
-            || !std::in_range<int32_t>(int64_t{decoded->centerY} + off.dy)
-            || !std::in_range<int32_t>(int64_t{decoded->centerZ} + off.dz);
-    });
+    std::erase_if(decoded->offsets, [&](auto const& off) { return !validRequestOffset(*decoded, off); });
     if (!mInExternalSnapshot) {
         auto const generation = currentStreamGeneration();
         refreshMissingSections(*decoded);
         if (generation != currentStreamGeneration() || mNativeTerrain || discardUnserviceableRequest(*decoded)) return;
+        // A presence probe can re-enter the send hook and fill the remaining slots.
+        if (mQueuedSubChunkRequests.size() >= kMaxQueuedSubChunkRequests) {
+            ++mDiscardedSubChunkRequests;
+            return;
+        }
     }
     mQueuedSubChunkRequests.push_back(std::move(*decoded));
 }
@@ -1155,6 +1187,7 @@ std::size_t PacketStreamer::pendingNormalCount() const noexcept { return mPendin
 std::size_t PacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
 PacketStreamer::DrainState PacketStreamer::drainState() const noexcept {
+    std::lock_guard lock(streamerLifetimeMutex);
     return {
         .phase1Pending                 = mInExternalSnapshot || (mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone),
         .queuedSubChunkRequestsPending = !mSubChunkIndex.empty() && !mQueuedSubChunkRequests.empty(),
@@ -1301,7 +1334,8 @@ void PacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCount) no
     mAnsweredSubChunks.clear();
     mAnsweredGuard = {};
     mPendingSubChunks.clear();
-    bindNativeTerrain(nullptr, {});
+    mNativeTerrain      = nullptr;
+    mNativeTerrainGuard = {};
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
     mDeferredSnapshotSubChunkCount = 0;
@@ -1436,9 +1470,9 @@ void PacketStreamer::enqueueFilteredPackets(
                             return false;
                         });
                     }
-                }
-                for (auto& entry : parsedEntries) {
-                    mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
+                    for (auto& entry : parsedEntries) {
+                        mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
+                    }
                 }
                 if (deferSubChunks) {
                     // The cache consumes the original; later request responses are independent packets.

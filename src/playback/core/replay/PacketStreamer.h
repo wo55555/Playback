@@ -142,6 +142,8 @@ public:
     // Reports queue admission. Delivery is accounted per packet at dispatch time.
     bool supplyTerrainChunks(format::PersistentChunkColumn const& column);
     void bindNativeTerrain(ChunkInjectionQueue* queue, game::WorldGuard guard) noexcept;
+    // Game-thread send hook only. Never probe native terrain here; unresolved requests need the normal tick.
+    [[nodiscard]] bool tryQueueIndexedSubChunkRequest(std::string_view payload, int32_t dimension);
     // Poll requests and pump directly only from the game thread. drain advances one bounded batch.
     void tickSubChunkWaves(float dtSeconds);
     void pumpOnGameThread(

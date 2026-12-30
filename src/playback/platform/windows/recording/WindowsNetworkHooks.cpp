@@ -325,19 +325,21 @@ void normalizeBlockPayload(MinecraftPacketIds id, std::string& bytes) try {
 }
 
 template <class P>
-void observe(P const& packet, std::string& bytes, game::PacketDirection direction) try {
+bool observe(P const& packet, std::string& bytes, game::PacketDirection direction) try {
     auto& c = game::activeContext();
-    if (&packet == game::Context::syntheticPacket) return;
+    if (&packet == game::Context::syntheticPacket) return false;
     auto const mode = mc::captureMode();
-    if (mode == game::PacketCaptureMode::Off) return;
+    if (mode == game::PacketCaptureMode::Off) return false;
+    bool accepted = false;
     game::PacketView event{};
     event.direction = direction;
     auto const id = packet.getId();
     event.packetId = static_cast<uint32_t>(id);
     if (direction == game::PacketDirection::Outbound) {
         if (mode != game::PacketCaptureMode::ReplayRequests
-            || event.packetId != core::protocol::PacketIds::SubChunkRequestPacket) return;
-    } else if (mode == game::PacketCaptureMode::ReplayRequests) return;
+            || event.packetId != core::protocol::PacketIds::SubChunkRequestPacket) return false;
+        if (c.onOwner()) event.replayRequestAccepted = &accepted;
+    } else if (mode == game::PacketCaptureMode::ReplayRequests) return false;
     if constexpr (requires { packet.getSerializationMode(); })
         event.serializationMode = static_cast<uint32_t>(packet.getSerializationMode());
     if constexpr (requires { static_cast<uint8_t>(packet.mSenderSubId); })
@@ -356,8 +358,10 @@ void observe(P const& packet, std::string& bytes, game::PacketDirection directio
     }
     event.payload = bytes;
     game::native::dispatchPacket(c, event, &packet);
+    return accepted;
 } catch (std::exception const& e) {
     log::warn(game::activeContext(), "Packet observation failed: {}", e.what());
+    return false;
 }
 
 void dispatchPacket(
@@ -378,7 +382,7 @@ void dispatchPacket(
     gReadPacket.packet = nullptr;
     if (!packet) return original(dispatcher, source, callback, packet);
     if (isIntegratedServer(callback)) {
-        observe(*packet, payload, game::PacketDirection::Outbound);
+        bool const accepted = observe(*packet, payload, game::PacketDirection::Outbound);
         constexpr auto requestId = core::protocol::PacketIds::SubChunkRequestPacket;
         if (packet.get() != game::Context::syntheticPacket && static_cast<uint32_t>(packet->getId()) == requestId) {
             // The integrated server can dispatch on a different thread. Only the client owner can verify the launch.
@@ -393,7 +397,7 @@ void dispatchPacket(
             }
             context.matchesReplayWorld = context.replayActive && context.worldJoined && c.onOwner()
                                       && mc::matchesReplayWorld(c, context.worldJoined);
-            // dispatchPacket publishes a void event; the replay queue may reject this request later.
+            if (accepted) context.delivery = core::protocol::ReplayRequestDelivery::ServedByReplay;
             if (core::protocol::shouldDropClientToServerPacketDuringReplay(requestId, context)) return;
         }
         original(dispatcher, source, callback, packet);

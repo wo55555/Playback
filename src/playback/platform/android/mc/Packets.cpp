@@ -605,7 +605,7 @@ void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
     mPacketRecordCallback = std::move(cb);
 }
 
-void AndroidGameRuntime::publishPacket(
+bool AndroidGameRuntime::publishPacket(
     uint16_t              id,
     game::PacketDirection direction,
     std::string_view      payload,
@@ -616,7 +616,7 @@ void AndroidGameRuntime::publishPacket(
         std::lock_guard lock(mPacketRecordCallbackMutex);
         cb = mPacketRecordCallback;
     }
-    if (!cb || !mRecordingPacketsActive.load(std::memory_order_acquire)) return;
+    if (!cb || !mRecordingPacketsActive.load(std::memory_order_acquire)) return false;
     std::string normalized;
     if (direction == game::PacketDirection::Inbound
         && (id == core::protocol::PacketIds::UpdateBlock || id == core::protocol::PacketIds::UpdateBlockSynced
@@ -627,15 +627,18 @@ void AndroidGameRuntime::publishPacket(
             payload = normalized;
         }
     }
-    auto const guard = game::currentGuard(game::activeContext());
+    auto const guard    = game::currentGuard(game::activeContext());
+    bool       accepted = false;
     cb({
-        .guard             = guard,
-        .connectionId      = ensureConnectionId(),
-        .packetId          = id,
-        .direction         = direction,
-        .payload           = payload,
-        .serializationMode = getPacketSerializationMode(packet, mDetourAnchors),
+        .guard                 = guard,
+        .connectionId          = ensureConnectionId(),
+        .packetId              = id,
+        .direction             = direction,
+        .payload               = payload,
+        .serializationMode     = getPacketSerializationMode(packet, mDetourAnchors),
+        .replayRequestAccepted = direction == game::PacketDirection::Outbound && isOnGameThread() ? &accepted : nullptr,
     });
+    return accepted;
 }
 
 void AndroidGameRuntime::setRecordingPacketsActive(bool active) {
@@ -1179,6 +1182,7 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
             if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
                 if (packetId == core::protocol::PacketIds::SubChunkRequestPacket) {
+                    core::protocol::ReplayOutboundContext context;
                     uint64_t const n         = mSubChunkRequestCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
                     bool           oversized = false;
                     std::string    payload   = serializePacket(
@@ -1210,7 +1214,9 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                                 hexPreview
                             );
                         }
-                        publishPacket(packetId, game::PacketDirection::Outbound, payload, packet);
+                        if (publishPacket(packetId, game::PacketDirection::Outbound, payload, packet)) {
+                            context.delivery = core::protocol::ReplayRequestDelivery::ServedByReplay;
+                        }
                     }
                     if (n <= 5u || (n % 25u) == 0u) {
                         log::info(
@@ -1220,7 +1226,6 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                         );
                     }
                     auto& ctx = game::activeContext();
-                    core::protocol::ReplayOutboundContext context;
                     context.replayActive           = isolating;
                     context.worldJoined            = mReplayWorldJoined.load(std::memory_order_acquire);
                     context.matchesReplayWorld     = replayWorld;
@@ -1229,9 +1234,6 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                         std::lock_guard lock(ctx.mutex);
                         context.dimensionTransitionPending = ctx.simulation.dimensionTransitionPending;
                     }
-                    // Android drops native terrain replies during stable replay, so replay owns these requests.
-                    // The shared policy still forwards them during join and dimension changes.
-                    context.delivery = core::protocol::ReplayRequestDelivery::ServedByReplay;
                     if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId, context)) return;
                 }
                 if (packetId == core::protocol::PacketIds::CommandRequest) {
