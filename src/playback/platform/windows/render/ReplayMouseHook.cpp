@@ -9,6 +9,7 @@
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/editor/input/MouseButtonRouter.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/caps/SessionCap.h"
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace playback::exporting {
@@ -51,6 +53,7 @@ namespace {
 
 using core::ui::MouseOwner;
 using core::ui::mouseOwnerName;
+using input::MouseButtonRoute;
 
 enum class QueuedEventType : uint8_t { Button, Wheel };
 
@@ -90,6 +93,10 @@ std::mutex               gQueuedEventsMutex;
 std::vector<QueuedEvent> gQueuedEvents;
 ll::event::ListenerPtr   gMouseInputListener;
 ll::event::ListenerPtr   gKeyInputListener;
+
+// Press ownership and the ImGui queue change together under gQueuedEventsMutex.
+input::MouseButtonRouter<ImGuiMouseButton_COUNT> gMouseButtons;
+bool                                            gReleaseUiButtons{};
 
 std::atomic<uint32_t>   gActiveCallbacks{};
 std::mutex              gActiveCallbacksMutex;
@@ -407,6 +414,15 @@ bool isCursorInClient(HWND window) {
         && PtInRect(&client, point);
 }
 
+void resetMouseButtons() {
+    std::scoped_lock lock(gQueuedEventsMutex);
+    gMouseButtons.reset();
+    gQueuedEvents.clear();
+    gReleaseUiButtons = true;
+    gLeftMouseDown.store(false, std::memory_order_release);
+    gCaptureRequested.store(false, std::memory_order_release);
+}
+
 std::optional<LRESULT> handleCursorMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_CLOSE && runtime::deferWindowClose(window)) return 0;
     if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && applyUiCursor(window)) return TRUE;
@@ -417,6 +433,11 @@ std::optional<LRESULT> handleCursorMessage(HWND window, UINT message, WPARAM wPa
     }
 
     switch (message) {
+    case WM_KILLFOCUS:
+    case WM_ACTIVATE:
+    case WM_ACTIVATEAPP:
+        if (message == WM_KILLFOCUS || LOWORD(wParam) == WA_INACTIVE) resetMouseButtons();
+        break;
     case WM_POINTERDOWN:
     case WM_POINTERUPDATE:
     case WM_POINTERUP:
@@ -499,6 +520,7 @@ LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM 
     std::optional<ActiveCallback> callback{std::in_place};
     WNDPROC const                 original = gCursorOriginalProc.load(std::memory_order_acquire);
     if (message == WM_DESTROY || message == WM_NCDESTROY) {
+        resetMouseButtons();
         (void)removeCursorProc(window);
     } else if (gInstalled.load(std::memory_order_acquire)) {
         if (auto const result = handleCursorMessage(window, message, wParam, lParam)) return *result;
@@ -610,10 +632,7 @@ int getImGuiMouseButton(char action) {
     }
 }
 
-void queueEvent(QueuedEvent event) {
-    if (!replayUiOwnsMouse()) return;
-
-    std::scoped_lock lock(gQueuedEventsMutex);
+void queueEventLocked(QueuedEvent event) {
     if (gQueuedEvents.size() >= MaxQueuedEvents) gQueuedEvents.erase(gQueuedEvents.begin());
     gQueuedEvents.emplace_back(event);
 }
@@ -635,67 +654,66 @@ bool queryUiCursorPosition(float& x, float& y) {
 void handleMouseInput(ll::event::MouseInputEvent& event) {
     ActiveCallback callback;
     bool const     exportActive = exporting::isExportActivityActive();
-    if (!replayUiOwnsMouse() && !exportActive) return;
-    if (gNativeMenuOpen.load(std::memory_order_acquire) && !exportActive) return;
+    bool const     uiActive     = replayUiOwnsMouse();
+    bool const     intercept    = exportActive || (uiActive && !gNativeMenuOpen.load(std::memory_order_acquire));
+    char const     action       = event.actionButtonId();
+    int const      button       = getImGuiMouseButton(action);
+    if (!intercept && button < 0) return;
 
-    char const action         = event.actionButtonId();
     bool const blockGameInput = exportActive || gBlockGameMouseInput.load(std::memory_order_acquire);
-    bool const popup          = gPopupOpen.load(std::memory_order_acquire);
-    auto const owner          = gMouseOwner.load(std::memory_order_acquire);
+    bool const captured       = intercept && gMouseOwner.load(std::memory_order_acquire) == MouseOwner::GameCaptured;
     bool const touchMode =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
+        intercept
+        && core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
+    if (captured && (touchMode || blockGameInput)) gReleaseRequested.store(true, std::memory_order_release);
 
-    if (owner == MouseOwner::GameCaptured) {
-        int const button = getImGuiMouseButton(action);
-        if (button == ImGuiMouseButton_Left) {
-            bool const down = event.buttonData() != MouseAction::DataUp;
-            gLeftMouseDown.store(down, std::memory_order_release);
-            if (!down) gReleaseRequested.store(true, std::memory_order_release);
-        }
-        if (touchMode) {
-            gReleaseRequested.store(true, std::memory_order_release);
-        }
-        if (blockGameInput) {
-            gReleaseRequested.store(true, std::memory_order_release);
-            event.cancel();
-        }
-        return;
-    }
-
-    if (action == MouseAction::ActionMove) {
-        event.cancel();
-        return;
-    }
-
-    float      x{};
-    float      y{};
-    bool const hasUiPosition = !exportActive && queryUiCursorPosition(x, y);
-    bool const inGame        = hasUiPosition && !blockGameInput && isGameViewportPoint(x, y);
-
-    int const button = getImGuiMouseButton(action);
+    // Observe native presses too: opening or closing the browser can happen between feeds.
     if (button >= 0) {
         bool const down = event.buttonData() != MouseAction::DataUp;
-        if (button == ImGuiMouseButton_Left) {
+        bool const left = button == ImGuiMouseButton_Left;
+        float      x{}, y{};
+        bool const requestCapture = intercept && !captured && left && down && !blockGameInput && !touchMode
+                                 && !gPopupOpen.load(std::memory_order_acquire)
+                                 && !gThirdPersonOrbitMode.load(std::memory_order_acquire)
+                                 && queryUiCursorPosition(x, y) && isGameViewportPoint(x, y);
+
+        std::scoped_lock lock(gQueuedEventsMutex);
+        if (!gInstalled.load(std::memory_order_acquire)) return;
+        if (intercept && left) {
             gLeftMouseDown.store(down, std::memory_order_release);
             if (!down || touchMode) gCaptureRequested.store(false, std::memory_order_release);
+            if (!down && captured) gReleaseRequested.store(true, std::memory_order_release);
         }
-
-        if (button == ImGuiMouseButton_Left && down && inGame && !popup && !touchMode
-            && !gThirdPersonOrbitMode.load(std::memory_order_acquire)) {
+        if (requestCapture) {
             gCaptureRequestX.store(x, std::memory_order_relaxed);
             gCaptureRequestY.store(y, std::memory_order_relaxed);
             gCaptureRequested.store(true, std::memory_order_release);
-        } else {
-            queueEvent({QueuedEventType::Button, 0.0f, 0.0f, button, down});
+        }
+
+        auto current = MouseButtonRoute::Game;
+        if (intercept && (!captured || blockGameInput)) {
+            current = captured || requestCapture || !uiActive ? MouseButtonRoute::Consume : MouseButtonRoute::Overlay;
+        }
+        auto const route = gMouseButtons.route(button, down, current);
+        if (route == MouseButtonRoute::Game) return;
+        if (route == MouseButtonRoute::Overlay && (!down || replayUiOwnsMouse())) {
+            queueEventLocked({QueuedEventType::Button, 0.0f, 0.0f, button, down});
         }
         event.cancel();
         return;
     }
 
+    if (captured) {
+        if (blockGameInput) event.cancel();
+        return;
+    }
     if (action == MouseAction::ActionWheel) {
         float wheel = static_cast<float>(event.buttonData());
         if (wheel == 0.0f) wheel = static_cast<float>(event.dy());
-        if (wheel != 0.0f) queueEvent({QueuedEventType::Wheel, 0.0f, wheel > 0.0f ? 1.0f : -1.0f});
+        std::scoped_lock lock(gQueuedEventsMutex);
+        if (wheel != 0.0f && replayUiOwnsMouse()) {
+            queueEventLocked({QueuedEventType::Wheel, 0.0f, wheel > 0.0f ? 1.0f : -1.0f});
+        }
     }
     event.cancel();
 }
@@ -737,9 +755,10 @@ void handleKeyInput(ll::event::KeyInputEvent& event) {
     if (!input::routeKeyEvent(event.keyCode(), event.isDown())) event.cancel();
 }
 
-void clearQueuedEvents() {
+void discardInactiveUiEvents() {
     std::scoped_lock lock(gQueuedEventsMutex);
-    gQueuedEvents.clear();
+    // Hidden frames must keep releases for ImGui's next frame, including a late Back release.
+    std::erase_if(gQueuedEvents, [](QueuedEvent const& e) { return e.type != QueuedEventType::Button || e.down; });
 }
 
 void resetOwnershipRequests() {
@@ -819,7 +838,7 @@ bool hookReplayMouse(bool enable) {
     setMouseOwner(MouseOwner::Inactive);
     resetOwnershipRequests();
     resetSyntheticPauseEscape();
-    clearQueuedEvents();
+    resetMouseButtons();
     resetTouchAndKeyboardState();
     if (gCallbackDepth != 0) {
         playback::log::error(game::activeContext(), "Cannot drain replay input callbacks from inside a callback (depth={})", gCallbackDepth);
@@ -858,7 +877,7 @@ void setReplayNativeMenuOpen(bool open) {
         gLeftMouseDown.store(false, std::memory_order_release);
         setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
         setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
-        clearQueuedEvents();
+        discardInactiveUiEvents();
     }
 }
 
@@ -874,7 +893,7 @@ void setReplayMouseInputActive(bool active) {
     input::setUiKeyboardCaptured(false);
     gFocusKnown.store(false, std::memory_order_release);
     setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
-    clearQueuedEvents();
+    discardInactiveUiEvents();
     resetTouchAndKeyboardState();
 }
 
@@ -916,6 +935,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     bool const focusKnown      = gFocusKnown.load(std::memory_order_acquire);
     bool const reportedFocused = gReportedFocused.load(std::memory_order_acquire);
     if (!focusKnown || focused != reportedFocused) {
+        if (focusKnown && !focused) resetMouseButtons();
         if (!focused) input::releaseKeysForFocusLoss();
         io.AddFocusEvent(focused);
         gReportedFocused.store(focused, std::memory_order_release);
@@ -981,14 +1001,19 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     }
 
     std::vector<QueuedEvent> events;
+    bool                     releaseUiButtons{};
     {
         std::scoped_lock lock(gQueuedEventsMutex);
         events.swap(gQueuedEvents);
+        releaseUiButtons = std::exchange(gReleaseUiButtons, false);
+    }
+    if (releaseUiButtons) {
+        for (int button = 0; button < ImGuiMouseButton_COUNT; ++button) io.AddMouseButtonEvent(button, false);
     }
     for (auto const& event : events) {
         switch (event.type) {
         case QueuedEventType::Button:
-            if (!gesture.suppressSinglePointer) {
+            if (!event.down || !gesture.suppressSinglePointer) {
                 io.AddMouseButtonEvent(event.button, event.down);
             }
             break;

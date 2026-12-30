@@ -1,5 +1,6 @@
 #include "playback/core/ui/KeyInputRouter.h"
 #include "playback/core/ui/PointerOwnership.h"
+#include "playback/editor/input/MouseButtonRouter.h"
 
 #include <array>
 #include <cstddef>
@@ -508,6 +509,25 @@ TEST(InputRoutingTest, ViewportRegionHonorsHalfOpenBoundsAndExclusion) {
 
     region.setViewport(10.0f, 50.0f, 110.0f, 50.0f);
     EXPECT_TRUE(region.viewport.empty());
+}
+
+TEST(InputRoutingTest, MouseReleasesFollowEachPressAcrossOverlayTransitions) {
+    using Route = editor::input::MouseButtonRoute;
+    editor::input::MouseButtonRouter<5> router;
+
+    EXPECT_EQ(router.route(0, true, Route::Game), Route::Game);
+    EXPECT_EQ(router.route(1, true, Route::Overlay), Route::Overlay);
+    EXPECT_EQ(router.route(0, false, Route::Overlay), Route::Game);
+    EXPECT_EQ(router.route(1, false, Route::Game), Route::Overlay);
+
+    // Unmatched releases use the current route, including after focus loss.
+    EXPECT_EQ(router.route(0, false, Route::Overlay), Route::Overlay);
+    EXPECT_EQ(router.route(1, false, Route::Game), Route::Game);
+    EXPECT_EQ(router.route(0, true, Route::Consume), Route::Consume);
+    EXPECT_EQ(router.route(0, false, Route::Game), Route::Consume);
+    EXPECT_EQ(router.route(4, true, Route::Overlay), Route::Overlay);
+    router.reset();
+    EXPECT_EQ(router.route(4, false, Route::Game), Route::Game);
 }
 
 TEST(InputRoutingTest, MouseOwnershipTransitionsAcrossCaptureReleaseExportAndTouch) {
