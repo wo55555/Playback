@@ -1,6 +1,6 @@
 format = 4
 id = "github.com/wo55555/Playback"
-version = "0.5.0"
+version = "0.5.1"
 
 [info]
 name = "Playback"

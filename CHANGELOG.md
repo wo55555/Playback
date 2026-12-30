@@ -7,13 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
 ### Added
 
 - Added free-camera roll and step rotation shortcuts: hold `Q`/`E` to roll continuously (`Alt` for fine speed), press `R` to reset roll, drag horizontally with the right mouse button in the viewport to roll (keeping short right-clicks for the entity menu), and press `Numpad 2`/`4`/`6`/`8` (`Alt` for `5°` steps) or `Alt+Arrows`/`Alt+WASD` to step yaw and pitch. Live roll persists across movement and is captured when adding keyframes, resetting on camera reset or when entering first-person follow.
+- Added an optional local control API (disabled by default) with loopback transports, Settings controls, and a companion MCP 2026-07-28 bridge in `tools/playback_mcp/` exposing timeline commands, snapshots, semantic revision tracking, player status flags, load/camera telemetry, and race-free wait predicates.
+- Added recorded custom block registration, geometry preloading, and visual synthesis on Android across supported game versions.
+- Added Lip `format 4` packaging (`lip.toml`) with the default `android-arm64` `mcmod` variant alongside the Windows targets.
 
 ### Changed
 
-- Export settings now enable Hide HUD by default; it can still be turned off under Advanced in the Export modal.
+- Export settings now enable **Hide HUD** by default; it can still be turned off under **Advanced** in the Export modal.
+- Improved compact editor and replay browser responsiveness: eliminated compact tab lag, polished menu labels, header sync, scrolling, and speed presets, clarified the auto preview switch, restored adaptive replay grid columns, removed redundant compact perspective and restore-UI pill overlays, and streamlined the replay browser toolbar and localized editor controls.
+- Unified camera, HUD, perspective, simulation, dimension, terrain, packet, and world-identity (`levelId` / `worldDefaultGameType`) policies across Windows and Android, and exposed pending terrain load progress during replay playback.
+- Gated replay world cleanup on `LevelListCache` eviction and prevented editor UI overlays from activating inside normal worlds.
 
 ### Fixed
 
@@ -21,11 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed Android Mouse-to-Touch layout switches shifting Export and editor cards mid-click by deferring layout reflow until pointer activity finishes.
 - Fixed Android placed blocks disappearing during replay when block palette entries use hashed lookups, and skipped individual unresolved block updates instead of dropping the entire batch.
 - Fixed missing player armor and elytra during replay by snapshotting armor slots on Android, synthesizing armor equipment packets from recorded armor inventory updates, and accepting empty `1.26.6x` equipment payloads.
-- Fixed Android actor walk, posture, riding, and sleeping animations during replay, and clamped particle frame timing to prevent catch-up speed bursts.
-- Fixed the native survival HUD (health, hunger, and hotbar) staying hidden on Android during first-person replay follow.
-- Fixed switching out of Spectator mode on Windows and Android leaving preview cameras parked or paused, client level simulation paused (`Level::setSimPaused`), and local-server movement packet filtering (`MovePlayer` / `CorrectPlayerMovePredictionPacket`) active, while resyncing the free-camera pose when returning to Spectator and treating uninitialized Android `gameType` values as unknown (`-1`).
-- Fixed persistent block override batches aborting on individual failures or unloaded chunks by deferring and retrying unloaded chunks with cooldown, copying missing runtime block NBT `version` tags on Windows, and logging applied override counts.
-- Fixed incomplete D3D11 offline export capture passes (`OfflineRenderSubmitD3D11Hook` and `ImGuiRenderer`) and resumed deferred `WM_CLOSE` delivery on hidden Windows host windows.
+- Fixed Android actor walk, posture, riding, and sleeping animations during replay, synced sleeping height offset and cleared third-person fire overlays, treated `ActorDataFlagComponent` as authoritative for replay fire overlays, and clamped particle frame timing to prevent catch-up speed bursts.
+- Fixed first-person replay overlays and offhand shield blocking across platforms, keeping the native survival HUD (health, hunger, and hotbar) visible on Android during first-person follow, driving sleep vignettes per render frame, preventing blue-sky rebuilds and GUI flicker on first-person transitions, deferring paused first-person transitions until play, and preserving live inventory deltas.
+- Fixed terrain seek recovery and chunk loading on Windows and Android by reading empty client chunk flags directly on Android, only suppressing subchunk requests after indexed admission, deferring unloaded persistent block overrides with retry cooldown, copying missing runtime block NBT `version` tags on Windows, and skipping malformed network NBT compounds.
+- Fixed explicit camera selection being overridden during timeline playback and prevented third-person follow from falling back to the free-camera pose.
+- Fixed switching out of Spectator mode on Windows and Android leaving preview cameras parked or paused, client level simulation paused (`Level::setSimPaused`), and local-server movement packet filtering (`MovePlayer` / `CorrectPlayerMovePredictionPacket`) active, while resyncing the free-camera pose when returning to Spectator, restoring native perspective controls outside replay sessions, and treating uninitialized Android `gameType` values as unknown (`-1`).
+- Fixed recorded container reopening and isolated container packets with synthesized `ItemStackResponse` clears, restricting container keep-open behavior to active container previews.
+- Fixed Android replay browser access from the native start menu, `F1` UI recovery, `actorSetNameTag` resolution across all supported versions, per-button mouse ownership across overlay transitions on both platforms, and reliable return-to-start-menu handling when exiting replays.
+- Fixed Windows replay environment hook installation and incomplete D3D11 offline export capture passes (`OfflineRenderSubmitD3D11Hook` and `ImGuiRenderer`), and resumed deferred `WM_CLOSE` delivery on hidden Windows host windows.
+- Fixed Android `26.30` protocol version handling, duplicate player entries in replays, replay session failure clearing on stop, and `TimeOfDay` explicit linear interpolation.
 
 ## [0.5.0] - 2026-12-25
 
@@ -573,7 +585,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/wo55555/Playback/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...v0.5.0
 [0.4.4-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...v0.4.4-mc26.20
 [0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
@@ -581,6 +594,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.4.1-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.0-mc26.20...v0.4.1-mc26.20
 [0.4.0-mc26.20]: https://github.com/wo55555/Playback/compare/v0.3.3-mc26.20...v0.4.0-mc26.20
 [0.3.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.3.2-mc26.20...v0.3.3-mc26.20
+[0.3.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.3.1-mc26.20...v0.3.2-mc26.20
 [0.3.1-mc26.40]: https://github.com/wo55555/Playback/releases/tag/v0.3.1-mc26.40
 [0.3.1-mc26.20]: https://github.com/wo55555/Playback/compare/v0.3.0-mc26.20...v0.3.1-mc26.20
 [0.3.0-mc26.20]: https://github.com/wo55555/Playback/compare/v0.2.1-mc26.20...v0.3.0-mc26.20

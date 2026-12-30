@@ -85,14 +85,14 @@ cmake -S android -B build-android -G Ninja \
 
 cmake --build build-android --target playback_android playback_android_levipack -j
 cmake --build build-android --target playback_android_unit_tests playback_android_integration_tests -j
-python3 scripts/verify_levipack.py build-android/playback-android-0.5.0-arm64-v8a.levipack --expected-version 0.5.0 --require-stripped
+python3 scripts/verify_levipack.py build-android/playback-android-0.5.1-arm64-v8a.levipack --expected-version 0.5.1 --require-stripped
 ```
 
 Run both test executables on an ARM64 Android device or emulator. The verifier checks the archive and version; omit `--require-stripped` if you disabled `PLAYBACK_STRIP_LEVIPACK`.
 
 The build stages `manifest.json`, `libplayback_android.so`, `fonts/lucide.ttf`, `lang/*.json`, and `resources/` into the universal package at:
 
-- `build-android/playback-android-0.5.0-arm64-v8a.levipack`
+- `build-android/playback-android-0.5.1-arm64-v8a.levipack`
 
 ### Dependencies and Optional Overrides
 

@@ -83,14 +83,14 @@ cmake -S android -B build-android -G Ninja \
 
 cmake --build build-android --target playback_android playback_android_levipack -j
 cmake --build build-android --target playback_android_unit_tests playback_android_integration_tests -j
-python3 scripts/verify_levipack.py build-android/playback-android-0.5.0-arm64-v8a.levipack --expected-version 0.5.0 --require-stripped
+python3 scripts/verify_levipack.py build-android/playback-android-0.5.1-arm64-v8a.levipack --expected-version 0.5.1 --require-stripped
 ```
 
 请在 ARM64 Android 设备或模拟器上运行两个测试程序。校验脚本会检查归档及版本；若关闭了 `PLAYBACK_STRIP_LEVIPACK`，请省略 `--require-stripped`。
 
 构建产物会将 `manifest.json`、`libplayback_android.so`、`fonts/lucide.ttf`、`lang/*.json` 与 `resources/` 打包为通用安装包：
 
-- `build-android/playback-android-0.5.0-arm64-v8a.levipack`
+- `build-android/playback-android-0.5.1-arm64-v8a.levipack`
 
 ### 依赖管理与可选离线覆盖
 

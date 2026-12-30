@@ -5,7 +5,7 @@
   <p>面向 Windows x64 LeviLamina 与实验性 Android ARM64（PreLoader / LeviLauncher）的开源 Minecraft 基岩版回放录制与电影相机编辑模组，并在两个平台上提供实验性视频导出。</p>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.5.0-4c8bf5?style=flat-square" alt="Playback v0.5.0">
+    <img src="https://img.shields.io/badge/release-v0.5.1-4c8bf5?style=flat-square" alt="Playback v0.5.1">
     <img src="https://img.shields.io/badge/Minecraft%20Bedrock-Windows%20x64-62b47a?style=flat-square" alt="Windows x64 Minecraft 基岩版">
     <img src="https://img.shields.io/badge/Android%20ARM64-%E5%AE%9E%E9%AA%8C%E6%80%A7-e69f00?style=flat-square" alt="Android ARM64 实验性">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 许可证"></a>
@@ -48,13 +48,13 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 ### Windows x64（LeviLamina）
 
 1. 为目标 Minecraft 版本创建或选择干净的 LeviLamina 客户端实例。
-2. 通过 LeviLauncher/Lip 安装匹配的 Playback 变体（例如 `lip install github.com/wo55555/Playback@0.5.0#client_mc26_20`），或从 Release 解压对应的 `Playback-mc<ver>-windows-x64.zip`。
+2. 通过 LeviLauncher/Lip 安装匹配的 Playback 变体（例如 `lip install github.com/wo55555/Playback@0.5.1#client_mc26_20`），或从 Release 解压对应的 `Playback-mc<ver>-windows-x64.zip`。
 3. 启动游戏，使用 `record start` / `record pause` / `record stop`（或暂停菜单中的录制按钮）进行录制，然后从主菜单的 **Playback** 浏览器打开导出的回放。
 
 ### Android ARM64（实验性，LeviLauncher / PreLoader）
 
 1. 在 LeviLauncher 中安装受支持的 Minecraft 基岩版 `arm64-v8a`（`1.26.1x`–`1.26.6x`）实例并启用 PreLoader。
-2. 将通用的 `playback-android-0.5.0-arm64-v8a.levipack` 作为原生预加载模组导入。
+2. 将通用的 `playback-android-0.5.1-arm64-v8a.levipack` 作为原生预加载模组导入。
 3. 启动游戏后，通过悬浮胶囊或主菜单的 **Playback** 入口进行录制、浏览回放，并在触控优先的工作区中编辑相机。
 
 截图、完整 Lip 命令、手动安装、Android 触控操作以及录制回放说明见[安装与使用指南](docs/getting-started.zh-CN.md)。
@@ -120,7 +120,7 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ## 本版更新
 
-`v0.5.0` 将 Windows x64 和实验性 Android ARM64 版本合并发布。在 Android 上，你可以通过悬浮胶囊开始录制，拖动时间线浏览回放，用虚拟摇杆和旋转触控板取景，并直接在设备上导出视频和音频。
+`v0.5.1` 新增自由相机滚转和精确旋转快捷键，改善第一人称回放与地形恢复，并提升紧凑编辑器的响应速度。Android 现已支持回放录制的自定义方块，也可通过 Lip 安装。
 
 > [!CAUTION]
 > Playback 仍为预发布版本，可能进行不兼容的格式或配置更新。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
@@ -134,7 +134,7 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ### Windows x64（LeviLamina）
 
-`v0.5.0` 标签下提供五个 Windows ZIP、`playback-ui.mcpack` 和通用 Android `.levipack`。请根据 Minecraft 与 LeviLamina 版本选择对应的 Windows 变体。
+`v0.5.1` 标签下提供五个 Windows ZIP、`playback-ui.mcpack` 和通用 Android `.levipack`。请根据 Minecraft 与 LeviLamina 版本选择对应的 Windows 变体。
 
 | 目标 ID | Minecraft / LeviLamina | Lip 变体 | Windows ZIP 产物 | 状态 |
 | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 | 发行包 | ABI / 加载器 | 支持的 Android Minecraft 基岩版 | 状态 |
 | --- | --- | --- | --- |
-| `playback-android-0.5.0-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） | 实验性 |
+| `playback-android-0.5.1-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） | 实验性 |
 
 Android 发行包为单一通用二进制，通过运行时符号解析跨 `1.26.1x`–`1.26.6x` 生效。
 
@@ -215,7 +215,7 @@ Playback 是面向 Windows x64（LeviLamina）与实验性 Android ARM64（PreLo
 
 ### 应该安装哪个 Playback 版本？
 
-请按[兼容性](#兼容性)表选择。在 Windows 上请选择与当前 Minecraft 和 LeviLamina 版本匹配的目标（`26.51.*` 对应 `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`，`win-x64-26.60` / `client_mc26_60` 仅支持 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`）。在 Android ARM64 上，为 `1.26.1x`–`1.26.6x` 安装同一个通用的 `playback-android-0.5.0-arm64-v8a.levipack` 即可。
+请按[兼容性](#兼容性)表选择。在 Windows 上请选择与当前 Minecraft 和 LeviLamina 版本匹配的目标（`26.51.*` 对应 `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`，`win-x64-26.60` / `client_mc26_60` 仅支持 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`）。在 Android ARM64 上，为 `1.26.1x`–`1.26.6x` 安装同一个通用的 `playback-android-0.5.1-arm64-v8a.levipack` 即可。
 
 ## 开发状态与计划
 
