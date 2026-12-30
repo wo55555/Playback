@@ -151,12 +151,16 @@ jobs:
       - name: Run unit & integration tests
         run: |
           xmake build playback_unit_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake build playback_integration_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake run playback_unit_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake run playback_integration_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - run: |
-          xmake -w -y
+          xmake -v -y
         env:
           XMAKE_PKG_CACHEDIR: ${{ runner.temp }}/xmake-package-cache-${{ github.run_id }}
 
@@ -294,22 +298,23 @@ jobs:
           pattern: ${{ github.event.repository.name }}-${{ env.TAG }}-*
           path: artifacts
 
-      - env:
+      - name: Package and verify release assets
+        id: assets
+        shell: bash
+        env:
           TARGETS: ${{ needs.plan.outputs.targets }}
           ANDROID_ASSET: ${{ needs.plan.outputs.android_asset }}
           PREFIX: ${{ github.event.repository.name }}-${{ env.TAG }}-
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          mcpack_copied=0
           echo "$TARGETS" | jq -c '.[]' | while read -r item; do
             tid=$(echo "$item" | jq -r '.id')
             asset=$(echo "$item" | jq -r '.asset_name')
             dir="artifacts/${PREFIX}${tid}"
             if [ -f "$dir/playback-ui.mcpack" ]; then
-              if [ "$mcpack_copied" -eq 0 ]; then
+              if [ ! -f release-assets/playback-ui.mcpack ]; then
                 cp "$dir/playback-ui.mcpack" release-assets/playback-ui.mcpack
-                mcpack_copied=1
               fi
               rm -f "$dir/playback-ui.mcpack"
             fi
@@ -341,6 +346,27 @@ jobs:
                   raise SystemExit(f"{src_path} missing {prefix}manifest.json")
           EOF
           fi
+
+          version="${TAG#v}"
+          levipack="playback-android-${version}-arm64-v8a.levipack"
+          assets=(
+            playback-ui.mcpack
+            Playback-mc26.{10,20,40,50,60}-windows-x64.zip
+            "$levipack"
+            "$levipack.sha256"
+            Playback-client-android-arm64.mcmod
+          )
+          for asset in "${assets[@]}"; do
+            if [[ ! -f "release-assets/$asset" || ! -s "release-assets/$asset" ]]; then
+              echo "Missing or empty release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          {
+            echo 'files<<EOF'
+            printf 'release-assets/%s\n' "${assets[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
           ls -la release-assets/
 
       - uses: softprops/action-gh-release@v3
@@ -349,8 +375,8 @@ jobs:
           prerelease: ${{ inputs.tag && 'true' || github.event.release.prerelease }}
           body: |
             ${{ steps.extract-release-notes.outputs.release_notes }}
-          files: |
-            release-assets/*
+          fail_on_unmatched_files: true
+          files: ${{ steps.assets.outputs.files }}
 
   notify-discord:
     needs:
