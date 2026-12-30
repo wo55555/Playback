@@ -27,6 +27,8 @@
 #include "playback/utils/Log.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/mod/RegisterHelper.h"
@@ -160,6 +162,11 @@ private:
         screen::hookRecordControls(true);
         visuals::installReplayHudHooks();
         visuals::hookReplayHudVisibility(true);
+        if (visuals::hookReplayWorldEnv(true)) {
+            visuals::setReplaySolidSkySupportProbe(&visuals::isPcSolidSkyRendererSupported);
+        } else {
+            log::warn(mContext, "Replay world environment hooks unavailable");
+        }
         if (!graphics::hookCameraRender(true)) log::warn(mContext, "Camera render hooks unavailable");
         if (!graphics::hookSeekFreeze(true)) log::warn(mContext, "Seek freeze unavailable");
         if (!exporting::hookGuiScale(true)) log::warn(mContext, "GUI scale override unavailable");
@@ -185,6 +192,8 @@ private:
         ok &= exporting::hookGuiScale(false);
         ok &= graphics::hookSeekFreeze(false);
         ok &= graphics::hookCameraRender(false);
+        visuals::setReplaySolidSkySupportProbe(nullptr);
+        ok &= visuals::hookReplayWorldEnv(false);
         ok &= tryUnhookReplayHudVisibility();
         ok &= tryUnhookReplayHud();
         ok &= tryUnhookReplayAttachables();
