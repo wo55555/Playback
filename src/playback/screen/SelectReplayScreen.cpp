@@ -92,9 +92,6 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
 }
 
 [[nodiscard]] int resolvedGridColumns(core::ui::ListLayoutSolution const& solution) noexcept {
-    if (!solution.fullBleed || solution.safeRect.w >= solution.safeRect.h) {
-        return 3;
-    }
     return std::max(1, solution.gridColumns);
 }
 
