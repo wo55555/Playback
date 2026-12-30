@@ -125,6 +125,7 @@ VERSIONED_REQUIRED_RUNTIME_FIELDS = {
 }
 REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
 STRICT_RUNTIME_FIELDS = {
+    "actorSetNameTagVa": ("rvas", "actorSetNameTag"),
     "sceneStackIsOnSceneStackSlot": ("slots", "sceneStackIsOnSceneStack"),
     "sceneStackIsOnSceneStackVa": ("rvas", "sceneStackIsOnSceneStack"),
     "lcnhPendingChunksSizeOff": ("top_nonneg_int", "lcnhPendingChunksSizeOff"),
@@ -211,11 +212,13 @@ def find_exe():
                     path = ROOT / path
                 if path.is_dir():
                     configured.extend(p for p in path.rglob(name) if p.is_file())
+    # A copied xmake.conf can still point at an older worktree's build.
+    if os.name == "nt":
+        configured.extend(p for p in Path(r"E:\build").glob(f"{ROOT.name}/**/{name}") if p.is_file())
     if configured:
         return max(configured, key=lambda p: p.stat().st_mtime_ns)
     candidates = [p for p in (ROOT / "build").rglob(name) if p.is_file()]
     if os.name == "nt":
-        candidates.extend(p for p in Path(r"E:\build").glob(f"{ROOT.name}/**/{name}") if p.is_file())
         candidates.extend(p for p in Path(r"E:\build").glob(f"pb-arch-unified*/**/{name}") if p.is_file())
     exe = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
     if exe is None:

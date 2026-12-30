@@ -7716,12 +7716,15 @@ void resolveActorSetNameTag(ResolveContext& ctx) {
             if (!ctx.concreteEntry(xrefFn)) continue;
             auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), xrefFn);
             if (it == img.ehStarts.end() || *it != xrefFn) continue;
-            for (int back = 0; back <= 5; ++back) {
+            for (int back = 0; back <= 12; ++back) {
                 uintptr_t const fn = *it;
                 if (checked.insert(fn).second && ctx.concreteEntry(fn)) {
                     auto const [size, code, count] = img.getFuncInsns(fn, 0x450u / 4u + 1u);
                     if (code != nullptr && size >= 0x100u && size <= 0x450u && count * 4u == size
                         && hasImm32Insn(code, count, 0x1779e2c7u)) {
+                        bool callsLdrb30 = false;
+                        bool callsAdd18  = false;
+
                         bool hasLdrb30 = false;
                         bool hasLdr20  = false;
                         bool hasLdr420 = false;
@@ -7731,6 +7734,13 @@ void resolveActorSetNameTag(ResolveContext& ctx) {
                             uint32_t const w = code[i];
                             if (auto const ld = decLdrbUimm(w); ld && ld->off == 0x30) {
                                 hasLdrb30 = true;
+                            } else if (auto const target = renderCall(img, fn, code, i)) {
+                                // 26.40+ outlines both name tag accesses into two-instruction leaves.
+                                auto const [leaf, n] = img.getInsns(target, 2u);
+                                if (n == 2u && leaf[1] == kInsnRet) {
+                                    if (leaf[0] == 0x3940c000u) callsLdrb30 = true; // ldrb w0, [x0, #0x30]
+                                    if (leaf[0] == 0x91006000u) callsAdd18 = true;  // add x0, x0, #0x18
+                                }
                             }
                             if (auto const ld = decLdrXUimm(w); ld && ld->rt == 1u && ld->rn == 8u) {
                                 if (ld->off == 0x20) hasLdr20 = true;
@@ -7744,7 +7754,8 @@ void resolveActorSetNameTag(ResolveContext& ctx) {
                                 hasMov4 = true;
                             }
                         }
-                        if (hasLdrb30 && ((hasLdr20 && hasLdr420) || (hasMov4 && hasMov84))) {
+                        if ((hasLdrb30 || (callsLdrb30 && callsAdd18))
+                            && ((hasLdr20 && hasLdr420) || (hasMov4 && hasMov84))) {
                             candidates.insert(fn);
                         }
                     }

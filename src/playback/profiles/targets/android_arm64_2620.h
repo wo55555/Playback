@@ -26,7 +26,7 @@ inline constexpr FieldBinding kOfflineBaselineFields[] = {
     {"android.lrc.m_camera_forward",         0x6d8u},
     {"android.slot.ci_update",               25u   },
     {"android.slot.ci_get_local_player",     32u   },
-    {"android.slot.ci_get_level",            171u  },
+    {"android.slot.ci_get_level",            170u  },
     {"android.slot.ci_get_options",          176u  },
     {"android.slot.ci_get_level_renderer",   188u  },
     {"android.slot.level_tick",              118u  },
