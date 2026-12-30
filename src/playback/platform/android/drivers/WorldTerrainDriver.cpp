@@ -67,23 +67,26 @@ Result<ColumnState> inspect(WorldGuard g, Pin const& pin, bool serializing = fal
     auto const& a = runtime().anchors();
     if (!columnStateReady(runtime()))
         return unavailable("readColumnState", "Unverified chunk load state");
+    if (a.levelChunkIsEmptyClientChunkOff <= 0)
+        return unavailable("readColumnState", "Unverified empty client chunk flag");
     auto ptr = static_cast<uint8_t*>(pin->sp.ptr);
     if (!ptr) return ColumnState{false, true, {}};
     if (!isSanePtr(ptr)) return failed("readColumnState");
-    auto state = __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE);
-    if (state != a.levelChunkStateLoadedVal) return ColumnState{false, true, {}};
+    ColumnState const column{
+        __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE) == a.levelChunkStateLoadedVal,
+        ptr[a.levelChunkIsEmptyClientChunkOff] != 0,
+        {}
+    };
+    if (!serializing || !core::replay::terrainSerializationColumnReady(column.loaded, column.empty)) return column;
+
+    // The native serializer walks the entire column. Check all non-placeholder sections first.
     bool degraded{};
     auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
     if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
-    bool empty = true;
+    bool hasSerializableSection = false;
     for (int y = low / 16; y < high / 16; ++y) {
         auto sub = runtime().getLevelChunkSubChunk(ptr, static_cast<int16_t>(y));
         bool const placeholder = !sub || runtime().isSubChunkPlaceHolder(sub);
-        if (!serializing) {
-            if (!placeholder) return ColumnState{true, false, {}};
-            continue;
-        }
-        // The native serializer walks the entire column. Check all non-placeholder sections first.
         if (!placeholder && a.subChunkStateOff < 0) return unavailable("serializeColumn", "Unverified section state");
         auto const section = placeholder ? core::replay::TerrainSectionState::Other
                                          : sectionState(readField<int32_t>(sub, a.subChunkStateOff));
@@ -91,10 +94,11 @@ Result<ColumnState> inspect(WorldGuard g, Pin const& pin, bool serializing = fal
         case core::replay::TerrainSerializeAction::SkipPlaceholder: continue;
         case core::replay::TerrainSerializeAction::Busy:
             return failure(ErrorCode::Busy, "serializeColumn", "SubChunk busy");
-        case core::replay::TerrainSerializeAction::Serialize: empty = false; break;
+        case core::replay::TerrainSerializeAction::Serialize: hasSerializableSection = true; break;
         }
     }
-    return ColumnState{true, empty, {}};
+    if (!hasSerializableSection) return failure(ErrorCode::Busy, "serializeColumn", "No serializable sections");
+    return column;
 }
 std::optional<bool> inspectSection(Runtime& rt, void* sub) {
     auto const& a = rt.anchors();
