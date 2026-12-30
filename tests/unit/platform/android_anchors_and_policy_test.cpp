@@ -119,14 +119,58 @@ TEST(AndroidAnchorsTest, ScreenPreviewChecksKeepOpenTargetCount) {
     a.sceneStackGetScheduledPopCountVa   = 0x4000;
     a.sceneStackSchedulePopSlot          = 0;
     a.sceneStackGetScheduledPopCountSlot = 1;
+    a.sceneStackIsOnSceneStackSlot       = 64;
+    a.sceneStackIsOnSceneStackVa         = 0x8000;
 
+    EXPECT_TRUE(a.hasSceneStackHooks());
     EXPECT_FALSE(a.hasScreenPreviewHooks());
     a.containerIsStillValidVas.push_back(0x5000);
     EXPECT_TRUE(a.hasScreenPreviewHooks());
+
+    auto missingSlot = a;
+    missingSlot.sceneStackIsOnSceneStackSlot = -1;
+    EXPECT_FALSE(missingSlot.hasSceneStackHooks());
+    EXPECT_FALSE(missingSlot.hasScreenPreviewHooks());
+
+    auto missingVa = a;
+    missingVa.sceneStackIsOnSceneStackVa = 0;
+    EXPECT_FALSE(missingVa.hasSceneStackHooks());
+    EXPECT_FALSE(missingVa.hasScreenPreviewHooks());
+
     a.containerIsStillValidVas.resize(32, 0x6000);
     EXPECT_TRUE(a.hasScreenPreviewHooks());
     a.containerIsStillValidVas.push_back(0x7000);
     EXPECT_FALSE(a.hasScreenPreviewHooks());
+}
+
+TEST(AndroidAnchorsTest, PendingChunkLoadsRequireBothSizeOffsets) {
+    Anchors a;
+    a.lcnhPendingChunksSizeOff = 0;
+    EXPECT_FALSE(a.hasPendingChunkLoadsAnchors());
+    a.lcnhDeferredCallbacksSizeOff = 0;
+    EXPECT_TRUE(a.hasPendingChunkLoadsAnchors());
+    a.lcnhPendingChunksSizeOff = -1;
+    EXPECT_FALSE(a.hasPendingChunkLoadsAnchors());
+}
+
+TEST(AndroidAnchorsTest, EmptyClientChunkRequiresVerifiedByteOffset) {
+    Anchors a;
+    auto const reportedOffset = [&] {
+        return nlohmann::json::parse(a.toJson()).at("offsets").at("levelChunkIsEmptyClientChunkOff");
+    };
+    EXPECT_EQ(a.levelChunkIsEmptyClientChunkOff, -1);
+    EXPECT_FALSE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    EXPECT_TRUE(reportedOffset().is_null());
+    for (auto off : {0, 0xfff, 0x2001}) {
+        a.levelChunkIsEmptyClientChunkOff = off;
+        EXPECT_FALSE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    }
+    for (auto off : {0x1000, 0x14ea, 0x154e, 0x151e, 0x1526, 0x15ae, 0x2000}) {
+        a.levelChunkIsEmptyClientChunkOff = off;
+        EXPECT_TRUE(a.hasLevelChunkIsEmptyClientChunkAnchor());
+    }
+    a.levelChunkIsEmptyClientChunkOff = 0x15ae;
+    EXPECT_EQ(reportedOffset().get<std::string>(), "0x15ae");
 }
 
 // Use zero for every valid slot/offset to catch accidental truthiness checks.

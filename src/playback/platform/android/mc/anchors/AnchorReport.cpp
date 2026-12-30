@@ -239,6 +239,7 @@ namespace {
     X(ciGetCurrentSceneStackVa)                                                                                        \
     X(sceneStackSchedulePopVa)                                                                                         \
     X(sceneStackGetScheduledPopCountVa)                                                                                \
+    X(sceneStackIsOnSceneStackVa)                                                                                      \
     X(levelFetchEntityVa)                                                                                              \
     X(levelGetRuntimeEntityVa)                                                                                         \
     X(levelGetRuntimeEntityImplVa)                                                                                     \
@@ -518,6 +519,7 @@ namespace {
     X(ciGetCurrentSceneStackSlot)                                                                                      \
     X(sceneStackSchedulePopSlot)                                                                                       \
     X(sceneStackGetScheduledPopCountSlot)                                                                              \
+    X(sceneStackIsOnSceneStackSlot)                                                                                    \
     X(levelFetchEntitySlot)                                                                                            \
     X(levelGetRuntimeEntitySlot)                                                                                       \
     X(levelGetRuntimeActorListSlot)                                                                                    \
@@ -618,6 +620,8 @@ namespace {
     X(necAddActorSlot)                                                                                                 \
     X(necAddPlayerSlot)                                                                                                \
     X(necPlayerAuthInputSlot)                                                                                          \
+    X(lcnhPendingChunksSizeOff)                                                                                        \
+    X(lcnhDeferredCallbacksSizeOff)                                                                                    \
     X(scTickSlot)                                                                                                      \
     X(scHandleEventSlot)                                                                                               \
     X(scBind4Slot)                                                                                                     \
@@ -819,6 +823,7 @@ namespace {
     X(networkChunkSourceStorageOff)                                                                                    \
     X(clientLevelSubChunkManagerOff)                                                                                   \
     X(levelChunkLoadStateOff)                                                                                          \
+    X(levelChunkIsEmptyClientChunkOff)                                                                                 \
     X(levelChunkSubChunksOff)                                                                                          \
     X(levelChunkBlockEntitiesOff)                                                                                      \
     X(levelRendererCoordinatorMapOff)                                                                                  \
@@ -884,6 +889,7 @@ namespace {
 
 #define PLAYBACK_WORLD_READINESS(X)                                                                                    \
     X(hasChunkSourceAnchors)                                                                                           \
+    X(hasPendingChunkLoadsAnchors)                                                                                     \
     X(hasChunkDirtyAnchors)                                                                                            \
     X(hasSubChunkRequestAnchors)                                                                                       \
     X(hasRegistryAnchors)                                                                                              \
@@ -891,6 +897,7 @@ namespace {
     X(hasCustomBlockGeometryPreloadAnchors)                                                                            \
     X(hasCustomBlockVisualSynthesisAnchors)                                                                            \
     X(hasIdleGuardAnchors)                                                                                             \
+    X(hasSceneStackHooks)                                                                                              \
     X(hasEcoModeAnchors)                                                                                               \
     X(hasDimensionProfileAnchors)                                                                                      \
     X(hasChunkSerializationAnchors)                                                                                    \
@@ -1032,6 +1039,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"mobEquipmentRuntimeIdOff\": " << packets.mobEquipmentRuntimeIdOff << ",\n";
     os << "  \"mobEquipmentSelectedSlotOff\": " << packets.mobEquipmentSelectedSlotOff << ",\n";
     os << "  \"mobEquipmentContainerIdOff\": " << packets.mobEquipmentContainerIdOff << ",\n";
+    os << "  \"lcnhPendingChunksSizeOff\": " << lcnhPendingChunksSizeOff << ",\n";
+    os << "  \"lcnhDeferredCallbacksSizeOff\": " << lcnhDeferredCallbacksSizeOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
@@ -1166,6 +1175,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ciGetCurrentSceneStack\": " << ciGetCurrentSceneStackSlot << ",\n";
     os << "    \"sceneStackSchedulePop\": " << sceneStackSchedulePopSlot << ",\n";
     os << "    \"sceneStackGetScheduledPopCount\": " << sceneStackGetScheduledPopCountSlot << ",\n";
+    os << "    \"sceneStackIsOnSceneStack\": " << sceneStackIsOnSceneStackSlot << ",\n";
     os << "    \"levelFetchEntity\": " << levelFetchEntitySlot << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << levelGetRuntimeEntitySlot << ",\n";
     os << "    \"levelGetRuntimeActorList\": " << levelGetRuntimeActorListSlot << ",\n";
@@ -1365,6 +1375,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneStackSchedulePop\": " << formatRvaHex(sceneStackSchedulePopVa, loadBias) << ",\n";
     os << "    \"sceneStackGetScheduledPopCount\": " << formatRvaHex(sceneStackGetScheduledPopCountVa, loadBias)
        << ",\n";
+    os << "    \"sceneStackIsOnSceneStack\": " << formatRvaHex(sceneStackIsOnSceneStackVa, loadBias) << ",\n";
     os << "    \"levelFetchEntity\": " << formatRvaHex(levelFetchEntityVa, loadBias) << ",\n";
     os << "    \"levelSetSimPaused\": " << formatRvaHex(levelSetSimPausedVa, loadBias) << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << formatRvaHex(levelGetRuntimeEntityVa, loadBias) << ",\n";
@@ -1634,10 +1645,14 @@ std::string AndroidGameAnchors::summaryString() const {
     os << " mobEquipmentRuntimeIdOff=" << packets.mobEquipmentRuntimeIdOff;
     os << " mobEquipmentSelectedSlotOff=" << packets.mobEquipmentSelectedSlotOff;
     os << " mobEquipmentContainerIdOff=" << packets.mobEquipmentContainerIdOff;
+    os << " lcnhPendingChunksSizeOff=" << lcnhPendingChunksSizeOff;
+    os << " lcnhDeferredCallbacksSizeOff=" << lcnhDeferredCallbacksSizeOff;
 #define PLAYBACK_TEXT_READY(method) os << " " #method "=" << (method() ? 1 : 0);
 #define PLAYBACK_TEXT_INT(field)    os << " " #field "=" << field;
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
+    PLAYBACK_TEXT_INT(sceneStackIsOnSceneStackSlot)
+    PLAYBACK_TEXT_VA(sceneStackIsOnSceneStackVa)
     os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
     os << " appFocusStateFocusedVal=" << appFocusStateFocusedVal;
     os << " optionIdEcoMode=" << optionIdEcoMode;

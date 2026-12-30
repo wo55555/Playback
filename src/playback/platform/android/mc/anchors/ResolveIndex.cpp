@@ -445,6 +445,11 @@ bool resolveIndexAndPreCandidates(ResolveContext& ctx) {
          "31PacketHandlerDispatcherInstanceI23MobArmorEquipmentPacketLb1EE"},
         false
     );
+    resolveRequired(
+        "Dispatcher_ContainerOpenPacket",
+        {"31PacketHandlerDispatcherInstanceI19ContainerOpenPacketLb0EE"},
+        false
+    );
     resolveRequired("TheEndDimension", {"15TheEndDimension"}, false);
     resolveRequired("TickTimeManagerClient", {"21TickTimeManagerClient"}, false);
     resolveRequired("WorldClockRegistryClient", {"24WorldClockRegistryClient"}, false);

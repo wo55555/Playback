@@ -124,6 +124,14 @@ VERSIONED_REQUIRED_RUNTIME_FIELDS = {
     "gameTypeComponentReadVa": (("rvas", "gameTypeComponentRead"), (1, 26, 40)),
 }
 REQUIRED_NEW_PREDICATES = {"hasIdleGuardAnchors", "hasEcoModeAnchors"}
+STRICT_RUNTIME_FIELDS = {
+    "sceneStackIsOnSceneStackSlot": ("slots", "sceneStackIsOnSceneStack"),
+    "sceneStackIsOnSceneStackVa": ("rvas", "sceneStackIsOnSceneStack"),
+    "lcnhPendingChunksSizeOff": ("top_nonneg_int", "lcnhPendingChunksSizeOff"),
+    "lcnhDeferredCallbacksSizeOff": ("top_nonneg_int", "lcnhDeferredCallbacksSizeOff"),
+    "levelChunkIsEmptyClientChunkOff": ("offsets", "levelChunkIsEmptyClientChunkOff"),
+}
+STRICT_RUNTIME_PREDICATES = {"hasPendingChunkLoadsAnchors", "hasSceneStackHooks"}
 
 
 def version_key(name):
@@ -243,6 +251,8 @@ def _missing_fields(data, missing, field_map, strict=False):
             table = anchors if is_top(section) else anchors.get(section)
             if not isinstance(table, dict) or not _valid_anchor_value(section, table.get(key)):
                 bad.add(field)
+            elif field == "levelChunkIsEmptyClientChunkOff" and not 0x1000 <= int(table[key], 16) <= 0x2000:
+                bad.add(field)
     return sorted(bad)
 
 
@@ -256,6 +266,8 @@ def missing_new_anchors(data, missing, strict=False, version=None):
         **ECO_MODE_FIELDS,
         **REQUIRED_RUNTIME_FIELDS,
     }
+    if strict:
+        required_map.update(STRICT_RUNTIME_FIELDS)
     if version is not None:
         for field, (spec, min_version) in VERSIONED_REQUIRED_RUNTIME_FIELDS.items():
             if version >= min_version:
@@ -274,6 +286,8 @@ def missing_optional_anchors(data, missing, version=None):
 
 def evaluate(data, version, policy, strict=False):
     required, boundaries, _ = policy
+    if strict:
+        required = required | STRICT_RUNTIME_PREDICATES
     failures = []
     if data.get("mcpeFound") is not True:
         failures.append("mcpeFound is not true")

@@ -1,7 +1,6 @@
 #include "playback/platform/android/mc/ClientInternal.h"
 
 #include "playback/core/events/LifecycleBus.h"
-#include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/platform/android/mc/Context.h"
 
@@ -330,8 +329,8 @@ SessionState AndroidClientSessionDriver::sessionState() {
     state.scheduledPopCount = platform::android::detail::readScheduledPopCount(
         rt, ctx.clientInstance.load(std::memory_order_acquire)
     );
-    bool const prevNonHud =
-        (rt.topScreenFlags() & platform::android::AndroidGameRuntime::kTopScreenFlagNonHud) != 0;
+    auto const flags      = rt.topScreenFlags();
+    bool const prevNonHud = (flags & rt.kTopScreenFlagNonHud) != 0;
     state.screenOpen = state.scheduledPopCount > 0
                     || (!state.screenName.empty() && state.screenName != "hud_screen")
                     || (state.screenName.empty() && prevNonHud);
@@ -345,11 +344,9 @@ SessionState AndroidClientSessionDriver::sessionState() {
     bool const hasWorldIdentity  = state.guard.sessionId && world.worldSessionId == state.guard.sessionId;
     state.screenModelReady       = !rt.isStopping() && rt.capabilityFlags().hasScreenModel;
     state.onStartMenu            = state.screenName == "start_screen";
-    // Android has no isOnSceneStack anchor. Only infer a covered start menu for the
-    // same post-leave Play/Ore UI screens that the return path can safely pop.
-    state.startMenuOnStack = core::replay::inferClientStartMenuOnStack(
-        state.onStartMenu, state.inWorld, state.leaveDone, state.loadingScreenVisible, state.screenName
-    );
+    state.startMenuOnStack = rt.isOnGameThread()
+                               ? rt.isOnSceneStack(rt.kStartMenuScene).value_or(false)
+                               : !rt.isStopping() && (flags & rt.kTopScreenFlagStartMenuOnStack) != 0;
     state.gameType = -1;
     if (!hasWorldIdentity) {
         return state;

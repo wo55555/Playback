@@ -2,6 +2,9 @@
 
 #include "playback/core/model/PacketIds.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include "playback/utils/Log.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -16,14 +19,29 @@
 namespace playback::platform::android::anchors_detail {
 
 namespace {
-void resolvePendingChunkLoads(ResolveContext& ctx, std::vector<uintptr_t> const& slots) {
-    constexpr size_t containerOpenSlot = 79;
-    if (ctx.out.clientNetworkHandlerRttiClass != "26LegacyClientNetworkHandler" || slots.size() <= containerOpenSlot)
+void resolvePendingChunkLoads(ResolveContext& ctx, uintptr_t containerOpenHandler) {
+    auto const warn = [](std::string const& reason) {
+#ifdef PLAYBACK_OFFLINE_ELF_LOADER
+        (void)reason;
+#else
+        playback::log::warn(game::activeContext(), "Pending chunk load offsets unresolved: {}", reason);
+#endif
+    };
+    if (ctx.out.clientNetworkHandlerRttiClass != "26LegacyClientNetworkHandler") {
+        warn("26LegacyClientNetworkHandler RTTI missing");
         return;
+    }
+    if (!containerOpenHandler) {
+        warn("Dispatcher_ContainerOpenPacket: could not resolve ContainerOpen handler");
+        return;
+    }
 
     auto const& img = ctx.img;
-    auto const handler = img.resolveVeneer(slots[containerOpenSlot]);
-    if (!ctx.concreteEntry(handler)) return;
+    auto const handler = img.resolveVeneer(containerOpenHandler);
+    if (!ctx.concreteEntry(handler)) {
+        warn("ContainerOpen handler invalid");
+        return;
+    }
     auto const [handlerSize, code, count] = img.getFuncInsns(handler);
     std::set<int32_t> matches;
     // Identify queueHandleWorldChangePacket by both libc++ maps in the same direct callee.
@@ -33,27 +51,30 @@ void resolvePendingChunkLoads(ResolveContext& ctx, std::vector<uintptr_t> const&
         auto const fn = img.resolveVeneer(call->target);
         if (!ctx.concreteEntry(fn)) continue;
         auto const [size, p, n] = img.getFuncInsns(fn);
-        auto const reads = [&](int reg, int32_t off) {
+        auto const reads = [&](int32_t off) {
             return std::any_of(p, p + n, [&](uint32_t word) {
                 auto const load = decLdrXUimm(word);
-                return load && load->rn == 20 && load->rt == reg && load->off == off;
+                return load && load->rn == 20 && load->off == off;
             });
         };
         for (size_t j = 0; j < n; ++j) {
             auto const load = decLdrXUimm(p[j]);
-            if (!load || load->rn != 20 || load->rt != 8) continue;
-            for (size_t k = j + 1; k < n && k <= j + 3; ++k) {
+            if (!load || load->rn != 20) continue;
+            for (size_t k = j + 1; k < n && k <= j + 8; ++k) {
                 auto const cbz = decCbzX(p[k], fn + k * 4);
-                if (!cbz || cbz->reg != 8) continue;
-                // x8 holds pending.bucket_count_; verify its bucket list and a deferred map load.
+                if (!cbz || cbz->reg != load->rt) continue;
+                // Verify the pending bucket list and the adjacent deferred map's buckets, count and size.
                 auto const imm = load->off;
-                if (reads(11, imm - 0x08) && (reads(26, imm + 0x28) || reads(8, imm + 0x38)))
+                if (reads(imm - 0x08) && reads(imm + 0x20) && reads(imm + 0x28) && reads(imm + 0x38))
                     matches.insert(imm);
                 break;
             }
         }
     }
-    if (matches.size() != 1) return;
+    if (matches.size() != 1) {
+        warn("expected 1 match, got " + std::to_string(matches.size()));
+        return;
+    }
     ctx.out.lcnhPendingChunksSizeOff     = *matches.begin() + 0x10;
     ctx.out.lcnhDeferredCallbacksSizeOff = *matches.begin() + 0x38;
 }
@@ -556,7 +577,10 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
         resolveDispatcherNecSlot("Dispatcher_MobArmorEquipmentPacket", armorSlot, &armorHandler, false);
         resolveDispatcherNecSlot("Dispatcher_MobEquipmentPacket", equipmentSlot, &equipmentHandler, false);
         resolveEquipment(img, out, acSlots, armorHandler, equipmentHandler);
-        resolvePendingChunkLoads(ctx, cnhSlots);
+        int       containerOpenSlot    = -1;
+        uintptr_t containerOpenHandler = 0;
+        resolveDispatcherNecSlot("Dispatcher_ContainerOpenPacket", containerOpenSlot, &containerOpenHandler, false);
+        resolvePendingChunkLoads(ctx, containerOpenHandler);
 
         // Level::setTime(int): the SetTime handler loads packet+0x2c between two Level calls.
         // On 1.26.60.4 the getter blr (slot N) sits a few instructions before the load and the

@@ -332,10 +332,15 @@ public:
     [[nodiscard]] bool                  hasIndependentClientTick() const noexcept {
         return mClientInstanceOnTickHooked.load(std::memory_order_acquire);
     }
-    static constexpr uint8_t kTopScreenFlagPause          = 1u << 0;
-    static constexpr uint8_t kTopScreenFlagNonHud         = 1u << 1;
-    static constexpr uint8_t kTopScreenFlagNonEmpty       = 1u << 2;
-    static constexpr uint8_t kTopScreenFlagReplayPoppable = 1u << 3;
+    static constexpr uint8_t kTopScreenFlagPause            = 1u << 0;
+    static constexpr uint8_t kTopScreenFlagNonHud           = 1u << 1;
+    static constexpr uint8_t kTopScreenFlagNonEmpty         = 1u << 2;
+    static constexpr uint8_t kTopScreenFlagReplayPoppable   = 1u << 3;
+    static constexpr uint8_t kTopScreenFlagStartMenuOnStack = 1u << 4;
+
+    // ::ui::SceneType::StartMenuScene alone. MultiControllerInputScene is shared with OreUI.
+    static constexpr uint32_t kStartMenuScene = 0x10u;
+    [[nodiscard]] std::optional<bool> isOnSceneStack(uint32_t sceneTypeMask) const noexcept;
 
     [[nodiscard]] std::string currentTopScreen() const;
     [[nodiscard]] uint8_t     topScreenFlags() const noexcept {

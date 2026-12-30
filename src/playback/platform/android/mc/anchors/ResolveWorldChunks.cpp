@@ -2,6 +2,9 @@
 
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include "playback/utils/Log.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -835,9 +838,78 @@ void resolveChunkLoadState(ResolveContext& ctx, std::set<uintptr_t> const& publi
         std::tie(std::ignore, ctx.out.levelChunkLoadStateOff, ctx.out.levelChunkStateLoadedVal) = *matches.begin();
 }
 
+void resolveEmptyClientChunk(ResolveContext& ctx, size_t stringCount, std::set<uintptr_t> const& refs) {
+    auto const& img  = ctx.img;
+    auto const  warn = [&](std::string reason) {
+        ctx.out.notes.push_back("LevelChunk::mIsEmptyClientChunk (StructurePostProcess): " + reason);
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+        playback::log::warn(game::activeContext(), ctx.out.notes.back());
+#endif
+    };
+    if (stringCount != 1 || refs.size() != 2) {
+        warn("expected 1 string and 2 xrefs, got " + std::to_string(stringCount) + " and "
+             + std::to_string(refs.size()));
+        return;
+    }
+
+    // Only one of the two users tests the chunk flags near entry, before the profiling scope.
+    uintptr_t fn = 0, xref = 0;
+    for (auto pc : refs) {
+        auto const start = img.funcBounds(pc).first;
+        if (pc - start >= 0x100) continue;
+        if (xref) {
+            warn("ambiguous near-entry xrefs");
+            return;
+        }
+        fn   = start;
+        xref = pc;
+    }
+    if (!xref) {
+        warn("missing near-entry xref");
+        return;
+    }
+
+    auto const [ins, n] = img.getInsns(fn, (xref - fn) / 4);
+    std::vector<int32_t> matches;
+    for (size_t i = 0; i + 1 < n; ++i) {
+        auto const pc   = fn + i * 4;
+        auto const call = decBBl(ins[i], pc);
+        if (!call || !call->isBl) continue;
+
+        // 26.4x+: BL getter; TBNZ w0, #0, skip. The getter reads a plain byte at [x0, x8].
+        if (auto skip = decTbzBit0W(ins[i + 1], pc + 4, true); skip && skip->reg == 0 && skip->target > pc + 4) {
+            auto const [leaf, count] = img.getInsns(img.resolveVeneer(call->target), 3);
+            if (count != 3 || leaf[1] != 0x38686800u || leaf[2] != kInsnRet) continue; // ldrb w0, [x0, x8]; ret
+            auto const mov = decMovzW(leaf[0]);
+            if (mov && mov->rd == 8 && mov->imm16 >= 0x1000 && mov->imm16 <= 0x2000) matches.push_back(mov->imm16);
+            continue;
+        }
+
+        // 26.1x-26.3x: store mIsClientGenerated in TLS, then test the flag two bytes later.
+        if (i < 2 || i + 3 >= n) continue;
+        auto const base      = decAddXUimmLsl12(ins[i - 2]);
+        auto const generated = decLdrbUimm(ins[i - 1]);
+        auto const store     = decStrbUimm(ins[i + 1]);
+        auto const empty     = decLdrbUimm(ins[i + 2]);
+        if (!base || base->imm != 1 || base->rn == 31 || base->rd == 31 || !generated || generated->rn != base->rd
+            || generated->rt == 31 || generated->rt == base->rd || !store || store->rt != generated->rt
+            || store->rn != 0 || store->off != 0 || !empty || empty->rn != base->rd || empty->rt == 31
+            || empty->off != generated->off + 2)
+            continue;
+        auto const skip = ins[i + 3]; // cbnz wEmpty, skip
+        if ((skip & 0xff00001fu) == (0x35000000u | empty->rt) && signExt((skip >> 5) & 0x7ffffu, 19) > 0)
+            matches.push_back(0x1000 + empty->off);
+    }
+    if (matches.size() != 1) {
+        warn("expected 1 flag read, got " + std::to_string(matches.size()));
+        return;
+    }
+    ctx.out.levelChunkIsEmptyClientChunkOff = matches.front();
+}
+
 std::set<uintptr_t> resolveChunkReferences(ResolveContext& ctx) {
-    auto const                vt      = resolveChunkSourceSlots(ctx);
-    auto                      strings = ctx.img.findRodataCstrExactBatch({"deserialize SubChunkPacket"});
+    auto const vt      = resolveChunkSourceSlots(ctx);
+    auto       strings = ctx.img.findRodataCstrExactBatch({"deserialize SubChunkPacket", "StructurePostProcess"});
     ResolveContext::Addresses targets;
     std::set<uintptr_t> publishers;
     for (auto const& [va, name] : ctx.img.findRodataCstrSubstr("_sendQueuedChunk", 128)) {
@@ -861,6 +933,7 @@ std::set<uintptr_t> resolveChunkReferences(ResolveContext& ctx) {
         return hits;
     };
     resolveDimensionSource(ctx, vt, refs[vt]);
+    resolveEmptyClientChunk(ctx, strings["StructurePostProcess"].size(), references("StructurePostProcess"));
     std::set<uintptr_t> handlers;
     for (auto pc : references("deserialize SubChunkPacket")) handlers.insert(ctx.img.funcBounds(pc).first);
     resolveChunkManager(ctx, handlers);

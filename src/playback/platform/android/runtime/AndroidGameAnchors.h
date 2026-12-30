@@ -214,6 +214,8 @@ struct AndroidGameAnchors {
     uintptr_t sceneStackSchedulePopVa            = 0;
     int       sceneStackGetScheduledPopCountSlot = -1;
     uintptr_t sceneStackGetScheduledPopCountVa   = 0;
+    int32_t   sceneStackIsOnSceneStackSlot       = -1;
+    uint64_t  sceneStackIsOnSceneStackVa         = 0;
 
     // Client-level forwarding entry and the BlockSource path used by InGamePlayScreen::_pick.
     int       levelFetchEntitySlot           = -1;
@@ -545,7 +547,7 @@ struct AndroidGameAnchors {
     uintptr_t cnhHandleAddPlayerVa   = 0;
     int       necPlayerAuthInputSlot = -1;
 
-    // Optional libc++ map sizes in LegacyClientNetworkHandler.
+    // Both LegacyClientNetworkHandler libc++ map sizes are required for pending chunk load gating.
     int32_t lcnhPendingChunksSizeOff     = -1;
     int32_t lcnhDeferredCallbacksSizeOff = -1;
 
@@ -760,6 +762,7 @@ struct AndroidGameAnchors {
     uintptr_t levelOnSubChunkLoadedVa                  = 0;
     int32_t   levelChunkLoadStateOff                   = -1;
     uint8_t   levelChunkStateLoadedVal                 = 0;
+    std::ptrdiff_t levelChunkIsEmptyClientChunkOff     = -1;
     int32_t   levelChunkSubChunksOff                   = -1;
     int32_t   levelChunkBlockEntitiesOff               = -1;
     uintptr_t levelChunkRecomputeHeightMapVa           = 0;
@@ -950,6 +953,7 @@ struct AndroidGameAnchors {
     ) const;
     [[nodiscard]] bool hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] bool hasSeekFreezeHooks() const noexcept;
+    [[nodiscard]] bool hasSceneStackHooks() const noexcept;
     [[nodiscard]] bool hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
@@ -961,6 +965,9 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool hasChunkSourceAnchors() const noexcept {
         return dimensionChunkSourceOff >= 0 && networkChunkSourceGetExistingChunkVa != 0
             && networkChunkSourceStorageOff >= 0;
+    }
+    [[nodiscard]] bool hasPendingChunkLoadsAnchors() const noexcept {
+        return lcnhPendingChunksSizeOff >= 0 && lcnhDeferredCallbacksSizeOff >= 0;
     }
     [[nodiscard]] bool hasChunkDirtyAnchors() const noexcept {
         return levelChunkRecomputeHeightMapVa != 0 && levelRendererGetRenderChunkCoordinatorVa != 0
@@ -1068,6 +1075,9 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasLevelChunkGetSubChunkAnchor() const noexcept {
         return levelChunkGetSubChunkVa != 0 || (levelChunkSubChunksOff >= 0 && subChunkStride > 0);
+    }
+    [[nodiscard]] bool hasLevelChunkIsEmptyClientChunkAnchor() const noexcept {
+        return levelChunkIsEmptyClientChunkOff >= 0x1000 && levelChunkIsEmptyClientChunkOff <= 0x2000;
     }
     [[nodiscard]] bool hasPopulateHeightMapAnchor() const noexcept {
         return levelChunkPopulateHeightMapVa != 0 || levelChunkHeightMapOff >= 0;

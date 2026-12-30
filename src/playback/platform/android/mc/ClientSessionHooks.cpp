@@ -108,6 +108,16 @@ struct ActiveSceneStackSample {
     return static_cast<int32_t>(reinterpret_cast<uint32_t (*)(void*)>(fn)(stack));
 }
 
+[[nodiscard]] std::optional<bool> querySceneStack(
+    AndroidGameAnchors const& a,
+    void*                     stack,
+    uint32_t                  sceneTypeMask
+) noexcept {
+    if (!stack || !isCodePtrInImage(a.sceneStackIsOnSceneStackVa, a)) return std::nullopt;
+    using IsOnSceneStackFn = bool (*)(void*, uint32_t);
+    return reinterpret_cast<IsOnSceneStackFn>(mc::stripTag(a.sceneStackIsOnSceneStackVa))(stack, sceneTypeMask);
+}
+
 [[nodiscard]] ActiveSceneStackSample readActiveSceneStack(
     void*                     ci,
     AndroidGameAnchors const& a,
@@ -164,6 +174,7 @@ struct ActiveSceneStackSample {
         return {clientSs, std::move(clientName)};
     }
 
+    // After world exit the client stack can be empty while the main stack hosts Start or OreUI.
     void*       mainSs = nullptr;
     std::string mainName;
     bool        mainValid = false;
@@ -258,7 +269,9 @@ bool AndroidGameRuntime::hasScreenPreviewHooks() const noexcept {
 }
 
 bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
-    if (expected.empty() || !hasScreenPreviewHooks()) return false;
+    if (expected.empty() || mStopping.load() || !mUpdateHooked.load()
+        || (mCiSceneStackOff < 0 && mgMainSceneStackOff() < 0) || !mDetourAnchors.hasSceneStackHooks())
+        return false;
     if (!isOnGameThread()) {
         enqueueGameThreadCallback([this, name = std::string(expected)] { (void)popTopScreenIfExpected(name); });
         return true;
@@ -505,12 +518,18 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
         isInWorld()
     );
     if (!sample.stack) {
+        mTopScreenFlags.fetch_and(static_cast<uint8_t>(~kTopScreenFlagStartMenuOnStack), std::memory_order_release);
         return nullptr;
     }
 
     std::string&  name      = sample.topScreenName;
     uint8_t const prevFlags = mTopScreenFlags.load(std::memory_order_acquire);
     uint8_t       flags     = 0;
+    // Publish only the result with the screen flags; worker threads must never touch the stack.
+    if (isOnGameThread() && !isStopping() && mDetourAnchors.hasSceneStackHooks()
+        && querySceneStack(mDetourAnchors, sample.stack, kStartMenuScene).value_or(false)) {
+        flags |= kTopScreenFlagStartMenuOnStack;
+    }
     if (!name.empty()) {
         flags |= kTopScreenFlagNonEmpty;
         if (name == "pause_screen") flags |= kTopScreenFlagPause;
@@ -536,11 +555,25 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
     return sample.stack;
 }
 
+std::optional<bool> AndroidGameRuntime::isOnSceneStack(uint32_t sceneTypeMask) const noexcept {
+    if (!isOnGameThread() || isStopping() || !mDetourAnchors.hasSceneStackHooks()) return std::nullopt;
+    auto const sample = readActiveSceneStack(
+        mClientInstance.load(std::memory_order_acquire),
+        mDetourAnchors,
+        mCiSceneStackOff,
+        mgMainSceneStackOff(),
+        mcDeleteFn(),
+        isInWorld()
+    );
+    return querySceneStack(mDetourAnchors, sample.stack, sceneTypeMask);
+}
+
 int32_t detail::readScheduledPopCount(AndroidGameRuntime const& rt, void* ci) {
-    if (!rt.isOnGameThread() || !rt.hasScreenPreviewHooks() || !isSanePtr(ci)) {
+    if (!rt.isOnGameThread() || rt.isStopping() || !isSanePtr(ci)) {
         return -1;
     }
-    auto const& a      = rt.anchors();
+    auto const& a = rt.anchors();
+    if (!a.hasSceneStackHooks()) return -1;
     auto const  sample =
         readActiveSceneStack(ci, a, cachedCiSceneStackOff(), mgMainSceneStackOff(), rt.mcDeleteFn(), rt.isInWorld());
     if (!sample.stack) {
@@ -565,6 +598,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     if (!isSanePtr(ci) || ci != mClientInstance.load(std::memory_order_acquire)) {
         mResourcePackRepoReady.store(false, std::memory_order_release);
+        mTopScreenFlags.fetch_and(static_cast<uint8_t>(~kTopScreenFlagStartMenuOnStack), std::memory_order_release);
     }
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);

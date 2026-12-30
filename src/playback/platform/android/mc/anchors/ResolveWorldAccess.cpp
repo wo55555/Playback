@@ -3,6 +3,9 @@
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include "playback/utils/Log.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -30,7 +33,72 @@ int virtualSlot(uint32_t const* ins, size_t at) {
 
 namespace {
 std::set<int32_t> scheduledPopCounters(RuntimeImage const& img, uintptr_t helper);
+
+bool matchesSceneStackQuery(RuntimeImage const& img, uintptr_t fn, std::set<int32_t> const& stackOffsets) {
+    auto const [bytes, ins, n] = img.getFuncInsns(fn, 40);
+    if (n < 20 || bytes != n * 4) return false;
+
+    // Both vtable indices move between releases. Follow the saved mask and the
+    // result of the virtual getSceneType call inside the scene iteration instead.
+    bool   readsStack = false, masked = false, loop = false, returnsBool = false;
+    int    maskReg = -1;
+    size_t call    = n;
+    for (size_t j = 0; j < n; ++j) {
+        uint32_t const w = ins[j];
+        if (call == n) {
+            if (auto ld = decLdpXSigned(w); ld && ld->rn == 0 && stackOffsets.count(ld->off)) readsStack = true;
+            auto mv = decMovWReg(w);
+            if (!mv) mv = decMovXReg(w);
+            if (mv && mv->src == 1 && mv->dst != 31) maskReg = mv->dst;
+            auto const br = decBrBlr(w);
+            if (readsStack && maskReg >= 0 && br && br->isBlr && virtualSlot(ins, j) > 0) call = j;
+            continue;
+        }
+        // ands Wd, w0, Wmask (also covers tst); cset w0, ne.
+        if ((w & 0xffe0ffe0u) == 0x6a000000u && static_cast<int>((w >> 16) & 31u) == maskReg) masked = true;
+        if (masked && w == kInsnCsetW0Ne) returnsBool = true;
+        if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
+            auto const target = static_cast<int64_t>(j) + signExt((w >> 5) & 0x7ffffu, 19);
+            if (target >= 0 && target < static_cast<int64_t>(call)) loop = true;
+        } else if (auto b = decBBl(w, fn + j * 4); b && !b->isBl && b->target >= fn && b->target < fn + call * 4) {
+            loop = true;
+        }
+    }
+    return loop && returnsBool;
 }
+
+void resolveSceneStackQuery(ResolveContext& ctx) {
+    auto&       out            = ctx.out;
+    auto const& slots          = ctx.getSlots("SceneStack");
+    auto const [bytes, ins, n] = ctx.img.getFuncInsns(out.sceneStackGetTopScreenNameVa, 40);
+    std::set<int32_t> stackOffsets, loads;
+    for (size_t j = 0; j < n; ++j) {
+        if (auto ld = decLdpXSigned(ins[j]); ld && ld->rn == 0 && ld->off > 0) stackOffsets.insert(ld->off);
+        if (auto ld = decLdrXUimm(ins[j]); ld && ld->rn == 0 && ld->off > 0) loads.insert(ld->off);
+        if (decBrBlr(ins[j]) || arm64decode::isBl(ins[j]) || ins[j] == kInsnRet) break;
+    }
+    for (int32_t off : loads) {
+        if (loads.count(off + 8)) stackOffsets.insert(off);
+    }
+
+    std::vector<int32_t> matches;
+    for (size_t i = 0; i < slots.size() && !stackOffsets.empty(); ++i) {
+        if (matchesSceneStackQuery(ctx.img, slots[i], stackOffsets)) matches.push_back(static_cast<int32_t>(i));
+    }
+    if (matches.size() == 1) {
+        out.sceneStackIsOnSceneStackSlot = matches.front();
+        out.sceneStackIsOnSceneStackVa   = slots[matches.front()];
+        return;
+    }
+    out.notes.push_back(
+        "SceneStack::isOnSceneStack: expected 1 matching slot, got " + std::to_string(matches.size())
+        + "; getTopScreenName stack offsets=" + std::to_string(stackOffsets.size())
+    );
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+    playback::log::warn(game::activeContext(), out.notes.back());
+#endif
+}
+} // namespace
 
 void resolveScenePop(
     RuntimeImage const&           img,
@@ -4542,6 +4610,9 @@ void resolveBlockClip(
 void resolveWorldAccessAnchors(ResolveContext& ctx) {
     auto& img = ctx.img;
     auto& out = ctx.out;
+
+    // resolveCoreAnchors discovers getTopScreenName *after* calling resolveScenePop.
+    resolveSceneStackQuery(ctx);
 
     auto const& slvSlots = ctx.getSlots("ServerLevel");
     auto const& clvSlots = ctx.getSlots("ClientLevel");
