@@ -783,10 +783,53 @@ TEST_F(WorldSyncTest, ReturnToStartLifecycle) {
     EXPECT_EQ(popAttempts(), 2);
 }
 
+TEST_F(WorldSyncTest, ReturnToStartLifecycleWaitsThroughToastAndLongLoading) {
+    joinAndLeaveToIdle();
+    // The menu can briefly surface before native saving resumes.
+    session.screenName       = "play_screen";
+    session.screenOpen       = true;
+    session.startMenuOnStack = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+
+    session.screenName = "toast_screen";
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+
+    session.screenName           = "ui://./hbui/index.html#/play";
+    session.startMenuOnStack     = true;
+    session.loadingScreenVisible = true;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    at(17500);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 0);
+
+    session.loadingScreenVisible = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(popAttempts(), 1);
+    EXPECT_TRUE(game::client::sessionState(ctx).screenName.empty());
+
+    session.screenName  = "start_screen";
+    session.onStartMenu = true;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
+    at(18001);
+    showPlayScreen();
+    sync.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(popAttempts(), 1);
+}
+
 TEST_F(WorldSyncTest, ReturnToStartLifecycleTimeoutDisarms) {
     joinAndLeaveToIdle();
-    showPlayScreen();
+    session.screenName       = "play_screen";
+    session.screenOpen       = true;
+    session.startMenuOnStack = false;
+    fake::setSessionState(ctx, session);
+    sync.tickWorldLifecycle(0.05f);
     at(15000);
+    showPlayScreen();
     sync.tickWorldLifecycle(0.05f);
     EXPECT_EQ(popAttempts(), 0);
 

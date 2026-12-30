@@ -827,6 +827,7 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
     if (!mReturnToStartStartedAt) return ReturnToStartAction::Wait;
     bool const   isOutside     = outsideWorld(session);
     bool const   postExitReady = isOutside && session.leaveDone && !session.loadingScreenVisible;
+    bool const   menuReady     = postExitReady && isReturnToStartPoppableScreen(session.screenName);
     std::int64_t armedMs{};
     std::int64_t elapsedMs{};
     bool         capExpired{};
@@ -838,7 +839,9 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
             ReturnToStartTracking{.armedAt = *mReturnToStartStartedAt, .screenName = {}}
         );
         auto& tracking = it->second;
-        if (postExitReady && !tracking.postExitStartedAt) {
+        if (!menuReady) {
+            tracking.postExitStartedAt.reset();
+        } else if (!tracking.postExitStartedAt) {
             tracking.postExitStartedAt = time;
         }
         armedMs        = duration_cast<milliseconds>(time - tracking.armedAt).count();
@@ -860,7 +863,7 @@ ReturnToStartAction WorldSync::tickReturnToStart(game::SessionState const& sessi
         .leaveDone            = session.leaveDone,
         .loadingScreenVisible = session.loadingScreenVisible,
         .inNonReplayWorld     = inNonReplayWorld(session),
-        .canPopToStartMenu    = session.startMenuOnStack && playback::core::replay::isReturnToStartPoppableScreen(session.screenName),
+        .canPopToStartMenu    = session.startMenuOnStack && menuReady,
         .elapsedMs            = elapsedMs,
     };
     if (mLastPopAt) inputs.sinceLastPopMs = duration_cast<milliseconds>(time - *mLastPopAt).count();
