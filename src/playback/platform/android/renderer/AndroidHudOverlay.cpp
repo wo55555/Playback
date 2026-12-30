@@ -13,6 +13,7 @@
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/Env.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
@@ -47,7 +49,7 @@ struct HudFrame {
     bool inWorld{}, showPill{}, browserVisible{};
     bool dialogVisible{}, consumeAllInput{}, showEditorUiRecovery{};
     bool suppressEditorDraw{};
-    bool nativeMenuOpen{}, exportingNow{};
+    bool nativeMenuOpen{}, exportingNow{}, replayOrExportActive{};
     bool baseSuppressEditorDraw{}, baseShowEditorUiRecovery{};
     std::string banner;
 };
@@ -66,9 +68,27 @@ bool wasNativeMenuOpen = false;
 bool pendingRestoreEditorUi = false;
 std::vector<Action> pending;
 
+void warnBrowserRejected(std::string_view reason) {
+    static thread_local std::chrono::steady_clock::time_point nextWarning{};
+    auto const now = std::chrono::steady_clock::now();
+    if (now < nextWarning) return;
+    nextWarning = now + std::chrono::seconds(5);
+    playback::log::warn(game::activeContext(), "AndroidHudOverlay: OpenReplayBrowser rejected: {}", reason);
+}
+
 void submit(Action action) {
-    std::lock_guard lock(hudMutex);
-    if (published.native.recordState != NativeRecordUiState::Hidden) pending.push_back(action);
+    {
+        std::lock_guard lock(hudMutex);
+        if (action != Action::Browser) {
+            if (published.native.recordState != NativeRecordUiState::Hidden) pending.push_back(action);
+            return;
+        }
+        if (!published.replayOrExportActive) {
+            pending.push_back(action);
+            return;
+        }
+    }
+    warnBrowserRejected("replay or export active");
 }
 
 NativeIndicatorPos indicatorPosition() {
@@ -402,8 +422,10 @@ NativeUiCallbacks makeHudCallbacks() {
 }
 
 void resetHudOverlay() {
+    bool droppedBrowser;
     {
         std::lock_guard lock(hudMutex);
+        droppedBrowser = std::find(pending.begin(), pending.end(), Action::Browser) != pending.end();
         pending.clear();
         published = {};
         renderedSurfaces = {};
@@ -411,6 +433,7 @@ void resetHudOverlay() {
         wasNativeMenuOpen = false;
         pendingRestoreEditorUi = false;
     }
+    if (droppedBrowser) warnBrowserRejected("HUD reset");
     setKeyRouteFlags(false, false, false);
     visuals::setReplayHudContextActive(false);
 }
@@ -436,16 +459,20 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     std::vector<Action> actions;
     OverlaySurfaces surfaces;
     bool restoreEditorUi = false;
+    bool sameGuard;
+    bool firstMenuFrame;
     {
         std::lock_guard lock(hudMutex);
-        if (published.guard == session.guard) {
+        sameGuard = published.guard == session.guard;
+        // StartMenu can dispatch before the first HUD snapshot has a session guard.
+        firstMenuFrame = !session.inWorld && published.guard == game::WorldGuard{};
+        if (sameGuard) {
             surfaces = renderedSurfaces;
             restoreEditorUi = std::exchange(pendingRestoreEditorUi, false);
         } else {
             pendingRestoreEditorUi = false;
         }
-        if (published.guard == session.guard && !blocked) actions.swap(pending);
-        else pending.clear();
+        actions.swap(pending);
     }
     if (restoreEditorUi) {
         binding->editorContext.submit({.type = state::EditorActionType::ToggleEditorUi});
@@ -454,10 +481,12 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     using core::recording::RecordingCommand;
     using core::recording::RecordingDialogAction;
     for (auto action : actions) {
-        if (binding->recordingVm.isDialogVisible()) break;
         if (action == Action::Browser) {
-            binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
-        } else if (session.inWorld) {
+            if (blocked) warnBrowserRejected("replay or export active");
+            else if (!sameGuard && !firstMenuFrame) warnBrowserRejected("session changed");
+            else if (binding->recordingVm.isDialogVisible()) warnBrowserRejected("recording dialog open");
+            else binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
+        } else if (sameGuard && !blocked && session.inWorld && !binding->recordingVm.isDialogVisible()) {
             RecordingCommand command;
             switch (action) {
             case Action::Toggle: command = RecordingCommand::Toggle; break;
@@ -543,6 +572,7 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
     frame.consumeAllInput = decision.consumeAllInput;
     frame.nativeMenuOpen = nativeMenuOpen;
     frame.exportingNow = exportingNow;
+    frame.replayOrExportActive = blocked;
     frame.baseSuppressEditorDraw = decision.editorUiHiddenYield || decision.nonSpectatorYield;
     frame.baseShowEditorUiRecovery =
         decision.editorUiHiddenYield && !decision.nonSpectatorYield && !exportingNow;
@@ -584,11 +614,13 @@ void updateHudOverlay(Playback& playback, game::SessionState const& session) {
             "AndroidHudOverlay: PauseScreenController opened without #playback_record_controls_visible binding; enabling in-world fallback pill"
         );
     }
-    bool const nativeUiAvailable = packPresent && runtime.isNativeUiHooked() && !(session.inWorld && pauseUiMissing);
+    bool const nativeUiAvailable = packPresent
+                                && (session.inWorld ? runtime.isNativeUiHooked() && !pauseUiMissing
+                                                    : mc::isStartMenuNativeUiHooked());
     bool const thumbnailPending = recorder.isThumbnailPending();
     frame.showPill = core::ui::fallbackPillAllowed({
         .nativeUiAvailable     = nativeUiAvailable,
-        .recordControlsEnabled = runtime.isRecordControlsEnabled(),
+        .recordControlsEnabled = !session.inWorld || runtime.isRecordControlsEnabled(),
         .blocked               = blocked,
         .browserOpen           = snap.browser.visible,
         .editorOpen            = editorVisible,

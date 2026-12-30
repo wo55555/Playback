@@ -1,3 +1,5 @@
+#include "playback/platform/android/mc/Env.h"
+
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/core/replay/ReplayTypes.h"
@@ -88,9 +90,23 @@ void AndroidGameRuntime::setForceHideHud(bool hide) noexcept { mForceHideHud.sto
 
 bool AndroidGameRuntime::isForceHideHud() const noexcept { return mForceHideHud.load(std::memory_order_acquire); }
 
+namespace {
+std::atomic<bool> startMenuEventReady{false};
+std::atomic<bool> openReplaysRegistered{false};
+} // namespace
+
+void mc::setStartMenuEventReady(bool ready) noexcept { startMenuEventReady.store(ready, std::memory_order_release); }
+
+bool mc::isStartMenuNativeUiHooked() noexcept {
+    return startMenuEventReady.load(std::memory_order_acquire) && openReplaysRegistered.load(std::memory_order_acquire);
+}
+
 void AndroidGameRuntime::setNativeUiCallbacks(NativeUiCallbacks callbacks) {
     std::lock_guard lock(mNativeUiCallbacksMutex);
     mNativeUiCallbacks = std::move(callbacks);
+    openReplaysRegistered.store(static_cast<bool>(mNativeUiCallbacks.onOpenReplays), std::memory_order_release);
+    mHasLastHudSig = false;
+    mLastHudSig    = 0;
 }
 
 bool AndroidGameRuntime::isNativeUiHooked() const noexcept { return mNativeUiHooked.load(std::memory_order_acquire); }

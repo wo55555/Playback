@@ -12,6 +12,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/Context.h"
+#include "playback/platform/android/mc/Env.h"
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 #include "playback/state/EditorContext.h"
 #include "playback/utils/Log.h"
@@ -2842,14 +2843,17 @@ bool AndroidGameRuntime::initialize() {
     bool const leaveScreenReady = isCodePtrInImage(mDetourAnchors.msmLeaveScreenVa, mDetourAnchors);
     bool const pauseUiReady =
         mDetourAnchors.vtablePauseScreenController != 0 && mDetourAnchors.vtableHudScreenController != 0;
-    bool const nativeUiReady = mScHandleEventHooked.load(std::memory_order_acquire)
-                            && mScBindHooked.load(std::memory_order_acquire) && setBoolReady && setStrReady
-                            && pauseUiReady;
+    bool const eventHooked = mScHandleEventHooked.load(std::memory_order_acquire);
+    bool const nativeUiReady = eventHooked && mScBindHooked.load(std::memory_order_acquire) && setBoolReady
+                            && setStrReady && pauseUiReady;
     mNativeUiHooked.store(nativeUiReady, std::memory_order_release);
+    // StartMenu only dispatches a button event. Its callback is registered after initialize().
+    bool const startMenuEventReady = eventHooked && mDetourAnchors.vtableStartMenuScreenController != 0;
+    mc::setStartMenuEventReady(startMenuEventReady);
     playback::log::info(
         game::activeContext(),
-        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} hsc_show_survival={} actor_is_spectator={} set_bool={} set_str={} leave_screen={} pause_vt={} hud_vt={} ready={}",
-        mScHandleEventHooked.load(std::memory_order_acquire) ? "true" : "false",
+        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} hsc_show_survival={} actor_is_spectator={} set_bool={} set_str={} leave_screen={} pause_vt={} hud_vt={} ready={} start_menu_event_ready={}",
+        eventHooked ? "true" : "false",
         mScBindHooked.load(std::memory_order_acquire) ? "true" : "false",
         mHscTickHooked.load(std::memory_order_acquire) ? "true" : "false",
         mHookOwner->mHscShowSurvivalUiHooked.load(std::memory_order_acquire) ? "true" : "false",
@@ -2859,7 +2863,8 @@ bool AndroidGameRuntime::initialize() {
         leaveScreenReady ? "true" : "false",
         mDetourAnchors.vtablePauseScreenController != 0 ? "true" : "false",
         mDetourAnchors.vtableHudScreenController != 0 ? "true" : "false",
-        nativeUiReady ? "true" : "false"
+        nativeUiReady ? "true" : "false",
+        startMenuEventReady ? "true" : "false"
     );
 
     if (!isCodePtrInImage(mDetourAnchors.lpApplyTurnDeltaVa, mDetourAnchors)) {
@@ -3384,6 +3389,7 @@ bool AndroidGameRuntime::shutdown() {
         mCreatePacketHooked.store(false, std::memory_order_release);
         mOptionsGetHideHudHooked.store(false, std::memory_order_release);
         mScHandleEventHooked.store(false, std::memory_order_release);
+        mc::setStartMenuEventReady(false);
         mScBindHooked.store(false, std::memory_order_release);
         mHscTickHooked.store(false, std::memory_order_release);
         mHookOwner->mHscShowSurvivalUiHooked.store(false, std::memory_order_release);
@@ -3505,12 +3511,7 @@ bool AndroidGameRuntime::shutdown() {
         mWorldEntitiesProvider = {};
     }
 
-    {
-        std::lock_guard nlock(mNativeUiCallbacksMutex);
-        mNativeUiCallbacks = {};
-        mHasLastHudSig     = false;
-        mLastHudSig        = 0;
-    }
+    setNativeUiCallbacks({});
 
     clearCapturedNetworkState();
 
