@@ -1078,7 +1078,7 @@ Status WindowsViewDriver::applyPresentation(WorldGuard g, Presentation const& s,
             restoreWorld(c);
             break;
         }
-        if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
+        if (!visuals::setReplayContainerKeepOpen(v.containerKeepOpen))
             throw std::runtime_error("Container hook unavailable");
         if (cam.mode == CameraMode::NativeFree) {
             if (!ownsBaseline(c, currentOwner(c, local()))) throw std::runtime_error("Camera owner changed");

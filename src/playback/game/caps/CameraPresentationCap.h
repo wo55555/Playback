@@ -36,6 +36,7 @@ struct VisibilityState {
     core::model::SceneVisibility scene;
     std::vector<std::uint64_t> hiddenRuntimeIds;
     bool hideSubject{}, hideHud{}, firstPersonHandsVisible{true}, pauseParticleAging{}, screenPreview{};
+    bool containerKeepOpen = false;
 };
 struct EnvironmentState {
     std::optional<std::int32_t> timeOfDay;

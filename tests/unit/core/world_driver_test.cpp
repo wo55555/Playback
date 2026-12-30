@@ -2399,6 +2399,29 @@ TEST_F(WorldDriverTest, UnobservedChestAcknowledgesOnFinalIdleWatchTick) {
     EXPECT_EQ(containerClosePayloads(ctx), expected);
 }
 
+TEST_F(WorldDriverTest, OnlyContainerPreviewsRequestKeepOpen) {
+    join();
+    driver.setFollowingRecorder(true);
+    driver.injectGamePacket(ids::ContainerOpen, makeContainerOpenPacket(2, 0, 1, 64, 3).view());
+    auto const chest = fake::replayState(ctx).view.visibility;
+    ASSERT_TRUE(chest.screenPreview);
+    EXPECT_TRUE(chest.containerKeepOpen);
+
+    setTopScreen("small_chest_screen", true);
+    driver.endClientTick(false);
+    setTopScreen("hud_screen", false);
+    driver.endClientTick(false);
+    auto const closed = fake::replayState(ctx).view.visibility;
+    ASSERT_FALSE(closed.screenPreview);
+    EXPECT_FALSE(closed.containerKeepOpen);
+
+    driver.onTickAdvanced(1, false);
+    driver.injectGamePacket(ids::ShowModalForm, "\x01\x02{}");
+    auto const form = fake::replayState(ctx).view.visibility;
+    ASSERT_TRUE(form.screenPreview);
+    EXPECT_FALSE(form.containerKeepOpen);
+}
+
 TEST_F(WorldDriverTest, ModalPreviewClosesWithoutContainerPackets) {
     join();
     driver.setFollowingRecorder(true);

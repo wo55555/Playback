@@ -3717,17 +3717,16 @@ void restorePresentationImpl(
             saved.perspective.reset();
         } else pending = true;
     }
-    bool screenPreview = false;
+    bool containerKeepOpen = false;
     {
         std::scoped_lock lock(c.mutex);
-        screenPreview = c.presentation.visibility.screenPreview;
+        containerKeepOpen = c.presentation.visibility.containerKeepOpen;
     }
-    if (screenPreview) {
-        if (rt.setContainerKeepOpen(c.baselinePreview)) {
-            std::scoped_lock lock(c.mutex);
-            c.presentation.visibility.screenPreview = false;
-        } else pending = true;
-    }
+    if (!containerKeepOpen || rt.setContainerKeepOpen(c.baselinePreview)) {
+        std::scoped_lock lock(c.mutex);
+        c.presentation.visibility.screenPreview     = false;
+        c.presentation.visibility.containerKeepOpen = false;
+    } else pending = true;
     environmentVisuals({}, false);
     if (sameSession && c.baseline) {
         if (auto reason = writeEnvironment(c, guard, {}, *c.baseline)) {
@@ -4010,11 +4009,11 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
         bool const  wantsControlledPerspective = !nativeFree || camera.thirdPerson;
         if ((wantsControlledPerspective || saved.perspective) && !perspective.resolve(c, a, wantsControlledPerspective))
             return unavailable("perspective");
-        bool const changePreview = c.presentation.visibility.screenPreview != v.screenPreview;
-        bool const oldPreview = presentationHooks.previewEnabled.load();
-        if (changePreview && v.screenPreview) c.baselinePreview = oldPreview;
-        if (changePreview && !rt.setContainerKeepOpen(v.screenPreview || c.baselinePreview)) {
-            (void)rt.setContainerKeepOpen(oldPreview);
+        bool const changeKeepOpen = c.presentation.visibility.containerKeepOpen != v.containerKeepOpen;
+        bool const oldKeepOpen    = presentationHooks.previewEnabled.load();
+        if (changeKeepOpen && v.containerKeepOpen) c.baselinePreview = oldKeepOpen;
+        if (changeKeepOpen && !rt.setContainerKeepOpen(c.baselinePreview || v.containerKeepOpen)) {
+            (void)rt.setContainerKeepOpen(oldKeepOpen);
             return unavailable("screenPreview");
         }
         bool const firstApply = !c.presentationGuard;
@@ -4040,7 +4039,7 @@ Status AndroidViewDriver::applyPresentation(WorldGuard g, Presentation const& p)
                     handError ? "firstPersonHands" : "observerSkinHud", error
                 );
             }
-            if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
+            if (changeKeepOpen) (void)rt.setContainerKeepOpen(oldKeepOpen);
             // A despawn or failed subject switch must not leave the previous player's HUD active.
             if (saved.player) restoreForApply(ClearCameraMode::RestoreAndCancel);
             else if (firstApply) {

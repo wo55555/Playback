@@ -1663,6 +1663,17 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                     } else if (read.valid && !read.oversized) {
                         auto const close = core::protocol::parseContainerCloseHeader(read.bytes);
                         context.containerCloseIsAck = close && !close->serverInitiatedClose;
+                    } else {
+                        static std::atomic<uint64_t> unverifiedCloses{0};
+                        auto const n = unverifiedCloses.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (n <= 8u || (n % 100u) == 0u) {
+                            log::warn(
+                                game::activeContext(),
+                                "AndroidGameRuntime: dropping ContainerClose(47) #{}: cannot verify ACK (no layout, {})",
+                                n,
+                                read.oversized ? "oversized payload" : "missing payload"
+                            );
+                        }
                     }
                 }
                 auto const decision = core::protocol::decideReplayPacketIsolation(context, packetId);

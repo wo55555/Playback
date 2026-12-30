@@ -504,11 +504,15 @@ void WorldDriver::clearEntityVisibility() {
     next.visibility.hiddenRuntimeIds.clear();
     commit(std::move(next));
 }
-void WorldDriver::setScreenPreview(bool active) {
-    if (mPresentation.visibility.screenPreview == active) return;
-    auto next                     = mPresentation;
-    next.visibility.screenPreview = active;
-    commit(std::move(next));
+bool WorldDriver::setScreenPreview(ActiveScreenPreview const* preview) {
+    bool const  active   = preview != nullptr;
+    bool const  keepOpen = preview && isContainerScreenOpener(preview->packetId);
+    auto const& current  = mPresentation.visibility;
+    if (current.screenPreview == active && current.containerKeepOpen == keepOpen) return true;
+    auto next                         = mPresentation;
+    next.visibility.screenPreview     = active;
+    next.visibility.containerKeepOpen = keepOpen;
+    return commit(std::move(next));
 }
 
 
@@ -547,7 +551,7 @@ void WorldDriver::syncPreviewAfterSeek() {
 }
 
 void WorldDriver::resetScreenPreview() {
-    if (capabilities().supportsScreenPreview) setScreenPreview(false);
+    if (capabilities().supportsScreenPreview) setScreenPreview(nullptr);
     mScreenPreviewState.reset();
     mWaitingForScreenClose        = false;
     mFollowingRecorder            = false;
@@ -653,16 +657,15 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen, game::SessionS
             return skip("skip:pendingChunkLoads", false);
         }
     }
-    setScreenPreview(true);
-    if (!mPresentation.visibility.screenPreview) return skip("skip:presentationFailed");
+    if (!setScreenPreview(&preview)) return skip("skip:presentationFailed");
     auto const ticket = mStreamer.injectGamePacket(screen.packetId, screen.payload);
     if (!ticket) {
-        setScreenPreview(false);
+        setScreenPreview(nullptr);
         return skip("skip:injectFailed");
     }
     mStreamer.pumpOnGameThread(guard);
     if (!mStreamer.isPacketTicketCompleted(*ticket)) {
-        setScreenPreview(false);
+        setScreenPreview(nullptr);
         return skip("skip:deliveryIncomplete");
     }
     mScreenPreviewState.setActive(preview, ReplayScreenPreviewState::Clock::now());
@@ -679,7 +682,7 @@ void WorldDriver::openScreenPreview(RecordedScreen const& screen, game::SessionS
 
 bool WorldDriver::closeScreenPreview() {
     if (!mScreenPreviewState.active() && !mScreenPreviewState.closing()) {
-        if (mPresentation.visibility.screenPreview) setScreenPreview(false);
+        if (mPresentation.visibility.screenPreview) setScreenPreview(nullptr);
         return false;
     }
     return closeScreenPreview(mHost.clientSession().sessionState());
@@ -687,7 +690,7 @@ bool WorldDriver::closeScreenPreview() {
 
 bool WorldDriver::closeScreenPreview(game::SessionState const& top) {
     mScreenPreviewState.beginClose();
-    setScreenPreview(false);
+    setScreenPreview(nullptr);
     auto const& closing = mScreenPreviewState.closing();
     auto const deliver = [&](uint16_t id, std::string_view payload) {
         if (!hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) return false;
@@ -751,10 +754,7 @@ void WorldDriver::tickScreenPreview() {
         mScreenPreviewState.resetCloseWaitTicks();
     }
     if (!mScreenPreviewState.active()) {
-        if (mPresentation.visibility.screenPreview) {
-            setScreenPreview(false);
-            if (mPresentation.visibility.screenPreview) return;
-        }
+        if (mPresentation.visibility.screenPreview && !setScreenPreview(nullptr)) return;
         if (!canOpenScreenPreview(top)) return;
         auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
         if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted, top, true);
@@ -769,7 +769,7 @@ void WorldDriver::tickScreenPreview() {
     if (transition == PreviewTransition::TimedOut) {
         closeScreenPreview(top);
     } else if (transition == PreviewTransition::Dismissed) {
-        setScreenPreview(false);
+        setScreenPreview(nullptr);
     }
 }
 

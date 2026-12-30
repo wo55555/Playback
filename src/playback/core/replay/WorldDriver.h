@@ -250,7 +250,7 @@ private:
     // WorldDriverEnvironment.cpp: restore provider overrides before leaving the world.
     void               resetEnvironment();
     bool               commit(game::Presentation next);
-    void               setScreenPreview(bool active);
+    bool               setScreenPreview(ActiveScreenPreview const* preview);
     void               resetObserver(game::WorldGuard guard);
     bool               syncObserver(bool force = false, bool clientTick = true);
     void               finishServerObserver();

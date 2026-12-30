@@ -135,7 +135,7 @@ constexpr GateCase kHooks[] = {
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,       "mcUpdateGraphics"            },
     {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,    "entityRender3/5/6"           },
     {&Input::particleRenderHooked,       &Snapshot::hideParticles,    "particleRender"              },
-    {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud,  "containerKeepOpen"           },
+    {&Input::updateHooked,               &Snapshot::observerSkinHud,  "ciUpdate"                    },
     {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,      "fmod"                        },
     {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,      "exportClock/mcUpdateGraphics"},
@@ -296,6 +296,15 @@ TEST(AndroidCapabilityProbeTest, MissingHookIsNamedEvenForPartialInstallation) {
         EXPECT_TRUE(state.reason.starts_with("Required hook not installed for " + state.primitive));
         EXPECT_TRUE(state.reason.find(item.name, state.reason.find('(')) != std::string::npos);
     }
+}
+
+TEST(AndroidCapabilityProbeTest, MissingContainerKeepOpenOnlyBlocksScreenPreview) {
+    auto input                       = readyInput();
+    input.containerKeepOpenAvailable = false;
+    const auto report                = mc::evaluateAndroidCapabilities(input);
+    EXPECT_TRUE(report.snapshot.observerSkinHud.available);
+    EXPECT_FALSE(report.snapshot.screenPreview.available);
+    EXPECT_EQ(report.unavailableCount(), 1U);
 }
 
 TEST(AndroidCapabilityProbeTest, HideParticlesRequiresItsOwnRenderHook) {
