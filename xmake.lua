@@ -810,6 +810,7 @@ target("playback_unit_tests")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
     if is_plat("windows") then
+        add_cxflags("/bigobj", {tools = {"cl", "clang_cl"}})
         add_syslinks("shell32", "ws2_32", "bcrypt", "advapi32")
     end
     on_load(function (target)
