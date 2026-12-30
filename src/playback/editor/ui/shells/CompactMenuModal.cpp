@@ -278,7 +278,6 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
 
             float const colGap = 12.0f * s;
             float const rowGap = 10.0f * s;
-            float const cellW  = std::max(1.0f, (innerW - colGap) * 0.5f);
             float const cellH  = 72.0f * s;
 
             bool const canExport  = state::editor::canOpenExport(ctx.ui);
@@ -289,8 +288,9 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     "##CompactMenuGrid",
                     {0.0f, 0.0f},
                     ImGuiChildFlags_None,
-                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+                    ImGuiWindowFlags_NoBackground
                 )) {
+                float const cellW   = std::max(1.0f, (ImGui::GetContentRegionAvail().x - colGap) * 0.5f);
                 float const rowStep = cellH + rowGap;
 
                 // Row 1: Export | Recent Result
@@ -424,34 +424,11 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             ImGui::EndChild();
             ImGui::PopStyleVar();
         } else {
-            std::string subTitle;
-            switch (mSubpage) {
-            case Subpage::CameraProps:
-                subTitle = "playback.refactorEditor.compact.cameraProps"_tr();
-                break;
-            case Subpage::World:
-                subTitle = "playback.refactorEditor.compactShell.world"_tr();
-                break;
-            case Subpage::Speed:
-                subTitle = "playback.refactorEditor.compact.playbackSpeed"_tr();
-                break;
-            case Subpage::KeyframeParams:
-            case Subpage::Root:
-            default:
-                break;
-            }
-
             // Fixed subpage header with back arrow on the left and close on the right.
             ImGui::SetCursorScreenPos({hdrStart.x, hdrCenterY - btnSz * 0.5f});
             if (drawIconHeaderButton("##compact-menu-back", ICON_BACK, btnSz)) {
                 backToRoot = true;
             }
-            float const titleX = hdrStart.x + btnSz + 10.0f * s;
-            ImGui::GetWindowDrawList()->AddText(
-                {titleX, widgets::textYForCentre(hdrCenterY, subTitle.c_str())},
-                theme::kText,
-                subTitle.c_str()
-            );
             ImGui::SetCursorScreenPos({hdrStart.x + innerW - btnSz, hdrCenterY - btnSz * 0.5f});
             if (drawIconHeaderButton("##compact-menu-close-sub", ICON_CLOSE, btnSz)) {
                 closeMenu = true;
@@ -459,21 +436,21 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             ImGui::SetCursorScreenPos({hdrStart.x, hdrStart.y + headerH});
 
             if (mSubpage == Subpage::CameraProps) {
-                bool const flyActive = !ctx.ui.autoPreviewEnabled;
+                bool const autoPreview = ctx.ui.autoPreviewEnabled;
                 if (drawMenuTile(
-                        "toggle-fly-cam",
+                        "toggle-auto-preview",
                         ICON_CAMERA,
-                        "playback.refactorEditor.compactShell.flyCam"_tr(),
-                        flyActive ? "playback.refactorEditor.compactShell.cameraFree"_tr()
-                                  : "playback.refactorEditor.compactShell.previewToggle"_tr(),
-                        flyActive ? theme::kAccent : theme::kTextSecondary,
+                        "playback.refactorEditor.viewport.autoPreview"_tr(),
+                        autoPreview ? "playback.refactorEditor.compactShell.previewToggle"_tr()
+                                    : "playback.refactorEditor.compactShell.cameraFree"_tr(),
+                        autoPreview ? theme::kAccent : theme::kTextSecondary,
                         innerW,
                         52.0f * s,
                         s,
                         true,
-                        flyActive
+                        autoPreview
                     )) {
-                    ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{flyActive});
+                    ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!autoPreview});
                 }
                 ImGui::Dummy({0.0f, 8.0f * s});
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -574,6 +551,23 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
             }
+
+            // The inspector can switch tabs while drawing, so resolve the title after handling its input.
+            std::string subTitle;
+            if (mSubpage == Subpage::Speed) {
+                subTitle = "playback.refactorEditor.compact.playbackSpeed"_tr();
+            } else {
+                bool const world = panels.details.activePage() == state::editor::InspectorPage::World;
+                mSubpage         = world ? Subpage::World : Subpage::CameraProps;
+                subTitle         = world ? "playback.refactorEditor.compactShell.world"_tr()
+                                         : "playback.refactorEditor.compact.cameraProps"_tr();
+            }
+            float const titleX = hdrStart.x + btnSz + 10.0f * s;
+            ImGui::GetWindowDrawList()->AddText(
+                {titleX, widgets::textYForCentre(hdrCenterY, subTitle.c_str())},
+                theme::kText,
+                subTitle.c_str()
+            );
         }
     }
     ImGui::End();
