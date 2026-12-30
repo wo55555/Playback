@@ -1394,7 +1394,6 @@
             "recordStartFailed": "Failed to start recording",
             "openingReplay": "Opening replay world...",
             "closingReplay": "Closing replay world...",
-            "showUi": "Show UI",
             "replays": "Replays",
             "editor": "Editor",
             "rec": "REC"
