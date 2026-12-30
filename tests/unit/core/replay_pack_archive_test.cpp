@@ -76,14 +76,11 @@ void writeBytes(std::filesystem::path const& filePath, std::string_view content)
     });
 }
 
-void addZipEntry(zip_t* archive, std::string const& name, std::string const& content) {
-    auto* source = zip_source_buffer(archive, content.data(), content.size(), 0);
-    ASSERT_NE(source, nullptr);
-    auto const index = zip_file_add(archive, name.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
-    if (index < 0) {
-        zip_source_free(source);
-    }
-    ASSERT_GE(index, 0);
+void addZipEntry(zip_t* archive, std::string_view name, std::string_view content) {
+    // The archive needs its own copy until zip_close reads the entry.
+    playback::io::ArchiveEntryWriter writer(archive);
+    auto const*                      bytes = reinterpret_cast<std::uint8_t const*>(content.data());
+    ASSERT_TRUE(writer.writeBuffer(name, {bytes, content.size()}));
 }
 
 TEST(ReplayPackArchiveTest, OrdersByAscendingPriorityPreservingTies) {
@@ -545,7 +542,7 @@ TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsOkAndParsedEntries) {
     int   zipError = 0;
     auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     ASSERT_NE(archive, nullptr);
-    addZipEntry(archive, "resource_packs/index.json", std::string(kSinglePackIndex));
+    addZipEntry(archive, "resource_packs/index.json", kSinglePackIndex);
     ASSERT_EQ(zip_close(archive), 0);
 
     auto const result = packs::readEmbeddedPackIndex(replayFile);
@@ -583,11 +580,13 @@ TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsEmptyForZeroPacks) {
     int   zipError = 0;
     auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     ASSERT_NE(archive, nullptr);
-    addZipEntry(archive, "resource_packs/index.json", R"({"formatVersion":1,"packs":[]})");
+    constexpr std::string_view emptyIndex = R"({"formatVersion":1,"packs":[]})";
+    addZipEntry(archive, "resource_packs/index.json", emptyIndex);
     ASSERT_EQ(zip_close(archive), 0);
 
     auto const result = packs::readEmbeddedPackIndex(replayFile);
     EXPECT_EQ(result.status, packs::EmbeddedPackIndexStatus::Empty);
+    EXPECT_EQ(result.indexText, emptyIndex);
     EXPECT_TRUE(result.index.folders.empty());
     EXPECT_TRUE(result.index.packs.empty());
 }
@@ -599,7 +598,7 @@ TEST(ReplayPackArchiveTest, ReadEmbeddedPackIndexReturnsTooLargeWhenOverLimit) {
     int   zipError = 0;
     auto* archive  = zip_open(packs::toUtf8(replayFile).c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     ASSERT_NE(archive, nullptr);
-    addZipEntry(archive, "resource_packs/index.json", std::string(kSinglePackIndex));
+    addZipEntry(archive, "resource_packs/index.json", kSinglePackIndex);
     ASSERT_EQ(zip_close(archive), 0);
 
     auto const result = packs::readEmbeddedPackIndex(replayFile, kSinglePackIndex.size() - 1);
