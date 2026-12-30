@@ -76,20 +76,39 @@ template <class T, std::size_t Offset>
     return target;
 }
 
-template <typename InstT = ::RenderChunkInstanced>
-void clearInstancedMeshData(InstT* instanced) {
-    if (instanced == nullptr) return;
+using MeshCleanupFn = void (*)(void*);
+
+template <typename InstT>
+[[nodiscard]] MeshCleanupFn resolveMeshCleanup() {
+    if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkResetIndices)) {
+        return reinterpret_cast<MeshCleanupFn>(
+            game::sig::resolveSignature(game::sig::keys::RenderChunkResetIndices, false)
+        );
+    } else if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkClearMeshData)) {
+        return reinterpret_cast<MeshCleanupFn>(
+            game::sig::resolveSignature(game::sig::keys::RenderChunkClearMeshData, false)
+        );
+    } else {
+        // A declaration alone does not guarantee that the SDK exports clearMeshData.
+        constexpr auto& direct = profiles::detail::kDirectSdkKeys;
+        if constexpr (std::ranges::find(direct, game::sig::keys::RenderChunkClearMeshData) != direct.end()
+                      && requires(InstT& inst) { inst.clearMeshData(); }) {
+            return [](void* inst) { static_cast<InstT*>(inst)->clearMeshData(); };
+        }
+        return nullptr;
+    }
+}
+
+[[nodiscard]] MeshCleanupFn meshCleanup() {
+    static auto const fn = resolveMeshCleanup<::RenderChunkInstanced>();
+    return fn;
+}
+
+bool clearInstancedMeshData(::RenderChunkInstanced* instanced) {
+    auto const cleanup = meshCleanup();
+    if (!instanced || !cleanup) return false;
     if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkResetIndices)) {
         // RenderChunkInstanced::clearMeshData is inlined in 26.10; mirror its body using _resetIndices.
-        using ResetIndicesFn                     = void (*)(void*);
-        static ResetIndicesFn const resetIndices = [] {
-            auto const fn =
-                reinterpret_cast<ResetIndicesFn>(game::sig::resolveSignature(game::sig::keys::RenderChunkResetIndices));
-            if (fn == nullptr) {
-                log::warn(game::activeContext(), "Replay world env: RenderChunkInstanced::_resetIndices not found");
-            }
-            return fn;
-        }();
         auto* const bytes     = reinterpret_cast<std::uint8_t*>(instanced);
         auto const  resetGeom = [](::RenderChunkGeometry* geometry) {
             if (geometry) geometry->reset();
@@ -100,20 +119,12 @@ void clearInstancedMeshData(InstT* instanced) {
         bytes[8] &= static_cast<std::uint8_t>(~0x10u);
         resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x58>(instanced));
         resetGeom(borrowChunkTarget<::RenderChunkGeometry, 0x68>(instanced));
-        if (resetIndices != nullptr) {
-            resetIndices(bytes + 0x30);
-            resetIndices(bytes + 0x78);
-        }
-    } else if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkClearMeshData)) {
-        using ClearMeshDataFn = void (*)(void*);
-        static ClearMeshDataFn const fn =
-            reinterpret_cast<ClearMeshDataFn>(game::sig::resolveSignature(game::sig::keys::RenderChunkClearMeshData));
-        if (fn != nullptr) {
-            fn(instanced);
-        }
+        cleanup(bytes + 0x30);
+        cleanup(bytes + 0x78);
     } else {
-        instanced->clearMeshData();
+        cleanup(instanced);
     }
+    return true;
 }
 
 template <typename InstT, typename CameraT>
@@ -148,8 +159,7 @@ getRenderChunkInstancedAtSharedBySig(CameraT const& camera, ::SubChunkPos const&
     auto const* sharedGeom = borrowChunkTarget<::RenderChunkGeometry, 0x28>(shared);
     if (sharedGeom == nullptr || !hasRenderableMesh(*sharedGeom)) {
         if (instGeom != sharedGeom || !isGeometryEmpty(*instGeom)) {
-            clearInstancedMeshData(static_cast<::RenderChunkInstanced*>(instanced));
-            return true;
+            return clearInstancedMeshData(static_cast<::RenderChunkInstanced*>(instanced));
         }
     }
     return false;
@@ -163,8 +173,7 @@ bool evictStaleInstancedIfSharedEmptyTyped(InstT& instanced) {
     auto const* const sharedGeom = shared ? shared->mCurrentRenderChunkGeometry.get() : nullptr;
     if (sharedGeom == nullptr || !hasRenderableMesh(*sharedGeom)) {
         if (instGeom.get() != sharedGeom || !isGeometryEmpty(*instGeom)) {
-            clearInstancedMeshData(&instanced);
-            return true;
+            return clearInstancedMeshData(&instanced);
         }
     }
     return false;
@@ -372,7 +381,24 @@ struct RenderChunkInstancedPromoteDirectHook
 template <typename GeomT = ::RenderChunkGeometry, typename InstT = ::RenderChunkInstanced>
 void appendWindowsRenderChunkEvictionHookSlots(std::vector<game::HookSlot>& slots) {
     using EndRebuildHook = RenderChunkGeometryEndRebuildHook<GeomT, decltype(&GeomT::endRebuild)>;
-    slots.push_back(game::makeHookSlot<EndRebuildHook>("RenderChunkGeometry::endRebuild"));
+    auto endRebuild = game::makeHookSlot<EndRebuildHook>("RenderChunkGeometry::endRebuild");
+    endRebuild.hook = [] {
+        if (!meshCleanup()) {
+            auto const* method = "clearMeshData";
+            if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkResetIndices)) {
+                method = "_resetIndices";
+            }
+            log::error(
+                game::activeContext(),
+                "Cannot install render chunk eviction for {}: required RenderChunkInstanced::{} is unavailable",
+                profiles::kActiveProfile.targetId,
+                method
+            );
+            return false;
+        }
+        return EndRebuildHook::hook() == 0;
+    };
+    slots.push_back(endRebuild);
     if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::RenderChunkPromoteSortedGeometry)) {
         slots.push_back(
             game::makeHookSlot<RenderChunkInstancedPromoteSigHook<>>("RenderChunkInstanced::promoteSortedGeometry")

@@ -46,6 +46,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.useVtablePacketReadCapture    = false;
     profile.quirks.weatherShouldSnowExported     = false;
     profile.quirks.useDimensionChunkLoadedHook   = false;
+    profile.quirks.sceneClearColorInTaskContext = true;
 
     // SoundSystemFMOD on 1.26.10.04.
     profile.audioHooks.soundSystemFmodVtableRva           = 0x922A918;

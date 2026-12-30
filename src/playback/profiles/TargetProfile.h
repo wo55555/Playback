@@ -92,6 +92,7 @@ struct ProfileQuirks {
     bool actorRenderEffectsExported{true};
     bool useDimensionChunkLoadedHook{false};
     bool sceneClearPassFiveArg{false};
+    bool sceneClearColorInTaskContext{false};
 };
 
 struct TargetProfile {

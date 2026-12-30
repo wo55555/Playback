@@ -61,7 +61,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <deque>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -245,13 +247,22 @@ Status registerBlocks(Context& c, Level& level, StartGamePacket const& start, bo
 
     preloadRecordedBlockGeometry(properties);
     definitions->digestServerBlockProperties(properties);
+    auto const findDefinition = [](auto& group, std::string const& name) -> BlockDefinition const* {
+        if constexpr (requires { group.tryGetBlockDefinition(name); }) {
+            return group.tryGetBlockDefinition(name);
+        } else {
+            auto const& map = *group.mBlockDefinitions;
+            auto const  it  = map.find(name);
+            return it == map.end() ? nullptr : it->second.get();
+        }
+    };
     std::vector<std::string> names;
     std::vector<BlockDefinition const*> added;
     for (auto const& prop : properties) {
         auto const& name = blockPropertyName(prop);
         names.push_back(name);
         if (registry.lookupByName(HashedString{name}, false)) continue;
-        auto const* definition = definitions->tryGetBlockDefinition(name);
+        auto const* definition = findDefinition(*definitions, name);
         if (!definition) {
             log::warn(c, "Skipping missing recorded block definition: {}", name);
             continue;
@@ -268,7 +279,7 @@ Status registerBlocks(Context& c, Level& level, StartGamePacket const& start, bo
     auto const textures = legacyBlockTextures();
     std::vector<compat::BlockVisualInjectItem> visuals;
     for (auto const& name : names) {
-        auto const* definition = definitions->tryGetBlockDefinition(name);
+        auto const* definition = findDefinition(*definitions, name);
         auto type = registry.lookupByName(HashedString{name}, false);
         if (!definition || !type) {
             log::warn(c, "Skipping missing registered block during visual injection: {}", name);
@@ -818,8 +829,9 @@ core::replay::HudDiversionOutcome divertRecordedHudPacket(
         }
 
         if (plan.hasForwardedSlots()) {
-            std::vector<NetworkItemStackDescriptor> preserved;
-            preserved.reserve(slots.size());
+            // Vector growth can reference the unexported 26.10 copy constructor even after reserve().
+            // Stage without relocation, then construct the packet vector in one allocation.
+            std::deque<NetworkItemStackDescriptor> preserved;
             auto& inventory = observer.getInventory();
             for (uint32_t slot = 0; slot < plan.divertedCount; ++slot) {
                 auto const index = static_cast<size_t>(slot);
@@ -846,9 +858,12 @@ core::replay::HudDiversionOutcome divertRecordedHudPacket(
                 }
             }
             for (size_t slot = static_cast<size_t>(plan.forwardedBegin); slot < slots.size(); ++slot) {
-                preserved.emplace_back(slots[slot]);
+                preserved.emplace_back(std::move(slots[slot]));
             }
-            slots.swap(preserved);
+            std::vector<NetworkItemStackDescriptor> replacement(
+                std::make_move_iterator(preserved.begin()), std::make_move_iterator(preserved.end())
+            );
+            slots.swap(replacement);
         }
 
         switch (plan.kind) {

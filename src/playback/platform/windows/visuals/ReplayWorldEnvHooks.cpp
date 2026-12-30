@@ -695,44 +695,48 @@ template <typename Tag = void>
 struct ReplaySceneClearPassHook : game::StaticHookBase<
                                       ReplaySceneClearPassHook<Tag>,
                                       ll::memory::HookPriority::Normal,
-                                      void*(void*, void*, uint32_t*, std::string const*, void*, void*, void*, void*)> {
+                                      void(void*, void*, uint32_t*, std::string const*, void*, void*)> {
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::SceneClearPass); }
 
-    static void* detour(
+    static void detour(
         void*              graph,
-        void*              viewRect,
+        void*              taskContext,
         uint32_t*          clearColor,
         std::string const* name,
         void*              arg4,
-        void*              arg5,
-        void*              arg6,
-        void*              arg7
+        void*              arg5
     ) {
         auto lease = solidSkyHooks().tryEnter();
-        if (lease && clearColor != nullptr && name != nullptr && isReplaySolidSkyApplied()
+        if (lease && name != nullptr && isReplaySolidSkyApplied()
             && *name == "[ClearColorDepth][Scene]") {
-            clearColor[0] = solidSkyClearRgba();
+            if constexpr (profiles::kActiveProfile.quirks.sceneClearColorInTaskContext) {
+                if (taskContext != nullptr) {
+                    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(taskContext) + 4) = solidSkyClearRgba();
+                }
+            } else {
+                if (clearColor != nullptr) clearColor[0] = solidSkyClearRgba();
+            }
         }
-        return ReplaySceneClearPassHook::origin(graph, viewRect, clearColor, name, arg4, arg5, arg6, arg7);
+        ReplaySceneClearPassHook::origin(graph, taskContext, clearColor, name, arg4, arg5);
     }
 };
 
-// The 26.60+ scene clear pass takes 5 arguments; colorClear has handle at +0x00 and uint32_t clearColor at +0x08.
+// The 26.40+ scene clear pass takes 5 arguments; colorClear has handle at +0x00 and uint32_t clearColor at +0x08.
 template <typename Tag = void>
 struct ReplaySceneClearPassFiveArgHook : game::StaticHookBase<
                                              ReplaySceneClearPassFiveArgHook<Tag>,
                                              ll::memory::HookPriority::Normal,
-                                             void*(void*, std::string const*, void*, void*, void*)> {
+                                             void(void*, std::string const*, void*, void*, void*)> {
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::SceneClearPass); }
 
-    static void*
+    static void
     detour(void* graph, std::string const* name, void* resource, void* colorClear, void* depthStencilClear) {
         auto lease = solidSkyHooks().tryEnter();
         if (lease && colorClear != nullptr && name != nullptr && isReplaySolidSkyApplied()
             && *name == "[ClearColorDepth][Scene]") {
             *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(colorClear) + 8) = solidSkyClearRgba();
         }
-        return ReplaySceneClearPassFiveArgHook::origin(graph, name, resource, colorClear, depthStencilClear);
+        ReplaySceneClearPassFiveArgHook::origin(graph, name, resource, colorClear, depthStencilClear);
     }
 };
 

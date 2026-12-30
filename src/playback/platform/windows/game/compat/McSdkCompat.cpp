@@ -1108,8 +1108,14 @@ bool hookClientMoveIsolation(bool enable) {
         if (correctMoveInstalled && CorrectMoveHook::unhook()) correctMoveInstalled = false;
         return !correctMoveInstalled && !movePlayerInstalled;
 #else
-        (void)enable;
-        return true;
+        if (!enable) return true;
+        playback::log::error(
+            game::activeContext(),
+            "Cannot install client movement isolation for {}: required network handler or movement packet SDK headers "
+            "are missing and dispatcher movement filtering is disabled",
+            profiles::kActiveProfile.targetId
+        );
+        return false;
 #endif
     }
 }
