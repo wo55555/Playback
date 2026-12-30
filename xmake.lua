@@ -142,7 +142,7 @@ local function resolve_active_target(io, os, path, json, config)
 end
 
 -- Self-contained GPL FFmpeg shared libraries (5 libav* DLLs + MSVC .lib import libs)
--- built with the MSYS2 MINGW64 GCC toolchain.
+-- built with the MSYS2 UCRT64 GCC toolchain.
 -- Codec libraries come from MSYS2 static packages because x265, libvpl and svt-av1 are
 -- C/C++ GCC builds that cannot be linked by an MSVC-built FFmpeg.
 package("playback-ffmpeg")
@@ -153,8 +153,8 @@ package("playback-ffmpeg")
     add_urls("https://github.com/FFmpeg/FFmpeg/archive/n$(version).zip", {alias = "github"})
     add_versions("home:8.1.2", "b4925bd4411e654ad3884bc8da1860b0d860bd64a95a17220de48cfcd5f0a859")
     add_versions("github:8.1.2", "c6660eee2507ef9644c7dff3b91df97cdc89332effedfbd19d1819291fd820b4")
-    add_configs("codecs", {description = "Bundled encoder set (bump to force a rebuild).", default = "x264-x265-svtav1-vpx-nvenc-amf-qsv-shared-1", type = "string"})
-    add_deps("msys2", {configs = {msystem = "MINGW64", base_devel = true}})
+    add_configs("codecs", {description = "Bundled encoder set (bump to force a rebuild).", default = "x264-x265-svtav1-vpx-nvenc-amf-qsv-shared-2", type = "string"})
+    add_deps("msys2", {configs = {msystem = "UCRT64", base_devel = true}})
     add_links("avformat", "avcodec", "swscale", "swresample", "avutil")
     on_install("@windows", function (package)
         import("core.tool.toolchain")
@@ -163,7 +163,7 @@ package("playback-ffmpeg")
         local msys2      = assert(package:dep("msys2"), "MSYS2 dependency was not resolved")
         local msys2_base = assert(msys2:dep("msys2-base"), "MSYS2 base dependency was not resolved")
         local bash       = path.join(msys2_base:installdir("usr", "bin"), "bash.exe")
-        local envs       = {MSYSTEM = "MINGW64", CHERE_INVOKING = "1", MSYS2_PATH_TYPE = "minimal"}
+        local envs       = {MSYSTEM = "UCRT64", CHERE_INVOKING = "1", MSYS2_PATH_TYPE = "minimal"}
         local function run(script)
             os.vrunv(bash, {"-leo", "pipefail", "-c", script}, {envs = envs})
         end
@@ -173,7 +173,7 @@ package("playback-ffmpeg")
             "pkgconf", "gcc"
         }
         for i, name in ipairs(mingw_packages) do
-            mingw_packages[i] = "mingw-w64-x86_64-" .. name
+            mingw_packages[i] = "mingw-w64-ucrt-x86_64-" .. name
         end
         run("pacman --noconfirm -S --needed make diffutils " .. table.concat(mingw_packages, " "))
 
@@ -231,10 +231,10 @@ package("playback-ffmpeg")
         -- x265.pc lists -lgcc_s and -lgcc. The first breaks the static link; the second links libgcc's
         -- __main ahead of the CRT's, so C++ static constructors run twice and libvpl crashes at startup.
         run("mkdir -p static-libs pkgconfig && " ..
-            "cp -f /mingw64/lib/libx264.a /mingw64/lib/libx265.a /mingw64/lib/libSvtAv1Enc.a " ..
-            "/mingw64/lib/libvpx.a /mingw64/lib/libvpl.a /mingw64/lib/libz.a " ..
-            "/mingw64/lib/libwinpthread.a /mingw64/lib/libpthread.a /mingw64/lib/libstdc++.a static-libs/ && " ..
-            "sed -E 's/-lgcc(_s)?\\b//g' /mingw64/lib/pkgconfig/x265.pc > pkgconfig/x265.pc && " ..
+            "cp -f /ucrt64/lib/libx264.a /ucrt64/lib/libx265.a /ucrt64/lib/libSvtAv1Enc.a " ..
+            "/ucrt64/lib/libvpx.a /ucrt64/lib/libvpl.a /ucrt64/lib/libz.a " ..
+            "/ucrt64/lib/libwinpthread.a /ucrt64/lib/libpthread.a /ucrt64/lib/libstdc++.a static-libs/ && " ..
+            "sed -E 's/-lgcc(_s)?\\b//g' /ucrt64/lib/pkgconfig/x265.pc > pkgconfig/x265.pc && " ..
             "export PKG_CONFIG_PATH=\"$PWD/pkgconfig\" && ./configure " .. table.concat(configs, " ") ..
             " || { tail -n 40 ffbuild/config.log; exit 1; }")
         run("make -j" .. tostring(os.default_njob()) .. " && make install")
